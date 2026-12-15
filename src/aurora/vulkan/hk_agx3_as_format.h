@@ -30,19 +30,17 @@ enum hk_agx3_as_format {
 static inline enum hk_agx3_as_format
 hk_agx3_as_format_for_chip(enum agx_chip chip)
 {
-   return (agx_chip_g17_m5(chip) || chip == AGX_CHIP_G18G)
-             ? HK_AGX3_AS_FORMAT_M5
-             : HK_AGX3_AS_FORMAT_GEN1;
+   return agx_chip_hal300_path(chip) ? HK_AGX3_AS_FORMAT_M5
+                                     : HK_AGX3_AS_FORMAT_GEN1;
 }
 
 /* Whether GEN1 triangle leaves put their records before their quantized
- * blocks (HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST): the G15 RT unit, which hands the
- * triangle program child slot + child, by the GPU generation the firmware
- * reports (drm_asahi_params_global::gpu_generation). */
+ * blocks (HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST): the G15 RT unit
+ * (AGX_CS_GENERATION_G15), which hands the triangle program child slot + child. */
 static inline bool
-hk_agx3_gen1_records_first(uint32_t gpu_generation)
+hk_agx3_gen1_records_first(enum agx_chip chip)
 {
-   return gpu_generation == 15;
+   return agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_G15;
 }
 
 /* Bytes of a native child record slot, common to both formats. */

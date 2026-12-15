@@ -63,7 +63,7 @@
 #include "agx3_writeout_core.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "util/half_float.h"
 #include "util/u_debug.h"
 
@@ -9816,7 +9816,8 @@ static bool
 agx3_is_g17p_float2_position_vs(agx_context *ctx,
                                 enum agx_isa_encoding enc)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || ctx->stage != MESA_SHADER_VERTEX)
+   if (enc != AGX_ISA_ENCODING_AGX3B || ctx->stage != MESA_SHADER_VERTEX ||
+       ctx->is_preamble)
       return false;
 
    unsigned instructions = 0, vertex_ids = 0, loads = 0, stores = 0;
@@ -9831,28 +9832,50 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
 
          switch (I->op) {
          case AGX_OPCODE_GET_SR:
-            if (I->sr != AGX_SR_VERTEX_ID)
+            if (loads != 0 || I->sr != AGX_SR_VERTEX_ID ||
+                I->nr_dests != 1 ||
+                I->dest[0].type != AGX_INDEX_REGISTER ||
+                I->dest[0].memory ||
+                I->dest[0].size != AGX_SIZE_32 ||
+                agx_channels(I->dest[0]) != 1 ||
+                I->dest[0].value != 0)
                return false;
             vertex_ids++;
             break;
-         case AGX_OPCODE_DEVICE_LOAD:
-            if (I->nr_dests != 1 || I->nr_srcs != 2 || I->mask != 3 ||
+         case AGX_OPCODE_DEVICE_LOAD: {
+            const unsigned total_shift =
+               (unsigned)I->shift +
+               (I->memory_index_is_bytes ? 0u : (unsigned)AGX3_MEM_W32);
+            if (vertex_ids != 1 || loads != 0 ||
+                I->nr_dests != 1 || I->nr_srcs != 2 || I->mask != 3 ||
                 I->format != AGX_FORMAT_I32 ||
+                I->shift > 4 || total_shift != 3 ||
                 I->dest[0].type != AGX_INDEX_REGISTER ||
+                I->dest[0].memory ||
                 I->dest[0].size != AGX_SIZE_32 ||
                 agx_channels(I->dest[0]) != 2 ||
+                I->dest[0].value != 0 ||
                 I->src[0].type != AGX_INDEX_UNIFORM ||
                 I->src[0].size != AGX_SIZE_64 || I->src[0].value != 0 ||
                 I->src[1].type != AGX_INDEX_REGISTER ||
-                I->src[1].size != AGX_SIZE_32)
+                I->src[1].memory ||
+                I->src[1].size != AGX_SIZE_32 ||
+                agx_channels(I->src[1]) != 1 ||
+                I->src[1].value != 0 || !I->src[1].abs)
                return false;
             loads++;
             break;
+         }
          case AGX_OPCODE_ST_VARY:
             if (I->nr_dests != 0 || I->nr_srcs != 2 ||
                 I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value > 3 ||
                 (uvs_mask & (1u << I->src[0].value)))
+               return false;
+            if (vertex_ids == 1 && loads == 0 &&
+                ((I->src[1].type == AGX_INDEX_REGISTER && !I->src[1].memory &&
+                  I->src[1].value < 2) ||
+                 I->src[0].value == 0))
                return false;
             if (agx3_vary_imm32(enc, I->src[1])) {
                if (I->src[1].value != 0 && I->src[1].value != 0x3f800000)
@@ -9864,6 +9887,10 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
             break;
          case AGX_OPCODE_MOV_IMM:
             if (I->imm != 0 && I->imm != 0x3f800000)
+               return false;
+            if (vertex_ids == 1 && loads == 0 &&
+                (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_REGISTER ||
+                 I->dest[0].memory || I->dest[0].value < 2))
                return false;
             mov_imms++;
             break;
@@ -14594,6 +14621,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    !(m5_inline_format ||
                      (agx3_g17p_8norm_format(P->format) &&
                       (P->mask == 3 || P->mask == 15)) ||
+                     (ctx->key->m5_uniform_blend &&
+                      ((load && P->format == AGX_FORMAT_I16) ||
+                       P->format == AGX_FORMAT_F16) &&
+                      P->mask == 15) ||
                      ((P->format == AGX_FORMAT_RGB10A2 ||
                        P->format == AGX_FORMAT_RGB9E5) && P->mask == 1)) ||
                     P->pixel_offset || P->explicit_coords)
@@ -19468,18 +19499,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * vertices of some workgroups on G16S.
              *
              * On G17P (agx_chip_gen1_mesh), allocate_uvb also signals
-             * scoreboard slot 5 (0x10) when per-primitive storage is enabled
-             * (VDM raw_prefix[1] bit 0x80). Waiting on slot 1 alone lets
-             * multi-workgroup UVSTs race and corrupt other workgroups' UVS
-             * records across 4-word uvs_words bands even with zero runtime
-             * per-primitive stores; ALU NOP padding does not hide it, waiting
-             * slot 5 before allocate_uvb or after all UVSTs still fails, and
-             * waiting slots 1 and 5 immediately after allocate_uvb cures it
-             * without adding any instruction. Retire any older generation on
-             * alloc_mask before the allocation claims those slots, then wait
-             * for the allocation itself. */
+             * scoreboard slot 4 (0x08) for 3-batch vertex counts (65..96) and
+             * slot 5 (0x10) for 4-batch vertex counts (97..128), with or
+             * without per-primitive storage (VDM raw_prefix[1] bit 0x80).
+             * Waiting without the active slot lets multi-workgroup UVSTs race
+             * and corrupt other workgroups' UVS records whenever the aggregate
+             * footprint wraps; waiting slot 4 or 5 before allocate_uvb still
+             * fails, and waiting slots 1, 4, and 5 (0x19) immediately after
+             * allocate_uvb cures both bands without adding any instruction.
+             * Retire any older generation on alloc_mask before the allocation
+             * claims those slots, then wait for the allocation itself. */
             const bool alloc_slot = I->op == AGX_OPCODE_ALLOCATE_UVB_M5;
-            const uint16_t alloc_mask = gen1_mesh ? (1u | 0x10u) : 1u;
+            const uint16_t alloc_mask =
+               gen1_mesh ? (1u | 0x08u | 0x10u) : 1u;
             if (gen1_mesh) {
                if (alloc_slot) {
                   if (mesh_allocated)
@@ -19731,6 +19763,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             image_write_slots &= (uint16_t)~completed;
             local_read_load_only_slots &= (uint16_t)~completed;
             agx3_staging_forget(&staging_banks, completed);
+            continue;
+         }
+
+         enum agx3b_unary_float_op unary_uop;
+         if (agx3b_uniform_unary_float_instruction(ctx, I, true, &unary_uop)) {
+            const agx_index dest = I->dest[0], src = I->src[0];
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+            if (!agx3b_alu_unary_uniform(enc, unary_uop, dest.value, src.value,
+                                         dest.size == AGX_SIZE_16,
+                                         src.size == AGX_SIZE_16, src.abs,
+                                         src.neg, dest.cache, wait, bytes,
+                                         &len) ||
+                !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
             continue;
          }
 
@@ -22746,9 +22792,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             bool encoded = agx3_copy_encode_reg32(
                enc, I->dest[0].value, I->src[0].value, I->dest[0].cache,
                I->src[0].cache, I->src[0].discard, wait, bytes, &len);
-            /* When a 32-bit register move carries a scoreboard wait and the
-             * compact COPY cannot encode it (all AGX3C moves, or AGX3B moves
-             * with dest >= 128 or multi-slot waits), emit a single native
+            /* When a 32-bit register move carries a scoreboard wait and
+             * COPY cannot encode it (all AGX3C moves; AGX3B encodes dest >= 128
+             * and multi-slot waits directly via copy.ep1), emit a single native
              * `bit_or d, s, #0` carrying the full wait mask instead of falling
              * back to agx3_emit_alu() wait carriers plus a no-wait move. */
             if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev) &&

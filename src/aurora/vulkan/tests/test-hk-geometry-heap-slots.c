@@ -650,24 +650,44 @@ test_oom_rotates_across_allocated_slots(void)
 }
 
 static void
-test_ring_disabled_chip(void)
+test_agx2_ring_and_growth(void)
 {
-   struct test_fixture f;
-   fixture_init(&f, AGX_CHIP_G13G, true);
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct test_fixture f;
+      fixture_init(&f, chips[c], true);
+      f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+      f.dev.heap_slot_max_B = 512 * (UINT64_C(1) << 20);
+      uint32_t status[HK_HEAP_SLOTS] = {0};
+      f.dev.rodata.heap_overflow = status;
 
-   struct hk_cmd_buffer a, b;
-   cmd_init(&f, &a);
-   cmd_init(&f, &b);
-   CHECK(hk_cmd_ensure_geometry_heap(&a));
-   CHECK(hk_cmd_ensure_geometry_heap(&b));
-   CHECK(a.heap_slot == 0 && b.heap_slot == 0);
-   CHECK(a.heap_leased == 0 && b.heap_leased == 0);
-   CHECK(fake_bo_create_calls == 1);
-   check_no_leases(&f.dev);
+      struct hk_cmd_buffer a, b;
+      cmd_init(&f, &a);
+      cmd_init(&f, &b);
+      CHECK(hk_cmd_ensure_geometry_heap(&a));
+      CHECK(hk_cmd_ensure_geometry_heap(&b));
+      CHECK(a.heap_slot == 0 && b.heap_slot == 1);
+      CHECK(a.heap_leased == BITFIELD_BIT(0) && b.heap_leased == BITFIELD_BIT(1));
+      CHECK(fake_bo_create_calls == 2);
 
-   cmd_reset(&a);
-   cmd_reset(&b);
-   fixture_fini(&f);
+      /* Overflow on slot 0 grows slot size for subsequent leases on AGX2 too. */
+      status[0] = 128;
+      CHECK(hk_device_grow_geometry_heap(&f.dev));
+      CHECK(f.dev.heap_slot_size_B == 256 * (UINT64_C(1) << 20));
+      CHECK(status[0] == 0);
+
+      cmd_reset(&a);
+      cmd_reset(&b);
+      check_no_leases(&f.dev);
+
+      /* Idle slot 0 is resized to 256 MiB when leased next. */
+      CHECK(hk_cmd_ensure_geometry_heap(&a));
+      CHECK(a.heap_slot == 0 &&
+            f.dev.heap_slot_bytes[0] == 256 * (UINT64_C(1) << 20));
+      cmd_reset(&a);
+      check_no_leases(&f.dev);
+      fixture_fini(&f);
+   }
 }
 
 static void *
@@ -952,14 +972,9 @@ test_heap_rodata_writeback(void)
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * MIB;
       f.dev.rodata.heap_overflow[0] = 128;
-      if (agx_chip_agx3_path(chips[c])) {
-         CHECK(hk_device_grow_geometry_heap(&f.dev));
-         CHECK(f.dev.heap_slot_size_B == 256 * MIB);
-         CHECK(f.dev.rodata.heap_overflow[0] == 0);
-      } else {
-         CHECK(!hk_device_grow_geometry_heap(&f.dev));
-         CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B);
-      }
+      CHECK(hk_device_grow_geometry_heap(&f.dev));
+      CHECK(f.dev.heap_slot_size_B == 256 * MIB);
+      CHECK(f.dev.rodata.heap_overflow[0] == 0);
 
       agx_bo_unreference(&f.dev.dev, f.dev.rodata.heap_bo);
       agx_bo_unreference(&f.dev.dev, f.dev.rodata.indexed_heap_pointers_bo);
@@ -1165,7 +1180,7 @@ main(void)
    test_multipass_wraparound_and_double_reset();
    test_oom_and_map_failure_cleanup();
    test_oom_rotates_across_allocated_slots();
-   test_ring_disabled_chip();
+   test_agx2_ring_and_growth();
    test_multithreaded_stress();
    test_overflow_grows_slots();
    test_heap_rodata_writeback();

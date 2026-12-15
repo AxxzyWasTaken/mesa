@@ -16,7 +16,7 @@
 
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_device.h"
 #include "aurora/lib/agx_device_aurora.h"
 #include "agx_pack.h"
@@ -702,7 +702,7 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
     * output, and trace t4 only covered depth-only passes without stencil, so
     * restrict it to colour-free, stencil-free single-sample depth passes
     * without shader memory writes. */
-   if (!agx_chip_has_cap(dev->chip, AGX_CAP_ZLS_DEPTH_ONLY) ||
+   if (!agx_chip_zls_depth_only(dev->chip) ||
        c->samples != 1 || !cs->cr.depth.buffer || cs->cr.stencil.buffer ||
        cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
       return;
@@ -744,11 +744,11 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
 
    uint32_t width_px = 0, height_px = 0, layers = 0;
    hk_attachmentless_vdm_bounds(cs, &width_px, &height_px, &layers);
-   /* Render-submit ABIs with AGX_CAP_ZLS_FULL_RENDER_BOUNDS validate
+   /* Render-submit ABIs with agx_chip_zls_full_render_bounds() validate
     * depth_dimensions == (width-1)|((height-1)<<16) when a depth or stencil
     * attachment is bound; keep render bounds at least as large as the ZLS
     * surface when the render area is a sub-rectangle. */
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZLS_FULL_RENDER_BOUNDS) &&
+   if (agx_chip_zls_full_render_bounds(dev->dev.chip) &&
        (cs->cr.depth.buffer || cs->cr.stencil.buffer)) {
       width_px = MAX2(width_px, cs->cr.zls_width);
       height_px = MAX2(height_px, cs->cr.zls_height);
@@ -778,11 +778,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       }
    }
 
-   const bool g18g = dev->dev.chip == AGX_CHIP_G18G;
-
-   if (agx_chip_native_or_m5(dev->dev.chip) ||
-       g18g) {
-      c->isp_zls_pixels = agx_chip_g17_m5(dev->dev.chip) || g18g
+   if (agx_chip_agx3_path(dev->dev.chip)) {
+      c->isp_zls_pixels = agx_chip_hal300_path(dev->dev.chip)
          ? hk_drm_m5_zls_pixels(
               cs->cr.zls_width, cs->cr.zls_height, cs->cr.depth.buffer,
               cs->cr.depth.meta, cs->cr.stencil.buffer, cs->cr.stencil.meta)
@@ -1603,9 +1600,12 @@ hk_flush_bind(struct hk_bind_builder *b)
          .range = b->size,
       };
    } else {
+      uint32_t bind_flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+      if (b->dev->dev.aurora_v2 && (b->mem->bo->flags & AGX_BO_GPU_CACHED))
+         bind_flags |= AGX_BIND_CACHED;
       op = (struct drm_asahi_gem_bind_op){
          .handle = b->mem->bo->uapi_handle,
-         .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+         .flags = bind_flags,
          .addr = va_addr,
          .offset = b->memoryOffset,
          .range = b->size,
@@ -2057,12 +2057,8 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
     * that would set it. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_g17_m5(device->dev.chip) ||
-          device->dev.chip == AGX_CHIP_G16G ||
-          device->dev.chip == AGX_CHIP_G15S ||
-          device->dev.chip == AGX_CHIP_G15C ||
-          device->dev.chip == AGX_CHIP_G15G ||
-          device->dev.chip == AGX_CHIP_G18G) {
+   while (agx_chip_agx3_path(device->dev.chip) &&
+          !hk_chip_event_wait_polls(device->dev.chip)) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;
@@ -6668,7 +6664,7 @@ check_ts_aliases:
    const bool cumulative_signals = hk_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_is_agx3_single_die(dev->dev.chip) &&
+      agx_chip_native_or_m5(dev->dev.chip) &&
       post_strip_command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines,
@@ -7723,8 +7719,7 @@ check_ts_aliases:
                       &next_cover)) {
                   cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                   queue->sync.ta_cover = next_cover;
-               } else if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
-                          (dev->dev.params.features &
+               } else if ((dev->dev.params.features &
                            DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                           sync->ta_split && vertex < whole) {
                   g17p_staged = true;

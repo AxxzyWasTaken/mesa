@@ -866,12 +866,14 @@ test_g18g_meta_loop_split(const char *log_path)
 
    /* 1. 65 layers crosses HK_G18_BATCH_LAUNCHES (64), rotating the compute
     *    stream inside hk_g17p_copy_uncompressed_buffer_to_image()'s tiled
-    *    slice loop. Every emitted compute stream must carry the destination
-    *    image in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
+    *    slice loop. Use R32_UINT (atomic-capable storage, always uncompressed
+    *    on Gen10) so the upload takes the uncompressed tiled compute path.
+    *    Every emitted compute stream must carry the destination image in
+    *    DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
    {
       const uint32_t layers = 65;
       VkDeviceMemory img_mem, buf_mem;
-      VkImage img = image_create_ex(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, layers,
+      VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, layers,
                                     plain_usage, &img_mem);
       uint64_t buf_addr = 0;
       VkBuffer buf = buffer_create_bda((VkDeviceSize)layers * 64 * 64 * 4,
@@ -917,9 +919,9 @@ test_g18g_meta_loop_split(const char *log_path)
     *    Without per-dispatch recording, stream 1 only carries img_a. */
    {
       VkDeviceMemory a_mem, b_mem, buf_mem;
-      VkImage img_a = image_create_ex(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 63,
+      VkImage img_a = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 63,
                                       plain_usage, &a_mem);
-      VkImage img_b = image_create_ex(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 2,
+      VkImage img_b = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 2,
                                       plain_usage, &b_mem);
       uint64_t buf_addr = 0;
       VkBuffer buf = buffer_create_bda((VkDeviceSize)63 * 64 * 64 * 4,

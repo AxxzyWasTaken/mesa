@@ -16,7 +16,7 @@
 #include "util/u_qsort.h"
 #include "util/u_debug.h"
 
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "agx3_compute_program.h"
 #include "agx3_copy_core.h"
 #include "agx3_matrix_core.h"
@@ -579,22 +579,19 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
        (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
         I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD))
       limit = MIN2(limit, 128);
-   /* A move from the uniform file packs to a compact COPY on G17P and
-    * G18G, which names a seven-bit destination like the half COPY. Other
-    * instructions can still allocate the full register file. */
-   if ((rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&rctx->shader->key->dev)) &&
+   /* A move from the uniform file packs to a compact COPY on G18G, which
+    * names a seven-bit destination. AGX3B and AGX3C reach the full register
+    * file at both 16-bit and 32-bit widths via copy.ep1. */
+   if (agx_is_g18g(&rctx->shader->key->dev) &&
        I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
-   /* So does the move a phi reading the uniform file becomes on that edge.
-    * G17P's 32-bit uniform copy also names the upper registers; its 16-bit
-    * one, like G18G's at both widths, does not. A spilled phi gets the
-    * uniform through a scratch register instead, and the memory file cannot
-    * split live ranges to make room under the bound. */
+   /* So does the move a phi reading the uniform file becomes on that edge on
+    * G18G. AGX3B and AGX3C encode both 16-bit and 32-bit uniform copies across
+    * the full register file via copy.ep1. A spilled phi gets the uniform
+    * through a scratch register instead, and the memory file cannot split live
+    * ranges to make room under the bound. */
    if (I->op == AGX_OPCODE_PHI && cls == RA_GPR && phi_reads_uniform(I) &&
-       (agx_is_g18g(&rctx->shader->key->dev) ||
-        (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         I->dest[d].size == AGX_SIZE_16)))
+       agx_is_g18g(&rctx->shader->key->dev))
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        BITSET_TEST(rctx->low_gpr, I->dest[d].value))
@@ -616,6 +613,8 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
        (I->op == AGX_OPCODE_LOG2 ||
+        (d == 0 &&
+         agx3b_uniform_unary_float_instruction(rctx->shader, I, false, NULL)) ||
         BITSET_TEST(rctx->log2_gpr, I->dest[d].value)))
       limit = MIN2(limit, 192);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -1046,17 +1045,20 @@ assign_regs_by_copying(struct ra_ctx *rctx, agx_index dest, const agx_instr *I,
       unsigned count = rctx->ncomps[dest.value], span, base;
       bool agx3b =
          I != NULL && agx_isa_is_agx3(rctx->shader->key->dev.encoding);
+      bool avoid_half =
+         agx3b && rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B;
 
-      /* Prefer a region with no half victim: relocating one is bounded by the
-       * seven-bit COPY destination.  When the constrained window holds nothing
+      /* Prefer a region with no half victim when half-copy relocation stays
+       * bounded under AGX3_COPY_REG16_DEST_HALVES (AGX3B reaches the full
+       * register file via copy.ep1). When the constrained window holds nothing
        * else -- eight-target MRT packs the low bank solid -- take the half
        * victim anyway and let find_best_region_to_evict() keep its new home
        * under AGX3_COPY_REG16_DEST_HALVES. */
       bool found =
-         find_constrained_region(rctx, count, minimum, limit, agx3b, &base,
+         find_constrained_region(rctx, count, minimum, limit, avoid_half, &base,
                                  &span) ||
-         (agx3b && find_constrained_region(rctx, count, minimum, limit, false,
-                                           &base, &span));
+         (avoid_half && find_constrained_region(rctx, count, minimum, limit,
+                                                false, &base, &span));
 
       /* The tile-store bank (agx3_tile_store_bank()) is sized per colour
        * target, one live payload each. A fragment can hold two payloads for
@@ -1141,12 +1143,14 @@ unconstrained:
       /* We need to shuffle some variables to make room. Look for a range of
        * the register file that is partially blocked.
        */
-      /* Every iteration but the first emits insert_copy() for this value.  A
-       * 16-bit copy has a seven-bit destination, so its new home must stay
-       * below AGX3_COPY_REG16_DEST_HALVES on a file that reaches that far. */
+      /* Every iteration but the first emits insert_copy() for this value.
+       * AGX3B encodes 16-bit copies across the full register file via
+       * copy.ep1; keep the seven-bit relocation preference on other AGX3
+       * encodings. */
       unsigned cap = ~0u;
       if (ssa != dest.value && rctx->sizes[ssa] == AGX_SIZE_16 &&
-          agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+          agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
+          rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
          cap = AGX3_COPY_REG16_DEST_HALVES;
 
       /* An evicted bank-constrained value must land back inside its bank. */
@@ -1373,12 +1377,12 @@ static bool
 prefer_high_bank(const struct ra_ctx *rctx, const agx_instr *I, unsigned d,
                  enum ra_class cls, unsigned minimum, unsigned limit)
 {
-   const enum agx_chip chip = rctx->shader->key->dev.chip;
-   if (!agx_chip_g17p_or_m5(chip) ||
+   const enum agx_isa_encoding enc = rctx->shader->key->dev.encoding;
+   if (!agx_isa_is_agx3(enc) ||
        !rctx->shader->has_spill_pcopy_reserved || cls != RA_GPR ||
        minimum != 0 || limit != rctx->bound[cls] ||
        limit <= G17P_LOW_BANK_HALVES ||
-       (chip == AGX_CHIP_G17P &&
+       (enc == AGX_ISA_ENCODING_AGX3B &&
         ssa_has_bank_constraint(rctx, I->dest[d].value)))
       return false;
 
@@ -1438,7 +1442,7 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 {
    if (has_loop_out)
       *has_loop_out = false;
-   if (!agx_chip_is_agx3_single_die(ctx->key->dev.chip) ||
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
        ctx->is_preamble || ctx->alloc == 0)
       return NULL;
 
@@ -4856,7 +4860,7 @@ agx_ra(agx_context *ctx)
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
    if (ctx->alloc > 0 &&
-       agx_chip_is_agx3_single_die(ctx->key->dev.chip) &&
+       agx_isa_is_agx3(ctx->key->dev.encoding) &&
        !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);
@@ -5322,6 +5326,14 @@ agx_ra(agx_context *ctx)
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+
+      /* AGX3B uniform-source unary float ops (agx3b_alu_unary_uniform) encode
+       * their destination in halves 0..191; bound dest[0] in RA so shaders with
+       * >192 live halves cannot assign dest >= 192 and refuse at pack time. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          agx3b_uniform_unary_float_instruction(ctx, I, false, NULL) &&
+          I->dest[0].type == AGX_INDEX_NORMAL)
+         BITSET_SET(log2_gpr, I->dest[0].value);
 
       /* AGX3B narrow int2flt (agx3_alu_narrow_int_to_float) encodes both its
        * destination and half source in halves 0..191. Bound them in RA so high

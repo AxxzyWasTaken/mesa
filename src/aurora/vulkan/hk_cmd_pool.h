@@ -9,7 +9,7 @@
 
 #include "hk_private.h"
 #include "util/macros.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "util/cache_ops.h"
 
@@ -183,14 +183,12 @@ struct agx_ptr;
 struct hk_device;
 
 /* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
- * CPU-cached on single-die AGX3 chips (including G18G); recording cleans what
- * it wrote before submission (hk_cmd_buffer_publish_cached_uploads()). */
+ * CPU-cached on all AGX3 path chips; recording cleans what it wrote before
+ * submission (hk_cmd_buffer_publish_cached_uploads()). */
 static inline bool
 hk_g17p_cached_cmd_memory(const struct agx_device *dev)
 {
-   return (agx_chip_is_agx3_single_die(dev->chip) ||
-           dev->chip == AGX_CHIP_G18G) &&
-          util_has_cache_ops();
+   return agx_chip_agx3_path(dev->chip) && util_has_cache_ops();
 }
 
 /* MAIN and USC slabs match the whole-BO caching/VA flags on every chip

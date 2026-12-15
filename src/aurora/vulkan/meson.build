@@ -1441,6 +1441,14 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
+  test('hk_agx3_uniform_blend', executable('hk_agx3_uniform_blend_test',
+    files('tests/test-hk-agx3-uniform-blend.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_async_submit_error', executable('hk_async_submit_error_test',
     files('tests/test-hk-async-submit-error.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1551,6 +1559,14 @@ if with_tests and ld_args_gc_sections.length() > 0
   test(
     'hk_compression_contract', executable('hk_compression_contract_test',
       files('tests/test-hk-compression-contract.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [ld_args_gc_sections],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
+    'hk_agx3b_max_compression', executable('hk_agx3b_max_compression_test',
+      files('tests/test-hk-agx3b-max-compression.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
         inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
       dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
@@ -2389,6 +2405,13 @@ if with_tests
     link_args : [hk_wrap_test_link_args,
       '-Wl,--wrap=vk_queue_wait_lost_submissions']),
     timeout : 30, suite : ['asahi'])
+  test('hk_event_status_lost', executable('hk_event_status_lost_test',
+    files('tests/test-hk-event-status-lost.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_wrap_test_link_args]),
+    timeout : 30, suite : ['asahi'])
 endif
 
 if with_tests
@@ -2746,6 +2769,15 @@ if with_tests
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
+    files('tests/test-hk-tess-adj-direct-overflow.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_pool_alloc_from_slow']),
     timeout : 30, suite : ['asahi'])
 endif
 

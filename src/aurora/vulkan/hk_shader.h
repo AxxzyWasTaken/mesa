@@ -1531,6 +1531,25 @@ hk_cmat_robust_ssbo(bool feature_enabled,
            rs->null_storage_buffer_descriptor);
 }
 
+/* Whether an FP16xFP16 cooperative matrix of dimension `size` executes with a
+ * native FP16 accumulator in agx_nir_lower_cmat().
+ *
+ * AGX2 uses simd_matrix_fmadd16 (8x8), while AGX3B, AGX3C, and AGX3D use
+ * native f16matmad8x8 (and tile four 8x8 products for 16x16 when GEMM16 is
+ * absent).  Hardware 16x16 GEMM accumulates only in f32: widening f16
+ * accumulators to f32 and rounding back on every multiply-add adds exact
+ * conversion overhead per K-step, so only advertise native f16 accumulation. */
+static inline bool
+hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
+                             unsigned size)
+{
+   const bool native_f16_accum8 = enc == AGX_ISA_ENCODING_AGX2 ||
+                                  enc == AGX_ISA_ENCODING_AGX3B ||
+                                  enc == AGX_ISA_ENCODING_AGX3C ||
+                                  enc == AGX_ISA_ENCODING_AGX3D;
+   return native_f16_accum8 && (size == 8 || !gemm16);
+}
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
                       bool null_descriptor, bool map_metadata)
