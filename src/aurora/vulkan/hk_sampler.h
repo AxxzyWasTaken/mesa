@@ -47,6 +47,13 @@ struct hk_sampler {
 
    uint8_t plane_count;
    uint16_t lod_bias_fp16;
+   /* Bits 12..13 of hk_sampled_image_descriptor_sw::scaled_conversion for
+    * emulated MIN/MAX samplers on Gen4/Gen4_HAL200; 0 for weighted average,
+    * point-only samplers, or native Gen5 hardware minmax. */
+   uint16_t minmax_flags;
+   /* AGX2 only: original packed Gen4 sampler state word (filters, LOD clamps,
+    * wrap, coordinates) while planes[0..1].hw hold point-tap heap samplers. */
+   struct agx_sampler_packed minmax_orig_word;
 
    struct {
       struct hk_rc_sampler *hw;

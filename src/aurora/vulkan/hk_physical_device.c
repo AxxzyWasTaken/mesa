@@ -268,7 +268,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
-      .KHR_shader_atomic_int64 = false,
+      .KHR_shader_atomic_int64 = true,
       .KHR_shader_clock = false,
       .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
@@ -385,12 +385,12 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
        * kernels that refuse non-default sample positions stay gated off. */
       .EXT_sample_locations = hk_dev_has_sample_locations(dev),
-      .EXT_sampler_filter_minmax = false,
+      .EXT_sampler_filter_minmax = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
-      .EXT_shader_image_atomic_int64 = false,
+      .EXT_shader_image_atomic_int64 = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_module_identifier = true,
       .EXT_shader_object = true,
@@ -560,10 +560,7 @@ hk_get_device_features(
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
-      .shaderBufferInt64Atomics = false,
-      /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
-       * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
-       * the extension requires shaderBufferInt64Atomics. */
+      .shaderBufferInt64Atomics = true,
       .shaderSharedInt64Atomics = agx_chip_has_shared_int64_atomics(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
@@ -612,8 +609,7 @@ hk_get_device_features(
       .descriptorBindingPartiallyBound = true,
       .descriptorBindingVariableDescriptorCount = true,
       .runtimeDescriptorArray = true,
-      .samplerFilterMinmax = supported_extensions->EXT_sampler_filter_minmax ||
-                             instance->drirc.misc.fake_minmax,
+      .samplerFilterMinmax = supported_extensions->EXT_sampler_filter_minmax,
       .scalarBlockLayout = true,
       .imagelessFramebuffer = true,
       .uniformBufferStandardLayout = true,
@@ -1011,8 +1007,8 @@ hk_get_device_features(
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderBufferFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .shaderBufferFloat64Atomics = false,
-      .shaderBufferFloat64AtomicAdd = false,
+      .shaderBufferFloat64Atomics = supported_extensions->EXT_shader_atomic_float,
+      .shaderBufferFloat64AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       /* 64-bit float shared atomics reuse the shaderSharedInt64Atomics
@@ -1047,7 +1043,7 @@ hk_get_device_features(
          supported_extensions->EXT_shader_atomic_float2 &&
          agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderBufferFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .shaderBufferFloat64AtomicMinMax = false,
+      .shaderBufferFloat64AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat16Atomics =
          supported_extensions->EXT_shader_atomic_float2 &&
          agx_chip_has_shader_atomic_float16(dev->chip),
@@ -1066,9 +1062,16 @@ hk_get_device_features(
          supported_extensions->EXT_shader_atomic_float2 && sparse &&
          agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
-      /* VK_EXT_shader_image_atomic_int64 */
-      .shaderImageInt64Atomics = false,
-      .sparseImageInt64Atomics = false,
+      /* VK_EXT_shader_image_atomic_int64.
+       * Unbound sparse image tiles are backed by writable scratch pages
+       * (hk_bind_scratch()) and 64-bit image atomics lower uniformly across
+       * AGX2 and AGX3 through libagx_image_texel_address +
+       * agx_nir_lower_global_atomic64() striped 32-bit spinlocks with no
+       * chip-specific hardware atomic dependency, so sparseImageInt64Atomics
+       * follows sparse support across all admitted chips. */
+      .shaderImageInt64Atomics = supported_extensions->EXT_shader_image_atomic_int64,
+      .sparseImageInt64Atomics =
+         supported_extensions->EXT_shader_image_atomic_int64 && sparse,
 
       /* VK_EXT_shader_module_identifier */
       .shaderModuleIdentifier = true,
@@ -1740,11 +1743,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetUpdateAfterBindSampledImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindStorageImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindInputAttachments = HK_MAX_DESCRIPTORS,
-      .filterMinmaxSingleComponentFormats =
-         agx_chip_sampler_generation(dev->chip) == AGX_SAMPLER_GENERATION_GEN5 ||
-         instance->drirc.misc.fake_minmax,
-      .filterMinmaxImageComponentMapping =
-         agx_chip_sampler_generation(dev->chip) == AGX_SAMPLER_GENERATION_GEN5,
+      .filterMinmaxSingleComponentFormats = true,
+      .filterMinmaxImageComponentMapping = true,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .framebufferIntegerColorSampleCounts = sample_counts,
 
@@ -2317,6 +2317,57 @@ hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
 #endif
 }
 
+static bool
+hk_minmax_emulation_key(struct hk_physical_device *pdev, cache_key key)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!pdev->vk.disk_cache)
+      return false;
+   static const char tag[] = "hk minmax emulation";
+   const char *process = util_get_process_name();
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   if (process)
+      _mesa_blake3_update(&ctx, process, strlen(process));
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   return true;
+#else
+   return false;
+#endif
+}
+
+void
+hk_minmax_emulation_recall(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (agx_chip_sampler_generation(pdev->dev.chip) ==
+       AGX_SAMPLER_GENERATION_GEN5)
+      return;
+   cache_key key;
+   size_t size;
+   if (!hk_minmax_emulation_key(pdev, key))
+      return;
+   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+   if (seen)
+      p_atomic_set(&pdev->minmax_emulation, 1);
+   free(seen);
+#endif
+}
+
+void
+hk_minmax_emulation_remember(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   cache_key key;
+   if (hk_minmax_emulation_key(pdev, key))
+      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+#endif
+}
+
 /* Like border emulation above: a Gen4-sampler program that creates its first
  * non-zero mipLodBias sampler after compiling pipelines switches to biased
  * twins and recalls the flag on the next run so pipelines compile biased
@@ -2402,6 +2453,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
       hk_border_emulation_recall(pdev);
       hk_min_lod_emulation_recall(pdev);
       hk_sparse_bda_residency_recall(pdev);
+      hk_minmax_emulation_recall(pdev);
       hk_lod_bias_emulation_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
@@ -2734,9 +2786,6 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
 
-   /* Gen5 adds native component-wise minimum/maximum sampler reduction. */
-   supported_extensions.EXT_sampler_filter_minmax =
-      agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5;
 
    struct vk_features supported_features;
    /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */

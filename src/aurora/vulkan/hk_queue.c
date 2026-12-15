@@ -16051,6 +16051,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
+                p_atomic_read(&pdev->minmax_emulation) ||
                 p_atomic_read(&pdev->min_lod_emulation_mask) ||
                 p_atomic_read(&pdev->lod_bias_emulation))) {
       VkResult twin_res = hk_submit_patch_lazy_twin_sites(

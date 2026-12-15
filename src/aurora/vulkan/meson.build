@@ -151,6 +151,8 @@ hk_files = files(
   'hk_sampler.h',
   'hk_shader.c',
   'hk_nir_lower_image_view_min_lod.c',
+  'hk_nir_lower_sampler_minmax.c',
+  'hk_nir_lower_sampler_minmax.h',
   'hk_shader.h',
   'hk_sync.c',
   'hk_sync.h',
@@ -1184,8 +1186,8 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
-  test('hk_fake_minmax', executable('hk_fake_minmax_test',
-    files('tests/test-hk-fake-minmax.c'),
+  test('hk_sampler_minmax', executable('hk_sampler_minmax_test',
+    files('tests/test-hk-sampler-minmax.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1439,6 +1441,13 @@ if with_tests
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
+  test('hk_image_atomic_int64', executable('hk_image_atomic_int64_test',
+    files('tests/test-hk-image-atomic-int64.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
   test('hk_agx3_uniform_blend', executable('hk_agx3_uniform_blend_test',

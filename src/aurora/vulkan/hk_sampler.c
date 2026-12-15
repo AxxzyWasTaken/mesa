@@ -12,7 +12,9 @@
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_image.h"
+#include "hk_descriptor_set.h"
 #include "hk_native_sampler.h"
+#include "hk_nir_lower_sampler_minmax.h"
 #include "hk_physical_device.h"
 
 #include "vk_format.h"
@@ -224,15 +226,13 @@ pack_sampler(struct hk_physical_device *pdev,
        !info->anisotropyEnable && !info->compareEnable)
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
-   /* With fake_minmax, approximate unsupported MIN/MAX with ordinary
-    * filtering. Unlike point sampling, this can change the result.
-    */
+   /* On Gen4/Gen4_HAL200, MIN/MAX reduction is emulated in NIR via
+    * hk_nir_lower_sampler_minmax(); pack the hardware sampler word with
+    * weighted average while preserving Gen5 native hardware reduction. */
    if ((point_state.reduction_mode == HK_SAMPLER_REDUCTION_MINIMUM ||
         point_state.reduction_mode == HK_SAMPLER_REDUCTION_MAXIMUM) &&
-       hk_physical_device_instance(pdev)->drirc.misc.fake_minmax &&
-       !hk_sampler_reduction_supported(
-          agx_chip_sampler_generation(pdev->dev.chip),
-          point_state.reduction_mode))
+       !info->compareEnable &&
+       !hk_chip_has_native_sampler_minmax(pdev->dev.chip))
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
    return hk_pack_native_sampler(pdev->dev.chip, out, &point_state);
@@ -369,11 +369,33 @@ hk_CreateSampler(VkDevice device,
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
                            is_native_agx3;
    bool int_border_custom = pdev->scaled_sampling;
+   const bool is_minmax_reduction =
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN ||
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_MAX;
+   const bool is_point_sampler =
+      info->magFilter == VK_FILTER_NEAREST &&
+      info->minFilter == VK_FILTER_NEAREST &&
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info->anisotropyEnable && !info->compareEnable;
+   const bool needs_minmax_emu =
+      is_minmax_reduction && !is_point_sampler &&
+      !hk_chip_has_native_sampler_minmax(pdev->dev.chip);
+   if (needs_minmax_emu) {
+      sampler->minmax_flags =
+         reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN
+            ? HK_SAMPLER_REDUCTION_MODE_MIN
+            : HK_SAMPLER_REDUCTION_MODE_MAX;
+      if (!p_atomic_read(&pdev->minmax_emulation) &&
+          p_atomic_cmpxchg(&pdev->minmax_emulation, 0, 1) == 0)
+         hk_minmax_emulation_remember(pdev);
+   }
+
    bool deferred_rgba4_border = false;
    if (is_native_agx3 && agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
-       !capture && !replay && !sampler->vk.ycbcr_conversion) {
+       !capture && !replay && !sampler->vk.ycbcr_conversion &&
+       !needs_minmax_emu) {
       p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
       if (!p_atomic_read(&pdev->has_rgba4_image) &&
           !p_atomic_read(&pdev->border_emulation)) {
@@ -424,11 +446,39 @@ hk_CreateSampler(VkDevice device,
       warned_custom_border = true;
    }
 
+   const bool is_agx2_desc =
+      hk_descriptor_generation_is_agx2(
+         agx_chip_descriptor_generation(pdev->dev.chip));
+   VkSamplerCreateInfo minmax_point_info = *info;
+   if (needs_minmax_emu) {
+      minmax_point_info.magFilter = VK_FILTER_NEAREST;
+      minmax_point_info.minFilter = VK_FILTER_NEAREST;
+      minmax_point_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      minmax_point_info.anisotropyEnable = VK_FALSE;
+      minmax_point_info.maxAnisotropy = 1.0f;
+      minmax_point_info.minLod = 0.0f;
+      minmax_point_info.maxLod = VK_LOD_CLAMP_NONE;
+      minmax_point_info.mipLodBias = 0.0f;
+   }
+   const VkSamplerCreateInfo *hw_info =
+      (needs_minmax_emu && is_agx2_desc) ? &minmax_point_info : info;
+
    struct hk_native_sampler_descriptor samp;
-   if (!pack_sampler(pdev, info, true, workaround_rgba4, int_border_custom,
+   if (needs_minmax_emu && is_agx2_desc) {
+      if (!pack_sampler(pdev, info, true, workaround_rgba4, int_border_custom,
+                        reduction_mode, &samp)) {
+         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         return hk_sampler_pack_error(dev, info, reduction_mode,
+                                      "minmax original state");
+      }
+      memcpy(&sampler->minmax_orig_word, samp.opaque,
+             sizeof(sampler->minmax_orig_word));
+   }
+
+   if (!pack_sampler(pdev, hw_info, true, workaround_rgba4, int_border_custom,
                      reduction_mode, &samp)) {
       hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-      return hk_sampler_pack_error(dev, info, reduction_mode, "base plane");
+      return hk_sampler_pack_error(dev, hw_info, reduction_mode, "base plane");
    }
 
    /* Gen4 has no bias field, so shaders fetch it from the descriptor set.
@@ -502,10 +552,10 @@ hk_CreateSampler(VkDevice device,
        * later.
        */
       const bool border_rgba4 = workaround_rgba4 || deferred_rgba4_border;
-      if (!pack_sampler(pdev, info, false, border_rgba4, int_border_custom,
+      if (!pack_sampler(pdev, hw_info, false, border_rgba4, int_border_custom,
                         reduction_mode, &samp)) {
          hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-         return hk_sampler_pack_error(dev, info, reduction_mode,
+         return hk_sampler_pack_error(dev, hw_info, reduction_mode,
                                       "custom border clamp-to-0 plane");
       }
       result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
@@ -563,8 +613,27 @@ hk_CreateSampler(VkDevice device,
       sampler->border_is_int = vk_border_color_is_int(info->borderColor);
    }
 
-   if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
-       info->mipLodBias != 0.0f) {
+   if (needs_minmax_emu && !is_agx2_desc) {
+      /* On Gen9 (G15/G16/G17P), planes[plane].hw holds the original sampler
+       * state in the 32-byte sampler heap, while planes[plane].unbiased holds
+       * the point-tap companion sampler used by hk_nir_lower_sampler_minmax(). */
+      for (unsigned plane = 0; plane < sampler->plane_count; ++plane) {
+         if (!pack_sampler(pdev, &minmax_point_info, plane == 0,
+                           workaround_rgba4, int_border_custom,
+                           reduction_mode, &samp)) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            return hk_sampler_pack_error(dev, &minmax_point_info, reduction_mode,
+                                         "minmax point-tap plane");
+         }
+         result = hk_sampler_add(dev, replay, capture, plane, true, &samp,
+                                 &sampler->planes[plane].unbiased);
+         if (result != VK_SUCCESS) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            return result;
+         }
+      }
+   } else if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+              info->mipLodBias != 0.0f) {
       VkSamplerCreateInfo unbiased_info = *info;
       unbiased_info.mipLodBias = 0.0f;
 

@@ -1364,13 +1364,13 @@ agx_chip_qualified_agx2(enum agx_chip chip)
 
 /*
  * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
- * runs agx_nir_lower_shared_atomic64() on every chip; it is hardware-qualified
- * on both AGX3 paths (native AGX3, M5, and G18G) and G13G/G13X/G14G.
+ * runs agx_nir_lower_shared_atomic64() on every admitted Apple Silicon chip
+ * (AGX2 and AGX3).
  */
 static inline bool
 agx_chip_has_shared_int64_atomics(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether hardware/firmware orders command start stamps after a command's
@@ -2106,12 +2106,11 @@ agx_chip_has_line_stipple(enum agx_chip chip)
 /* Whether Borealis exposes 64-bit float shared-memory atomics
  * (shaderSharedFloat64Atomics, shaderSharedFloat64AtomicAdd, and
  * shaderSharedFloat64AtomicMinMax), lowered through 64-bit shared CAS loops
- * around software FP64 math. Qualified on native AGX3 (G15/G16/G17P), M5
- * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
+ * around software FP64 math across all admitted Apple Silicon chips. */
 static inline bool
 agx_chip_has_shared_float64_atomics(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes Vulkan 1.1 storageInputOutput16 (16-bit shader

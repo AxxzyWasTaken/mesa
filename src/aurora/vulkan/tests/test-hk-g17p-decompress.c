@@ -445,15 +445,15 @@ main(void)
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       };
-      assert(hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_ci));
+      assert(hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_ci, 0));
 
       VkImageCreateInfo vol_storage = vol_ci;
       vol_storage.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_storage));
+      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_storage, 0));
 
       VkImageCreateInfo vol_mip = vol_ci;
       vol_mip.mipLevels = 2;
-      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_mip));
+      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_mip, 0));
 
       struct ail_layout vol = {
          .policy = ail_layout_policy_for_descriptor_generation(

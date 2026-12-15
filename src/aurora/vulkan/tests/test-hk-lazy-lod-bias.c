@@ -937,6 +937,80 @@ test_gen4_per_vertex_gs_twin(enum agx_chip chip)
    destroy_fake_device(instance, pdev, dev);
 }
 
+static void
+test_gen4_lod_bias_and_minmax_interplay(enum agx_chip chip)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   glsl_type_singleton_init_or_ref();
+
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   p_atomic_set(&pdev->minmax_emulation, 0);
+
+   /* Compile two identical fragment shaders before either trigger fires. */
+   struct hk_api_shader *s_a =
+      compile_fragment(dev, build_2d_sampled_fs(), layouts, 1);
+   struct hk_api_shader *s_b =
+      compile_fragment(dev, build_2d_sampled_fs(), layouts, 1);
+   CHECK(s_a->lod_bias_source != NULL && !s_a->lod_bias_emulating);
+   CHECK(s_a->minmax_source != NULL && !s_a->minmax_emulating);
+   CHECK(s_b->lod_bias_source != NULL && !s_b->lod_bias_emulating);
+   CHECK(s_b->minmax_source != NULL && !s_b->minmax_emulating);
+
+   /* Binary round-trip preserves both deferred sources in variant_flags5. */
+   struct hk_api_shader *s_rt = NULL;
+   CHECK(roundtrip_shader(dev, s_a, &s_rt) == VK_SUCCESS && s_rt != NULL);
+   CHECK(s_rt->lod_bias_source != NULL && !s_rt->lod_bias_emulating);
+   CHECK(s_rt->minmax_source != NULL && !s_rt->minmax_emulating);
+   destroy_shader(dev, s_rt);
+
+   /* Order 1: LOD-bias first, then minmax. */
+   p_atomic_set(&pdev->lod_bias_emulation, 1);
+   struct hk_api_shader *a_bias = hk_lod_bias_twin(dev, s_a);
+   CHECK(a_bias && a_bias != s_a);
+   CHECK(a_bias->lod_bias_emulating && a_bias->lod_bias_source == NULL);
+   CHECK(!a_bias->minmax_emulating && a_bias->minmax_source != NULL);
+
+   p_atomic_set(&pdev->minmax_emulation, 1);
+   struct hk_api_shader *a_both = hk_minmax_twin(dev, a_bias);
+   CHECK(a_both && a_both != a_bias);
+   CHECK(a_both->lod_bias_emulating && a_both->lod_bias_source == NULL);
+   CHECK(a_both->minmax_emulating && a_both->minmax_source == NULL);
+
+   /* Order 2: minmax first, then LOD-bias. */
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *b_mm = hk_minmax_twin(dev, s_b);
+   CHECK(b_mm && b_mm != s_b);
+   CHECK(b_mm->minmax_emulating && b_mm->minmax_source == NULL);
+   CHECK(!b_mm->lod_bias_emulating && b_mm->lod_bias_source != NULL);
+
+   p_atomic_set(&pdev->lod_bias_emulation, 1);
+   struct hk_api_shader *b_both = hk_lod_bias_twin(dev, b_mm);
+   CHECK(b_both && b_both != b_mm);
+   CHECK(b_both->minmax_emulating && b_both->minmax_source == NULL);
+   CHECK(b_both->lod_bias_emulating && b_both->lod_bias_source == NULL);
+
+   /* Binary round-trip preserves both emulating flags in variant_flags5. */
+   struct hk_api_shader *b_rt = NULL;
+   CHECK(roundtrip_shader(dev, b_both, &b_rt) == VK_SUCCESS && b_rt != NULL);
+   CHECK(b_rt->minmax_emulating && b_rt->minmax_source == NULL);
+   CHECK(b_rt->lod_bias_emulating && b_rt->lod_bias_source == NULL);
+   destroy_shader(dev, b_rt);
+
+   destroy_shader(dev, s_b);
+   destroy_shader(dev, s_a);
+   glsl_type_singleton_decref();
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
@@ -947,6 +1021,7 @@ main(void)
    test_gen4_chip(AGX_CHIP_G15C, "G15C");
    test_gen4_per_vertex_gs_twin(AGX_CHIP_G14G);
    test_gen4_per_vertex_gs_twin(AGX_CHIP_G15S);
+   test_gen4_lod_bias_and_minmax_interplay(AGX_CHIP_G15S);
 
    test_non_gen4_chip(AGX_CHIP_G16G);
    test_non_gen4_chip(AGX_CHIP_G17P);

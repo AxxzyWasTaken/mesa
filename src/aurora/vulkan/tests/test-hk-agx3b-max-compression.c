@@ -36,6 +36,8 @@ agx3b_env_init(struct agx3b_test_env *env, enum agx_chip chip)
    env->pdev = calloc(1, sizeof(*env->pdev));
    assert(env->pdev);
    env->pdev->dev.chip = chip;
+   if (agx_chip_native_g15(chip))
+      env->pdev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    env->pdev->vk.properties.maxImageDimension3D = 2048;
    env->pdev->vk.supported_features.sparseBinding = true;
    env->pdev->vk.properties.framebufferColorSampleCounts =
@@ -218,7 +220,7 @@ check_agx3b_chip_uniformity(void)
                   VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
 
       for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
-         assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &rt));
+         assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &rt, 0));
          assert(hk_g17p_storage_rt_compression_eligible(agx3b_chips[c], 0, &srt));
       }
    }
@@ -242,7 +244,7 @@ check_agx3b_chip_uniformity(void)
                   VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
 
       for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
-         assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &vol));
+         assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &vol, 0));
          assert(hk_g17p_storage_rt_compression_eligible(agx3b_chips[c], 0, &srt));
       }
    }
@@ -267,12 +269,27 @@ check_agx3b_chip_uniformity(void)
               VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
 
    for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
-      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &d16s8));
-      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &d16s8));
-      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &d16s8_ms));
-      assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &d16s8_ms));
-      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &s8));
-      assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &s8));
+      const uint64_t feat = agx_chip_native_g15(agx3b_chips[c])
+                               ? DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH
+                               : 0;
+      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &d16s8, feat));
+      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &d16s8, feat));
+      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &d16s8_ms,
+                                            feat));
+      assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &d16s8_ms,
+                                             feat));
+      assert(hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &s8, feat));
+      assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &s8, feat));
+
+      if (agx_chip_native_g15(agx3b_chips[c])) {
+         assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &d16s8,
+                                                0));
+         assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 1, &d16s8,
+                                                0));
+         assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &d16s8_ms,
+                                                0));
+         assert(!hk_hal200_compression_eligible(agx3b_chips[c], 0, 0, &s8, 0));
+      }
    }
 }
 
@@ -552,7 +569,7 @@ check_agx3b_end_to_end(enum agx_chip chip)
       VkImageCreateInfo sparse =
          make_ci(VK_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, color_rt);
       sparse.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
-      assert(!hk_hal200_compression_eligible(chip, 0, 0, &sparse));
+      assert(!hk_hal200_compression_eligible(chip, 0, 0, &sparse, 0));
       assert(!hk_g17p_storage_rt_compression_eligible(chip, 0, &sparse));
       sparse.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
       assert(!hk_g17p_shared_compression_eligible(chip, 0, &sparse));

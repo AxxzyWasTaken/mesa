@@ -47,6 +47,18 @@ hk_as_vtx_format_supported(const struct hk_physical_device *pdev,
    }
 }
 
+static inline bool
+hk_format_is_r64_int(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R64_UINT || format == PIPE_FORMAT_R64_SINT;
+}
+
+static inline enum pipe_format
+hk_hw_texel_format(enum pipe_format format)
+{
+   return hk_format_is_r64_int(format) ? PIPE_FORMAT_R32G32_UINT : format;
+}
+
 static bool
 hk_texel_buffer_format_supported(enum pipe_format format)
 {
@@ -88,8 +100,8 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    if (hk_texel_buffer_format_supported(p_format)) {
-
-      features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+      if (!hk_format_is_r64_int(p_format))
+         features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
 
       /* RGB32 specially supported for uniform texel buffers only. */
       if (util_is_power_of_two_nonzero(util_format_get_blocksize(p_format))) {
@@ -100,6 +112,7 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
       }
 
       if (p_format == PIPE_FORMAT_R32_UINT || p_format == PIPE_FORMAT_R32_SINT ||
+          hk_format_is_r64_int(p_format) ||
           (p_format == PIPE_FORMAT_R32_FLOAT &&
            pdev->vk.supported_features.shaderImageFloat32Atomics))
          features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
@@ -147,10 +160,11 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
 
    VK_FROM_HANDLE(hk_buffer, buffer, pCreateInfo->buffer);
-   const enum pipe_format format =
+   const enum pipe_format raw_format =
       hk_format_to_pipe_format(pCreateInfo->format);
-   if (!hk_texel_buffer_format_supported(format))
+   if (!hk_texel_buffer_format_supported(raw_format))
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   const enum pipe_format format = hk_hw_texel_format(raw_format);
 
    const struct util_format_description *desc = util_format_description(format);
    const unsigned blocksize_B = util_format_get_blocksize(format);
@@ -537,7 +551,8 @@ hk_texel_windows_init(struct hk_device *dev)
              VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT)))
          continue;
 
-      const enum pipe_format format = hk_format_to_pipe_format(vk_format);
+      const enum pipe_format raw_format = hk_format_to_pipe_format(vk_format);
+      const enum pipe_format format = hk_hw_texel_format(raw_format);
       if (format == PIPE_FORMAT_NONE || w->format_first[format] != UINT32_MAX)
          continue;
 
@@ -754,8 +769,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
          ? hk_format_to_pipe_format(info->format)
          : PIPE_FORMAT_NONE;
    const enum pipe_format format =
-      hk_texel_buffer_format_supported(raw_format) ? raw_format
-                                                   : PIPE_FORMAT_NONE;
+      hk_texel_buffer_format_supported(raw_format) &&
+      (storage || !hk_format_is_r64_int(raw_format))
+         ? hk_hw_texel_format(raw_format)
+         : PIPE_FORMAT_NONE;
 
    /* AGX2 embeds its 24-byte texture and PBE descriptors directly in the
     * descriptor record with inline buffer_size_sw and buffer_offset_sw, so it

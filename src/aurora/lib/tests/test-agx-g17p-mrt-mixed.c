@@ -3188,6 +3188,7 @@ test_g18g_layered_msaa_mrt_bg(void)
 
    for (unsigned si = 0; si < ARRAY_SIZE(sample_counts); ++si) {
       const unsigned samples = sample_counts[si];
+      dev.params.features = 0;
       for (unsigned s = 0; s < ARRAY_SIZE(sets); ++s) {
          struct agx_tilebuffer_layout tib =
             agx_build_tilebuffer_layout_resident(sets[s], 4, samples, true,
@@ -3259,6 +3260,24 @@ test_g18g_layered_msaa_mrt_bg(void)
             48,
          },
       };
+      /* The older 32 KiB allocator can keep all four targets resident,
+       * even though its kernel rejects the 32-byte layered sample. */
+      struct agx_tilebuffer_layout old_wide =
+         agx_build_tilebuffer_layout_resident(wide_sets[0].fmts,
+                                              wide_sets[0].count, samples,
+                                              true, 32, 32768, 2048, 0);
+      CHECK(old_wide.layered && !agx_tilebuffer_spills(&old_wide) &&
+            old_wide.sample_size_B == 32);
+      struct agx_bg_eot_key old_bg = {
+         .tib = old_wide,
+         .mixed_mrt = true,
+      };
+      for (unsigned rt = 0; rt < wide_sets[0].count; ++rt)
+         old_bg.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part old_part = {0};
+      CHECK(!agx_compile_background_shader(&dev, &old_bg, &old_part));
+      free(old_part.binary);
+
       for (unsigned w = 0; w < ARRAY_SIZE(wide_sets); ++w) {
          struct agx_tilebuffer_layout wtib =
             agx_build_tilebuffer_layout_resident(wide_sets[w].fmts,
@@ -3290,7 +3309,14 @@ test_g18g_layered_msaa_mrt_bg(void)
             const bool expect_txf = mode != 1;
             if (mode != 0)
                bg.reserved_preamble = (expect_txf ? 8 : 4) + 8 * wide_sets[w].count;
+            struct agx_bg_eot_key unsupported = bg;
+            struct agx_shader_part refused = {0};
+            dev.params.features = 0;
+            CHECK(!agx_compile_background_shader(&dev, &unsupported, &refused));
+            free(refused.binary);
+
             struct agx_shader_part part = {0};
+            dev.params.features = DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
             CHECK(agx_compile_background_shader(&dev, &bg, &part));
             CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
                   !part.info.has_preamble &&
