@@ -20783,6 +20783,32 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT),
                };
 
+               /* Static vertex input compiles before vb.addr/vb.range are
+                * known: gate coalescing on non-robust vertex inputs, disabled
+                * legacyVertexAttributes, and a spec-guaranteed 4-byte-aligned
+                * binding (any attribute on that binding with a 4-byte-aligned
+                * offset and >=4-byte fetch element alignment). */
+               uint32_t binding_align4_mask = 0;
+               if (agx_rs.level == AGX_ROBUSTNESS_DISABLED &&
+                   !dev->vk.enabled_features.legacyVertexAttributes) {
+                  for (unsigned a = 0; a < AGX_MAX_ATTRIBS; ++a) {
+                     const struct agx_velem_key *k = &key->vs.attribs[a];
+                     if (!k->format || !k->has_binding || !k->has_offset ||
+                         (k->offset & 3u) != 0)
+                        continue;
+                     const enum pipe_format ifmt =
+                        agx_vbo_internal_format(k->format);
+                     if (ifmt != PIPE_FORMAT_NONE &&
+                         util_format_get_blocksize(ifmt) >= 4)
+                        binding_align4_mask |= BITFIELD_BIT(k->binding);
+                  }
+               }
+               for (unsigned s = 0; s < AGX_MAX_ATTRIBS; ++s) {
+                  if (!attribs[s].has_binding ||
+                      !(binding_align4_mask & BITFIELD_BIT(attribs[s].binding)))
+                     attribs[s].has_offset = false;
+               }
+
                if (hk_chip_raw_vbo_fetch(dev->dev.chip))
                   agx_nir_lower_vbo_raw(clone, attribs, agx_rs,
                                         !key->vs.static_strides);

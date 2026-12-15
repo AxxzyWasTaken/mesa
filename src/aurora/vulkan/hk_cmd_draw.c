@@ -17265,6 +17265,10 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
          .stride = binding.stride,
          .divisor = binding.divisor,
          .instanced = binding.input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
+         .binding = attr.binding,
+         .has_binding = attr.binding < 32,
+         .offset = attr.offset,
+         .has_offset = attr.offset <= UINT16_MAX,
       };
    }
 }
@@ -17391,6 +17395,36 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
                                                    sw_vs->info.vs.attribs_read))
             key->prolog.attribs[slot].unaligned = true;
+      }
+
+      /* Coalescing reads 32-bit-aligned chunks across adjacent attributes in
+       * one binding: require non-robust vertex inputs (matching Vulkan OOB
+       * rules without runtime per-attribute clamp equality), disabled
+       * legacyVertexAttributes (so dynamic VB rebinds cannot drop 4-byte
+       * alignment without invalidating the fast-link key), and a binding
+       * guaranteed 4-byte aligned by Vulkan format alignment rules. */
+      uint32_t binding_align4_mask = 0;
+      if (key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
+          !dev->vk.enabled_features.legacyVertexAttributes) {
+         u_foreach_bit(a, vi->attributes_valid) {
+            const struct vk_vertex_attribute_state attr = vi->attributes[a];
+            if (attr.binding >= 32 || (attr.offset & 3u) != 0)
+               continue;
+            const enum pipe_format pfmt = hk_format_to_pipe_format(attr.format);
+            const enum pipe_format ifmt = agx_vbo_internal_format(pfmt);
+            if (ifmt != PIPE_FORMAT_NONE &&
+                util_format_get_blocksize(ifmt) >= 4)
+               binding_align4_mask |= BITFIELD_BIT(attr.binding);
+         }
+      }
+      u_foreach_bit(a, vi->attributes_valid) {
+         if (!(sw_vs->info.vs.attribs_read & BITFIELD64_BIT(a)))
+            continue;
+         unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
+                                         BITFIELD64_MASK(a));
+         const unsigned b = vi->attributes[a].binding;
+         if (b >= 32 || !(binding_align4_mask & BITFIELD_BIT(b)))
+            key->prolog.attribs[slot].has_offset = false;
       }
    }
 }
