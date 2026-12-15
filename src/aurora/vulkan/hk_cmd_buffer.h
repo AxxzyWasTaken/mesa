@@ -401,7 +401,7 @@ struct hk_root_descriptor_table {
     * (hk_mesh_info::spill_B): the command buffer's slot pool. */
    struct agx_mesh_spill_root mesh_spill;
 
-   /* Device-private 16 KiB (4096 32-bit slots) spinlock table for 64-bit
+   /* Device-private 256 KiB (65536 32-bit slots) spinlock table for 64-bit
     * global atomics and 32 KiB overflow 64-bit shared atomics. */
    uint64_t shared_atomic64_locks;
 

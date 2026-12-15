@@ -195,12 +195,14 @@ TEST(GlobalAtomic64, AllInt64AtomicOpsLowerCleanly)
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 1u);
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 32), 1u);
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_root_agx), 1u);
-      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 32), 2u);
+      /* 1 TTAS lock-word load + 2x32-bit payload loads. */
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 32), 3u);
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_global, 32), 2u);
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_is_helper_invocation), 0u);
+      /* 1 acquire fence + 1 backoff fence (+ 1 load-before-store fence for xchg). */
       EXPECT_EQ(count_device_fences(b.shader, NIR_MEMORY_ACQUIRE |
                                                  NIR_MEMORY_MAKE_VISIBLE),
-                op == nir_atomic_op_xchg ? 2u : 1u);
+                op == nir_atomic_op_xchg ? 3u : 2u);
       EXPECT_EQ(count_device_fences(b.shader, NIR_MEMORY_RELEASE |
                                                  NIR_MEMORY_MAKE_AVAILABLE),
                 1u);
@@ -236,8 +238,8 @@ TEST(GlobalAtomic64, AtomicLoadAndStoreLowerWhilePlainAccessesStay)
    /* Two spinlocks (one for atomic load, one for atomic store). */
    EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 2u);
    EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 32), 2u);
-   /* Two 32-bit loads for atomic load, two 32-bit stores for atomic store. */
-   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 32), 2u);
+   /* Two TTAS lock-word loads + two 32-bit loads for atomic load. */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 32), 4u);
    EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_global, 32), 2u);
    /* Plain 64-bit load + 2 root lock-table 64-bit loads = 3; plain 64-bit store = 1. */
    EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 64), 3u);
@@ -376,7 +378,7 @@ TEST(GlobalAtomic64, XchgOrdersLoadBeforeStore)
    ASSERT_TRUE(agx_nir_lower_global_atomic64(b.shader, kLockRootOffset));
    nir_validate_shader(b.shader, "after xchg lowering");
 
-   unsigned phase = 0; /* 0: wait for 2 loads, 1: wait for barrier, 2: wait for 2 stores */
+   unsigned phase = 0; /* 0: cmpxchg, 1: 2 loads, 2: barrier, 3: 2 stores */
    unsigned loads = 0, stores = 0;
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
@@ -384,22 +386,26 @@ TEST(GlobalAtomic64, XchgOrdersLoadBeforeStore)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (phase == 0 && intr->intrinsic == nir_intrinsic_load_global &&
-                intr->def.bit_size == 32) {
+            if (phase == 0 &&
+                intr->intrinsic == nir_intrinsic_global_atomic_swap) {
+               phase = 1;
+            } else if (phase == 1 &&
+                       intr->intrinsic == nir_intrinsic_load_global &&
+                       intr->def.bit_size == 32) {
                if (++loads == 2)
-                  phase = 1;
-            } else if (phase == 1 && intr->intrinsic == nir_intrinsic_barrier) {
-               phase = 2;
-            } else if (phase == 2 &&
+                  phase = 2;
+            } else if (phase == 2 && intr->intrinsic == nir_intrinsic_barrier) {
+               phase = 3;
+            } else if (phase == 3 &&
                        intr->intrinsic == nir_intrinsic_store_global &&
                        nir_src_bit_size(intr->src[0]) == 32) {
                if (++stores == 2)
-                  phase = 3;
+                  phase = 4;
             }
          }
       }
    }
-   EXPECT_EQ(phase, 3u);
+   EXPECT_EQ(phase, 4u);
    ralloc_free(b.shader);
 }
 

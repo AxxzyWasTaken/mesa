@@ -13,17 +13,18 @@
  * VK_KHR_shader_atomic_int64 (shaderBufferInt64Atomics) and 64-bit float
  * buffer atomics (lowered via 64-bit global cmpxchg loops), lower 64-bit
  * integer global atomics and 64-bit ACCESS_ATOMIC global loads/stores to a
- * striped 32-bit spinlock array in device memory (4096 dwords = 16 KiB =
- * AIL_PAGESIZE), whose GPU virtual address is published through the root
- * descriptor table.
+ * striped 32-bit spinlock array in device memory (65536 dwords = 256 KiB),
+ * whose GPU virtual address is published through the root descriptor table.
  *
- * SIMT deadlock freedom: each active lane loops until its 32-bit cmpxchg
- * acquires its lock slot (0 -> 1).  The device acquire fence, 2x32-bit
- * coherent/volatile critical section, device release fence, atomic xchg
- * unlock (1 -> 0), and loop break all execute inside the acquired branch of
- * the same iteration, so lanes in the same subgroup targeting the same lock
- * slot simply retry on the next iteration after the winner unlocks and breaks
- * out.
+ * SIMT deadlock freedom & starvation avoidance: each active lane performs a
+ * test-and-test-and-set (coherent load == 0 before issuing cmpxchg 0 -> 1).
+ * The device acquire fence, 2x32-bit coherent/volatile critical section,
+ * device release fence, and atomic xchg unlock (1 -> 0) complete within the
+ * acquired branch, setting a per-lane completion flag.  Winning lanes break
+ * out via a shallow top-level loop exit before any backoff runs, while
+ * contending lanes execute bounded exponential device-fence backoff (1..8)
+ * before retrying so spinning subgroups yield the core scheduler and never
+ * saturate the L2 atomic unit or starve the lock holder.
  *
  * Fragment shaders guard the entire spinlock with !nir_is_helper_invocation()
  * so helper and demoted lanes never spin on or mutate memory (returning 0).
@@ -130,66 +131,112 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
       ACCESS_COHERENT | ACCESS_VOLATILE | extra_access;
 
    nir_def *lock_addr = build_lock_va(b, addr, lock_table_root_offset);
-   nir_def *old_val = NULL;
+
+   nir_variable *done_var =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "atomic64_done");
+   nir_store_var(b, done_var, nir_imm_false(b), 1);
+
+   nir_variable *backoff_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_backoff");
+   nir_store_var(b, backoff_var, nir_imm_int(b, 1), 1);
+
+   nir_variable *result_var = NULL;
+   if (!store) {
+      result_var = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
+                                             "atomic64_old");
+      nir_store_var(b, result_var, nir_imm_int64(b, 0), 1);
+   }
 
    nir_loop *loop = nir_push_loop(b);
    {
-      nir_def *prev = nir_global_atomic_swap(
-         b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1),
-         .atomic_op = nir_atomic_op_cmpxchg, .access = lock_access);
+      /* Test-and-test-and-set: read the lock word with a coherent load before
+       * issuing a write-intent cmpxchg so spinning subgroups do not saturate
+       * the L2 atomic unit while another subgroup holds the lock. */
+      nir_def *cur = load_word(b, lock_addr, extra_access);
+      nir_if *maybe_free = nir_push_if(b, nir_ieq_imm(b, cur, 0));
+      {
+         nir_def *prev = nir_global_atomic_swap(
+            b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1),
+            .atomic_op = nir_atomic_op_cmpxchg, .access = lock_access);
 
-      nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
+         nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
+         {
+            emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+
+            nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
+
+            if (store) {
+               store_value(b, intr->src[0].ssa, addr, addr_hi, extra_access);
+            } else {
+               nir_def *lo = load_word(b, addr, extra_access);
+               nir_def *hi = load_word(b, addr_hi, extra_access);
+               nir_def *old_val = nir_pack_64_2x32_split(b, lo, hi);
+               nir_store_var(b, result_var, old_val, 1);
+
+               if (swap) {
+                  nir_def *cmp = intr->src[1].ssa;
+                  nir_def *rep = intr->src[2].ssa;
+                  nir_if *match = nir_push_if(b, nir_ieq(b, old_val, cmp));
+                  {
+                     store_value(b, rep, addr, addr_hi, extra_access);
+                  }
+                  nir_pop_if(b, match);
+               } else if (rmw) {
+                  const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+                  nir_def *rhs = intr->src[1].ssa;
+                  nir_def *next;
+                  if (aop == nir_atomic_op_xchg) {
+                     /* xchg has no data dependency from old_val to rhs, so
+                      * retire the 2x32-bit loads before issuing stores to the
+                      * same VA. */
+                     emit_device_fence(b, NIR_MEMORY_ACQUIRE |
+                                          NIR_MEMORY_MAKE_VISIBLE);
+                     next = rhs;
+                  } else {
+                     next = nir_build_alu2(b, nir_atomic_op_to_alu(aop),
+                                           old_val, rhs);
+                  }
+                  store_value(b, next, addr, addr_hi, extra_access);
+               }
+            }
+
+            emit_device_fence(b, NIR_MEMORY_RELEASE |
+                                 NIR_MEMORY_MAKE_AVAILABLE);
+
+            nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
+                              .atomic_op = nir_atomic_op_xchg,
+                              .access = lock_access);
+
+            nir_store_var(b, done_var, nir_imm_true(b), 1);
+         }
+         nir_pop_if(b, acquired);
+      }
+      nir_pop_if(b, maybe_free);
+
+      /* Shallow top-level break: lanes that completed exit immediately without
+       * paying any backoff; contending lanes yield before retrying. */
+      nir_break_if(b, nir_load_var(b, done_var));
+
+      nir_def *delay = nir_load_var(b, backoff_var);
+      nir_variable *cnt_var =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_cnt");
+      nir_store_var(b, cnt_var, delay, 1);
+      nir_loop *backoff_loop = nir_push_loop(b);
       {
          emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
-
-         nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
-
-         if (store) {
-            store_value(b, intr->src[0].ssa, addr, addr_hi, extra_access);
-         } else {
-            nir_def *lo = load_word(b, addr, extra_access);
-            nir_def *hi = load_word(b, addr_hi, extra_access);
-            old_val = nir_pack_64_2x32_split(b, lo, hi);
-
-            if (swap) {
-               nir_def *cmp = intr->src[1].ssa;
-               nir_def *rep = intr->src[2].ssa;
-               nir_if *match = nir_push_if(b, nir_ieq(b, old_val, cmp));
-               {
-                  store_value(b, rep, addr, addr_hi, extra_access);
-               }
-               nir_pop_if(b, match);
-            } else if (rmw) {
-               const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
-               nir_def *rhs = intr->src[1].ssa;
-               nir_def *next;
-               if (aop == nir_atomic_op_xchg) {
-                  /* xchg has no data dependency from old_val to rhs, so retire
-                   * the 2x32-bit loads before issuing stores to the same VA. */
-                  emit_device_fence(b, NIR_MEMORY_ACQUIRE |
-                                       NIR_MEMORY_MAKE_VISIBLE);
-                  next = rhs;
-               } else {
-                  next = nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
-                                        rhs);
-               }
-               store_value(b, next, addr, addr_hi, extra_access);
-            }
-         }
-
-         emit_device_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE);
-
-         nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
-                           .atomic_op = nir_atomic_op_xchg,
-                           .access = lock_access);
-
-         nir_jump(b, nir_jump_break);
+         nir_def *rem = nir_iadd_imm(b, nir_load_var(b, cnt_var), -1);
+         nir_store_var(b, cnt_var, rem, 1);
+         nir_break_if(b, nir_ieq_imm(b, rem, 0));
       }
-      nir_pop_if(b, acquired);
+      nir_pop_loop(b, backoff_loop);
+
+      nir_store_var(b, backoff_var,
+                    nir_umin(b, nir_ishl_imm(b, delay, 1), nir_imm_int(b, 8)),
+                    1);
    }
    nir_pop_loop(b, loop);
 
-   return old_val;
+   return store ? NULL : nir_load_var(b, result_var);
 }
 
 static void
@@ -274,5 +321,6 @@ agx_nir_lower_global_atomic64(nir_shader *shader,
       nir_progress(true, impl, nir_metadata_none);
    }
 
+   nir_lower_vars_to_ssa(shader);
    return true;
 }

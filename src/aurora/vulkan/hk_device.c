@@ -1361,18 +1361,25 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        dev->vk.enabled_features.shaderSharedFloat64Atomics ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicAdd ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicMinMax) {
-      static_assert(AIL_PAGESIZE >= AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t),
-                    "Atomic64 spinlock page must fit AGX_GLOBAL_ATOMIC64_LOCKS dwords");
+      const size_t lock_table_size =
+         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t);
+      static_assert(
+         (AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t)) % AIL_PAGESIZE == 0,
+         "Atomic64 spinlock table must be a whole number of pages");
+      static_assert(
+         AGX_GLOBAL_ATOMIC64_LOCKS >= 1024u,
+         "Atomic64 spinlock table must fit 1024-slot shared overflow locks");
       dev->shared_atomic64_locks =
-         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+         agx_bo_create(&dev->dev, lock_table_size, 0, 0,
                        "Atomic64 spinlocks");
       if (!dev->shared_atomic64_locks ||
           !agx_bo_map(dev->shared_atomic64_locks)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto fail_dev;
       }
-      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
-      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, lock_table_size);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0,
+                                 lock_table_size)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
