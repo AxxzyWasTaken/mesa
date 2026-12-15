@@ -127,10 +127,54 @@ static const struct debug_named_value agx_debug_options[] = {
 };
 /* clang-format on */
 
-void
-agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
+#define AGX_BO_MAX_UNBIND_OPS 3
+#define AGX_BO_FREE_BATCH_OPS 128
+
+static uint32_t
+agx_bo_collect_unbind_ops(struct agx_device *dev, const struct agx_bo *bo,
+                          struct drm_asahi_gem_bind_op *ops)
 {
-   const uint64_t handle = bo->handle;
+   uint32_t count = 0;
+
+   if (bo->va) {
+      const uint64_t rw_range = bo->va->guard_bound ? bo->va->size_B : bo->size;
+      if (rw_range > 0) {
+         ops[count++] = (struct drm_asahi_gem_bind_op){
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = rw_range,
+            .addr = bo->va->addr,
+         };
+      }
+
+      if (bo->ro_shadow_bound || bo->va->ro_guard_bound) {
+         const uint64_t ro_range =
+            bo->va->ro_guard_bound ? bo->va->size_B : bo->size;
+         if (ro_range > 0) {
+            ops[count++] = (struct drm_asahi_gem_bind_op){
+               .flags = DRM_ASAHI_BIND_UNBIND,
+               .range = ro_range,
+               .addr = agx_rw_addr_to_ro(dev, bo->va->addr),
+            };
+         }
+      }
+   }
+
+   if (bo->g17p_vdm_alias && bo->size > 0) {
+      ops[count++] = (struct drm_asahi_gem_bind_op){
+         .flags = DRM_ASAHI_BIND_UNBIND,
+         .range = bo->size,
+         .addr = bo->g17p_vdm_alias,
+      };
+   }
+
+   return count;
+}
+
+static void
+agx_bo_finish_free(struct agx_device *dev, struct agx_bo *bo,
+                   bool recycle_va, bool recycle_alias)
+{
+   const uint32_t handle = bo->handle;
 
    agx_bo_trace(dev, "D handle=%u va=%#" PRIx64 " size=%#zx label=%s",
                 bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size,
@@ -140,53 +184,23 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    if (bo->_map && !(bo->flags & AGX_BO_HOST_PTR))
       dev->ops.bo_munmap(dev, bo);
 
-   if (bo->g17p_vdm_alias) {
-      /* Batches retain the BO until completion. Keep the compact alias mapped
-       * while the idle BO is cached, but never recycle its VA over an old
-       * mapping if an unbind fails (for example, a quarantined VM). */
-      int ret = agx_bo_bind(dev, NULL, bo->g17p_vdm_alias, bo->size, 0,
-                            DRM_ASAHI_BIND_UNBIND);
-      if (!ret) {
-         simple_mtx_lock(&dev->vma_lock);
-         util_vma_heap_free(&dev->g17p_vdm_alias_heap, bo->g17p_vdm_alias,
-                            bo->size);
-         simple_mtx_unlock(&dev->vma_lock);
-      }
+   if (bo->g17p_vdm_alias && recycle_alias) {
+      simple_mtx_lock(&dev->vma_lock);
+      util_vma_heap_free(&dev->g17p_vdm_alias_heap, bo->g17p_vdm_alias,
+                         bo->size);
+      simple_mtx_unlock(&dev->vma_lock);
    }
 
-   /* Free the VA. No need to unmap the BO or unbind the VA, as the kernel will
-    * take care of that when we close it.
-    *
-    * Under virtio the host closes the GEM handle, and with it the mapping,
-    * only when it gets to the resource unref. Another thread can recycle the
-    * VA before that, and the host then refuses the new BO's bind: its blob is
-    * never created and every later map of it fails with EINVAL. Unbind first;
-    * vdrm_bo_create() flushes this ahead of any blob that reuses the VA. Keep
-    * (leak) the VA if the unbind cannot be queued.
-    */
-   bool free_va = true;
-   if (dev->is_virtio && bo->va) {
-      const bool has_ro = bo->ro_shadow_bound || bo->va->ro_guard_bound;
-      struct drm_asahi_gem_bind_op ops[2] = {
-         {
-            .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bo->va->guard_bound ? bo->va->size_B : bo->size,
-            .addr = bo->va->addr,
-         },
-         {
-            .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bo->va->ro_guard_bound ? bo->va->size_B : bo->size,
-            .addr = has_ro ? agx_rw_addr_to_ro(dev, bo->va->addr) : 0,
-         },
-      };
-      free_va = !dev->ops.bo_bind(dev, ops, has_ro ? 2 : 1);
-      if (free_va) {
-         bo->va->guard_bound = false;
-         bo->va->ro_guard_bound = false;
+   if (bo->va) {
+      if (recycle_va) {
+         agx_va_free(dev, bo->va, false);
+      } else {
+         /* Quarantine the GPU VA in its VMA heap so a still-mapped range is
+          * never recycled, while still releasing the host bookkeeping struct
+          * (matching agx_va_free()'s quarantine contract). */
+         free(bo->va);
       }
    }
-   if (free_va)
-      agx_va_free(dev, bo->va, false);
 
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
@@ -203,6 +217,139 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    __sync_synchronize();
 
    dev->ops.bo_free(dev, handle);
+}
+
+void
+agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
+{
+   bool recycle_va = true;
+   bool recycle_alias = false;
+
+   /* Free the VA. On stock drm/asahi, closing the GEM handle unbinds the BO
+    * automatically (only the separate compact G17P alias and any shared
+    * zero-guard pages need explicit unbinds).
+    *
+    * Under virtio the host closes the GEM handle, and with it the mapping,
+    * only when it gets to the resource unref. Another thread can recycle the
+    * VA before that, and the host then refuses the new BO's bind: its blob is
+    * never created and every later map of it fails with EINVAL. Unbind first;
+    * vdrm_bo_create() flushes this ahead of any blob that reuses the VA.
+    *
+    * Under drm/aurora (dev->aurora_v2), GEM_CLOSE intentionally retains the BO
+    * reference in the GPU VM mapping tree until an explicit VM_BIND(UNMAP) or
+    * VM_DESTROY. Unbind main VA (plus any zero guard), optional RO shadow
+    * (plus any RO zero guard), and optional compact G17P VDM alias in one
+    * VM_BIND batch before closing the handle. Quarantine any VA/alias whose
+    * unbind fails so a still-mapped range is never recycled.
+    */
+   if ((dev->is_virtio || dev->aurora_v2) && dev->ops.bo_bind) {
+      struct drm_asahi_gem_bind_op ops[AGX_BO_MAX_UNBIND_OPS];
+      const uint32_t op_count = agx_bo_collect_unbind_ops(dev, bo, ops);
+      if (op_count > 0) {
+         const bool ok = !dev->ops.bo_bind(dev, ops, op_count);
+         recycle_va = ok;
+         recycle_alias = ok;
+         if (ok && bo->va) {
+            bo->va->guard_bound = false;
+            bo->va->ro_guard_bound = false;
+         }
+      }
+   } else if (bo->g17p_vdm_alias && dev->ops.bo_bind) {
+      /* Batches retain the BO until completion. Keep the compact alias mapped
+       * while the idle BO is cached, but never recycle its VA over an old
+       * mapping if an unbind fails (for example, a quarantined VM). */
+      int ret = agx_bo_bind(dev, NULL, bo->g17p_vdm_alias, bo->size, 0,
+                            DRM_ASAHI_BIND_UNBIND);
+      recycle_alias = (ret == 0);
+   }
+
+   agx_bo_finish_free(dev, bo, recycle_va, recycle_alias);
+}
+
+void
+agx_bo_free_list(struct agx_device *dev, struct list_head *list)
+{
+   if (list_is_empty(list))
+      return;
+
+   /* Single BO, stock drm/asahi (where GEM_CLOSE unbinds the BO), or tests
+    * without a bo_bind callback: delegate directly to agx_bo_free(). */
+   if (list_is_singular(list) ||
+       (!dev->is_virtio && !dev->aurora_v2) || !dev->ops.bo_bind) {
+      list_for_each_entry_safe(struct agx_bo, entry, list, bucket_link) {
+         list_del(&entry->bucket_link);
+         agx_bo_free(dev, entry);
+      }
+      return;
+   }
+
+   /* Batch explicit VM unbinds across chunks of BOs using a stack-allocated op
+    * buffer so evicting N BOs issues one VM_BIND ioctl + one TLB invalidation
+    * per chunk instead of N. */
+   struct drm_asahi_gem_bind_op ops[AGX_BO_FREE_BATCH_OPS];
+   struct agx_bo *chunk[AGX_BO_FREE_BATCH_OPS];
+   bool vm_failed = false;
+
+   while (!list_is_empty(list)) {
+      uint32_t op_count = 0;
+      uint32_t bo_count = 0;
+
+      while (!list_is_empty(list) && bo_count < ARRAY_SIZE(chunk)) {
+         struct agx_bo *bo =
+            list_first_entry(list, struct agx_bo, bucket_link);
+         struct drm_asahi_gem_bind_op bo_ops[AGX_BO_MAX_UNBIND_OPS];
+         const uint32_t n = agx_bo_collect_unbind_ops(dev, bo, bo_ops);
+         if (op_count + n > ARRAY_SIZE(ops))
+            break;
+         list_del(&bo->bucket_link);
+         chunk[bo_count++] = bo;
+         if (n) {
+            memcpy(&ops[op_count], bo_ops, n * sizeof(bo_ops[0]));
+            op_count += n;
+         }
+      }
+
+      if (op_count == 0) {
+         for (uint32_t i = 0; i < bo_count; i++)
+            agx_bo_finish_free(dev, chunk[i], true, false);
+         continue;
+      }
+
+      if (vm_failed) {
+         for (uint32_t i = 0; i < bo_count; i++)
+            agx_bo_finish_free(dev, chunk[i], false, false);
+         continue;
+      }
+
+      if (dev->ops.bo_bind(dev, ops, op_count) == 0) {
+         for (uint32_t i = 0; i < bo_count; i++) {
+            struct agx_bo *bo = chunk[i];
+            if (bo->va) {
+               bo->va->guard_bound = false;
+               bo->va->ro_guard_bound = false;
+            }
+            agx_bo_finish_free(dev, bo, true, true);
+         }
+         continue;
+      }
+
+      /* If the drm/aurora VM is already failed, every subsequent unbind on it
+       * is guaranteed to fail too; quarantine all VAs and aliases in this
+       * chunk (and any remaining chunks) without N redundant doomed ioctls. */
+      int32_t vm_err = 0;
+      if (dev->aurora_v2 && agx_aurora_v2_vm_failed(dev, &vm_err) &&
+          vm_err != 0) {
+         vm_failed = true;
+         for (uint32_t i = 0; i < bo_count; i++)
+            agx_bo_finish_free(dev, chunk[i], false, false);
+         continue;
+      }
+
+      /* Transient or per-BO failure: fall back to per-BO unbind so only the
+       * BO(s) whose unbind actually failed have their VA/alias quarantined. */
+      for (uint32_t i = 0; i < bo_count; i++)
+         agx_bo_free(dev, chunk[i]);
+   }
 }
 
 /*
