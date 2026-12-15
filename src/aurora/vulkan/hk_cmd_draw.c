@@ -10653,6 +10653,18 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* A Gen4-sampler shader compiled without software LOD-bias lowering is
+    * replaced by its biased twin once the device creates a non-zero
+    * mipLodBias sampler. */
+   if (shader && unlikely(shader->lod_bias_source) &&
+       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
+      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* A shader with un-emulated image-view minLod candidate classes is replaced
     * by its emulating twin once the device creates a matching view with
     * minLod > base. */
@@ -10696,6 +10708,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.sparse_bda_free_stages |= BITFIELD_BIT(stage);
    else
       cmd->state.gfx.sparse_bda_free_stages &= ~BITFIELD_BIT(stage);
+
+   if (shader && shader->lod_bias_source)
+      cmd->state.gfx.lod_bias_free_stages |= BITFIELD_BIT(stage);
+   else
+      cmd->state.gfx.lod_bias_free_stages &= ~BITFIELD_BIT(stage);
 
    /* Any direct stage replacement (shader objects, meta restore, or an
     * internal passthrough GS) invalidates the common runtime's redundant
@@ -14772,7 +14789,7 @@ hk_cmd_late_lazy_fs_api(struct hk_cmd_buffer *cmd)
       return NULL;
    struct hk_api_shader *api = hk_bound_fs_obj(&cmd->state.gfx);
    if (api && api->late_desc_lazy_twin &&
-       (api->border_source || api->min_lod_source))
+       (api->border_source || api->min_lod_source || api->lod_bias_source))
       return api;
    return NULL;
 }
@@ -14786,7 +14803,7 @@ hk_cmd_late_lazy_vs_api(const struct hk_cmd_buffer *cmd)
       return NULL;
    struct hk_api_shader *api = gfx->shaders[MESA_SHADER_VERTEX];
    if (api && api->late_desc_lazy_twin &&
-       (api->border_source || api->min_lod_source))
+       (api->border_source || api->min_lod_source || api->lod_bias_source))
       return api;
    return NULL;
 }
@@ -14814,6 +14831,7 @@ hk_cmd_note_fs_lazy_twin_site(
       .cs = cs,
       .record = record,
       .needs_border = api->border_source != NULL,
+      .needs_lod_bias = api->lod_bias_source != NULL,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -17720,7 +17738,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       key->prolog.run_zs_tests = true;
       key->epilog.link.already_ran_zs = true;
    }
-   agx_fs_epilog_apply_device_policy(dev->dev.chip, &key->epilog);
+   agx_fs_epilog_apply_device_policy_dev(&dev->dev, &key->epilog);
 
    key->epilog.native_spills =
       agx_chip_agx3_path(dev->dev.chip) &&
@@ -18405,6 +18423,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .cs = cs,
       .record = record,
       .needs_border = api->border_source != NULL,
+      .needs_lod_bias = api->lod_bias_source != NULL,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -20894,7 +20913,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
    if (line_stipple && last && last->late_desc_lazy_twin &&
-       (last->border_source || last->min_lod_source)) {
+       (last->border_source || last->min_lod_source ||
+        last->lod_bias_source)) {
       struct hk_api_shader *promoted =
          hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
       if (promoted) {
@@ -21099,6 +21119,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (unlikely(gfx->sparse_bda_free_stages) &&
        p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
       u_foreach_bit(stage, gfx->sparse_bda_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (unlikely(gfx->lod_bias_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
+      u_foreach_bit(stage, gfx->lod_bias_free_stages)
          hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
    }
    if (unlikely(gfx->min_lod_free_stages) &&
@@ -22637,6 +22662,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->min_lod_free_stages = gfx->min_lod_free_stages;
    fast->min_lod_unemulated_mask = gfx->min_lod_unemulated_mask;
    fast->sparse_bda_free_stages = gfx->sparse_bda_free_stages;
+   fast->lod_bias_free_stages = gfx->lod_bias_free_stages;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
    fast->draw_state_offset = draw_state_offset;
@@ -23515,6 +23541,9 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
     * old shader and must take that path. */
    if (unlikely(fast->sparse_bda_free_stages &&
                 p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)))
+      return false;
+   if (unlikely(fast->lod_bias_free_stages &&
+                p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)))
       return false;
    if (unlikely(fast->min_lod_free_stages &&
                 (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &

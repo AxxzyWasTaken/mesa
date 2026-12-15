@@ -10,6 +10,7 @@
 
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_linker.h"
 #include "pool.h"
 
 #include <limits.h>
@@ -461,6 +462,26 @@ main(int argc, char **argv)
    device(&dev, AGX_CHIP_G14G, bit, DRM_ASAHI_GPU_HAL_LEGACY);
    CHECK(!agx_dev_native_compute_preamble(&dev) &&
          !agx_dev_native_graphics_preamble(&dev) && !agx_dev_g15_spill_launch(&dev));
+
+   /* Device-aware epilog policy disables blend_dst_first once G15 advertises
+    * native graphics preambles (27.2 firmware), matching G16G and G17P. */
+   struct agx_fs_epilog_key ekey;
+   memset(&ekey, 0, sizeof(ekey));
+   device(&dev, AGX_CHIP_G15S, 0, DRM_ASAHI_GPU_HAL_LEGACY);
+   agx_fs_epilog_apply_device_policy_dev(&dev, &ekey);
+   CHECK(ekey.blend_dst_first);
+   memset(&ekey, 0, sizeof(ekey));
+   device(&dev, AGX_CHIP_G15S, bit, DRM_ASAHI_GPU_HAL_LEGACY);
+   agx_fs_epilog_apply_device_policy_dev(&dev, &ekey);
+   CHECK(!ekey.blend_dst_first);
+   memset(&ekey, 0, sizeof(ekey));
+   device(&dev, AGX_CHIP_G16G, 0, DRM_ASAHI_GPU_HAL_200);
+   agx_fs_epilog_apply_device_policy_dev(&dev, &ekey);
+   CHECK(!ekey.blend_dst_first);
+   memset(&ekey, 0, sizeof(ekey));
+   device(&dev, AGX_CHIP_G14G, 0, DRM_ASAHI_GPU_HAL_LEGACY);
+   agx_fs_epilog_apply_device_policy_dev(&dev, &ekey);
+   CHECK(!ekey.blend_dst_first);
 
    /* Packers accept a constant program on every native AGX3B chip. */
    CHECK(agx_chip_supports_cprog(AGX_CHIP_G15G) &&

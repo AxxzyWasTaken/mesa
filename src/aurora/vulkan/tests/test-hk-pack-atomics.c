@@ -124,12 +124,23 @@ main(void)
       q0.kick.watched = false;
    }
 
-   /* G16G serializes all compute commands of a VM on one firmware queue, so a
-    * second VkQueue does not block packed atomics there. */
-   dev->dev.chip = AGX_CHIP_G16G;
-   init_queue(dev, &q1, 1, UINT32_MAX);
-   CHECK(hk_pack_atomics_allowed(dev, &q0));
-   vk_queue_finish(&q1.vk);
+   /* Classic native AGX3B (G15G/G15S/G15C and G16G) serializes all compute
+    * commands of a VM on one firmware queue, so a second VkQueue does not
+    * block packed atomics unless DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL is
+    * advertised. */
+   const enum agx_chip classic_agx3b[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(classic_agx3b); ++i) {
+      dev->dev.chip = classic_agx3b[i];
+      dev->dev.params.features = 0;
+      init_queue(dev, &q1, 1, UINT32_MAX);
+      CHECK(hk_pack_atomics_allowed(dev, &q0));
+      dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
+      CHECK(!hk_pack_atomics_allowed(dev, &q0));
+      dev->dev.params.features = 0;
+      vk_queue_finish(&q1.vk);
+   }
 
    vk_queue_finish(&q0.vk);
    vk_device_queue_list_finish(&dev->vk);

@@ -1146,6 +1146,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    u_rwlock_init(&dev->host_alias.patch_lock);
    dev->disable_late_desc_lazy_twins =
       !debug_get_bool_option("HK_LATE_DESC_LAZY_TWINS", true);
+   dev->disable_lazy_lod_bias =
+      debug_get_bool_option("HK_NO_LAZY_LOD_BIAS", false);
    simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
    hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */

@@ -16874,15 +16874,14 @@ static int64_t agx3_ordered_load_address(const agx_instr *I);
  * adjacent run of non-coherent loads with identical operation and base; SSA
  * keeps their consumers attached to the correct result and no serialization
  * is introduced. */
-/* Native AGX3 chips without a constant program (G15G/S/C, G16G; see
- * agx_chip_native_preamble()): after scheduling, move
- * float arithmetic computed only from uniforms ahead of the first
- * pixel-ordering wait of its block, so it executes outside the ordered colour
- * transaction instead of between WAIT_PIX and the tile store. Only fadd, fmul,
- * ffma and mov_imm move, and only when every source is a uniform, an
- * immediate, or the result of another such instruction. Moved instructions
- * keep their relative order and their exact operations, modifiers and
- * operands, so results are bit-identical.
+/* Native AGX3B fragment shaders compiled without a constant program
+ * (ctx->key->no_preamble): after scheduling, move float arithmetic computed
+ * only from uniforms ahead of the first pixel-ordering wait of its block, so
+ * it executes outside the ordered colour transaction instead of between
+ * WAIT_PIX and the tile store. Only fadd, fmul, ffma and mov_imm move, and
+ * only when every source is a uniform, an immediate, or the result of another
+ * such instruction. Moved instructions keep their relative order and their
+ * exact operations, modifiers and operands, so results are bit-identical.
  *
  * A moved instruction reads its uniforms earlier than scheduled, so it must not
  * cross a write to the uniform file. The scan of a block stops at the first
@@ -16902,10 +16901,10 @@ agx_writes_uniform(const agx_instr *I)
 bool
 agx3_hoist_pixel_independent(agx_context *ctx)
 {
-   /* A chip with a constant program takes the uniform-only work there. The
-    * hoist has been run on G16G hardware only. */
+   /* A shader with a constant program takes the uniform-only work there; run
+    * the post-schedule hoist only when this compile has no preamble. */
    const enum agx_chip chip = ctx->key->dev.chip;
-   if (!agx_chip_native_agx3(chip) || agx_chip_native_preamble(chip) ||
+   if (!agx_chip_native_agx3(chip) || !ctx->key->no_preamble ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
       return false;
 
