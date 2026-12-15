@@ -78,13 +78,16 @@ main(void)
    assert(!agx_chip_native_agx3(AGX_CHIP_G15D));
    assert(!agx_chip_driver_supported(AGX_CHIP_G15D));
 
-   /* T6030 and T6031 are each admitted with their own identity only. */
+   /* T6030, T6031, and T6034 are each admitted with their own identity only. */
    struct drm_asahi_params_global g15s = g15_params('S', 0x6030, 2);
    struct drm_asahi_params_global g15c = g15_params('C', 0x6031, 4);
+   struct drm_asahi_params_global g15c_bin = g15_params('C', 0x6034, 4);
    assert(agx_chip_from_params(&g15s) == AGX_CHIP_G15S);
    assert(agx_chip_from_params(&g15c) == AGX_CHIP_G15C);
+   assert(agx_chip_from_params(&g15c_bin) == AGX_CHIP_G15C);
    assert(agx_params_driver_supported(&g15s));
    assert(agx_params_driver_supported(&g15c));
+   assert(agx_params_driver_supported(&g15c_bin));
 
    /* A binned part reports fewer cores in its masks and is still admitted. */
    struct drm_asahi_params_global binned = g15c;
@@ -126,8 +129,10 @@ main(void)
                            DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    g15s.features = native;
    g15c.features = native;
+   g15c_bin.features = native;
    assert(agx_params_native_kernel_abi_supported(&g15s));
    assert(agx_params_native_kernel_abi_supported(&g15c));
+   assert(agx_params_native_kernel_abi_supported(&g15c_bin));
    /* Extra advertised capabilities do not change this packet contract. */
    for (unsigned bit = 3; bit <= 16; ++bit) {
       bad = g15c;
