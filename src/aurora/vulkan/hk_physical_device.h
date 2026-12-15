@@ -150,6 +150,14 @@ struct hk_physical_device {
     * dispatched/drawn (hk_sparse_bda_twin); the shader cache key carries it. */
    uint32_t sparse_bda_residency;
 
+   /* Set once a device of this GPU creates a non-point MIN/MAX sampler on a
+    * Gen4/Gen4_HAL200 chip without native hardware sampler reduction
+    * (hk_CreateSampler). Shaders compiled before then leave minmax lowering
+    * out and switch to emulating twins when bound or drawn/dispatched
+    * (hk_minmax_twin). Gen5 chips (M5/M6) keep native hardware minmax and
+    * never set this flag. */
+   uint32_t minmax_emulation;
+
    /* Set once a device of this GPU with Gen4 samplers creates a sampler with
     * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
     * leave software LOD-bias lowering out and switch to a biased twin when
@@ -204,6 +212,8 @@ bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
+void hk_minmax_emulation_recall(struct hk_physical_device *pdev);
+void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 

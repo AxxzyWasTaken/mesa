@@ -59,8 +59,13 @@ struct hk_sampled_image_descriptor_sw {
     * For kind 3, bit 2 selects 16 rather than 8 bits, and bits 3..6 mark
     * swizzled output channels to rescale (constant zero/one stay unchanged).
     * Bit 7 selects packed 10:10:10:2; bits 8..11 mark its swizzled 2-bit
-    * channels. */
+    * channels. Bits 12..13 carry the emulated sampler reduction mode for
+    * Gen4/Gen4_HAL200 (0 = weighted average, 1 = min, 2 = max). */
    uint16_t scaled_conversion;
+#define HK_SAMPLER_REDUCTION_MODE_SHIFT 12
+#define HK_SAMPLER_REDUCTION_MODE_MASK  (3u << HK_SAMPLER_REDUCTION_MODE_SHIFT)
+#define HK_SAMPLER_REDUCTION_MODE_MIN   (1u << HK_SAMPLER_REDUCTION_MODE_SHIFT)
+#define HK_SAMPLER_REDUCTION_MODE_MAX   (2u << HK_SAMPLER_REDUCTION_MODE_SHIFT)
    /* TODO: This should probably be a heap! */
    uint32_t border[4];
    /* Native G17P global texture index; the descriptor's size is unchanged. */

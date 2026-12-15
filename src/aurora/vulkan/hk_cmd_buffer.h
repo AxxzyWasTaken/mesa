@@ -1730,6 +1730,7 @@ struct hk_agx3_direct_draw_fast {
    uint64_t root;
    uint32_t sync_epoch;
    uint32_t border_free_stages;
+   uint32_t minmax_free_stages;
    uint32_t min_lod_free_stages;
    uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
@@ -1920,6 +1921,7 @@ struct hk_graphics_state {
    /* Stages bound to a shader compiled without custom-border emulation that
     * has an emulating twin to switch to once the device needs it. */
    uint32_t border_free_stages;
+   uint32_t minmax_free_stages;
 
    /* Stages bound to a shader with un-emulated image-view minLod candidate
     * classes that has an emulating twin to switch to once a matching view
@@ -4936,9 +4938,11 @@ struct hk_cmd_buffer {
    struct util_dynarray lazy_twin_sites;
    struct util_dynarray lazy_twin_bos;
    bool lazy_twin_needs_border;
+   bool lazy_twin_needs_minmax;
    bool lazy_twin_needs_lod_bias;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
+   uint32_t lazy_twin_patched_minmax;
    uint32_t lazy_twin_patched_lod_bias;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
@@ -5073,6 +5077,7 @@ struct hk_lazy_twin_site {
    void *record;
 
    bool needs_border;
+   bool needs_minmax;
    bool needs_lod_bias;
    uint32_t min_lod_unemulated_mask;
 

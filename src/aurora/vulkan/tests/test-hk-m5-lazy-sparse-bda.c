@@ -456,6 +456,53 @@ build_min_lod_texel_compute_shader(void)
    return b.shader;
 }
 
+static nir_shader *
+build_minmax_texel_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lazy sparse minmax texel");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *tb = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT),
+      "texel_buffer");
+   tb->data.descriptor_set = 1;
+   tb->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *u = nir_fmul_imm(&b, nir_u2f32(&b, tid), 0.125f);
+   nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *t = nir_tex_instr_create(b.shader, 4);
+   t->op = nir_texop_txl;
+   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->coord_components = 2;
+   t->dest_type = nir_type_float32;
+   t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, u, u));
+   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   t->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+   t->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+   nir_def_init(&t->instr, &t->def, 4, 32);
+   nir_builder_instr_insert(&b, &t->instr);
+   nir_def *samp = &t->def;
+   nir_def *buf_val =
+      nir_txf(&b, tid, .texture_deref = nir_build_deref_var(&b, tb));
+
+   store_global_result(&b, nir_iadd(&b, nir_f2u32(&b, nir_channel(&b, samp, 0)),
+                                    nir_channel(&b, buf_val, 0)));
+   return b.shader;
+}
+
 /* A one-binding gen-10 set layout of the given descriptor type. */
 static struct hk_descriptor_set_layout *
 create_single_binding_layout(struct hk_physical_device *pdev,
@@ -1246,8 +1293,22 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
          struct hk_api_shader *eager_s = compile_compute_with_layouts(
             dev, build_sampled_2d_compute_shader(), 1, late_layouts);
          CHECK(!eager_s->late_desc_lazy_twin);
-         CHECK(!eager_s->border_source && !eager_s->min_lod_source);
-         CHECK(instrs(eager_s) == instrs(both_fresh));
+         CHECK(!eager_s->border_source && !eager_s->minmax_source &&
+               !eager_s->min_lod_source);
+         if (agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN5) {
+            CHECK(instrs(eager_s) == instrs(both_fresh));
+         } else {
+            p_atomic_set(&pdev->border_emulation, 1);
+            p_atomic_set(&pdev->minmax_emulation, 1);
+            p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
+            struct hk_api_shader *all_fresh = compile_compute_with_layouts(
+               dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+            CHECK(instrs(eager_s) == instrs(all_fresh));
+            hk_api_shader_destroy(&dev->vk, &all_fresh->vk, &dev->vk.alloc);
+            p_atomic_set(&pdev->border_emulation, 0);
+            p_atomic_set(&pdev->minmax_emulation, 0);
+            p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+         }
          hk_api_shader_destroy(&dev->vk, &eager_s->vk, &dev->vk.alloc);
          dev->disable_late_desc_lazy_twins = false;
       } else if (late_cases[i].is_late) {
@@ -1730,6 +1791,73 @@ check_classic_lazy_sparse(enum agx_chip chip, bool soft_fault)
          upgraded_rev->sparse_bda_guarded);
    CHECK(instrs(upgraded_rev) == instrs(upgraded));
    hk_api_shader_destroy(&dev->vk, &lazy_rev->vk, &dev->vk.alloc);
+
+   /* 5b. minmax + sparse texel buffer composition on non-native-minmax chips:
+    * both upgrade orders (minmax->sparse and sparse->minmax) must preserve
+    * both MIN/MAX lowering and sparse residency guards. */
+   if (!agx_chip_g17_m5(chip) && chip != AGX_CHIP_G18G) {
+      struct hk_descriptor_set_layout *cs_layout = create_single_binding_layout(
+         pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+      struct vk_descriptor_set_layout *mm_layouts[2] = {&cs_layout->vk,
+                                                        &tb_layout->vk};
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 1);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *mm_both_fresh = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, mm_layouts);
+      CHECK(mm_both_fresh->minmax_emulating && mm_both_fresh->sparse_bda_guarded);
+
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *mm_lazy = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, mm_layouts);
+      CHECK(mm_lazy->minmax_source != NULL && mm_lazy->sparse_bda_source != NULL &&
+            !mm_lazy->minmax_emulating && !mm_lazy->sparse_bda_guarded);
+
+      /* Order A: minmax twin first, then sparse-BDA twin. */
+      p_atomic_set(&pdev->minmax_emulation, 1);
+      struct hk_api_shader *mm_only = hk_minmax_twin(dev, mm_lazy);
+      CHECK(mm_only && mm_only->minmax_emulating && !mm_only->sparse_bda_guarded &&
+            mm_only->sparse_bda_source != NULL &&
+            mm_only->sparse_bda_deferred_minmax);
+      CHECK(instrs(mm_only) < instrs(mm_both_fresh));
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *mm_upgraded = hk_sparse_bda_twin(dev, mm_only);
+      CHECK(mm_upgraded && mm_upgraded->minmax_emulating &&
+            mm_upgraded->sparse_bda_guarded && mm_upgraded->minmax_source == NULL);
+      CHECK(instrs(mm_upgraded) > instrs(mm_only));
+      CHECK(instrs(mm_upgraded) >= instrs(mm_both_fresh));
+
+      /* Order B: sparse-BDA twin first (with minmax=0), then minmax twin. */
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *mm_lazy_rev = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, mm_layouts);
+      CHECK(mm_lazy_rev->minmax_source != NULL &&
+            mm_lazy_rev->sparse_bda_source != NULL);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *mm_sparse_only = hk_sparse_bda_twin(dev, mm_lazy_rev);
+      CHECK(mm_sparse_only && mm_sparse_only->sparse_bda_guarded &&
+            !mm_sparse_only->minmax_emulating &&
+            mm_sparse_only->minmax_source != NULL);
+
+      p_atomic_set(&pdev->minmax_emulation, 1);
+      struct hk_api_shader *mm_upgraded_rev = hk_minmax_twin(dev, mm_sparse_only);
+      CHECK(mm_upgraded_rev && mm_upgraded_rev->minmax_emulating &&
+            mm_upgraded_rev->sparse_bda_guarded);
+      CHECK(instrs(mm_upgraded_rev) > instrs(mm_sparse_only));
+      CHECK(instrs(mm_upgraded_rev) >= instrs(mm_both_fresh));
+      CHECK(instrs(mm_upgraded_rev) == instrs(mm_upgraded));
+
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      hk_api_shader_destroy(&dev->vk, &mm_lazy_rev->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &mm_lazy->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &mm_both_fresh->vk, &dev->vk.alloc);
+      free(cs_layout);
+   }
 
    /* 6. Verify hk_reserve_sparse_scratch does not underflow on G16G. */
    CHECK(dev->sparse_scratch_B == 0);

@@ -584,6 +584,7 @@ write_sampled_image_view_desc_agx3_single(
                   native_sampler_indices, sampler->planes[0].hw->index),
                .clamp_0_sampler_index_or_negative = -1,
                .lod_bias_fp16 = sampler->lod_bias_fp16,
+               .scaled_conversion = sampler->minmax_flags,
             },
       };
       write_g17p_sampler_bias(&desc.sw, sampler, 0);
@@ -629,7 +630,9 @@ write_sampled_image_view_desc_agx3_single(
             .lod_bias_fp16 = sampler ? sampler->lod_bias_fp16 : 0,
             .min_lod_fp16 = view->sampled_min_lod_fp16,
             .min_lod_uint16 = view->sampled_min_lod_uint16,
-            .scaled_conversion = gen9 ? view->g17p_scaled_conversion : 0,
+            .scaled_conversion =
+               (gen9 ? view->g17p_scaled_conversion : 0) |
+               (sampler ? sampler->minmax_flags : 0),
             .sampled_heap_index = ia ? view->planes[0].input_heap_index
                                      : view->planes[0].sampled_heap_index,
          },
@@ -786,9 +789,12 @@ write_sampled_image_view_desc_general(
             if (generation == 9 || generation == 10)
                write_g17p_sampler_bias(&desc[plane].sw, sampler, sampler_plane);
             else
-               desc[plane].sw.sampler = sampler->planes[sampler_plane].hw->key;
+               desc[plane].sw.sampler =
+                  sampler->minmax_flags ? sampler->minmax_orig_word
+                                        : sampler->planes[sampler_plane].hw->key;
             desc[plane].sw.lod_bias_fp16 = sampler->lod_bias_fp16;
             desc[plane].sw.clamp_0_sampler_index_or_negative = -1;
+            desc[plane].sw.scaled_conversion |= sampler->minmax_flags;
          }
 
          if (hw_valid && sampler->has_border) {
