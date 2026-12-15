@@ -4,7 +4,6 @@
  */
 #pragma once
 #include "aurora/lib/agx_chip.h"
-#include "aurora/lib/agx_chip_caps.h"
 #include "hk_g17p_meta_copy_core.h"
 #include "drm-uapi/asahi_drm.h"
 #include "vulkan/vulkan_core.h"

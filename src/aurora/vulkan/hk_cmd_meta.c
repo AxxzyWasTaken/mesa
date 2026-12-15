@@ -5172,7 +5172,7 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 static bool
 hk_pbe_queued_buffer_copy(const struct hk_device *dev)
 {
-   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+   return agx_chip_pbe_queued_buffer_copy(dev->dev.chip) &&
           agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
 }
 

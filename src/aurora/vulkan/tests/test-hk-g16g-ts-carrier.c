@@ -176,7 +176,8 @@ test_chip_capability_matrix(void)
       const enum agx_chip chip = all_chips[i];
       const bool barrier_only =
          agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
-      const bool expect_launch = (chip == AGX_CHIP_G16G);
+      const bool expect_launch =
+         !barrier_only && agx_chip_native_agx3(chip);
       const bool expect_supported = barrier_only || expect_launch;
 
       CHECK(hk_ts_carrier_uses_launch(chip) == expect_launch);
@@ -215,12 +216,32 @@ test_chip_capability_matrix(void)
    CHECK(g16.ts_alias_pack_enabled);
    CHECK(hk_render_pack_overflow_stamps_ok(&g16));
 
-   /* G15S stays off even with host_qcopy_enabled == true. */
+   /* G15S also uses the launch-backed carrier and enables ts_alias_pack. */
    struct hk_device g15;
    init_test_dev(&g15, AGX_CHIP_G15S);
    CHECK(g15.host_qcopy_enabled);
-   CHECK(!g15.ts_alias_pack_enabled);
-   CHECK(!hk_render_pack_overflow_stamps_ok(&g15));
+   CHECK(g15.ts_alias_pack_enabled);
+   CHECK(hk_render_pack_overflow_stamps_ok(&g15));
+
+   struct agx_precompiled_shader g15_prog;
+   struct agx_bo g15_shader_bo;
+   install_fake_write_u32(&g15, &g15_prog, &g15_shader_bo);
+   struct hk_queue g15_q = {0};
+   bo_create_calls = 0;
+   bo_live_count = 0;
+   force_bo_oom = false;
+   force_bo_va = 0;
+   CHECK(hk_queue_ensure_ts_carrier(&g15, &g15_q) == VK_SUCCESS);
+   CHECK(g15_q.ts_carrier_bo != NULL);
+   CHECK(hk_ts_carrier_stream_len(AGX_CHIP_G15S) == 48u);
+   agx_bo_unreference(&g15.dev, g15_q.ts_carrier_bo);
+   CHECK(bo_live_count == 0);
+
+   /* G18G stays off (no barrier-only command record or native AGX3 launch). */
+   struct hk_device g18;
+   init_test_dev(&g18, AGX_CHIP_G18G);
+   CHECK(!g18.ts_alias_pack_enabled);
+   CHECK(!hk_render_pack_overflow_stamps_ok(&g18));
 }
 
 static void

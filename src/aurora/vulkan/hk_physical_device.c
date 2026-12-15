@@ -11,7 +11,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir_texture.h"
 #include "aurora/compiler/agx_debug.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
@@ -223,7 +223,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric =
-         agx_chip_has_cap(dev->chip, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) &&
+         agx_chip_has_fragment_shader_barycentric(dev->chip) &&
          debug_get_bool_option("AURORA_ENABLE_BARYCENTRIC", true),
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
@@ -437,7 +437,7 @@ hk_get_device_features(
    const struct vk_device_extension_table *supported_extensions,
    struct vk_features *features)
 {
-   const bool sparse = agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_BINDING);
+   const bool sparse = agx_chip_has_sparse_binding(dev->chip);
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -523,7 +523,7 @@ hk_get_device_features(
       /* The sparse binder and SSTT use the same slice layout for 3D images
        * as for 2D arrays (nonstandard, one-slice block shape). */
       .sparseResidencyImage3D =
-         agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_RESIDENCY_3D),
+         agx_chip_has_sparse_residency_3d(dev->chip),
       .variableMultisampleRate =
          agx_chip_has_variable_multisample_rate(dev->chip),
       .inheritedQueries = true,

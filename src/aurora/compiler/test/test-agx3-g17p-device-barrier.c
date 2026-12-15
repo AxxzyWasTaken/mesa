@@ -7,7 +7,7 @@
 #include "agx3_pack.h"
 #include "agx_compile.h"
 #include "aurora/isa/disasm.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "nir_builder.h"
 
 #include <stdio.h>

@@ -15,7 +15,7 @@
 #include "hk_m5_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_vdm_barrier_core.h"
 _Static_assert(sizeof(struct drm_asahi_cmd_render) == 320, "legacy render");
 _Static_assert(sizeof(struct drm_asahi_cmd_compute) == 128,

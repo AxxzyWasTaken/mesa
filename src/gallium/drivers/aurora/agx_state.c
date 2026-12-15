@@ -23,7 +23,7 @@
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx3_code_container_core.h"
 #include "aurora/lib/agx3_g17p_grid_helper_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_g17p_draw_state_upload.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx_m5_va.h"
@@ -3285,7 +3285,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
         * preambles on M5 as well). */
        .no_preamble = agx_chip_agx3_path(dev->chip),
       .g18_native_mixed = g18_native_mixed &&
-         agx_chip_has_cap(dev->chip, AGX_CAP_NATIVE_MIXED_EPILOG),
+         agx_chip_native_mixed_epilog(dev->chip),
    };
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -7625,7 +7625,7 @@ agx_update_fs(struct agx_batch *batch)
    /* Run 1139: the epilog builds the same index-order layout and stores
     * exactly what Apple's mixed-format fragments store. */
    link_key.epilog.fs.g18_native_mixed =
-      agx_chip_has_cap(dev->chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
+      agx_chip_native_mixed_epilog(dev->chip) &&
       agx_g18g_native_mixed_mask(&batch->tilebuffer_layout) != 0;
 
    memcpy(&link_key.epilog.fs.blend, &ctx->blend->key,

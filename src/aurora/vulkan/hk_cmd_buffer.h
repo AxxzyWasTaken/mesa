@@ -6107,7 +6107,7 @@ static void hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
 static inline bool
 hk_agx3_can_batch_indirect_compute(enum agx_chip chip)
 {
-   return agx_chip_has_cap(chip, AGX_CAP_CDM_BATCHED_INDIRECT);
+   return agx_chip_cdm_batched_indirect(chip);
 }
 
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);

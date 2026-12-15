@@ -31,7 +31,7 @@
 #include "aurora/compiler/agx_nir_m5_mesh.h"
 #include "aurora/compiler/agx3_mesh_core.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_nir_border_index.h"
 #include "util/u_debug.h"
 #include "util/u_atomic.h"
@@ -22916,9 +22916,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * At the API limit Position and the declared varyings can fill the entire
     * raster interface. In that case the independent fragment shader supplies
     * zero, leaving the packed layer/viewport and clip offsets consistent. */
-   const bool independent_layer =
-      agx_chip_agx3_path(dev->dev.chip) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_VARYING_OUTPUT_128);
+   const bool independent_layer = agx_chip_agx3_path(dev->dev.chip);
    bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
    bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {

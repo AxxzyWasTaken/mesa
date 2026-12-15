@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "compiler/glsl_types.h"
 #include "hk_nir_root_size.h"
 #include "nir_builder.h"
@@ -703,8 +703,8 @@ int main(int argc, char **argv)
       assert(!hk_split_workgroup_size_ex(wg32x3, g2d_odd, 80, out) &&
              out[0] == 32 && out[1] == 3 && out[2] == 1);
 
-      /* Single-die AGX3 (native AGX3B, single-die M5, and G18G) enable
-       * workgroup coalescing; AGX2 and multi-die G17D stay off. */
+      /* All AGX3 path chips enable workgroup coalescing; AGX2 and unadmitted
+       * chips stay off. */
       for (int chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          const enum agx_chip c = (enum agx_chip)chip;
          const bool expected_single = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
@@ -712,8 +712,7 @@ int main(int argc, char **argv)
                                       c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
                                       c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
          assert(agx_chip_is_agx3_single_die(c) == expected_single);
-         assert(hk_chip_coalesces_workgroups(c) ==
-                (expected_single || c == AGX_CHIP_G18G));
+         assert(hk_chip_coalesces_workgroups(c) == agx_chip_agx3_path(c));
       }
    }
 

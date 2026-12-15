@@ -14,7 +14,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bg_eot_key.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/libagx/compression_subtile.h"
 #include "aurora/vulkan/hk_g17p_compression.h"
