@@ -127,6 +127,16 @@ hk_texel_raw_mode(enum pipe_format format, uint32_t sparse)
    return AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
 }
 
+/* Whether a view of `elements` texels fits its descriptor: a raw view's count
+ * fills the 32-bit metadata word, any other view the 2D texture after its tail
+ * offset of `offset_el` texels. */
+static bool
+hk_texel_view_fits(uint64_t elements, bool raw, uint32_t offset_el)
+{
+   return elements <=
+          (raw ? UINT32_MAX : AGX_TEXTURE_BUFFER_MAX_SIZE - offset_el);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
@@ -223,8 +233,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       texture_buffer_offset_sw = tail_offset_el;
    }
 
-   if (!raw_kind &&
-       view->vk.elements > AGX_TEXTURE_BUFFER_MAX_SIZE - tail_offset_el) {
+   if (!hk_texel_view_fits(view->vk.elements, raw_kind != 0, tail_offset_el)) {
       vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
@@ -611,7 +620,7 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
       /* RGB32 reads 4-byte components; a raw view reads whole texels as
        * memory, up to what the 32-bit metadata element count holds. */
       if (address % (raw ? blocksize_B : 4) != 0 ||
-          elements > (raw ? UINT32_MAX : AGX_TEXTURE_BUFFER_MAX_SIZE)) {
+          !hk_texel_view_fits(elements, raw, 0)) {
          simple_mtx_unlock(&w->lock);
          return false;
       }
@@ -683,7 +692,7 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
    *base = address & ~UINT64_C(0xf);
    *offset_el = (address & 0xf) / blocksize_B;
    if ((address & 0xf) % blocksize_B ||
-       elements > AGX_TEXTURE_BUFFER_MAX_SIZE - *offset_el) {
+       !hk_texel_view_fits(elements, false, *offset_el)) {
       simple_mtx_unlock(&w->lock);
       return false;
    }

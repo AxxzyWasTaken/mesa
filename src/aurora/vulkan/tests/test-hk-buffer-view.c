@@ -542,6 +542,35 @@ check_agx3_g17p_unchanged(void)
       assert(meta_s.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
    }
 
+   /* G17P hk_CreateBufferView: a raw (long) view holds up to the 32-bit
+    * metadata element count; one texel more is rejected, not truncated. */
+   {
+      struct hk_buffer big;
+      init_buffer(&big, &f.dev, base_addr, (UINT64_C(1) << 32) + 16);
+      const VkDeviceSize ranges[] = {UINT32_MAX, UINT64_C(1) << 32};
+      for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
+         const VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&big),
+            .format = VK_FORMAT_R8_UINT,
+            .range = ranges[i],
+         };
+         VkBufferView bv_handle = VK_NULL_HANDLE;
+         const VkResult res = hk_CreateBufferView(hk_device_to_handle(&f.dev),
+                                                  &ci, NULL, &bv_handle);
+         if (ranges[i] > UINT32_MAX) {
+            assert(res == VK_ERROR_FORMAT_NOT_SUPPORTED);
+            continue;
+         }
+         assert(res == VK_SUCCESS);
+         VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
+         assert(view->buffer_metadata.elements == UINT32_MAX);
+         assert(view->buffer_metadata.rgb32 ==
+                AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8);
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), bv_handle, NULL);
+      }
+   }
+
    fixture_finish(&f);
 }
 
