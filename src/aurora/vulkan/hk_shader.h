@@ -818,6 +818,7 @@ struct hk_api_shader {
     * sparse_bda_source was captured before image-view minLod lowering, so a
     * later sparse_bda twin applies minLod lowering too. */
    bool sparse_bda_deferred_min_lod;
+   bool sparse_bda_deferred_minmax;
 
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary

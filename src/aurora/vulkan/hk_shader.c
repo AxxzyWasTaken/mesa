@@ -20163,8 +20163,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             !hk_chip_has_native_sampler_minmax(dev->dev.chip) &&
             hk_nir_has_minmax_candidates(nir);
          const bool dev_minmax =
-            lr_nir ? minmax_emulating
-                   : p_atomic_read(&pdev->minmax_emulation) != 0;
+            (lr_nir || (twin_of && twin_kind == HK_TWIN_SPARSE_BDA &&
+                        minmax_emulating))
+               ? minmax_emulating
+               : p_atomic_read(&pdev->minmax_emulation) != 0;
          const bool want_minmax = post_minmax_cand && !sparse_bda_nir && dev_minmax;
          minmax_emulating = want_minmax;
          if (post_minmax_cand && !want_minmax) {
@@ -21730,6 +21732,10 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       twin_kind == HK_TWIN_MIN_LOD ? target_min_lod_mask
       : twin_deferred_min_lod      ? 0u
                                    : obj->min_lod_emulated_mask;
+   const bool twin_deferred_minmax =
+      twin_kind == HK_TWIN_SPARSE_BDA &&
+      (obj->minmax_source != NULL || obj->sparse_bda_deferred_minmax ||
+       obj->minmax_emulating);
    const bool twin_minmax_emu =
       twin_kind == HK_TWIN_MINMAX || keep_minmax_emu;
    const bool twin_sparse_bda_lowered =
@@ -21744,7 +21750,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             twin_deferred_min_lod,
                                             twin_min_lod_cand,
-                                            twin_min_lod_emu, false,
+                                            twin_min_lod_emu,
+                                            twin_deferred_minmax,
                                             twin_minmax_emu, false,
                                             twin_sparse_bda_lowered, twin_kind,
                                             keep_border_emu, NULL, false,
@@ -21783,6 +21790,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    if (result == VK_SUCCESS && (is_emulation_twin || per_vertex_twin) &&
        twin_kind != HK_TWIN_MINMAX &&
        twin_kind != HK_TWIN_MIN_LOD &&
+       twin_kind != HK_TWIN_SPARSE_BDA &&
        !twin_minmax_emu && obj->minmax_source &&
        !shader->minmax_source) {
       shader->minmax_source = hk_border_source_clone(obj->minmax_source);
@@ -21799,9 +21807,13 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          hk_api_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          shader = NULL;
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      } else if (twin_kind == HK_TWIN_MIN_LOD ||
-                 obj->sparse_bda_deferred_min_lod) {
-         shader->sparse_bda_deferred_min_lod = true;
+      } else {
+         if (twin_kind == HK_TWIN_MIN_LOD ||
+             obj->sparse_bda_deferred_min_lod)
+            shader->sparse_bda_deferred_min_lod = true;
+         if (twin_kind == HK_TWIN_MINMAX ||
+             obj->sparse_bda_deferred_minmax || obj->minmax_source != NULL)
+            shader->sparse_bda_deferred_minmax = true;
       }
    }
    if (result == VK_SUCCESS && is_emulation_twin && obj->late_desc_lazy_twin &&
@@ -21898,6 +21910,8 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
       (obj->border_source != NULL ? (1u << 6) : 0u) |
       (effective_minmax ? (1u << 7) : 0u);
    /* hk_compile_twin() compiles for these as well, and keeps sw_vs_source. */
+   const uint8_t flags3 =
+      (obj->sparse_bda_deferred_minmax ? (1u << 0) : 0u);
    const uint8_t per_vertex_twin = obj->per_vertex_twin;
    const uint8_t has_sw_vs_source = obj->sw_vs_source != NULL;
    const uint64_t per_vertex_slots = hk_twin_per_vertex_slots(obj, src, NULL);
@@ -21912,6 +21926,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    _mesa_blake3_update(&ctx, &twin_kind_u8, sizeof(twin_kind_u8));
    _mesa_blake3_update(&ctx, &flags, sizeof(flags));
    _mesa_blake3_update(&ctx, &flags2, sizeof(flags2));
+   _mesa_blake3_update(&ctx, &flags3, sizeof(flags3));
    _mesa_blake3_update(&ctx, &effective_min_lod_mask,
                        sizeof(effective_min_lod_mask));
    _mesa_blake3_update(&ctx, &per_vertex_twin, sizeof(per_vertex_twin));
@@ -25486,6 +25501,8 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->min_lod_emulating = src_obj->min_lod_emulating;
    obj->late_desc_lazy_twin = src_obj->late_desc_lazy_twin;
    obj->sparse_bda_guarded = src_obj->sparse_bda_guarded;
+   obj->sparse_bda_deferred_min_lod = src_obj->sparse_bda_deferred_min_lod;
+   obj->sparse_bda_deferred_minmax = src_obj->sparse_bda_deferred_minmax;
    obj->clip_m1_1 = src_obj->clip_m1_1;
    obj->binary_cache_entry = entry;
 
