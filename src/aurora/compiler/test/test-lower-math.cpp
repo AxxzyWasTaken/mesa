@@ -6,6 +6,7 @@
 #include "nir_builder.h"
 
 extern "C" {
+#include "agx_compile.h"
 #include "agx_compiler.h"
 #include "agx_nir.h"
 }
@@ -389,4 +390,73 @@ TEST_F(LowerMathTest, DivFallbackKeepsFpMathCtrl)
    }
    EXPECT_EQ(total, 2u);
    EXPECT_EQ(marked, 2u);
+}
+
+/* The unrestricted pair shares the quadrant reduction and its four FMAs.
+ * Only the compensated cosine subtraction needs FMAs on the shorter path.
+ */
+static void
+check_first_quadrant(float factor, float cap, bool shortened, bool swap = false,
+                     bool sqrt_input = true, bool g18g = false, unsigned mode = 0)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "first quadrant");
+   b.shader->info.float_controls_execution_mode = mode;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *addr = nir_u2u64(&b, nir_imul_imm(&b, lane, 4));
+   nir_def *input = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *v = sqrt_input ? nir_fsqrt(&b, input) : input;
+   nir_def *k = nir_imm_float(&b, factor);
+   nir_def *limit = nir_imm_float(&b, cap);
+   nir_def *scaled = swap ? nir_fmul(&b, k, v) : nir_fmul(&b, v, k);
+   nir_def *x = swap ? nir_fmin(&b, limit, scaled) : nir_fmin(&b, scaled, limit);
+   nir_def *s = nir_fsin(&b, x), *c = nir_fcos(&b, x);
+   nir_store_global(&b, nir_vec2(&b, s, c), nir_imm_int64(&b, 0x1000),
+                    .align_mul = 4);
+   if (g18g)
+      agx_preprocess_nir_g18g(b.shader);
+   else
+      agx_preprocess_nir_m5(b.shader);
+
+   unsigned fmas = 0, sincs = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            auto *alu = nir_instr_as_alu(instr);
+            fmas += alu->op == nir_op_ffma;
+            sincs += alu->op == nir_op_fsinc_agx3;
+         }
+      }
+   }
+
+   EXPECT_EQ(sincs, 2u);
+   if (shortened)
+      EXPECT_EQ(fmas, 2u);
+   else
+      EXPECT_GE(fmas, 4u);
+   ralloc_free(b.shader);
+}
+
+TEST(LowerMath, FirstQuadrantCappedRoot)
+{
+   check_first_quadrant(2, 1.4f, true);
+   check_first_quadrant(2, 1.4f, true, true);
+   check_first_quadrant(2, 0x1.921fb4p+0f, true);
+   check_first_quadrant(2, 1.4f, true, false, true, false,
+                        FLOAT_CONTROLS_DENORM_PRESERVE_FP32);
+   check_first_quadrant(2, 1.4f, true, false, true, false,
+                        FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32);
+}
+
+TEST(LowerMath, FirstQuadrantFallback)
+{
+   /* Next float above pi/2, negative scale, unknown sign and AGX3D. */
+   check_first_quadrant(2, 0x1.921fb6p+0f, false);
+   check_first_quadrant(-2, 1.4f, false);
+   check_first_quadrant(2, 1.4f, false, false, false);
+   check_first_quadrant(2, 1.4f, false, false, true, true);
 }
