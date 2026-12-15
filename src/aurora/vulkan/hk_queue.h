@@ -293,6 +293,13 @@ struct hk_queue {
     * (hk_gpu_waits.h). */
    uint64_t gpu_wait_generation;
 
+   /* Transient per-submit cache valid only during hk_queue_submit() under
+    * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
+    * host-qreset, and submit-body wait checks for the same submit wait list. */
+   bool waits_known_internal_active;
+   uint32_t waits_known_internal_wait_count;
+   const struct vk_sync_wait *waits_known_internal_waits;
+
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
@@ -694,6 +701,8 @@ VkResult hk_queue_init_kick(struct hk_device *dev,
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_device_quiesce_lost_submissions(struct hk_device *dev);
+bool hk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src,
+                              uint32_t seq);
 void hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns);
 
 /* The first command buffer of the submission whose recording failed, or NULL.

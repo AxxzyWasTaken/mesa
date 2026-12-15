@@ -33,6 +33,7 @@
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/lib/agx3_g17p_grid_helper_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
@@ -1294,6 +1295,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_init_vm_status_mirror(dev);
    if (dev->dev.async_errors)
       dev->async_errors_base = p_atomic_read(dev->dev.async_errors);
+   if (!dev->dev.is_virtio &&
+       agx_aurora_v2_has_progress_timeline(&dev->dev) &&
+       debug_get_bool_option("HK_HOST_SEQ", true)) {
+      dev->vk.host_seq_passed = hk_queue_host_seq_passed;
+      dev->vk.host_seq_spin_us =
+         (uint32_t)debug_get_num_option("HK_HOST_SEQ_SPIN_US", 200);
+   }
 
    /* This holds for current platforms. We do not currently implement
     * timestamp scaling, this would require changes in the query copy kernel
