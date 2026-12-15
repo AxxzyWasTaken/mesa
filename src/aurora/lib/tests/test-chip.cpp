@@ -137,3 +137,12 @@ TEST(AGXChip, ZlsPixelsAgx3Path)
         {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G14X, AGX_CHIP_UNKNOWN})
       EXPECT_FALSE(agx_chip_agx3_path(chip));
 }
+
+TEST(AGXChip, IsAgx2IsaMatchesTable)
+{
+   for (unsigned i = 0; i <= (unsigned)AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip chip = (enum agx_chip)i;
+      EXPECT_EQ(agx_chip_is_agx2_isa(chip), agx_chip_isa(chip) == AGX_ISA_AGX2)
+         << agx_chip_name(chip);
+   }
+}
