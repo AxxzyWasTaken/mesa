@@ -17420,7 +17420,7 @@ hk_prolog_unaligned_slots(const struct agx_vs_prolog_key *prolog)
  * enabled, else NULL: no attribute is then unaligned. */
 static void
 hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
-                     enum mesa_prim prim, bool indexed,
+                     enum mesa_prim prim, bool flatshade_first, bool indexed,
                      enum agx_index_size index_size, bool restart,
                      const struct vk_vertex_input_state *vi,
                      const uint16_t *vi_binding_strides,
@@ -17442,8 +17442,11 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
 
       /* G17P materialises adjacency into an index buffer before the hardware
        * vertex program. Applying the remap again in the prolog is wrong. */
-      if (hk_vs_link_key_uses_topology(dev))
+      if (hk_vs_link_key_uses_topology(dev)) {
          key->prolog.adjacency = prim;
+         key->prolog.flatshade_first =
+            prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY && flatshade_first;
+      }
    }
 
    if (key->prolog.adjacency || !key->prolog.hw) {
@@ -17586,6 +17589,8 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
 
    hk_vs_link_key_build(dev, sw_vs, sw_vs == hw_vs,
                         vk_topology_to_mesa(dyn->ia.primitive_topology),
+                        dyn->rs.provoking_vertex !=
+                           VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
                         indexed, index_size, restart, dyn->vi,
                         dyn->vi_binding_strides, vb,
                         dyn->vertex_input_robustness, key);
@@ -18275,8 +18280,15 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          const VkPipelineRobustnessBufferBehaviorEXT vi_robustness =
             state ? state->vertex_input_robustness
                   : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-         hk_vs_link_key_build(dev, hw, true, prim, false, AGX_INDEX_SIZE_U32,
-                              false, vi, vi_strides, NULL, vi_robustness, &key);
+         const bool flatshade_first =
+            !(state && state->rs &&
+              !BITSET_TEST(state->dynamic,
+                           MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
+              state->rs->provoking_vertex ==
+                 VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+         hk_vs_link_key_build(dev, hw, true, prim, flatshade_first, false,
+                              AGX_INDEX_SIZE_U32, false, vi, vi_strides, NULL,
+                              vi_robustness, &key);
          if (fs && hw->info.uvs.relocatable && hw->info.uvs.written) {
             key.uvs_flat = fs->info.fs.interp.flat & hw->info.uvs.written;
             key.uvs_linear = fs->info.fs.interp.linear & hw->info.uvs.written;
@@ -18288,8 +18300,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
    struct hk_shader *sw = &vs_api->variants[HK_VS_VARIANT_SW];
    if (sw_program && sw->compiled && !sw->info.vs.attribs_read) {
       hk_vs_link_key_build(
-         dev, sw, false, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32, false,
-         &no_vi, no_strides, NULL,
+         dev, sw, false, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &no_vi, no_strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       hk_prelink_fast_linked(dev, sw, &key);
 
@@ -18297,8 +18309,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32};
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
          hk_vs_link_key_build(
-            dev, sw, false, MESA_PRIM_TRIANGLES, true, sizes[i], false, &no_vi,
-            no_strides, NULL,
+            dev, sw, false, MESA_PRIM_TRIANGLES, true, true, sizes[i], false,
+            &no_vi, no_strides, NULL,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
          hk_prelink_fast_linked(dev, sw, &key);
       }
@@ -19140,7 +19152,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
           IS_DIRTY(VI_BINDING_STRIDES))) ||
         (hk_vs_link_key_uses_topology(dev) &&
-         IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)) ||
+         (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(RS_PROVOKING_VERTEX))) ||
         vi_robustness_changed || vi_unaligned_changed ||
         hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
       struct hk_fast_link_key_vs key;

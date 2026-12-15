@@ -184,6 +184,24 @@ check_draw(struct hk_cmd_buffer *cmd, enum kill_mode mode)
    hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
 }
 
+static void
+compile_vs_prolog(struct hk_device *dev, const struct agx_vs_prolog_key *key,
+                  struct agx_shader_part *part)
+{
+   nir_builder b = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
+   if (hk_chip_raw_vbo_fetch(dev->dev.chip))
+      agx_nir_vs_prolog_raw(&b, key);
+   else
+      agx_nir_vs_prolog(&b, key);
+   struct agx_shader_key backend = {
+      .dev = agx_gather_device_key(&dev->dev),
+      .secondary = true,
+      .no_stop = true,
+   };
+   CHECK(agx_compile_shader_nir(b.shader, &backend, part));
+   ralloc_free(b.shader);
+}
+
 /* Compare the ID-only program to the former key with an input mask. */
 static void
 check_vs_prolog_binary(struct hk_device *dev, struct agx_vs_prolog_key key)
@@ -194,18 +212,7 @@ check_vs_prolog_binary(struct hk_device *dev, struct agx_vs_prolog_key key)
          key.uniform_base = AGX_ABI_G17P_TEXTURE_POINTER_HALFS;
          BITSET_SET_RANGE(key.component_mask, 0, 31);
       }
-      nir_builder b = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
-      if (hk_chip_raw_vbo_fetch(dev->dev.chip))
-         agx_nir_vs_prolog_raw(&b, &key);
-      else
-         agx_nir_vs_prolog(&b, &key);
-      struct agx_shader_key backend = {
-         .dev = agx_gather_device_key(&dev->dev),
-         .secondary = true,
-         .no_stop = true,
-      };
-      CHECK(agx_compile_shader_nir(b.shader, &backend, &parts[i]));
-      ralloc_free(b.shader);
+      compile_vs_prolog(dev, &key, &parts[i]);
    }
    CHECK(parts[0].info.binary_size == parts[1].info.binary_size);
    CHECK(memcmp(parts[0].binary, parts[1].binary, parts[0].info.binary_size) == 0);
@@ -242,9 +249,10 @@ check_vs_prolog_mask(struct hk_device *dev)
       vs.info.vs.use_prolog = cases[i].fetch;
       struct hk_fast_link_key_vs key;
       hk_vs_link_key_build(
-         dev, &vs, cases[i].hw, cases[i].prim, false, AGX_INDEX_SIZE_U32,
+         dev, &vs, cases[i].hw, cases[i].prim, true, false, AGX_INDEX_SIZE_U32,
          false, &vi, strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      CHECK(!key.prolog.flatshade_first);
       if (cases[i].expect_mask) {
          CHECK(key.prolog.uniform_base == AGX_ABI_G17P_TEXTURE_POINTER_HALFS);
          CHECK(BITSET_EQUAL(key.prolog.component_mask,
@@ -274,7 +282,7 @@ check_vs_prolog_mask(struct hk_device *dev)
 
       struct hk_fast_link_key_vs key;
       hk_vs_link_key_build(
-         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       for (unsigned slot = 0; slot < 3; ++slot) {
@@ -289,7 +297,7 @@ check_vs_prolog_mask(struct hk_device *dev)
       /* Robust vertex inputs must disable coalescing. */
       dev->vk.enabled_features.robustBufferAccess = true;
       hk_vs_link_key_build(
-         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       dev->vk.enabled_features.robustBufferAccess = false;
@@ -299,7 +307,7 @@ check_vs_prolog_mask(struct hk_device *dev)
       /* legacyVertexAttributes must disable coalescing even on 32-bit bindings. */
       dev->vk.enabled_features.legacyVertexAttributes = true;
       hk_vs_link_key_build(
-         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       dev->vk.enabled_features.legacyVertexAttributes = false;
@@ -317,11 +325,35 @@ check_vs_prolog_mask(struct hk_device *dev)
       const uint16_t s8[MESA_VK_MAX_VERTEX_BINDINGS] = {8};
       vs3.info.vs.attribs_read = 0x3;
       hk_vs_link_key_build(
-         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi16, s8, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       CHECK(!key.prolog.attribs[0].has_offset);
       CHECK(!key.prolog.attribs[1].has_offset);
+   }
+
+   /* A prolog remapping a triangle strip with adjacency orders odd triangles
+    * by the provoking mode (poly_map_adj_vertex()), so its key and program
+    * follow the mode; other topologies keep one key for both modes (above).
+    */
+   if (hk_vs_link_key_uses_topology(dev)) {
+      vs.info.vs.use_prolog = false;
+      struct agx_shader_part parts[2] = {0};
+      for (unsigned first = 0; first < 2; ++first) {
+         struct hk_fast_link_key_vs key;
+         hk_vs_link_key_build(
+            dev, &vs, true, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY, first, false,
+            AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+         CHECK(key.prolog.adjacency == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+         CHECK(key.prolog.flatshade_first == first);
+         compile_vs_prolog(dev, &key.prolog, &parts[first]);
+      }
+      CHECK(parts[0].info.binary_size != parts[1].info.binary_size ||
+            memcmp(parts[0].binary, parts[1].binary,
+                   parts[0].info.binary_size) != 0);
+      free(parts[0].binary);
+      free(parts[1].binary);
    }
 }
 
