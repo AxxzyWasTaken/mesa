@@ -1157,11 +1157,30 @@ agx_chip_native_or_m5(enum agx_chip chip)
    return agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip);
 }
 
-/* Native AGX3 or G18G. Not the M5 parts. */
+/* Whether compute/fragment submissions carry explicit attachment span hints
+ * (DRM_ASAHI_SET_COMPUTE_ATTACHMENTS / fragment attachments) rather than
+ * Shade Model 5 (AGX3C+HAL300) resource lists alone. */
 static inline bool
-agx_chip_native_or_g18g(enum agx_chip chip)
+agx_chip_uses_attachment_hints(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G18G;
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
+   return agx_chip_native_agx3(chip) ||
+          (info->encoding == AGX_ISA_ENCODING_AGX3D &&
+           info->cs_generation == AGX_CS_GENERATION_HAL300);
+}
+
+/* Whether the driver uses the indexed texture/sampler heap and native AGX3
+ * meta/interpolation/border lowering rather than the AGX3C+HAL300 (Shade
+ * Model 5) path. */
+static inline bool
+agx_chip_uses_indexed_sampler_path(enum agx_chip chip)
+{
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
+   return agx_chip_native_agx3(chip) ||
+          (info->encoding == AGX_ISA_ENCODING_AGX3D &&
+           info->cs_generation == AGX_CS_GENERATION_HAL300);
 }
 
 /* Chips whose ordinary compute shaders publish launch-time uniform DMA spans

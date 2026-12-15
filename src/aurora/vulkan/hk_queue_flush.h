@@ -117,7 +117,7 @@ hk_queue_append_flush_lists(enum agx_chip chip, uint64_t features,
       util_dynarray_append(payload, resources);
    }
 
-   if (agx_chip_native_or_g18g(chip)) {
+   if (agx_chip_uses_attachment_hints(chip)) {
       struct drm_asahi_cmd_header attachments = empty;
       attachments.cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS;
       util_dynarray_append(payload, attachments);

@@ -16250,7 +16250,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * in a register (agx_optimizer_inline_imm), so native AGX3 chips admit one
     * to the sampler lowerings below. */
    const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
-   if (agx_chip_native_or_g18g(dev->dev.chip) &&
+   if (agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
        nir->info.stage == MESA_SHADER_VERTEX) {
       /* Software vertex variants feed geometry/tessellation through CDM.
        * They use the same indexed texture heap and shifted vertex uniforms
@@ -16274,7 +16274,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                   AGX_ABI_G17P_TEXTURE_POINTER_HALFS,
                   shader->info.agx3_gen1_fragment_rq);
       }
-   } else if (agx_chip_native_or_g18g(dev->dev.chip) &&
+   } else if (agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
               (nir->info.stage == MESA_SHADER_GEOMETRY ||
                nir->info.stage == MESA_SHADER_TESS_CTRL ||
                nir->info.stage == MESA_SHADER_TESS_EVAL ||
@@ -16289,7 +16289,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * the vertex program (hk_g17p_graphics_uniform_ranges()). */
       if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
          shader->info.agx3_indexed_sampler_valid = true;
-   } else if (agx_chip_native_or_g18g(dev->dev.chip) &&
+   } else if (agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
               nir->info.stage == MESA_SHADER_FRAGMENT) {
       /* The combined-sampler lowering can refuse after changing the shader,
        * so it works on a copy -- made only for a shader it may apply to. */
@@ -18219,7 +18219,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.reads_storage_images = hk_shader_reads_storage_images(nir);
    meta.may_kill = hk_fs_may_kill(nir);
 
-   if (agx_chip_native_or_g18g(dev->dev.chip)) {
+   if (agx_chip_uses_indexed_sampler_path(dev->dev.chip)) {
       const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
       nir_shader *candidate =
          !dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind &&
@@ -24749,10 +24749,11 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (has_source && !sample_variants) ||
        (m5_sample_variants &&
         (!sample_variants || !agx_chip_g17_m5(dev->dev.chip))) ||
-       (sample_variants && (stage != MESA_SHADER_FRAGMENT ||
-                            (agx_chip_g17_m5(dev->dev.chip)
-                                ? !m5_sample_variants
-                                : !agx_chip_native_or_g18g(dev->dev.chip)))) ||
+       (sample_variants &&
+        (stage != MESA_SHADER_FRAGMENT ||
+         !agx_chip_agx3_path(dev->dev.chip) ||
+         (agx_chip_uses_shade_model_5(dev->dev.chip) &&
+          !m5_sample_variants))) ||
        (has_mono && (stage != MESA_SHADER_FRAGMENT ||
                      (!agx_chip_agx3_path(dev->dev.chip) &&
                       agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))))

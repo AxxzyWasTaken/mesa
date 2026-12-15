@@ -3609,7 +3609,7 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
 {
    struct hk_cs *cs = *slot;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_g18g(dev->dev.chip) || !cs ||
+   if (!agx_chip_uses_indexed_sampler_path(dev->dev.chip) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
@@ -5014,7 +5014,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          }
          if (carrier && !carrier->stats.cmds && !carrier->stats.flushes &&
              !carrier->imm_writes.size &&
-             agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip)) {
+             agx_chip_uses_indexed_sampler_path(hk_cmd_buffer_device(cmd)->dev.chip)) {
             struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
             if (scratch.gpu) {
                hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.post_gfx,

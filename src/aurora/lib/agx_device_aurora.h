@@ -71,7 +71,7 @@ agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
 static inline bool
 agx_uses_fragment_attachments(const struct agx_device *dev)
 {
-   return agx_chip_native_or_g18g(dev->chip) ||
+   return agx_chip_uses_attachment_hints(dev->chip) ||
           (dev->aurora_v2 &&
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }

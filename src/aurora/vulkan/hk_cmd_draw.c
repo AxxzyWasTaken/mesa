@@ -8002,7 +8002,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                 * ail_metadata_tile()). M5 takes the same program for spilled
                 * single-sample 16-byte targets and libagx_m5_decompress_rgba16f
                 * for 2x/4x RGBA16F below. */
-               if (agx_chip_native_or_g18g(dev->dev.chip) ||
+               if (agx_chip_uses_indexed_sampler_path(dev->dev.chip) ||
                    (agx_chip_g17_m5(dev->dev.chip) &&
                     layout->sample_count_sa == 1 &&
                     ail_get_blocksize_B(layout) == 16)) {
