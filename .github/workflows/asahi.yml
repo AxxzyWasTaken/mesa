@@ -1,6 +1,6 @@
 name: asahi
 
-# Builds the Asahi Gallium and Honeykrisp Vulkan drivers with their unit tests
+# Builds the Aurora Gallium and Borealis Vulkan drivers with their unit tests
 # on 64-bit Arm Linux and runs the asahi test suite.
 
 on:
@@ -32,22 +32,52 @@ concurrency:
 
 jobs:
   build-test:
-    runs-on: namespace-profile-linux-arm64-8x16
+    name: ${{ matrix.compiler == 'clang' && 'build-test' || 'gcc-lto' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only Clang produces the runtime on push and dispatch.
+        compiler: ${{ fromJSON(github.event_name == 'pull_request' && '["clang","gcc"]' || '["clang"]') }}
+    # Reserve Namespace for builds that produce the aurora-wip runtime.
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/mesa' &&
+          github.ref == 'refs/heads/aurora-wip' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 120
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          # Test the submitted GCC input independently of the Clang merge build.
+          ref: ${{ matrix.compiler == 'gcc' && github.event.pull_request.head.sha || '' }}
+          persist-credentials: false
 
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        if: matrix.compiler == 'clang'
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
           key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
           restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
       - name: Build and test
+        if: matrix.compiler == 'clang'
         run: bash .github/ci/mesa-arm64.sh
+
+      - name: Test the AGX compiler with Fedora GCC and LTO
+        if: matrix.compiler == 'gcc'
+        run: bash .github/ci/agx-gcc-lto.sh
+
+      - name: Upload GCC test results
+        if: always() && matrix.compiler == 'gcc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agx-gcc-lto-${{ github.event.pull_request.head.sha }}
+          path: build-gcc/meson-logs/
+          retention-days: 5
 
       - name: Package the tested ARM64 Mesa runtime
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
@@ -62,11 +92,16 @@ jobs:
           import sys
 
           stage = Path(sys.argv[1])
-          manifest, = stage.rglob("asahi_icd*.json")
+          manifest, = stage.rglob("aurora_icd*.json")
           data = json.loads(manifest.read_text())
           library = stage / data["ICD"]["library_path"].lstrip("/")
-          if not library.is_file():
-              raise SystemExit(f"Missing staged Vulkan driver: {library}")
+          if library.name != "libvulkan_aurora.so" or not library.is_file():
+              raise SystemExit(f"Unexpected or missing staged Vulkan driver: {library}")
+          if any(stage.rglob("asahi_icd*.json")):
+              raise SystemExit("Multiple ICDs would expose the same GPU twice")
+          dri, = stage.rglob("aurora_dri.so")
+          if not dri.is_file() or not dri.resolve().is_relative_to(stage.resolve()):
+              raise SystemExit(f"Invalid staged Aurora DRI driver: {dri}")
           data["ICD"]["library_path"] = os.path.relpath(library, manifest.parent)
           manifest.write_text(json.dumps(data, indent=2) + "\n")
           PYTHON
@@ -82,10 +117,19 @@ jobs:
           name: mesa-edge-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/mesa-edge-${{ github.sha }}.tar.gz
           if-no-files-found: error
+          compression-level: 0
           retention-days: 14
 
+      # PR caches are scoped to one merge ref and displace shared objects.
+      - name: Save the tested default branch compiler cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+
       - name: Upload test logs
-        if: failure()
+        if: failure() && matrix.compiler == 'clang'
         uses: actions/upload-artifact@v4
         with:
           name: asahi-meson-logs

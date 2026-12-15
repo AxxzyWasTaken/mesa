@@ -205,6 +205,7 @@ struct entry {
    const struct intrinsic_info *info;
    enum gl_access_qualifier access;
    bool is_store;
+   bool is_speculated;
 
    nir_deref_instr *deref;
 };
@@ -506,7 +507,8 @@ parse_offset(struct vectorize_ctx *ctx, nir_scalar base, uint64_t *offset, bool 
 
    if (nir_def_is_intrinsic(base.def)) {
       nir_intrinsic_instr *intrin = nir_def_as_intrinsic(base.def);
-      if (intrin->intrinsic == nir_intrinsic_load_vulkan_descriptor)
+      if (intrin->intrinsic == nir_intrinsic_load_vulkan_descriptor ||
+          intrin->intrinsic == nir_intrinsic_load_heap_descriptor)
          base.def = NULL;
    }
 
@@ -824,6 +826,8 @@ create_entry(struct vectorize_ctx *ctx,
    entry->instr = &intrin->instr;
    entry->info = info;
    entry->is_store = entry->info->value_src >= 0 || is_shared_append;
+   entry->is_speculated = nir_intrinsic_has_access(intrin) &&
+      (nir_intrinsic_access(intrin) & ACCESS_IS_SPECULATED);
 
    entry->num_components =
       entry->is_store ? intrin->num_components : nir_def_last_component_read(&intrin->def) + 1;
@@ -1490,7 +1494,9 @@ is_strided_vector(const struct glsl_type *type)
 static bool
 can_vectorize(struct vectorize_ctx *ctx, struct entry *first, struct entry *second)
 {
-   if ((first->access | second->access) & ACCESS_KEEP_SCALAR)
+   if ((first->access | second->access) &
+       (ACCESS_KEEP_SCALAR | ACCESS_ROBUST_PER_ELEMENT |
+        ACCESS_ROBUST_PER_COMPONENT))
       return false;
 
    if (!(get_variable_mode(first) & ctx->options->modes) ||
@@ -1546,7 +1552,8 @@ try_vectorize(nir_function_impl *impl, struct vectorize_ctx *ctx,
 
    uint64_t diff = get_offset_diff(low, high);
    nir_variable_mode mode = get_variable_mode(low);
-   if ((mode & ctx->options->robust_modes) || high->index == -1) {
+   if ((mode & ctx->options->robust_modes) || high->index == -1 ||
+       low->is_speculated) {
       /* Only vectorize robust modes or hoist low entries, if robustness is ensured. */
       if (check_for_robustness(ctx, low, diff))
          return false;

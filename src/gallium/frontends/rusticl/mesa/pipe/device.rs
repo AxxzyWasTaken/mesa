@@ -51,12 +51,19 @@ impl Drop for PipeLoaderDevice {
 }
 
 fn load_devs() -> impl Iterator<Item = PipeLoaderDevice> {
+    let n_accel = unsafe { pipe_loader_accel_probe(ptr::null_mut(), 0) };
+    let mut accel_devices: Vec<*mut pipe_loader_device> = vec![ptr::null_mut(); n_accel as usize];
+    unsafe {
+        pipe_loader_accel_probe(accel_devices.as_mut_ptr(), n_accel);
+    }
+
     let n = unsafe { pipe_loader_probe(ptr::null_mut(), 0, true) };
     let mut devices: Vec<*mut pipe_loader_device> = vec![ptr::null_mut(); n as usize];
     unsafe {
         pipe_loader_probe(devices.as_mut_ptr(), n, true);
     }
 
+    devices.append(&mut accel_devices);
     devices.into_iter().filter_map(PipeLoaderDevice::new)
 }
 
@@ -89,6 +96,7 @@ fn parse_enabled_devs(enabled_devs: &str) -> HashMap<String, u32> {
             let driver_str = match driver_str[0] {
                 "llvmpipe" | "lp" => "swrast",
                 "freedreno" => "msm",
+                "earthqaic" => "qaic",
                 a => a,
             };
 
@@ -101,10 +109,12 @@ fn parse_enabled_devs(enabled_devs: &str) -> HashMap<String, u32> {
         res.insert("panthor".to_owned(), res["panfrost"]);
     }
 
-    if let Some(&mask) = res.get("asahi") {
-        res.entry("aurora".to_owned()).or_insert(mask);
-    } else if let Some(&mask) = res.get("aurora") {
-        res.entry("asahi".to_owned()).or_insert(mask);
+    // The AGX GPU's kernel drivers: drm/asahi ("asahi", "aurora") and drm/aurora ("aurora-agx").
+    const AGX: [&str; 3] = ["asahi", "aurora", "aurora-agx"];
+    if let Some(mask) = AGX.iter().find_map(|n| res.get(*n).copied()) {
+        for n in AGX {
+            res.entry(n.to_owned()).or_insert(mask);
+        }
     }
 
     res
@@ -113,8 +123,8 @@ fn parse_enabled_devs(enabled_devs: &str) -> HashMap<String, u32> {
 fn get_enabled_devs() -> HashMap<String, u32> {
     // we require the type here as this list can be empty depending on the build options
     let default_devs: &[&str] = &[
-        #[cfg(any(rusticl_enable_asahi, rusticl_enable_auto))]
-        "asahi",
+        #[cfg(any(rusticl_enable_aurora, rusticl_enable_auto))]
+        "aurora",
         #[cfg(any(rusticl_enable_freedreno, rusticl_enable_auto))]
         "freedreno",
         #[cfg(any(rusticl_enable_panfrost, rusticl_enable_auto))]
@@ -159,6 +169,12 @@ mod tests {
         let from_aurora = parse_enabled_devs("aurora");
         assert_eq!(from_aurora.get("aurora"), Some(&!0));
         assert_eq!(from_aurora.get("asahi"), Some(&!0));
+        assert_eq!(from_aurora.get("aurora-agx"), Some(&!0));
+
+        let from_agx = parse_enabled_devs("aurora-agx:1");
+        assert_eq!(from_agx.get("aurora-agx"), Some(&2));
+        assert_eq!(from_agx.get("asahi"), Some(&2));
+        assert_eq!(from_agx.get("aurora"), Some(&2));
     }
 
     #[test]
@@ -179,5 +195,6 @@ mod tests {
         assert_eq!(lp.get("swrast"), Some(&!0));
         assert!(!lp.contains_key("asahi"));
         assert!(!lp.contains_key("aurora"));
+        assert!(!lp.contains_key("aurora-agx"));
     }
 }

@@ -76,6 +76,14 @@ struct wsi_drm_image_params {
    uint32_t num_modifier_lists;
    const uint32_t *num_modifiers;
    const uint64_t *const *modifiers;
+
+   /* The first modifier list holds the modifiers the window can be scanned
+    * out with. If it isn't empty but none of them is supported, use LINEAR
+    * when a later list allows it: display engines generally accept LINEAR,
+    * while the driver's preferred layout from the later lists can only be
+    * composited.
+    */
+   bool linear_scanout_fallback;
 };
 
 struct wsi_dxgi_image_params {
@@ -359,6 +367,10 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
                        const VkAllocationCallbacks *pAllocator);
 
 void
+wsi_x11_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
+                        const VkAllocationCallbacks *pAllocator);
+
+void
 wsi_win32_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
                           const VkAllocationCallbacks *pAllocator);
 
@@ -399,6 +411,19 @@ wsi_drm_configure_image(const struct wsi_swapchain *chain,
                         const VkSwapchainCreateInfoKHR *pCreateInfo,
                         const struct wsi_drm_image_params *params,
                         struct wsi_image_info *info);
+
+bool
+wsi_drm_select_modifier_list(const struct wsi_drm_image_params *params,
+                             const struct wsi_image_info *info,
+                             uint32_t *num_modifiers_out,
+                             const uint64_t **modifiers_out);
+
+bool
+wsi_drm_supported_modifiers_match(const struct wsi_image_info *info,
+                                  uint32_t num_candidates,
+                                  const uint64_t *candidates,
+                                  uint32_t current_num_modifiers,
+                                  const uint64_t *current_modifiers);
 
 VkResult
 wsi_dxgi_configure_image(const struct wsi_swapchain *chain,

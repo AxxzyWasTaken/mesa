@@ -358,18 +358,30 @@ nve4_compute_validate_constbufs(struct nvc0_context *nvc0)
          struct nouveau_bo *bo = nvc0->screen->uniform_bo;
          const unsigned base = NVC0_CB_USR_INFO(s);
          const unsigned size = nvc0->constbuf[s][0].size;
+         const unsigned words = DIV_ROUND_UP(size, 4);
+         const uint32_t *data = nvc0->constbuf[s][0].u.data;
          assert(i == 0); /* we really only want OpenGL uniforms here */
-         assert(nvc0->constbuf[s][0].u.data);
+         assert(data);
 
+         /* The upload needs whole words.  User buffers need not be a
+          * multiple of 4 bytes (OpenCL kernel inputs often aren't), so pad
+          * the last word instead of reading past the end of the buffer.
+          */
+         PUSH_SPACE(push, 7 + words);
          BEGIN_NVC0(push, NVE4_CP(UPLOAD_DST_ADDRESS_HIGH), 2);
          PUSH_DATAh(push, bo->offset + base);
          PUSH_DATA (push, bo->offset + base);
          BEGIN_NVC0(push, NVE4_CP(UPLOAD_LINE_LENGTH_IN), 2);
-         PUSH_DATA (push, size);
+         PUSH_DATA (push, words * 4);
          PUSH_DATA (push, 0x1);
-         BEGIN_1IC0(push, NVE4_CP(UPLOAD_EXEC), 1 + (size / 4));
+         BEGIN_1IC0(push, NVE4_CP(UPLOAD_EXEC), 1 + words);
          PUSH_DATA (push, NVE4_COMPUTE_UPLOAD_EXEC_LINEAR | (0x20 << 1));
-         PUSH_DATAp(push, nvc0->constbuf[s][0].u.data, size / 4);
+         PUSH_DATAp(push, data, size / 4);
+         if (size % 4) {
+            uint32_t tail = 0;
+            memcpy(&tail, (const uint8_t *)data + (size & ~3u), size % 4);
+            PUSH_DATA (push, tail);
+         }
       }
       else {
          struct nv04_resource *res =
@@ -974,8 +986,10 @@ nve4_compute_validate_textures(struct nvc0_context *nvc0)
 
       nvc0->tex_handles[s][i] &= ~NVE4_TIC_ENTRY_INVALID;
       nvc0->tex_handles[s][i] |= tic->id;
-      if (dirty)
+      if (dirty) {
+         nouveau_bufctx_reset(nvc0->bufctx_cp, NVC0_BIND_CP_TEX(i));
          BCTX_REFN(nvc0->bufctx_cp, CP_TEX(i), res, RD);
+      }
    }
    for (; i < nvc0->state.num_textures[s]; ++i) {
       nvc0->tex_handles[s][i] |= NVE4_TIC_ENTRY_INVALID;

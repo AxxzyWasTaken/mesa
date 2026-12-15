@@ -1292,18 +1292,25 @@ enum gl_access_qualifier
    ACCESS_ESTREAM_PAN = (1 << 22),
 
    /**
+    * Whether a load has been speculated. This means the load may be
+    * out-of-bounds, even if the application has not enabled robustness
+    * features.
+    */
+   ACCESS_IS_SPECULATED = (1 << 23),
+
+   /**
     * The Asahi backend lowered an imageBuffer operation to a 2D image while
     * retaining the buffer-view descriptor ABI.  Keep this distinction until
     * native descriptor routing is selected; Gen9's direct state-0 image path
     * is valid for image views but not for linear buffer-view descriptors.
     */
-   ACCESS_BUFFER_AGX = (1 << 23),
+   ACCESS_BUFFER_AGX = (1 << 24),
 
    /**
     * On Asahi, this load reads a valid buffer descriptor: its vec4 is the
     * address and the bound size in bytes, whatever path the program takes.
     */
-   ACCESS_BUFFER_DESCRIPTOR_AGX = (1 << 24),
+   ACCESS_BUFFER_DESCRIPTOR_AGX = (1 << 25),
 
    /**
     * On Asahi, this load reads a buffer binding descriptor (address low,
@@ -1312,7 +1319,34 @@ enum gl_access_qualifier
     * or dynamically indexed, so this identifies the descriptor's origin only
     * when an access through it executes (never that speculation is safe).
     */
-   ACCESS_BUFFER_BINDING_AGX = (1 << 25),
+   ACCESS_BUFFER_BINDING_AGX = (1 << 26),
+
+   /**
+    * On Asahi, this load originates from a regular uniform buffer binding
+    * (not an inline uniform block or storage buffer) whose robustness window
+    * is rounded up to HK_MIN_UBO_ALIGNMENT (64 bytes). Constant-offset reads
+    * wholly inside a single 64-byte granule [G, G + 64) below
+    * AGX_ZERO_PAGE_SIZE may share the single granule predicate (G < bound).
+    */
+   ACCESS_UBO_GRANULE_64_AGX = (1 << 27),
+
+   /**
+    * Indicates that bounds checking for a vector load or store may be
+    * performed for the entire vector element at once rather than per scalar
+    * component (e.g. SPV_NV_raw_access_chains RobustnessPerElementNV).  If any
+    * byte of the access is out of bounds, the entire load returns zero or the
+    * entire store is dropped.
+    */
+   ACCESS_ROBUST_PER_ELEMENT = (1 << 28),
+
+   /**
+    * Indicates that per-component bounds checking is explicitly required by
+    * the memory access itself (e.g. SPV_NV_raw_access_chains
+    * RobustnessPerComponentNV), even when device or pipeline buffer robustness
+    * is disabled.  Each out-of-bounds component read returns zero and each
+    * out-of-bounds component write is dropped.
+    */
+   ACCESS_ROBUST_PER_COMPONENT = (1 << 29),
 };
 
 enum gl_tess_spacing

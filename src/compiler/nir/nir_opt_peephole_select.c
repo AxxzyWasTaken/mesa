@@ -58,7 +58,7 @@
 
 static bool
 block_check_for_allowed_instrs(nir_block *block, unsigned *count,
-                               bool *expensive,
+                               bool *expensive, const nir_shader *shader,
                                const nir_opt_peephole_select_options *options)
 {
    bool alu_ok = options->limit != 0;
@@ -211,6 +211,19 @@ block_check_for_allowed_instrs(nir_block *block, unsigned *count,
                return false;
             break;
 
+         case nir_intrinsic_clper_pan:
+         case nir_intrinsic_clper_xor_pan:
+         case nir_intrinsic_clper_shift_pan:
+         case nir_intrinsic_clper_accum_pan:
+         case nir_intrinsic_clper_rotate_pan:
+            /* If the inactive value is defined, moving the instruction out
+             * of the conditional branch will change the result. If it's
+             * undefined, we're allowed to return anything we want, so we're
+             * good.
+             */
+            if (!nir_src_is_undef(intrin->src[2]))
+               return false;
+            FALLTHROUGH;
          case nir_intrinsic_read_invocation:
          case nir_intrinsic_quad_broadcast:
             if (!alu_ok)
@@ -248,6 +261,16 @@ block_check_for_allowed_instrs(nir_block *block, unsigned *count,
       case nir_instr_type_alu: {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          bool movelike = false;
+         if (alu_ok && shader->options && shader->options->expensive_select_cost) {
+            unsigned cost = shader->options->expensive_select_cost(alu);
+            if (cost) {
+               if (!options->expensive_alu_ok)
+                  return false;
+               *expensive = true;
+               *count += cost;
+               break;
+            }
+         }
 
          switch (alu->op) {
          case nir_op_mov:
@@ -357,11 +380,14 @@ get_options_for_if(nir_if *if_stmt,
 }
 
 /* If we're moving discards or other conditional intrinsics
- * out of the if we need to add the if's condition to it
+ * out of the if we need to add the if's condition to it, and we need to mark
+ * loads as speculated.
  */
 static void
-rewrite_intrinsic_conds(nir_instr *instr, nir_def *if_cond, bool is_else)
+rewrite_instr(nir_instr *instr, nir_def *if_cond, bool is_else)
 {
+   nir_instr_set_speculated(instr);
+
    if (instr->type != nir_instr_type_intrinsic)
       return;
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -475,7 +501,8 @@ nir_opt_collapse_if(nir_if *if_stmt, nir_shader *shader,
    nir_opt_peephole_select_options if_options = get_options_for_if(parent_if, options);
    unsigned count = 0;
    bool expensive = false;
-   if (!block_check_for_allowed_instrs(first, &count, &expensive, &if_options))
+   if (!block_check_for_allowed_instrs(first, &count, &expensive, shader,
+                                       &if_options))
       return false;
 
    if (!within_limits(count, expensive, &if_options))
@@ -497,7 +524,7 @@ nir_opt_collapse_if(nir_if *if_stmt, nir_shader *shader,
 
    /* combine condition with potential demote/terminate */
    nir_foreach_instr_safe(instr, first)
-      rewrite_intrinsic_conds(instr, parent_if->condition.ssa, false);
+      rewrite_instr(instr, parent_if->condition.ssa, false);
 
    /* combine the if conditions */
    struct nir_builder b = nir_builder_at(nir_before_cf_node(&if_stmt->cf_node));
@@ -556,9 +583,9 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
    /* ... and those blocks must only contain "allowed" instructions. */
    unsigned count = 0;
    bool expensive = false;
-   if (!block_check_for_allowed_instrs(then_block, &count, &expensive,
+   if (!block_check_for_allowed_instrs(then_block, &count, &expensive, shader,
                                        &if_options) ||
-       !block_check_for_allowed_instrs(else_block, &count, &expensive,
+       !block_check_for_allowed_instrs(else_block, &count, &expensive, shader,
                                        &if_options))
       return false;
 
@@ -579,14 +606,14 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
       exec_node_remove(&instr->node);
       instr->block = prev_block;
       exec_list_push_tail(&prev_block->instr_list, &instr->node);
-      rewrite_intrinsic_conds(instr, if_stmt->condition.ssa, false);
+      rewrite_instr(instr, if_stmt->condition.ssa, false);
    }
 
    nir_foreach_instr_safe(instr, else_block) {
       exec_node_remove(&instr->node);
       instr->block = prev_block;
       exec_list_push_tail(&prev_block->instr_list, &instr->node);
-      rewrite_intrinsic_conds(instr, if_stmt->condition.ssa, true);
+      rewrite_instr(instr, if_stmt->condition.ssa, true);
    }
 
    nir_foreach_phi_safe(phi, block) {

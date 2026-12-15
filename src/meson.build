@@ -6,6 +6,15 @@ mesa_python_path = [
   join_paths(dir_source_root, 'src/vulkan/util/'),
 ]
 
+# Cross-inline command recording and state validation on aarch64 GCC builds.
+# Keep the shader compiler and its floating-point options untouched.
+borealis_lto_args = []
+borealis_lto_link = []
+if with_aurora_vk and host_machine.cpu_family() == 'aarch64' and cc.get_id() == 'gcc'
+  borealis_lto_args = ['-flto=6', '-ffat-lto-objects']
+  borealis_lto_link = ['-flto=6']
+endif
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')
@@ -101,7 +110,7 @@ endif
 if with_any_intel
   subdir('intel')
 endif
-if with_gallium_panfrost or with_gallium_lima or with_panfrost_vk or with_tools.contains('panfrost')
+if with_gallium_lima or with_any_panfrost
   subdir('panfrost')
 endif
 if with_microsoft_clc or with_gallium_d3d12 or with_spirv_to_dxil or with_microsoft_vk
@@ -113,13 +122,12 @@ endif
 if with_gfxstream_vk
   dep_virtgpu_kumquat_ffi = null_dep
   if with_virtgpu_kumquat
-    subdir('virtio/magma-gpu-rs/lib')
     subdir('virtio/magma-gpu-rs/ffi/virtgpu_kumquat_ffi')
   endif
   subdir('gfxstream')
 endif
-if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
-  subdir('asahi')
+if with_gallium_aurora or with_aurora_vk or with_tools.contains('aurora')
+  subdir('aurora')
 endif
 if with_kosmickrisp_vk
   subdir('kosmickrisp')
