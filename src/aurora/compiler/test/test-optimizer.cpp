@@ -1006,9 +1006,8 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
    }
 
    /* 2. FFMA followed by saturate where src[2] is a minifloat constant
-    *    (1.0f): backward folds saturate before forward inlines immediates, so
-    *    src[2] must stay in its register rather than being inlined into a
-    *    saturated AGX3B FFMA. */
+    *    (1.0f): AGX3B encodes saturated immediate-addend FMA natively on
+    *    f32fma.ep4/5, so both saturate and the minifloat addend fold in. */
    {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1026,12 +1025,11 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
       agx_optimize_and_dce(b->shader);
 
       EXPECT_TRUE(I->saturate);
-      EXPECT_NE(I->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 
-   /* 3. Pre-existing immediate src[2] on FFMA must refuse backward saturate
-    *    folding rather than creating an unencodable saturated immediate-addend
-    *    FFMA. */
+   /* 3. Pre-existing immediate src[2] on 32-bit FFMA folds saturate cleanly on
+    *    AGX3B. */
    {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1047,7 +1045,7 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
 
       agx_optimize_and_dce(b->shader);
 
-      EXPECT_FALSE(I->saturate);
+      EXPECT_TRUE(I->saturate);
       EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 
@@ -1080,8 +1078,8 @@ TEST_F(Optimizer, Agx3bSaturateFoldGuardsHalfDestAndImmediateAddend)
  * uniform, modifier, and mixed-width forms. */
 TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 {
-   /* 1. FMUL(r, mov_imm(0.5f)) followed by saturate folds saturate and keeps
-    *    the constant in a register (must not inline immediate into FMUL.sat). */
+   /* 1. FMUL(r, mov_imm(0.5f)) followed by saturate folds both saturate and
+    *    the minifloat immediate on AGX3B (encoded natively via f32mul.ep2). */
    {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1100,10 +1098,10 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 
       EXPECT_TRUE(I->saturate);
       EXPECT_NE(I->src[0].type, AGX_INDEX_IMMEDIATE);
-      EXPECT_NE(I->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
    }
 
-   /* 2. Pre-existing immediate on FMUL refuses backward saturate fold. */
+   /* 2. Pre-existing immediate on 32-bit FMUL folds saturate cleanly on AGX3B. */
    for (unsigned imm_slot = 0; imm_slot < 2; ++imm_slot) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1121,7 +1119,7 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 
       agx_optimize_and_dce(b->shader);
 
-      EXPECT_FALSE(I->saturate) << "imm_slot=" << imm_slot;
+      EXPECT_TRUE(I->saturate) << "imm_slot=" << imm_slot;
       EXPECT_EQ(I->src[imm_slot].type, AGX_INDEX_IMMEDIATE);
    }
 
@@ -1151,8 +1149,9 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
       EXPECT_EQ(I->saturate, !combined) << "combined=" << combined;
    }
 
-   /* 4. agx_materialize_agx3_alu_constants materializes any immediate operand
-    *    that reaches a saturated AGX3B FMUL (both slots, preserving abs/neg). */
+   /* 4. agx_materialize_agx3_alu_constants keeps minifloat immediate operands
+    *    on saturated AGX3B FMUL without emitting MOV_IMM, folding any abs/neg
+    *    directly into the minifloat sign bit. */
    for (unsigned imm_slot = 0; imm_slot < 2; ++imm_slot) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1173,19 +1172,16 @@ TEST_F(Optimizer, Agx3bSaturateFoldFmulGuardsAndPacking)
 
       agx_materialize_agx3_alu_constants(b->shader);
 
-      EXPECT_EQ(I->src[imm_slot].type, AGX_INDEX_NORMAL) << "slot=" << imm_slot;
-      EXPECT_EQ(I->src[imm_slot].size, AGX_SIZE_32) << "slot=" << imm_slot;
+      EXPECT_EQ(I->src[imm_slot].type, AGX_INDEX_IMMEDIATE) << "slot=" << imm_slot;
       EXPECT_FALSE(I->src[imm_slot].abs) << "slot=" << imm_slot;
       EXPECT_FALSE(I->src[imm_slot].neg) << "slot=" << imm_slot;
-      bool found_expected_imm = false;
-      const uint32_t expected_bits = fui(imm_slot == 0 ? -0.5f : 0.5f);
-      agx_foreach_instr_global(b->shader, J) {
-         if (J->op == AGX_OPCODE_MOV_IMM &&
-             J->dest[0].value == I->src[imm_slot].value &&
-             J->imm == expected_bits)
-            found_expected_imm = true;
-      }
-      EXPECT_TRUE(found_expected_imm) << "slot=" << imm_slot;
+      EXPECT_EQ(I->src[imm_slot].value,
+                agx_immediate_f(imm_slot == 0 ? -0.5f : 0.5f).value)
+         << "slot=" << imm_slot;
+      unsigned mov_imms = 0;
+      agx_foreach_instr_global(b->shader, J)
+         mov_imms += J->op == AGX_OPCODE_MOV_IMM;
+      EXPECT_EQ(mov_imms, 0u) << "slot=" << imm_slot;
    }
 
    /* 5. agx_lower_uniform_sources handles saturated FMUL with u16, neg(u32),

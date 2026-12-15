@@ -43,6 +43,7 @@ extern "C" {
 #include "agx3_slot_core.h"
 #include "agx3_sr_core.h"
 #include "agx3_stage_core.h"
+#include "agx3_uniform_alu.h"
 #include "agx3_static_spill_core.h"
 #include "agx3_subgroup_core.h"
 #include "agx3_tex_core.h"
@@ -3524,8 +3525,10 @@ TEST_F(AGX3PackBinary, FmulMinifloatRefusesUngroundedModes)
        * destination width independently of f26, and Apple emits the
        * mixed-width multiply directly. See the focused tests above and
        * FmulMinifloatNarrowsIntoHalfDestination below. */
-      /* Negated f32 is covered by NegatedMinifloat signed-immediate tests. */
-      if (variant == 1 || variant == 4 || variant == 5 || variant == 8)
+      /* Negated f32 is covered by NegatedMinifloat signed-immediate tests;
+       * variant 9 (FMUL.sat(r, #imm)) is natively encoded on f32mul.ep2. */
+      if (variant == 1 || variant == 4 || variant == 5 || variant == 8 ||
+          variant == 9)
          continue;
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
       agx_index dest = agx_register(4, variant == 1 ? AGX_SIZE_16 : AGX_SIZE_32);
@@ -26026,4 +26029,615 @@ TEST(AGX3VertexExportAlu, Agx3bFullStagedVertexOutputFusionAndPack)
    util_dynarray_fini(&m5_bin);
 
    ralloc_free(mem);
+}
+
+TEST_F(AGX3PackBinary, Agx3bSatImmFmulEncodeDecodeAndPack)
+{
+   auto check_disasm = [](const uint8_t *bytes, uint8_t len) {
+      const char *display = nullptr;
+      const signed dis_len = agx3b_instr_length(bytes, len, &display);
+      EXPECT_EQ(dis_len, (signed)len);
+      ASSERT_NE(display, nullptr);
+      EXPECT_EQ(strncmp(display, "f32mul", 6), 0) << display;
+   };
+
+   /* Direct encode + table decode + disasm round-trip for f32mul.ep2 (plain)
+    * and f32mul.ep3 (abs) across register extremes, hints, immediates, waits. */
+   for (uint16_t dest : {0u, 2u, 128u, 254u}) {
+      for (uint16_t src : {0u, 2u, 128u, 254u}) {
+         for (bool src_abs : {false, true}) {
+            for (uint16_t wait : {0x00u, 0x01u, 0x20u, 0x25u, 0x3fu}) {
+               const uint8_t imm = src_abs ? 0xc0u : 0x30u;
+               const enum agx3_alu_hint hint =
+                  (wait & 1u) ? AGX3_ALU_HINT_CACHE : AGX3_ALU_HINT_DISCARD;
+               const bool dest_cache = (dest & 128u) != 0;
+               uint8_t out[AGX3_ALU_MAX_LENGTH] = {0}, len = 0;
+               ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+                  AGX_ISA_ENCODING_AGX3B, dest, src, imm, dest_cache, src_abs,
+                  false, true, hint, wait, out, &len))
+                  << dest << "," << src << "," << src_abs << "," << wait;
+               EXPECT_EQ(len, src_abs ? 12u : 8u);
+
+               uint64_t fields[AGX3_MAX_FIELDS];
+               memset(fields, 0xff, sizeof(fields));
+               ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields),
+                         0);
+               EXPECT_EQ(fields[2], dest);
+               EXPECT_EQ(fields[11], (uint64_t)dest_cache);
+               EXPECT_EQ(fields[14], 1u);
+               EXPECT_EQ(fields[17], imm);
+               EXPECT_EQ(fields[25], 1u);
+               EXPECT_EQ(fields[35], src);
+               EXPECT_EQ(fields[42], 2u);
+               EXPECT_EQ(fields[44], (uint64_t)(hint == AGX3_ALU_HINT_CACHE));
+               EXPECT_EQ(fields[46], (uint64_t)(hint == AGX3_ALU_HINT_DISCARD));
+               EXPECT_EQ(fields[47], (uint64_t)src_abs);
+               for (unsigned s = 0; s < 6; ++s)
+                  EXPECT_EQ(fields[80 + s], (uint64_t)((wait >> s) & 1u));
+               check_disasm(out, len);
+            }
+         }
+      }
+   }
+
+   /* AGX3B still rejects unsaturated abs and half-dest saturate. */
+   uint8_t bad[AGX3_ALU_MAX_LENGTH], bad_len = 0;
+   EXPECT_FALSE(agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 2, 2, 0x30, false, true, false, false,
+      AGX3_ALU_HINT_NONE, 0, bad, &bad_len));
+   EXPECT_FALSE(agx3_alu_fmul_minifloat_narrow(
+      AGX_ISA_ENCODING_AGX3B, 2, 2, 0x30, false, false, true, true,
+      AGX3_ALU_HINT_NONE, 0, bad, &bad_len));
+
+   /* End-to-end agx3_pack_binary: FMUL.sat(r, #imm), (-r, #imm), (|r|, #imm),
+    * (-|r|, #imm) in both operand orders with a multi-slot wait. */
+   for (bool swap : {false, true}) {
+      for (bool neg : {false, true}) {
+         for (bool abs : {false, true}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+            agx_index base = agx_register(16, AGX_SIZE_64);
+            agx_index off0 = agx_register(20, AGX_SIZE_32);
+            agx_index off1 = agx_register(22, AGX_SIZE_32);
+            agx_device_load_to(b, agx_register(4, AGX_SIZE_32), base, off0,
+                               AGX_FORMAT_I32, 1, 0, false);
+            agx_device_load_to(b, agx_register(6, AGX_SIZE_32), base, off1,
+                               AGX_FORMAT_I32, 1, 0, false);
+            /* Consume both async loads via r4 and r6 (r6 overwritten by dest
+             * creates a WAW wait on slot 2 alongside r4's RAW wait on slot 1). */
+            agx_index reg = agx_register(4, AGX_SIZE_32);
+            reg.abs = abs;
+            reg.neg = neg;
+            reg.discard = true;
+            agx_index dst = agx_register(6, AGX_SIZE_32);
+            dst.cache = true;
+            agx_index imm = agx_immediate(0x40);
+            agx_instr *I = agx_fmul_to(b, dst, swap ? imm : reg,
+                                       swap ? reg : imm);
+            I->saturate = true;
+            agx_stop(b);
+
+            const std::vector<uint8_t> code = pack(b);
+            ASSERT_FALSE(code.empty())
+               << "swap=" << swap << " neg=" << neg << " abs=" << abs;
+
+            /* Walk instructions: 2 loads + 1 single f32mul.sat + 1 stop (4B). */
+            size_t pos = 0;
+            unsigned instrs = 0;
+            size_t mul_pos = 0;
+            signed mul_len = 0;
+            while (pos < code.size()) {
+               const char *disp = nullptr;
+               const signed ilen =
+                  agx3b_instr_length(code.data() + pos, code.size() - pos, &disp);
+               ASSERT_GT(ilen, 0);
+               if (disp && strncmp(disp, "f32mul", 6) == 0) {
+                  mul_pos = pos;
+                  mul_len = ilen;
+               }
+               pos += (size_t)ilen;
+               instrs++;
+            }
+            EXPECT_EQ(instrs, 4u)
+               << "swap=" << swap << " neg=" << neg << " abs=" << abs;
+            ASSERT_EQ(mul_len, abs ? 12 : 8);
+            uint64_t df[AGX3_MAX_FIELDS];
+            memset(df, 0xff, sizeof(df));
+            ASSERT_GE(agx3_decode(&agx3b_table, code.data() + mul_pos,
+                                  (unsigned)mul_len, AGX3_MN_NONE, df), 0);
+            uint16_t actual_wait = 0;
+            for (unsigned s = 0; s < 6; ++s)
+               if (df[80 + s])
+                  actual_wait |= 1u << s;
+            /* Both async loads must be waited on natively in one instruction. */
+            EXPECT_EQ(__builtin_popcount(actual_wait), 2);
+            uint8_t want_mul[AGX3_ALU_MAX_LENGTH] = {0}, want_len = 0;
+            ASSERT_TRUE(agx3_alu_fmul_minifloat_narrow(
+               AGX_ISA_ENCODING_AGX3B, 6, 4, (uint8_t)(neg ? 0xc0 : 0x40), true,
+               abs, false, true, AGX3_ALU_HINT_DISCARD, actual_wait, want_mul,
+               &want_len));
+            ASSERT_EQ((signed)want_len, mul_len);
+            EXPECT_EQ(memcmp(code.data() + mul_pos, want_mul, want_len), 0)
+               << "swap=" << swap << " neg=" << neg << " abs=" << abs;
+         }
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, Agx3bSatImmFfmaEncodeDecodeAndPack)
+{
+   auto check_disasm = [](const uint8_t *bytes, uint8_t len) {
+      const char *display = nullptr;
+      const signed dis_len = agx3b_instr_length(bytes, len, &display);
+      EXPECT_EQ(dis_len, (signed)len);
+      ASSERT_NE(display, nullptr);
+      EXPECT_EQ(strncmp(display, "f32fma", 6), 0) << display;
+   };
+
+   /* 1. FFMA.sat(r, r, #imm) across all 16 abs/neg combos, extremes, waits. */
+   for (unsigned mask = 0; mask < 16; ++mask) {
+      const bool s0a = (mask & 1u) != 0;
+      const bool s0n = (mask & 2u) != 0;
+      const bool s1a = (mask & 4u) != 0;
+      const bool s1n = (mask & 8u) != 0;
+      for (uint8_t wait : {0x00u, 0x01u, 0x20u, 0x25u, 0x3fu}) {
+         const struct agx3_falu_mods m = {
+            .src0_abs = s0a,
+            .src0_neg = s0n,
+            .src1_abs = s1a,
+            .src1_neg = s1n,
+            .saturate = true,
+         };
+         const struct agx3_falu_runtime rt = {
+            .cache = {true, false, false},
+            .discard = {false, true, false},
+            .dest_cache = true,
+            .wait_mask = wait,
+         };
+         uint8_t out[AGX3_FALU_MOD_MAX_LENGTH] = {0}, len = 0;
+         ASSERT_TRUE(agx3_falu_fma_addend_imm_width_mod(
+            AGX_ISA_ENCODING_AGX3B, 254, 128, 4, 0x30, &m, &rt, out, &len))
+            << mask << "," << wait;
+         EXPECT_EQ(len, (s0a || s1a) ? 12u : 10u);
+
+         uint64_t fields[AGX3_MAX_FIELDS];
+         memset(fields, 0xff, sizeof(fields));
+         ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+         EXPECT_EQ(fields[2], 254u);
+         EXPECT_EQ(fields[11], 1u);
+         EXPECT_EQ(fields[14], 1u);
+         EXPECT_EQ(fields[35], 128u);
+         EXPECT_EQ(fields[18], 4u);
+         EXPECT_EQ(fields[51], 0x30u);
+         EXPECT_EQ(fields[47], (uint64_t)s0a);
+         EXPECT_EQ(fields[48], (uint64_t)s0n);
+         EXPECT_EQ(fields[30], (uint64_t)s1a);
+         EXPECT_EQ(fields[31], (uint64_t)s1n);
+         /* Verify exact wait bits, including zero wait (no slot-6 f102 leak). */
+         for (unsigned s = 0; s < 6; ++s)
+            EXPECT_EQ(fields[97 + s], (uint64_t)((wait >> s) & 1u))
+               << "mask=" << mask << " wait=" << wait << " slot=" << s;
+         check_disasm(out, len);
+      }
+   }
+
+   /* Pack FFMA.sat(-|r4|, |r6|, #0.5) with multi-slot wait. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_index base = agx_register(16, AGX_SIZE_64);
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32), base,
+                         agx_register(20, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_device_load_to(b, agx_register(6, AGX_SIZE_32), base,
+                         agx_register(22, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_index s0 = agx_neg(agx_abs(agx_register(4, AGX_SIZE_32)));
+      s0.discard = true;
+      agx_index s1 = agx_abs(agx_register(6, AGX_SIZE_32));
+      s1.cache = true;
+      agx_instr *I = agx_ffma_to(b, agx_register(8, AGX_SIZE_32), s0, s1,
+                                 agx_immediate(0x20));
+      I->saturate = true;
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty());
+      const struct agx3_falu_mods m = {
+         .src0_abs = true, .src0_neg = true,
+         .src1_abs = true, .src1_neg = false,
+         .saturate = true,
+      };
+      size_t pos = 0, fma_pos = 0;
+      signed fma_len = 0;
+      unsigned instrs = 0;
+      while (pos < code.size()) {
+         const char *disp = nullptr;
+         const signed ilen =
+            agx3b_instr_length(code.data() + pos, code.size() - pos, &disp);
+         ASSERT_GT(ilen, 0);
+         if (disp && strncmp(disp, "f32fma", 6) == 0) {
+            fma_pos = pos;
+            fma_len = ilen;
+         }
+         pos += (size_t)ilen;
+         instrs++;
+      }
+      EXPECT_EQ(instrs, 4u);
+      ASSERT_EQ(fma_len, 12);
+      uint64_t df[AGX3_MAX_FIELDS];
+      memset(df, 0xff, sizeof(df));
+      ASSERT_GE(agx3_decode(&agx3b_table, code.data() + fma_pos,
+                            (unsigned)fma_len, AGX3_MN_NONE, df), 0);
+      uint8_t actual_wait = 0;
+      for (unsigned s = 0; s < 6; ++s)
+         if (df[97 + s])
+            actual_wait |= 1u << s;
+      EXPECT_EQ(__builtin_popcount(actual_wait), 2);
+      const struct agx3_falu_runtime rt = {
+         .cache = {false, true, false},
+         .discard = {true, false, false},
+         .dest_cache = false,
+         .wait_mask = actual_wait,
+      };
+      uint8_t want[AGX3_FALU_MOD_MAX_LENGTH] = {0}, want_len = 0;
+      ASSERT_TRUE(agx3_falu_fma_addend_imm_width_mod(
+         AGX_ISA_ENCODING_AGX3B, 8, 4, 6, 0x20, &m, &rt, want, &want_len));
+      ASSERT_EQ((signed)want_len, fma_len);
+      EXPECT_EQ(memcmp(code.data() + fma_pos, want, want_len), 0);
+   }
+
+   /* 2. FFMA.sat(r, u, #imm) and FFMA.sat(u, r, #imm) including high-bank
+    *    uniforms (u256, u308, u510), .abs/.neg, and wait masks. */
+   for (uint16_t uni : {4u, 256u, 308u, 510u}) {
+      for (bool swap : {false, true}) {
+         for (bool r_abs : {false, true}) {
+            for (bool u_neg : {false, true}) {
+               for (uint8_t wait : {0x00u, 0x01u, 0x25u, 0x3fu}) {
+                  struct agx3_uniform_float_src src[3] = {
+                     {.kind = AGX3_FLOAT_REGISTER, .value = 252, .abs = r_abs,
+                      .neg = !r_abs, .cache = true},
+                     {.kind = AGX3_FLOAT_UNIFORM, .value = uni, .abs = !u_neg,
+                      .neg = u_neg},
+                     {.kind = AGX3_FLOAT_IMMEDIATE, .value = 0x30},
+                  };
+                  if (swap)
+                     std::swap(src[0], src[1]);
+                  uint8_t out[16] = {0}, len = 0;
+                  ASSERT_TRUE(agx3_uniform_float_encode(
+                     AGX_ISA_ENCODING_AGX3B, AGX3_UNIFORM_FMA, 254, src, true,
+                     true, wait, out, &len))
+                     << uni << "," << swap << "," << r_abs << "," << u_neg;
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  memset(fields, 0xff, sizeof(fields));
+                  ASSERT_GE(
+                     agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields),
+                     0);
+                  EXPECT_EQ(fields[2], 254u);
+                  EXPECT_EQ(fields[14], 1u);
+                  EXPECT_EQ(fields[51], 0x30u);
+                  const bool u_in_f19 = fields[25] == 3u;
+                  EXPECT_EQ(u_in_f19 ? fields[19] : fields[36], uni);
+                  for (unsigned s = 0; s < 6; ++s)
+                     EXPECT_EQ(fields[97 + s], (uint64_t)((wait >> s) & 1u));
+                  check_disasm(out, len);
+               }
+            }
+         }
+      }
+   }
+
+   /* Pack FFMA.sat(|r4|, -u510, #0.5) via agx3_pack_binary. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_index base = agx_register(16, AGX_SIZE_64);
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32), base,
+                         agx_register(20, AGX_SIZE_32), AGX_FORMAT_I32, 1, 0,
+                         false);
+      agx_index r = agx_abs(agx_register(4, AGX_SIZE_32));
+      r.discard = true;
+      agx_index u = agx_neg(agx_uniform(510, AGX_SIZE_32));
+      agx_instr *I = agx_ffma_to(b, agx_register(8, AGX_SIZE_32), r, u,
+                                 agx_immediate(0x20));
+      I->saturate = true;
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty());
+      struct agx3_uniform_float_src src[3] = {
+         {.kind = AGX3_FLOAT_REGISTER, .value = 4, .abs = true, .discard = true},
+         {.kind = AGX3_FLOAT_UNIFORM, .value = 510, .neg = true},
+         {.kind = AGX3_FLOAT_IMMEDIATE, .value = 0x20},
+      };
+      size_t pos = 0, fma_pos = 0;
+      signed fma_len = 0;
+      unsigned instrs = 0;
+      while (pos < code.size()) {
+         const char *disp = nullptr;
+         const signed ilen =
+            agx3b_instr_length(code.data() + pos, code.size() - pos, &disp);
+         ASSERT_GT(ilen, 0);
+         if (disp && strncmp(disp, "f32fma", 6) == 0) {
+            fma_pos = pos;
+            fma_len = ilen;
+         }
+         pos += (size_t)ilen;
+         instrs++;
+      }
+      EXPECT_EQ(instrs, 3u);
+      ASSERT_EQ(fma_len, 12);
+      uint64_t df[AGX3_MAX_FIELDS];
+      memset(df, 0xff, sizeof(df));
+      ASSERT_GE(agx3_decode(&agx3b_table, code.data() + fma_pos,
+                            (unsigned)fma_len, AGX3_MN_NONE, df), 0);
+      uint8_t actual_wait = 0;
+      for (unsigned s = 0; s < 6; ++s)
+         if (df[97 + s])
+            actual_wait |= 1u << s;
+      EXPECT_EQ(__builtin_popcount(actual_wait), 1);
+      uint8_t want[16] = {0}, want_len = 0;
+      ASSERT_TRUE(agx3_uniform_float_encode(
+         AGX_ISA_ENCODING_AGX3B, AGX3_UNIFORM_FMA, 8, src, true, false,
+         actual_wait, want, &want_len));
+      ASSERT_EQ((signed)want_len, fma_len);
+      EXPECT_EQ(memcmp(code.data() + fma_pos, want, want_len), 0);
+   }
+
+   /* 3. FFMA(.sat)(r, #imm, #imm) and FFMA(.sat)(-|r|, #imm, #imm). */
+   for (bool src_abs : {false, true}) {
+      for (bool sat : {false, true}) {
+         for (uint16_t dest : {0u, 128u, 254u}) {
+            for (uint16_t src : {0u, 128u, 254u}) {
+               for (uint8_t wait : {0x00u, 0x01u, 0x20u, 0x25u, 0x3fu}) {
+                  const struct agx3_falu_runtime rt = {
+                     .cache = {src_abs},
+                     .discard = {!src_abs},
+                     .dest_cache = (dest & 128u) != 0,
+                     .wait_mask = wait,
+                  };
+                  uint8_t out[AGX3_FALU_MOD_MAX_LENGTH] = {0}, len = 0;
+                  ASSERT_TRUE(agx3_falu_fma_two_imm_mod(
+                     AGX_ISA_ENCODING_AGX3B, dest, src, 0xc0, 0x30, src_abs,
+                     sat, &rt, out, &len))
+                     << src_abs << "," << sat << "," << dest << "," << src
+                     << "," << wait;
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  memset(fields, 0xff, sizeof(fields));
+                  ASSERT_GE(
+                     agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields),
+                     0);
+                  EXPECT_EQ(fields[2], dest);
+                  EXPECT_EQ(fields[14], (uint64_t)sat);
+                  EXPECT_EQ(fields[18], src);
+                  EXPECT_EQ(fields[30], (uint64_t)src_abs);
+                  EXPECT_EQ(fields[34], 0xc0u);
+                  EXPECT_EQ(fields[51], 0x30u);
+                  for (unsigned s = 0; s < 6; ++s)
+                     EXPECT_EQ(fields[97 + s], (uint64_t)((wait >> s) & 1u));
+                  check_disasm(out, len);
+               }
+            }
+         }
+      }
+   }
+
+   /* Pack FFMA.sat(r, #imm, #imm), (-r), (|r|), (-|r|) with multi-slot wait. */
+   for (bool swap : {false, true}) {
+      for (bool neg : {false, true}) {
+         for (bool abs : {false, true}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+            agx_index base = agx_register(16, AGX_SIZE_64);
+            agx_device_load_to(b, agx_register(4, AGX_SIZE_32), base,
+                               agx_register(20, AGX_SIZE_32), AGX_FORMAT_I32,
+                               1, 0, false);
+            agx_device_load_to(b, agx_register(6, AGX_SIZE_32), base,
+                               agx_register(22, AGX_SIZE_32), AGX_FORMAT_I32,
+                               1, 0, false);
+            agx_index reg = agx_register(4, AGX_SIZE_32);
+            reg.abs = abs;
+            reg.neg = neg;
+            reg.discard = true;
+            agx_index dst = agx_register(6, AGX_SIZE_32);
+            dst.cache = true;
+            agx_index mul_imm = agx_immediate(0x40);
+            agx_index add_imm = agx_immediate(0x30);
+            agx_instr *I = agx_ffma_to(b, dst, swap ? mul_imm : reg,
+                                       swap ? reg : mul_imm, add_imm);
+            I->saturate = true;
+            agx_stop(b);
+
+            const std::vector<uint8_t> code = pack(b);
+            ASSERT_FALSE(code.empty())
+               << "swap=" << swap << " neg=" << neg << " abs=" << abs;
+            size_t pos = 0, fma_pos = 0;
+            signed fma_len = 0;
+            unsigned instrs = 0;
+            while (pos < code.size()) {
+               const char *disp = nullptr;
+               const signed ilen =
+                  agx3b_instr_length(code.data() + pos, code.size() - pos, &disp);
+               ASSERT_GT(ilen, 0);
+               if (disp && strncmp(disp, "f32fma", 6) == 0) {
+                  fma_pos = pos;
+                  fma_len = ilen;
+               }
+               pos += (size_t)ilen;
+               instrs++;
+            }
+            EXPECT_EQ(instrs, 4u)
+               << "swap=" << swap << " neg=" << neg << " abs=" << abs;
+            ASSERT_EQ(fma_len, abs ? 12 : 10);
+            uint64_t df[AGX3_MAX_FIELDS];
+            memset(df, 0xff, sizeof(df));
+            ASSERT_GE(agx3_decode(&agx3b_table, code.data() + fma_pos,
+                                  (unsigned)fma_len, AGX3_MN_NONE, df), 0);
+            uint8_t actual_wait = 0;
+            for (unsigned s = 0; s < 6; ++s)
+               if (df[97 + s])
+                  actual_wait |= 1u << s;
+            EXPECT_EQ(__builtin_popcount(actual_wait), 2);
+            const struct agx3_falu_runtime rt = {
+               .cache = {false},
+               .discard = {true},
+               .dest_cache = true,
+               .wait_mask = actual_wait,
+            };
+            uint8_t want[AGX3_FALU_MOD_MAX_LENGTH] = {0}, want_len = 0;
+            ASSERT_TRUE(agx3_falu_fma_two_imm_mod(
+               AGX_ISA_ENCODING_AGX3B, 6, 4, (uint8_t)(neg ? 0xc0 : 0x40), 0x30,
+               abs, true, &rt, want, &want_len));
+            ASSERT_EQ((signed)want_len, fma_len);
+            EXPECT_EQ(memcmp(code.data() + fma_pos, want, want_len), 0)
+               << "swap=" << swap << " neg=" << neg << " abs=" << abs;
+         }
+      }
+   }
+}
+
+TEST(AGX3SatImmFalu, EndToEndNirAndIrNoMaterialization)
+{
+   /* 1. IR pipeline: verify zero MOV_IMM materialization on AGX3B for
+    *    FMUL.sat and FFMA.sat with minifloat immediates, modifiers, and
+    *    high-bank uniforms. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index hi_u = agx_uniform(308, AGX_SIZE_32);
+
+      agx_index t0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *i0 = agx_fmul_to(b, t0, agx_neg(agx_abs(x)),
+                                  agx_immediate_f(0.5f));
+      i0->saturate = true;
+
+      agx_index t1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *i1 = agx_ffma_to(b, t1, agx_abs(x), agx_neg(y),
+                                  agx_immediate_f(1.0f));
+      i1->saturate = true;
+
+      agx_index t2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *i2 = agx_ffma_to(b, t2, x, hi_u, agx_immediate_f(0.5f));
+      i2->saturate = true;
+
+      agx_index t3 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *i3 = agx_ffma_to(b, t3, agx_neg(agx_abs(x)),
+                                  agx_immediate_f(0.5f),
+                                  agx_immediate_f(1.0f));
+      i3->saturate = true;
+
+      agx_unit_test(b, t0);
+      agx_unit_test(b, t1);
+      agx_unit_test(b, t2);
+      agx_unit_test(b, t3);
+
+      agx_lower_agx3_fma_sources(b->shader);
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_uniform_sources(b->shader);
+
+      unsigned mov_imms = 0, bitops = 0;
+      agx_foreach_instr_global(b->shader, J) {
+         mov_imms += J->op == AGX_OPCODE_MOV_IMM;
+         bitops += J->op == AGX_OPCODE_BITOP;
+      }
+      EXPECT_EQ(mov_imms, 0u);
+      EXPECT_EQ(bitops, 0u);
+      EXPECT_EQ(i0->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(i1->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(i2->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(i2->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(i3->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(i3->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_TRUE(i3->src[0].abs);
+      EXPECT_TRUE(i3->src[0].neg);
+
+      ralloc_free(mem);
+   }
+
+   /* 2. End-to-end NIR compilation on AGX3B (G17P): verify fsat of FMUL/FFMA
+    *    with minifloat immediates compiles cleanly and emits native saturated
+    *    f32mul / f32fma instructions with immediate operands. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_sat_imm_falu");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+
+      nir_def *in_ptr = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *out_ptr = agx_test_load_preamble(&nb, 1, 64, 4);
+      nir_def *u_scale = agx_test_load_preamble(&nb, 1, 32, 8);
+      nir_def *lane = nir_load_local_invocation_index(&nb);
+      nir_def *off = nir_u2u64(&nb, nir_imul_imm(&nb, lane, 8));
+      nir_def *xy = nir_load_global(&nb, 2, 32, nir_iadd(&nb, in_ptr, off));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(xy), 4, 0);
+      nir_def *x = nir_channel(&nb, xy, 0);
+      nir_def *y = nir_channel(&nb, xy, 1);
+
+      nir_def *r0 = nir_fsat(&nb, nir_fmul_imm(&nb, x, 0.5f));
+      nir_def *r1a = nir_fsat(&nb, nir_fmul_imm(&nb, nir_fneg(&nb, x), 0.5f));
+      nir_def *r1 = nir_fadd(&nb, r1a, nir_fsat(&nb, nir_fmul_imm(&nb, nir_fabs(&nb, y), 0.5f)));
+      nir_def *r2 =
+         nir_fsat(&nb, nir_ffma(&nb, x, y, nir_imm_float(&nb, 1.0f)));
+      nir_def *r3 =
+         nir_fsat(&nb, nir_ffma(&nb, x, u_scale, nir_imm_float(&nb, 0.5f)));
+      nir_def *r4 = nir_fsat(&nb, nir_ffma(&nb, nir_fneg(&nb, nir_fabs(&nb, x)),
+                                           nir_imm_float(&nb, 0.5f),
+                                           nir_imm_float(&nb, 1.0f)));
+
+      nir_def *sum = nir_fadd(&nb, nir_fadd(&nb, r0, r1),
+                              nir_fadd(&nb, nir_fadd(&nb, r2, r3), r4));
+      nir_intrinsic_instr *st = nir_store_global(
+         &nb, sum, nir_iadd(&nb, out_ptr, nir_u2u64(&nb, nir_imul_imm(&nb, lane, 4))));
+      nir_intrinsic_set_align(st, 4, 0);
+
+      agx_preprocess_nir(nb.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part))
+         << agx_last_compile_refusal();
+      ASSERT_NE(part.binary, nullptr);
+      ASSERT_GT(part.info.binary_size, 0u);
+
+      unsigned sat_mul_imm = 0, sat_fma_imm_addend = 0, ldimm_count = 0;
+      const uint8_t *bin = (const uint8_t *)part.binary;
+      size_t pos = 0;
+      while (pos < part.info.binary_size) {
+         const char *display = nullptr;
+         const signed ilen =
+            agx3b_instr_length(bin + pos, part.info.binary_size - pos, &display);
+         ASSERT_GT(ilen, 0) << "offset=" << pos;
+         uint64_t fields[AGX3_MAX_FIELDS];
+         memset(fields, 0xff, sizeof(fields));
+         const int ep = agx3_decode(&agx3b_table, bin + pos, (unsigned)ilen,
+                                    AGX3_MN_NONE, fields);
+         if (ep >= 0 && display) {
+            if (strncmp(display, "f32mul", 6) == 0 && fields[14] == 1u &&
+                (fields[25] == 1u || fields[42] == 1u))
+               sat_mul_imm++;
+            if (strncmp(display, "f32fma", 6) == 0 && fields[14] == 1u &&
+                fields[59] == 1u)
+               sat_fma_imm_addend++;
+            if (strncmp(display, "ldimm", 5) == 0)
+               ldimm_count++;
+         }
+         pos += (size_t)ilen;
+      }
+      EXPECT_GE(sat_mul_imm, 3u);
+      EXPECT_GE(sat_fma_imm_addend, 3u);
+      EXPECT_EQ(ldimm_count, 0u);
+
+      free(part.binary);
+      ralloc_free(nb.shader);
+   }
 }

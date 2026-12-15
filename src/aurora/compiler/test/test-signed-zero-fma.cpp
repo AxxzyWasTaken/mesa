@@ -174,10 +174,10 @@ TEST(SignedZeroFMA, NegatedMultiplicandFoldsIntoImmediate)
 
                   const unsigned r = swap ? 1 : 0;
                   const bool native_two_imm_abs =
+                     part.encoding == AGX_ISA_ENCODING_AGX3B ||
                      part.encoding == AGX_ISA_ENCODING_AGX3C;
-                  const bool agx3b_mul_imm_abs =
-                     part.encoding == AGX_ISA_ENCODING_AGX3B && absolute;
-                  const bool keep_abs = native_two_imm_abs || agx3b_mul_imm_abs;
+                  const bool agx3b_mul_imm_abs = false;
+                  const bool keep_abs = native_two_imm_abs;
                   ASSERT_EQ(I->op, AGX_OPCODE_FFMA);
                   EXPECT_FALSE(I->src[r].neg);
                   EXPECT_EQ(I->src[r].abs, keep_abs && absolute);
