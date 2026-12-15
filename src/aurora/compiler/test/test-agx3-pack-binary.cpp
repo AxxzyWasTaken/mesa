@@ -8032,7 +8032,7 @@ decode_m5_tex_ops(const uint8_t *code, size_t size)
          ops.push_back({
             unsigned(f[19]), unsigned(f[26]), wait, unsigned(f[27]),
             unsigned(f[144]), unsigned(f[145]), unsigned(f[43]),
-            unsigned(f[97]), unsigned(f[126]), at + len,
+            unsigned(f[97]), unsigned(f[126]), unsigned(f[77]), 0, at + len,
          });
       }
       at += len;
