@@ -160,7 +160,7 @@ agx_resource_setup(struct agx_device *dev, struct agx_resource *nresource)
       .levels = templ->last_level + 1,
       .writeable_image = templ->bind & PIPE_BIND_SHADER_IMAGE,
       /* G18G keeps sample-dependent metadata tiles and compact Z/S layers. */
-      .g18g = dev->chip == AGX_CHIP_G18G,
+      .g18g = agx_chip_is_agx3d(dev->chip),
 
       /* Ostensibly this should be based on the bind, but Gallium bind flags are
        * notoriously unreliable. The only cost of setting this excessively is a
@@ -2103,7 +2103,7 @@ static uint32_t
 agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
                      bool single_layer)
 {
-   if (dev->chip == AGX_CHIP_G18G && layout->policy == AIL_LAYOUT_POLICY_M5) {
+   if (agx_chip_is_agx3d(dev->chip) && layout->policy == AIL_LAYOUT_POLICY_M5) {
       if (single_layer)
          return 0;
 
@@ -3663,7 +3663,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
     * binds more than max_texture_samplers.
     */
    caps->combined_texture_units_all_stages =
-      agx_device(pscreen)->chip == AGX_CHIP_G18G;
+      agx_chip_is_agx3d(agx_device(pscreen)->chip);
 
    caps->max_render_targets = caps->fbfetch = 8;
    caps->fbfetch_coherent = true;
@@ -4243,7 +4243,7 @@ agx_screen_create(int fd, struct renderonly *ro,
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
     * sources), and one refused instruction drops the whole shader. mediump
     * is a precision floor: evaluate it at full precision on G18G. */
-   if (agx_screen->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(agx_screen->dev.chip))
       agx_screen->dev.debug |= AGX_DBG_NO16;
 
    int ret =

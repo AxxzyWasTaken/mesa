@@ -962,7 +962,7 @@ agx_native_descriptor_reject_batch(struct agx_batch *batch,
 static inline enum agx_chip
 agx_ioto_chip(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G18G ? AGX_CHIP_G17G : dev->chip;
+   return agx_chip_is_agx3d(dev->chip) ? AGX_CHIP_G17G : dev->chip;
 }
 
 /* The CDM barrier that ends an M5-profile compute dispatch: G17G's captured
@@ -972,7 +972,7 @@ agx_ioto_chip(const struct agx_device *dev)
 static inline uint8_t
 agx_m5_dispatch_barrier_flags(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G18G ? 0 : 5;
+   return agx_chip_is_agx3d(dev->chip) ? 0 : 5;
 }
 
 /* Can the CPU path (agx_swtnl.c) tessellate? The draw module tessellates only
@@ -1055,7 +1055,7 @@ agx_g18g_reencode_program(const struct agx_device *dev,
                           struct agx3_g17p_graphics_program *program,
                           bool api_program, unsigned shader_gprs)
 {
-   if (dev->chip != AGX_CHIP_G18G)
+   if (!agx_chip_is_agx3d(dev->chip))
       return true;
 
    const struct agx3_transcode_ioto ioto = {
@@ -2001,7 +2001,7 @@ agx_gallium_tilebuffer_layout(const struct agx_device *dev,
                               unsigned nr_cbufs, unsigned nr_samples,
                               bool layered)
 {
-   if (dev->chip != AGX_CHIP_G18G) {
+   if (!agx_chip_is_agx3d(dev->chip)) {
       const bool imageblock = agx_chip_native_imageblock(dev->chip);
       return agx_build_tilebuffer_layout_with_limits(
          formats, nr_cbufs, nr_samples, layered,
@@ -2011,7 +2011,7 @@ agx_gallium_tilebuffer_layout(const struct agx_device *dev,
 
    /* Native G18 retains three RGBA32 targets at 2x/4x: 96 KiB and 2048
     * raster samples, with the existing 32-KiB/1024-sample limits at 1x. */
-   const bool g18_native = dev->chip == AGX_CHIP_G18G &&
+   const bool g18_native = agx_chip_is_agx3d(dev->chip) &&
       (nr_samples == 1 || nr_samples == 2 || nr_samples == 4);
    /* Native1044 keeps up to eight RGBA32 outputs resident, with a 128-byte
     * sample and 32x32 tile. Native855 (verified in 1076) shows identical
@@ -2168,7 +2168,7 @@ agx_g18_msaa4_storage(const struct agx_device *dev,
       (rsrc->base.b.target == PIPE_TEXTURE_2D && rsrc->base.b.array_size == 1) ||
       (rsrc->base.b.target == PIPE_TEXTURE_2D_ARRAY && rsrc->base.b.array_size >= 1);
 
-   return dev->chip == AGX_CHIP_G18G &&
+   return agx_chip_is_agx3d(dev->chip) &&
           (rsrc->base.b.nr_samples == 2 || rsrc->base.b.nr_samples == 4) &&
           target_ok && rsrc->base.b.last_level == 0 &&
           rsrc->base.b.depth0 == 1 && !rsrc->layout.compressed &&
@@ -2222,10 +2222,10 @@ static bool
 agx_g18_msaa4_tile_layout(const struct agx_device *dev,
                           const struct agx_tilebuffer_layout *tib)
 {
-   if (dev->chip == AGX_CHIP_G18G && agx_g18g_ms_mrt_mask(tib))
+   if (agx_chip_is_agx3d(dev->chip) && agx_g18g_ms_mrt_mask(tib))
       return true;
 
-   if (dev->chip != AGX_CHIP_G18G ||
+   if (!agx_chip_is_agx3d(dev->chip) ||
        (tib->nr_samples != 2 && tib->nr_samples != 4) ||
        (tib->sample_size_B != 8 && tib->sample_size_B != 16) ||
        tib->tile_size != (tib->nr_samples == 2 ? 32 * 32 : 32 * 16) ||
@@ -2277,7 +2277,7 @@ agx_g18_native_ms_spills(const struct agx_batch *batch)
 {
    const struct agx_device *dev = agx_device(batch->ctx->base.screen);
    const struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
-   return dev->chip == AGX_CHIP_G18G && !tib->layered &&
+   return agx_chip_is_agx3d(dev->chip) && !tib->layered &&
           (tib->nr_samples == 2 || tib->nr_samples == 4) &&
           agx_tilebuffer_spills(tib);
 }
@@ -2451,7 +2451,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
        * this covers 10-bit RGB10X2/BGR10X2 whose packed RGB10A2 tile word
        * always carries 1.0 in channel 3.
        */
-      if ((dev->chip == AGX_CHIP_G18G ||
+      if ((agx_chip_is_agx3d(dev->chip) ||
            (agx_chip_agx3bc_path(dev->chip) &&
             cfg.channels == AGX_CHANNELS_R10G10B10A2)) &&
           desc->nr_channels == 4 &&
@@ -2534,7 +2534,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
              * the footprint, not the unit used to address the next layer.
              * Do not select it for compact subpage or mipmapped layouts.
              */
-            if (dev->chip == AGX_CHIP_G18G && block_access &&
+            if (agx_chip_is_agx3d(dev->chip) && block_access &&
                 target == PIPE_TEXTURE_2D_ARRAY && layers > 1 &&
                 cfg.levels == 1 && !tex->layout.compressed &&
                 tex->layout.layer_stride_B != 0 &&
@@ -2605,7 +2605,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
          (block_access &&
           agx_gallium_descriptor_generation_is_agx3(descriptor_generation)) ||
          descriptor_generation == AGX_DESCRIPTOR_GENERATION_10 :
-         (dev->chip != AGX_CHIP_G18G ||
+         (!agx_chip_is_agx3d(dev->chip) ||
           descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
           block_access || native_storage_write) &&
          agx_gallium_descriptor_generation_is_agx3(descriptor_generation);
@@ -2638,7 +2638,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
       /* Keep software addressing out of the Gen10 packet. The shader reads
        * this private tail through the same96-byte eMRT ABI as Gen9, while
        * the texture and PBE themselves retain their Gen10 encodings. */
-      if (dev->chip != AGX_CHIP_G18G || !emrt || block_access ||
+      if (!agx_chip_is_agx3d(dev->chip) || !emrt || block_access ||
           native_storage_write || cfg.extended || tex->layout.compressed ||
           cfg.level_offset_sw || !cfg.aligned_width_msaa_sw ||
           !util_is_power_of_two_nonzero(cfg.tile_width_sw) ||
@@ -2666,10 +2666,10 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
       cfg.layer_stride_sw = 0;
    }
 
-   const bool packed = dev->chip == AGX_CHIP_G18G
+   const bool packed = agx_chip_is_agx3d(dev->chip)
       ? agx_gallium_pack_g18_native_pbe(out, &cfg)
       : agx_gallium_pack_native_pbe(descriptor_generation, out, &cfg);
-   if (!packed && dev->chip == AGX_CHIP_G18G &&
+   if (!packed && agx_chip_is_agx3d(dev->chip) &&
        (dev->debug & AGX_DBG_FAULTTRACE)) {
       fprintf(stderr,
               "PBE_REFUSED format=%s target=%u dim=%u layout=%u level=%u "
@@ -3320,7 +3320,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        nir->info.fs.uses_sample_shading)
       key.fs.inside_sample_loop = true;
 
-   const bool g18_shared_uniform_base = dev->chip == AGX_CHIP_G18G &&
+   const bool g18_shared_uniform_base = agx_chip_is_agx3d(dev->chip) &&
       nir->info.stage == MESA_SHADER_COMPUTE && nir->info.shared_size;
 
    if (internal_kernel) {
@@ -3331,7 +3331,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        * 0..3 with descriptor index 0 (imgwci f79 0, f91 0), exactly this
        * lowering's contract; only its root differs (agx_launch). */
       compiled->g17p_storage_write =
-         dev->chip == AGX_CHIP_G18G && stage == MESA_SHADER_COMPUTE &&
+         agx_chip_is_agx3d(dev->chip) && stage == MESA_SHADER_COMPUTE &&
          agx_nir_lower_g17p_gallium_storage_write(nir, 1);
       const enum agx_descriptor_generation descriptor_generation =
          agx_chip_descriptor_generation(dev->chip);
@@ -3342,7 +3342,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
 
       NIR_PASS(_, nir, agx_nir_lower_sysvals, stage, true,
                texture_descriptor_size);
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (agx_chip_is_agx3d(dev->chip)) {
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   agx_nir_lower_g18_image_index, nir_metadata_control_flow,
                   (void *)&texture_descriptor_size);
@@ -3361,7 +3361,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
           BITSET_LAST_BIT(nir->info.images_used) != 0);
       unsigned uniform_base =
          compiled->g17p_storage_write
-            ? (dev->chip == AGX_CHIP_G18G ? AGX_G18G_STORAGE_ROOT_HALFS
+            ? (agx_chip_is_agx3d(dev->chip) ? AGX_G18G_STORAGE_ROOT_HALFS
                                           : AGX_G17P_STORAGE_ROOT_HALFS)
             : compiled->g17p_texture_resources
                  ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS
@@ -3597,7 +3597,7 @@ agx_upload_compiled_shader(struct agx_device *dev,
 static void
 agx_gallium_preprocess_nir(struct agx_device *dev, nir_shader *nir)
 {
-   if (dev->chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->chip))
       agx_preprocess_nir_g18g(nir);
    else
       agx_preprocess_nir_for_encoding(nir, agx_chip_isa_encoding(dev->chip));
@@ -3770,7 +3770,7 @@ agx_compile_variant(struct agx_device *dev,
     * later API calls, once per context, and the count an application sees
     * would depend on earlier work rather than on its own commands. */
    struct util_debug_callback *debug =
-      debug_cb && (dev->chip != AGX_CHIP_G18G || so->report_shader_info)
+      debug_cb && (!agx_chip_is_agx3d(dev->chip) || so->report_shader_info)
          ? debug_cb
          : NULL;
 
@@ -3809,7 +3809,7 @@ agx_compile_variant(struct agx_device *dev,
    } else if (custom_borders) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border_native,
                agx_shadow_gather_custom_border(dev->chip),
-               dev->chip == AGX_CHIP_G18G,
+               agx_chip_is_agx3d(dev->chip),
                &custom_border_supported);
    }
    struct agx_unlinked_uvs_layout uvs = {0};
@@ -3866,7 +3866,7 @@ agx_compile_variant(struct agx_device *dev,
             NIR_PASS(_, nir, nir_opt_dce);
             nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
          }
-         if (dev->chip == AGX_CHIP_G18G) {
+         if (agx_chip_is_agx3d(dev->chip)) {
             if (key->layer_as_varying)
                NIR_PASS(_, nir, agx_nir_lower_default_layer);
             NIR_PASS(_, nir, agx_nir_lower_uvs, &uvs, key->layer_as_varying,
@@ -3973,7 +3973,7 @@ agx_compile_variant(struct agx_device *dev,
        * multisample stencil resolve still rasterizes into a single-sample
        * destination, and its tile stores use the whole-pixel protocol. */
       if ((((agx_chip_native_agx3(dev->chip) && key->nr_samples <= 1) ||
-           (dev->chip == AGX_CHIP_G18G && keyed_samples == 1)) &&
+           (agx_chip_is_agx3d(dev->chip) && keyed_samples == 1)) &&
           nir->info.fs.uses_sample_shading) ||
           (agx_chip_g17_m5(dev->chip) && key->nr_samples == 1)) {
          NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
@@ -3982,7 +3982,7 @@ agx_compile_variant(struct agx_device *dev,
       /* Keep helper invocation intact until one-sample specialization has
        * removed per-sample execution. Lowering it in the serialized shader
        * would leave a multisample coverage test after that collapse. */
-      if (dev->chip == AGX_CHIP_G18G && so->info.uses_sample_shading)
+      if (agx_chip_is_agx3d(dev->chip) && so->info.uses_sample_shading)
          NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, true);
 
       /* AGX3 has no equivalent of the AGX2 machine code agx_fast_link()
@@ -4000,7 +4000,7 @@ agx_compile_variant(struct agx_device *dev,
        * G18 colour shaders instead expand both linked parts with the same
        * per-sample export layout below.
        */
-      if (dev->chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->chip) &&
           (keyed_samples == 1 || keyed_samples == 2 || keyed_samples == 4) &&
           agx_nir_needs_sample_count(nir))
          NIR_PASS(_, nir, agx_nir_specialize_sample_count, keyed_samples);
@@ -4009,7 +4009,7 @@ agx_compile_variant(struct agx_device *dev,
                                   BITFIELD64_BIT(FRAG_RESULT_STENCIL);
       const bool unrolled_samples =
          ((agx_chip_native_agx3(dev->chip) && key->nr_samples > 1) ||
-          (dev->chip == AGX_CHIP_G18G &&
+          (agx_chip_is_agx3d(dev->chip) &&
            (key->nr_samples == 2 || key->nr_samples == 4))) &&
          nir->info.fs.uses_sample_shading &&
          !(nir->info.outputs_written & ~zs_outputs);
@@ -4063,11 +4063,11 @@ agx_compile_variant(struct agx_device *dev,
          unsigned rt_spill = rt_spill_base;
          NIR_PASS(_, nir, agx_nir_lower_tilebuffer_with_conversions, &tib, NULL,
                   &rt_spill, NULL, &translucent, false,
-                  dev->chip == AGX_CHIP_G18G,
-                  dev->chip == AGX_CHIP_G18G,
-                  dev->chip == AGX_CHIP_G18G,
+                  agx_chip_is_agx3d(dev->chip),
+                  agx_chip_is_agx3d(dev->chip),
+                  agx_chip_is_agx3d(dev->chip),
                   agx_chip_agx3bc_path(dev->chip),
-                  dev->chip == AGX_CHIP_G18G);
+                  agx_chip_is_agx3d(dev->chip));
          if (rt0_resident)
             NIR_PASS(_, nir, agx_nir_rebind_spilled_rts);
       }
@@ -4103,7 +4103,7 @@ agx_compile_variant(struct agx_device *dev,
       }
 
       if (unrolled_samples) {
-         if (dev->chip == AGX_CHIP_G18G) {
+         if (agx_chip_is_agx3d(dev->chip)) {
             /* Keep memory side effects and coverage predicates in each
              * statically specialized body. The AGX2 loop otherwise depends
              * on optimizer unrolling and can reach unsupported loop forms. */
@@ -4118,7 +4118,7 @@ agx_compile_variant(struct agx_device *dev,
          /* Nothing is left for the linker to wrap. */
          nir->info.fs.uses_sample_shading = false;
          epilog_key.sample_shading = false;
-      } else if (dev->chip == AGX_CHIP_G18G &&
+      } else if (agx_chip_is_agx3d(dev->chip) &&
                  (key->nr_samples == 2 || key->nr_samples == 4) &&
                  nir->info.fs.uses_sample_shading && !nir->info.writes_memory) {
          /* Each invocation exports its own colours. The epilog repeats the
@@ -4249,7 +4249,7 @@ agx_compile_variant(struct agx_device *dev,
          NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update_m5);
       else
          NIR_PASS(_, nir, agx_nir_lower_sample_mask);
-      if (dev->chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->chip) &&
           (key->nr_samples == 2 || key->nr_samples == 4) &&
           !nir->info.fs.early_fragment_tests) {
          NIR_PASS(_, nir, agx_nir_mark_g18_sample_mask_tests);
@@ -4269,7 +4269,7 @@ agx_compile_variant(struct agx_device *dev,
    /* G18G adds AGX_NIR_TEXTURE_GENERATION_G18G to keep its own forms. */
    NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store_for_generation,
             agx_chip_descriptor_generation(dev->chip) |
-               (dev->chip == AGX_CHIP_G18G ? AGX_NIR_TEXTURE_GENERATION_G18G
+               (agx_chip_is_agx3d(dev->chip) ? AGX_NIR_TEXTURE_GENERATION_G18G
                                            : 0));
 
    struct agx_compiled_shader *compiled = agx_compile_nir(
@@ -4278,7 +4278,7 @@ agx_compile_variant(struct agx_device *dev,
       NULL, attrib_components_read);
    compiled->g17p_custom_border_emulation =
       custom_borders &&
-      (dev->chip != AGX_CHIP_G18G || custom_border_supported);
+      (!agx_chip_is_agx3d(dev->chip) || custom_border_supported);
 
    if (so->type == MESA_SHADER_FRAGMENT) {
       /* XXX: don't replicate this all over the driver */
@@ -4354,7 +4354,7 @@ agx_compile_variant(struct agx_device *dev,
       }
 
       struct agx_unlinked_uvs_layout uvs = {0};
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (agx_chip_is_agx3d(dev->chip)) {
          const bool layer_as_varying =
             key_->gs.flat_varyings & VARYING_BIT_LAYER;
          if (layer_as_varying)
@@ -5672,7 +5672,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    unsigned nr_images = BITSET_LAST_BIT(nir->info.images_used);
    so->info.image_address_mask = 0;
    so->info.image_pbe_mask = 0;
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       NIR_PASS(_, nir, agx_nir_lower_bound_image_atomics);
       NIR_PASS(_, nir, agx_nir_lower_bound_ms_image_stores);
    }
@@ -5707,16 +5707,16 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
 
    struct agx_lower_bindings_options binding_options = {
       .uses_bindless_samplers = &so->uses_bindless_samplers,
-      .image_address_mask = dev->chip == AGX_CHIP_G18G
+      .image_address_mask = agx_chip_is_agx3d(dev->chip)
                               ? &so->info.image_address_mask : NULL,
-      .image_pbe_mask = dev->chip == AGX_CHIP_G18G
+      .image_pbe_mask = agx_chip_is_agx3d(dev->chip)
                           ? &so->info.image_pbe_mask : NULL,
       .g17p_plain_txf_crawl = agx_chip_agx3bc_path(dev->chip),
       .table_index_crawls = agx_chip_hal300_path(dev->chip),
-      .native_buffer_metadata = dev->chip == AGX_CHIP_G18G,
+      .native_buffer_metadata = agx_chip_is_agx3d(dev->chip),
       .g17p_native_sampler_handles =
          agx_chip_agx3_path(dev->chip),
-      .g18 = dev->chip == AGX_CHIP_G18G,
+      .g18 = agx_chip_is_agx3d(dev->chip),
       .g17p_bindless_storage = agx_chip_native_agx3(dev->chip),
       .image_records = agx_chip_native_agx3(dev->chip) ? 3 : 2,
       .bindful_sampler_count =
@@ -5739,7 +5739,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    so->info.reads_cb0 = agx_shader_reads_cb0(nir);
    so->info.nr_bindful_textures = BITSET_LAST_BIT(nir->info.textures_used);
    so->info.nr_bindful_images =
-      dev->chip == AGX_CHIP_G18G
+      agx_chip_is_agx3d(dev->chip)
          ? MAX2(nr_images, BITSET_LAST_BIT(nir->info.images_used))
          : BITSET_LAST_BIT(nir->info.images_used);
 
@@ -5749,7 +5749,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    /* Native988: API fragment Layer is an ordinary flat coefficient. Internal
     * background programs bypass this API-shader initializer and keep their
     * distinct load_layer_id register contract. */
-   if (dev->chip == AGX_CHIP_G18G && nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if (agx_chip_is_agx3d(dev->chip) && nir->info.stage == MESA_SHADER_FRAGMENT) {
       const nir_lower_sysvals_to_varyings_options layer = {.layer_id = true};
       NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &layer);
    }
@@ -5918,7 +5918,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       /* G18 sample-shading variants must specialize first. Their original
        * uses_sample_shading flag already keys the raster sample count. */
-      if (dev->chip != AGX_CHIP_G18G || !nir->info.fs.uses_sample_shading)
+      if (!agx_chip_is_agx3d(dev->chip) || !nir->info.fs.uses_sample_shading)
          NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, true);
       so->info.uses_sample_shading = nir->info.fs.uses_sample_shading;
       so->info.needs_sample_count =
@@ -5975,7 +5975,7 @@ agx_shader_compile_sync(struct agx_screen *screen, struct pipe_context *pctx,
 
    /* G18G surfaces backend encoding refusals as link-time errors when st/mesa
     * requests compile-error reporting (WebGL). */
-   if (screen->dev.chip == AGX_CHIP_G18G && report_compile_error)
+   if (agx_chip_is_agx3d(screen->dev.chip) && report_compile_error)
       return true;
 
    if (pctx->debug.debug_message && !pctx->debug.async)
@@ -6577,7 +6577,7 @@ agx_prepare_meta_nir(struct agx_device *dev, nir_shader *nir,
     * G18G compiles its prolog and epilog for the sample count keyed here.
     */
    unsigned compile_samples = 0;
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       compile_samples = nr_samples;
    } else if (builder == build_g17p_fs_epilog) {
       const struct agx_fs_epilog_key *fs = data;
@@ -6869,7 +6869,7 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
       prolog = agx_build_meta_shader_internal(
          ctx, build_fs_prolog, &key->prolog.fs, sizeof(key->prolog.fs), true,
          false, key->prolog.fs.cf_base,
-         agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G
+         agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip)
             ? key->epilog.fs.nr_samples : 0,
          false);
 
@@ -6887,7 +6887,7 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
             agx_chip_native_agx3(agx_device(ctx->base.screen)->chip) ||
                   (agx_chip_g17_m5(chip) && key->epilog.fs.nr_samples > 1)
                ? build_g17p_fs_epilog
-            : agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G &&
+            : agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip) &&
                   (key->epilog.fs.nr_samples == 2 ||
                    key->epilog.fs.nr_samples == 4)
                ? build_g18_msaa4_fs_epilog
@@ -7126,7 +7126,7 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
    const uint32_t key_dirty =
       AGX_DIRTY_VS_PROG | AGX_DIRTY_VERTEX | AGX_DIRTY_XFB |
       (g17g ? AGX_DIRTY_FS_PROG : 0) |
-      (dev->chip == AGX_CHIP_G18G ? AGX_DIRTY_PRIM | AGX_DIRTY_FS_PROG : 0);
+      (agx_chip_is_agx3d(dev->chip) ? AGX_DIRTY_PRIM | AGX_DIRTY_FS_PROG : 0);
    if (!((ctx->dirty & key_dirty) ||
          ctx->stage[MESA_SHADER_TESS_EVAL].dirty ||
          ctx->stage[MESA_SHADER_GEOMETRY].dirty ||
@@ -7155,9 +7155,9 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
             BITFIELD64_BIT(VARYING_SLOT_POS);
    }
 
-   key.omit_point_size = key.hw && dev->chip == AGX_CHIP_G18G &&
+   key.omit_point_size = key.hw && agx_chip_is_agx3d(dev->chip) &&
                          batch->reduced_prim == MESA_PRIM_LINES;
-   key.layer_as_varying = key.hw && dev->chip == AGX_CHIP_G18G && fs &&
+   key.layer_as_varying = key.hw && agx_chip_is_agx3d(dev->chip) && fs &&
                          (fs->info.inputs_flat_shaded & VARYING_BIT_LAYER);
 
    agx_update_shader(ctx, &ctx->vs, MESA_SHADER_VERTEX,
@@ -7493,14 +7493,14 @@ agx_update_fs(struct agx_batch *batch)
     * get_num_samples() to a constant of the pipeline's raster sample count
     * (metal-nt applegpu_g17g/applegpu_g18g, m6-num-samples: ldimm 1 at 1x,
     * ldimm 4 at 4x). Key the count so the variant can do the same. */
-   if (dev->chip == AGX_CHIP_G18G &&
+   if (agx_chip_is_agx3d(dev->chip) &&
        ctx->stage[MESA_SHADER_FRAGMENT].shader->info.needs_sample_count) {
       key.nr_samples = nr_samples;
    }
 
    /* G18 coverage updates have different encodings at 1x and 4x. Never
     * reuse a 1x discard/sample-mask program on a multisample attachment. */
-   if (dev->chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->chip))
       key.nr_samples = nr_samples;
 
    if (ctx->stage[MESA_SHADER_FRAGMENT].shader->info.uses_fbfetch) {
@@ -7583,7 +7583,7 @@ agx_update_fs(struct agx_batch *batch)
     * Keep preservation when any part can update coverage, depth, stencil,
     * memory or another colour attachment. Such programs are not no-ops.
     */
-   if (dev->chip == AGX_CHIP_G18G &&
+   if (agx_chip_is_agx3d(dev->chip) &&
        !(ctx->blend->store &
          (PIPE_CLEAR_COLOR0 * BITFIELD_MASK(batch->key.nr_cbufs))) &&
        ctx->fs->b.info.tag_write_disable &&
@@ -7601,7 +7601,7 @@ agx_update_fs(struct agx_batch *batch)
     * colour channel masked off left (0,0,0,0) where the clear had been. Keep
     * the destination with a load/store pair, as G17P does. G17G is left as
     * its validated line has it. */
-   if (agx_chip_g17_m5(dev->chip) && dev->chip != AGX_CHIP_G17G)
+   if (agx_chip_g17_m5(dev->chip) && !agx_chip_m5_paths(dev->chip))
       link_key.epilog.fs.preserve_zero_mask = true;
 
    if (agx_g18_native_ms_spills(batch)) {
@@ -7614,14 +7614,14 @@ agx_update_fs(struct agx_batch *batch)
    /* Both colour parts have already been expanded over these samples. A
     * shader with memory writes retains the external-loop refusal until its
     * side effects can be predicated on each sample's live coverage. */
-   if (dev->chip == AGX_CHIP_G18G && (nr_samples == 2 || nr_samples == 4) &&
+   if (agx_chip_is_agx3d(dev->chip) && (nr_samples == 2 || nr_samples == 4) &&
        ctx->fs->so && !ctx->fs->so->info.writes_memory)
       link_key.nr_samples_shaded = 0;
 
    /* A depth-only sample-shaded G18 main already contains its statically
     * unrolled depth stores. Keep write_z in the compiled shader's state
     * metadata for PPP, but do not link another store from unused exports. */
-   if (dev->chip == AGX_CHIP_G18G && (nr_samples == 2 || nr_samples == 4) &&
+   if (agx_chip_is_agx3d(dev->chip) && (nr_samples == 2 || nr_samples == 4) &&
        ctx->fs->so && ctx->fs->so->info.uses_sample_shading &&
        !ctx->fs->epilog_key.sample_shading &&
        ctx->fs->b.info.writes_sample_mask && ctx->fs->epilog_key.write_z) {
@@ -7665,7 +7665,7 @@ agx_update_fs(struct agx_batch *batch)
     * Without that the epilog read the legacy halves 4..11, which hold the
     * sampler pointer, and every constant-colour blend from a textured
     * fragment used a constant of zero (Qt Quick's default text material). */
-   const bool g18g = dev->chip == AGX_CHIP_G18G;
+   const bool g18g = agx_chip_is_agx3d(dev->chip);
    if ((agx_chip_agx3bc_path(dev->chip) || g18g) &&
        agx_nr_tex_descriptors(batch, ctx->fs) != 0 &&
        !agx_g17p_fragment_blend_constant_base(
@@ -8056,7 +8056,7 @@ agx_build_meta_shader_internal(struct agx_context *ctx,
 
    struct agx_compiled_shader *shader = agx_compile_nir_tile(
       dev, b.shader, NULL,
-      dev->chip == AGX_CHIP_G18G ? MESA_SHADER_COMPUTE : b.shader->info.stage,
+      agx_chip_is_agx3d(dev->chip) ? MESA_SHADER_COMPUTE : b.shader->info.stage,
       internal_kernel,
       !prolog && !(!agx_chip_native_agx3(dev->chip) &&
                    b.shader->info.stage == MESA_SHADER_FRAGMENT &&
@@ -8397,7 +8397,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
    /* G18G: refresh the whole software table, including unbound entries,
     * whenever image/sampler-view state changes. Allocation padding is not
     * view size. */
-   if (agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip)) {
       memset(unif->texture_buffer_size, 0, sizeof(unif->texture_buffer_size));
       memset(unif->image_buffer_size, 0, sizeof(unif->image_buffer_size));
       memset(unif->texture_buffer_rgb32, 0, sizeof(unif->texture_buffer_rgb32));
@@ -8476,7 +8476,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       agx_batch_reads_stage(batch, rsrc, stage);
 
       /* Admit only resources covered by the native-backed stored path. */
-      if (dev->chip == AGX_CHIP_G18G && rsrc->base.b.nr_samples > 1 &&
+      if (agx_chip_is_agx3d(dev->chip) && rsrc->base.b.nr_samples > 1 &&
           !agx_g18_msaa4_storage(dev, rsrc, tex->format)) {
          agx_native_descriptor_reject_batch(batch, "G18G multisample texture");
          return;
@@ -8598,7 +8598,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       if (cs->so->info.image_address_mask & BITFIELD64_BIT(i)) {
          uint32_t metadata[10];
          if (!agx_image_address_metadata(metadata, view) ||
-             (view->resource->nr_samples > 1 && dev->chip != AGX_CHIP_G18G)) {
+             (view->resource->nr_samples > 1 && !agx_chip_is_agx3d(dev->chip))) {
             agx_native_descriptor_reject_batch(batch, "G18G raw image layout");
             return;
          }
@@ -8609,7 +8609,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * raw MS stores use the validated software metadata above. Neither
        * path consumes a PBE; ordinary image writes and sideband users still
        * require their own native encoding proof. */
-      if (dev->chip == AGX_CHIP_G18G && view->resource &&
+      if (agx_chip_is_agx3d(dev->chip) && view->resource &&
           view->resource->nr_samples > 1 &&
           (needs_pbe || cs->so->info.reads_image_sideband ||
            !agx_g18_msaa4_storage(dev, agx_resource(view->resource),
@@ -8655,7 +8655,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * Bind the null PBE instead of the image's, whose AGX2 software
        * sideband (filled for every writeable image) has no Gen10 encoding
        * and would drop the batch. */
-      if (dev->chip == AGX_CHIP_G18G && !needs_pbe) {
+      if (agx_chip_is_agx3d(dev->chip) && !needs_pbe) {
          if (!agx_gallium_set_null_native_pbe(descriptor_generation, pbe)) {
             agx_native_descriptor_reject_batch(batch, "null storage PBE");
             return;
@@ -8682,7 +8682,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
        * out; only an image atomic or texel address would read it. */
       const bool native_storage_write =
          (cs->g17p_storage_write && i == 0) ||
-         (dev->chip == AGX_CHIP_G18G && !cs->so->info.reads_image_sideband);
+         (agx_chip_is_agx3d(dev->chip) && !cs->so->info.reads_image_sideband);
       if (!agx_batch_upload_pbe_internal(batch, pbe, view, false, false, false,
                                          false, native_storage_write, NULL))
          {
@@ -8950,7 +8950,7 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
    struct agx_device *dev = agx_device(ctx->base.screen);
    const bool native = agx_chip_native_agx3(dev->chip);
    /* G18G uses the same native table, packed by agx_pack_g17_api_sampler(). */
-   const bool g18 = dev->chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->chip);
    size_t sampler_length = native || g18 || agx_chip_g17_m5(dev->chip)
       ? agx_chip_sampler_heap_element_size(dev->chip)
       : AGX_SAMPLER_LENGTH + (custom_borders ? AGX_BORDER_LENGTH : 0);
@@ -9548,7 +9548,7 @@ agx_graphics_tps_frame(const struct agx_device *dev,
 {
    const uint32_t frame =
       MAX2(linked->scratch_size, linked->agx3_spectpr_scratch_size);
-   return dev->chip == AGX_CHIP_G18G ? ALIGN_POT(frame, 16) : frame;
+   return agx_chip_is_agx3d(dev->chip) ? ALIGN_POT(frame, 16) : frame;
 }
 
 static uint64_t
@@ -10292,7 +10292,7 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
     * the shared TA/3D pool from this render's resource suffix, and only
     * inside the envelope that sizing is evidenced for. Without the feature
     * the draw keeps its original refusal. */
-   const bool g18_tps = dev->chip == AGX_CHIP_G18G && desc.scratch_size;
+   const bool g18_tps = agx_chip_is_agx3d(dev->chip) && desc.scratch_size;
    if (g18_tps) {
       if (!(dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH))
          AGX3_PROGRAM_REFUSE("Ioto program generation");
@@ -10370,7 +10370,7 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
       }
       memcpy(t.cpu, program.bytes, program.length);
       program_length = program.length;
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (agx_chip_is_agx3d(dev->chip)) {
          agx_g18_note_program(batch, desc.fragment, linked->nr_gprs,
                               desc.scratch_size, desc.compiler_d / 2);
       }
@@ -10950,7 +10950,7 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
    if (phys_stage != MESA_SHADER_COMPUTE)
       batch->m5_shader_writes |= cs->so && cs->so->info.writes_memory;
 
-   if (dev->chip == AGX_CHIP_G18G && phys_stage != MESA_SHADER_COMPUTE)
+   if (agx_chip_is_agx3d(dev->chip) && phys_stage != MESA_SHADER_COMPUTE)
       return agx_build_agx3_graphics_program(batch, cs, linked, full_va, why);
    if (agx_chip_g17_m5(dev->chip) && phys_stage != MESA_SHADER_COMPUTE)
       return agx_build_native_g17g_graphics_program(batch, cs, linked, full_va);
@@ -11939,7 +11939,7 @@ agx_g18_append_compute(struct agx_batch *batch,
                        size_t range_count, unsigned variable_shared_mem)
 {
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
-   const bool g18 = dev->chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->chip);
    /* Mode 2 reads the whole grid -- three global thread counts then three
     * local sizes -- from six u32 in GPU memory, so the workgroup this call
     * was handed is not the one that launches and must not be validated. */
@@ -12219,13 +12219,13 @@ agx_g18_append_compute(struct agx_batch *batch,
       /* A G18 launch normalizes the template for a 1D grid. The raw native
        * append helper does not apply the semantic packer's bits17..19 mask.
        * Keep bit23 and higher-dimensional launches intact. */
-      if (dev->chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->chip) &&
           direct.size[1] < 2 && direct.size[2] < 2)
          g17g_launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
       /* Apple's G18 threadgroup-memory kernel (native kick 18, reduction)
        * launches with word0 bit 23 set. Without it, the 64-thread reduction
        * summed only 16 lanes on hardware (Mesa165, run164). */
-      if (dev->chip == AGX_CHIP_G18G && shared)
+      if (agx_chip_is_agx3d(dev->chip) && shared)
          g17g_launch.launch_template.word0 |= UINT32_C(1) << 23;
 
       if (!(g18 ? agx3_g17g_native_compute_dispatch_append(
@@ -12403,7 +12403,7 @@ agx_precomp_shader_launchable(const struct agx_device *dev,
    if (!cs)
       return false;
 
-   const bool g18 = dev->chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->chip);
    const bool native_agx3 = agx_chip_native_agx3(dev->chip);
    const bool g17_m5 = agx_chip_g17_m5(dev->chip);
    if (!g18 && !native_agx3 && !g17_m5)
@@ -12456,7 +12456,7 @@ agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
    batch->compute_internal = true;
 
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
-   const bool g18 = dev->chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->chip);
 
    if ((dev->debug & AGX_DBG_FAULTTRACE) &&
        (cs->info.nr_preamble_gprs || cs->info.agx3_tps_size ||
@@ -12823,7 +12823,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
    struct agx_precompiled_shader *cs =
       agx_get_precompiled(&batch->ctx->bg_eot, program);
 
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       /* G18G's libagx table leaves out the kernels its encoders cannot take
        * yet (asahi_clc), so a precompiled kernel -- the tessellator, the
        * geometry and restart prefix sums, query copies -- can be absent
@@ -13021,7 +13021,7 @@ static bool
 agx_g18g_wide_sample_tile(const struct agx_device *dev,
                           const struct agx_tilebuffer_layout *tib)
 {
-   return dev->chip == AGX_CHIP_G18G && tib->sample_size_B == 16 &&
+   return agx_chip_is_agx3d(dev->chip) && tib->sample_size_B == 16 &&
           ((tib->nr_samples == 1 && tib->tile_size == 32 * 32) ||
            agx_g18_msaa4_tile_layout(dev, tib));
 }
@@ -13041,11 +13041,11 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
     * logs/m5-state-matrix-c-native-hv-20260914-055541).
     */
    const bool no_color = batch->key.nr_cbufs == 0;
-   const unsigned word_mask = dev->chip == AGX_CHIP_G18G
+   const unsigned word_mask = agx_chip_is_agx3d(dev->chip)
                                 ? agx_g18g_word_mrt_mask(&key->tib) |
                                      agx_g18g_raw32_mrt_mask(&key->tib) |
                                      agx_g18g_native_mixed_mask(&key->tib) : 0;
-   const unsigned ms_mask = dev->chip == AGX_CHIP_G18G
+   const unsigned ms_mask = agx_chip_is_agx3d(dev->chip)
                               ? agx_g18g_ms_mrt_mask(&key->tib) : 0;
    const unsigned mrt_mask = word_mask | ms_mask;
    const unsigned target_mask = no_color ? 0 : mrt_mask ? mrt_mask : 1;
@@ -13079,7 +13079,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
     * every clear-only batch of capture 1121 clears all of its attachments,
     * and every load workload of capture 1130 reloads all of them; a
     * clear/reload mix of a mixed-format layout has no witness. */
-   if (dev->chip == AGX_CHIP_G18G && !store &&
+   if (agx_chip_is_agx3d(dev->chip) && !store &&
        agx_g18g_native_mixed_mask(&key->tib) && has_clear == has_load)
       return agx_reject_g17g_tile(batch, "M5 mixed-format background operation");
    const enum agx_bg_eot_op op = key->op[first_rt];
@@ -13105,7 +13105,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
                       (store ? op != AGX_EOT_STORE
                              : (op != AGX_BG_CLEAR && op != AGX_BG_LOAD))) ||
        (key->tib.layered &&
-         (dev->chip != AGX_CHIP_G18G ||
+         (!agx_chip_is_agx3d(dev->chip) ||
           (targets != 1 && !no_color && !word_mask) ||
          (key->tib.nr_samples != 1 && !msaa4) || batch->key.resolve)) ||
        (key->tib.nr_samples != 1 && !msaa4) ||
@@ -13188,7 +13188,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
       static const uint16_t g18_array_sizes[] =
          {0, 88, 126, 156, 186, 220, 254, 288, 322};
       const unsigned eot_size =
-         dev->chip == AGX_CHIP_G18G
+         agx_chip_is_agx3d(dev->chip)
             ? (key->tib.layered ? g18_array_sizes[targets] : g18_sizes[targets])
             : 78;
       if (shader->info.binary_size != eot_size || shader->info.nr_gprs != 8 ||
@@ -13211,7 +13211,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
        * names the attachment format, as RGB10A2's does. Other G18 layouts keep
        * the raw-word R32_UINT PBE that pairs with their W32 store. */
       const bool native_mixed =
-         dev->chip == AGX_CHIP_G18G && agx_g18g_native_mixed_mask(&key->tib);
+         agx_chip_is_agx3d(dev->chip) && agx_g18g_native_mixed_mask(&key->tib);
       u_foreach_bit(rt, target_mask) {
          struct pipe_image_view view = image_view_for_surface(
             resolve_store ? &resolve_surf : &batch->key.cbufs[rt]);
@@ -13224,7 +13224,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
          if (raw_f16 != PIPE_FORMAT_NONE) {
             view.format = raw_f16;
          } else {
-            view.format = dev->chip == AGX_CHIP_G18G && !native_mixed &&
+            view.format = agx_chip_is_agx3d(dev->chip) && !native_mixed &&
                                 view.format == PIPE_FORMAT_R11G11B10_FLOAT
                              ? PIPE_FORMAT_R32_UINT
                              : util_format_linear(view.format);
@@ -13364,7 +13364,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
                                   shader->info.nr_gprs) ||
        program.length > capacity)
       return agx_reject_g17g_tile(batch, "M5 tile Ioto program");
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       agx_g18_note_tile(batch, store, shader->info.nr_gprs,
                         shader->info.agx3_staging_halfs);
    }
@@ -14072,7 +14072,7 @@ agx_g18_layered_d16_outside_native(const struct agx_device *dev,
 {
    const struct pipe_surface *zs = &batch->key.zsbuf;
 
-   if (dev->chip != AGX_CHIP_G18G || !zs->texture ||
+   if (!agx_chip_is_agx3d(dev->chip) || !zs->texture ||
        agx_resource(zs->texture)->layout.format != PIPE_FORMAT_Z16_UNORM)
       return false;
 
@@ -14194,7 +14194,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       }
    }
 
-   if (dev->chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->chip))
       return agx_build_g17g_bg_eot(batch, &key, store);
    if (agx_chip_g17_m5(dev->chip))
       return agx_build_native_g17g_bg_eot(batch, &key, store, partial_render);
@@ -15083,7 +15083,7 @@ agx_batch_init_state(struct agx_batch *batch)
     * with another that caused stale data to be cached and the CPU wrote to it
     * in the meantime.
     */
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       /* None of the J873 native render or compute streams (sessions-20260925
        * a, b, g1, g2) contains the barrier word 0x21000960, so its G18G
        * encoding has no witness. Emit none, as Apple's streams do. */
@@ -16290,13 +16290,13 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
       };
    }
    viewport_fields.viewport_control_raw =
-      dev->chip == AGX_CHIP_G18G &&
+      agx_chip_is_agx3d(dev->chip) &&
       agx_g18_viewports_overlap(ctx->viewport, viewport_count);
    /* HAL300 binds a complete bias record, not the legacy array index. Keep
     * it current on raster state changes even for a non-triangle draw: a
     * later triangle may reuse it, while its ISP enable is per primitive.
     */
-   const bool bias_active = dev->chip == AGX_CHIP_G18G && rast->depth_bias &&
+   const bool bias_active = agx_chip_is_agx3d(dev->chip) && rast->depth_bias &&
       (rast->base.offset_units != 0.0f || rast->base.offset_scale != 0.0f);
    float bias = bias_active ? rast->base.offset_units * 2.0f : 0.0f;
    if (bias_active && batch->key.zsbuf.texture &&
@@ -16378,7 +16378,7 @@ agx_g18_layered_d16_native(const struct agx_device *dev,
    const struct pipe_surface *cb = &key->cbufs[0];
    const struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
 
-   if (dev->chip != AGX_CHIP_G18G || !zs->texture || key->nr_cbufs != 1 ||
+   if (!agx_chip_is_agx3d(dev->chip) || !zs->texture || key->nr_cbufs != 1 ||
        !cb->texture || tib->nr_samples != 1 || tib->spilled[0] ||
        util_format_get_blocksize(tib->logical_format[0]) != 4)
       return false;
@@ -16425,7 +16425,7 @@ agx_g18_msaa_memory_shader(struct agx_context *ctx, struct agx_batch *batch)
     * exports, stencil and external sample loops are different contracts.
     * write_z with writes_sample_mask is the main's own DEPTHF feedback;
     * agx_update_fs clears that duplicate epilog export before linking. */
-   const bool admitted = dev->chip == AGX_CHIP_G18G &&
+   const bool admitted = agx_chip_is_agx3d(dev->chip) &&
           (samples == 2 || samples == 4) && fs && fs->so && fs->so->info.writes_memory &&
           fs->so->info.uses_sample_shading && !fs->so->info.uses_fbfetch &&
           !fs->b.info.early_fragment_tests &&
@@ -16438,7 +16438,7 @@ agx_g18_msaa_memory_shader(struct agx_context *ctx, struct agx_batch *batch)
               "G18_MSAA_MEMORY_PROFILE samples=%u enabled=%u sample=%u "
               "fbfetch=%u early=%u epilog_sample=%u colours=%#x "
               "write_z=%u write_s=%u write_mask=%u reads_tib=%u\n",
-              samples, dev->chip == AGX_CHIP_G18G,
+              samples, agx_chip_is_agx3d(dev->chip),
               fs->so->info.uses_sample_shading,
               fs->so->info.uses_fbfetch, fs->b.info.early_fragment_tests,
               fs->epilog_key.sample_shading, fs->epilog_key.loc_written,
@@ -16736,7 +16736,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * binding table. Vertex outputs retained for transform feedback still
     * contribute to the UVS counts, even when the fragment ignores them. */
    const bool general_varyings =
-      dev->chip == AGX_CHIP_G18G && cf &&
+      agx_chip_is_agx3d(dev->chip) && cf &&
       (cf->nr_bindings || !cf->nr_cf);
    const bool no_bias = !rast->depth_bias ||
       (rast->base.offset_units == 0 && rast->base.offset_scale == 0 &&
@@ -16763,7 +16763,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    const bool color_attachment_ok =
       batch->key.nr_cbufs == 0 ||
       (batch->key.nr_cbufs == 1 && batch->key.cbufs[0].texture) ||
-       (dev->chip == AGX_CHIP_G18G &&
+       (agx_chip_is_agx3d(dev->chip) &&
         (agx_g18g_word_mrt_mask(&batch->tilebuffer_layout) ||
          agx_g18g_raw32_mrt_mask(&batch->tilebuffer_layout) ||
          agx_g18g_ms_mrt_mask(&batch->tilebuffer_layout) ||
@@ -16804,7 +16804,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       zs_format == PIPE_FORMAT_Z32_FLOAT ||
       zs_format == PIPE_FORMAT_Z16_UNORM ||
       zs_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ||
-      (dev->chip == AGX_CHIP_G18G && zs_format == PIPE_FORMAT_S8_UINT &&
+      (agx_chip_is_agx3d(dev->chip) && zs_format == PIPE_FORMAT_S8_UINT &&
        !ctx->zs->base.depth_enabled);
    /* An attachmentless framebuffer still rasterizes fragment image stores.
     * Reuse the colour-free tile programs and inactive ZLS state; neither
@@ -16813,7 +16813,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * multisample draw checks below still validate the actual shader/mask.
     */
    const bool attachmentless =
-      dev->chip == AGX_CHIP_G18G && batch->key.nr_cbufs == 0 &&
+      agx_chip_is_agx3d(dev->chip) && batch->key.nr_cbufs == 0 &&
       !zsbuf->texture && zs_units_idle &&
       (batch->tilebuffer_layout.nr_samples == 1 ||
        agx_g18_msaa4_tile_layout(dev, &batch->tilebuffer_layout));
@@ -16842,7 +16842,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * indexed shapes draw a restarted U32 list (dynamic topology) or a U16
     * list widened from the static topology, the direct indexed forms the
     * J873 captures show with restart (agx_vdm_index_list_core.h). */
-   M5_DRAW_OUTSIDE(ctx->gs && dev->chip != AGX_CHIP_G18G, "geometry shader");
+   M5_DRAW_OUTSIDE(ctx->gs && !agx_chip_is_agx3d(dev->chip), "geometry shader");
    if (vs && fs && cf) {
       M5_DRAW_OUTSIDE(!general_varyings && !no_varyings && !color_varying,
                       "varyings outside the colour shape");
@@ -16862,7 +16862,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                       "UVS layer/viewport group");
       M5_DRAW_OUTSIDE(vs->uvs.group_offs[UVS_CLIP_DIST] !=
                          vs->uvs.group_offs[UVS_LAYER_VIEWPORT] + layer_viewport ||
-                         (layer_viewport && dev->chip != AGX_CHIP_G18G),
+                         (layer_viewport && !agx_chip_is_agx3d(dev->chip)),
                       "UVS clip-distance group");
       /* The output selector's low sixteen bits are the sixteen named
        * clip-distance planes; bit 18 is point size. Each enabled plane
@@ -16883,19 +16883,19 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       M5_DRAW_OUTSIDE(fragment_pass != AGX_PASS_TYPE_OPAQUE &&
                          fragment_pass != AGX_PASS_TYPE_TRANSLUCENT &&
                          fragment_pass != AGX_PASS_TYPE_PUNCH_THROUGH &&
-                         !(dev->chip == AGX_CHIP_G18G &&
+                         !(agx_chip_is_agx3d(dev->chip) &&
                            fragment_pass ==
                               AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
                       "fragment pass type");
       const bool g18_late_memory =
-         dev->chip == AGX_CHIP_G18G &&
+         agx_chip_is_agx3d(dev->chip) &&
          (batch->tilebuffer_layout.nr_samples == 1 ||
           agx_g18_msaa_memory_shader(ctx, batch)) &&
          !ctx->fs->b.info.early_fragment_tests &&
          !(ctx->zs->base.depth_enabled &&
            ctx->zs->base.depth_func == PIPE_FUNC_NEVER);
       const bool g18_early_memory =
-         dev->chip == AGX_CHIP_G18G &&
+         agx_chip_is_agx3d(dev->chip) &&
          batch->tilebuffer_layout.nr_samples == 1 &&
          ctx->fs->b.info.early_fragment_tests &&
          ctx->fs->so &&
@@ -16921,7 +16921,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
     * separately in the native-grounded front/back face records. */
    M5_DRAW_OUTSIDE(batch->reduced_prim != MESA_PRIM_TRIANGLES &&
                       batch->reduced_prim != MESA_PRIM_POINTS &&
-                      !(dev->chip == AGX_CHIP_G18G &&
+                      !(agx_chip_is_agx3d(dev->chip) &&
                         batch->reduced_prim == MESA_PRIM_LINES),
                    "primitive is neither triangles nor points");
    M5_DRAW_OUTSIDE(batch->reduced_prim == MESA_PRIM_POINTS && !psiz,
@@ -16929,7 +16929,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    M5_DRAW_OUTSIDE(!color_attachment_ok, "colour attachment shape");
    M5_DRAW_OUTSIDE(!depth_attachment_ok, "depth attachment shape");
    M5_DRAW_OUTSIDE(batch->key.layers > 1 &&
-                        (dev->chip != AGX_CHIP_G18G ||
+                        (!agx_chip_is_agx3d(dev->chip) ||
                          (batch->key.nr_cbufs != 1 && !attachmentless &&
                           !agx_g18g_word_mrt_mask(&batch->tilebuffer_layout)) ||
                         /* D16 joins Z32 only in native1060's array shapes. */
@@ -16945,20 +16945,20 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
                       !agx_g18_msaa4_draw_admitted(ctx, batch, fragment_pass),
                    "multisampled");
    /* Grounded on G18G only: the VDM variant and the cull-2 word below. */
-   M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && dev->chip != AGX_CHIP_G18G,
+   M5_DRAW_OUTSIDE(rast->base.rasterizer_discard && !agx_chip_is_agx3d(dev->chip),
                    "rasterizer discard");
    M5_DRAW_OUTSIDE(rast->base.fill_front != PIPE_POLYGON_MODE_FILL ||
                       rast->base.fill_back != PIPE_POLYGON_MODE_FILL,
                    "polygon fill mode");
-   M5_DRAW_OUTSIDE(!no_bias && dev->chip != AGX_CHIP_G18G, "depth bias");
+   M5_DRAW_OUTSIDE(!no_bias && !agx_chip_is_agx3d(dev->chip), "depth bias");
    M5_DRAW_OUTSIDE(rast->base.depth_clamp, "depth clamp");
    M5_DRAW_OUTSIDE(!rast->base.depth_clip_near || !rast->base.depth_clip_far,
                    "depth clip disabled");
-   M5_DRAW_OUTSIDE(dev->chip != AGX_CHIP_G18G &&
+   M5_DRAW_OUTSIDE(!agx_chip_is_agx3d(dev->chip) &&
                       (ctx->zs->base.stencil[0].enabled ||
                        ctx->zs->base.stencil[1].enabled),
                    "stencil test");
-   M5_DRAW_OUTSIDE(dev->chip != AGX_CHIP_G18G &&
+   M5_DRAW_OUTSIDE(!agx_chip_is_agx3d(dev->chip) &&
                       ctx->active_queries && ctx->occlusion_query,
                    "occlusion query");
 #undef M5_DRAW_OUTSIDE
@@ -17090,8 +17090,8 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .fragment_ti_staging_B = fs->fragment_ti_staging_B,
       .occlusion_query_mode = visibility,
       .occlusion_query_index = query_index,
-      .scissor_enable = dev->chip == AGX_CHIP_G18G,
-      .depth_bias_enable = dev->chip == AGX_CHIP_G18G && rast->depth_bias &&
+      .scissor_enable = agx_chip_is_agx3d(dev->chip),
+      .depth_bias_enable = agx_chip_is_agx3d(dev->chip) && rast->depth_bias &&
          batch->reduced_prim == MESA_PRIM_TRIANGLES &&
          (rast->base.offset_units != 0.0f || rast->base.offset_scale != 0.0f),
       .no_color_attachment = batch->key.nr_cbufs == 0,
@@ -17100,7 +17100,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
        * program writes nothing and the linker marks it no_op. Apple draws
        * that with the colour-free ISP word (see the field). */
       .fragment_writes_nothing =
-         dev->chip == AGX_CHIP_G18G && batch->key.nr_cbufs != 0 && fs->no_op,
+         agx_chip_is_agx3d(dev->chip) && batch->key.nr_cbufs != 0 && fs->no_op,
       .fragment_pass = fragment_pass,
       /* Bit 26 of the shader's own fragment control; a discarding shader
        * carries it beside its punch-through pass type. Native1094's 2x/4x
@@ -17114,10 +17114,10 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
        * form is AGX_G18_SAMPLE_MASK_SAMPLE. */
       .disable_tri_merging =
          (fs->fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0 ||
-         (dev->chip == AGX_CHIP_G18G &&
+         (agx_chip_is_agx3d(dev->chip) &&
           batch->tilebuffer_layout.nr_samples > 1 &&
           ctx->blend->key.alpha_to_coverage) ||
-         (dev->chip == AGX_CHIP_G18G &&
+         (agx_chip_is_agx3d(dev->chip) &&
           batch->tilebuffer_layout.nr_samples > 1 &&
           ctx->fs->b.info.g18_sample_mask_forms ==
              AGX_G18_SAMPLE_MASK_SAMPLE),
@@ -17126,7 +17126,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
       .cull_mode = rast->base.cull_face,
       .front_face_ccw = agx_front_face_ccw(ctx), .point_size_output = psiz,
       .clip_distance_words = clip_dist_words,
-      .line_width_valid = dev->chip == AGX_CHIP_G18G &&
+      .line_width_valid = agx_chip_is_agx3d(dev->chip) &&
                           batch->reduced_prim == MESA_PRIM_LINES,
       .line_width = rast->line_width,
       .object_type = batch->reduced_prim == MESA_PRIM_POINTS
@@ -17169,7 +17169,7 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
        * it and 0x480 for first. The VIT copy above already follows the same
        * selector. */
       .flat_shading_vertex =
-         dev->chip == AGX_CHIP_G18G && !rast->base.flatshade_first ? 2 : 0,
+         agx_chip_is_agx3d(dev->chip) && !rast->base.flatshade_first ? 2 : 0,
    };
    struct agx_ppp_hal300_graphics_core graphics;
    if (!agx_ppp_hal300_graphics_core_pack(dev->chip, &graphics_fields, &graphics))
@@ -19780,7 +19780,7 @@ agx_multidraw_emit_direct_draw_words(struct agx_context *ctx,
    const uint32_t restart_index =
       draw.restart ? info->restart_index
                    : agx_primitive_restart_index(draw.index_size);
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       const struct agx_compiled_shader *hw_vs =
          ctx->gs ? ctx->gs->gs_copy : ctx->vs;
       const uint32_t unk2 = agx_vdm_index_list_hal300_unk2(
@@ -22403,7 +22403,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * is witnessed. The tessellation draw's arguments live in a batch-private
     * buffer; it is refused below instead. */
    if (indirect && !ctx->in_tess &&
-       agx_device(pctx->screen)->chip == AGX_CHIP_G18G &&
+       agx_chip_is_agx3d(agx_device(pctx->screen)->chip) &&
        !agx_vdm_index_list_indexed_or_indirect_supported_inline(
           agx_device(pctx->screen)->chip)) {
       perf_debug_ctx(ctx, "indirect draw without an indirect Index List");
@@ -22923,7 +22923,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    /* The geometry-shader and tessellation rasterization draws are indirect
     * by construction and cannot take the CPU path above. Without an indirect
     * Index List fail them closed; the prepass work stays in the batch. */
-   if (indirect && agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G &&
+   if (indirect && agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip) &&
        !agx_vdm_index_list_indexed_or_indirect_supported_inline(
           agx_device(ctx->base.screen)->chip)) {
       mesa_loge("aurora: dropping an internal indirect draw: %s has no "
@@ -23003,7 +23003,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    uint8_t *out = agx_encode_state(batch, batch->vdm.current,
                                    &draw_state_offset);
    if (!out) {
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (agx_chip_is_agx3d(dev->chip)) {
          if (ctx->skipped_no_program == skipped_before)
             ctx->skipped_no_program++;
          mesa_loge("aurora: dropping work: G18 draw state encoding refused");
@@ -23048,7 +23048,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                           dev->chip, out, &draw, primitive,
                           info->restart_index, draw_state_offset);
    } else {
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (agx_chip_is_agx3d(dev->chip)) {
          /* The HAL300 Index List word follows the bound hardware vertex
           * program: its UVS record word 4 is the output count, 4 + point
           * size + clip words + user varyings, which is uvs.size for every
@@ -23151,7 +23151,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
     * and the ordinary metadata/launch validation by taking the normal path. */
    const bool native_g18_compute =
       stage == MESA_SHADER_COMPUTE &&
-      agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G;
+      agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip);
    if (!linked && agx_is_shader_empty(&cs->b) && !native_g18_compute)
       return;
 
@@ -23195,7 +23195,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    agx_upload_uniforms(batch, NULL);
 
    struct agx_device *dev = agx_device(ctx->base.screen);
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
       const bool resource_pair = batch->texture_count[stage] != 0;
@@ -23216,7 +23216,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          uint64_t pointers[4] = {0};
          unsigned pointer_halfs = AGX_ABI_G17P_TEXTURE_POINTER_HALFS;
          if (cs->g17p_storage_write) {
-            const bool g18g = dev->chip == AGX_CHIP_G18G;
+            const bool g18g = agx_chip_is_agx3d(dev->chip);
             const unsigned descriptor_size =
                agx_gallium_texture_descriptor_size(
                   agx_chip_descriptor_generation(dev->chip));
@@ -23317,7 +23317,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          };
       }
 
-      if (dev->chip == AGX_CHIP_G18G && cs->b.info.local_size) {
+      if (agx_chip_is_agx3d(dev->chip) && cs->b.info.local_size) {
          for (unsigned i = 0; i < range_count; ++i) {
             if (ranges[i].start_halfs <= AGX_ABI_G18_SHARED_BASE_HALF &&
                 ranges[i].start_halfs + ranges[i].size_halfs >
@@ -23341,7 +23341,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
           * 0x14c08a60 (desc+0x62a) for every command that uses texture or
           * image instructions and 0x10c08860 for every buffer-only one;
           * resource_pair is exactly "this dispatch bound a texture table". */
-         if (dev->chip == AGX_CHIP_G18G && batch->cdm_dispatch.size)
+         if (agx_chip_is_agx3d(dev->chip) && batch->cdm_dispatch.size)
             util_dynarray_top_ptr(&batch->cdm_dispatch, struct agx_cdm_dispatch)
                ->texture_state = resource_pair;
          return;
