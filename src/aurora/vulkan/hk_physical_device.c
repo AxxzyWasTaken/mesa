@@ -11,7 +11,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir_texture.h"
 #include "aurora/compiler/agx_debug.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
@@ -223,7 +223,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric =
-         agx_chip_has_cap(dev->chip, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) &&
+         agx_chip_has_fragment_shader_barycentric(dev->chip) &&
          debug_get_bool_option("AURORA_ENABLE_BARYCENTRIC", true),
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
@@ -437,7 +437,7 @@ hk_get_device_features(
    const struct vk_device_extension_table *supported_extensions,
    struct vk_features *features)
 {
-   const bool sparse = agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_BINDING);
+   const bool sparse = agx_chip_has_sparse_binding(dev->chip);
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -523,7 +523,7 @@ hk_get_device_features(
       /* The sparse binder and SSTT use the same slice layout for 3D images
        * as for 2D arrays (nonstandard, one-slice block shape). */
       .sparseResidencyImage3D =
-         agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_RESIDENCY_3D),
+         agx_chip_has_sparse_residency_3d(dev->chip),
       .variableMultisampleRate =
          agx_chip_has_variable_multisample_rate(dev->chip),
       .inheritedQueries = true,
@@ -2167,7 +2167,9 @@ hk_border_emulation_key(struct hk_physical_device *pdev, cache_key key)
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
       return false;
-   static const char tag[] = "hk border emulation v2";
+   /* v3: hints recorded before A4R4G4B4/A4B4G4R4 views stopped enabling RGBA4
+    * (and with it all border) emulation. */
+   static const char tag[] = "hk border emulation v3";
    const char *process = util_get_process_name();
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -2481,26 +2483,53 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
 {
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
 
-   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      .heapIndex = sysmem_heap_idx,
-   };
-
-   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      .heapIndex = sysmem_heap_idx,
-   };
-
-   if (instance->drirc.misc.device_local_only_memory_type) {
+   if (pdev->dev.aurora_v2 != NULL) {
+      /* On drm/aurora, expose pure DEVICE_LOCAL (non-HOST_VISIBLE) first so
+       * applications, DXVK, and vkd3d-proton selecting DEVICE_LOCAL without
+       * HOST_VISIBLE get GPU-cached private memory (PTE_ATTR_CACHED: full GPU
+       * L2 + SLC write-back), while HOST_VISIBLE requests select the coherent
+       * uncached WC/WB types below in strict-subset order. */
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = sysmem_heap_idx,
       };
+
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+   } else {
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+
+      if (instance->drirc.misc.device_local_only_memory_type) {
+         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            .heapIndex = sysmem_heap_idx,
+         };
+      }
    }
 
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));

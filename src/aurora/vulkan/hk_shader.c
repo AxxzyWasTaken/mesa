@@ -31,7 +31,7 @@
 #include "aurora/compiler/agx_nir_m5_mesh.h"
 #include "aurora/compiler/agx3_mesh_core.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_nir_border_index.h"
 #include "util/u_debug.h"
 #include "util/u_atomic.h"
@@ -18022,15 +18022,17 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.may_kill = hk_fs_may_kill(nir);
 
    if (agx_chip_native_or_g18g(dev->dev.chip)) {
+      const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
       nir_shader *candidate =
          !dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind &&
                !(features & HK_FEAT_DESCRIPTOR_BUFFER) &&
-               agx_nir_g17p_combined_sampler_candidate(nir, false)
+               agx_nir_g17p_combined_sampler_candidate(nir, native_agx3)
             ? nir_shader_clone(NULL, nir)
             : NULL;
       struct agx_g17p_combined_sampler_binding binding;
       if (candidate &&
-          agx_nir_lower_g17p_combined_sampler(candidate, &binding, false)) {
+          agx_nir_lower_g17p_combined_sampler(candidate, &binding,
+                                              native_agx3)) {
          ralloc_free(nir);
          nir = candidate;
          meta.agx3_combined_sampler_valid = true;
@@ -18038,7 +18040,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
          set_count = 0;
       } else {
          ralloc_free(candidate);
-         if (agx_nir_lower_g17p_indexed_samplers(nir, false))
+         if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
             meta.agx3_indexed_sampler_valid = true;
       }
    } else if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -22916,9 +22918,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * At the API limit Position and the declared varyings can fill the entire
     * raster interface. In that case the independent fragment shader supplies
     * zero, leaving the packed layer/viewport and clip offsets consistent. */
-   const bool independent_layer =
-      agx_chip_agx3_path(dev->dev.chip) &&
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_VARYING_OUTPUT_128);
+   const bool independent_layer = agx_chip_agx3_path(dev->dev.chip);
    bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
    bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
@@ -26079,7 +26079,8 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
    if (!part || !part->binary || !part->info.binary_size ||
        part->info.preamble_offset > part->info.binary_size ||
        part->info.preamble_size > part->info.binary_size - part->info.preamble_offset ||
-       !agx_chip_native_or_m5(dev->dev.chip) ||
+       !(agx_chip_g17_m5(dev->dev.chip) ||
+         agx_dev_native_graphics_preamble(&dev->dev)) ||
        !hk_g17p_native_cprog_qualified(&part->info))
       return NULL;
 

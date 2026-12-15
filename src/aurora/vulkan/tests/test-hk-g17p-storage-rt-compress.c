@@ -12,7 +12,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/isa/disasm.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_pbe_agx3_core.h"
 #include "agx_pack.h"
 #include "hk_buffer.h"

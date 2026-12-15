@@ -450,6 +450,18 @@ agx_chip_info(enum agx_chip chip)
    | (((chip) == AGX_CHIP_##row) &                                             \
       ((AGX_CHIP_PATH_##path) == (wanted_path)) &                              \
       ((AGX_CS_GENERATION_##cs) == (wanted_cs)))
+#define AGX_CHIP_ROW_TEST_ISA(row, isa, encoding, cs, descriptor, sampler,     \
+                              ioto, submission, path, records, quirks, chip,   \
+                              wanted_isa)                                      \
+   | (((chip) == AGX_CHIP_##row) & ((AGX_ISA_##isa) == (wanted_isa)))
+
+/* Whether a chip executes the AGX2 instruction set (callable from libagx
+ * OpenCL kernels without indexing agx_chip_infos[]). */
+static inline bool
+agx_chip_is_agx2_isa(enum agx_chip chip)
+{
+   return false AGX_CHIPS(AGX_CHIP_ROW_TEST_ISA, chip, AGX_ISA_AGX2);
+}
 
 /* Whether a chip is witnessed to take a record (enum agx_chip_record). */
 static inline bool
@@ -1016,7 +1028,7 @@ agx_chip_indirect_geometry_flush(enum agx_chip chip)
  * emits 0x600215fe as its single general-purpose in-stream barrier; the
  * kernel's end-of-command flush does not cover dependencies inside a stream.
  *
- * On chips with AGX_CAP_CDM_PURE_SSBO_WEAK (including G15S), same-VA pure
+ * On chips with agx_chip_cdm_pure_ssbo_weak() (all single-die AGX3B/AGX3C), same-VA pure
  * compute-stream SSBO/atomic/UBO dependencies stay coherent through the shared
  * VA-tagged L2 once the preceding dispatch drains at 0x60000160, while every
  * deferred image, texel-buffer, indirect, transfer, meta, VA-alias, and
@@ -1490,10 +1502,9 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
  *
  *   - Enabled for native AGX3 (G15G/G15S/G15C, G16G, G17P).
  *
- * Off elsewhere:
- *   - G17D (M5 Ultra) keeps the software rewrite until measured on the J775D.
- *   - AGX2 does not have it: its Index List does not read out-of-range
- *     indices as zero (libagx_draw_robust_index).
+ * Enabled across all AGX3 path chips (G15/G16/G17P, M5 G17G/S/C/D, G18G).
+ * AGX2 does not have it: its Index List does not read out-of-range indices
+ * as zero (libagx_draw_robust_index).
  *
  * The bound is dword granular, so callers still rewrite draws whose range
  * does not end on a dword: 8-bit indices and unaligned 16-bit ranges.
@@ -1501,7 +1512,7 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
 static inline bool
 agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) && chip != AGX_CHIP_G17D;
+   return agx_chip_agx3_path(chip);
 }
 
 /*
@@ -1527,19 +1538,15 @@ agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
  *     an out-of-range texelFetch probe (2D, 2D-array, 3D, 2D-MS, restricted
  *     subresource views, null descriptors, missing alpha, wide layer/LOD/sample).
  *
- * Off elsewhere:
- *   - G17D (M5 Ultra) keeps the software predicate until measured on the
- *     J775D.
- *   - Gen9 parts (G15, G16, G17P) keep the software bounds: native 2D
- *     accesses outside the view alias other texels of the image on G17P
- *     (agx_chip_explicit_robust_image_bounds and the G17P lowering).
+ * Enabled across all Gen10 descriptor parts (M5 G17G/S/C/D and M6 G18G).
+ * Gen9 parts (G15, G16, G17P) keep the software bounds: native 2D accesses
+ * outside the view alias other texels of the image on G17P
+ * (agx_chip_explicit_robust_image_bounds and the G17P lowering).
  */
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 {
-   return agx_chip_descriptor_generation(chip) ==
-             AGX_DESCRIPTOR_GENERATION_10 &&
-          chip != AGX_CHIP_G17D;
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /*
@@ -1620,12 +1627,12 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Shared across all single-die AGX3B, AGX3C, and AGX3D (G18G)
- * parts. */
+ * operations. Per-core rasterizer/USC behavior shared across all AGX3 path
+ * chips (AGX3B, AGX3C including G17D, and AGX3D G18G). */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) && chip != AGX_CHIP_G17D;
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether an AGX3 chip supplies the quad ballot/shuffle encodings and
@@ -1910,6 +1917,166 @@ static inline bool
 agx_chip_has_storage_input_output_16(enum agx_chip chip)
 {
    return chip != AGX_CHIP_UNKNOWN;
+}
+
+/* Whether this chip is admitted by any driver command path (AGX2, native AGX3,
+ * or HAL300). */
+static inline bool
+agx_chip_is_admitted(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->path != AGX_CHIP_PATH_NONE;
+}
+
+/* Sparse resource binding, aliased residency, 2D sparse images, sparse
+ * buffers, and shaderResourceResidency are enabled on all admitted chips. */
+static inline bool
+agx_chip_has_sparse_binding(enum agx_chip chip)
+{
+   return agx_chip_is_admitted(chip);
+}
+
+/* 3D sparse image residency (sliced 64 KiB tiles) is enabled on all admitted
+ * chips. */
+static inline bool
+agx_chip_has_sparse_residency_3d(enum agx_chip chip)
+{
+   return agx_chip_is_admitted(chip);
+}
+
+/* VK_EXT_descriptor_buffer chip gate (G18G also requires
+ * DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH via agx_has_descriptor_buffer()). */
+static inline bool
+agx_chip_has_descriptor_buffer(enum agx_chip chip)
+{
+   return agx_chip_is_admitted(chip);
+}
+
+/* Gen9 2D depth compression is enabled on all admitted Gen9 (native AGX3)
+ * chips. */
+static inline bool
+agx_chip_gen9_depth_compression(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/* Compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE 2D scanout (in both Gallium
+ * and Borealis) is enabled on all admitted Gen9 (native AGX3) chips. */
+static inline bool
+agx_chip_gen9_interchange(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/* The G18G render-submit ABI validates that packed ZLS depth_dimensions match
+ * the render command's (width_px - 1) | ((height_px - 1) << 16) whenever a
+ * depth or stencil attachment is bound, so render bounds must be at least the
+ * ZLS surface dimensions even for sub-rectangle render areas. */
+static inline bool
+agx_chip_zls_full_render_bounds(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G18G;
+}
+
+/* The AGX3D (G18G) render ABI supports the native1130 mixed-format
+ * single-sample fragment epilog encoding (skipping empty-mask targets and
+ * encoding per-format partial channel masks natively). */
+static inline bool
+agx_chip_native_mixed_epilog(enum agx_chip chip)
+{
+   return agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3D;
+}
+
+/* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
+ * write the destination through a linear RGBA32_UINT PBE storage texel buffer
+ * on all AGX3 path chips (Borealis also requires >= 8 active GPU cores in
+ * hk_pbe_queued_buffer_copy() so 5-core A18 Pro does not serialize). */
+static inline bool
+agx_chip_pbe_queued_buffer_copy(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Consecutive indirect compute dispatches within one native AGX3 CDM stream
+ * batch their 1-thread grid helpers before emitting a single barrier/flush and
+ * the mode-2 indirect launches (hk_flush_pending_indirect()). HAL300/M5 uses
+ * hardware direct-indirect records directly without grid helpers. */
+static inline bool
+agx_chip_cdm_batched_indirect(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/* Pure compute-stream SSBO dependencies (no VA aliasing, no prior image
+ * writes, no open graphics/transfer/AS work) stay coherent under the weak
+ * 0x60000160 CDM ordering record while deferring strong visibility flushes on
+ * single-die AGX3B/AGX3C chips. Dual-die G17D and G18G keep immediate strong
+ * flushes. */
+static inline bool
+agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
+{
+   return agx_chip_is_agx3_single_die(chip);
+}
+
+/* Clean render passes ordered after an earlier clean render in the same
+ * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
+ * barrier word (hk_sync_stream_created()). Enabled on single-die HAL200 and
+ * HAL300 AGX3B/AGX3C chips; G15 and dual-die G17D keep unconditional USC
+ * invalidates. */
+static inline bool
+agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
+{
+   return agx_chip_is_agx3_single_die(chip) && !agx_chip_native_g15(chip);
+}
+
+/* Compressed single-sample depth layers holding a tracked uniform clear value
+ * may start subsequent full-area depth-only LOAD passes from isp_bgobjdepth
+ * with z_load cleared (hk_zclear.c). Enabled across all native AGX3 and M5
+ * chips (all carry the draw-write invalidation hook in
+ * hk_m5_note_render_resources()); G18G stays off until wired into
+ * hk_g18_note_render_resources(). */
+static inline bool
+agx_chip_zclear_depth_load(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip);
+}
+
+/* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
+ * interpolation and explicit per-vertex flat bindings) is enabled across all
+ * AGX3 path chips. */
+static inline bool
+agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Single-sample depth-only render passes (no colour or stencil attachments, no
+ * shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true) on
+ * HAL200 native AGX3 and M5 HAL300 chips. G16G additionally requires
+ * DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
+static inline bool
+agx_chip_zls_depth_only(enum agx_chip chip)
+{
+   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+}
+
+/* API counts include position. AGX3 path chips carry 128 API output components
+ * and their expanded fixed-function UVS words; AGX2 carries 116/124/128. */
+static inline unsigned
+agx_chip_max_vgt_output_components(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ? 128 : 116;
+}
+
+static inline unsigned
+agx_chip_max_uvs_user_words(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ? 125 : 124;
+}
+
+static inline unsigned
+agx_chip_max_uvs_words(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ? 139 : 128;
 }
 
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */

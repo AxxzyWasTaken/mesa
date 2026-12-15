@@ -44,7 +44,7 @@
 #include "libagx_shaders.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3_g17p_grid_helper_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include "aurora/lib/agx_rt_compute_gen1.h"
 #include "util/log.h"
@@ -2448,7 +2448,7 @@ hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
           sparse_map_addr != 0 ||
           agx_chip_indirect_geometry_flush(dev->dev.chip) ||
           agx_chip_cdm_wide_visibility(dev->dev.chip) ||
-          !agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK);
+          !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip);
 }
 
 void
@@ -8111,8 +8111,7 @@ hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
       return false;
 
    const struct hk_uploader *up =
-      (agx_chip_is_agx3_single_die(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G)
+      agx_chip_agx3_path(dev->dev.chip)
          ? &cmd->uploader.root
          : &cmd->uploader.main;
    const uint32_t off = align(up->offset, 8u);

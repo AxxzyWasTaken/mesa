@@ -2,10 +2,10 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Verify the precompiled in-place decompression kernels
- * (libagx_agx3_decompress, libagx_reset_compression_metadata) of HAL200 (G17P
- * and G16G) and of Gen10 private compression (AGX_CAP_GEN10_2D_COMPRESSION,
- * the M5's g17g library; not g18g), hk_g17p_decompress_pack_mode(),
+ * Verify the precompiled in-place decompression and fast-clear kernels
+ * (libagx_agx3_decompress, libagx_reset_compression_metadata,
+ * libagx_fast_clear) of HAL200 (G15/G16G/G17P) and HAL300/Gen10 (M5 g17g and
+ * M6 g18g), hk_g17p_decompress_pack_mode(),
  * hk_g17p_decompress_image_type_supported(), Gen9 compressed texture
  * descriptor packing across all admitted colour formats and shapes, and the
  * Gen10 descriptor and 16x8 metadata tile of the single-sample 16-byte M5
@@ -14,7 +14,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bg_eot_key.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/libagx/compression_subtile.h"
 #include "aurora/vulkan/hk_g17p_compression.h"
@@ -147,10 +147,22 @@ main(void)
    check_dense_metadata();
    check_r11_packed_subtiles();
 
-   /* The library of an M5 chip (g17g, Gen10 private compression) carries the
-    * spill programs; g18g compiles as G17G without it. */
+   /* Both M5 (g17g) and M6 (g18g) are HAL300 / Gen10 targets carrying the
+    * spill decompression and metadata reset programs. */
+   assert(agx_chip_hal300_path(AGX_CHIP_G17G));
+   assert(agx_chip_hal300_path(AGX_CHIP_G18G));
    assert(agx_chip_g17_m5(AGX_CHIP_G17G));
    assert(!agx_chip_g17_m5(AGX_CHIP_G18G));
+
+   /* All 15 variants of libagx_fast_clear (blocksize 1..16B x 1x/2x/4x) must
+    * be present on every HAL300 target (g17g and g18g). */
+   for (unsigned b = 0; b < 5; ++b) {
+      for (unsigned s = 0; s < 3; ++s) {
+         const unsigned prog = LIBAGX_FAST_CLEAR(b, s);
+         check_kernel(libagx_g17g[prog], "libagx_fast_clear (g17g)");
+         check_kernel(libagx_g18g[prog], "libagx_fast_clear (g18g)");
+      }
+   }
 
    /* Both indexers must be present on every compression-reset target. */
    for (unsigned dense = 0; dense < 2; ++dense) {
@@ -160,14 +172,14 @@ main(void)
       check_kernel(libagx_g17p[program], "libagx_reset_compression_metadata (g17p)");
       check_kernel(libagx_g16g[program], "libagx_reset_compression_metadata (g16g)");
       check_kernel(libagx_g17g[program], "libagx_reset_compression_metadata (g17g)");
-      assert(libagx_g18g[program] == NULL);
+      check_kernel(libagx_g18g[program], "libagx_reset_compression_metadata (g18g)");
       assert(libagx_g13g[program] != NULL);
       assert(libagx_g13x[program] != NULL);
    }
 
    /* Verify all 6 variants of libagx_agx3_decompress (1x/2x/4x x 2D/array)
-    * on native AGX3B (G15G, G15S, G16G, G17P) and g17g, and exclusion from
-    * AGX2 and g18g. */
+    * on native AGX3B (G15G, G15S, G16G, G17P) and HAL300 (g17g, g18g), and
+    * exclusion from AGX2. */
    for (unsigned s = 0; s < 3; ++s) {
       for (unsigned layered = 0; layered < 2; ++layered) {
          const unsigned prog = LIBAGX_AGX3_DECOMPRESS(s, layered);
@@ -176,9 +188,9 @@ main(void)
          check_kernel(libagx_g17p[prog], "libagx_agx3_decompress (g17p)");
          check_kernel(libagx_g16g[prog], "libagx_agx3_decompress (g16g)");
          check_kernel(libagx_g17g[prog], "libagx_agx3_decompress (g17g)");
+         check_kernel(libagx_g18g[prog], "libagx_agx3_decompress (g18g)");
          assert(libagx_g13g[prog] == NULL);
          assert(libagx_g13x[prog] == NULL);
-         assert(libagx_g18g[prog] == NULL);
       }
    }
 

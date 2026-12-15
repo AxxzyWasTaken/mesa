@@ -46,7 +46,7 @@
 #include "hk_frame_anatomy.h"
 #include "hk_g16_host_use.h"
 #include "aurora/lib/agx_vdm_mesh_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
@@ -4617,7 +4617,7 @@ static uint8_t
 hk_resident_attachments(const struct hk_device *dev,
                         const struct hk_rendering_state *render)
 {
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        render->tilebuffer.nr_samples <= 1)
       return 0;
 
@@ -7997,14 +7997,12 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                unsigned layer = view->vk.base_array_layer;
                uint64_t base = hk_image_base_address(image, image_plane);
 
-               /* Native HAL200 decompresses every spilled compressed colour
-                * attachment with libagx_agx3_decompress. Gen10 private
-                * compression (AGX_CAP_GEN10_2D_COMPRESSION) takes the same
-                * program, at its 16x8 metadata tile (ail_metadata_tile()), for
-                * the single-sample 16-byte targets an eight-target pass
-                * spills; 2x/4x RGBA16F takes libagx_m5_decompress_rgba16f
-                * below. */
-               if (agx_chip_native_agx3(dev->dev.chip) ||
+               /* Native HAL200 and G18G decompress every spilled compressed
+                * colour attachment with libagx_agx3_decompress (at
+                * ail_metadata_tile()). M5 takes the same program for spilled
+                * single-sample 16-byte targets and libagx_m5_decompress_rgba16f
+                * for 2x/4x RGBA16F below. */
+               if (agx_chip_native_or_g18g(dev->dev.chip) ||
                    (agx_chip_g17_m5(dev->dev.chip) &&
                     layout->sample_count_sa == 1 &&
                     ail_get_blocksize_B(layout) == 16)) {
@@ -9213,12 +9211,6 @@ hk_take_pending_z_store(struct hk_cmd_buffer *cmd,
    p->cs = NULL;
 }
 
-static bool
-hk_heap_ring_enabled(const struct hk_device *dev)
-{
-   return agx_chip_agx3_path(dev->dev.chip);
-}
-
 static uint64_t
 hk_heap_base(const struct hk_cmd_buffer *cmd)
 {
@@ -9318,8 +9310,7 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
    assert(!dev->rodata.heap_bo ||
           (dev->rodata.heap_bo->flags & AGX_BO_WRITEBACK));
    uint32_t *status = dev->rodata.heap_overflow;
-   const bool can_grow =
-      hk_heap_ring_enabled(dev) && dev->heap_slot_reuse_enabled;
+   const bool can_grow = dev->heap_slot_reuse_enabled;
    bool ok = true;
 
    simple_mtx_lock(&dev->heap_lock);
@@ -9632,9 +9623,7 @@ hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd)
    if (!cmd->heap_slot_assigned) {
       uint8_t slot = 0;
       VkResult result;
-      if (!hk_heap_ring_enabled(dev))
-         result = hk_device_ensure_geometry_heap(dev);
-      else if (dev->heap_slot_reuse_enabled)
+      if (dev->heap_slot_reuse_enabled)
          result = hk_cmd_lease_heap_slot(cmd, &slot);
       else
          result = hk_cmd_next_heap_slot(dev, &slot);
@@ -9663,17 +9652,8 @@ hk_heap(struct hk_cmd_buffer *cmd)
       const uint8_t slot = cmd->heap_slot;
       const uint64_t addr =
          dev->rodata.heap + (uint64_t)slot * sizeof(struct poly_heap);
-      if (hk_heap_ring_enabled(dev)) {
-         hk_sync_heap_slot_used(cmd, slot);
-         hk_queue_reset_heap(cmd, addr);
-      } else {
-         /* One device-wide bump allocator: every pass that uses it runs after
-          * every earlier stream and its free runs after the pass. */
-         hk_sync_heap_used(cmd);
-
-         /* Zeroing the allocated index frees everything */
-         hk_queue_reset_heap(cmd, addr);
-      }
+      hk_sync_heap_slot_used(cmd, slot);
+      hk_queue_reset_heap(cmd, addr);
 
       cmd->uses_heap = true;
    }
@@ -11213,7 +11193,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    if (builder == build_g17p_fs_epilog)
       backend_key.g17p_emrt =
          ((const struct agx_fs_epilog_key *)key->key)->native_spills;
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
+   if (agx_chip_native_mixed_epilog(dev->dev.chip) &&
        (builder == agx_nir_fs_epilog || builder == build_g17p_fs_epilog ||
         builder == build_g18_msaa4_fs_epilog))
       backend_key.g18_native_mixed =
@@ -11645,11 +11625,60 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
  * the colour epilog key and the tile partitions (the build is part of the
  * cache's own identity). */
 static bool
+hk_uniform_blend_format_ok(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_uniform_blend_alpha_factor_ok(enum pipe_blendfactor factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_ZERO:
+   case PIPE_BLENDFACTOR_ONE:
+   case PIPE_BLENDFACTOR_SRC_ALPHA:
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_uniform_blend_mode_ok(unsigned mode)
+{
+   const struct agx_blend_standard blend = agx_unpack_blend_standard(mode);
+   if (blend.rgb_func != PIPE_BLEND_ADD ||
+       blend.alpha_func != PIPE_BLEND_ADD ||
+       !hk_uniform_blend_alpha_factor_ok(blend.alpha_src_factor) ||
+       !hk_uniform_blend_alpha_factor_ok(blend.alpha_dst_factor))
+      return false;
+
+   if (blend.rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
+      return blend.rgb_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA ||
+             blend.rgb_src_factor == PIPE_BLENDFACTOR_ONE;
+   }
+   if (blend.rgb_dst_factor == PIPE_BLENDFACTOR_ONE) {
+      return blend.rgb_src_factor == PIPE_BLENDFACTOR_ONE ||
+             blend.rgb_src_factor == PIPE_BLENDFACTOR_SRC_ALPHA;
+   }
+   return false;
+}
+
+static bool
 hk_uniform_blend_key(const struct agx_fs_epilog_key *key)
 {
-   const unsigned mode = agx_pack_blend_standard(
-      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA, PIPE_BLENDFACTOR_INV_SRC_ALPHA,
-      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_INV_SRC_ALPHA);
    if (key->nr_samples != 1 || key->link.loc_written != 1 ||
        !(key->link.size_32 & 1) || key->link.sample_shading ||
        key->link.broadcast_rt0 || key->link.write_z || key->link.write_s ||
@@ -11658,9 +11687,12 @@ hk_uniform_blend_key(const struct agx_fs_epilog_key *key)
        key->clear_fill_rt || key->blend.logicop_enable ||
        key->blend.alpha_to_coverage ||
        key->blend.alpha_to_one || key->defer_api_sample_mask ||
-       key->remap[0] != 0 || key->rt_formats[0] != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       key->remap[0] != 0 ||
+       !hk_uniform_blend_format_ok(key->rt_formats[0]) ||
+       key->blend_formats[0] != PIPE_FORMAT_NONE ||
+       key->scaled_formats[0] != PIPE_FORMAT_NONE ||
        key->blend.rt[0].advanced_blend || key->blend.rt[0].colormask != 0xf ||
-       key->blend.rt[0].mode != mode)
+       !hk_uniform_blend_mode_ok(key->blend.rt[0].mode))
       return false;
    for (unsigned i = 1; i < 8; ++i) {
       if (key->rt_formats[i] != PIPE_FORMAT_NONE)
@@ -11992,7 +12024,8 @@ hk_g17p_hoist_early_depth_write(nir_shader *nir, unsigned *out_slice,
 static bool
 hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
                       const struct agx_fs_epilog_key *ekey,
-                      const BITSET_WORD *partitions, cache_key out)
+                      const BITSET_WORD *partitions, bool uniform_blend,
+                      cache_key out)
 {
    struct disk_cache *cache = dev->vk.physical->disk_cache;
    if (!cache)
@@ -12003,10 +12036,12 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Host-uniform metadata follows a cached shader part. */
-   const char magic[8] = "hkmonoC";
+   const char magic[8] = "hkmonoD";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
-      (hk_early_zs_allow_mem() ? 2 : 0);
+      (hk_early_zs_allow_mem() ? 2 : 0) |
+      (agx_dev_native_graphics_preamble(&dev->dev) ? 4 : 0) |
+      (uniform_blend ? 8 : 0);
    const size_t rodata_size =
       shader->b.binary ? shader->b.info.rodata.size_16 * 2 : 0;
    const size_t size = sizeof(magic) + sizeof(preopt_flag) +
@@ -12043,10 +12078,12 @@ static bool
 hk_g16_host_eval_allowed(const struct hk_device *dev,
                          const struct agx_fs_epilog_key *ekey)
 {
-   /* Only worth it where no constant program takes uniform-only work. Run on
-    * G16G hardware only. */
+   /* Only worth it where no native graphics constant program takes uniform-only
+    * work (for example legacy RTKit-2419 G15 firmware). Devices with native
+    * graphics preambles hoist push-constant math into a GPU CProg instead. */
    const enum agx_chip chip = dev->dev.chip;
-   if (!agx_chip_native_agx3(chip) || agx_chip_native_preamble(chip) ||
+   if (!agx_chip_native_agx3(chip) ||
+       agx_dev_native_graphics_preamble(&dev->dev) ||
        ekey->native_spills)
       return false;
    /* hk_g16_host_eval flushes fp32 denormals like the GPU, so host and GPU
@@ -12360,12 +12397,15 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       HK_MONO_REFUSE("epilog shape");
 
    /* Whether host evaluation is allowed depends only on what the disk key
-    * hashes (chip and epilog key), so an entry is either always or never
-    * followed by its host program (hk_part_disk_put()). */
+    * hashes (chip, native graphics preamble capability, uniform_blend, and
+    * epilog key), so an entry is either always or never followed by its host
+    * program (hk_part_disk_put()). Never run host evaluation alongside
+    * uniform_blend, whose CProg preflight only covers the root and rodata. */
    memset(host, 0, sizeof(*host));
-   const bool host_eval = !inline_samples &&
+   const bool host_eval = !inline_samples && !uniform_blend &&
                           hk_g16_host_eval_allowed(dev, ekey);
-   disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, disk_key);
+   disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, uniform_blend,
+                                disk_key);
    if (disk) {
       size_t size = 0;
       uint8_t *data =
@@ -12488,7 +12528,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * colour from a uniform buffer has a constant program already and keeps
     * its own key; the same terms reach that program here, and the result
     * launches with its own layout (hk_g17p_mono_own_layout()). */
-   bool uniform_exports = agx_dev_native_graphics_preamble(&dev->dev) &&
+   bool uniform_exports = !uniform_blend &&
+                          agx_dev_native_graphics_preamble(&dev->dev) &&
                           shader->g17p_mono_key.no_preamble;
    if (uniform_exports) {
       nir_divergence_analysis(nir);
@@ -13233,10 +13274,12 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     * any refusal falls through to the split link below, unchanged. */
    const bool agx2 =
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
-   const bool uniform_blend = (agx2 || agx_chip_native_or_m5(dev->dev.chip)) &&
-                              !shader->info.fs.m5_inline_sample_shading &&
-                              !shader->g17p_mono_preoptimized &&
-                              hk_uniform_blend_key(&key->epilog);
+   const bool uniform_blend =
+      (agx2 || agx_chip_g17_m5(dev->dev.chip) ||
+       agx_dev_native_graphics_preamble(&dev->dev)) &&
+      !shader->info.fs.m5_inline_sample_shading &&
+      !shader->g17p_mono_preoptimized &&
+      hk_uniform_blend_key(&key->epilog);
    if ((uniform_blend || shader->info.fs.m5_inline_sample_shading ||
         (agx_chip_agx3_path(dev->dev.chip) &&
          (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
@@ -17822,7 +17865,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
     * preserve_zero_mask reloads that mix loads with partial stores on 3+
     * targets. */
    key->epilog.g18_native_mixed =
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
+      agx_chip_native_mixed_epilog(dev->dev.chip) &&
       (agx_g18g_native_mixed_layered_mask(in->tib) != 0 ||
        (has_masked_rt &&
         (agx_g18g_word_mrt_mask(in->tib) != 0 ||

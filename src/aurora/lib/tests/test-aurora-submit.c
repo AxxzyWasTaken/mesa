@@ -2077,25 +2077,40 @@ check_bind_cached(const char *cached_env, const char *uncached_env,
          {.flags = DRM_ASAHI_BIND_READ, .handle = 6, .addr = 0x200000,
           .range = 0x4000},
          {.flags = DRM_ASAHI_BIND_UNBIND, .addr = 0x300000, .range = 0x4000},
+         {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED,
+          .handle = 7, .addr = 0x400000, .range = 0x4000},
       };
       assert(agx_aurora_v2_ops.bo_bind(&dev, ops, ARRAY_SIZE(ops)) == 0);
-      assert(m.bind_calls == 1 && m.bind_count == 3);
+      assert(m.bind_calls == 1 && m.bind_count == 4);
       unsigned exec = AGX_BO_EXEC | AGX_BO_LOW_VA;
       unsigned shader = exec | AGX_BO_SHADER_HEAP;
-      bool code_default =
+      bool priv_default =
          !cached_env && !(uncached_env && !strcmp(uncached_env, "1"));
       assert(agx_aurora_cache_mapping(dev.aurora_v2, shader) ==
-             (expect_cached || code_default));
+             (expect_cached || priv_default));
+      assert(agx_aurora_cache_mapping(dev.aurora_v2, AGX_BO_GPU_CACHED) ==
+             (expect_cached || priv_default));
       assert(agx_aurora_cache_mapping(dev.aurora_v2, exec) == expect_cached);
       assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHAREABLE));
       assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHARED));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
+                                       AGX_BO_GPU_CACHED | AGX_BO_SHAREABLE));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
+                                       AGX_BO_GPU_CACHED | AGX_BO_SHARED));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
+                                       AGX_BO_GPU_CACHED | AGX_BO_HOST_PTR));
       const uint32_t cached = expect_cached ? DRM_AURORA_VM_PROT_CACHED : 0;
+      const uint32_t priv_cached =
+         (expect_cached || priv_default) ? DRM_AURORA_VM_PROT_CACHED : 0;
       assert(m.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
       assert(m.bind_ops[0].prot ==
              (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | cached));
       assert(m.bind_ops[1].prot == (DRM_AURORA_VM_PROT_READ | cached));
       assert(m.bind_ops[2].op == DRM_AURORA_VM_BIND_OP_UNMAP);
       assert(m.bind_ops[2].prot == 0);
+      assert(m.bind_ops[3].op == DRM_AURORA_VM_BIND_OP_MAP);
+      assert(m.bind_ops[3].prot ==
+             (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | priv_cached));
       teardown_device_and_queue(&dev);
       _exit(0);
    }

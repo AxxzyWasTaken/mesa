@@ -5172,7 +5172,7 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 static bool
 hk_pbe_queued_buffer_copy(const struct hk_device *dev)
 {
-   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+   return agx_chip_pbe_queued_buffer_copy(dev->dev.chip) &&
           agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
 }
 
@@ -8812,7 +8812,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_g17_m5(dev->dev.chip) ||
+      agx_chip_hal300_path(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
