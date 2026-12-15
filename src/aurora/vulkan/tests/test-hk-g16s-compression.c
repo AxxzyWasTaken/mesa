@@ -64,8 +64,8 @@ check_formats(void)
    for (unsigned f = 1; f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++f) {
       const bool c = hk_g17p_compression_color_format((VkFormat)f);
       const bool c16 = hk_g17p_compression_color_format_16b((VkFormat)f);
-      const bool d = hk_g17p_compression_depth_format((VkFormat)f) ||
-                     f == VK_FORMAT_S8_UINT;
+      const bool r11 = (VkFormat)f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      const bool d = hk_agx3b_compression_depth_stencil_format((VkFormat)f);
       CHECK(!(c && d));
       CHECK(!(c && c16));
       CHECK(!(c16 && d));
@@ -74,15 +74,14 @@ check_formats(void)
       depth += d;
 
       VkImageCreateInfo i = image((VkFormat)f, 64, 64, 1, color_usage);
-      CHECK(ELIGIBLE(i) ==
-            (c || c16 || hk_g17p_compression_depth_format((VkFormat)f)));
+      CHECK(ELIGIBLE(i) == (c || c16 || r11 || d));
    }
-   CHECK(color == 46);
+   CHECK(color == 52);
    CHECK(color16 == 3);
-   CHECK(depth == 4);
+   CHECK(depth == 5);
 
-   /* No packed/padded RGB, no packed depth/stencil, no block-compressed or
-    * YCbCr formats. */
+   /* No packed/padded RGB, no unsupported packed depth/stencil, no
+    * block-compressed or YCbCr formats. */
    static const VkFormat rejected[] = {
       VK_FORMAT_R32G32B32_SFLOAT,
       VK_FORMAT_R8G8B8_UNORM,
@@ -91,7 +90,6 @@ check_formats(void)
       VK_FORMAT_R4G4B4A4_UNORM_PACK16,
       VK_FORMAT_A1R5G5B5_UNORM_PACK16,
       VK_FORMAT_D24_UNORM_S8_UINT,
-      VK_FORMAT_D16_UNORM_S8_UINT,
       VK_FORMAT_X8_D24_UNORM_PACK32,
       VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
       VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
@@ -365,8 +363,9 @@ check_legacy_depth_policy(void)
                   i.arrayLayers = layers;
                   i.samples = (VkSampleCountFlagBits)samples;
                   const bool expected =
-                     f < 3 && u < 3 && levels == 1 &&
-                     (samples == 1 || samples == 2 || samples == 4);
+                     u < 3 && levels == 1 &&
+                     (f < 3 ? (samples == 1 || samples == 2 || samples == 4)
+                            : samples == 1);
                   CHECK(ELIGIBLE(i) == expected);
                   CHECK(g16s_eligible(AGX_CHIP_G17P, 1, &i) ==
                         (expected && f == 2 && samples == 1));
@@ -445,9 +444,15 @@ check_depth_arrays(void)
       CHECK(!ELIGIBLE(c));
    }
 
-   /* Standalone stencil stays plain. */
+   /* Standalone S8_UINT compresses at 1x single-level (including arrays),
+    * while 2x/4x MSAA and mipmapped standalone stencil stay plain. */
    VkImageCreateInfo s = image(VK_FORMAT_S8_UINT, 1536, 1536, 1, kyty);
    s.arrayLayers = 4;
+   CHECK(ELIGIBLE(s));
+   s.samples = VK_SAMPLE_COUNT_2_BIT;
+   CHECK(!ELIGIBLE(s));
+   s.samples = VK_SAMPLE_COUNT_1_BIT;
+   s.mipLevels = 2;
    CHECK(!ELIGIBLE(s));
 }
 
@@ -553,13 +558,13 @@ check_r11g11b10f(void)
       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
-   /* A compressed tile of the R11G11B10F class reads NaN back as zero, and
-    * a render or copy into the attachment must keep it: never compressed. */
+   /* R11G11B10F compresses single-sample 2D/array/cube shapes across AGX3B /
+    * Gen9 (bit-exact NaN-preserving copies in hk_cmd_meta.c); MSAA stays plain. */
    VkImageCreateInfo i =
       image(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 3456, 2234, 12, attachment);
-   CHECK(!ELIGIBLE(i));
+   CHECK(ELIGIBLE(i));
    i.mipLevels = 1;
-   CHECK(!ELIGIBLE(i));
+   CHECK(ELIGIBLE(i));
    i.samples = VK_SAMPLE_COUNT_2_BIT;
    CHECK(!ELIGIBLE(i));
 }
@@ -668,7 +673,7 @@ check_shared(void)
       CHECK(SHARED(i) == hk_g17p_compression_color_format((VkFormat)f));
       shared += SHARED(i);
    }
-   CHECK(shared == 46);
+   CHECK(shared == 52);
    static const VkFormat refused_formats[] = {
       VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT,
       VK_FORMAT_S8_UINT, VK_FORMAT_R32G32B32A32_SFLOAT,
@@ -902,7 +907,8 @@ check_color_16b(void)
       x.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
       CHECK(ELIGIBLE(x) && M4_MAX(x) && NEO(x));
 
-      /* MSAA and 3D stay plain for 16-byte colour on every G17P SoC. */
+      /* MSAA and mipmapped 3D stay plain for 16-byte colour on every AGX3B SoC;
+       * single-level 3D compresses across AGX3B. */
       x = base;
       x.samples = VK_SAMPLE_COUNT_2_BIT;
       CHECK(!ELIGIBLE(x) && !M4_MAX(x) && !NEO(x));
@@ -912,6 +918,8 @@ check_color_16b(void)
       x = image(formats[f], 64, 64, 1, rt);
       x.imageType = VK_IMAGE_TYPE_3D;
       x.extent.depth = 4;
+      CHECK(ELIGIBLE(x) && M4_MAX(x) && NEO(x));
+      x.mipLevels = 2;
       CHECK(!ELIGIBLE(x) && !M4_MAX(x) && !NEO(x));
    }
 }
