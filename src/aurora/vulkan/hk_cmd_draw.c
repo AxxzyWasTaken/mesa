@@ -9961,7 +9961,7 @@ hk_init_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out)
    out->patch_coord_buffer = hk_heap_base(cmd);
 }
 
-static void
+static bool
 hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
                       struct agx_draw draw)
 {
@@ -9969,43 +9969,45 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
 
    hk_init_tess_params(cmd, out);
 
-   uint32_t draw_stride_el = 5;
-   size_t draw_stride_B = draw_stride_el * sizeof(uint32_t);
+   const size_t draw_stride_B = HK_TESS_OUT_DRAW_STRIDE_B;
 
    if (!agx_is_indirect(draw.b) && !draw.restart) {
-      unsigned in_patches = draw.b.count[0] / out->input_patch_size;
-      unsigned unrolled_patches = in_patches * draw.b.count[1];
+      struct hk_direct_tess_blob_layout layout;
+      if (!hk_direct_tess_blob_layout(draw.b.count[0], draw.b.count[1],
+                                      out->input_patch_size,
+                                      out->output_patch_size,
+                                      out->tcs_stride_el, &layout)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
 
-      uint32_t alloc = 0;
-      uint32_t tcs_out_offs = alloc;
-      alloc += unrolled_patches * out->tcs_stride_el * sizeof(uint32_t);
+      struct agx_ptr blob = hk_pool_alloc(cmd, layout.total_B, 4);
+      if (!blob.cpu)
+         return false;
 
-      uint32_t patch_coord_offs = alloc;
-      alloc += unrolled_patches * sizeof(uint32_t);
-
-      uint32_t count_offs = alloc;
-      alloc += unrolled_patches * sizeof(uint32_t);
-
-      /* Single API draw */
-      uint32_t draw_offs = alloc;
-      alloc += draw_stride_B;
-
-      struct agx_ptr blob = hk_pool_alloc(cmd, alloc, 4);
-      out->tcs_buffer = blob.gpu + tcs_out_offs;
-      out->patches_per_instance = in_patches;
-      out->coord_allocs = blob.gpu + patch_coord_offs;
-      out->nr_patches = unrolled_patches;
-      out->out_draws = blob.gpu + draw_offs;
-      out->counts = blob.gpu + count_offs;
+      out->tcs_buffer = blob.gpu + layout.tcs_out_offs;
+      out->patches_per_instance = layout.in_patches;
+      out->coord_allocs = blob.gpu + layout.patch_coord_offs;
+      out->nr_patches = layout.unrolled_patches;
+      out->out_draws = blob.gpu + layout.draw_offs;
+      out->counts = blob.gpu + layout.count_offs;
    } else {
       /* Allocate 3x indirect global+local grids for VS/TCS/tess */
       uint32_t grid_stride = sizeof(uint32_t) * 6;
-      gfx->tess.grids = hk_pool_alloc(cmd, grid_stride * 3, 4).gpu;
+      struct agx_ptr grids = hk_pool_alloc(cmd, grid_stride * 3, 4);
+      if (!grids.cpu)
+         return false;
 
-      out->out_draws = hk_pool_alloc(cmd, draw_stride_B, 4).gpu;
+      struct agx_ptr out_draws = hk_pool_alloc(cmd, draw_stride_B, 4);
+      if (!out_draws.cpu)
+         return false;
+
+      gfx->tess.grids = grids.gpu;
+      out->out_draws = out_draws.gpu;
    }
 
    gfx->tess.out_draws = out->out_draws;
+   return true;
 }
 
 static struct hk_api_shader *
@@ -19221,6 +19223,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct agx_ptr tess_args = {0};
    if (gfx->shaders[MESA_SHADER_TESS_EVAL]) {
       tess_args = hk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
+      if (!tess_args.cpu)
+         return;
       if (gfx->descriptors.root.draw.tess_params != tess_args.gpu) {
          gfx->descriptors.root.draw.tess_params = tess_args.gpu;
          hk_root_mark_dirty(&gfx->descriptors);
@@ -19320,8 +19324,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Tess parameters consume the final root address, so allocate their stable
     * storage before root publication and fill it only after publication. */
    if (tess_args.cpu) {
-      assert(gfx->root);
-      hk_upload_tess_params(cmd, tess_args.cpu, draw);
+      if (!gfx->root || !hk_upload_tess_params(cmd, tess_args.cpu, draw))
+         return;
    }
 
    /* Hardware dynamic state must be deferred until after the root and fast
@@ -23982,6 +23986,55 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static bool
+hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+                         enum mesa_prim prim, struct agx_draw *out_draw)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool materialize_ib = agx_chip_agx3_path(dev->dev.chip);
+   uint32_t count = 0;
+   uint32_t ib_B = 0;
+
+   if (!hk_direct_adj_remap(draw.b.count[0], prim, materialize_ib, &count,
+                            &ib_B)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+
+   /* Software indexing hands the remap to the VS prolog, which a G17P
+    * hardware vertex shader never observes: it reads its invocation
+    * index straight from SR 0xdd rather than the
+    * AGX_ABI_VIN_VERTEX_ID the prolog exports, so every adjacency
+    * draw fetched in[i] where it owed in[map(i)].  Materialise the
+    * mapping as an index buffer instead and let the input assembler
+    * apply it, which is the one path the vertex stage does see. */
+   if (count > 0 && materialize_ib) {
+      uint64_t ib = hk_pool_alloc(cmd, ib_B, 4).gpu;
+      if (!ib)
+         return false;
+
+      /* Take the index buffer straight off the draw rather than out
+       * of poly_vertex_params, which is only uploaded when the linked
+       * vertex shader asked for software indexing. */
+      libagx_write_adj_indices(
+         cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_PREGFX, ib,
+         draw.indexed ? agx_draw_index_buffer(draw) : 0,
+         draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
+         draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
+         draw.indexed ? draw.index_bias : draw.start, prim);
+
+      *out_draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
+                                   draw.start_instance, ib, ib_B,
+                                   AGX_INDEX_SIZE_U32, false);
+   } else {
+      *out_draw = (struct agx_draw){
+         .b = agx_3d(count, draw.b.count[1], 1),
+      };
+   }
+
+   return true;
+}
+
 static __attribute__((hot)) void
 hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
              struct hk_robust_index_batch *batch)
@@ -24300,6 +24353,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                           "allocation size is conservative");
 
             uint64_t out_draw = hk_pool_alloc(cmd, size, 4).gpu;
+            if (!out_draw)
+               return;
             struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
             if (agx_chip_agx3_path(dev->dev.chip)) {
@@ -24334,39 +24389,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                draw = agx_draw_indirect(out_draw);
             }
          } else {
-            unsigned count = libagx_remap_adj_count(draw.b.count[0], prim);
-            struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-            /* Software indexing hands the remap to the VS prolog, which a G17P
-             * hardware vertex shader never observes: it reads its invocation
-             * index straight from SR 0xdd rather than the
-             * AGX_ABI_VIN_VERTEX_ID the prolog exports, so every adjacency
-             * draw fetched in[i] where it owed in[map(i)].  Materialise the
-             * mapping as an index buffer instead and let the input assembler
-             * apply it, which is the one path the vertex stage does see. */
-            if (count > 0 &&
-                agx_chip_agx3_path(dev->dev.chip)) {
-               unsigned ib_B = count * sizeof(uint32_t);
-               uint64_t ib = hk_pool_alloc(cmd, ib_B, 4).gpu;
-
-               /* Take the index buffer straight off the draw rather than out
-                * of poly_vertex_params, which is only uploaded when the linked
-                * vertex shader asked for software indexing. */
-               libagx_write_adj_indices(
-                  cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_PREGFX, ib,
-                  draw.indexed ? agx_draw_index_buffer(draw) : 0,
-                  draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
-                  draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-                  draw.indexed ? draw.index_bias : draw.start, prim);
-
-               draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
-                                       draw.start_instance, ib, ib_B,
-                                       AGX_INDEX_SIZE_U32, false);
-            } else {
-               draw = (struct agx_draw){
-                  .b = agx_3d(count, draw.b.count[1], 1),
-               };
-            }
+            if (!hk_lower_direct_adj_draw(cmd, draw, prim, &draw))
+               return;
          }
       }
 
