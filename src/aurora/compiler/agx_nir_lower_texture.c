@@ -1130,32 +1130,151 @@ buffer_format_def_used_outside(nir_def *def, nir_instr **body, unsigned count)
    return false;
 }
 
-/* Direct constant-cache load for non-sparse identity-swizzle RGBA32 texel
- * buffers (16 B/texel, OOB = (0,0,0,0) via AGX_ZERO_PAGE_ADDRESS).
- * Since valid buffer views have elements <= AGX_TEXTURE_BUFFER_MAX_SIZE (2^28),
- * every in-bounds element index satisfies (coord << 2) < 2^30 < 2^32, letting
- * agx_nir_lower_address fold safe_base + (u64(safe_word) << 2) into a single
- * 32-bit indexed load_constant_agx without 64-bit carry arithmetic. */
+/* Direct constant-cache load for an already bounds-checked non-sparse
+ * identity-swizzle RGBA32 texel buffer fetch (16 B/texel). Keeping `base`
+ * uniform and scaling `u2u64(coord) << 4` lets agx_nir_lower_address fold the
+ * address into a single uniform-base indexed load_constant_agx with hardware
+ * total_shift = 4 (and optional signed 16-bit byte_offset for adjacent
+ * texels), avoiding per-load 64-bit pointer bcsels and index shifts.
+ * Do not mark ACCESS_CAN_SPECULATE because safety relies on the enclosing
+ * bounds check. */
+static nir_def *
+emit_rgba32_buffer_load_in_bounds(nir_builder *b, nir_def *base,
+                                  nir_def *coord, int64_t byte_offset,
+                                  unsigned num_components, unsigned read_mask)
+{
+   nir_def *addr = nir_iadd(b, base, nir_ishl_imm(b, nir_u2u64(b, coord), 4));
+   if (byte_offset)
+      addr = nir_iadd_imm(b, addr, byte_offset);
+   unsigned load_comps = read_mask ? util_last_bit(read_mask) : 1;
+   load_comps = MIN2(load_comps, num_components);
+   nir_def *val = nir_load_global_constant(b, load_comps, 32, addr,
+                                           .align_mul = 16);
+   if (load_comps < num_components)
+      val = nir_pad_vector(b, val, num_components);
+   return val;
+}
+
 static nir_def *
 emit_rgba32_buffer_load(nir_builder *b, nir_def *base, nir_def *size,
                         nir_def *coord, unsigned num_components,
                         unsigned read_mask)
 {
-   nir_def *oob = nir_uge(b, coord, size);
-   nir_def *safe_base =
-      nir_bcsel(b, oob, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS), base);
-   nir_def *word_idx = nir_ishl_imm(b, coord, 2);
-   nir_def *safe_word = nir_bcsel(b, oob, nir_imm_int(b, 0), word_idx);
-   nir_def *addr =
-      nir_iadd(b, safe_base, nir_ishl_imm(b, nir_u2u64(b, safe_word), 2));
-   unsigned load_comps = read_mask ? util_last_bit(read_mask) : 1;
-   load_comps = MIN2(load_comps, num_components);
-   nir_def *val = nir_load_global_constant(b, load_comps, 32, addr,
-                                           .align_mul = 4,
-                                           .access = ACCESS_CAN_SPECULATE);
-   if (load_comps < num_components)
-      val = nir_pad_vector(b, val, num_components);
-   return val;
+   nir_if *nif = nir_push_if(b, nir_ult(b, coord, size));
+   nir_def *val = emit_rgba32_buffer_load_in_bounds(b, base, coord, 0,
+                                                    num_components, read_mask);
+   nir_push_else(b, nif);
+   nir_def *zero = nir_imm_zero(b, num_components, 32);
+   nir_pop_if(b, nif);
+   return nir_if_phi(b, val, zero);
+}
+
+static void
+rgba32_decompose_const_offset(nir_def *coord, nir_scalar *base_out,
+                              uint32_t *delta_out)
+{
+   nir_scalar s = nir_scalar_resolved(coord, 0);
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd &&
+       s.def->bit_size == 32) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(s, i);
+         nir_scalar x = nir_scalar_chase_alu_src(s, 1 - i);
+         if (nir_scalar_is_const(c) && x.def->bit_size == 32) {
+            uint32_t d = (uint32_t)nir_scalar_as_uint(c);
+            /* 2047 * 16 = 32752 <= INT16_MAX fits AGX3 device_load byte_off. */
+            if (d <= 2047u) {
+               *base_out = x;
+               *delta_out = d;
+               return;
+            }
+         }
+      }
+   }
+   *base_out = s;
+   *delta_out = 0;
+}
+
+/* Emit a batch of independent RAW_RGBA32 texel buffer fetches under a single
+ * fast-path in-bounds branch so all loads issue back-to-back from the uniform
+ * base pointer with hardware shift=4. When every coordinate is base + d_i for
+ * small constant deltas 0 <= d_i <= 2047 (e.g. vertex pulling coord & coord+1),
+ * checking base < usub_sat(size, max_d) proves no 32-bit wrap and in-bounds for
+ * every fetch in one uniform-limit comparison, and addresses each fetch via
+ * (base + (u64(base_coord) << 4)) + d_i * 16. The else branch handles partial
+ * or full OOB per-fetch so edge cases remain bit-exact. */
+static void
+emit_rgba32_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
+                              nir_def **coords, const unsigned *num_comps,
+                              const unsigned *read_masks, unsigned count,
+                              nir_def **out_defs)
+{
+   assert(count > 0);
+   if (count == 1) {
+      out_defs[0] = emit_rgba32_buffer_load(b, base, size, coords[0],
+                                            num_comps[0], read_masks[0]);
+      return;
+   }
+
+   enum { MAX_BATCH = 64 };
+   assert(count <= MAX_BATCH);
+   nir_scalar base_s[MAX_BATCH];
+   uint32_t deltas[MAX_BATCH];
+   uint32_t max_delta = 0;
+   bool shared_offset_base = true;
+   for (unsigned i = 0; i < count; ++i) {
+      rgba32_decompose_const_offset(coords[i], &base_s[i], &deltas[i]);
+      if (i > 0 && (base_s[i].def != base_s[0].def ||
+                    base_s[i].comp != base_s[0].comp))
+         shared_offset_base = false;
+      if (deltas[i] > max_delta)
+         max_delta = deltas[i];
+   }
+
+   nir_def *cond;
+   nir_def *common_base = NULL;
+   if (shared_offset_base && max_delta > 0) {
+      common_base = nir_channel(b, base_s[0].def, base_s[0].comp);
+      nir_def *limit = nir_usub_sat(b, size, nir_imm_int(b, max_delta));
+      cond = nir_ult(b, common_base, limit);
+   } else {
+      nir_def *largest = coords[0];
+      for (unsigned i = 1; i < count; ++i)
+         largest = nir_umax(b, largest, coords[i]);
+      cond = nir_ult(b, largest, size);
+   }
+
+   nir_def *fast_out[MAX_BATCH];
+   nir_def *slow_out[MAX_BATCH];
+   nir_if *all = nir_push_if(b, cond);
+   for (unsigned i = 0; i < count; ++i) {
+      if (common_base) {
+         fast_out[i] = emit_rgba32_buffer_load_in_bounds(
+            b, base, common_base, (int64_t)deltas[i] * 16, num_comps[i],
+            read_masks[i]);
+      } else {
+         fast_out[i] = emit_rgba32_buffer_load_in_bounds(
+            b, base, coords[i], 0, num_comps[i], read_masks[i]);
+      }
+   }
+   nir_push_else(b, all);
+   for (unsigned i = 0; i < count; ++i) {
+      slow_out[i] = emit_rgba32_buffer_load(b, base, size, coords[i],
+                                            num_comps[i], read_masks[i]);
+   }
+   nir_pop_if(b, all);
+   for (unsigned i = 0; i < count; ++i)
+      out_defs[i] = nir_if_phi(b, fast_out[i], slow_out[i]);
+}
+
+static nir_def *
+buffer_format_remap_def(nir_def *def, nir_def **orig, nir_def **repl,
+                        unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      if (orig[i] == def)
+         return repl[i];
+   }
+   return def;
 }
 
 static void
@@ -1165,14 +1284,83 @@ emit_buffer_format_span_branch(nir_builder *b, nir_shader *shader,
                                const struct agx_texture_lower_options *options,
                                unsigned raw_mode, nir_def **out_defs)
 {
-   nir_def *base = NULL;
-   nir_def *size = NULL;
    if (raw_mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32) {
-      base = load_buffer_metadata(b, desc,
-                                  AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
-      size = load_buffer_view_size(b, desc,
-                                   buffer_uses_sideband_metadata(options),
-                                   options);
+      nir_def *base = load_buffer_metadata(
+         b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
+      nir_def *size = load_buffer_view_size(
+         b, desc, buffer_uses_sideband_metadata(options), options);
+
+      unsigned m = 0;
+      while (m < body_count) {
+         if (body[m]->type != nir_instr_type_tex) {
+            nir_instr *copy = nir_instr_clone(shader, body[m]);
+            nir_builder_instr_insert(b, copy);
+            struct buffer_format_remap_ctx rctx = {body_defs, out_defs, m};
+            nir_foreach_src(copy, buffer_format_remap_src, &rctx);
+            out_defs[m] = nir_instr_def(copy);
+            b->cursor = nir_after_instr(copy);
+            ++m;
+            continue;
+         }
+
+         /* Collect an independent wave of RAW_RGBA32 fetches (and any pure ALU
+          * between them that does not depend on any fetch in this wave) so all
+          * fetches in the wave share one fast-path bounds check. */
+         enum { MAX_BODY_LOCAL = 64 };
+         assert(body_count <= MAX_BODY_LOCAL);
+         bool wave_tex[MAX_BODY_LOCAL] = {0};
+         wave_tex[m] = true;
+         unsigned last_tex = m;
+         for (unsigned j = m + 1; j < body_count; ++j) {
+            struct buffer_format_span_scan scan = {body, wave_tex, j, false};
+            nir_foreach_src(body[j], buffer_format_span_check_dep, &scan);
+            if (scan.hit)
+               break;
+            if (body[j]->type == nir_instr_type_tex) {
+               wave_tex[j] = true;
+               last_tex = j;
+            }
+         }
+
+         /* Emit any wave-internal pure ALU before the batched fetches. */
+         for (unsigned j = m; j <= last_tex; ++j) {
+            if (body[j]->type == nir_instr_type_tex)
+               continue;
+            nir_instr *copy = nir_instr_clone(shader, body[j]);
+            nir_builder_instr_insert(b, copy);
+            struct buffer_format_remap_ctx rctx = {body_defs, out_defs, j};
+            nir_foreach_src(copy, buffer_format_remap_src, &rctx);
+            out_defs[j] = nir_instr_def(copy);
+            b->cursor = nir_after_instr(copy);
+         }
+
+         unsigned tidx[MAX_BODY_LOCAL];
+         nir_def *coords[MAX_BODY_LOCAL];
+         unsigned num_comps[MAX_BODY_LOCAL];
+         unsigned read_masks[MAX_BODY_LOCAL];
+         nir_def *batch_out[MAX_BODY_LOCAL];
+         unsigned wcount = 0;
+         for (unsigned j = m; j <= last_tex; ++j) {
+            if (body[j]->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *orig_tex = nir_instr_as_tex(body[j]);
+            int cidx = nir_tex_instr_src_index(orig_tex, nir_tex_src_coord);
+            assert(cidx >= 0);
+            tidx[wcount] = j;
+            coords[wcount] = buffer_format_remap_def(
+               orig_tex->src[cidx].src.ssa, body_defs, out_defs, j);
+            num_comps[wcount] = orig_tex->def.num_components;
+            read_masks[wcount] = nir_def_components_read(body_defs[j]);
+            ++wcount;
+         }
+
+         emit_rgba32_buffer_load_batch(b, base, size, coords, num_comps,
+                                       read_masks, wcount, batch_out);
+         for (unsigned i = 0; i < wcount; ++i)
+            out_defs[tidx[i]] = batch_out[i];
+         m = last_tex + 1;
+      }
+      return;
    }
 
    for (unsigned m = 0; m < body_count; ++m) {
@@ -1183,20 +1371,11 @@ emit_buffer_format_span_branch(nir_builder *b, nir_shader *shader,
       if (copy->type == nir_instr_type_tex) {
          nir_tex_instr *tcopy = nir_instr_as_tex(copy);
          b->cursor = nir_before_instr(copy);
-         if (raw_mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32) {
-            nir_def *coord = nir_steal_tex_src(tcopy, nir_tex_src_coord);
-            unsigned read_mask = nir_def_components_read(body_defs[m]);
-            out_defs[m] = emit_rgba32_buffer_load(b, base, size, coord,
-                                                  tcopy->def.num_components,
-                                                  read_mask);
-            nir_instr_remove(copy);
-         } else {
-            lower_buffer_texture(b, tcopy, true, options,
-                                 raw_mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
-                                    ? 1
-                                    : 0,
-                                 false, &out_defs[m]);
-         }
+         lower_buffer_texture(b, tcopy, true, options,
+                              raw_mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
+                                 ? 1
+                                 : 0,
+                              false, &out_defs[m]);
       } else {
          out_defs[m] = nir_instr_def(copy);
          b->cursor = nir_after_instr(copy);
@@ -1310,14 +1489,17 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
             &b, nir_ieq_imm(&b, raw_mode, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32));
          nir_def *base = load_buffer_metadata(
             &b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
+         nir_def *coords[MAX_TEX];
+         unsigned num_comps[MAX_TEX];
+         unsigned read_masks[MAX_TEX];
          for (unsigned i = 0; i < tex_count; ++i) {
-            nir_def *coord =
+            coords[i] =
                tex[i]->src[nir_tex_instr_src_index(tex[i], nir_tex_src_coord)].src.ssa;
-            unsigned read_mask = nir_def_components_read(&tex[i]->def);
-            rgba[i] = emit_rgba32_buffer_load(&b, base, size, coord,
-                                              tex[i]->def.num_components,
-                                              read_mask);
+            num_comps[i] = tex[i]->def.num_components;
+            read_masks[i] = nir_def_components_read(&tex[i]->def);
          }
+         emit_rgba32_buffer_load_batch(&b, base, size, coords, num_comps,
+                                       read_masks, tex_count, rgba);
          nir_push_else(&b, rgba_if);
       }
 
