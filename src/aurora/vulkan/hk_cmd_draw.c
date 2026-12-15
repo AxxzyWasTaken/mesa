@@ -11774,8 +11774,10 @@ hk_g17p_mono_own_layout(const struct hk_shader *shader,
  * without it rather than failing, so check the bytes. */
 static const char *
 hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
-                          const struct agx_shader_part *part)
+                          const struct agx_shader_part *part,
+                          const char **check)
 {
+   *check = "pixel protocol";
    const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
    const size_t n = part->info.main_size;
    bool has_gate = false;
@@ -11811,11 +11813,16 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
          (code[n - 6] & 0x02) && code[n - 5] == 0x00;
    }
    if (!has_gate || !final_release)
-      return "pixel protocol not proven";
+      return !has_gate && !final_release ? "no pixel entry or final release"
+             : !has_gate                 ? "no pixel entry"
+                                         : "no final pixel release";
 
    const bool own_layout = hk_g17p_mono_own_layout(shader, part);
-   if (own_layout && !hk_g17p_native_cprog_qualified(&part->info))
+   if (own_layout && !hk_g17p_native_cprog_qualified(&part->info)) {
+      *check = "constant program";
       return "constant program outside the native protocol";
+   }
+   *check = "layout";
    return hk_g17p_mono_layout_mismatch(&shader->b, part, own_layout);
 }
 
@@ -12556,6 +12563,38 @@ hk_mono_part_from_blob(const uint8_t *data, size_t size,
    return part;
 }
 
+/* What an inline-blend compile cost and, for a refusal, which check refused
+ * it. The key prefix names the disk cache entry. */
+static void
+hk_g17p_mono_log(struct hk_device *dev, const struct hk_shader *shader,
+                 const struct agx_fs_epilog_key *ekey, const char *outcome,
+                 const char *check, const char *why, const char *detail,
+                 unsigned compiles, int64_t compile_ns, const uint8_t *disk_key)
+{
+   if (likely(!(dev->dev.debug & AGX_DBG_PERF)))
+      return;
+
+   uint8_t rts = 0, masked = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(ekey->rt_formats); ++rt) {
+      if (ekey->rt_formats[rt] != PIPE_FORMAT_NONE)
+         rts |= BITFIELD_BIT(rt);
+      if (ekey->blend.rt[rt].colormask)
+         masked |= BITFIELD_BIT(rt);
+   }
+   perf_debug_dev(&dev->dev,
+                  "inline-blend program %s%s%s%s%s%s%s: %u compile(s) %.1f ms, "
+                  "key %02x%02x%02x%02x, fs %p, rts %#x colormask %#x "
+                  "exports %#x z%u s%u samples %u",
+                  outcome, check ? " by " : "", check ? check : "",
+                  why ? ": " : "", why ? why : "",
+                  detail && detail[0] ? ": " : "", detail ? detail : "",
+                  compiles, compile_ns / 1e6, disk_key ? disk_key[0] : 0,
+                  disk_key ? disk_key[1] : 0, disk_key ? disk_key[2] : 0,
+                  disk_key ? disk_key[3] : 0, (const void *)shader, rts, masked,
+                  ekey->link.loc_written, ekey->link.write_z,
+                  ekey->link.write_s, ekey->nr_samples);
+}
+
 static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
@@ -12564,14 +12603,19 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            bool *defer_compile)
 {
    /* A refusal of these inputs is final: remember it with the programs. */
-#define HK_MONO_REFUSE(why)                                                    \
+#define HK_MONO_REFUSE(reason)                                                 \
    do {                                                                        \
+      why = (reason);                                                          \
       if (shader->info.fs.m5_inline_sample_shading)                             \
          mesa_loge("M5 inline sample shading: %s", why);                        \
       final_refusal = true;                                                    \
       goto fail;                                                               \
    } while (0)
-#define HK_MONO_FAIL(why) goto fail
+#define HK_MONO_FAIL(reason)                                                   \
+   do {                                                                        \
+      why = (reason);                                                          \
+      goto fail;                                                               \
+   } while (0)
    static const char refused_marker[8] = "hkmonoN";
 
    void *mem = ralloc_context(NULL);
@@ -12580,6 +12624,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    nir_builder eb = {0};
    cache_key disk_key;
    bool disk = false, final_refusal = false;
+   /* The refusal, the check that made it, and the compiles it cost. */
+   const char *why = NULL, *check = "inputs";
+   bool backend_refused = false;
+   unsigned compiles = 0;
+   int64_t compile_ns = 0;
 
    if (!mem)
       return NULL;
@@ -12616,19 +12665,27 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                         : hk_mono_part_from_blob(data, size,
                                                  host_eval ? host : NULL);
          free(data);
-         if (refused)
+         if (refused) {
+            check = "cache";
             HK_MONO_FAIL("refused before");
+         }
          if (part) {
             struct agx_shader_part expected = shader->b;
             if (inline_samples && ekey->native_spills)
                expected.info.push_count = MAX2(expected.info.push_count,
                                                ekey->emrt_heap_base + 4);
-            if (uniform_blend
-                   ? !hk_uniform_blend_part(shader, part)
-                   : inline_samples
-                   ? hk_g17p_mono_layout_mismatch(&expected, part, false) != NULL
-                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part) != NULL)
-               HK_MONO_FAIL("cached program");
+            const char *cached_why =
+               uniform_blend
+                  ? (hk_uniform_blend_part(shader, part) ? NULL
+                                                         : "uniform blend launch")
+               : inline_samples
+                  ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+                  : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part,
+                                              &check);
+            if (cached_why) {
+               check = "cached program";
+               HK_MONO_FAIL(cached_why);
+            }
             ralloc_free(mem);
             return part;
          }
@@ -12951,7 +13008,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    if (inline_samples && ekey->native_spills)
       expected.info.push_count = MAX2(expected.info.push_count,
                                       ekey->emrt_heap_base + 4);
-   const char *why;
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)
@@ -12959,6 +13015,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       /* agx_compile_shader_nir frees nothing it did not allocate. */
       const bool preamble_newly_enabled =
          !key.no_preamble && shader->g17p_mono_key.no_preamble;
+      const int64_t compile_start = os_time_get_nano();
       const bool compiled = use_postopt
          ? agx_compile_shader_nir_postopt(nir, &key, part)
          : preopt
@@ -12966,15 +13023,28 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                                                   epilog_has_alu,
                                                   preamble_newly_enabled)
             : agx_compile_shader_nir(nir, &key, part);
+      compile_ns += os_time_get_nano() - compile_start;
+      compiles++;
       nir = NULL; /* consumed */
+      backend_refused = !compiled;
+      check = !compiled        ? "backend"
+              : uniform_blend  ? "uniform blend launch"
+              : inline_samples ? "layout"
+                               : NULL;
       why = !compiled ? "backend refused the monolithic program"
             : uniform_blend
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
             : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part);
+                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
+                                                         part, &check);
       if (!why || !without)
          break;
+
+      hk_g17p_mono_log(dev, shader, ekey,
+                       "with its own constant program refused", check, why,
+                       backend_refused ? agx_last_compile_refusal() : NULL,
+                       compiles, compile_ns, disk ? disk_key : NULL);
 
       free(part->binary);
       ralloc_free(part);
@@ -13003,12 +13073,18 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       !shader->b.info.reads_tib;
    part->info.color_rts_written = epilog_res.color_rts_written;
 
+   hk_g17p_mono_log(dev, shader, ekey, "compiled", NULL, NULL, NULL, compiles,
+                    compile_ns, disk ? disk_key : NULL);
    if (disk)
       hk_part_disk_put(dev, disk_key, part, host_eval ? host : NULL);
    ralloc_free(mem);
    return part;
 
 fail:
+   hk_g17p_mono_log(dev, shader, ekey, final_refusal ? "refused" : "failed",
+                    check, why,
+                    backend_refused ? agx_last_compile_refusal() : NULL,
+                    compiles, compile_ns, disk ? disk_key : NULL);
    if (disk && final_refusal)
       disk_cache_put(dev->vk.physical->disk_cache, disk_key, refused_marker,
                      sizeof(refused_marker), NULL);
