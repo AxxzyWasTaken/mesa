@@ -38,6 +38,12 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
 
    s->info.outputs_written = s->info.inputs_read = outputs;
+   if (key->vertex_indices)
+      s->info.outputs_written |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
+   const unsigned weight_slots[2] = {POLY_BARYCENTRIC_SLOT,
+                                     POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT};
+   u_foreach_bit(i, key->barycentrics)
+      s->info.outputs_written |= BITFIELD64_BIT(weight_slots[i]);
    s->info.clip_distance_array_size = key->clip_distance_array_size;
    s->info.cull_distance_array_size = key->cull_distance_array_size;
    s->info.stage = MESA_SHADER_GEOMETRY;
@@ -60,6 +66,18 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
 
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *one = nir_imm_int(b, 1);
+
+   /* The same for every vertex of the primitive. */
+   nir_def *indices = NULL;
+   if (key->vertex_indices) {
+      nir_def *index[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         unsigned v = MIN2(i, s->info.gs.vertices_out - 1);
+         index[i] = poly_nir_gs_input_vertex(
+            b, nir_imm_int(b, start_vert + (v * step)));
+      }
+      indices = nir_vec(b, index, 3);
+   }
 
    for (unsigned i = 0; i < s->info.gs.vertices_out; ++i) {
       nir_def *vertex = nir_imm_int(b, start_vert + (i * step));
@@ -107,6 +125,20 @@ poly_nir_passthrough_gs(nir_builder *b, const void *key_)
                              .src_type = type,
                              .component = c);
          }
+      }
+
+      if (indices) {
+         nir_store_output(b, indices, zero, .write_mask = 0x7,
+                          .src_type = nir_type_uint32,
+                          .io_semantics.location = POLY_VERTEX_INDEX_SLOT,
+                          .io_semantics.num_slots = 1);
+      }
+
+      u_foreach_bit(w, key->barycentrics) {
+         nir_store_output(b, nir_imm_vec2(b, i == 0, i == 1), zero,
+                          .write_mask = 0x3, .src_type = nir_type_float32,
+                          .io_semantics.location = weight_slots[w],
+                          .io_semantics.num_slots = 1);
       }
 
       nir_emit_vertex(b, 0);

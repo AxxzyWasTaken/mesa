@@ -479,8 +479,11 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
     * S8_UINT here, and zink gives its depth/stencil images feedback-loop
     * usage. */
    const bool depth_feedback =
-      agx_chip_agx3_path(dev->chip) &&
-      allow_agx3 && hk_g17p_compression_depth_format(api_format);
+      allow_agx3 &&
+      ((agx_chip_native_agx3(dev->chip) &&
+        hk_agx3b_compression_depth_stencil_format(api_format)) ||
+       (agx_chip_hal300_path(dev->chip) &&
+        hk_g17p_compression_depth_format(api_format)));
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT)) ||
        ((usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
@@ -1855,7 +1858,8 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       }
 
       VkImageCreateInfo plane_info = *pCreateInfo;
-      if (plane == 1 && hk_split_depth_stencil(image->vk.format))
+      if ((plane == 1 && hk_split_depth_stencil(image->vk.format)) ||
+          image->vk.format == VK_FORMAT_S8_UINT)
          plane_info.usage = image->vk.stencil_usage;
 
       bool compressed =

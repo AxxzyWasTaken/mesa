@@ -1,3 +1,4 @@
+#include "util/macros.h"
 #include "agx3_rt_gen1_runtime_tables.h"
 #include "agx3_rt_gen1_default.h"
 #include "aurora/lib/agx_scs_layout.h"
@@ -24,7 +25,7 @@ static const struct agx3_rt_gen1_uniform runtime_uniforms_17[] = {{0,20},{2,22},
 static const struct agx3_rt_gen1_uniform runtime_uniforms_18[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_19[] = {{0,20},{2,22},{36,56},{38,58},{28,48},{30,50},{32,52},{34,54},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_20[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
-static const struct agx3_rt_gen1_uniform runtime_uniforms_21[] = {{0,20},{2,22},{28,48},{30,50},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
+UNUSED static const struct agx3_rt_gen1_uniform runtime_uniforms_21[] = {{0,20},{2,22},{28,48},{30,50},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_22[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_23[] = {{0,20},{2,22},{28,48},{30,50},{20,40},{22,42},{24,44},{26,46},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_24[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
@@ -143,7 +144,7 @@ static const struct agx3_rt_gen1_uniform runtime_uniforms_136[] = {{0,20},{2,22}
 static const struct agx3_rt_gen1_uniform runtime_uniforms_137[] = {{0,20},{2,22},{20,40},{22,42},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_138[] = {{0,20},{2,22},{20,40},{22,42},{12,32},{14,34},{16,36},{18,38},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_139[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
-static const struct agx3_rt_gen1_uniform runtime_uniforms_140[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
+UNUSED static const struct agx3_rt_gen1_uniform runtime_uniforms_140[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_141[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_142[] = {{0,20},{2,22},{12,32},{14,34},{4,24},{6,26},{8,28},{10,30}};
 static const struct agx3_rt_gen1_uniform runtime_uniforms_143[] = {{4,24},{6,26},{0,20},{2,22},{56,76},{58,78},{60,80},{62,82},{48,68},{50,70},{52,72},{54,74},{40,60},{42,62},{44,64},{46,66},{32,52},{34,54},{36,56},{38,58},{24,44},{26,46},{28,48},{30,50},{16,36},{18,38},{20,40},{22,42},{8,28},{10,30},{12,32},{14,34}};
@@ -235,7 +236,7 @@ static const struct runtime_entry runtime_entries[AGX3_RT_GEN1_RUNTIME_SLOTS] = 
    {6, 2, 0, 8, runtime_uniforms_18},
    {18, 3, 0, 20, runtime_uniforms_19},
    {6, 2, 0, 8, runtime_uniforms_20},
-   {14, 3, 0, 16, runtime_uniforms_21},
+   {26, 3, 0, 28, runtime_uniforms_101},
    {6, 2, 0, 8, runtime_uniforms_22},
    {14, 3, 0, 16, runtime_uniforms_23},
    {6, 2, 0, 8, runtime_uniforms_24},
@@ -354,7 +355,7 @@ static const struct runtime_entry runtime_entries[AGX3_RT_GEN1_RUNTIME_SLOTS] = 
    {10, 3, 0, 12, runtime_uniforms_137},
    {10, 3, 0, 12, runtime_uniforms_138},
    {28, 3, 1, 32, runtime_uniforms_139},
-   {6, 2, 0, 8, runtime_uniforms_140},
+   {6, 3, 0, 8, runtime_uniforms_190},
    {28, 3, 1, 32, runtime_uniforms_141},
    {6, 2, 0, 8, runtime_uniforms_142},
    {28, 3, 1, 32, runtime_uniforms_143},

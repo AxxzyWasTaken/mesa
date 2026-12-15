@@ -334,6 +334,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    uint16_t slot_reader_tokens[9][AGX3_SLOT_TRACK_CAP];
    uint8_t slot_reader_len[9] = {0};
    uint16_t active_reader_slots = 0;
+   /* Slots whose readers are war_by_carrier instructions. */
+   uint16_t carrier_reader_slots = 0;
 
    /* slot_waited[s] = the slot has been synchronised since it was last
     * allocated, so later consumers need not wait it again. */
@@ -473,7 +475,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          goto out_free;
 
       out[i].pending_before = pending;
-      uint16_t wait_mask = 0;
+      uint16_t wait_mask = 0, war_mask = 0;
       if (I->drain) {
          wait_mask = pending;
          for (unsigned slot = 1; slot <= nslots; ++slot)
@@ -555,7 +557,10 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                const uint8_t reader = (uint8_t)(__builtin_ctz(bit) + 1);
                readers &= (uint16_t)~bit;
                if (!slot_waited[reader]) {
-                  wait_mask |= (uint16_t)bit;
+                  if (carrier_reader_slots & bit)
+                     war_mask |= (uint16_t)bit;
+                  else
+                     wait_mask |= (uint16_t)bit;
                   slot_waited[reader] = true;
                }
             }
@@ -578,6 +583,22 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             }
          }
       }
+
+      /* The carrier reads and rewrites r0 (tokens 0 and 1) ahead of this
+       * instruction, so it retires r0's in-flight producers too, including
+       * one this instruction's own wait would only retire after the carrier
+       * has run. */
+      if (war_mask && token_count >= 2) {
+         u_foreach_bit(b, reg_slots[0] | reg_slots[1]) {
+            const uint16_t bit = (uint16_t)(1u << b);
+            if (!slot_waited[b + 1] || (wait_mask & bit)) {
+               war_mask |= bit;
+               wait_mask &= (uint16_t)~bit;
+               slot_waited[b + 1] = true;
+            }
+         }
+      }
+      war_mask &= (uint16_t)~wait_mask;
 
       /* A compound instruction may use a scoreboard slot internally, for
        * example PACK_SMPIR/COPY producers followed by a TEX which waits for
@@ -608,8 +629,12 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
 
       /* Every slot this instruction waited is now retired, so the registers
        * its async ops were reading are free again. */
-      AGX3_CLEAR_READER_MASK(wait_mask);
-      AGX3_CLEAR_LOAD_MASK(wait_mask);
+      const uint16_t retired = wait_mask | war_mask;
+      AGX3_CLEAR_READER_MASK(retired);
+      AGX3_CLEAR_LOAD_MASK(retired);
+      carrier_reader_slots &= (uint16_t)~retired;
+      entry_pending &= (uint16_t)~war_mask;
+      pending &= (uint16_t)~war_mask;
 
       if (I->is_async) {
          /*
@@ -717,6 +742,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          }
 
          out[i].wait_mask = wait_mask;
+         out[i].war_mask = war_mask;
          out[i].slot = slot;
          entry_pending &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
@@ -786,6 +812,10 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                reader_slots_init = true;
             }
             active_reader_slots |= slot_bit;
+            if (I->war_by_carrier)
+               carrier_reader_slots |= slot_bit;
+            else
+               carrier_reader_slots &= (uint16_t)~slot_bit;
             for (unsigned s = 0; s < I->nr_srcs; ++s) {
                if (I->latches_srcs || (I->late_src_mask & (UINT32_C(1) << s))) {
                   const uint16_t r = I->src[s];
@@ -802,6 +832,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          }
       } else {
          out[i].wait_mask = wait_mask;
+         out[i].war_mask = war_mask;
          out[i].slot = 0;
          entry_pending &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
@@ -830,6 +861,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             AGX3_CLEAR_REG_SLOT(slot);
          AGX3_CLEAR_READER_MASK(active_reader_slots);
          AGX3_CLEAR_LOAD_MASK(active_load_slots);
+         carrier_reader_slots = 0;
          pending = 0;
          entry_pending = 0;
          texture_read_slots = 0;

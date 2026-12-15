@@ -3049,6 +3049,53 @@ lower_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    return true;
 }
 
+/* G17P reads a texture instruction's operands according to its descriptor's
+ * dimension: a 2D operation on a 2D-array descriptor, or the reverse, loses
+ * its level and coordinates. D3D binds either view type to either
+ * declaration, so hk describes every sampled 2D view as a 2D array
+ * (hk_image_view.c), and every 2D operation samples layer 0 of it. Gallium
+ * keeps 2D descriptors, so it must not run this.
+ */
+static bool
+lower_g17p_2d_to_array(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array)
+      return false;
+
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_txf:
+   case nir_texop_tg4:
+   case nir_texop_lod:
+      break;
+   default:
+      return false;
+   }
+
+   tex->is_array = true;
+   if (tex->op == nir_texop_lod)
+      return true; /* its coordinate never has a layer */
+
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *coord = tex->src[idx].src.ssa;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_src_rewrite(&tex->src[idx].src,
+                   nir_vec3(b, nir_channel(b, coord, 0), nir_channel(b, coord, 1),
+                            nir_imm_zero(b, 1, coord->bit_size)));
+   tex->coord_components = 3;
+   return true;
+}
+
+bool
+agx_nir_lower_g17p_2d_to_array(nir_shader *s)
+{
+   return nir_shader_tex_pass(s, lower_g17p_2d_to_array,
+                              nir_metadata_control_flow, NULL);
+}
+
 bool
 agx_nir_lower_rectangle_lod(nir_shader *s)
 {

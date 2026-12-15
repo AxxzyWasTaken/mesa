@@ -188,11 +188,11 @@ static unsigned checks;
    ROW(agx_chip_pbe_queued_buffer_copy(c), "0000 01110 0100 101111 1 0")        \
    ROW(agx_chip_cdm_batched_indirect(c), "0000 01110 0100 100000 0 0")          \
    ROW(agx_chip_cdm_pure_ssbo_weak(c), "0000 01110 0100 101110 0 0")            \
-   ROW(agx_chip_vdm_usc_inval_elide(c), "0000 01000 0100 101110 0 0")           \
+   ROW(agx_chip_vdm_usc_inval_elide(c), "0000 01110 0100 101110 0 0")           \
    ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 0 0")             \
    ROW(agx_chip_has_fragment_shader_barycentric(c),                             \
        "0110 01110 0100 101111 1 0")                                            \
-   ROW(agx_chip_zls_depth_only(c), "0000 00000 0100 101111 0 0")                \
+   ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 0 0")                \
    ROW(agx_chip_max_vgt_output_components(c) == 128,                            \
        "0000 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_max_uvs_user_words(c) == 125, "0000 01110 0100 101111 1 0")     \
@@ -446,6 +446,9 @@ test_chip_sets(void)
       CHECK(agx_chip_direct_compute_uniform_dma(c) ==
             (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_g17p_or_m5(c) == (c == AGX_CHIP_G17P || m5));
+      CHECK(agx_chip_sparse_unmapped_alias_measured(c) ==
+            (c == AGX_CHIP_G17P || m5 || c == AGX_CHIP_G16G ||
+             c == AGX_CHIP_G15S));
       CHECK(m5 == (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
                    c == AGX_CHIP_G17C || c == AGX_CHIP_G17D));
    }

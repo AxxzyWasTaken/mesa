@@ -338,7 +338,7 @@ main(void)
          }
       }
    }
-   assert(format_count == 49);
+   assert(format_count == 55);
    assert(pack_mode_mask == ((1u << (LIBAGX_AGX3_DECOMPRESS_R32G32B32A32 + 1)) - 1u));
    uint32_t r11_mode = UINT32_MAX;
    assert(hk_g17p_decompress_pack_mode(AGX_CHANNELS_R11G11B10, &r11_mode));

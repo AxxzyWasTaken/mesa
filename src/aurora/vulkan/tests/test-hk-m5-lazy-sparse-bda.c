@@ -1528,7 +1528,7 @@ check_g17p_lazy_sparse(bool soft_fault)
 
 
 static void
-check_g16g_lazy_sparse(bool soft_fault)
+check_classic_lazy_sparse(enum agx_chip chip, bool soft_fault)
 {
    struct hk_instance *instance = calloc(1, sizeof(*instance));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
@@ -1543,7 +1543,7 @@ check_g16g_lazy_sparse(bool soft_fault)
    list_inithead(&instance->vk.debug_report.callbacks);
    pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
    pdev->vk.instance = &instance->vk;
-   pdev->dev.chip = AGX_CHIP_G16G;
+   pdev->dev.chip = chip;
    pdev->dev.params.num_clusters_total = 1;
    pdev->dev.params.num_cores_per_cluster = 10;
    pdev->dev.params.features = soft_fault ? DRM_ASAHI_FEATURE_SOFT_FAULTS : 0;
@@ -1649,14 +1649,14 @@ check_g16g_lazy_sparse(bool soft_fault)
    struct vk_shader *deser = NULL;
    blob_reader_init(&reader, guarded_blob.data, guarded_blob.size);
    CHECK(hk_device_shader_ops.deserialize(
-            &dev->vk, &reader, hk_shader_binary_version(AGX_CHIP_G16G),
+            &dev->vk, &reader, hk_shader_binary_version(chip),
             &dev->vk.alloc, &deser) ==
             VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT &&
          deser == NULL);
 
    blob_reader_init(&reader, unguarded_blob.data, unguarded_blob.size);
    CHECK(hk_device_shader_ops.deserialize(
-            &dev->vk, &reader, hk_shader_binary_version(AGX_CHIP_G16G),
+            &dev->vk, &reader, hk_shader_binary_version(chip),
             &dev->vk.alloc, &deser) == VK_SUCCESS &&
          deser != NULL);
    struct hk_api_shader *deser_unguarded =
@@ -1669,7 +1669,7 @@ check_g16g_lazy_sparse(bool soft_fault)
    deser = NULL;
    blob_reader_init(&reader, guarded_blob.data, guarded_blob.size);
    CHECK(hk_device_shader_ops.deserialize(
-            &dev->vk, &reader, hk_shader_binary_version(AGX_CHIP_G16G),
+            &dev->vk, &reader, hk_shader_binary_version(chip),
             &dev->vk.alloc, &deser) == VK_SUCCESS &&
          deser != NULL);
    struct hk_api_shader *deser_guarded =
@@ -1718,7 +1718,32 @@ check_g16g_lazy_sparse(bool soft_fault)
    struct hk_api_shader *upgraded = hk_sparse_bda_twin(dev, min_lod_only);
    CHECK(upgraded && upgraded->min_lod_emulating &&
          upgraded->sparse_bda_guarded);
-   CHECK(instrs(upgraded) == instrs(both_fresh));
+   CHECK(instrs(upgraded) > instrs(min_lod_only));
+   if (agx_chip_native_preamble(chip))
+      CHECK(instrs(upgraded) == instrs(both_fresh));
+   else
+      CHECK(instrs(upgraded) >= instrs(both_fresh) &&
+            instrs(upgraded) <= instrs(both_fresh) + 1);
+
+   /* Reverse upgrade order (sparse first, then minLod) produces the same
+    * guarded + minLod twin. */
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   struct hk_api_shader *lazy_rev = compile_compute_with_layouts(
+      dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+   CHECK(lazy_rev->min_lod_source != NULL && lazy_rev->sparse_bda_source != NULL);
+
+   p_atomic_set(&pdev->sparse_bda_residency, 1);
+   struct hk_api_shader *sparse_only = hk_sparse_bda_twin(dev, lazy_rev);
+   CHECK(sparse_only && sparse_only->sparse_bda_guarded &&
+         !sparse_only->min_lod_emulating && sparse_only->min_lod_source != NULL);
+
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
+   struct hk_api_shader *upgraded_rev = hk_min_lod_twin(dev, sparse_only);
+   CHECK(upgraded_rev && upgraded_rev->min_lod_emulating &&
+         upgraded_rev->sparse_bda_guarded);
+   CHECK(instrs(upgraded_rev) == instrs(upgraded));
+   hk_api_shader_destroy(&dev->vk, &lazy_rev->vk, &dev->vk.alloc);
 
    /* 6. Verify hk_reserve_sparse_scratch does not underflow on G16G. */
    CHECK(dev->sparse_scratch_B == 0);
@@ -1960,8 +1985,15 @@ main(void)
    check_chip(AGX_CHIP_G17G);
    check_g17p_lazy_sparse(true);
    check_g17p_lazy_sparse(false);
-   check_g16g_lazy_sparse(true);
-   check_g16g_lazy_sparse(false);
+   check_classic_lazy_sparse(AGX_CHIP_G15G, true);
+   check_classic_lazy_sparse(AGX_CHIP_G15G, false);
+   check_classic_lazy_sparse(AGX_CHIP_G15S, true);
+   check_classic_lazy_sparse(AGX_CHIP_G15S, false);
+   check_classic_lazy_sparse(AGX_CHIP_G15C, true);
+   check_classic_lazy_sparse(AGX_CHIP_G15C, false);
+   check_classic_lazy_sparse(AGX_CHIP_G16G, true);
+   check_classic_lazy_sparse(AGX_CHIP_G16G, false);
+   check_classic_lazy_sparse(AGX_CHIP_G18G, false);
    check_g17p_lazy_border();
    check_agx2_lazy_border_min_lod(AGX_CHIP_G13G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);

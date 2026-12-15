@@ -611,6 +611,29 @@ agx_va_needs_zero_guard(const struct agx_device *dev, const struct agx_va *va)
           va->size_B > dev->guard_size;
 }
 
+/* Whether unbound pages of the writable sparse alias are left unmapped, so
+ * soft faults read them as zero and drop stores (strict residency). This
+ * needs soft faults and a measured chip. Before drm/aurora only G17P and M5
+ * take it: the legacy g16 runtime reports soft faults too, but its submit
+ * span check refuses commands that touch an unmapped alias. */
+static inline bool
+agx_sparse_unmapped_alias(const struct agx_device *dev)
+{
+   return agx_chip_sparse_unmapped_alias_measured(dev->chip) &&
+          agx_has_soft_fault(dev) &&
+          (agx_chip_g17p_or_m5(dev->chip) || dev->aurora_v2 != NULL);
+}
+
+/* Whether storage buffers carry the sparse-map word and the queue flushes
+ * the SSTT after binds. G17P and M5 always do (with the scratch-page fallback
+ * on a kernel without soft faults); other chips only with the unmapped alias.
+ */
+static inline bool
+agx_sparse_map_scheme(const struct agx_device *dev)
+{
+   return agx_chip_g17p_or_m5(dev->chip) || agx_sparse_unmapped_alias(dev);
+}
+
 /* The kernel refuses render commands on this device (for example G14 on GPU
  * firmware 27.2). It must not be offered for graphics, only for compute.
  */

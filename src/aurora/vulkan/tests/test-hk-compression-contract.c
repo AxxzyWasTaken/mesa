@@ -469,12 +469,10 @@ check_gen10_compressed_storage_view(struct hk_device *dev,
    } else if (view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
       assert(sampled_tex.dimension == AGX_TEXTURE_DIMENSION_CUBE_ARRAY);
       assert(sampled_tex.depth == layer_count / 6);
-   } else if (view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+   } else {
+      /* Sampled 2D views are 2D arrays too (agx_nir_lower_g17p_2d_to_array()) */
       assert(sampled_tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY);
       assert(sampled_tex.depth == layer_count);
-   } else {
-      assert(sampled_tex.dimension == AGX_TEXTURE_DIMENSION_2D);
-      assert(sampled_tex.depth == 1);
    }
 
    if (check_storage) {
@@ -1095,8 +1093,11 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    };
    VkImage image = VK_NULL_HANDLE;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
+   const bool expect_agx3b_storage_rt_r11 =
+      hk_g17p_storage_rt_compress_enabled() &&
+      hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          expect_native_r11_mips);
+          (expect_native_r11_mips || expect_agx3b_storage_rt_r11));
    hk_DestroyImage(device, image, NULL);
 
    neg.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -1113,19 +1114,25 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    neg.mipLevels = 1;
    neg.arrayLayers = HK_M5_STORE_MAX_SLICES + 1;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
-   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+          (hk_g17p_storage_rt_compress_enabled() &&
+           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
    hk_DestroyImage(device, image, NULL);
 
    neg.arrayLayers = 6;
    neg.format = VK_FORMAT_R32G32B32A32_SFLOAT;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
-   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+          (hk_g17p_storage_rt_compress_enabled() &&
+           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
    hk_DestroyImage(device, image, NULL);
 
    neg.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    neg.extent = (VkExtent3D){ 32, 32, 1 }; /* 4096 B < 16384 B AIL_PAGESIZE */
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
-   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+          (hk_g17p_storage_rt_compress_enabled() &&
+           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
    hk_DestroyImage(device, image, NULL);
 
    /* M5 R32_SFLOAT storage image compression must turn off whenever any

@@ -1151,6 +1151,26 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
    return chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip);
 }
 
+/* Chips where the strict sparse residency scheme (unbound pages of the
+ * writable alias left unmapped, the sparse-map SSBO word and the SSTT flush)
+ * has passed dEQP-VK.sparse_resources under soft faults: G17P and M5, G16G
+ * (J773g) and G15S (J516s). The others stay on the fill-page path until a
+ * row exists for them, even where the kernel reports soft faults. */
+static inline bool
+agx_chip_sparse_unmapped_alias_measured(enum agx_chip chip)
+{
+   return agx_chip_g17p_or_m5(chip) || chip == AGX_CHIP_G16G ||
+          chip == AGX_CHIP_G15S;
+}
+
+/* Whether this chip is admitted by any driver command path (AGX2, native AGX3,
+ * or HAL300). */
+static inline bool
+agx_chip_is_admitted(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->path != AGX_CHIP_PATH_NONE;
+}
+
 /* Hardware-qualified AGX2 parts (M1, M1 Pro/Max/Ultra, M2); G14X (M2
  * Pro/Max/Ultra) stays off until qualified on hardware. */
 static inline bool
@@ -1212,7 +1232,7 @@ agx_chip_has_sparse_residency_msaa(enum agx_chip chip)
 static inline bool
 agx_chip_has_feedback_loop_dynamic_state(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether VK_EXT_depth_clip_control (and
@@ -1234,7 +1254,7 @@ agx_chip_has_depth_clip_control(enum agx_chip chip)
 static inline bool
 agx_chip_has_packed_ycbcr(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_ycbcr_2plane_444_formats (multi-plane
@@ -1273,7 +1293,7 @@ agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
 static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
@@ -1287,7 +1307,7 @@ agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 static inline bool
 agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes shaderStorageImageMultisample and multisampled
@@ -1300,7 +1320,7 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 static inline bool
 agx_chip_has_storage_image_multisample(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics
@@ -1311,7 +1331,7 @@ agx_chip_has_storage_image_multisample(enum agx_chip chip)
 static inline bool
 agx_chip_has_conditional_rendering(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
@@ -1323,7 +1343,7 @@ agx_chip_has_conditional_rendering(enum agx_chip chip)
 static inline bool
 agx_chip_has_variable_multisample_rate(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_sample_locations::variableSampleLocations.
@@ -1332,7 +1352,7 @@ agx_chip_has_variable_multisample_rate(enum agx_chip chip)
 static inline bool
 agx_chip_has_variable_sample_locations(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip) && chip != AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
@@ -1344,7 +1364,7 @@ agx_chip_has_variable_sample_locations(enum agx_chip chip)
 static inline bool
 agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
@@ -1355,7 +1375,7 @@ agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 static inline bool
 agx_chip_has_patch_list_restart(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
@@ -1382,7 +1402,7 @@ agx_chip_has_astc_hdr(enum agx_chip chip)
 static inline bool
 agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /*
@@ -1397,7 +1417,7 @@ agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
 static inline bool
 agx_chip_has_shader_atomic_float16(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_shader_atomic_float / float2 sparse R32_SFLOAT
@@ -1407,7 +1427,7 @@ agx_chip_has_shader_atomic_float16(enum agx_chip chip)
 static inline bool
 agx_chip_has_sparse_image_float32_atomics(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Number of helper-table slots in the USC code-container lead block.  G15
@@ -1681,7 +1701,7 @@ agx_chip_exact_fma32(enum agx_chip chip)
 static inline bool
 agx_chip_has_fp32_denorm_preserve(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether the sampler state word carries the LOD bias.  The HAL200 and Gen5
@@ -1813,7 +1833,7 @@ agx_chip_cooperative_matrix_supported(enum agx_chip chip)
 static inline bool
 agx_chip_has_memory_budget(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
@@ -1833,7 +1853,7 @@ agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
 static inline bool
 agx_chip_has_unified_image_layouts(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /*
@@ -1865,7 +1885,7 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /*
@@ -1895,7 +1915,7 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
 static inline bool
 agx_chip_has_line_stipple(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || agx_chip_qualified_agx2(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether Borealis exposes 64-bit float shared-memory atomics
@@ -1917,14 +1937,6 @@ static inline bool
 agx_chip_has_storage_input_output_16(enum agx_chip chip)
 {
    return chip != AGX_CHIP_UNKNOWN;
-}
-
-/* Whether this chip is admitted by any driver command path (AGX2, native AGX3,
- * or HAL300). */
-static inline bool
-agx_chip_is_admitted(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->path != AGX_CHIP_PATH_NONE;
 }
 
 /* Sparse resource binding, aliased residency, 2D sparse images, sparse
@@ -2019,14 +2031,13 @@ agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 
 /* Clean render passes ordered after an earlier clean render in the same
  * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
- * barrier word (hk_sync_stream_created()). Enabled on G15G and single-die
- * HAL200/HAL300 AGX3B/AGX3C chips; G15S/G15C and dual-die G17D keep
- * unconditional USC invalidates. */
+ * barrier word (hk_sync_stream_created()). Enabled on all single-die
+ * AGX3B/AGX3C chips (G15G/S/C, G16G, G17P, G17G/S/C); dual-die G17D and
+ * bring-up AGX3D G18G keep unconditional USC invalidates. */
 static inline bool
 agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip) &&
-          (!agx_chip_native_g15(chip) || chip == AGX_CHIP_G15G);
+   return agx_chip_is_agx3_single_die(chip);
 }
 
 /* Compressed single-sample depth layers holding a tracked uniform clear value
@@ -2041,6 +2052,20 @@ agx_chip_zclear_depth_load(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/*
+ * Whether OUTPUT_SELECT bit 22 makes the clipper interpolate the barycentric
+ * words like a varying (measured on G17P and G15G), and fragment shaders read
+ * PerVertexKHR inputs from what the stage before stored. The HAL300 records
+ * have not been seen carrying bit 22 or the varyings those inputs add, so
+ * the M5 parts and G18G keep explicit-vertex flat bindings and the
+ * rasterizer's barycentric planes.
+ */
+static inline bool
+agx_chip_clipped_barycentrics(enum agx_chip chip)
+{
+   return !agx_chip_hal300_path(chip);
+}
+
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
  * interpolation and explicit per-vertex flat bindings) is enabled across all
  * AGX3 path chips and hardware-qualified G13X/G14G. */
@@ -2053,12 +2078,12 @@ agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 
 /* Single-sample depth-only render passes (no colour or stencil attachments, no
  * shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true) on
- * HAL200 native AGX3 and M5 HAL300 chips. G16G additionally requires
- * DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
+ * native AGX3B and M5 AGX3C chips. Classic-submission chips (G15G/S/C and
+ * G16G) additionally require DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
 static inline bool
 agx_chip_zls_depth_only(enum agx_chip chip)
 {
-   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+   return agx_chip_native_or_m5(chip);
 }
 
 /* API counts include position. AGX3 path chips carry 128 API output components

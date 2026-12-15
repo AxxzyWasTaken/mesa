@@ -180,6 +180,8 @@ struct hk_shader_info {
          bool a2c_in_main;
          /* Fragment shader reads gl_Layer (VARYING_SLOT_LAYER or LAYER_ID). */
          bool reads_layer;
+         /* Slots of the PerVertexKHR inputs the fragment shader reads. */
+         uint64_t per_vertex_inputs;
          /* Fragment shader declares or reads any subpass input attachment. */
          bool has_input_attachments;
       } fs;
@@ -270,6 +272,8 @@ struct hk_shader_info {
    bool agx3_combined_sampler_valid;
    bool agx3_uses_root;
    bool agx3_gen1_fragment_rq;
+   /* Lowered to compact 88 B/thread Profile 1 SCS (0x0058000060010070). */
+   bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
@@ -418,6 +422,11 @@ struct hk_shader {
     * A fragment shader compiled without this mesh shader reads its
     * per-primitive inputs through hk_mesh_fs_twin(). */
    uint8_t g17p_mesh_primitive_comps[64];
+   /* G17P mesh: 32-bit words of each user slot that the mesh shader stores
+    * per vertex for PerVertexKHR fragment inputs (zero: none), serialized
+    * after the record words. A mesh shader compiled without its fragment
+    * shader stores them in its hk_mesh_per_vertex_twin(). */
+   uint8_t g17p_mesh_vertex_comps[64];
    struct agx_fragment_face_2_packed frag_face;
    struct agx_counts_packed counts;
 
@@ -820,9 +829,16 @@ struct hk_api_shader {
     * gl_ViewportIndex. A mesh shader stores those in per-primitive records
     * whose layout it alone knows, so mesh draws use a twin compiled for that
     * layout from this source (same inputs as a border source); mesh_twins
-    * holds the twins built so far, under mesh_source->lock. */
+    * holds the twins built so far, under mesh_source->lock.
+    *
+    * Also non-NULL for a G17P mesh shader or a geometry shader compiled
+    * without its fragment shader. Its twin (hk_per_vertex_twin()) also
+    * stores the values that a fragment shader's PerVertexKHR inputs read. */
    struct hk_border_source *mesh_source;
    struct hk_mesh_fs_twin *mesh_twins;
+
+   /* That twin of a mesh or geometry shader, or its own minLod twin. */
+   bool per_vertex_twin;
 
    /* Non-NULL for a fragment shader whose depth/stencil feedback loop is only
     * known at draw time: what its zs_self_dep twin compiles from. */
@@ -926,6 +942,12 @@ struct hk_api_shader *hk_fbl_twin(struct hk_device *dev,
 VkResult hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
                          const struct hk_shader *mesh,
                          struct hk_api_shader **out);
+
+/* The twin of a G17P mesh shader or a geometry shader with a mesh source that
+ * also stores the values PerVertexKHR fragment inputs read, built on first
+ * use. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_per_vertex_twin(struct hk_device *dev,
+                                         struct hk_api_shader *obj);
 
 /* Make the `samples` variant of a dynamic-sample-count G17P fragment shader
  * available to hk_fs_variant(). Thread-safe; a no-op for other shaders. */
@@ -1526,6 +1548,14 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
 {
    return agx_chip_g17p_or_m5(chip) ||
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+/* hk_ssbo_addr_has_map() for a device: other chips carry the map slot where
+ * unbound sparse pages are left unmapped (agx_sparse_unmapped_alias()). */
+static inline bool
+hk_device_ssbo_addr_has_map(const struct agx_device *dev)
+{
+   return hk_ssbo_addr_has_map(dev->chip) || agx_sparse_unmapped_alias(dev);
 }
 
 static inline bool

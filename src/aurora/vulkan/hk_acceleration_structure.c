@@ -3220,18 +3220,30 @@ out:
    return result;
 }
 
-static void
-hk_native_build_config(VkDevice device,
-                       struct vk_acceleration_structure_build_state *state)
+void
+hk_agx3b_native_build_config(VkDevice device,
+                             struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   const VkBuildAccelerationStructureFlagsKHR flags = state->build_info->flags;
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC &&
        dev->g17p_native_as)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   /* Updateable bottom-level structures keep their initial binary topology
+    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
+    * build that initial binary IR with H-PLOC instead of LBVH so refitted
+    * trees retain SAH quality during ray traversal. */
+   if (dev->g17p_native_as &&
+       state->build_info->type ==
+          VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+       state->leaf_node_count > 4 &&
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
+       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
    if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
    state->config.updateable =
-      (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+      (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 }
 
 static VkDeviceSize
@@ -3414,7 +3426,7 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops = {
-   .get_build_config = hk_native_build_config,
+   .get_build_config = hk_agx3b_native_build_config,
    .get_as_size = hk_get_as_size,
    .get_encode_scratch_size = hk_get_encode_scratch_size,
    .get_update_scratch_size = hk_update_scratch_size,
@@ -3526,6 +3538,8 @@ hk_gen1_rq_finish(struct hk_device *dev)
    agx_bo_unreference(&dev->dev,dev->gen1_rq_ift);
    agx_bo_unreference(&dev->dev, dev->gen1_rq_state);
    dev->gen1_rq_state = NULL;
+   agx_bo_unreference(&dev->dev, dev->gen1_rq_compact_state);
+   dev->gen1_rq_compact_state = NULL;
    free(dev->gen1_rq_maps);free(dev->gen1_rq_user_image);
    dev->gen1_rq_maps=NULL;dev->gen1_rq_user_image=NULL;
    dev->gen1_rq_code=NULL;dev->gen1_rq_ift=NULL;
@@ -3625,6 +3639,49 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    agx3_rt_gen1_aabb_constants(&table, &table_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3][0], body, body_length);
    memcpy(code + rows[AGX3_RT_GEN1_AABB_SLOT * 3 + 1][0], table, table_length);
+   /* Install compact 88 B/thread Profile 1 intersectors in their disjoint IFT slots. */
+   if (!agx3b_rt_gen1_compact_instance_push_body_generate(body, body_bytes, &body_length))
+      goto fail;
+   agx3_rt_gen1_instance_push_constants(&table, &table_length);
+   if (body_length > rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3][1] ||
+       table_length > rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3 + 1][1])
+      goto fail;
+   memset(code + rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3][0], 0,
+          rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3][1]);
+   memset(code + rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3 + 1][0], 0,
+          rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3 + 1][1]);
+   memcpy(code + rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3][0], body, body_length);
+   memcpy(code + rows[AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT * 3 + 1][0], table, table_length);
+   for (unsigned i = 0, slot, source_slot;
+        agx3b_rt_gen1_compact_clique_slot(i, &slot, &source_slot); ++i) {
+      if (!agx3b_rt_gen1_compact_clique_body_generate(slot, body, body_bytes, &body_length) ||
+          !agx3_rt_gen1_runtime_constants(source_slot, &table, &table_length) ||
+          body_length > rows[slot * 3][1] ||
+          table_length > rows[slot * 3 + 1][1])
+         goto fail;
+      memset(code + rows[slot * 3][0], 0, rows[slot * 3][1]);
+      memset(code + rows[slot * 3 + 1][0], 0, rows[slot * 3 + 1][1]);
+      memcpy(code + rows[slot * 3][0], body, body_length);
+      memcpy(code + rows[slot * 3 + 1][0], table, table_length);
+   }
+   if (!agx3b_rt_gen1_compact_triangle_body_generate(body, body_bytes, &body_length))
+      goto fail;
+   agx3_rt_gen1_triangle_constants(&table, &table_length);
+   if (body_length > rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3][1] ||
+       table_length > rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3 + 1][1])
+      goto fail;
+   memset(code + rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3][0], 0,
+          rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3][1]);
+   memset(code + rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3 + 1][0], 0,
+          rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3 + 1][1]);
+   memcpy(code + rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3][0], body, body_length);
+   memcpy(code + rows[AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT * 3 + 1][0], table, table_length);
+   if (!agx3b_rt_gen1_compact_aabb_body_generate(body, body_bytes, &body_length) ||
+       body_length > rows[AGX3B_RT_GEN1_COMPACT_AABB_SLOT * 3][1])
+      goto fail;
+   memset(code + rows[AGX3B_RT_GEN1_COMPACT_AABB_SLOT * 3][0], 0,
+          rows[AGX3B_RT_GEN1_COMPACT_AABB_SLOT * 3][1]);
+   memcpy(code + rows[AGX3B_RT_GEN1_COMPACT_AABB_SLOT * 3][0], body, body_length);
    agx3_rt_gen1_runtime_ift(ift);
    for (unsigned slot = 0; slot < AGX3_RT_GEN1_RUNTIME_SLOTS; ++slot) {
       uint8_t *slot_entry = code + rows[slot * 3 + 2][0];
@@ -3651,6 +3708,25 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    for (unsigned i = 0, slot; agx3_rt_gen1_clique_slot(i, &slot); ++i) {
       if (!agx3_rt_gen1_clique_body_generate(slot, body, body_bytes, &body_length) ||
           !agx3_rt_gen1_runtime_constants(slot, &table, &table_length) ||
+          !hk_gen1_rq_generated_slot_matches(code, rows, slot, body, body_length, table, table_length))
+         goto fail;
+   }
+   if (!agx3b_rt_gen1_compact_triangle_body_generate(body, body_bytes, &body_length)) goto fail;
+   agx3_rt_gen1_triangle_constants(&table, &table_length);
+   if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3B_RT_GEN1_COMPACT_TRIANGLE_SLOT, body, body_length, table, table_length))
+      goto fail;
+   if (!agx3b_rt_gen1_compact_aabb_body_generate(body, body_bytes, &body_length) ||
+       !agx3_rt_gen1_runtime_constants(AGX3B_RT_GEN1_COMPACT_AABB_SLOT, &table, &table_length) ||
+       !hk_gen1_rq_generated_slot_matches(code, rows, AGX3B_RT_GEN1_COMPACT_AABB_SLOT, body, body_length, table, table_length))
+      goto fail;
+   if (!agx3b_rt_gen1_compact_instance_push_body_generate(body, body_bytes, &body_length)) goto fail;
+   agx3_rt_gen1_instance_push_constants(&table, &table_length);
+   if (!hk_gen1_rq_generated_slot_matches(code, rows, AGX3B_RT_GEN1_COMPACT_INSTANCE_PUSH_SLOT, body, body_length, table, table_length))
+      goto fail;
+   for (unsigned i = 0, slot, source_slot;
+        agx3b_rt_gen1_compact_clique_slot(i, &slot, &source_slot); ++i) {
+      if (!agx3b_rt_gen1_compact_clique_body_generate(slot, body, body_bytes, &body_length) ||
+          !agx3_rt_gen1_runtime_constants(source_slot, &table, &table_length) ||
           !hk_gen1_rq_generated_slot_matches(code, rows, slot, body, body_length, table, table_length))
          goto fail;
    }
@@ -3713,38 +3789,49 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
    dev->gen1_native_fragment_rq = dev->gen1_rq_candidates;
    dev->gen1_native_graphics_rq = dev->gen1_native_fragment_rq;
    if (dev->gen1_native_rq) {
-      /* Finalize after selecting the candidate profile: the initial image
-       * was generated before gen1_rq_instances/candidates were enabled.
-       * Neither the generated intersectors nor the query lowering stores to
-       * this image. SCS stacks are allocated separately by the kernel, and
-       * hk_gen1_upload_as_table() owns the writable AS query bank.
-       * Preserve the full legacy extent (including zero padding) here.
-       */
-      struct agx_scs_layout_gen2 scs;
-      ASSERTED bool valid = agx_scs_layout_gen1_init(
-         hk_gen1_ray_query_scs_layout(dev), &scs);
-      assert(valid);
-      const uint64_t size = MAX2(UINT64_C(0x60000),
-                                ALIGN_POT((uint64_t)scs.end[12], 0x4000));
+      /* Finalize immutable user images for both the candidate (304 B/thread)
+       * and compact (88 B/thread) profiles. Neither the generated intersectors
+       * nor the query lowering stores to these images: SCS stacks are
+       * allocated per kick by the kernel, and hk_gen1_upload_as_table() owns
+       * the writable AS query bank. */
       const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
-      dev->gen1_rq_state = agx_bo_create(&dev->dev, size, 0x4000,
-         AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0),
-         "Gen1 ray query user image");
-      if (!dev->gen1_rq_state) {
-         hk_gen1_rq_finish(dev);
-         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      struct agx_bo **targets[2] = {
+         &dev->gen1_rq_state,
+         dev->gen1_rq_instances ? &dev->gen1_rq_compact_state : NULL,
+      };
+      const bool want_candidates[2] = { true, false };
+      const char *labels[2] = {
+         "Gen1 ray query user image",
+         "Gen1 compact ray query user image",
+      };
+      for (unsigned p = 0; p < 2; ++p) {
+         if (!targets[p])
+            continue;
+         struct agx_scs_layout_gen2 scs;
+         ASSERTED bool valid = agx_scs_layout_gen1_init(
+            hk_gen1_ray_query_scs_layout_for(dev, want_candidates[p]), &scs);
+         assert(valid);
+         const uint64_t size = MAX2(UINT64_C(0x60000),
+                                   ALIGN_POT((uint64_t)scs.end[12], 0x4000));
+         struct agx_bo *bo = agx_bo_create(&dev->dev, size, 0x4000,
+            AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0), labels[p]);
+         if (!bo) {
+            hk_gen1_rq_finish(dev);
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
+         *targets[p] = bo;
+         uint8_t *state = agx_bo_map(bo);
+         if (!state) {
+            hk_gen1_rq_finish(dev);
+            return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+         }
+         memcpy(state, dev->gen1_rq_user_image, 0x60000);
+         if (size > 0x60000)
+            memset(state + 0x60000, 0, size - 0x60000);
+         agx_scs_layout_gen1_parameters(&scs, state + 0x4000);
+         if (cached)
+            util_flush_range(state, size);
       }
-      uint8_t *state = agx_bo_map(dev->gen1_rq_state);
-      if (!state) {
-         hk_gen1_rq_finish(dev);
-         return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
-      }
-      memcpy(state, dev->gen1_rq_user_image, 0x60000);
-      if (size > 0x60000)
-         memset(state + 0x60000, 0, size - 0x60000);
-      agx_scs_layout_gen1_parameters(&scs, state + 0x4000);
-      if (cached)
-         util_flush_range(state, size);
    }
    if (dev->g17p_native_as) {
       simple_mtx_init(&dev->gen1_as_lock, mtx_plain);
@@ -4840,10 +4927,16 @@ hk_WriteAccelerationStructuresPropertiesKHR(
 }
 
 uint64_t
-hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
+hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
 {
-   if (dev->gen1_rq_candidates)
+   if (candidates && dev->gen1_rq_candidates)
       return UINT64_C(0x0130000060010070);
    return dev->gen1_rq_instances ? UINT64_C(0x0058000060010070) :
                                   UINT64_C(0x0028000060000070);
+}
+
+uint64_t
+hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
+{
+   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_rq_candidates);
 }
