@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <assert.h>
 #include "agx_bo.h"
 #include "agx_ioto_program_core.h"
 #include "agx_compile.h"
@@ -156,6 +157,11 @@ bool agx3_fragment_pixel_protocol_proven(const struct agx_shader_part *part);
 struct agx_velem_key {
    uint32_t divisor;
    uint16_t stride;
+
+   /* Optional canonical byte offset within the vertex binding for coalescing
+    * contiguous interleaved attribute loads (agx_nir_lower_vbo_raw()).
+    */
+   uint16_t offset;
    uint8_t format;
    bool instanced : 1;
 
@@ -165,11 +171,17 @@ struct agx_velem_key {
     */
    bool unaligned : 1;
 
-   /* Optional Vulkan vertex input binding index for sharing dynamic stride
-    * loads across attributes of the same binding (agx_nir_lower_vbo()). */
+   /* Optional vertex input binding index for sharing dynamic stride loads or
+    * coalescing interleaved attributes of the same binding.
+    */
    bool has_binding : 1;
    uint8_t binding : 5;
+
+   bool has_offset : 1;
+   uint8_t _pad0 : 7;
+   uint8_t _pad1;
 };
+static_assert(sizeof(struct agx_velem_key) == 12, "packed");
 
 struct agx_vs_prolog_key {
    struct agx_velem_key attribs[AGX_MAX_VBUFS];

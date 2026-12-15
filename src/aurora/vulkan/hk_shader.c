@@ -204,7 +204,7 @@ struct hk_vs_key {
    /* Layer is unused or the independent fragment shader supplies zero. */
    bool no_default_layer;
 };
-static_assert(sizeof(struct hk_vs_key) == 260, "packed");
+static_assert(sizeof(struct hk_vs_key) == 388, "packed");
 
 struct hk_mesh_key {
    /** An M5 mesh shader compiled without a fragment shader: write a zero
