@@ -128,19 +128,23 @@ poly_vertex_id_for_tri_adj_class(enum mesa_prim mode, uint prim, uint vert,
 uint
 poly_map_to_line_adj(uint id)
 {
-   return poly_map_adj_vertex(id, MESA_PRIM_LINES_ADJACENCY);
+   return poly_map_adj_vertex(id, MESA_PRIM_LINES_ADJACENCY, true);
 }
 
 uint
 poly_map_to_line_strip_adj(uint id)
 {
-   return poly_map_adj_vertex(id, MESA_PRIM_LINE_STRIP_ADJACENCY);
+   return poly_map_adj_vertex(id, MESA_PRIM_LINE_STRIP_ADJACENCY, true);
 }
 
 uint
 poly_map_to_tri_strip_adj(uint id)
 {
-   return poly_map_adj_vertex(id, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+   /* shortcut: first-vertex order for odd triangles whatever the provoking
+    * mode; this prolog remap serves the pre-AGX3 chips, whose key does not
+    * carry the mode. Plumb it when those chips draw adjacency strips with the
+    * last vertex provoking. */
+   return poly_map_adj_vertex(id, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY, true);
 }
 
 uint

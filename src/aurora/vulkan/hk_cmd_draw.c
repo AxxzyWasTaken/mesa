@@ -24094,7 +24094,9 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          draw.indexed ? agx_draw_index_buffer(draw) : 0,
          draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
          draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-         draw.indexed ? draw.index_bias : draw.start, prim);
+         draw.indexed ? draw.index_bias : draw.start, prim,
+         cmd->vk.dynamic_graphics_state.rs.provoking_vertex !=
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
 
       *out_draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
                                    draw.start_instance, ib, ib_B,
@@ -24444,7 +24446,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                   draw.indexed ? draw.index_buffer : 0,
                   draw.indexed ? agx_draw_index_range_el(draw) : 0,
                   draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-                  prim);
+                  prim, dyn->rs.provoking_vertex !=
+                     VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
 
                draw = agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
                                                 hk_heap_size(cmd),

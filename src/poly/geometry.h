@@ -593,7 +593,7 @@ poly_decomposed_prims_for_vertices_with_tess(enum mesa_prim prim, int vertices,
  * SR 0xdd and therefore never observes a remap the prolog performed.
  */
 static inline unsigned
-poly_map_adj_vertex(unsigned id, enum mesa_prim prim)
+poly_map_adj_vertex(unsigned id, enum mesa_prim prim, bool flatshade_first)
 {
    if (prim == MESA_PRIM_LINES_ADJACENCY) {
       /* Sequence (1, 2), (5, 6), (9, 10), ... */
@@ -604,15 +604,17 @@ poly_map_adj_vertex(unsigned id, enum mesa_prim prim)
    } else if (prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
       /* Sequence (0, 2, 4), (2, 6, 4), (4, 6, 8), (6, 10, 8). Dividing through
        * by two this is a plain triangle strip, with odd triangles' winding
-       * order flipped. */
+       * order flipped. Vulkan orders odd triangle t as (t, t + 2, t + 1) with
+       * the first vertex provoking and (t + 1, t, t + 2) with the last, so the
+       * list's provoking vertex and the PerVertexKHR order follow the mode. */
       unsigned strip_prim = id / 3;
       unsigned vtx = id % 3;
 
       if ((strip_prim % 2) == 1) {
-         if (vtx == 1)
-            vtx = 2;
-         else if (vtx == 2)
-            vtx = 1;
+         if (flatshade_first)
+            vtx = vtx == 0 ? 0 : 3 - vtx;
+         else
+            vtx = vtx == 2 ? 2 : 1 - vtx;
       }
 
       return 2 * (strip_prim + vtx);
