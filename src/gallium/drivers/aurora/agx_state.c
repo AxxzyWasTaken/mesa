@@ -6976,6 +6976,7 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
       uint64_t gpu_base;
       uint16_t stride;
       uint32_t divisor;
+      uint32_t clamp;
       uint8_t elem_B;
       bool instanced;
       bool eligible;
@@ -7032,6 +7033,9 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
       info[i].gpu_base = agx_map_gpu(rsrc);
       info[i].stride = attribs[i].stride;
       info[i].divisor = attribs[i].divisor;
+      info[i].clamp =
+         (uint32_t)((buf_size - (uint64_t)ve->src_offsets[i] - elem_B) /
+                    attribs[i].stride);
       info[i].elem_B = (uint8_t)elem_B;
       info[i].instanced = attribs[i].instanced;
       info[i].eligible = true;
@@ -7070,7 +7074,8 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
          if (info[j].rsrc != info[seed].rsrc ||
              info[j].stride != info[seed].stride ||
              info[j].divisor != info[seed].divisor ||
-             info[j].instanced != info[seed].instanced)
+             info[j].instanced != info[seed].instanced ||
+             info[j].clamp != info[seed].clamp)
             continue;
          if (info[j].eff_off >= base_off &&
              info[j].eff_off - base_off + info[j].elem_B <= info[seed].stride) {

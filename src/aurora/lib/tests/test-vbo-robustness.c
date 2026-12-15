@@ -1050,7 +1050,7 @@ check_interleaved_vbo_coalescing(void)
       ralloc_free(b.shader);
    }
 
-   /* 8. Instanced coalesced attributes must include base_instance (matching
+   /* 7. Instanced coalesced attributes must include base_instance (matching
     *    pass() for glDrawElementsInstancedBaseInstance).
     */
    for (unsigned div_case = 0; div_case < 2; ++div_case) {
@@ -1103,6 +1103,135 @@ check_interleaved_vbo_coalescing(void)
       CHECK(BITSET_TEST(b.shader->info.system_values_read,
                         SYSTEM_VALUE_BASE_INSTANCE));
       ralloc_free(b.shader);
+   }
+
+   /* 8. Partial-last-vertex / mismatched-clamp buffer (e.g. 40-byte buffer with
+    *    stride 36: slot 0 at offset 0 has clamp 1 while slot 1 at offset 4 has
+    *    clamp 0; also 16 KiB BO with buffer_offset=12, stride=16: clamps 1023
+    *    vs 1022). Attributes with mismatched clamps must not share a coalesce
+    *    binding so vertex 1 reads strictly in-bounds slot 0 intact while
+    *    clamping OOB slot 1 to vertex 0. Well-formed N*stride and tightly
+    *    packed (N-1)*stride + max_end buffers yield identical clamps and
+    *    continue to coalesce.
+    */
+   {
+      const uint64_t mem_base = 0x10005000000ull;
+      uint64_t page_b0, page_b1;
+      uint32_t page_c0 = agx_calculate_vbo_clamp(
+         mem_base + 12u, PIPE_FORMAT_R32_UINT, 16384u - 12u, 16u, 0u, &page_b0);
+      uint32_t page_c1 = agx_calculate_vbo_clamp(
+         mem_base + 12u, PIPE_FORMAT_R32_UINT, 16384u - 12u, 16u, 4u, &page_b1);
+      CHECK(page_c0 == 1023u && page_c1 == 1022u);
+
+      uint64_t bases[2];
+      uint32_t clamps[2];
+      clamps[0] = agx_calculate_vbo_clamp(mem_base, PIPE_FORMAT_R32_UINT,
+                                          40u, 36u, 0u, &bases[0]);
+      clamps[1] = agx_calculate_vbo_clamp(mem_base, PIPE_FORMAT_R32_UINT,
+                                          40u, 36u, 4u, &bases[1]);
+      CHECK(clamps[0] == 1u && clamps[1] == 0u);
+      CHECK(bases[0] == mem_base && bases[1] == mem_base + 4u);
+
+      /* Mismatched clamps => caller leaves has_binding=false; vertex 1 must
+       * preserve in-bounds slot 0 (word 9) and clamp OOB slot 1 to vertex 0
+       * (word 1).
+       */
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_mismatched_clamp_partial");
+      nir_def *a0 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *a1 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_vec2(&b, a0, a1),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0x3);
+
+      struct agx_velem_key attribs[2] = {
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 36,
+          .has_binding = false, .has_offset = false},
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 36,
+          .has_binding = false, .has_offset = false},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_GL,
+         .soft_fault = false,
+      };
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_mismatched_clamp_partial");
+
+      uint32_t mem[10] = {
+         0x10000001u, 0x20000002u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x30000003u,
+      };
+      eval_coalesced_loads(b.shader, bases, clamps, 1u, mem, mem_base,
+                           ARRAY_SIZE(mem), false);
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            CHECK(nir_src_comp_as_uint(intr->src[0], 0) == 0x30000003u);
+            CHECK(nir_src_comp_as_uint(intr->src[0], 1) == 0x20000002u);
+            stores++;
+         }
+      }
+      CHECK(stores == 1);
+      ralloc_free(b.shader);
+
+      /* Tightly packed 2-vertex buffer (44B = 1*36 + 8): equal clamps (1 == 1)
+       * coalesce into one 8-byte load and return vertex 1 for both slots.
+       */
+      uint64_t packed_bases[2];
+      uint32_t packed_clamps[2];
+      packed_clamps[0] = agx_calculate_vbo_clamp(
+         mem_base, PIPE_FORMAT_R32_UINT, 44u, 36u, 0u, &packed_bases[0]);
+      packed_clamps[1] = agx_calculate_vbo_clamp(
+         mem_base, PIPE_FORMAT_R32_UINT, 44u, 36u, 4u, &packed_bases[1]);
+      CHECK(packed_clamps[0] == 1u && packed_clamps[1] == 1u);
+
+      nir_builder bp = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_matched_clamp_packed");
+      nir_def *p0 = nir_load_input(&bp, 1, 32, nir_imm_int(&bp, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *p1 = nir_load_input(&bp, 1, 32, nir_imm_int(&bp, 0),
+                                   .base = 1, .dest_type = nir_type_uint32);
+      nir_store_global(&bp, nir_vec2(&bp, p0, p1),
+                       nir_imm_int64(&bp, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0x3);
+      struct agx_velem_key pattribs[2] = {
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 36,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 36,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 4},
+      };
+      CHECK(agx_nir_lower_vbo_raw(bp.shader, pattribs, rs, false));
+      nir_validate_shader(bp.shader, "vbo_matched_clamp_packed");
+
+      uint32_t pmem[11] = {
+         0x10000001u, 0x20000002u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+         0x30000003u, 0x40000004u,
+      };
+      eval_coalesced_loads(bp.shader, packed_bases, packed_clamps, 1u, pmem,
+                           mem_base, ARRAY_SIZE(pmem), false);
+      unsigned pstores = 0;
+      nir_foreach_block(block, bp.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            CHECK(nir_src_comp_as_uint(intr->src[0], 0) == 0x30000003u);
+            CHECK(nir_src_comp_as_uint(intr->src[0], 1) == 0x40000004u);
+            pstores++;
+         }
+      }
+      CHECK(pstores == 1);
+      ralloc_free(bp.shader);
    }
 }
 

@@ -1005,10 +1005,11 @@ coalesce_interleaved_vbos_in_block(nir_builder *b, nir_block *block,
       }
 
       /* Caller invariant for coalescing: all attributes sharing a binding key
-       * reside in the same contiguous backing buffer with identical stride, so
-       * when in-bounds attrib_base[k] == group_base + (offset[k] - group_base_off)
-       * and attrib_clamp[max_end_item] is the tightest valid vertex index
-       * across the entire group. Verify hi_base == group_base + delta to catch
+       * reside in the same contiguous backing buffer with identical stride and
+       * identical attrib_clamp counts (enforced by
+       * agx_populate_velem_coalesce_keys() matching agx_calculate_vbo_clamp()),
+       * so when in-bounds attrib_base[k] == group_base + (offset[k] - group_base_off)
+       * and every attribute in the group shares the exact same valid index range. Verify hi_base == group_base + delta to catch
        * undersized buffers where max_end_item clamped to AGX_ZERO_PAGE_ADDRESS
        * (or any base mismatch), and fall back to AGX_ZERO_PAGE_ADDRESS with
        * vertex 0: every chunk ends at <= stride <= 65532 < AGX_ZERO_PAGE_SIZE,
@@ -1137,6 +1138,11 @@ agx_nir_lower_vbo(nir_shader *shader, const struct agx_velem_key *attribs,
    return lower_vbo(shader, attribs, robustness, dynamic_strides, false);
 }
 
+/* Lower vertex inputs using raw device loads. Callers that populate
+ * has_binding / has_offset to enable interleaved VBO coalescing MUST ensure
+ * every attribute sharing a binding key resides in the same backing buffer
+ * with identical stride and identical agx_calculate_vbo_clamp() counts.
+ */
 bool
 agx_nir_lower_vbo_raw(nir_shader *shader, const struct agx_velem_key *attribs,
                       struct agx_robustness robustness, bool dynamic_strides)
