@@ -19,7 +19,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
 

@@ -4,7 +4,7 @@
  * (hk_g17p_compression.h). The generic hk_can_compress() checks are applied
  * separately by the driver.
  */
-#include "aurora/vulkan/hk_g17p_compression.h"
+#include "aurora/vulkan/hk_agx3b_compression.h"
 #include <stdio.h>
 #include <stdlib.h>
 

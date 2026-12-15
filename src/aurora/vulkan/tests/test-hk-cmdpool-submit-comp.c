@@ -18,7 +18,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
-#include "hk_g17p_compression.h"
+#include "hk_agx3b_compression.h"
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"

@@ -10,9 +10,9 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "hk_device.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
 #include <assert.h>

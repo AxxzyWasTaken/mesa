@@ -14,7 +14,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx3_graphics_program.h"
-#include "aurora/vulkan/hk_g17p_patch.h"
+#include "aurora/vulkan/hk_agx3b_patch.h"
 #include "aurora/compiler/agx3_reencode_cache.h"
 #include "aurora/compiler/agx3_transcode.h"
 #include "aurora/compiler/agx_nir.h"

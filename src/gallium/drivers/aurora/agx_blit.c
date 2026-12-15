@@ -14,7 +14,7 @@
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "aurora/lib/agx_bg_eot_key.h"
 #include "aurora/lib/agx_tile_mip.h"
-#include "aurora/vulkan/hk_g17p_meta_copy_core.h"
+#include "aurora/vulkan/hk_agx3b_meta_copy_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
 #include "gallium/auxiliary/util/u_blitter.h"

@@ -59,7 +59,7 @@
 #include "compiler/nir/nir_xfb_info.h"
 #include "compiler/glsl_types.h"
 
-#include "aurora/vulkan/hk_g17p_meta_copy_core.h"
+#include "aurora/vulkan/hk_agx3b_meta_copy_core.h"
 #include "agx_native_descriptor.h"
 #include "agx_public.h"
 #include "agx_state.h"
