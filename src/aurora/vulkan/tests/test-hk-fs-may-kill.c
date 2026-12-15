@@ -7,6 +7,7 @@
 #include "../hk_cmd_draw.c"
 #include "hk_instance.h"
 #include "vk_alloc.h"
+#include "util/blob.h"
 
 #define CHECK(x) do { if (!(x)) { \
    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); \
@@ -256,6 +257,124 @@ check_vs_prolog_mask(struct hk_device *dev)
    }
 }
 
+/* A fixed raster sample count has a different key field on HAL300. Dynamic
+ * depth writes should still allow the single-sample discard specialization,
+ * including on cache hits. */
+enum depth_case {
+   FIXED_1X,
+   DYNAMIC_A2C,
+   DYNAMIC_SAMPLES,
+   FIXED_4X,
+   FEEDBACK,
+   EARLY,
+   FORCE_SAMPLE,
+};
+
+static void
+check_depth_only_variant(struct hk_device *dev, struct hk_cmd_buffer *cmd,
+                         enum depth_case mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "depth only");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = mode == EARLY;
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+   b.shader->info.io_lowered = true;
+   hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   const struct vk_multisample_state ms = {
+      .rasterization_samples = mode == FIXED_4X ? 4 : 1,
+      .sample_mask = mode == FIXED_4X ? 15 : 1,
+      .sample_shading_enable = mode == FORCE_SAMPLE,
+   };
+   const struct vk_depth_stencil_state ds = {
+      .depth = {.test_enable = true, .compare_op = VK_COMPARE_OP_LESS},
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE);
+   if (mode == DYNAMIC_A2C)
+      BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+   if (mode == DYNAMIC_SAMPLES)
+      BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+   if (mode == FEEDBACK)
+      state.pipeline_flags |=
+         VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *fs = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &fs) == VK_SUCCESS);
+
+   struct blob blob;
+   blob_init(&blob);
+   CHECK(fs->vk.ops->serialize(&dev->vk, &fs->vk, &blob));
+   CHECK(!blob.out_of_memory);
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   struct vk_shader *cached = NULL;
+   CHECK(hk_device_shader_ops.deserialize(
+            &dev->vk, &reader, hk_shader_binary_version(dev->dev.chip),
+            &dev->vk.alloc, &cached) == VK_SUCCESS);
+   blob_finish(&blob);
+
+   struct hk_api_shader *shaders[] = {
+      fs,
+      container_of(cached, struct hk_api_shader, vk),
+   };
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->ms.rasterization_samples = ms.rasterization_samples;
+   dyn->ds = ds;
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+      struct hk_shader *main =
+         hk_fs_variant(shaders[i], ms.rasterization_samples);
+      CHECK(!!shaders[i]->g17p_sample_variants == (mode == DYNAMIC_SAMPLES));
+      if (mode == FIXED_4X || mode == EARLY || mode == FEEDBACK ||
+          mode == FORCE_SAMPLE) {
+         CHECK(!main->static_tests_variant);
+         hk_api_shader_destroy(&dev->vk, &shaders[i]->vk, &dev->vk.alloc);
+         continue;
+      }
+
+      CHECK(!main->info.fs.static_tests);
+      CHECK(main->static_tests_variant &&
+            main->static_tests_variant->info.fs.static_tests);
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = shaders[i];
+      dyn->ds.depth.write_enable = true;
+      CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+      CHECK(!hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd)));
+      dyn->ds.depth.write_enable = false;
+      CHECK(hk_bound_fs(cmd) == main);
+      CHECK(hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd)));
+      dyn->ds.depth.write_enable = true;
+      CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+
+      if (mode == DYNAMIC_A2C) {
+         dyn->ms.alpha_to_coverage_enable = true;
+         CHECK(hk_bound_fs(cmd) == main);
+         dyn->ms.alpha_to_coverage_enable = false;
+         CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+      }
+
+      if (mode == DYNAMIC_SAMPLES) {
+         CHECK(hk_fs_build_sample_variant(dev, shaders[i], 4) == VK_SUCCESS);
+         dyn->ms.rasterization_samples = 4;
+         CHECK(hk_bound_fs(cmd) == hk_fs_variant(shaders[i], 4));
+         CHECK(!hk_bound_fs(cmd)->static_tests_variant);
+         dyn->ms.rasterization_samples = 1;
+         CHECK(hk_bound_fs(cmd) == main->static_tests_variant);
+      }
+
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+      hk_api_shader_destroy(&dev->vk, &shaders[i]->vk, &dev->vk.alloc);
+   }
+}
+
 static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
@@ -276,11 +395,20 @@ check_chip(enum agx_chip chip, unsigned clusters)
    dev->vk.physical = &pdev->vk;
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
+   cmd->vk.base.device = &dev->vk;
+   if (agx_chip_agx3_path(chip)) {
+      for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
+         check_depth_only_variant(dev, cmd, mode);
+         while (bo_count)
+            free(bos[--bo_count].bo._map);
+      }
+      cmd->vk.dynamic_graphics_state = (struct vk_dynamic_graphics_state){0};
+   }
+
    check_vs_prolog_mask(dev);
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
 
-   cmd->vk.base.device = &dev->vk;
    struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
    cmd->ioto = (struct hk_ioto_arena){
       .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
@@ -817,6 +945,9 @@ main(void)
    glsl_type_singleton_init_or_ref();
    check_chip(AGX_CHIP_G15S, 2);
    check_chip(AGX_CHIP_G16G, 1);
+   check_chip(AGX_CHIP_G17P, 1);
+   check_chip(AGX_CHIP_G17C, 4);
+   check_chip(AGX_CHIP_G17D, 8);
    check_chip(AGX_CHIP_G17S, 2);
    check_chip(AGX_CHIP_G17G, 1);
    check_chip(AGX_CHIP_G18G, 1);
