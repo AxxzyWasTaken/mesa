@@ -14684,6 +14684,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    agx_instr **ordered = rzalloc_array(ctx, agx_instr *, count ? count : 1);
    uint8_t *native_coord_slots =
       rzalloc_array(ctx, uint8_t, count ? count : 1);
+   uint8_t *native_coord_staged_mask =
+      rzalloc_array(ctx, uint8_t, count ? count : 1);
    uint32_t *native_coord_values =
       rzalloc_array(ctx, uint32_t, count ? count : 1);
    unsigned resource_capacity = 0, resource_use_capacity = 0;
@@ -14706,13 +14708,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    uint32_t *resource_last_use = rzalloc_array(ctx, uint32_t,
                                                resource_capacity + 1);
    if (sl == NULL || res == NULL || ordered == NULL ||
-       native_coord_slots == NULL || !native_coord_values ||
+       native_coord_slots == NULL || !native_coord_staged_mask || !native_coord_values ||
        !resources || !resource_uses ||
        !resource_bases || !publication_values || !resource_last_use)
       AGX3_PACK_FAIL();
 
    unsigned resource_count = 0, resource_use_count = 0;
    unsigned active_coord_resource = UINT32_MAX;
+   uint8_t active_coord_mask = 0;
 
    /* agx3_sample_stages_on_own_slot(): split staging only when the part has
     * more such samples than result slots (and on AGX3C, slot 8 is not pinned
@@ -14758,18 +14761,34 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           * outstanding results are synchronized at the shader-part tail. */
          if (I->op == AGX_OPCODE_EXPORT)
             continue;
+         bool partial_staged_pub = false;
+         uint8_t pub_staged_mask = 0;
          if (agx_is_texture_publication(I) && I->agx3_tex_coords_staged) {
             if (I->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
-                I->nr_srcs != 3 || !agx_is_null(I->src[2]) ||
+                I->nr_srcs != 3 || !active_coord_mask ||
                 active_coord_resource == UINT32_MAX || !I->imm ||
                 I->imm > resource_capacity || publication_values[I->imm])
                AGX3_PACK_FAIL();
+            pub_staged_mask = active_coord_mask;
+            const unsigned halves =
+               ((pub_staged_mask & 4u) || !agx_is_null(I->src[2])) ? 6 : 4;
+            resources[active_coord_resource].halves = halves;
             resources[active_coord_resource].fixed_base = UINT16_MAX;
             publication_values[I->imm] = active_coord_resource + 1;
             active_coord_resource = UINT32_MAX;
-            continue;
+            active_coord_mask = 0;
+            bool has_unfused = false;
+            for (unsigned c = 0; c < halves / 2; ++c) {
+               if (!(pub_staged_mask & BITFIELD_BIT(c)) &&
+                   !agx_is_null(I->src[c]))
+                  has_unfused = true;
+            }
+            if (!has_unfused)
+               continue;
+            partial_staged_pub = true;
          }
-         e->is_async = agx3_is_async(I) || I->agx3_tex_coord_start;
+         e->is_async = (!partial_staged_pub && agx3_is_async(I)) ||
+                       I->agx3_tex_coord_start;
          /* Native AGX3C (G17G loads16/loads32) and AGX3B (G17P, see
           * agx3_retire_extra_waits() above: "reuses a slot for loads consumed
           * together") issue several independent non-coherent device loads on
@@ -14912,7 +14931,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->query_lod &&
              (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY))
             e->preferred_slot = 1;
-         if (I->agx3_tex_coords_staged)
+         if (I->agx3_tex_coords_staged && !partial_staged_pub)
             e->preferred_slot = 1;
          if (split_sample_staging &&
              agx3_sample_stages_on_own_slot(
@@ -15011,7 +15030,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             }
          }
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
-             if (I->agx3_tex_coords_staged && s == 0)
+             if (I->agx3_tex_coords_staged && !partial_staged_pub && s == 0)
+               continue;
+             if (partial_staged_pub && (pub_staged_mask & BITFIELD_BIT(s)))
                continue;
             if (agx_texture_resource(I) && (s == 0 || (s == 5 && I->shadow)))
                continue;
@@ -15059,6 +15080,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (active_coord_resource != UINT32_MAX)
                AGX3_PACK_FAIL();
             active_coord_resource = resource_count++;
+            active_coord_mask = 0;
             /* Both scalar publications join one native completion event.
              * Represent their coordinate pair as a real resource value,
              * independent of the discarded GPR destinations.
@@ -15071,9 +15093,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (I->agx3_tex_coord_stage) {
             if (active_coord_resource == UINT32_MAX)
                AGX3_PACK_FAIL();
+            active_coord_mask |= BITFIELD_BIT(I->agx3_tex_coord_component);
             native_coord_values[k - 1] = active_coord_resource + 1;
          }
-         if (I->agx3_tex_coords_staged) {
+         if (I->agx3_tex_coords_staged && !partial_staged_pub) {
             if (active_coord_resource == UINT32_MAX)
                AGX3_PACK_FAIL();
             resource_uses[resource_use_count++] = (struct agx3_resource_use){
@@ -15082,7 +15105,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             };
             active_coord_resource = UINT32_MAX;
          }
-         if (agx_is_texture_publication(I)) {
+         if (agx_is_texture_publication(I) && !partial_staged_pub) {
             const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
             if (!I->imm || I->imm > resource_capacity ||
                 publication_values[I->imm] || I->nr_srcs != (scalar ? 3 : 2))
@@ -15547,8 +15570,26 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          staged_components |= BITFIELD_BIT(I->agx3_tex_coord_component);
       }
       if (I->agx3_tex_coords_staged) {
-         if (!active_coord_slot || staged_components != 3)
+         if (!active_coord_slot)
             AGX3_PACK_FAIL();
+         if (agx_is_texture_publication(I)) {
+            if (I->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+                I->nr_srcs != 3 || !staged_components)
+               AGX3_PACK_FAIL();
+            const unsigned expected =
+               (!agx_is_null(I->src[2]) || (staged_components & 4u)) ? 7u : 3u;
+            unsigned present = staged_components;
+            for (unsigned c = 0; c < 3; ++c) {
+               if (!(staged_components & BITFIELD_BIT(c)) &&
+                   !agx_is_null(I->src[c]))
+                  present |= BITFIELD_BIT(c);
+            }
+            if (present != expected)
+               AGX3_PACK_FAIL();
+            native_coord_staged_mask[i] = (uint8_t)staged_components;
+         } else if (staged_components != 3) {
+            AGX3_PACK_FAIL();
+         }
          native_coord_slots[i] = active_coord_slot;
          active_coord_slot = 0;
          staged_components = 0;
@@ -16353,16 +16394,62 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (agx_is_texture_publication(I)) {
             if (I->agx3_tex_coords_staged) {
                if (enc != AGX_ISA_ENCODING_AGX3B || !native_coord_slot ||
-                   !I->imm || I->imm > resource_capacity ||
+                   I->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+                   I->nr_srcs != 3 || !I->imm || I->imm > resource_capacity ||
                    !publication_values[I->imm])
                   AGX3_REFUSE(I);
                const unsigned value = publication_values[I->imm] - 1;
                const uint16_t base = resource_bases[value];
-               agx3_staging_release(&staging_banks, outstanding_here);
-               if (resources[value].halves != 4 ||
-                   !agx3_staging_hold(&staging_banks, base, 4, native_coord_slot))
+               const uint16_t span = resources[value].halves;
+               const uint8_t smask = native_coord_staged_mask[instr_index];
+               if (span != 4 && span != 6)
                   AGX3_REFUSE(I);
-               ctx->agx3_staging_halfs = MAX2(ctx->agx3_staging_halfs, base + 4);
+               agx3_staging_release(&staging_banks, outstanding_here);
+               agx_index first_src = agx_null();
+               for (unsigned c = 0; c < span / 2; ++c) {
+                  if ((smask & BITFIELD_BIT(c)) || agx_is_null(I->src[c]))
+                     continue;
+                  if (!agx3_tex_plain_reg(I->src[c]) ||
+                      I->src[c].size != AGX_SIZE_32 ||
+                      agx_channels(I->src[c]) != 1)
+                     AGX3_REFUSE(I);
+                  if (agx_is_null(first_src))
+                     first_src = I->src[c];
+               }
+               if (!agx_is_null(first_src)) {
+                  const uint16_t retire =
+                     wait | agx3_staging_conflicts(&staging_banks, base, span);
+                  if (retire) {
+                     if (!agx3_retire_wait_on(emission, enc, first_src, retire))
+                        AGX3_REFUSE(I);
+                     outstanding &= (uint16_t)~retire;
+                     agx3_staging_forget(&staging_banks, retire);
+                  }
+                  for (unsigned c = 0; c < span / 2; ++c) {
+                     if (smask & BITFIELD_BIT(c))
+                        continue;
+                     const agx_index src = I->src[c];
+                     if (agx_is_null(src))
+                        continue;
+                     bool last = true;
+                     for (unsigned later = c + 1; later < span / 2; ++later) {
+                        if (!(smask & BITFIELD_BIT(later)) &&
+                            !agx_is_null(I->src[later]) &&
+                            I->src[later].value == src.value)
+                           last = false;
+                     }
+                     uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+                     if (!agx3_tex_stage_copy_hints(
+                            enc, base + 2 * c, src.value, native_coord_slot, 0,
+                            src.cache, src.discard && last, bytes, &len) ||
+                         !agx3_append(emission, bytes, len))
+                        AGX3_REFUSE(I);
+                  }
+               }
+               if (!agx3_staging_hold(&staging_banks, base, span,
+                                      native_coord_slot))
+                  AGX3_REFUSE(I);
+               ctx->agx3_staging_halfs = MAX2(ctx->agx3_staging_halfs, base + span);
                continue;
             }
             const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
