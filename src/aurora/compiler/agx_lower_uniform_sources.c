@@ -13,6 +13,72 @@
 #include "agx3_isel_core.h"
 #include "agx3_alu_core.h"
 
+/* The opcode alone cannot distinguish a shift from a bitfield operation.
+ * Use the same check for prospective constants, SSA and physical operands.
+ * Keep constant programs on their separate uniform-destination path. */
+bool
+agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
+                               bool post_ra, struct agx3b_uniform_shift *out)
+{
+   const bool asr = I->op == AGX_OPCODE_ASR;
+   if ((!asr && I->op != AGX_OPCODE_BFI && I->op != AGX_OPCODE_BFEIL) ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       I->nr_dests != 1 || I->nr_srcs != (asr ? 2 : 3) ||
+       I->saturate || I->imm != 0)
+      return false;
+
+   /* bfi_mask aliases imm. A pure logical shift also needs a zero base. */
+   if (!asr && (I->src[0].type != AGX_INDEX_IMMEDIATE || I->src[0].value))
+      return false;
+
+   const unsigned first = asr ? 0 : 1;
+   const agx_index dest = I->dest[0];
+   const agx_index value = I->src[first], count = I->src[first + 1];
+   const enum agx_index_type reg = post_ra ? AGX_INDEX_REGISTER : AGX_INDEX_NORMAL;
+   if (dest.type != reg || dest.memory || dest.abs || dest.neg || dest.discard ||
+       agx_channels(dest) != 1 ||
+       (dest.size != AGX_SIZE_16 && dest.size != AGX_SIZE_32) ||
+       value.size != dest.size || value.type == AGX_INDEX_IMMEDIATE ||
+       (count.size != AGX_SIZE_16 && count.size != AGX_SIZE_32) ||
+       (value.type != AGX_INDEX_UNIFORM && count.type != AGX_INDEX_UNIFORM))
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index x = I->src[s];
+      if (x.memory || x.abs || x.neg || agx_channels(x) != 1 ||
+          (x.cache && x.discard) || (post_ra && x.kill))
+         return false;
+      if (x.type != reg &&
+          ((x.type != AGX_INDEX_UNIFORM && x.type != AGX_INDEX_IMMEDIATE) ||
+           x.cache || x.discard || x.kill))
+         return false;
+   }
+
+   const struct agx3b_uniform_shift d = {
+      .mnemonic = asr ? AGX3_MN_sra :
+                  I->op == AGX_OPCODE_BFI ? AGX3_MN_sll : AGX3_MN_srl,
+      .half = dest.size == AGX_SIZE_16,
+      .count_half = count.type != AGX_INDEX_IMMEDIATE && count.size == AGX_SIZE_16,
+      .dest_cache = dest.cache,
+      .dest = post_ra ? dest.value : 0,
+      .value = post_ra || value.type != reg ? value.value : 0,
+      .count = post_ra || count.type != reg ? count.value : 0,
+      .value_kind = value.type == reg ? AGX3B_SHIFT_REG : AGX3B_SHIFT_UNIFORM,
+      .count_kind = count.type == reg ? AGX3B_SHIFT_REG :
+                    count.type == AGX_INDEX_IMMEDIATE ? AGX3B_SHIFT_IMM :
+                                                       AGX3B_SHIFT_UNIFORM,
+      .value_hint = value.cache ? AGX3_ALU_HINT_CACHE :
+                    value.discard ? AGX3_ALU_HINT_DISCARD : AGX3_ALU_HINT_NONE,
+      .count_hint = count.cache ? AGX3_ALU_HINT_CACHE :
+                    count.discard ? AGX3_ALU_HINT_DISCARD : AGX3_ALU_HINT_NONE,
+   };
+   if (!agx3b_uniform_shift_valid(&d))
+      return false;
+   if (out)
+      *out = d;
+   return true;
+}
+
 /*
  * Not all instructions can take uniforms. Memory instructions can take
  * uniforms for their base source. Most forms use the lower half of the
@@ -1549,7 +1615,8 @@ agx_lower_uniform_sources(agx_context *ctx)
       struct agx3_uniform_integer_desc integer_desc;
       const bool native_integer =
          agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
-                                           I, false, &integer_desc);
+                                           I, false, &integer_desc) ||
+         agx3b_uniform_shift_instruction(ctx, I, false, NULL);
       if (!m5_native_float_uniform(ctx, I)) {
          I = agx3_m5_canonicalize_float_uniform_neg(ctx, I);
          at = I;

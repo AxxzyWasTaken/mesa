@@ -210,6 +210,26 @@ bool agx3_alu_neg16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                     uint16_t wait_mask,
                     uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+/* AGX3B scalar shifts with a uniform value or count. */
+enum agx3b_shift_kind {
+   AGX3B_SHIFT_IMM = 1,
+   AGX3B_SHIFT_REG = 2,
+   AGX3B_SHIFT_UNIFORM = 3,
+};
+
+struct agx3b_uniform_shift {
+   enum agx3_mnemonic mnemonic;
+   bool half, count_half, dest_cache;
+   unsigned dest, value, count;
+   enum agx3b_shift_kind value_kind, count_kind;
+   enum agx3_alu_hint value_hint, count_hint;
+};
+
+bool agx3b_uniform_shift_valid(const struct agx3b_uniform_shift *d);
+bool agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d,
+                             uint16_t wait_mask,
+                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+
 /* G17P logical shift-left with register value and register shift count. */
 bool agx3_alu_sll_reg(enum agx_isa_encoding enc, uint16_t dest, bool dest_16,
                       bool dest_cache, const uint16_t src[2],
