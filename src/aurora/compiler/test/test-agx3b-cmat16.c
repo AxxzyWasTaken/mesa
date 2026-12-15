@@ -295,8 +295,90 @@ make_add_combine_fn(nir_shader *nir, enum glsl_base_type elem)
    nir_def *bb = nir_load_param(&b, 2);
    nir_deref_instr *ret_d = nir_build_deref_cast(
       &b, ret, nir_var_function_temp, st, 0);
-   nir_store_deref(&b, ret_d, nir_fadd(&b, a, bb), 1);
+   if (elem == GLSL_TYPE_FLOAT_E4M3FN) {
+      nir_def *sum = nir_fadd(&b, nir_e4m3fn2f(&b, a), nir_e4m3fn2f(&b, bb));
+      nir_store_deref(&b, ret_d, nir_f2e4m3fn(&b, sum), 1);
+   } else {
+      nir_store_deref(&b, ret_d, nir_fadd(&b, a, bb), 1);
+   }
    return fn;
+}
+
+/* Give all lanes the same eight E4M3 values (1..8 in units of 2^-9).
+ * Each column combines two local elements and eight identical lane pairs.
+ * The four distinct sums travel through one packed shuffle at each step.
+ */
+static bool
+check_e4m3_columns(bool tiled)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "E4M3 column sum");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   const struct glsl_type *type =
+      cmat16(GLSL_TYPE_FLOAT_E4M3FN, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *src = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, type, "src"));
+   nir_deref_instr *dst = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, type, "dst"));
+   nir_cmat_construct(&b, &src->def, nir_imm_intN_t(&b, 1, 8));
+   for (unsigned i = 1; i < 8; ++i)
+      nir_cmat_insert(&b, &src->def, nir_imm_intN_t(&b, i + 1, 8), &src->def,
+                      nir_imm_int(&b, i));
+
+   nir_function *combine = make_add_combine_fn(b.shader, GLSL_TYPE_FLOAT_E4M3FN);
+   nir_cmat_call_instr *red =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_reduce, combine, NULL);
+   red->params[0] = nir_src_for_ssa(&dst->def);
+   red->params[1] = nir_src_for_ssa(&src->def);
+   red->const_index[0] = NIR_CMAT_REDUCE_COLUMN;
+   nir_builder_instr_insert(&b, &red->instr);
+   nir_def *out[8];
+   for (unsigned i = 0; i < 8; ++i)
+      out[i] = nir_cmat_extract(&b, 8, &dst->def, nir_imm_int(&b, i));
+   nir_intrinsic_instr *store = nir_store_shared(
+      &b, nir_vec(&b, out, 8), nir_imm_int(&b, 0), .align_mul = 8);
+
+   bool ok = agx_nir_lower_cmat_calls(b.shader, tiled);
+   ok &= agx_nir_lower_cmat(b.shader, true, false, !tiled, false);
+   nir_validate_shader(b.shader, "lowered E4M3 sum");
+
+   /* All lanes agree, so each shuffle receives its own packed value. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_shuffle_xor)
+            nir_def_replace(&intr->def, intr->src[0].ssa);
+      }
+   }
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_deref);
+      NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+
+   /* GEMM16 pairs indices differing in bit 2, tiled16 in bit 1.
+    * In units of 1/32 the sums are 3,4,5,6 and 2,3,6,7 respectively.
+    */
+   static const uint8_t expected[2][8] = {
+      {0x1c, 0x20, 0x22, 0x24, 0x1c, 0x20, 0x22, 0x24},
+      {0x18, 0x1c, 0x18, 0x1c, 0x24, 0x26, 0x24, 0x26},
+   };
+   nir_const_value *value = nir_src_as_const_value(store->src[0]);
+   ok &= value && store->src[0].ssa->bit_size == 8 &&
+         store->src[0].ssa->num_components == 8;
+   for (unsigned i = 0; ok && i < 8; ++i)
+      ok &= value[i].u8 == expected[tiled][i];
+   if (!ok)
+      fprintf(stderr, "E4M3 column reduction failed (tiled=%d)\n", tiled);
+   ralloc_free(b.shader);
+   return ok;
 }
 
 static nir_function *
@@ -612,6 +694,8 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    bool pass = true;
+   pass &= check_e4m3_columns(false);
+   pass &= check_e4m3_columns(true);
    pass &= run(GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT, true, 32,
                "f16 x f16 + f32");
    pass &= run(GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, true,
