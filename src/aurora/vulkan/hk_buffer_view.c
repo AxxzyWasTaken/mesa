@@ -189,6 +189,14 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    view->alias_fd = buffer->alias_fd;
    view->alias_fd_mem = buffer->alias_fd_mem;
 
+   /* D3D12 texel views run past the 2^28 texels a 2D descriptor can address:
+    * read such views as plain memory at the metadata address. */
+   const uint32_t raw_kind =
+      g17p && view->vk.elements >
+                 AGX_TEXTURE_BUFFER_MAX_SIZE - AGX_TEXTURE_BUFFER_WIDTH
+         ? agx_texel_buffer_long_kind(format)
+         : 0;
+
    uint8_t format_swizzle[4] = {
       desc->swizzle[0],
       desc->swizzle[1],
@@ -209,19 +217,23 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    uint32_t texture_buffer_offset_sw = 0;
    if (rgb32) {
       texture_buffer_offset_sw = tail_offset_B / 4;
-   } else {
+   } else if (!raw_kind) {
+      /* A raw view reads the exact address from its metadata. */
       tail_offset_el = tail_offset_B / blocksize_B;
       texture_buffer_offset_sw = tail_offset_el;
    }
 
-   if (view->vk.elements > AGX_TEXTURE_BUFFER_MAX_SIZE - tail_offset_el) {
+   if (!raw_kind &&
+       view->vk.elements > AGX_TEXTURE_BUFFER_MAX_SIZE - tail_offset_el) {
       vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
+   /* A raw view's texture only stands in for the hardware descriptor. */
    const uint32_t height =
-      MAX2(DIV_ROUND_UP(view->vk.elements + tail_offset_el,
-                        AGX_TEXTURE_BUFFER_WIDTH),
-           1);
+      MIN2(MAX2(DIV_ROUND_UP(view->vk.elements + tail_offset_el,
+                             AGX_TEXTURE_BUFFER_WIDTH),
+                1),
+           raw_kind ? AGX_TEXTURE_BUFFER_MAX_HEIGHT : UINT32_MAX);
 
    const unsigned generation =
       agx_chip_descriptor_generation(device->dev.chip);
@@ -269,7 +281,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          .elements = view->vk.elements,
          .offset_el = tail_offset_el,
          .address = metadata_base,
-         .rgb32 = hk_texel_raw_mode(format, sparse),
+         .rgb32 = raw_kind ? raw_kind : hk_texel_raw_mode(format, sparse),
          .sparse = sparse,
       };
       /* Gen9 has no AGX2 software tail fields. The shader consumes the
@@ -576,11 +588,12 @@ hk_texel_windows_finish(struct hk_device *dev)
 }
 
 /* The heap texture for a view at `address` of `elements` texels, and the
- * texel offset of the view in it. */
+ * texel offset of the view in it. A view the shader reads as memory (raw)
+ * takes its format's first window at the exact address, as RGB32 does. */
 static bool
 hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
-                    uint64_t address, uint64_t elements, uint32_t *index,
-                    uint64_t *base, uint32_t *offset_el,
+                    uint64_t address, uint64_t elements, bool raw,
+                    uint32_t *index, uint64_t *base, uint32_t *offset_el,
                     struct hk_native_texture_descriptor *tex)
 {
    if (!hk_texel_buffer_format_supported(format))
@@ -588,14 +601,17 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
 
    struct hk_texel_windows *w = dev->texel_windows;
    const unsigned blocksize_B = util_format_get_blocksize(format);
-   const bool rgb32 = hk_texel_rgb32(format);
+   const bool rgb32 = hk_texel_rgb32(format) || raw;
    const uint32_t first = w->format_first[format];
    bool ok = true;
 
    simple_mtx_lock(&w->lock);
 
    if (first != UINT32_MAX && rgb32) {
-      if ((address & 3) != 0 || elements > AGX_TEXTURE_BUFFER_MAX_SIZE) {
+      /* RGB32 reads 4-byte components; a raw view reads whole texels as
+       * memory, up to what the 32-bit metadata element count holds. */
+      if (address % (raw ? blocksize_B : 4) != 0 ||
+          elements > (raw ? UINT32_MAX : AGX_TEXTURE_BUFFER_MAX_SIZE)) {
          simple_mtx_unlock(&w->lock);
          return false;
       }
@@ -657,7 +673,7 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
       }
    }
 
-   /* The raw RGB32 path needs its window (above). */
+   /* The raw and RGB32 paths need their window (above). */
    if (rgb32) {
       simple_mtx_unlock(&w->lock);
       return false;
@@ -843,14 +859,17 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       return;
    }
 
-   uint32_t index = 0, offset_el = 0;
+   uint32_t index = 0, offset_el = 0, raw_kind = 0;
    uint64_t base = 0, elements = 0;
    unsigned blocksize_B = 0;
    if (format != PIPE_FORMAT_NONE && dev->texel_windows) {
       blocksize_B = util_format_get_blocksize(format);
       elements = info->range / blocksize_B;
-      if (!hk_texel_window_get(dev, format, info->address, elements, &index,
-                               &base, &offset_el, &tex))
+      /* Past the 2^28 texels a window addresses, as in hk_CreateBufferView() */
+      if (elements > AGX_TEXTURE_BUFFER_MAX_SIZE - AGX_TEXTURE_BUFFER_WIDTH)
+         raw_kind = agx_texel_buffer_long_kind(format);
+      if (!hk_texel_window_get(dev, format, info->address, elements,
+                               raw_kind != 0, &index, &base, &offset_el, &tex))
          index = 0;
    }
 
@@ -873,9 +892,12 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
    }
 
    if (storage && !hk_texel_rgb32(format)) {
+      /* A raw view stores as memory; its PBE only has to be valid. */
       const uint32_t height =
          MAX2(DIV_ROUND_UP(elements + offset_el, AGX_TEXTURE_BUFFER_WIDTH), 1);
-      hk_pack_texel_window_pbe(dev, format, base, height, &pbe);
+      hk_pack_texel_window_pbe(
+         dev, format, base,
+         raw_kind ? MIN2(height, AGX_TEXTURE_BUFFER_MAX_HEIGHT) : height, &pbe);
    } else {
       hk_set_null_native_pbe(generation, &pbe);
    }
@@ -891,8 +913,9 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       .elements = elements,
       .offset_el = offset_el,
       .address = info->address,
-      .rgb32 = storage ? (uint32_t)hk_texel_rgb32(format)
-                       : hk_texel_raw_mode(format, sparse),
+      .rgb32 = raw_kind  ? raw_kind
+               : storage ? (uint32_t)hk_texel_rgb32(format)
+                         : hk_texel_raw_mode(format, sparse),
       .sparse = sparse,
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");

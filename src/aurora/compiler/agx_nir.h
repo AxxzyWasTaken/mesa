@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "aurora/lib/agx_chip.h"
+#include "util/format/u_formats.h"
 
 struct nir_shader;
 struct nir_instr;
@@ -210,6 +211,9 @@ bool agx_nir_lower_rectangle_lod(struct nir_shader *s);
 bool agx_nir_lower_bound_image_atomics(struct nir_shader *s);
 bool agx_nir_lower_bound_ms_image_stores(struct nir_shader *s);
 bool agx_nir_lower_g17p_helper_samples(struct nir_shader *s);
+/* The AGX_G17P_BUFFER_TEXTURE_RAW_LONG_* kind of a texel buffer view of
+ * `format` past 2^28 texels, or 0 if the format cannot be read as memory. */
+uint32_t agx_texel_buffer_long_kind(enum pipe_format format);
 bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
                                      bool support_lod_bias,
                                      bool sampler_has_lod_bias);

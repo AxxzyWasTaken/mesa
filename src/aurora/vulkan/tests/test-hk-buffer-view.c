@@ -669,11 +669,15 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
          uint64_t address;
          uint64_t range;
       } overflow_cases[] = {
-         {VK_FORMAT_R8_UINT, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
-         {VK_FORMAT_R8_UINT, extra_addr + 15,
+         /* UNORM and SFLOAT: the UINT formats of these sizes are read as
+          * memory past 2^28 texels (hk_buffer_raw_kind) and skip this path. */
+         {VK_FORMAT_R8_UNORM, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
+         {VK_FORMAT_R8_UNORM, extra_addr + 15,
           (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE - 14},
-         {VK_FORMAT_R32_UINT, extra_addr + 4,
+         {VK_FORMAT_R32_SFLOAT, extra_addr + 4,
           (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE * 4},
+         /* A raw view past the 32-bit metadata element count */
+         {VK_FORMAT_R32_UINT, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
       };
       for (unsigned i = 0; i < ARRAY_SIZE(overflow_cases); ++i) {
          uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
