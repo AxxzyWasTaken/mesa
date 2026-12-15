@@ -22273,15 +22273,18 @@ hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
       const bool use_emulation_cache =
          (src == obj->border_source && twin_kind == HK_TWIN_BORDER) ||
          (src == obj->minmax_source && twin_kind == HK_TWIN_MINMAX);
+      const bool keep_border_emu =
+         twin_kind != HK_TWIN_MINMAX || obj->border_emulating ||
+         p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
       const bool keep_minmax_emu =
          twin_kind == HK_TWIN_MINMAX || obj->minmax_emulating;
       if (use_emulation_cache)
-         hk_get_or_compile_emulation_twin(dev, obj, src, twin_kind, true,
-                                          keep_minmax_emu,
+         hk_get_or_compile_emulation_twin(dev, obj, src, twin_kind,
+                                          keep_border_emu, keep_minmax_emu,
                                           obj->min_lod_emulated_mask, false,
                                           NULL, &twin);
       else
-         hk_compile_twin(dev, obj, src, NULL, twin_kind, true,
+         hk_compile_twin(dev, obj, src, NULL, twin_kind, keep_border_emu,
                          keep_minmax_emu, obj->min_lod_emulated_mask, false,
                          NULL, &twin);
       __atomic_store_n(&src->twin, twin, __ATOMIC_RELEASE);
