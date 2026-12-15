@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 #include "aurora/lib/agx_bytes.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -82,7 +82,7 @@ check_interchange_modifiers(struct hk_physical_device *pdev)
    };
 
    const bool want_ix =
-      agx_chip_has_cap(pdev->dev.chip, AGX_CAP_GEN9_INTERCHANGE) &&
+      agx_chip_gen9_interchange(pdev->dev.chip) &&
       !(pdev->dev.debug & AGX_DBG_NOCOMPRESS) &&
       !agx_compute_only(&pdev->dev);
    VkPhysicalDevice handle = hk_physical_device_to_handle(pdev);

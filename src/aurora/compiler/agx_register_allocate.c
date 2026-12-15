@@ -16,7 +16,7 @@
 #include "util/u_qsort.h"
 #include "util/u_debug.h"
 
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "agx3_compute_program.h"
 #include "agx3_copy_core.h"
 #include "agx3_matrix_core.h"

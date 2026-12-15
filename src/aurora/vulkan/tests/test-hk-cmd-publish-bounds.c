@@ -19,7 +19,7 @@
 #include <string.h>
 
 #include "aurora/lib/agx_bo.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"

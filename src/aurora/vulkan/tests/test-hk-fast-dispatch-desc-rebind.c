@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/lib/agx3_compute_program_core.h"

@@ -53,7 +53,7 @@ extern "C" {
 #include "agx3_vary_core.h"
 #include "agx3_zs_core.h"
 #include "agx_mesh_abi.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 extern "C" {
 #include "agx3_compose/agx3_decode.h"
 #include "aurora/isa/disasm.h"

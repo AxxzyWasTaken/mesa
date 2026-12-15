@@ -23,7 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "drm-uapi/asahi_drm.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"

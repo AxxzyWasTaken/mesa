@@ -33,7 +33,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "hk_agx3_vdm_decode.h"
 #include "aurora/lib/agx_ioto_load_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_buffer.h"
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_pool.h"
@@ -3104,7 +3104,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
    }
    const bool pure_ssbo_weak =
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
+      agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
@@ -8719,7 +8719,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    s = hk_linked_shader_source(s, linked);
    if (s->info.agx3_combined_sampler_valid)
       return 0;
-   if (!agx_chip_native_agx3(dev->dev.chip) ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
        !hk_root_blend_const_only_dirty(desc))
@@ -10017,7 +10017,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
-      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+      if (agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
           (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
            AGX_VDM_BARRIER_CORE_USC_INVAL))
          cs->agx3_vdm_barrier_ptr = (uint32_t *)map;

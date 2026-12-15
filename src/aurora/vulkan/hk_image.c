@@ -12,7 +12,7 @@
 #include "agx_bg_eot_key.h"
 #include "hk_native_descriptor.h"
 #include "aurora/layout/layout.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/bitscan.h"
 #include "util/format/u_format.h"
@@ -846,7 +846,7 @@ hk_can_compress_format(const struct agx_device *dev, VkFormat format)
 bool
 hk_interchange_format(const struct agx_device *dev, VkFormat format)
 {
-   if (!agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE) ||
+   if (!agx_chip_gen9_interchange(dev->chip) ||
        (dev->debug & AGX_DBG_NOCOMPRESS) || agx_compute_only(dev))
       return false;
 

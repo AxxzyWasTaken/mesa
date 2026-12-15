@@ -46,7 +46,7 @@
 #include "hk_frame_anatomy.h"
 #include "hk_g16_host_use.h"
 #include "aurora/lib/agx_vdm_mesh_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
@@ -11213,7 +11213,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    if (builder == build_g17p_fs_epilog)
       backend_key.g17p_emrt =
          ((const struct agx_fs_epilog_key *)key->key)->native_spills;
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
+   if (agx_chip_native_mixed_epilog(dev->dev.chip) &&
        (builder == agx_nir_fs_epilog || builder == build_g17p_fs_epilog ||
         builder == build_g18_msaa4_fs_epilog))
       backend_key.g18_native_mixed =
@@ -17822,7 +17822,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
     * preserve_zero_mask reloads that mix loads with partial stores on 3+
     * targets. */
    key->epilog.g18_native_mixed =
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_NATIVE_MIXED_EPILOG) &&
+      agx_chip_native_mixed_epilog(dev->dev.chip) &&
       (agx_g18g_native_mixed_layered_mask(in->tib) != 0 ||
        (has_masked_rt &&
         (agx_g18g_word_mrt_mask(in->tib) != 0 ||

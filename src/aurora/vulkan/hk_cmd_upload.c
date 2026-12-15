@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <inttypes.h>
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_shader.h"
@@ -54,8 +54,7 @@ hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_is_agx3_single_die(dev->dev.chip) &&
-       dev->dev.chip != AGX_CHIP_G18G)
+   if (!agx_chip_agx3_path(dev->dev.chip))
       return hk_pool_alloc_from_cached(cmd, &cmd->uploader.main, size,
                                        alignment, HK_CMD_BO_MAIN,
                                        cpu_cached_out);

@@ -7,7 +7,7 @@
 #include "asahi_clc.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_abi.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/compiler/agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
