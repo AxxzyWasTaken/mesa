@@ -604,9 +604,8 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       const bool cmat_tiled16 =
          agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX3C;
       unsigned wg_sg_m = 1, wg_sg_n = 1;
-      NIR_PASS(_, nir, agx_nir_lower_cmat_workgroup, &wg_sg_m, &wg_sg_n);
       bool split = false, pairing = false;
-      NIR_PASS(split, nir, agx_nir_lower_cmat_flexible, &pairing,
+      NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing,
                !cmat_tiled16);
       if (split) {
          NIR_PASS(_, nir, nir_opt_deref);

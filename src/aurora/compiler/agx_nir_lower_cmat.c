@@ -3302,13 +3302,13 @@ wg_push_store_guard(nir_builder *b, struct glsl_cmat_description orig,
    return NULL;
 }
 
-static void
+static nir_intrinsic_instr *
 wg_barrier(nir_builder *b)
 {
-   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
-               .memory_scope = SCOPE_WORKGROUP,
-               .memory_semantics = NIR_MEMORY_ACQ_REL,
-               .memory_modes = nir_var_mem_shared);
+   return nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                      .memory_scope = SCOPE_WORKGROUP,
+                      .memory_semantics = NIR_MEMORY_ACQ_REL,
+                      .memory_modes = nir_var_mem_shared);
 }
 
 static nir_deref_instr *
@@ -3385,9 +3385,119 @@ wg_lookup_orig_desc(struct hash_table *orig_descs, nir_src src,
    return true;
 }
 
-bool
-agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
-                             unsigned *sg_n_out)
+/* For an exchange larger than the shared budget, keep the two ends until
+ * flexible lowering has exposed each subgroup's 8x8 or 16x16 tiles. The
+ * accumulator is not replicated, so its stores and the operand loads are
+ * in one block. Both offsets are in the source matrix's coordinates.
+ */
+struct wg_exchange {
+   nir_instr *begin, *end;
+   nir_variable *scratch;
+   nir_def *store_row, *store_col, *load_row, *load_col;
+   struct glsl_cmat_description src, dst;
+   unsigned rows, cols;
+   bool transpose;
+};
+
+static void
+wg_exchange_strip(nir_builder *b, const struct wg_exchange *ex,
+                  nir_def **tiles, bool load, unsigned gran,
+                  unsigned first, unsigned height)
+{
+   const bool transpose = load && ex->transpose;
+   struct glsl_cmat_description sub = load ? ex->dst : ex->src;
+   unsigned rows = transpose ? sub.cols : sub.rows;
+   unsigned cols = transpose ? sub.rows : sub.cols;
+   nir_def *r0 = load ? ex->load_row : ex->store_row;
+   nir_def *c0 = load ? ex->load_col : ex->store_col;
+   nir_def *stride = nir_imm_int(b, ex->cols);
+
+   /* A slice can span several strips or be contained in just one. Only
+    * guard the subgroup-local accesses, never the workgroup barriers.
+    */
+   for (unsigned r = 0; r < rows; r += gran) {
+      unsigned start = (first / rows) * rows + r;
+      if (start < first)
+         start += rows;
+      if (start >= first + height)
+         continue;
+
+      nir_def *row = nir_iadd_imm(b, r0, (int)r - (int)first);
+      nir_if *guard = NULL;
+      if (rows < ex->rows)
+         guard = nir_push_if(b, nir_ult_imm(b, row, height));
+      nir_def *offset = nir_iadd(b, nir_imul_imm(b, row, ex->cols), c0);
+      for (unsigned c = 0; c < cols; c += gran) {
+         unsigned i = transpose ? (c / gran) * (rows / gran) + r / gran
+                                : (r / gran) * (cols / gran) + c / gran;
+         nir_deref_instr *ptr = wg_scratch_ptr(
+            b, ex->scratch, sub.element_type, nir_iadd_imm(b, offset, c));
+         if (load)
+            nir_cmat_load(b, tiles[i], &ptr->def, stride,
+                          .matrix_layout = transpose ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+                                                     : GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         else
+            nir_cmat_store(b, &ptr->def, tiles[i], stride,
+                           .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      }
+      if (guard)
+         nir_pop_if(b, guard);
+   }
+}
+
+/* Flexible lowering emits the tiles of each load or store in row-major
+ * order. Keep their derefs, but exchange only whole tile rows at a time.
+ */
+static void
+wg_split_exchange(struct wg_exchange *ex)
+{
+   nir_builder b = nir_builder_at(nir_before_instr(ex->end));
+   struct util_dynarray stores, loads;
+   util_dynarray_init(&stores, NULL);
+   util_dynarray_init(&loads, NULL);
+   unsigned gran = 0;
+   assert(ex->begin->block == ex->end->block);
+   for (nir_instr *instr = nir_instr_next(ex->begin), *next;
+        instr != ex->end; instr = next) {
+      next = nir_instr_next(instr);
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_cmat_store) {
+         gran = matrix_desc(intr->src[1]).rows;
+         util_dynarray_append(&stores, intr->src[1].ssa);
+      } else if (intr->intrinsic == nir_intrinsic_cmat_load) {
+         util_dynarray_append(&loads, intr->src[0].ssa);
+      } else if (intr->intrinsic != nir_intrinsic_barrier) {
+         continue;
+      }
+      nir_instr_remove(instr);
+   }
+   assert(gran == 8 || gran == 16);
+   assert(util_dynarray_num_elements(&stores, nir_def *) ==
+          ex->src.rows * ex->src.cols / (gran * gran));
+   assert(util_dynarray_num_elements(&loads, nir_def *) ==
+          ex->dst.rows * ex->dst.cols / (gran * gran));
+   unsigned bytes = glsl_base_type_bit_size(ex->src.element_type) / 8;
+   unsigned step = AGX_CMAT_WG_SHARED_BYTES / (gran * ex->cols * bytes) * gran;
+   assert(step > 0);
+   for (unsigned r = 0; r < ex->rows; r += step) {
+      unsigned height = MIN2(step, ex->rows - r);
+      wg_exchange_strip(&b, ex, stores.data, false, gran, r, height);
+      wg_barrier(&b);
+      wg_exchange_strip(&b, ex, loads.data, true, gran, r, height);
+      /* The original trailing barrier protects the last strip. */
+      if (r + height < ex->rows)
+         wg_barrier(&b);
+   }
+   util_dynarray_fini(&stores);
+   util_dynarray_fini(&loads);
+   nir_progress(true, b.impl, nir_metadata_none);
+}
+
+static bool
+lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
+                struct util_dynarray *exchanges)
 {
    *sg_m_out = 1;
    *sg_n_out = 1;
@@ -3524,25 +3634,30 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic == nir_intrinsic_cmat_convert) {
+               bool transpose = intr->intrinsic == nir_intrinsic_cmat_transpose;
+               if (transpose || intr->intrinsic == nir_intrinsic_cmat_convert) {
                   struct glsl_cmat_description dst_d, src_d;
                   if (wg_lookup_orig_desc(orig_descs, intr->src[0], &dst_d) &&
                       wg_lookup_orig_desc(orig_descs, intr->src[1], &src_d) &&
-                      wg_cross_use_needs_exchange(dst_d, src_d, sg_m, sg_n)) {
+                      (transpose ? num_sg > 1 :
+                       wg_cross_use_needs_exchange(dst_d, src_d, sg_m, sg_n))) {
+                     /* Narrow before the exchange, widen afterwards. */
                      unsigned elem_bytes =
                         MIN2(glsl_base_type_bit_size(dst_d.element_type),
                              glsl_base_type_bit_size(src_d.element_type)) / 8;
-                     max_scratch_bytes = MAX2(max_scratch_bytes,
-                                              src_d.rows * src_d.cols * elem_bytes);
-                  }
-               } else if (intr->intrinsic == nir_intrinsic_cmat_transpose) {
-                  struct glsl_cmat_description src_d;
-                  if (wg_lookup_orig_desc(orig_descs, intr->src[1], &src_d) &&
-                      (sg_m > 1 || sg_n > 1)) {
-                     unsigned elem_bytes =
-                        glsl_base_type_bit_size(src_d.element_type) / 8;
-                     max_scratch_bytes = MAX2(max_scratch_bytes,
-                                              src_d.rows * src_d.cols * elem_bytes);
+                     /* A strip must hold at least one tile row. Even the
+                      * widest exposed input fits (16 * 256 * 2 bytes).
+                      * Flexible lowering only splits the entry point.
+                      */
+                     unsigned bytes = src_d.rows * src_d.cols * elem_bytes;
+                     if (bytes > AGX_CMAT_WG_SHARED_BYTES &&
+                         (!impl->function->is_entrypoint ||
+                          src_d.use != GLSL_CMAT_USE_ACCUMULATOR ||
+                          tile_gran * src_d.cols * elem_bytes > AGX_CMAT_WG_SHARED_BYTES)) {
+                        ralloc_free(mem_ctx);
+                        return false;
+                     }
+                     max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                   }
                }
             } else if (instr->type == nir_instr_type_cmat_call) {
@@ -3561,13 +3676,26 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                                                     num_sg * elem_bytes);
                      } else if ((flags & NIR_CMAT_REDUCE_ROW) && sg_n > 1) {
                         unsigned full = dst_d.rows * sg_n * tile_gran * elem_bytes;
-                        unsigned bytes = full <= 8192 ? full
-                                                      : dst_d.rows * sg_n * elem_bytes;
+                        unsigned bytes = full <= AGX_CMAT_WG_SHARED_BYTES
+                                            ? full : dst_d.rows * sg_n * elem_bytes;
+                        /* The compact layout fits at the advertised workgroup
+                         * size (256 * 8 subgroups * 4 bytes). Reductions are
+                         * not done in strips, so refuse a larger one rather
+                         * than run past the bounded scratch.
+                         */
+                        if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           ralloc_free(mem_ctx);
+                           return false;
+                        }
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      } else if ((flags & NIR_CMAT_REDUCE_COLUMN) && sg_m > 1) {
                         unsigned full = dst_d.cols * sg_m * tile_gran * elem_bytes;
-                        unsigned bytes = full <= 8192 ? full
-                                                      : dst_d.cols * sg_m * elem_bytes;
+                        unsigned bytes = full <= AGX_CMAT_WG_SHARED_BYTES
+                                            ? full : dst_d.cols * sg_m * elem_bytes;
+                        if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           ralloc_free(mem_ctx);
+                           return false;
+                        }
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      }
                   }
@@ -3579,10 +3707,12 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
 
    nir_variable *scratch = NULL;
    if (max_scratch_bytes > 0) {
-      unsigned dwords = DIV_ROUND_UP(max_scratch_bytes, 4);
+      unsigned bytes = MIN2(max_scratch_bytes, AGX_CMAT_WG_SHARED_BYTES);
+      unsigned dwords = DIV_ROUND_UP(bytes, 4);
       scratch = nir_variable_create(
          nir, nir_var_mem_shared,
          glsl_array_type(glsl_uint_type(), dwords, 4), "cmat_wg_scratch");
+      scratch->data.how_declared = nir_var_hidden;
    }
 
    /* Rewrite all SCOPE_WORKGROUP variable and deref types to SCOPE_SUBGROUP. */
@@ -3660,12 +3790,15 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                   }
                   break;
                }
-               case nir_intrinsic_cmat_convert: {
+               case nir_intrinsic_cmat_convert:
+               case nir_intrinsic_cmat_transpose: {
+                  bool transpose = intr->intrinsic == nir_intrinsic_cmat_transpose;
                   struct glsl_cmat_description dst_orig, src_orig;
                   if (!wg_lookup_orig_desc(orig_descs, intr->src[0], &dst_orig) ||
                       !wg_lookup_orig_desc(orig_descs, intr->src[1], &src_orig))
                      break;
-                  if (!wg_cross_use_needs_exchange(dst_orig, src_orig, sg_m, sg_n))
+                  if (transpose ? num_sg == 1 :
+                      !wg_cross_use_needs_exchange(dst_orig, src_orig, sg_m, sg_n))
                      break;
                   unsigned dst_bits = glsl_base_type_bit_size(dst_orig.element_type);
                   unsigned src_bits = glsl_base_type_bit_size(src_orig.element_type);
@@ -3696,6 +3829,8 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                   nir_def *s_row, *s_col, *d_row, *d_col;
                   wg_slice_offset(&b, src_orig, sg_m, sg_n, &s_row, &s_col);
                   wg_slice_offset(&b, dst_orig, sg_m, sg_n, &d_row, &d_col);
+                  if (transpose)
+                     SWAP(d_row, d_col);
                   nir_def *stride = nir_imm_int(&b, src_orig.cols);
                   nir_def *s_off = nir_iadd(&b, nir_imul(&b, s_row, stride), s_col);
                   nir_def *d_off = nir_iadd(&b, nir_imul(&b, d_row, stride), d_col);
@@ -3721,81 +3856,22 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                   nir_deref_instr *d_ptr =
                      wg_scratch_ptr(&b, scratch, xfer_type, d_off);
                   nir_cmat_load(&b, &load_deref->def, &d_ptr->def, stride,
-                                .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-                  wg_barrier(&b);
-                  if (conv_after) {
-                     nir_cmat_convert(
-                        &b, &dst_deref->def, &load_deref->def,
-                        .saturate = nir_intrinsic_saturate(intr),
-                        .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
-                        .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+                                .matrix_layout = transpose ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+                                                           : GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                  nir_intrinsic_instr *end = wg_barrier(&b);
+                  unsigned bytes = glsl_base_type_bit_size(xfer_type) / 8;
+                  if (src_orig.rows * src_orig.cols * bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                     struct wg_exchange ex = {
+                        .begin = &s_ptr->instr, .end = &end->instr, .scratch = scratch,
+                        .store_row = s_row, .store_col = s_col,
+                        .load_row = d_row, .load_col = d_col,
+                        .src = *glsl_get_cmat_description(store_deref->type),
+                        .dst = *glsl_get_cmat_description(load_deref->type),
+                        .rows = src_orig.rows, .cols = src_orig.cols,
+                        .transpose = transpose,
+                     };
+                     util_dynarray_append(exchanges, ex);
                   }
-                  nir_instr_remove(instr);
-                  break;
-               }
-               case nir_intrinsic_cmat_transpose: {
-                  struct glsl_cmat_description dst_orig, src_orig;
-                  if (!wg_lookup_orig_desc(orig_descs, intr->src[0], &dst_orig) ||
-                      !wg_lookup_orig_desc(orig_descs, intr->src[1], &src_orig))
-                     break;
-                  if (sg_m == 1 && sg_n == 1)
-                     break;
-                  unsigned dst_bits = glsl_base_type_bit_size(dst_orig.element_type);
-                  unsigned src_bits = glsl_base_type_bit_size(src_orig.element_type);
-                  bool conv_before = dst_orig.element_type != src_orig.element_type &&
-                                     dst_bits < src_bits;
-                  bool conv_after = dst_orig.element_type != src_orig.element_type &&
-                                    !conv_before;
-                  enum glsl_base_type xfer_type =
-                     conv_before ? dst_orig.element_type : src_orig.element_type;
-
-                  nir_deref_instr *src_deref = nir_src_as_deref(intr->src[1]);
-                  nir_deref_instr *dst_deref = nir_src_as_deref(intr->src[0]);
-                  nir_deref_instr *store_deref = src_deref;
-                  if (conv_before) {
-                     struct glsl_cmat_description tmp_d =
-                        wg_sub_desc(src_orig, sg_m, sg_n);
-                     tmp_d.element_type = xfer_type;
-                     nir_variable *tmp = nir_local_variable_create(
-                        impl, glsl_cmat_type(&tmp_d), "cmat_wg_trans_pre");
-                     store_deref = nir_build_deref_var(&b, tmp);
-                     nir_cmat_convert(
-                        &b, &store_deref->def, &src_deref->def,
-                        .saturate = nir_intrinsic_saturate(intr),
-                        .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
-                        .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
-                  }
-
-                  nir_def *s_row, *s_col, *d_row, *d_col;
-                  wg_slice_offset(&b, src_orig, sg_m, sg_n, &s_row, &s_col);
-                  wg_slice_offset(&b, dst_orig, sg_m, sg_n, &d_row, &d_col);
-                  nir_def *stride = nir_imm_int(&b, src_orig.cols);
-                  nir_def *s_off = nir_iadd(&b, nir_imul(&b, s_row, stride), s_col);
-                  nir_def *d_off = nir_iadd(&b, nir_imul(&b, d_col, stride), d_row);
-
-                  nir_if *guard = wg_push_store_guard(&b, src_orig, sg_m, sg_n);
-                  nir_deref_instr *s_ptr =
-                     wg_scratch_ptr(&b, scratch, xfer_type, s_off);
-                  nir_cmat_store(&b, &s_ptr->def, &store_deref->def, stride,
-                                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-                  if (guard)
-                     nir_pop_if(&b, guard);
-                  wg_barrier(&b);
-
-                  nir_deref_instr *load_deref = dst_deref;
-                  if (conv_after) {
-                     struct glsl_cmat_description tmp_d =
-                        wg_sub_desc(dst_orig, sg_m, sg_n);
-                     tmp_d.element_type = xfer_type;
-                     nir_variable *tmp = nir_local_variable_create(
-                        impl, glsl_cmat_type(&tmp_d), "cmat_wg_trans_post");
-                     load_deref = nir_build_deref_var(&b, tmp);
-                  }
-                  nir_deref_instr *d_ptr =
-                     wg_scratch_ptr(&b, scratch, xfer_type, d_off);
-                  nir_cmat_load(&b, &load_deref->def, &d_ptr->def, stride,
-                                .matrix_layout = GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
-                  wg_barrier(&b);
                   if (conv_after) {
                      nir_cmat_convert(
                         &b, &dst_deref->def, &load_deref->def,
@@ -3896,7 +3972,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                      unsigned elem_bytes =
                         glsl_base_type_bit_size(dst_orig.element_type) / 8;
                      bool stride0 =
-                        dst_orig.rows * sg_n * tile_gran * elem_bytes > 8192;
+                        dst_orig.rows * sg_n * tile_gran * elem_bytes > AGX_CMAT_WG_SHARED_BYTES;
                      unsigned slot_elems = stride0 ? m_sub : m_sub * tile_gran;
 
                      struct glsl_cmat_description local_d_desc = {
@@ -3969,7 +4045,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                      unsigned elem_bytes =
                         glsl_base_type_bit_size(dst_orig.element_type) / 8;
                      bool stride0 =
-                        dst_orig.cols * sg_m * tile_gran * elem_bytes > 8192;
+                        dst_orig.cols * sg_m * tile_gran * elem_bytes > AGX_CMAT_WG_SHARED_BYTES;
                      unsigned slot_elems = stride0 ? n_sub : n_sub * tile_gran;
 
                      struct glsl_cmat_description local_d_desc = {
@@ -4046,4 +4122,23 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
 
    ralloc_free(mem_ctx);
    return true;
+}
+
+bool
+agx_nir_lower_cmat_dimensions(nir_shader *nir, unsigned *sg_m, unsigned *sg_n,
+                              bool *pairing, bool allow_pairing)
+{
+   struct util_dynarray exchanges;
+   util_dynarray_init(&exchanges, NULL);
+   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges);
+   bool split = agx_nir_lower_cmat_flexible(nir, pairing, allow_pairing);
+   /* An unsplittable matrix is rejected by agx_nir_cmat_supported.
+    * Only visit the per-tile accesses if splitting actually ran.
+    */
+   if (split) {
+      util_dynarray_foreach(&exchanges, struct wg_exchange, ex)
+         wg_split_exchange(ex);
+   }
+   util_dynarray_fini(&exchanges);
+   return wg || split;
 }

@@ -9,6 +9,7 @@
 #include "hk_physical_device.h"
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx_nir_texture.h"
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_chip.h"
@@ -1358,6 +1359,8 @@ hk_get_device_properties(const struct agx_device *dev,
    *properties = (struct vk_properties){
       .cooperativeMatrixSupportedStages = features->cooperativeMatrix
          ? VK_SHADER_STAGE_COMPUTE_BIT : 0,
+      .cooperativeMatrixWorkgroupScopeReservedSharedMemory =
+         features->cooperativeMatrixWorkgroupScope ? AGX_CMAT_WG_SHARED_BYTES : 0,
       .cooperativeMatrixWorkgroupScopeMaxWorkgroupSize =
          features->cooperativeMatrixWorkgroupScope ? hk_cmat_max_workgroup_size() : 0,
       /* Keep max flexible dimension at 256: AGX3 has 256 16-bit GPRs/thread
