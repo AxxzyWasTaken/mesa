@@ -1283,6 +1283,24 @@ hk_sparse_address_space_size(const struct agx_device *dev)
    return size;
 }
 
+/* Share the workgroup sizes between the property and the shape query. */
+static const struct {
+   uint32_t wg_invocations;
+   uint32_t m_gran, n_gran, k_gran;
+} cmat_wg_shapes[] = {
+   {128, 32, 16, 16},
+   {256, 32, 32, 16},
+};
+
+static uint32_t
+hk_cmat_max_workgroup_size(void)
+{
+   uint32_t max_size = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(cmat_wg_shapes); ++i)
+      max_size = MAX2(max_size, cmat_wg_shapes[i].wg_invocations);
+   return max_size;
+}
+
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1340,6 +1358,8 @@ hk_get_device_properties(const struct agx_device *dev,
    *properties = (struct vk_properties){
       .cooperativeMatrixSupportedStages = features->cooperativeMatrix
          ? VK_SHADER_STAGE_COMPUTE_BIT : 0,
+      .cooperativeMatrixWorkgroupScopeMaxWorkgroupSize =
+         features->cooperativeMatrixWorkgroupScope ? hk_cmat_max_workgroup_size() : 0,
       /* Keep max flexible dimension at 256: AGX3 has 256 16-bit GPRs/thread
        * (128 32-bit GPRs/thread), and advertising >= 512 causes clients such
        * as ggml-vulkan to select 128x256 f32 workgroup tiles across 256
@@ -3405,14 +3425,7 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       }
    }
    if (pdev->vk.supported_features.cooperativeMatrixWorkgroupScope) {
-      const struct {
-         uint32_t wg_invocations;
-         uint32_t m_gran, n_gran, k_gran;
-      } wg_shapes[] = {
-         {128, 32, 16, 16},
-         {256, 32, 32, 16},
-      };
-      for (unsigned w = 0; w < ARRAY_SIZE(wg_shapes); ++w) {
+      for (unsigned w = 0; w < ARRAY_SIZE(cmat_wg_shapes); ++w) {
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
             if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
                       configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
@@ -3432,14 +3445,14 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
             vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
                *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
                   .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
-                  .MGranularity = wg_shapes[w].m_gran,
-                  .NGranularity = wg_shapes[w].n_gran,
-                  .KGranularity = wg_shapes[w].k_gran,
+                  .MGranularity = cmat_wg_shapes[w].m_gran,
+                  .NGranularity = cmat_wg_shapes[w].n_gran,
+                  .KGranularity = cmat_wg_shapes[w].k_gran,
                   .AType = configs[i].a, .BType = configs[i].b,
                   .CType = configs[i].c, .ResultType = configs[i].c,
                   .saturatingAccumulation = VK_FALSE,
                   .scope = VK_SCOPE_WORKGROUP_KHR,
-                  .workgroupInvocations = wg_shapes[w].wg_invocations,
+                  .workgroupInvocations = cmat_wg_shapes[w].wg_invocations,
                };
             }
          }
