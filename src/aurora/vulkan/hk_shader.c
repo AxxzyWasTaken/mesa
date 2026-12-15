@@ -21763,7 +21763,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
-   if (result == VK_SUCCESS && is_emulation_twin &&
+   if (result == VK_SUCCESS && (is_emulation_twin || per_vertex_twin) &&
        twin_kind != HK_TWIN_LOD_BIAS &&
        twin_kind != HK_TWIN_SPARSE_BDA && !apply_lod_bias &&
        obj->lod_bias_source && !shader->lod_bias_source) {

@@ -228,6 +228,8 @@ init_fake_device(enum agx_chip chip, struct hk_instance **instance_out,
    dev->vk.robustness_state = vk_robustness_disabled;
    dev->vk.enabled_features.minLod = true;
    dev->vk.enabled_features.customBorderColors = true;
+   dev->vk.enabled_features.geometryShader = true;
+   dev->vk.enabled_features.fragmentShaderBarycentric = true;
    dev->dev = pdev->dev;
    CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
 
@@ -759,13 +761,192 @@ test_non_gen4_chip(enum agx_chip chip)
    destroy_fake_device(instance, pdev, dev);
 }
 
+static nir_shader *
+build_2d_sampled_gs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
+                                                  &agx_nir_options,
+                                                  "sampled_2d_gs");
+   b.shader->info.internal = false;
+   b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b.shader->info.gs.vertices_in = 3;
+   b.shader->info.gs.vertices_out = 3;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+
+   const struct glsl_type *sampler_type =
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+   nir_variable *var =
+      nir_variable_create(b.shader, nir_var_uniform, sampler_type, "tex");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_variable *in_pos = nir_variable_create(
+      b.shader, nir_var_shader_in, glsl_array_type(glsl_vec4_type(), 3, 0),
+      "in_pos");
+   in_pos->data.location = VARYING_SLOT_POS;
+
+   nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "out_pos");
+   out_pos->data.location = VARYING_SLOT_POS;
+
+   nir_variable *out_col = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "out_col");
+   out_col->data.location = VARYING_SLOT_VAR0;
+
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_deref_instr *pos_deref = nir_build_deref_array_imm(
+         &b, nir_build_deref_var(&b, in_pos), i);
+      nir_def *pos = nir_load_deref(&b, pos_deref);
+      nir_def *uv = nir_channels(&b, pos, 0x3);
+      nir_deref_instr *tex_deref = nir_build_deref_var(&b, var);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->op = nir_texop_txl;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_store_var(&b, out_pos, pos, 0xf);
+      nir_store_var(&b, out_col, &tex->def, 0xf);
+      nir_emit_vertex(&b, .stream_id = 0);
+   }
+   nir_end_primitive(&b, .stream_id = 0);
+   return b.shader;
+}
+
+static struct hk_api_shader *
+compile_geometry(struct hk_device *dev, nir_shader *nir,
+                 struct vk_descriptor_set_layout *const *layouts,
+                 uint32_t layout_count)
+{
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_GEOMETRY,
+      .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .nir = nir,
+      .robustness = &dev->vk.robustness_state,
+      .set_layout_count = layout_count,
+      .set_layouts = layouts,
+   };
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &dev->vk, 1, &info, NULL, &dev->vk.enabled_features, &dev->vk.alloc,
+      &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
+static void
+test_gen4_per_vertex_gs_twin(enum agx_chip chip)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   CHECK(agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN4);
+   CHECK(agx_chip_clipped_barycentrics(chip));
+
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+   glsl_type_singleton_init_or_ref();
+   /* Compile two GS instances before any biased sampler exists: both
+    * mesh_source (for PerVertexKHR) and lod_bias_source must be preserved. */
+   struct hk_api_shader *gs =
+      compile_geometry(dev, build_2d_sampled_gs(), layouts, 1);
+   struct hk_api_shader *gs2 =
+      compile_geometry(dev, build_2d_sampled_gs(), layouts, 1);
+   CHECK(gs->mesh_source != NULL && gs2->mesh_source != NULL);
+   CHECK(gs->lod_bias_source != NULL && !gs->lod_bias_emulating);
+   CHECK(gs2->lod_bias_source != NULL && !gs2->lod_bias_emulating);
+   CHECK(!gs->per_vertex_twin && !gs2->per_vertex_twin);
+
+   /* Take the per-vertex twin BEFORE triggering LOD-bias emulation: it must
+    * carry lod_bias_source so a later biased sampler upgrades it in place. */
+   struct hk_api_shader *pv = hk_per_vertex_twin(dev, gs);
+   CHECK(pv != NULL && pv != gs);
+   CHECK(pv->per_vertex_twin);
+   CHECK(!pv->lod_bias_emulating && pv->lod_bias_source != NULL);
+   const uint32_t pv_stride =
+      pv->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B;
+   CHECK(pv_stride != 0);
+
+   /* Create a biased sampler and upgrade the per-vertex twin: the resulting
+    * twin must preserve per_vertex_twin and its per-vertex layout while
+    * emulating mipLodBias. */
+   VkSampler bias_sampler = VK_NULL_HANDLE;
+   const VkSamplerCreateInfo bias_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipLodBias = 1.0f,
+   };
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &bias_info, NULL,
+                          &bias_sampler) == VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) != 0);
+
+   struct hk_api_shader *pv_bias = hk_lod_bias_twin(dev, pv);
+   CHECK(pv_bias != NULL && pv_bias != pv);
+   CHECK(pv_bias->per_vertex_twin);
+   CHECK(pv_bias->lod_bias_emulating && pv_bias->lod_bias_source == NULL);
+   CHECK(pv_bias->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B ==
+         pv_stride);
+
+   /* Also verify taking a per-vertex twin AFTER the LOD-bias trigger on gs2
+    * (compiled before the trigger) still preserves lod_bias_source and
+    * promotes cleanly, and a GS compiled after the trigger produces an
+    * already-emulating per-vertex twin. */
+   struct hk_api_shader *pv_after = hk_per_vertex_twin(dev, gs2);
+   CHECK(pv_after != NULL && pv_after != gs2 && pv_after->per_vertex_twin);
+   CHECK(!pv_after->lod_bias_emulating && pv_after->lod_bias_source != NULL);
+   struct hk_api_shader *pv_after_bias = hk_lod_bias_twin(dev, pv_after);
+   CHECK(pv_after_bias != NULL && pv_after_bias != pv_after);
+   CHECK(pv_after_bias->per_vertex_twin && pv_after_bias->lod_bias_emulating);
+   CHECK(pv_after_bias->lod_bias_source == NULL);
+   CHECK(pv_after_bias->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B ==
+         pv_stride);
+
+   struct hk_api_shader *gs_eager =
+      compile_geometry(dev, build_2d_sampled_gs(), layouts, 1);
+   CHECK(gs_eager->mesh_source != NULL && gs_eager->lod_bias_emulating &&
+         gs_eager->lod_bias_source == NULL);
+   struct hk_api_shader *pv_eager = hk_per_vertex_twin(dev, gs_eager);
+   CHECK(pv_eager != NULL && pv_eager != gs_eager && pv_eager->per_vertex_twin);
+   CHECK(pv_eager->lod_bias_emulating && pv_eager->lod_bias_source == NULL);
+   CHECK(pv_eager->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B ==
+         pv_stride);
+
+   hk_DestroySampler(hk_device_to_handle(dev), bias_sampler, NULL);
+   destroy_shader(dev, gs_eager);
+   destroy_shader(dev, gs2);
+   destroy_shader(dev, gs);
+   glsl_type_singleton_decref();
+   free(layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
+   test_gen4_chip(AGX_CHIP_G13G, "G13G");
    test_gen4_chip(AGX_CHIP_G14G, "G14G");
    test_gen4_chip(AGX_CHIP_G15G, "G15G");
    test_gen4_chip(AGX_CHIP_G15S, "G15S");
    test_gen4_chip(AGX_CHIP_G15C, "G15C");
+   test_gen4_per_vertex_gs_twin(AGX_CHIP_G14G);
+   test_gen4_per_vertex_gs_twin(AGX_CHIP_G15S);
 
    test_non_gen4_chip(AGX_CHIP_G16G);
    test_non_gen4_chip(AGX_CHIP_G17P);
