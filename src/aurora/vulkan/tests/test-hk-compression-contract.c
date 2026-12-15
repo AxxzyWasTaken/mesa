@@ -290,6 +290,9 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
    const bool nocompress = (pdev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
    const bool gen9 = !nocompress && agx_chip_native_agx3(chip);
    const bool m5 = !nocompress && agx_chip_hal300_path(chip);
+   const bool legacy_g15_zls =
+      agx_dev_g15_legacy_zls_compression_restricted(&pdev->dev);
+   const bool cube_depth = (gen9 && !legacy_g15_zls) || m5;
    const VkImageUsageFlags color_rt =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -315,18 +318,19 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
                                         VK_IMAGE_USAGE_SAMPLED_BIT) ==
           (gen9 || m5));
 
-   /* Single-sample depth (d32f, d32s8, and cube-compatible depth arrays)
-    * compresses across Gen9 and M5. */
+   /* Single-sample single-layer depth compresses across Gen9 and M5, while
+    * cube-compatible (6-layer) depth arrays stay uncompressed on legacy G15
+    * when agx_dev_g15_legacy_zls_compression_restricted() applies. */
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT, 0,
                                         depth_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(
              pdev, VK_FORMAT_D32_SFLOAT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-             depth_rt) == (gen9 || m5));
+             depth_rt) == cube_depth);
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT_S8_UINT, 0,
                                         depth_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(
              pdev, VK_FORMAT_D32_SFLOAT_S8_UINT,
-             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, depth_rt) == (gen9 || m5));
+             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, depth_rt) == cube_depth);
 
    /* DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED advertisement and feature
     * stripping follow hk_chip_shared_compression_supported() across HAL200
@@ -1569,6 +1573,7 @@ main(void)
       if (agx_chip_native_g15(pdev->dev.chip)) {
          pdev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
          check_image_creation(pdev);
+         check_hal200_format_and_modifier_contracts(pdev);
          pdev->dev.params.features = 0;
       }
       if (hk_chip_shared_compression_supported(pdev->dev.chip)) {
