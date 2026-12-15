@@ -713,12 +713,12 @@ TEST_F(AGX3UniformComparands, IntegerSelectUniformComparandPacksImmAndHalfDest)
       EXPECT_EQ(f[90], 1u);
    }
 
-   /* 16-bit result with a uniform select arm remains refused on AGX3B. */
+   /* 16-bit result with a uniform select arm encodes natively on AGX3B. */
    d.cmp1_uniform = false;
    d.cmp1 = 6;
    d.true_kind = AGX3_ISEL_UNIFORM;
-   d.sel_true = 44;
-   EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, ref, &ref_len));
+   d.sel_true = 45;
+   EXPECT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, ref, &ref_len));
 }
 
 /* M5 float selects read a uniform in place wherever the M5 select encoder
@@ -930,7 +930,7 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
    }
 
    /* 2. ICMPSEL with both comparand and two 32-bit select constants:
-    *    prefers promoting both select arms (2 uniforms vs 1). */
+    *    promotes comparand and both select arms simultaneously. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
@@ -946,7 +946,7 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
       agx_lower_uniform_sources(b->shader);
 
       EXPECT_EQ(uniform_copies(b->shader), 0u);
-      EXPECT_EQ(sel->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
    }
@@ -1052,8 +1052,8 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
       EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
    }
 
-   /* 7. ICMPSEL with existing uniform comparand + constant arms must not
-    *    evict the existing comparand uniform. */
+   /* 7. ICMPSEL with existing uniform comparand + constant arms keeps
+    *    the existing comparand uniform and promotes both constant arms. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
@@ -1069,8 +1069,8 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
 
       EXPECT_EQ(uniform_copies(b->shader), 0u);
       EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
-      EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
-      EXPECT_EQ(sel->src[3].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
    }
 
    /* 8. ICMPSEL with 16-bit dest promotes comparand only (never select arms),
@@ -1786,4 +1786,87 @@ TEST_F(AGX3UniformComparands, M5Isel16UniformComparandEliminatesCopy)
       EXPECT_EQ(uniform_copies(b->shader), 1u);
       EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
    }
+}
+
+
+TEST_F(AGX3UniformComparands, Agx3bIselUniformCombosAndHalfSelects)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index r32 = agx_mov_imm(b, 32, 7);
+
+   /* 1) imin(r, u): uniform comparand AND uniform select arm simultaneously */
+   agx_instr *imin_u =
+      agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32), r32,
+                     agx_uniform(300, AGX_SIZE_32), r32,
+                     agx_uniform(300, AGX_SIZE_32), AGX_ICOND_SLT);
+   /* 2) u == #0 ? uA : uB: uniform/imm comparand + dual uniform selects */
+   agx_instr *flag_sel =
+      agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                     agx_uniform(260, AGX_SIZE_32), agx_immediate(0),
+                     agx_uniform(302, AGX_SIZE_32),
+                     agx_uniform(510, AGX_SIZE_32), AGX_ICOND_UEQ);
+   /* 3) #5 < u ? r : u: immediate LHS swapped cleanly to u > #5 */
+   agx_instr *imm_lhs =
+      agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32), agx_immediate(5),
+                     agx_uniform(262, AGX_SIZE_32), r32,
+                     agx_uniform(508, AGX_SIZE_32), AGX_ICOND_ULT);
+   /* 4) 16-bit result with odd/even high-bank half-uniform select arms */
+   agx_instr *half_sel =
+      agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_16), r32,
+                     agx_uniform(264, AGX_SIZE_32),
+                     agx_uniform(511, AGX_SIZE_16),
+                     agx_uniform(257, AGX_SIZE_16), AGX_ICOND_UEQ);
+   agx_unit_test(b, imin_u->dest[0]);
+   agx_unit_test(b, flag_sel->dest[0]);
+   agx_unit_test(b, imm_lhs->dest[0]);
+   agx_unit_test(b, half_sel->dest[0]);
+
+   agx_lower_uniform_sources(b->shader);
+
+   unsigned u_copies = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
+         ++u_copies;
+   }
+   EXPECT_EQ(u_copies, 0u);
+   EXPECT_EQ(imin_u->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(imin_u->src[3].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(flag_sel->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(flag_sel->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(flag_sel->src[3].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(imm_lhs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(imm_lhs->src[3].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(half_sel->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(half_sel->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(half_sel->src[3].type, AGX_INDEX_UNIFORM);
+
+   /* Verify every lowered shape packs cleanly through agx3_pack_binary(). */
+   agx_instr *pack_cases[4] = {imin_u, flag_sel, imm_lhs, half_sel};
+   agx_index phys_r32 = agx_register(2, AGX_SIZE_32);
+   agx_builder *pb = agx_test_builder(mem);
+   pb->shader->key = &key;
+   pb->shader->stage = MESA_SHADER_COMPUTE;
+   pb->shader->max_reg = 32;
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_instr *c = pack_cases[i];
+      agx_index d = agx_register(i == 3 ? 5 : 4 + 2 * i, c->dest[0].size);
+      agx_index s[4];
+      for (unsigned k = 0; k < 4; ++k)
+         s[k] = c->src[k].type == AGX_INDEX_NORMAL ? phys_r32 : c->src[k];
+      agx_icmpsel_to(pb, d, s[0], s[1], s[2], s[3], c->icond);
+   }
+   agx_stop(pb);
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin));
+   EXPECT_GT(bin.size, 0u);
+   util_dynarray_fini(&bin);
+   ralloc_free(mem);
 }

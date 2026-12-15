@@ -259,6 +259,12 @@ uniform32_ok(uint16_t half)
 }
 
 static bool
+uniform16_ok(uint16_t half)
+{
+   return half < 512;
+}
+
+static bool
 encode_explicit(const struct agx3_isel_desc *d,
                  uint8_t out[AGX3_ISEL_MAX_LENGTH], uint8_t *len)
 {
@@ -268,22 +274,24 @@ encode_explicit(const struct agx3_isel_desc *d,
    const bool fi = d->false_kind == AGX3_ISEL_IMMEDIATE;
    const bool any_uniform = d->cmp0_uniform || d->cmp1_uniform || tu || fu;
 
-   /* Admitted G17P uniform isel shapes:
-    * - One aligned 32-bit uniform comparand (cmp0 f36/f42=3 or cmp1 f51/f57=3)
-    *   beside a 32-bit register, with 32-bit or 16-bit result and register or
-    *   8-bit immediate select arms.
-    * - Uniform 32-bit selects (true f66/f72=3, false f83/f89=3) beside
-    *   register/imm 32-bit comparands with a 32-bit result. */
+   /* Admitted AGX3B uniform isel shapes:
+    * - At most one aligned 32-bit uniform comparand (cmp0 f36/f42=3 beside a
+    *   32-bit register or 8-bit immediate, or cmp1 f51/f57=3 beside a 32-bit
+    *   register).
+    * - Independently, either or both select arms may read uniforms of the
+    *   result width (32-bit aligned even halves or 16-bit halves 0..511). */
    if (any_uniform) {
+      const bool tu_ok =
+         d->dest_16 ? uniform16_ok(d->sel_true) : uniform32_ok(d->sel_true);
+      const bool fu_ok =
+         d->dest_16 ? uniform16_ok(d->sel_false) : uniform32_ok(d->sel_false);
       if (d->cmp_16 ||
-          ((tu || fu) && d->dest_16) ||
           (d->cmp0_uniform && d->cmp1_uniform) ||
-          ((d->cmp0_uniform || d->cmp1_uniform) &&
-           (d->cmp1_immediate || tu || fu)) ||
+          (d->cmp1_uniform && d->cmp1_immediate) ||
           (d->cmp0_uniform && !uniform32_ok(d->cmp0)) ||
           (d->cmp1_uniform && !uniform32_ok(d->cmp1)) ||
-          (tu && !uniform32_ok(d->sel_true)) ||
-          (fu && !uniform32_ok(d->sel_false)) ||
+          (tu && !tu_ok) ||
+          (fu && !fu_ok) ||
           (d->cmp0_uniform && (d->cache[0] || d->discard[0])) ||
           (d->cmp1_uniform && (d->cache[1] || d->discard[1])) ||
           (tu && (d->cache[2] || d->discard[2])) ||

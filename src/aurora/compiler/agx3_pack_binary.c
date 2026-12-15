@@ -22679,7 +22679,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                  agx_channels(b) == 1;
             const bool cmp_ok = !a.memory && !a.abs && !a.neg &&
                !b.memory && !b.abs && !b.neg &&
-               ((a_uniform && a.size == AGX_SIZE_32 && b_reg32) ||
+               ((a_uniform && a.size == AGX_SIZE_32 &&
+                 (b_reg32 ||
+                  (enc == AGX_ISA_ENCODING_AGX3B &&
+                   b.type == AGX_INDEX_IMMEDIATE && b.value <= 255))) ||
                 (b_uniform && b.size == AGX_SIZE_32 && a_reg32) ||
                 (agx3_src_is_register(a) &&
                  (a.size == AGX_SIZE_32 || a.size == AGX_SIZE_16) &&
@@ -22774,8 +22777,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   kind[n] = AGX3_ISEL_REGISTER;
                   value[n] = s.value;
                } else if (s.type == AGX_INDEX_UNIFORM && !s.memory &&
-                          !s.abs && !s.neg && s.size == AGX_SIZE_32 &&
-                          dest.size == AGX_SIZE_32) {
+                          !s.abs && !s.neg && s.size == dest.size &&
+                          (dest.size == AGX_SIZE_32 ||
+                           (enc == AGX_ISA_ENCODING_AGX3B &&
+                            dest.size == AGX_SIZE_16))) {
                   kind[n] = AGX3_ISEL_UNIFORM;
                   value[n] = s.value;
                } else {
