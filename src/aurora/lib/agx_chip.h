@@ -450,6 +450,18 @@ agx_chip_info(enum agx_chip chip)
    | (((chip) == AGX_CHIP_##row) &                                             \
       ((AGX_CHIP_PATH_##path) == (wanted_path)) &                              \
       ((AGX_CS_GENERATION_##cs) == (wanted_cs)))
+#define AGX_CHIP_ROW_TEST_ISA(row, isa, encoding, cs, descriptor, sampler,     \
+                              ioto, submission, path, records, quirks, chip,   \
+                              wanted_isa)                                      \
+   | (((chip) == AGX_CHIP_##row) & ((AGX_ISA_##isa) == (wanted_isa)))
+
+/* Whether a chip executes the AGX2 instruction set (callable from libagx
+ * OpenCL kernels without indexing agx_chip_infos[]). */
+static inline bool
+agx_chip_is_agx2_isa(enum agx_chip chip)
+{
+   return false AGX_CHIPS(AGX_CHIP_ROW_TEST_ISA, chip, AGX_ISA_AGX2);
+}
 
 /* Whether a chip is witnessed to take a record (enum agx_chip_record). */
 static inline bool
