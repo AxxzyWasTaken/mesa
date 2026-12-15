@@ -85,6 +85,9 @@ struct agx_varyings_fs {
    /* Whether gl_FragCoord.z is read */
    bool reads_z;
 
+   /* Whether the barycentric coordinates are read */
+   bool reads_barycentrics;
+
    /* Coefficient register bindings */
    struct agx_cf_binding bindings[AGX_MAX_CF_BINDINGS];
 };

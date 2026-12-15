@@ -838,6 +838,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       agx_pack(&linked->osel, OUTPUT_SELECT, cfg) {
          cfg.varyings = linked->cf.nr_bindings > 0;
          cfg.frag_coord_z = linked->cf.reads_z;
+         cfg.barycentric_coordinates = linked->cf.reads_barycentrics;
       }
    }
 

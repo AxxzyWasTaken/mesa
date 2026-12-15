@@ -291,6 +291,7 @@ TEST(Packing, LinkVaryingsBarycentric)
    struct agx_varyings_fs fs = {};
    fs.nr_cf = 9;
    fs.nr_bindings = 4;
+   fs.reads_barycentrics = true;
    fs.bindings[0] = {
       .cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3, .count = 1,
       .smooth = true, .perspective = false,
@@ -325,21 +326,22 @@ TEST(Packing, LinkVaryingsBarycentric)
       agx_unpack(stderr, p + 1 * AGX_CF_BINDING_LENGTH, CF_BINDING, bp);
       EXPECT_EQ(bp.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
       EXPECT_EQ(bp.components, 2u);
-      EXPECT_EQ(bp.base_slot, 0u);
+      EXPECT_EQ(bp.base_slot, 1u);
       EXPECT_EQ(bp.base_coefficient_register, 1u);
       EXPECT_EQ(bp.shade_model, AGX_SHADE_MODEL_PERSPECTIVE);
 
       agx_unpack(stderr, p + 2 * AGX_CF_BINDING_LENGTH, CF_BINDING, bl);
       EXPECT_EQ(bl.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
       EXPECT_EQ(bl.components, 2u);
-      EXPECT_EQ(bl.base_slot, 0u);
+      EXPECT_EQ(bl.base_slot, 1u);
       EXPECT_EQ(bl.base_coefficient_register, 3u);
       EXPECT_EQ(bl.shade_model, AGX_SHADE_MODEL_LINEAR);
 
       agx_unpack(stderr, p + 3 * AGX_CF_BINDING_LENGTH, CF_BINDING, fv);
       EXPECT_EQ(fv.source, AGX_COEFFICIENT_SOURCE_VARYING);
       EXPECT_EQ(fv.components, 4u);
-      EXPECT_EQ(fv.base_slot, 1u);
+      /* W, then the two barycentric words, then the user varyings. */
+      EXPECT_EQ(fv.base_slot, 3u);
       EXPECT_EQ(fv.base_coefficient_register, 5u);
       EXPECT_EQ(fv.shade_model, flat[prov]);
 

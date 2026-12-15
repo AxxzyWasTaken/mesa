@@ -16005,6 +16005,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->varying_table = batch->varyings;
    state->nr_bindings = fs->cf.nr_bindings;
    state->fragment_reads_z = fs->cf.reads_z;
+   state->fragment_reads_barycentrics = fs->cf.reads_barycentrics;
    /* G17P's native depth contract must preserve late shader side effects.
     * An unchanged depth output alone does not permit early rejection when
     * image or SSBO stores precede the fragment tests. */

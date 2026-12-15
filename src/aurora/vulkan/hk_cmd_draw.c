@@ -14571,6 +14571,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->fragment_control = fc_packed.opaque[0];
    state->nr_bindings = linked_fs->b.cf.nr_bindings;
    state->fragment_reads_z = linked_fs->b.cf.reads_z;
+   state->fragment_reads_barycentrics = linked_fs->b.cf.reads_barycentrics;
 
    /* UNCHANGED permits early depth rejection. DEPTHF shaders must publish
     * their actual depth contract here, including the forced-ANY contract of
