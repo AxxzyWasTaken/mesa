@@ -490,6 +490,31 @@ bool agx3_alu_fadd_stage_ex(enum agx_isa_encoding enc, uint16_t staging_dest,
                             uint16_t wait_mask,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+enum agx3_stage_fadd_source {
+   AGX3_STAGE_FADD_REGISTER,
+   AGX3_STAGE_FADD_UNIFORM,
+   AGX3_STAGE_FADD_IMMEDIATE,
+};
+
+struct agx3_stage_fadd_src {
+   enum agx3_stage_fadd_source kind;
+   uint16_t value;
+   bool abs;
+   bool neg;
+   enum agx3_alu_hint hint;
+};
+
+/* Full AGX3B staged f32add into the sampler-staging file (f9=5). Admits
+ * 32-bit registers (0..254 even, optional abs/neg/liveness hint), 9-bit
+ * aligned 32-bit uniforms (0..510 even, unmodified), and 8-bit minifloat
+ * immediates (0..255, unmodified), requiring at least one register operand.
+ * Commutes operands to select the shortest valid encoding. AGX3B only. */
+bool agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
+                              uint8_t staging_slot,
+                              const struct agx3_stage_fadd_src src[2],
+                              uint16_t wait_mask,
+                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+
 /* Native f32 FMA with a minifloat multiplier and an optionally negated f32
  * register addend. The addend modifier remains fused and rounds only once. */
 bool agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,

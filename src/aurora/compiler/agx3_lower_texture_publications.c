@@ -1034,50 +1034,46 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
       return true;
    }
 
-   if (I->op == AGX_OPCODE_FADD) {
-      if (I->nr_srcs != 2)
-         return false;
-      unsigned imms = 0;
-      for (unsigned i = 0; i < 2; ++i) {
-         const agx_index src = I->src[i];
-         const bool immediate = src.type == AGX_INDEX_IMMEDIATE;
-         if (src.size != (immediate ? AGX_SIZE_16 : AGX_SIZE_32) ||
-             agx_channels(src) != 1 || src.memory || src.abs)
-            return false;
-         if (immediate) {
-            if (src.neg || src.value >= 256)
-               return false;
-            imms++;
-         } else if (src.type != AGX_INDEX_NORMAL) {
-            return false;
-         }
-      }
-      return imms <= 1;
-   }
-
-   if ((I->op != AGX_OPCODE_FMUL || I->nr_srcs != 2) &&
-       (I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3))
+   const bool fma = I->op == AGX_OPCODE_FFMA;
+   if (I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL && !fma)
       return false;
-   unsigned special = 0;
-   for (unsigned i = 0; i < I->nr_srcs; ++i) {
+   const unsigned count = fma ? 3 : 2;
+   if (I->nr_srcs != count)
+      return false;
+
+   unsigned regs = 0, imms = 0;
+   for (unsigned i = 0; i < count; ++i) {
       const agx_index src = I->src[i];
-      const bool immediate = src.type == AGX_INDEX_IMMEDIATE;
-      if (src.size != (immediate ? AGX_SIZE_16 : AGX_SIZE_32) ||
-          agx_channels(src) != 1 || src.memory || src.abs || src.neg)
+      if (agx_channels(src) != 1 || src.memory)
          return false;
-      if (immediate) {
-         if (i == 2 || src.value >= 256)
+      if (src.type == AGX_INDEX_IMMEDIATE) {
+         if (src.size != AGX_SIZE_16 || src.abs || src.neg ||
+             src.value >= 256)
             return false;
-         special++;
+         imms++;
       } else if (src.type == AGX_INDEX_UNIFORM) {
-         if (!immutable_uniforms || i == 2 || src.value >= 256 ||
-             (src.value & 1))
+         /* AGX3B supports 9-bit aligned 32-bit uniforms (0..510) with native
+          * .abs/.neg source modifiers across staged FADD/FMUL/FFMA. */
+         if (!immutable_uniforms || src.size != AGX_SIZE_32 ||
+             src.value >= 512 || (src.value & 1))
             return false;
-         special++;
-      } else if (src.type != AGX_INDEX_NORMAL)
+      } else if (src.type == AGX_INDEX_NORMAL) {
+         if (src.size != AGX_SIZE_32)
+            return false;
+         regs++;
+      } else {
          return false;
+      }
    }
-   return special <= 1;
+   /* Require at least one GPR operand, at most one immediate, and at least
+    * one GPR multiplicand on FFMA (refusing U*U+R and multi-immediate forms
+    * while admitting R*U+U, R*U+imm, R*imm+U, R*R+U, R*R+imm, R*U+R, etc.). */
+   if (regs == 0 || imms > 1)
+      return false;
+   if (fma && I->src[0].type != AGX_INDEX_NORMAL &&
+       I->src[1].type != AGX_INDEX_NORMAL)
+      return false;
+   return true;
 }
 
 bool
