@@ -590,15 +590,15 @@ TEST_F(AGX3PackBinary, MeshUnconsumedSelectorStillRefusesExport)
    EXPECT_TRUE(pack(b, false).empty());
 }
 
-/* On G17P (agx_chip_gen1_mesh), allocate_uvb signals scoreboard slot 5 (0x10)
- * in addition to slot 1 (0x01). Verify that packing retires any live slot-5
- * producer before allocate_uvb and waits on both slots 1 and 5 immediately
- * after it, while M5 (AGX3C) keeps its slot-1 wait unchanged. */
-TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsSlot5OnGen1Mesh)
+/* On G17P (agx_chip_gen1_mesh), allocate_uvb signals scoreboard slots 4 (0x08)
+ * and 5 (0x10) in addition to slot 1 (0x01). Verify that packing retires live
+ * slot-4 and slot-5 producers before allocate_uvb and waits on slots 1, 4, and
+ * 5 immediately after it, while M5 (AGX3C) keeps its slot-1 wait unchanged. */
+TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsSlots4And5OnGen1Mesh)
 {
    /* 1. G17P: five live coherent loads fill slots 1..5 before allocate_uvb;
-    * pre_wait must retire both slots 1 and 5 before allocate_uvb, and the
-    * immediate post-wait must wait on slots 1 and 5. */
+    * pre_wait must retire slots 1, 4, and 5 before allocate_uvb, and the
+    * immediate post-wait must wait on slots 1, 4, and 5. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
       key.dev.chip = AGX_CHIP_G17P;
@@ -630,7 +630,8 @@ TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsSlot5OnGen1Mesh)
       ASSERT_TRUE(agx3_mesh_allocate_uvb(AGX_ISA_ENCODING_AGX3B, 8, 10, false,
                                          alloc, &alloc_len));
       ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0,
-                                              1u | 0x10u, post_wait, &post_len));
+                                              1u | 0x08u | 0x10u, post_wait,
+                                              &post_len));
       std::vector<uint8_t> seq;
       seq.insert(seq.end(), post_wait, post_wait + post_len);
       seq.insert(seq.end(), alloc, alloc + alloc_len);
