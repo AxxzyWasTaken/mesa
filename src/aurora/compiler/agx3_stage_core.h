@@ -79,6 +79,14 @@ bool agx3_stage_copy_source(enum agx_isa_encoding enc, uint16_t dest,
                             uint16_t wait_mask,
                             uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
 
+/* Stage an aligned 32-bit uniform directly into the staging file on AGX3B
+ * (4 bytes without waits, 10 bytes with waits), avoiding a GPR materialization
+ * copy for uniform vertex outputs. */
+bool agx3_stage_copy_uniform(enum agx_isa_encoding enc, uint16_t dest,
+                             uint16_t uniform_half, uint8_t slot,
+                             uint16_t wait_mask,
+                             uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
+
 /* Set staging publication f13 independently of GPR last-use f27. Native
  * G17P DEPTHF producers set f13 on both coverage and depth staging words.
  * This must not force the GPR source dead if another instruction uses it. */

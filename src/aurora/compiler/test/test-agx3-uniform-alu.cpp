@@ -4480,3 +4480,193 @@ TEST(AGX3UniformALU, Agx3bLoweringKeepsModifiedUniformFloatAndHalf)
 
    ralloc_free(mem);
 }
+
+TEST(AGX3UniformALU, Agx3bStageCopyUniformEncode)
+{
+   const uint16_t dests[] = {0, 2, 126, 128, 254};
+   const uint16_t uniforms[] = {0, 2, 254, 256, 300, 510};
+   const uint16_t waits[] = {0, 1, 0x15, 0x3f};
+
+   for (uint16_t dest : dests) {
+      for (uint16_t u : uniforms) {
+         for (uint8_t slot = 1; slot <= 6; ++slot) {
+            for (uint16_t wait : waits) {
+               uint8_t bytes[AGX3_STAGE_MAX_LENGTH] = {0};
+               uint8_t len = 0;
+               ASSERT_TRUE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, dest,
+                                                   u, slot, wait, bytes, &len))
+                  << "dest=" << dest << " u=" << u << " slot=" << (int)slot
+                  << " wait=" << wait;
+               EXPECT_TRUE(len == 4 || len == 10)
+                  << "dest=" << dest << " u=" << u << " slot=" << (int)slot
+                  << " wait=" << wait << " len=" << (int)len;
+               if (wait == 0x3f)
+                  EXPECT_EQ(len, 10u);
+               if (wait != 0) {
+                  uint8_t b0[AGX3_STAGE_MAX_LENGTH] = {0};
+                  uint8_t l0 = 0;
+                  ASSERT_TRUE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B,
+                                                      dest, u, slot, 0, b0,
+                                                      &l0));
+                  EXPECT_TRUE(len != l0 || memcmp(bytes, b0, len) != 0)
+                     << "wait=" << wait << " produced identical bytes to wait=0";
+               }
+            }
+         }
+      }
+   }
+
+   uint8_t bytes[AGX3_STAGE_MAX_LENGTH] = {0};
+   uint8_t len = 0;
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3C, 0, 0, 1, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX2, 0, 0, 1, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 1, 0, 1, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 256, 0, 1, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 1, 1, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 512, 1, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 0, 0, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 0, 7, 0,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 0, 1, 0x40,
+                                        bytes, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 0, 1, 0,
+                                        NULL, &len));
+   EXPECT_FALSE(agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 0, 0, 1, 0,
+                                        bytes, NULL));
+}
+
+TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
+{
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
+                                         AGX_OPCODE_ST_VARY, 1, 0, AGX_SIZE_32));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
+                                         AGX_OPCODE_ST_VARY, 1, 510,
+                                         AGX_SIZE_32));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
+                                          AGX_OPCODE_ST_VARY, 1, 1,
+                                          AGX_SIZE_32));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
+                                          AGX_OPCODE_ST_VARY, 1, 512,
+                                          AGX_SIZE_32));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
+                                          AGX_OPCODE_ST_VARY, 1, 0,
+                                          AGX_SIZE_16));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                          AGX_OPCODE_ST_VARY, 1, 0,
+                                          AGX_SIZE_32));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX2,
+                                          AGX_OPCODE_ST_VARY, 1, 0,
+                                          AGX_SIZE_32));
+
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_instr *low_u =
+      agx_st_vary(b, agx_immediate(0), agx_uniform(12, AGX_SIZE_32));
+   agx_instr *high_u =
+      agx_st_vary(b, agx_immediate(1), agx_uniform(508, AGX_SIZE_32));
+   agx_instr *unlinked_u =
+      agx_st_vary(b, agx_uniform(4, AGX_SIZE_16), agx_uniform(300, AGX_SIZE_32));
+   agx_instr *neg_u =
+      agx_st_vary(b, agx_immediate(2), agx_neg(agx_uniform(14, AGX_SIZE_32)));
+   agx_instr *odd_u =
+      agx_st_vary(b, agx_immediate(3), agx_uniform(13, AGX_SIZE_32));
+   agx_index oob_idx = agx_uniform(510, AGX_SIZE_32);
+   oob_idx.value = 512;
+   agx_instr *oob_u = agx_st_vary(b, agx_immediate(4), oob_idx);
+
+   agx_lower_uniform_sources(b->shader);
+
+   EXPECT_EQ(low_u->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(low_u->src[1].value, 12u);
+   EXPECT_EQ(high_u->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(high_u->src[1].value, 508u);
+   EXPECT_EQ(unlinked_u->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(unlinked_u->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_NE(neg_u->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_NE(odd_u->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_NE(oob_u->src[1].type, AGX_INDEX_UNIFORM);
+
+   /* AGX3C must still materialize ST_VARY src[1] uniforms to GPRs. */
+   agx_shader_key m5_key = {};
+   m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   m5_key.dev.chip = AGX_CHIP_G17G;
+   agx_builder *b_m5 = agx_test_builder(mem);
+   b_m5->shader->key = &m5_key;
+   b_m5->shader->stage = MESA_SHADER_VERTEX;
+   agx_instr *m5_st =
+      agx_st_vary(b_m5, agx_immediate(0), agx_uniform(12, AGX_SIZE_32));
+   agx_lower_uniform_sources(b_m5->shader);
+   EXPECT_NE(m5_st->src[1].type, AGX_INDEX_UNIFORM);
+
+   ralloc_free(mem);
+}
+
+TEST(AGX3UniformALU, Agx3bStVaryUniformBinaryPack)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   /* Direct uniform staging: 6 terminal outputs (low + high bank uniforms). */
+   agx_builder *b_direct = agx_test_builder(mem);
+   b_direct->shader->key = &key;
+   b_direct->shader->stage = MESA_SHADER_VERTEX;
+   for (unsigned i = 0; i < 6; ++i) {
+      uint16_t u = i < 3 ? (uint16_t)(10 + 2 * i) : (uint16_t)(300 + 2 * i);
+      agx_st_vary(b_direct, agx_immediate(i), agx_uniform(u, AGX_SIZE_32));
+   }
+   agx_stop(b_direct);
+
+   struct util_dynarray bin_direct = UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b_direct->shader, &bin_direct));
+   EXPECT_GT(bin_direct.size, 0u);
+
+   /* Baseline GPR staging: mov rK, uN + st_vary i, rK. */
+   agx_builder *b_gpr = agx_test_builder(mem);
+   b_gpr->shader->key = &key;
+   b_gpr->shader->stage = MESA_SHADER_VERTEX;
+   for (unsigned i = 0; i < 6; ++i) {
+      uint16_t u = i < 3 ? (uint16_t)(10 + 2 * i) : (uint16_t)(300 + 2 * i);
+      agx_bitop_to(b_gpr, agx_register(2 * i, AGX_SIZE_32),
+                   agx_uniform(u, AGX_SIZE_32), agx_zero(), 0xa);
+   }
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_st_vary(b_gpr, agx_immediate(i), agx_register(2 * i, AGX_SIZE_32));
+   }
+   agx_stop(b_gpr);
+
+   struct util_dynarray bin_gpr = UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b_gpr->shader, &bin_gpr));
+   EXPECT_LT(bin_direct.size, bin_gpr.size);
+
+   /* Unlinked vertex output: uniform 16-bit index + high-bank uniform value. */
+   agx_builder *b_unlinked = agx_test_builder(mem);
+   b_unlinked->shader->key = &key;
+   b_unlinked->shader->stage = MESA_SHADER_VERTEX;
+   agx_st_vary(b_unlinked, agx_uniform(4, AGX_SIZE_16),
+               agx_uniform(508, AGX_SIZE_32));
+   agx_stop(b_unlinked);
+
+   struct util_dynarray bin_unlinked = UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b_unlinked->shader, &bin_unlinked));
+   EXPECT_GT(bin_unlinked.size, 0u);
+
+   util_dynarray_fini(&bin_direct);
+   util_dynarray_fini(&bin_gpr);
+   util_dynarray_fini(&bin_unlinked);
+   ralloc_free(mem);
+}

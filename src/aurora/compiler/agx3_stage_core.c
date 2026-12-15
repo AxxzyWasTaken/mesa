@@ -405,6 +405,37 @@ agx3_stage_copy_source(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
 }
 
 bool
+agx3_stage_copy_uniform(enum agx_isa_encoding enc, uint16_t dest,
+                        uint16_t uniform_half, uint8_t slot, uint16_t wait_mask,
+                        uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len || enc != AGX_ISA_ENCODING_AGX3B || (dest & 1) ||
+       dest >= 256 || (uniform_half & 1) || uniform_half >= 512 || slot < 1 ||
+       slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 5), KV(10, 2), KV(23, 3), KV(24, 2),
+   };
+   struct agx3_field_kv ov[11] = {
+      KV(5, dest), KV(17, uniform_half), KV(12, slot), KV(13, 0),
+   };
+   unsigned n = 4;
+   for (unsigned i = 0; i < 6; ++i) {
+      if (wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
+   }
+
+   for (int ep = 0; ep <= 1; ++ep) {
+      if (agx3_bind_compose(enc, AGX3_MN_copy, ep, base, 4, ov, n, out, len)) {
+         agx3_native_stats.staging_copies++;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool
 agx3_stage_copy_liveness(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                           bool stage_kill, bool src_kill, uint8_t slot,
                           uint16_t wait_mask,
