@@ -7572,6 +7572,12 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    } else {
       const uint64_t threads =
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
+      if (hk_cmd_buffer_device(cmd)->dev.compute_placement) {
+         const struct agx_shader_info *info = &selected->b.info;
+         cs->placement_ops = hk_placement_ops(
+            info->stats.instrs, info->device_loads, info->stats.texture_operations,
+            info->has_loops, selected->info.sibling_loop_ops);
+      }
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
 
@@ -8861,6 +8867,12 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          cmd->g17p_storage.writes_buffer_mem = true;
    }
    cs->uses_global_atomics |= fast->uses_global_atomics;
+   if (hk_cmd_buffer_device(cmd)->dev.compute_placement) {
+      const struct agx_shader_info *info = &fast->s->b.info;
+      cs->placement_ops = hk_placement_ops(
+         info->stats.instrs, info->device_loads, info->stats.texture_operations,
+         info->has_loops, fast->s->info.sibling_loop_ops);
+   }
    cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                         ? UINT64_MAX : cs->sib_threads + threads;
    uint64_t work = 0;

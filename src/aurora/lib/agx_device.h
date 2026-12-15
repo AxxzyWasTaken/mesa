@@ -183,6 +183,11 @@ void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
                    ##__VA_ARGS__);                                             \
    } while (0)
 
+/* Private flags between Borealis and the Aurora packet adapter. Only
+ * generated on a placement-capable adapter. Never sent to the legacy ABI. */
+#define AGX_PLACEMENT_LIGHT (1u << 29)
+#define AGX_PLACEMENT_HEAVY (1u << 30)
+
 struct agx_device {
    /* Optional allocator for linked executables: returns a referenced BO with
     * the allocation at *offset. Without it, each program gets its own BO. */
@@ -213,6 +218,7 @@ struct agx_device {
    struct vdrm_device *vdrm;
    /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
    struct agx_aurora_v2_state *aurora_v2;
+   bool compute_placement;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;

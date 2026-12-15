@@ -15952,6 +15952,43 @@ hk_g18g_has_unlowered_image(nir_shader *nir, bool indexed_reads_ok)
    return false;
 }
 
+/* Estimate work in straight-line blocks of counted loops. Leave nested,
+ * conditional and unknown-trip loops to the scheduler instead of inferring
+ * a short dispatch from a different loop in the same shader. */
+static uint16_t
+hk_sibling_loop_ops(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   uint16_t total = 0;
+
+   nir_foreach_loop(loop, impl) {
+      if (loop->cf_node.parent->type != nir_cf_node_function)
+         return 0;
+
+      nir_metadata_require(impl, nir_metadata_loop_analysis,
+                           nir->options->force_indirect_unrolling,
+                           (int)nir->options->force_indirect_unrolling_sampler);
+      if (!loop->info || !loop->info->exact_trip_count_known)
+         return 0;
+
+      unsigned body = 0;
+      foreach_list_typed(nir_cf_node, child, node, &loop->body) {
+         if (child->type == nir_cf_node_block) {
+            nir_foreach_instr(instr, nir_cf_node_as_block(child)) {
+               body += instr->type == nir_instr_type_alu ||
+                       instr->type == nir_instr_type_tex ||
+                       instr->type == nir_instr_type_intrinsic;
+            }
+         }
+      }
+
+      uint64_t ops = (uint64_t)body * loop->info->max_trip_count;
+      total = MIN2(total + ops, UINT16_MAX);
+   }
+
+   return total;
+}
+
 static VkResult
 hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -15967,6 +16004,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool writes_images = hk_shader_writes_images(nir);
    const bool reads_storage_images = hk_shader_reads_storage_images(nir);
    /* Facts recorded before lowering obscures them. */
+   if (sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
+       !nir->info.internal && dev->dev.compute_placement)
+      shader->info.sibling_loop_ops = hk_sibling_loop_ops(nir);
+
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||

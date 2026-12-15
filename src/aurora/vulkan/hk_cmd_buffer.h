@@ -2679,6 +2679,7 @@ struct hk_cs {
     * enough work to overlap). */
    uint64_t sib_threads;
    bool sib_indirect;
+   uint16_t placement_ops; /* Only for a single direct dispatch. */
 
    /* Submit packing (hk_pack_runs()): how many of the stream's launches are
     * direct application dispatches, their threads, and the sum over them of
@@ -3864,6 +3865,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->uses_global_atomics |= b->uses_global_atomics;
    a->pack_loops |= b->pack_loops;
    a->calls_stream |= b->calls_stream;
+   /* Indirect launches can leave pack_dispatches unchanged. A merged
+    * stream no longer has a single known grid for kernel placement. */
+   if (b->sib_indirect || b->sib_threads)
+      a->placement_ops = 0;
    a->pack_dispatches += b->pack_dispatches;
    a->pack_threads = b->pack_threads > UINT64_MAX - a->pack_threads
                         ? UINT64_MAX : a->pack_threads + b->pack_threads;
