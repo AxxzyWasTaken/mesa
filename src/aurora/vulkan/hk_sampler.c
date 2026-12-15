@@ -394,6 +394,17 @@ hk_CreateSampler(VkDevice device,
        p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
       hk_border_emulation_remember(pdev);
 
+   /* On Gen4 samplers, software LOD-bias lowering is deferred until the first
+    * sampler with a non-zero (or NaN) mipLodBias (after any d3d_nearest_mip
+    * adjustment above). Publish before the sampler can reach a descriptor so
+    * shaders compiled earlier switch to their biased twins on bind/draw. */
+   if (agx_chip_sampler_generation(pdev->dev.chip) ==
+          AGX_SAMPLER_GENERATION_GEN4 &&
+       !(info->mipLodBias == 0.0f) &&
+       !p_atomic_read(&pdev->lod_bias_emulation) &&
+       p_atomic_cmpxchg(&pdev->lod_bias_emulation, 0, 1) == 0)
+      hk_lod_bias_emulation_remember(pdev);
+
    /* Sanity check the noborder setting. There's no way to recover from it being
     * wrong but at least we can make noise to lint for errors in the driconf.
     */

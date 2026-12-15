@@ -29,12 +29,13 @@ struct hoist_case {
 
 static void
 build(hoist_case &c, enum agx_chip chip, mesa_shader_stage stage,
-      bool preamble = false)
+      bool preamble = false, bool no_preamble = true)
 {
    c.mem = ralloc_context(nullptr);
    c.key = {};
    c.key.dev.chip = chip;
    c.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   c.key.no_preamble = no_preamble;
    c.b = agx_test_builder(c.mem);
    c.b->shader->key = &c.key;
    c.b->shader->stage = stage;
@@ -69,10 +70,11 @@ order(agx_context *ctx)
 }
 
 static void
-expect_unchanged(enum agx_chip chip, mesa_shader_stage stage, bool preamble)
+expect_unchanged(enum agx_chip chip, mesa_shader_stage stage, bool preamble,
+                 bool no_preamble = true)
 {
    hoist_case c;
-   build(c, chip, stage, preamble);
+   build(c, chip, stage, preamble, no_preamble);
    const std::vector<agx_instr *> before = order(c.b->shader);
    EXPECT_FALSE(agx3_hoist_pixel_independent(c.b->shader));
    EXPECT_EQ(order(c.b->shader), before);
@@ -87,7 +89,9 @@ expect_unchanged(enum agx_chip chip, mesa_shader_stage stage, bool preamble)
  * the wait, even though they also read uniforms. */
 TEST(Agx3PixelHoist, UniformChainMovesTileDependentStays)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C}) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+         AGX_CHIP_G17P}) {
    SCOPED_TRACE(chip);
    hoist_case c;
    build(c, chip, MESA_SHADER_FRAGMENT);
@@ -117,6 +121,7 @@ TEST(Agx3PixelHoist, NothingAfterWaitOrNoWait)
    agx_shader_key key = {};
    key.dev.chip = AGX_CHIP_G15G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.no_preamble = true;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -136,16 +141,19 @@ TEST(Agx3PixelHoist, NothingAfterWaitOrNoWait)
    ralloc_free(mem);
 }
 
-/* Only fragment main programs on native chips without a constant program
- * are touched. */
+/* Only fragment main programs on native AGX3B chips compiled without a
+ * constant program (key.no_preamble == true) are touched. */
 TEST(Agx3PixelHoist, OtherChipsStagesAndPreamblesUnchanged)
 {
    for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G,
-                              AGX_CHIP_G14X, AGX_CHIP_G16G, AGX_CHIP_G17P})
-      expect_unchanged(chip, MESA_SHADER_FRAGMENT, false);
-   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_COMPUTE, false);
-   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_VERTEX, false);
-   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_FRAGMENT, true);
+                              AGX_CHIP_G14X, AGX_CHIP_G17S, AGX_CHIP_G18G})
+      expect_unchanged(chip, MESA_SHADER_FRAGMENT, false, true);
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+                              AGX_CHIP_G16G, AGX_CHIP_G17P})
+      expect_unchanged(chip, MESA_SHADER_FRAGMENT, false, false);
+   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_COMPUTE, false, true);
+   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_VERTEX, false, true);
+   expect_unchanged(AGX_CHIP_G15G, MESA_SHADER_FRAGMENT, true, true);
 }
 
 /* A uniform write after the wait stops the scan: nothing after it reads its
@@ -189,6 +197,7 @@ TEST(Agx3PixelHoist, StaysInsideOccupancyStep)
    agx_shader_key key = {};
    key.dev.chip = AGX_CHIP_G15G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.no_preamble = true;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -258,6 +267,7 @@ TEST(Agx3PixelHoist, NoGrowthWithoutHeadroom)
    agx_shader_key key = {};
    key.dev.chip = AGX_CHIP_G15G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.no_preamble = true;
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
