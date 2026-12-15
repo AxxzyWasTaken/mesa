@@ -288,14 +288,15 @@ test_vdm_usc_inval_elide(void)
 }
 
 /* shaderSharedInt64Atomics is exposed on both AGX3 paths (native AGX3, M5,
- * and G18G) and G13G (M1). */
+ * and G18G) and qualified AGX2 parts (G13G, G13X, G14G). */
 static void
 test_shared_int64_atomics(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_shared_int64_atomics(c) ==
-                    (c == AGX_CHIP_G13G || c == AGX_CHIP_G15G ||
+                    (c == AGX_CHIP_G13G || c == AGX_CHIP_G13X ||
+                     c == AGX_CHIP_G14G || c == AGX_CHIP_G15G ||
                      c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
                      c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
                      c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
