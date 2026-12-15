@@ -1020,7 +1020,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                   if (mem->vk.alloc_flags &
                       VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) {
                      buffer->odd_u16_tail_zero = true;
-                  } else {
+                  } else if (!(mem->bo->flags & AGX_BO_GPU_CACHED)) {
                      uint8_t *map = hk_device_memory_copy_map(mem);
                      if (map) {
                         uint16_t zero = 0;

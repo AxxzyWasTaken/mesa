@@ -1600,9 +1600,12 @@ hk_flush_bind(struct hk_bind_builder *b)
          .range = b->size,
       };
    } else {
+      uint32_t bind_flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+      if (b->dev->dev.aurora_v2 && (b->mem->bo->flags & AGX_BO_GPU_CACHED))
+         bind_flags |= AGX_BIND_CACHED;
       op = (struct drm_asahi_gem_bind_op){
          .handle = b->mem->bo->uapi_handle,
-         .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+         .flags = bind_flags,
          .addr = va_addr,
          .offset = b->memoryOffset,
          .range = b->size,
