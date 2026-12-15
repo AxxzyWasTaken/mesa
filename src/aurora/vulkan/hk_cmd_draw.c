@@ -20941,9 +20941,14 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
     * rasterization, and the passthrough's raster program replays outputs
     * only). */
    const bool line_stipple = hk_line_stipple_active(cmd);
+   /* A fragment shader reading PerVertexKHR inputs reads them from the
+    * vertex output buffer, where the passthrough's vertices point it. */
+   const uint64_t per_vertex =
+      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+         ->info.fs.per_vertex_inputs;
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
-   if (line_stipple && last && last->late_desc_lazy_twin &&
+   if ((line_stipple || per_vertex) && last && last->late_desc_lazy_twin &&
        (last->border_source || last->min_lod_source)) {
       struct hk_api_shader *promoted =
          hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
@@ -20952,7 +20957,10 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          last = promoted;
       }
    }
-   if (line_stipple && !last->variants[HK_VS_VARIANT_SW].compiled) {
+   /* A vertex stage compiled without the fragment shader compiles its compute
+    * variant on the first draw that needs it. */
+   if ((line_stipple || per_vertex) &&
+       !last->variants[HK_VS_VARIANT_SW].compiled) {
       if (!last->sw_vs_source ||
           !hk_sw_vs_twin(hk_cmd_buffer_device(cmd), last)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -20971,11 +20979,6 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    bool needs_gs = xfb_outputs || tes_rq || line_stipple ||
       hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
                                       &last->variants[HK_VS_VARIANT_HW]);
-   /* A fragment shader reading PerVertexKHR inputs reads them from the
-    * vertex output buffer, where the passthrough's vertices point it. */
-   const uint64_t per_vertex =
-      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-         ->info.fs.per_vertex_inputs;
    needs_gs |= per_vertex != 0;
 
    /* If we don't need a GS but we do have a passthrough, unbind it */

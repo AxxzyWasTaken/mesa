@@ -20110,13 +20110,26 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    const bool eager_sw_vs =
       (info->next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                                 VK_SHADER_STAGE_GEOMETRY_BIT)) ||
-      nir->xfb_info != NULL ||
+      nir->xfb_info != NULL || per_vertex ||
       (info->stage == MESA_SHADER_TESS_EVAL && nir->info.ray_queries > 0 &&
        hk_tes_ray_queries_in_compute(dev)) ||
       (stipple_stage_ok && stipple_mode == 2);
+   /* Likewise a vertex stage compiled without its fragment shader, on a
+    * device that may create one reading PerVertexKHR inputs: such a draw
+    * rasterizes through a passthrough geometry shader
+    * (hk_handle_passthrough_gs()), and only it pays for the variant. A shader
+    * object decides from what the device supports, so its binary does not
+    * depend on the enabled features (hk_may_meet_per_vertex()). An emulation
+    * twin of such a stage keeps its own source (hk_compile_twin()). */
+   const bool per_vertex_lazy =
+      keep_mesh_source && !nir->info.internal &&
+      (info->stage == MESA_SHADER_VERTEX ||
+       info->stage == MESA_SHADER_TESS_EVAL) &&
+      hk_may_meet_per_vertex(dev, vk_features);
    void *sw_vs_nir = NULL;
    size_t sw_vs_nir_size = 0;
-   if (stipple_stage_ok && stipple_mode == 1 && !eager_sw_vs) {
+   if (((stipple_stage_ok && stipple_mode == 1) || per_vertex_lazy) &&
+       !eager_sw_vs) {
       if (!hk_serialize_nested_nir(nir, &sw_vs_nir, &sw_vs_nir_size)) {
          free(border_nir);
          free(sparse_bda_nir);
@@ -21292,12 +21305,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, bs_ptr, s2d_ptr, co_ptr,
                                             NULL, NULL, false, false, 0u, 0u,
                                             false, false, HK_TWIN_BORDER, false,
-                                            NULL, false,
-                                            (info->stage == MESA_SHADER_VERTEX ||
-                                             info->stage == MESA_SHADER_TESS_EVAL) &&
-                                                  hk_may_meet_per_vertex(dev, features)
-                                               ? UINT64_MAX : 0,
-                                            true,
+                                            NULL, false, 0, true,
                                             shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
@@ -21437,8 +21445,10 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_sparse_bda_lowered, twin_kind,
                                             keep_border_emu, NULL, false,
                                             per_vertex_slots,
-                                            obj->mesh_source != NULL &&
-                                               src != obj->mesh_source,
+                                            (obj->mesh_source != NULL &&
+                                             src != obj->mesh_source) ||
+                                               (obj->sw_vs_source != NULL &&
+                                                src != obj->sw_vs_source),
                                             &shader);
    if (result == VK_SUCCESS) {
       for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
@@ -23244,14 +23254,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       agx_chip_g17_m5(dev->dev.chip) && !has_fragment &&
       !hk_pipeline_has_no_fragment_shader(state);
 
-   /* A vertex stage feeding a fragment shader that reads PerVertexKHR
-    * inputs, or one it is not compiled with when the device may create such
-    * a fragment shader, also compiles its compute variant: those draws
-    * rasterize through a passthrough geometry shader. */
-   const bool vertex_per_vertex =
-      has_fragment ? fs_per_vertex
-                   : hk_may_meet_per_vertex(dev, features) &&
-                        !hk_pipeline_has_no_fragment_shader(state);
+   /* A vertex stage compiled with a fragment shader that reads PerVertexKHR
+    * inputs also compiles its compute variant: those draws rasterize through
+    * a passthrough geometry shader. One compiled without its fragment shader
+    * compiles it on the first such draw (hk_compile_shader_impl()). */
+   const bool vertex_per_vertex = has_fragment && fs_per_vertex;
 
    const bool has_pre_raster = shader_count > (has_fragment ? 1u : 0u);
    const bool pre_raster_unlinked =
@@ -23285,12 +23292,19 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          const bool independent_layer_fs =
             independent_layer && shader_count == 1 && fs_reads_layer &&
             stage_info.stage == MESA_SHADER_FRAGMENT;
+         /* Whether the stage is compiled without its partner, so keeps what
+          * a PerVertexKHR draw may need later: a fragment shader the NIR of
+          * its mesh twin, a mesh or geometry shader that of its per-vertex
+          * twin, a vertex stage that of its compute variant. */
          const bool keep_mesh_source =
             stage_info.stage == MESA_SHADER_FRAGMENT
                ? !has_pre_raster
-               : (stage_info.stage == MESA_SHADER_MESH ||
-                  stage_info.stage == MESA_SHADER_GEOMETRY) &&
-                    pre_raster_unlinked;
+            : stage_info.stage == MESA_SHADER_MESH ||
+                  stage_info.stage == MESA_SHADER_GEOMETRY
+               ? pre_raster_unlinked
+            : (stage_info.stage == MESA_SHADER_VERTEX ||
+               stage_info.stage == MESA_SHADER_TESS_EVAL) &&
+                 !has_fragment && !hk_pipeline_has_no_fragment_shader(state);
          result =
             hk_compile_shader_impl(dev, &stage_info, state, features, pAllocator,
                                    NULL, NULL, no_default_layer,

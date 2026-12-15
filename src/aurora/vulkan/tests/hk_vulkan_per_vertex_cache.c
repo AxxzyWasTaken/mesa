@@ -11,7 +11,10 @@
  * with FAIL_ON_PIPELINE_COMPILE_REQUIRED: a binary that no longer
  * deserializes turns that into VK_PIPELINE_COMPILE_REQUIRED. Shader objects
  * check what the binaries carry: an unlinked mesh or geometry shader keeps
- * mesh_source through export and import, a linked one never has it.
+ * mesh_source through export and import, a linked one never has it. An
+ * unlinked vertex shader likewise keeps the source of its compute variant
+ * (sw_vs_source) instead of compiling it, and exports the same bytes whether
+ * or not fragmentShaderBarycentric is enabled.
  *
  * Creates pipelines and shader objects; never records or submits work.
  * Runs on a G17P device or under the no-op DRM shim (ASAHI_SHIM_CHIP=g17p).
@@ -233,16 +236,28 @@ object_info(const struct stage *s, VkShaderStageFlags next,
    };
 }
 
-/* An unlinked shader keeps mesh_source, and its binary imports again with
- * it and exports the same bytes. */
-static void
-check_unlinked_object(const char *name, const struct stage *s)
+/* What an unlinked shader keeps for a later PerVertexKHR draw: a vertex
+ * shader the source of its compute variant, which it has not compiled, any
+ * other stage the source of its PerVertexKHR twin. */
+static bool
+keeps_source(const struct hk_api_shader *obj)
+{
+   if (obj->vk.stage == MESA_SHADER_VERTEX)
+      return obj->sw_vs_source != NULL &&
+             !obj->variants[HK_VS_VARIANT_SW].compiled;
+   return obj->mesh_source != NULL;
+}
+
+/* An unlinked shader keeps its source, and its binary imports again with
+ * it and exports the same bytes. Returns those bytes. */
+static uint8_t *
+check_unlinked_object(const char *name, const struct stage *s, size_t *size_out)
 {
    VkShaderCreateInfoEXT info =
       object_info(s, VK_SHADER_STAGE_FRAGMENT_BIT, 0);
    VkShaderEXT shader;
    VK_CHECK(create_shaders(dev, 1, &info, NULL, &shader));
-   check(api_shader(shader)->mesh_source != NULL, name,
+   check(keeps_source(api_shader(shader)), name,
          "unlinked shader object keeps its PerVertexKHR source");
 
    size_t size = 0;
@@ -259,7 +274,7 @@ check_unlinked_object(const char *name, const struct stage *s)
    VkResult result = create_shaders(dev, 1, &info, NULL, &imported);
    check(result == VK_SUCCESS, name, "binary imports");
    if (result == VK_SUCCESS) {
-      check(api_shader(imported)->mesh_source != NULL, name,
+      check(keeps_source(api_shader(imported)), name,
             "imported binary keeps its PerVertexKHR source");
       size_t size2 = 0;
       VK_CHECK(get_binary(dev, imported, &size2, NULL));
@@ -271,7 +286,8 @@ check_unlinked_object(const char *name, const struct stage *s)
       free(bin2);
       destroy_shader(dev, imported, NULL);
    }
-   free(bin);
+   *size_out = size;
+   return bin;
 }
 
 /* A shader linked with its fragment shader never needs the twin. */
@@ -292,6 +308,67 @@ check_linked_objects(const char *name, const struct stage *stages,
       destroy_shader(dev, shaders[i], NULL);
    }
    check(none, name, "linked shader objects keep no PerVertexKHR source");
+}
+
+static VkDevice
+create_device(VkPhysicalDevice physical, bool barycentric)
+{
+   /* Enable only what the shaders use. */
+   const VkPhysicalDeviceShaderObjectFeaturesEXT on_object = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+      .shaderObject = true,
+   };
+   const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT on_gpl = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .pNext = (void *)&on_object,
+      .graphicsPipelineLibrary = true,
+   };
+   const VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR on_bary = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
+      .pNext = (void *)&on_gpl,
+      .fragmentShaderBarycentric = barycentric,
+   };
+   const VkPhysicalDeviceMeshShaderFeaturesEXT on_mesh = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+      .pNext = (void *)&on_bary,
+      .meshShader = true,
+   };
+   const VkPhysicalDeviceVulkan13Features on_v13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = (void *)&on_mesh,
+      .dynamicRendering = true,
+   };
+   const VkPhysicalDeviceFeatures2 on = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = (void *)&on_v13,
+      .features.geometryShader = true,
+   };
+   const char *exts[] = {
+      VK_EXT_MESH_SHADER_EXTENSION_NAME,
+      VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
+   };
+   const float priority = 1;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueCount = 1,
+      .pQueuePriorities = &priority,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &on,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = ARRAY_SIZE(exts),
+      .ppEnabledExtensionNames = exts,
+   };
+   VkDevice d;
+   VK_CHECK(vkCreateDevice(physical, &dci, NULL, &d));
+   return d;
 }
 
 int
@@ -348,60 +425,7 @@ main(void)
            bary.fragmentShaderBarycentric && mesh.meshShader &&
            v13.dynamicRendering && features.features.geometryShader);
 
-   /* Enable only what the shaders use. */
-   const VkPhysicalDeviceShaderObjectFeaturesEXT on_object = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-      .shaderObject = true,
-   };
-   const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT on_gpl = {
-      .sType =
-         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
-      .pNext = (void *)&on_object,
-      .graphicsPipelineLibrary = true,
-   };
-   const VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR on_bary = {
-      .sType =
-         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
-      .pNext = (void *)&on_gpl,
-      .fragmentShaderBarycentric = true,
-   };
-   const VkPhysicalDeviceMeshShaderFeaturesEXT on_mesh = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
-      .pNext = (void *)&on_bary,
-      .meshShader = true,
-   };
-   const VkPhysicalDeviceVulkan13Features on_v13 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .pNext = (void *)&on_mesh,
-      .dynamicRendering = true,
-   };
-   const VkPhysicalDeviceFeatures2 on = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = (void *)&on_v13,
-      .features.geometryShader = true,
-   };
-   const char *exts[] = {
-      VK_EXT_MESH_SHADER_EXTENSION_NAME,
-      VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
-      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
-      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
-      VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
-   };
-   const float priority = 1;
-   const VkDeviceQueueCreateInfo qci = {
-      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-      .queueCount = 1,
-      .pQueuePriorities = &priority,
-   };
-   const VkDeviceCreateInfo dci = {
-      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &on,
-      .queueCreateInfoCount = 1,
-      .pQueueCreateInfos = &qci,
-      .enabledExtensionCount = ARRAY_SIZE(exts),
-      .ppEnabledExtensionNames = exts,
-   };
-   VK_CHECK(vkCreateDevice(physical, &dci, NULL, &dev));
+   dev = create_device(physical, true);
    create_shaders =
       (PFN_vkCreateShadersEXT)vkGetDeviceProcAddr(dev, "vkCreateShadersEXT");
    destroy_shader =
@@ -434,8 +458,10 @@ main(void)
    check_pipeline("vertex+geometry+PerVertexKHR fs",
                   (struct stage[]){vs, gs, pv}, 3, false);
 
-   check_unlinked_object("mesh object", &ms);
-   check_unlinked_object("geometry object", &gs);
+   size_t size;
+   free(check_unlinked_object("mesh object", &ms, &size));
+   free(check_unlinked_object("geometry object", &gs, &size));
+   uint8_t *vs_bin = check_unlinked_object("vertex object", &vs, &size);
    check_linked_objects("linked mesh+plain fs", (struct stage[]){ms, plain},
                         2);
    check_linked_objects("linked mesh+PerVertexKHR fs",
@@ -444,6 +470,18 @@ main(void)
                         (struct stage[]){vs, gs, pv}, 3);
 
    vkDestroyPipelineLayout(dev, layout, NULL);
+   vkDestroyDevice(dev, NULL);
+
+   /* A shader object is compiled for what the device supports, not for the
+    * features enabled (hk_may_meet_per_vertex()). */
+   dev = create_device(physical, false);
+   size_t plain_size;
+   uint8_t *plain_bin =
+      check_unlinked_object("vertex object, barycentrics off", &vs, &plain_size);
+   check(plain_size == size && !memcmp(plain_bin, vs_bin, size),
+         "vertex object", "same bytes whether or not barycentrics are on");
+   free(plain_bin);
+   free(vs_bin);
    vkDestroyDevice(dev, NULL);
    vkDestroyInstance(instance, NULL);
    printf("%s: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
