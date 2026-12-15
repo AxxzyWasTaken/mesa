@@ -1272,9 +1272,13 @@ explicit_io_offset_from_deref(nir_builder *b, nir_deref_instr *deref,
        * final result will fit in a 32-bit value so we can convert the index to
        * 32-bit before multiplying and save ourselves from a 64-bit multiply.
        */
-      if (deref->arr.in_bounds && deref->deref_type == nir_deref_type_array) {
+      if (deref->arr.in_bounds && deref->deref_type == nir_deref_type_array &&
+          offset_bit_size <= 32) {
          index = nir_u2u32(b, index);
          offset = nir_u2uN(b, nir_amul_imm(b, index, stride), offset_bit_size);
+      } else if (deref->arr.in_bounds && deref->deref_type == nir_deref_type_array) {
+         index = nir_u2uN(b, index, offset_bit_size);
+         offset = nir_imul_imm(b, index, stride);
       } else {
          index = nir_i2iN(b, index, offset_bit_size);
          offset = nir_amul_imm(b, index, stride);

@@ -62,3 +62,37 @@ TEST_F(nir_lower_explicit_io_test, ssbo_load_whole_access_per_component)
    EXPECT_EQ(lower_ssbo_vec4_load(ACCESS_ROBUST_PER_COMPONENT),
              std::vector<unsigned>({1, 1, 1, 1}));
 }
+
+TEST_F(nir_lower_explicit_io_test, in_bounds_64bit_array_index_widens)
+{
+   nir_def *base = nir_load_local_invocation_index(b);
+   base = nir_u2u64(b, base);
+   nir_def *idx = nir_u2u64(b, nir_load_local_invocation_index(b));
+   const struct glsl_type *elem_type = glsl_uint_type();
+   const struct glsl_type *arr_type = glsl_array_type(elem_type, 0, 210);
+   nir_deref_instr *ptr = nir_build_deref_cast(b, base, nir_var_mem_ssbo, arr_type, 210);
+   nir_deref_instr *arr = nir_build_deref_array(b, ptr, idx);
+   arr->arr.in_bounds = true;
+   nir_load_deref(b, arr);
+
+   nir_lower_explicit_io(b->shader, nir_var_mem_ssbo,
+                         nir_address_format_64bit_global);
+
+   bool saw_64bit_mul = false;
+   bool saw_32bit_mul = false;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_imul || alu->op == nir_op_amul) {
+            if (alu->def.bit_size == 64)
+               saw_64bit_mul = true;
+            else if (alu->def.bit_size == 32)
+               saw_32bit_mul = true;
+         }
+      }
+   }
+   EXPECT_TRUE(saw_64bit_mul);
+   EXPECT_FALSE(saw_32bit_mul);
+}
