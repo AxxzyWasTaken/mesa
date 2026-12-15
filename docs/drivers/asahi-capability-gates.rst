@@ -214,6 +214,6 @@ Still to measure
   ``DRM_ASAHI_FEATURE_SOFT_FAULTS`` implies. That first needs the kernel to
   accept submissions whose spans are unmapped when soft faults are on (see
   the kept gate above). If it does, the G17P path
-  (``agx_chip_g17p_or_m5()`` in ``hk_buffer.c``, ``hk_descriptor_set.c``,
+  (``agx_chip_always_sparse_map()`` in ``hk_buffer.c``, ``hk_descriptor_set.c``,
   ``hk_queue.c``, ``hk_shader.c``) can move to a soft-fault predicate.
 * G15C (M3 Max) capability rows, after linux#4168.

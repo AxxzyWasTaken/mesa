@@ -723,8 +723,7 @@ enum hk_perftest {
 static inline bool
 hk_va_tagged_caches(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G ||
-          agx_chip_g17_m5(chip);
+   return agx_chip_has_va_tagged_caches(chip);
 }
 
 /* With VA-tagged caches, when memory may be mapped at more than one GPU VA an
@@ -769,7 +768,7 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
                               AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) ||
-          dev->dev.chip == AGX_CHIP_G16G;
+          agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip);
 }
 
 /* Whether host-availability dependencies require a memory-scoped CDM flush

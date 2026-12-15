@@ -767,7 +767,8 @@ hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
       .chip = dev->dev.chip,
       .flags = 0x5,
       .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip) ||
-                         (memory_scope && dev->dev.chip == AGX_CHIP_G16G),
+                         (memory_scope &&
+                          agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip)),
       .flush_memory = memory_scope &&
                       agx_chip_has_record(dev->dev.chip,
                                           AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
