@@ -1430,12 +1430,11 @@ agx_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
          struct agx_sampler_view *view = (struct agx_sampler_view *)views[i];
          agx_legalize_compression(ctx, view->rsrc, view->format);
 
-         /* Gallium AGX3 does not use compressed cube descriptors (a 6-layer
+         /* Native Gen9 (AGX3B) does not use compressed cube descriptors (a 6-layer
           * compressed 2D array can be reinterpreted as a cube view via
-          * glTextureView). Decompress before binding a cube sampler view. */
+          * glTextureView). Gen10 (AGX3C) samples compressed cubemaps natively. */
          if (view->rsrc->layout.compressed &&
-             agx_gallium_descriptor_generation_is_agx3(
-                agx_chip_descriptor_generation(agx_device(pctx->screen)->chip)) &&
+             agx_chip_native_agx3(agx_device(pctx->screen)->chip) &&
              target_is_cube(view->base.target))
             agx_decompress(ctx, view->rsrc, "Compressed cube view");
       }
@@ -10933,6 +10932,9 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
+
+   if (phys_stage != MESA_SHADER_COMPUTE)
+      batch->m5_shader_writes |= cs->so && cs->so->info.writes_memory;
 
    if (dev->chip == AGX_CHIP_G18G && phys_stage != MESA_SHADER_COMPUTE)
       return agx_build_agx3_graphics_program(batch, cs, linked, full_va, why);

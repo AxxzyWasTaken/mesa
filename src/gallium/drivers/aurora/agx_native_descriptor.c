@@ -172,9 +172,12 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
       legacy->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED &&
       legacy->layout == AGX_LAYOUT_GPU;
    const bool compressed_layered =
-      legacy->compressed && gen9 && (array || three_d) &&
-      legacy->layout == AGX_LAYOUT_GPU &&
-      legacy->level == 0 && legacy->levels == 1 && !legacy->unk_mipmapped;
+      legacy->compressed && legacy->layout == AGX_LAYOUT_GPU &&
+      ((gen9 && (array || three_d) &&
+        legacy->level == 0 && legacy->levels == 1 && !legacy->unk_mipmapped) ||
+       (gen10 &&
+        (array || (three_d && legacy->level == 0 && legacy->levels == 1 &&
+                   !legacy->unk_mipmapped))));
    const bool strided = legacy->layout == AGX_LAYOUT_LINEAR ||
                         legacy->layout == AGX_LAYOUT_INTERCHANGE;
 
@@ -211,8 +214,8 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
                         legacy->unk_mipmapped ||
                         ((gen9 || gen10) && legacy->compressed &&
                          !compressed_2d_ms))) ||
-       (!gen9 && (legacy->level != 0 || legacy->levels != 1 ||
-                  legacy->unk_mipmapped)) ||
+       (!(gen9 || gen10) && (legacy->level != 0 || legacy->levels != 1 ||
+                             legacy->unk_mipmapped)) ||
        (!(gen9 || gen10) && legacy->srgb) ||
        (legacy->extended != legacy->compressed) ||
        (strided
@@ -261,9 +264,10 @@ agx_gallium_pack_native_pbe(enum agx_descriptor_generation generation,
                   : agx_pbe_agx3_3d_mip_pack(agx3_generation, &fields,
                                              legacy->layers, legacy->level,
                                              legacy->levels, &packed))
-      : gen9 ? agx_pbe_agx3_2d_mip_pack(agx3_generation, &fields, legacy->level,
-                                        legacy->levels, &packed)
-             : agx_pbe_agx3_2d_pack(agx3_generation, &fields, &packed);
+      : (gen9 || gen10)
+           ? agx_pbe_agx3_2d_mip_pack(agx3_generation, &fields, legacy->level,
+                                      legacy->levels, &packed)
+           : agx_pbe_agx3_2d_pack(agx3_generation, &fields, &packed);
    if (!valid)
       return false;
 
