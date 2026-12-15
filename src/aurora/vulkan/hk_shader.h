@@ -195,6 +195,8 @@ struct hk_shader_info {
 
       struct poly_gs_info gs;
 
+      /* Compute only. Scheduling estimate, never a packing bound. */
+      uint16_t sibling_loop_ops;
 
 
       /* Used to initialize the union for other stages */

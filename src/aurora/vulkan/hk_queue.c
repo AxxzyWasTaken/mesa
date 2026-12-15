@@ -566,6 +566,10 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
       .ts.end.offset = cs->timestamp.end.offset_B,
    };
 
+   if (dev->dev.compute_placement)
+      cmd->flags |= hk_placement_cost(cs->sib_threads, cs->pack_dispatches,
+                                      cs->sib_indirect, cs->placement_ops);
+
    if (cs->uses_sampler_heap && !agx_stream_sampler_state(&dev->dev)) {
       cmd->sampler_heap = dev->samplers.table.bo->va->addr;
       cmd->sampler_count = dev->samplers.table.alloc;

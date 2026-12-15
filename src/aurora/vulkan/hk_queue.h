@@ -536,6 +536,25 @@ hk_queue_finish_submit_signals(
    return result;
 }
 
+/* Give the scheduler a cost class only for a single known grid. A
+ * 64K-thread arithmetic sweep put the crossover between 256 and 384
+ * iterations (about 48M and 72M thread instructions). Leave a band
+ * below 64M to measured history. Avoid an overflowing work product. */
+static inline uint32_t
+hk_placement_cost(uint64_t threads, unsigned dispatches, bool indirect,
+                  uint16_t ops)
+{
+   if (!threads || threads == UINT64_MAX || dispatches != 1 || indirect || !ops)
+      return 0;
+
+   const uint64_t heavy = UINT64_C(1) << 26;
+   if (threads >= heavy || threads * ops >= heavy)
+      return AGX_PLACEMENT_HEAVY;
+   if (threads * ops <= heavy / 2)
+      return AGX_PLACEMENT_LIGHT;
+   return 0;
+}
+
 /* Whether a VkQueue should open sibling compute kernel queues to overlap
  * independent compute kicks within the same context. Not where the kernel
  * already spreads each queue's independent compute over several firmware
