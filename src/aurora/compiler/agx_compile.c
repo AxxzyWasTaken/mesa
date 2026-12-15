@@ -12634,6 +12634,44 @@ agx_lower_sincos_filter(const nir_instr *instr, UNUSED const void *_)
    return alu->op == nir_op_fsin || alu->op == nir_op_fcos;
 }
 
+struct agx_sincos_options {
+   unsigned native;
+   bool try_first_quadrant;
+};
+
+/* min(k * sqrt(y), limit), with k positive and limit in the first
+ * quadrant. The product can be +inf or NaN, but cannot be negative.
+ * Both forms of minimumNumber select the finite limit in those cases.
+ * Never infer a lower bound from a one-sided clamp alone.
+ */
+static bool
+agx_first_quadrant(nir_scalar x)
+{
+   if (!nir_scalar_is_alu(x) ||
+       (nir_scalar_alu_op(x) != nir_op_fmin &&
+        nir_scalar_alu_op(x) != nir_op_fmin_agx))
+      return false;
+
+   unsigned c = nir_scalar_is_const(nir_scalar_chase_alu_src(x, 0)) ? 0 : 1;
+   nir_scalar limit = nir_scalar_chase_alu_src(x, c);
+   nir_scalar scale = nir_scalar_chase_alu_src(x, 1 - c);
+   if (!nir_scalar_is_const(limit) || !nir_scalar_is_alu(scale) ||
+       nir_scalar_alu_op(scale) != nir_op_fmul)
+      return false;
+
+   /* Largest binary32 strictly below pi/2. */
+   const double hi = nir_scalar_as_float(limit);
+   if (!(hi > 0 && hi <= 0x1.921fb4p+0))
+      return false;
+
+   c = nir_scalar_is_const(nir_scalar_chase_alu_src(scale, 0)) ? 0 : 1;
+   nir_scalar factor = nir_scalar_chase_alu_src(scale, c);
+   nir_scalar root = nir_scalar_chase_alu_src(scale, 1 - c);
+   return nir_scalar_is_const(factor) && nir_scalar_as_float(factor) > 0 &&
+          isfinite(nir_scalar_as_float(factor)) && nir_scalar_is_alu(root) &&
+          nir_scalar_alu_op(root) == nir_op_fsqrt;
+}
+
 /* Sine and cosine are implemented via the sin_pt_1 and sin_pt_2 opcodes for
  * heavy lifting. sin_pt_2 implements sinc in the first quadrant, expressed in
  * turns (sin (tau x) / x), while sin_pt_1 implements a piecewise sign/offset
@@ -12649,7 +12687,8 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    nir_def *x = nir_mov_alu(b, alu->src[0], 1);
 
-   if ((uintptr_t)data && x->bit_size <= 32) {
+   const struct agx_sincos_options *opts = data;
+   if (opts->native && x->bit_size <= 32) {
       /* Native G17P sin/cos use three non-overlapping pieces of 2/pi.
        * The magic rounding add retains the quadrant in its low two bits.
        * Keep the explicit FMAs and subtraction order, including low pieces.
@@ -12659,6 +12698,30 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
       b->fp_math_ctrl = nir_fp_no_fast_math;
       x = nir_f2f32(b, x);
       nir_def *hi = nir_imm_float(b, uif(0x3f22f983));
+      if (opts->try_first_quadrant && bits == 32 &&
+          agx_first_quadrant(nir_scalar_resolved(x, 0))) {
+         const bool cosine = alu->op == nir_op_fcos;
+         nir_def *r;
+         if (cosine) {
+            /* Form 1 - x * (2/pi) without first rounding the product.
+             * The low piece matters near pi/2, where cancellation is large.
+             */
+            r = nir_ffma(b, nir_fneg(b, x), hi, nir_imm_float(b, 1));
+            r = nir_ffma(b, nir_fneg(b, x), nir_imm_float(b, uif(0x32dc9c88)), r);
+         } else {
+            r = nir_fmul(b, x, hi);
+         }
+         nir_def *result = nir_fmul(b, nir_fsinc_agx3(b, r), r);
+         nir_def *small = cosine ? nir_imm_float(b, 1) : x;
+         if (!cosine && nir_is_denorm_flush_to_zero(
+                           b->shader->info.float_controls_execution_mode, 32))
+            small = nir_fcanonicalize(b, small);
+         result = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0x1p-12f),
+                           small, result);
+         b->fp_math_ctrl = saved_ctrl;
+         return result;
+      }
+
       nir_def *magic = nir_imm_float(b, uif(0x4b400000));
       nir_def *quadrant = nir_ffma(b, x, hi, magic);
       nir_def *r = nir_ffma(b, x, hi, nir_fsub(b, magic, quadrant));
@@ -12666,7 +12729,7 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
       r = nir_ffma(b, x, nir_imm_float(b, uif(0x25a94fe1)), r);
       nir_def *complement = nir_fsub(b, nir_imm_float(b, 1), nir_fabs(b, r));
       const bool cosine = alu->op == nir_op_fcos;
-      if ((uintptr_t)data == 2) {
+      if (opts->native == 2) {
          nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0);
          nir_def *negative = nir_ine_imm(b, nir_iand_imm(b, quadrant, 2), 0);
          r = nir_bcsel(b, odd, cosine ? nir_fneg(b, r) : complement,
@@ -12739,11 +12802,14 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
 }
 
 static bool
-agx_lower_sincos(nir_shader *shader, unsigned native)
+agx_lower_sincos(nir_shader *shader, unsigned native, bool m5)
 {
+   struct agx_sincos_options opts = {
+      .native = native,
+      .try_first_quadrant = m5 && shader->info.stage == MESA_SHADER_COMPUTE,
+   };
    return nir_shader_lower_instructions(shader, agx_lower_sincos_filter,
-                                        agx_lower_sincos_impl,
-                                        (void *)(uintptr_t)native);
+                                        agx_lower_sincos_impl, &opts);
 }
 
 static bool
@@ -22728,11 +22794,11 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       const unsigned native =
          g17p ? 1 : (native_fragment_depth || g18g) ? 2 : 0;
       if (native) {
-         NIR_PASS(_, nir, agx_lower_sincos, native);
+         NIR_PASS(_, nir, agx_lower_sincos, native, m5);
       } else {
          NIR_PASS(_, nir, agx_nir_lower_sincos);
          if (!nir->info.internal)
-            NIR_PASS(_, nir, agx_lower_sincos, 0);
+            NIR_PASS(_, nir, agx_lower_sincos, 0, false);
       }
    }
 
