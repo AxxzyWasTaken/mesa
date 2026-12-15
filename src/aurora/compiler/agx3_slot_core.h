@@ -177,6 +177,12 @@ struct agx3_slot_instr {
     * emit_agx3d, the register texture descriptor of TEX
     * (agx3_pack_binary.c). */
    uint32_t late_src_mask;
+   /* With late_src_mask: a later redefinition of one of those sources
+    * retires this instruction's slot on a separate carrier
+    * (agx3_slot_result::war_mask) instead of in its own wait. For static
+    * spill stores, whose redefiners include instructions that cannot carry
+    * an extra wait slot (multi-slot ISEL on G17P). */
+   bool war_by_carrier;
    uint8_t preferred_slot; /* 0=round-robin, otherwise required slot */
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
     * 1..max_slot, for an encoding that can only name those slots. */
@@ -212,6 +218,11 @@ struct agx3_slot_result {
    uint8_t slot;       /* 1..nslots for async instructions, 0 otherwise */
    uint16_t wait_mask; /* bit (s-1) set => wait scoreboard slot s */
    uint16_t pending_before; /* outstanding slots on entry, before this wait */
+
+   /* Slots to retire on a separate carrier before this instruction: write-
+    * after-read on war_by_carrier readers, plus r0's in-flight producers,
+    * which the carrier reads and rewrites. Disjoint from wait_mask. */
+   uint16_t war_mask;
 };
 
 /* An asynchronous producer outside this instruction region. For example,

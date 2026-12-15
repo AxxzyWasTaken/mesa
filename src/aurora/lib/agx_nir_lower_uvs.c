@@ -511,7 +511,10 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
    struct agx_cf_binding_header_packed *header = out;
    struct agx_cf_binding_packed *bindings = (void *)(header + 1);
 
-   unsigned user_base = 1 + (fs->reads_z ? 1 : 0);
+   /* The slots of each vertex are W, then Z and the two barycentric words
+    * if read, then the user varyings. */
+   unsigned bary_base = 1 + (fs->reads_z ? 1 : 0);
+   unsigned user_base = bary_base + (fs->reads_barycentrics ? 2 : 0);
    unsigned nr_slots = user_base + nr_user_indices;
 
    agx_pack(header, CF_BINDING_HEADER, cfg) {
@@ -540,8 +543,11 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          if (b.barycentric) {
             assert(b.offset == 0 && b.count == 2 && b.smooth &&
                    !b.explicit_vertex);
+            /* The rasterizer adds b0 and b1 to each vertex when
+             * OUTPUT_SELECT asks for them, and clipping interpolates them
+             * like any varying. */
             cfg.source = AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD;
-            cfg.base_slot = 0;
+            cfg.base_slot = fs->reads_barycentrics ? bary_base : 0;
          } else if (b.slot == VARYING_SLOT_PNTC ||
              (b.slot >= VARYING_SLOT_TEX0 && b.slot <= VARYING_SLOT_TEX7 &&
               (sprite_coord_enable &

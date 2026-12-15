@@ -22,6 +22,7 @@
  * later is a deliberate change to this table, not a silent behaviour drift.
  */
 
+#include <inttypes.h>
 #include "agx_compile.h"
 #include "agx_debug.h"
 #include "poly/nir/poly_nir.h"
@@ -727,7 +728,7 @@ fs_lower(nir_shader *s)
 {
    NIR_PASS(_, s, agx_nir_lower_discard_zs_emit);
    NIR_PASS(_, s, agx_nir_lower_sample_mask);
-   NIR_PASS(_, s, agx_nir_lower_interpolation, false);
+   NIR_PASS(_, s, agx_nir_lower_interpolation, false, true);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_driver_sysvals,
             nir_metadata_control_flow, NULL);
 }
@@ -3334,6 +3335,8 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
               nir_src_is_const(intr->src[0])) {
       const uint64_t address = nir_src_as_uint(intr->src[0]);
       switch (address) {
+      /* A store's handle names the PBE, so its fields are
+       * AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET lower. */
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET:
          value = nir_imm_int(b, f->elements);
          break;
@@ -3357,6 +3360,8 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             value = nir_imm_int(b, f->tail);
          break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET:
+      case 0x1000 + AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET -
+              AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET:
          value = nir_imm_int(b, f->rgb32);
          break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET:
@@ -3593,7 +3598,10 @@ test_g17p_buffer_image_metadata(void)
       nir_scalar y = nir_scalar_resolved(load->src[1].ssa, 1);
       nir_scalar store_x = nir_scalar_resolved(store->src[1].ssa, 0);
       nir_scalar store_y = nir_scalar_resolved(store->src[1].ssa, 1);
-      bool ok = size_ok && f.loads == 5 &&
+      /* Each access reads the view's tail, and its kind, address and size
+       * for the raw-memory path of views past 2^28 texels; the size query
+       * reads the size. */
+      bool ok = size_ok && f.loads == 2 * 4 + 1 &&
          nir_intrinsic_image_dim(load) == GLSL_SAMPLER_DIM_2D &&
          nir_intrinsic_image_dim(store) == GLSL_SAMPLER_DIM_2D &&
          nir_scalar_is_const(x) && nir_scalar_is_const(y) &&
@@ -3767,8 +3775,10 @@ test_g17p_buffer_image_bounds(void)
          progress |= nir_opt_dce(b.shader);
       } while (progress);
       ralloc_free(b.shader);
-      if (f.loads != 1) {
-         fprintf(stderr, "ACCESS_IN_BOUNDS expected 1 load (tail), got %u\n",
+      /* The tail, and the raw kind and address of a view past 2^28 texels */
+      if (f.loads != 3) {
+         fprintf(stderr, "ACCESS_IN_BOUNDS expected 3 loads (tail, raw kind "
+                         "and address), got %u\n",
                  f.loads);
          return false;
       }
@@ -10645,7 +10655,7 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
                                    nir_imm_float(&b, 0.0f),
                                    nir_imm_float(&b, 1.0f)));
 
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
 
       bool saw_pixel_coord = false;
       bool saw_frag_coord = false;
@@ -10705,6 +10715,42 @@ compile_agx3b_fs_part(nir_shader *s, struct agx_shader_part *part)
    return agx_compile_shader_nir(s, &key, part);
 }
 
+/* agx_nir_per_vertex_inputs() decides whether a fragment shader's draws store
+ * and read PerVertexKHR values (a passthrough geometry shader, a mesh vertex
+ * area): BaryCoordKHR and flat inputs alone must not count. */
+static bool
+test_per_vertex_inputs_slots(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-slots");
+   nir_def *bc = nir_load_barycentric_coord_pixel(
+      &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *flat = nir_load_input(
+      &b, 1, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_def *sum = nir_fadd(&b, nir_channel(&b, bc, 0), flat);
+   fs_store_colour(&b, nir_vec4(&b, sum, sum, sum, sum));
+   if (agx_nir_per_vertex_inputs(b.shader) != 0) {
+      fprintf(stderr, "per-vertex slots of a shader without PerVertexKHR\n");
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+   nir_load_input_vertex(&b, 1, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0),
+                         .dest_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_VAR3,
+                                          .num_slots = 2});
+   const uint64_t slots = agx_nir_per_vertex_inputs(b.shader);
+   ralloc_free(b.shader);
+   if (slots != (BITFIELD64_BIT(VARYING_SLOT_VAR3) |
+                 BITFIELD64_BIT(VARYING_SLOT_VAR4))) {
+      fprintf(stderr, "per-vertex slots 0x%" PRIx64 "\n", slots);
+      return false;
+   }
+   return true;
+}
+
 static bool
 test_g17p_barycentric_coords(void)
 {
@@ -10742,7 +10788,9 @@ test_g17p_barycentric_coords(void)
       }
    }
 
-   /* 2. Noperspective load_barycentric_coord_pixel (no RHW needed) */
+   /* 2. Noperspective load_barycentric_coord_pixel: derived from the
+    * perspective words and RHW, the linear words telling points and lines
+    * apart (linear_hw_weights()). */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-linear-pixel");
@@ -10755,17 +10803,22 @@ test_g17p_barycentric_coords(void)
       bool ok = compile_agx3b_fs_part(s, &part);
       ralloc_free(s);
       if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 1 ||
-          part.info.varyings.fs.nr_cf != 2) {
+          part.info.varyings.fs.nr_bindings != 3 ||
+          part.info.varyings.fs.nr_cf != 5) {
          fprintf(stderr, "bary linear pixel failed: ok=%d bindings=%u cf=%u\n",
                  ok, part.info.varyings.fs.nr_bindings,
                  part.info.varyings.fs.nr_cf);
          free(part.binary);
          return false;
       }
-      const struct agx_cf_binding *bc_b = &part.info.varyings.fs.bindings[0];
-      bool match = bc_b->barycentric && bc_b->smooth && !bc_b->perspective &&
-                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+      const struct agx_cf_binding *rhw = &part.info.varyings.fs.bindings[0];
+      const struct agx_cf_binding *persp_b = &part.info.varyings.fs.bindings[1];
+      const struct agx_cf_binding *lin_b = &part.info.varyings.fs.bindings[2];
+      bool match = rhw->slot == VARYING_SLOT_POS && rhw->offset == 3 &&
+                   !rhw->perspective && persp_b->barycentric &&
+                   persp_b->perspective && persp_b->count == 2 &&
+                   lin_b->barycentric && !lin_b->perspective &&
+                   lin_b->count == 2;
       free(part.binary);
       if (!match) {
          fprintf(stderr, "bary linear pixel binding mismatch\n");
@@ -10827,7 +10880,7 @@ test_g17p_barycentric_coords(void)
       agx_preprocess_nir(b.shader);
       NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_driver_sysvals,
                nir_metadata_control_flow, NULL);
 
@@ -10859,8 +10912,11 @@ test_g17p_barycentric_coords(void)
    return true;
 }
 
+/* Where agx_chip_clipped_barycentrics() is false (the HAL300 path),
+ * PerVertexKHR inputs reach the compiler and read explicit-vertex flat
+ * bindings. */
 static bool
-test_g17p_per_vertex_inputs(void)
+test_explicit_vertex_inputs(void)
 {
    /* 1. Constant vertex 1 via load_per_vertex_input: only vertex 1 bound */
    {
@@ -11900,7 +11956,8 @@ main(int argc, char **argv)
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
-   RUN(test_g17p_per_vertex_inputs);
+   RUN(test_per_vertex_inputs_slots);
+   RUN(test_explicit_vertex_inputs);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

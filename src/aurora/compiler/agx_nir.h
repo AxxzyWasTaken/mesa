@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "aurora/lib/agx_chip.h"
+#include "util/format/u_formats.h"
 
 struct nir_shader;
 struct nir_instr;
@@ -213,9 +214,15 @@ bool agx_nir_lower_rectangle_lod(struct nir_shader *s);
 bool agx_nir_lower_bound_image_atomics(struct nir_shader *s);
 bool agx_nir_lower_bound_ms_image_stores(struct nir_shader *s);
 bool agx_nir_lower_g17p_helper_samples(struct nir_shader *s);
+/* The AGX_G17P_BUFFER_TEXTURE_RAW_LONG_* kind of a texel buffer view of
+ * `format` past 2^28 texels, or 0 if the format cannot be read as memory. */
+uint32_t agx_texel_buffer_long_kind(enum pipe_format format);
 bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
                                      bool support_lod_bias,
                                      bool sampler_has_lod_bias);
+/* For a driver that describes every sampled 2D view as a 2D array (hk): 2D
+ * operations sample layer 0 of one. */
+bool agx_nir_lower_g17p_2d_to_array(struct nir_shader *s);
 bool agx_nir_lower_agx3d_texture_early(struct nir_shader *s,
                                       bool support_lod_bias,
                                       bool sampler_has_lod_bias);
@@ -486,8 +493,10 @@ bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s, bool use_tiled16);
 bool agx_nir_fold_cmat_length(struct nir_shader *s);
 bool agx_nir_cmat_supported(struct nir_shader *s);
-bool agx_nir_lower_cmat_workgroup(struct nir_shader *s, unsigned *sg_m_out,
-                                  unsigned *sg_n_out);
+/* One reusable exchange buffer, including the compact reduction path. */
+#define AGX_CMAT_WG_SHARED_BYTES 8192
+bool agx_nir_lower_cmat_dimensions(struct nir_shader *s, unsigned *sg_m,
+                                   unsigned *sg_n, bool *pairing, bool allow_pairing);
 bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing,
                                unsigned wg_sg_m, unsigned wg_sg_n,
                                bool use_tiled16);

@@ -13,6 +13,9 @@
  * page word; elsewhere that word stays zero.
  * Nothing executes on the GPU, so the test also runs under the no-op DRM
  * shim.
+ *
+ * A view past the 2^28 texels a buffer texture addresses is read and
+ * written as plain memory at its exact address.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -182,7 +185,8 @@ main(int argc, char **argv)
       (PFN_vkGetBufferOpaqueCaptureDescriptorDataEXT)vkGetDeviceProcAddr(
          dev, "vkGetBufferOpaqueCaptureDescriptorDataEXT");
 
-   const VkDeviceSize elements = 1ull << 24;
+   /* 2^29 R32 texels: twice what a buffer texture addresses */
+   const VkDeviceSize elements = 1ull << 29;
    const VkBufferCreateInfo buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
@@ -237,6 +241,24 @@ main(int argc, char **argv)
              "%s view: sparse word 0x%x, not a residency map with "
              "4-byte texels", name, sparse);
       map_page = sparse >> AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT;
+
+      /* A long view: read and written as memory at its exact address */
+      texel_descriptor(types[t].type, view, elements - 1000, desc,
+                       types[t].size);
+      EXPECT(word32(desc, AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET) == elements - 1000,
+             "%s long view: %u elements", name,
+             word32(desc, AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET));
+      EXPECT(word32(desc, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET) ==
+                AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32,
+             "%s long view: format word %u, not raw R32", name,
+             word32(desc, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET));
+      EXPECT(word64(desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET) == view,
+             "%s long view: address 0x%llx, view at 0x%llx", name,
+             (unsigned long long)word64(desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET),
+             (unsigned long long)view);
+      EXPECT(word32(desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET) == 0,
+             "%s long view: element offset %u", name,
+             word32(desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET));
    }
 
    /* A storage buffer descriptor inside the buffer: base address, size,

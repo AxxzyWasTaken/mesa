@@ -356,6 +356,7 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
          };
 
          var->nr_cf += 2;
+         var->reads_barycentrics = true;
          continue;
       }
 
