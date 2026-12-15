@@ -200,7 +200,7 @@ TEST(GlobalAtomic64, AllInt64AtomicOpsLowerCleanly)
       EXPECT_EQ(count_intr(b.shader, nir_intrinsic_is_helper_invocation), 0u);
       EXPECT_EQ(count_device_fences(b.shader, NIR_MEMORY_ACQUIRE |
                                                  NIR_MEMORY_MAKE_VISIBLE),
-                1u);
+                op == nir_atomic_op_xchg ? 2u : 1u);
       EXPECT_EQ(count_device_fences(b.shader, NIR_MEMORY_RELEASE |
                                                  NIR_MEMORY_MAKE_AVAILABLE),
                 1u);
@@ -359,6 +359,82 @@ TEST(GlobalAtomic64, CompileToBinaryAcrossAllArchitectures)
          ralloc_free(b.shader);
       }
    }
+}
+
+TEST(GlobalAtomic64, XchgOrdersLoadBeforeStore)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "xchg_order");
+   nir_def *addr = nir_imm_int64(&b, UINT64_C(0x200000000));
+   nir_def *old = nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 2),
+                                    .access = (enum gl_access_qualifier)(
+                                       ACCESS_ATOMIC | ACCESS_COHERENT),
+                                    .atomic_op = nir_atomic_op_xchg);
+   nir_store_global(&b, old, nir_imm_int64(&b, UINT64_C(0x300000000)),
+                    .write_mask = 1, .align_mul = 8);
+
+   ASSERT_TRUE(agx_nir_lower_global_atomic64(b.shader, kLockRootOffset));
+   nir_validate_shader(b.shader, "after xchg lowering");
+
+   unsigned phase = 0; /* 0: wait for 2 loads, 1: wait for barrier, 2: wait for 2 stores */
+   unsigned loads = 0, stores = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (phase == 0 && intr->intrinsic == nir_intrinsic_load_global &&
+                intr->def.bit_size == 32) {
+               if (++loads == 2)
+                  phase = 1;
+            } else if (phase == 1 && intr->intrinsic == nir_intrinsic_barrier) {
+               phase = 2;
+            } else if (phase == 2 &&
+                       intr->intrinsic == nir_intrinsic_store_global &&
+                       nir_src_bit_size(intr->src[0]) == 32) {
+               if (++stores == 2)
+                  phase = 3;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(phase, 3u);
+   ralloc_free(b.shader);
+}
+
+TEST(GlobalAtomic64, G13XCoherencyCompile)
+{
+   nir_builder b = make_cs("g13x_coherency");
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *addr = nir_iadd(&b, nir_imm_int64(&b, 0x2000000),
+                            nir_u2u64(&b, nir_ishl_imm(&b, idx, 3)));
+   nir_def *old = nir_global_atomic(&b, 64, addr, nir_u2u64(&b, idx),
+                                    .access = ACCESS_COHERENT,
+                                    .atomic_op = nir_atomic_op_iadd);
+   nir_store_global(&b, old, nir_iadd_imm(&b, addr, 1024),
+                    .write_mask = 1, .access = (enum gl_access_qualifier)(ACCESS_ATOMIC | ACCESS_COHERENT),
+                    .align_mul = 8);
+
+   ASSERT_TRUE(agx_nir_lower_global_atomic64(b.shader, kLockRootOffset));
+   nir_validate_shader(b.shader, "g13x_coherency");
+   agx_preprocess_nir_for_encoding(b.shader, AGX_ISA_ENCODING_AGX2);
+   nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
+                              nir_metadata_control_flow, nullptr);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G13X;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.needs_g13x_coherency = U_TRISTATE_YES;
+   key.reserved_preamble = 16;
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_TRUE(part.info.uses_global_atomics);
+   free(part.binary);
+   ralloc_free(b.shader);
 }
 
 } // namespace

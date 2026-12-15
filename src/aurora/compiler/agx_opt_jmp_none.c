@@ -98,6 +98,11 @@ must_skip_empty_exec(const agx_context *ctx, const agx_instr *I)
        agx3_barrier_scope_is_rendezvous(I->imm))
       return true;
 
+   /* Device atomics (such as spinlock unlocks) must skip empty-exec arms so
+    * spinning subgroups do not fall through into locked critical sections. */
+   if (I->op == AGX_OPCODE_ATOMIC)
+      return true;
+
    /* imgwblk can write a tile even with no active lane, using coordinates
     * that the inactive subgroup did not compute. */
    if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE)

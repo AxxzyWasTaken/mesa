@@ -29,7 +29,6 @@
  * so helper and demoted lanes never spin on or mutate memory (returning 0).
  */
 
-#define AGX_GLOBAL_ATOMIC64_LOCKS 4096u
 
 static bool
 is_int_atomic_op(nir_atomic_op op)
@@ -163,11 +162,17 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
             } else if (rmw) {
                const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
                nir_def *rhs = intr->src[1].ssa;
-               nir_def *next =
-                  (aop == nir_atomic_op_xchg)
-                     ? rhs
-                     : nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
-                                      rhs);
+               nir_def *next;
+               if (aop == nir_atomic_op_xchg) {
+                  /* xchg has no data dependency from old_val to rhs, so retire
+                   * the 2x32-bit loads before issuing stores to the same VA. */
+                  emit_device_fence(b, NIR_MEMORY_ACQUIRE |
+                                       NIR_MEMORY_MAKE_VISIBLE);
+                  next = rhs;
+               } else {
+                  next = nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
+                                        rhs);
+               }
                store_value(b, next, addr, addr_hi, extra_access);
             }
          }

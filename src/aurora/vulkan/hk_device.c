@@ -1360,6 +1360,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        dev->vk.enabled_features.shaderSharedFloat64Atomics ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicAdd ||
        dev->vk.enabled_features.shaderSharedFloat64AtomicMinMax) {
+      static_assert(AIL_PAGESIZE >= AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t),
+                    "Atomic64 spinlock page must fit AGX_GLOBAL_ATOMIC64_LOCKS dwords");
       dev->shared_atomic64_locks =
          agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
                        "Atomic64 spinlocks");
