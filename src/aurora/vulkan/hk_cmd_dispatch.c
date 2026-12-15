@@ -1865,15 +1865,19 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
-      if (!hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context),
-                                      false, &ranges[range_count]))
-         return false;
-      range_count++;
-      if (!cs) {
+      const bool rq_compact =
+         s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
+      if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
+      if (!hk_gen1_upload_rq_uniforms_ex(cmd, context, ARRAY_SIZE(context),
+                                         false, !rq_compact,
+                                         &ranges[range_count]))
+         return false;
+      range_count++;
       cs->gen1_native_rq = true;
+      cs->gen1_native_rq_compact = rq_compact;
    }
    struct agx3_g17p_compute_program_desc desc;
    if (!hk_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
@@ -7473,7 +7477,14 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    cmd->state.cs.lazy_split_local = split_local;
    cmd->state.cs.lazy_in_threads = in_threads;
 
-   if (cs->g18_dispatch_sealed) {
+   const bool agx3b_rq_profile_mismatch =
+      selected->b.info.uses_ray_traversal &&
+      hk_cmd_buffer_device(cmd)->gen1_native_rq &&
+      cs->gen1_native_rq &&
+      cs->gen1_native_rq_compact !=
+         (selected->info.agx3b_gen1_rq_compact &&
+          hk_cmd_buffer_device(cmd)->gen1_rq_instances);
+   if (cs->g18_dispatch_sealed || agx3b_rq_profile_mismatch) {
       cs = hk_cmd_buffer_get_cs(cmd, true);
       if (!cs) {
          cmd->state.cs.lazy_unsplit_local[0] = 0;

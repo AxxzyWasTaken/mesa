@@ -77,6 +77,32 @@ agx3_rt_gen1_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)
    *length = 64 + s.size;
    return true;
 }
+bool
+agx3b_rt_gen1_compact_aabb_body_generate(uint8_t *out, size_t capacity, size_t *length)
+{
+   /* Compact Profile 1 shaders never call GenerateIntersection, so every AABB
+    * leaf is a clean miss: emit only the exact traversal-exit tail. */
+   static const uint8_t prefix[4] = {0x0e, 0, 0, 0};
+   struct stream s = {.ok = true};
+   const unsigned tail_start = AABB_COUNT - 7u;
+   for (unsigned j = tail_start; j < AABB_COUNT; ++j) {
+      const struct agx3_rt_gen1_native_op *op = &agx3_rt_gen1_aabb_ops[j];
+      uint8_t bytes[16], n;
+      if (op->target != UINT32_MAX ||
+          !agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op->name, op->ep,
+                             op->fields, op->nfields, NULL, 0, bytes, &n) ||
+          n != op->size)
+         return false;
+      append(&s, bytes, n, agx3_mnemonic_name(op->name), op->offset);
+   }
+   if (!s.ok || 64 + s.size > capacity) return false;
+   memset(out, 0, 64);
+   memcpy(out, prefix, sizeof(prefix));
+   for (unsigned i = 2; i < 32; ++i) out[2 * i] = 0x06;
+   memcpy(out + 64, s.bytes, s.size);
+   *length = 64 + s.size;
+   return true;
+}
 static const uint8_t aabb_constants[56] = {0xff,0xff,0xff,0xff,0x00,0x80,0x00,0x10,0x00,0x02,0x00,0x08,0x00,0x00,0xe0,0x01,0x00,0x00,0xc0,0x7f,0xe0,0x0f,0xff,0x0f,0x00,0x18,0x00,0x20,0x00,0x28,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x80,0xff,0xff,0x1f,0xfe};
 void
 agx3_rt_gen1_aabb_constants(const uint8_t **data, size_t *length)

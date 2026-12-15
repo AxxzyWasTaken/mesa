@@ -2757,6 +2757,7 @@ struct hk_cs {
     */
    bool uses_sampler_heap;
    bool gen1_native_rq;
+   bool gen1_native_rq_compact;
    bool gen1_native_fragment_rq;
    bool gen1_native_vertex_rq;
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
@@ -3948,7 +3949,14 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->sparse_sites += b->sparse_sites;
    a->lazy_twin_sites += b->lazy_twin_sites;
    a->uses_sampler_heap |= b->uses_sampler_heap;
-   a->gen1_native_rq |= b->gen1_native_rq;
+   if (b->gen1_native_rq) {
+      assert(!a->gen1_native_rq || a->gen1_native_rq_compact == b->gen1_native_rq_compact);
+      if (!a->gen1_native_rq)
+         a->gen1_native_rq_compact = b->gen1_native_rq_compact;
+      else
+         a->gen1_native_rq_compact &= b->gen1_native_rq_compact;
+      a->gen1_native_rq = true;
+   }
    a->m5_native_rq |= b->m5_native_rq;
    a->m5_max_workgroup_threads =
       MAX2(a->m5_max_workgroup_threads, b->m5_max_workgroup_threads);
@@ -7771,6 +7779,10 @@ bool hk_gen1_upload_fragment_query_state(struct hk_cmd_buffer *cmd, bool vertex_
 bool hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
                                 unsigned context_words, bool profile,
                                 struct agx3_ioto_uniform_range *range);
+bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
+                                   unsigned context_words, bool profile,
+                                   bool candidates,
+                                   struct agx3_ioto_uniform_range *range);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,
