@@ -2820,7 +2820,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = preamble_cs ? preamble_cs->only_linked : NULL;
-   if (!agx_chip_native_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G18G ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        !preamble_cs || !linked || !linked->b.bo || !linked->b.bo->va ||
        !linked->b.size || !linked->b.nr_gprs || !preamble_cs->b.info.agx3_staging_known ||
        preamble_cs->b.info.has_preamble ||
@@ -5305,14 +5305,14 @@ hk_fused_compute_shader_eligible_ranges(
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES],
    size_t *range_count)
 {
-   const bool is_g18 = dev && dev->dev.chip == AGX_CHIP_G18G;
-   if (!dev || !s || !p ||
-       (!agx_chip_native_or_m5(dev->dev.chip) && !is_g18))
+   if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return false;
+   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
    struct hk_linked_shader *linked = s->only_linked;
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
-      (is_m5 || is_g18) ? (1u << 16) : AGX3_G17P_MAX_COMPUTE_SPILL_B;
+      agx_chip_hal300_path(dev->dev.chip) ? (1u << 16)
+                                          : AGX3_G17P_MAX_COMPUTE_SPILL_B;
    if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B))
       return false;
    if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
@@ -5528,10 +5528,9 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       64u);
    if (dev && s && p && s->only_linked && hk_fused_compute_agx2(dev))
       return ALIGN_POT(hk_fused_compute_agx2_usc_size(s->only_linked), 64u);
-   const bool is_g18 = dev && dev->dev.chip == AGX_CHIP_G18G;
-   if (!dev || !s || !p ||
-       (!agx_chip_native_or_m5(dev->dev.chip) && !is_g18))
+   if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return fallback;
+   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
 
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;

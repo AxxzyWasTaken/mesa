@@ -4196,8 +4196,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G) has
     * an empty end-of-tile program only for single-layer, non-spilling colour
     * tiles (hk_build_m5_empty_bg_eot()), multisampled ones included. */
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cs != render->zls_first_cs || cmd->in_meta || render->color_read ||
        render->view_mask || render->layer_count > 1 ||
        (hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
@@ -4331,8 +4330,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    render->first_draw_seen = true;
    render->color_covered = 0;
    render->depth_covered = false;
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cmd->in_meta ||
        cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
@@ -8744,7 +8742,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * under queue->sync.stage_overlap when no explicit vertex dependency
     * exists. M5 and G18G schedule their render passes like native AGX3. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip) && chip != AGX_CHIP_G18G)
+   if (!agx_chip_agx3_path(chip))
       hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
    if (suspend_resumable && cs && cs->end == end_before &&
@@ -15520,9 +15518,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    if (check_vp_root) {
-      if (agx_chip_g17p_or_m5(dev->dev.chip) ||
-          (agx_chip_gen1_mesh(dev->dev.chip) &&
-           dev->vk.enabled_features.meshShader)) {
+      if (agx_chip_native_or_m5(dev->dev.chip) &&
+          dev->vk.enabled_features.meshShader) {
          const float height = dyn->vp.viewports[0].height;
          const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
          if (unlikely(memcmp(&desc->root.line_y_bias, &bias, sizeof(bias)) != 0))
@@ -18257,7 +18254,7 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G18G ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        cmd->in_meta || !cs || !gfx->root || !hw_vs || hw_vs != sw_vs ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        !linked_vs || !hw_vs->b.info.agx3_preamble_hoistable ||
@@ -18873,12 +18870,11 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Mesh lines read the bias from the root (hk_shader.c line_bias_root_B).
-    * G16G sets it only on devices that can draw meshes, so its other devices
-    * keep their root uploads. */
+    * Set it only on devices that can draw meshes, so ordinary graphics
+    * workloads keep their root uploads across viewport height changes. */
    if (IS_DIRTY(VP_VIEWPORTS) &&
-       (agx_chip_g17p_or_m5(dev->dev.chip) ||
-        (agx_chip_gen1_mesh(dev->dev.chip) &&
-         dev->vk.enabled_features.meshShader))) {
+       agx_chip_native_or_m5(dev->dev.chip) &&
+       dev->vk.enabled_features.meshShader) {
       const float height = dyn->vp.viewports[0].height;
       const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
       if (desc->root.line_y_bias != bias) {
