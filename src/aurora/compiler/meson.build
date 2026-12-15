@@ -1023,6 +1023,7 @@ if with_tests
          'test/test-frag-shading-rate.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
+         'test/test-lower-address-two-offsets.cpp',
          'test/test-select-shifted-half.cpp',
          'test/test-lane-function-shuffle.cpp',
          'test/test-m5-copy-schedule.cpp',
