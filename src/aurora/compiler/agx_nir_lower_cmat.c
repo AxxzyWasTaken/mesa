@@ -3106,8 +3106,9 @@ k_order_visible(nir_shader *nir)
    return false;
 }
 
-/* Whether the shader has an operation only 16x16 matrices take: a product
- * of A and B operands of different types, or a 2x2 reduction.
+/* Only integer products and 2x2 reductions require 16x16 pieces.
+ * For 8x8 products, lower_cmat widens FP8 inputs to FP16 and mixed
+ * FP16/BF16 inputs to FP32 before emitting matmad.
  */
 static bool
 needs_16x16_pieces(nir_shader *nir)
@@ -3124,8 +3125,7 @@ needs_16x16_pieces(nir_shader *nir)
             if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
                enum glsl_base_type a_type = matrix_desc(intr->src[1]).element_type;
                enum glsl_base_type b_type = matrix_desc(intr->src[2]).element_type;
-               if (a_type != b_type ||
-                   a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8 ||
+               if (a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8 ||
                    b_type == GLSL_TYPE_INT8 || b_type == GLSL_TYPE_UINT8)
                   return true;
             }
@@ -3143,8 +3143,8 @@ needs_16x16_pieces(nir_shader *nir)
  * and with 16x16 pieces such matrices stay whole beside larger ones.
  * A shader with a larger matrix that is a multiple of 8 but not of 16 (the
  * result of a reduction of an 8x8 matrix that changes its dimensions, say)
- * is split into 8x8 pieces instead, unless it has products of mixed types
- * or 2x2 reductions, which need 16x16 matrices.
+ * is split into 8x8 pieces instead, unless it has integer products or
+ * 2x2 reductions, which need 16x16 matrices.
  * *pairing is whether the pieces of A and B matrices whose K is a multiple of
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
@@ -3552,6 +3552,20 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    bool has_wg = false;
    nir_foreach_variable_in_shader(var, nir)
       has_wg |= wg_type_collect(var->type, &descs);
+
+   /* An unused private matrix can rule out a finer partition of the
+    * matrices actually loaded. Only revisit the shader variables when
+    * there are workgroup matrices among them and we removed something.
+    */
+   bool progress = false;
+   if (has_wg && nir_remove_dead_variables(nir, nir_var_shader_temp, NULL)) {
+      progress = true;
+      util_dynarray_clear(&descs);
+      has_wg = false;
+      nir_foreach_variable_in_shader(var, nir)
+         has_wg |= wg_type_collect(var->type, &descs);
+   }
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_function_temp_variable(var, impl)
          has_wg |= wg_type_collect(var->type, &descs);
@@ -3573,7 +3587,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    }
    if (!has_wg) {
       util_dynarray_fini(&descs);
-      return false;
+      return progress;
    }
 
    uint64_t wg_size = (uint64_t)nir->info.workgroup_size[0] *
@@ -3581,7 +3595,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                       nir->info.workgroup_size[2];
    if (wg_size < 32 || (wg_size % 32) != 0) {
       util_dynarray_fini(&descs);
-      return false;
+      return progress;
    }
    unsigned num_sg = (unsigned)(wg_size / 32);
 
@@ -3604,6 +3618,17 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
       }
    }
 
+   /* A is replicated across subgroup columns and B across rows. For
+    * shaders using only one operand, split its distributed dimension as
+    * far as the tile permits instead of duplicating a large live matrix.
+    * Keep the balanced grid for multiply-adds and accumulators.
+    */
+   bool only_a = true, only_b = true;
+   util_dynarray_foreach(&descs, struct glsl_cmat_description, d) {
+      only_a &= d->use == GLSL_CMAT_USE_A;
+      only_b &= d->use == GLSL_CMAT_USE_B;
+   }
+
    /* Choose (sg_m, sg_n) with sg_m * sg_n == num_sg: prefer 16x16 tiles,
     * falling back to 8x8 tiles when needed (e.g. 32x16@128 or 32x32@256).
     */
@@ -3612,7 +3637,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
       unsigned gran = pass == 0 ? 16 : 8;
       if (gran == 8 && has_2x2)
          continue;
-      unsigned best_diff = UINT32_MAX;
+      unsigned best_cost = UINT32_MAX;
       for (unsigned m = 1; m <= num_sg; ++m) {
          if (num_sg % m)
             continue;
@@ -3626,9 +3651,11 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
          }
          if (!ok)
             continue;
-         unsigned diff = m >= n ? m - n : n - m;
-         if (diff < best_diff || (diff == best_diff && m > best_sg_m)) {
-            best_diff = diff;
+         unsigned cost = m >= n ? m - n : n - m;
+         if (only_a || only_b)
+            cost = only_a ? n : m;
+         if (cost < best_cost || (cost == best_cost && m > best_sg_m)) {
+            best_cost = cost;
             best_sg_m = m;
             best_sg_n = n;
             tile_gran = gran;
@@ -3637,7 +3664,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    }
    util_dynarray_fini(&descs);
    if (!best_sg_m)
-      return false;
+      return progress;
 
    unsigned sg_m = best_sg_m, sg_n = best_sg_n;
    *sg_m_out = sg_m;
@@ -3696,7 +3723,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                           src_d.use != GLSL_CMAT_USE_ACCUMULATOR ||
                           tile_gran * src_d.cols * elem_bytes > AGX_CMAT_WG_SHARED_BYTES)) {
                         ralloc_free(mem_ctx);
-                        return false;
+                        return progress;
                      }
                      max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                   }
@@ -3726,7 +3753,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                          */
                         if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
                            ralloc_free(mem_ctx);
-                           return false;
+                           return progress;
                         }
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      } else if ((flags & NIR_CMAT_REDUCE_COLUMN) && sg_m > 1) {
@@ -3735,7 +3762,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                                             ? full : dst_d.cols * sg_m * elem_bytes;
                         if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
                            ralloc_free(mem_ctx);
-                           return false;
+                           return progress;
                         }
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      }
