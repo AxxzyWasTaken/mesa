@@ -7,7 +7,7 @@
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_formats.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -131,16 +131,16 @@ agx_g17p_compression_color_format_16b(enum pipe_format format)
 }
 
 /* Whether a chip enables compressed 2D Interchange
- * (DRM_FORMAT_MOD_APPLE_INTERCHANGE) via AGX_CAP_GEN9_INTERCHANGE, shared
+ * (DRM_FORMAT_MOD_APPLE_INTERCHANGE) via agx_chip_gen9_interchange(), shared
  * between Gallium and Borealis so they cannot drift apart (private Gen9 colour
  * compression is gated separately by agx_chip_gen9_color_compression(), and
- * Gen9 2D depth compression by AGX_CAP_GEN9_2D_COMPRESSION). Which modifiers
- * the display accepts comes from the display's own modifier list.
+ * Gen9 2D depth compression by agx_chip_gen9_depth_compression()). Which
+ * modifiers the display accepts comes from the display's own modifier list.
  */
 static inline bool
 agx_chip_supports_interchange(enum agx_chip chip)
 {
-   return agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
+   return agx_chip_gen9_interchange(chip);
 }
 
 /* The plain 32-bit 8-bit and 10-bit RGB/RGBA formats an Interchange image

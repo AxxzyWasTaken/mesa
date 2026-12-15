@@ -2077,25 +2077,40 @@ check_bind_cached(const char *cached_env, const char *uncached_env,
          {.flags = DRM_ASAHI_BIND_READ, .handle = 6, .addr = 0x200000,
           .range = 0x4000},
          {.flags = DRM_ASAHI_BIND_UNBIND, .addr = 0x300000, .range = 0x4000},
+         {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED,
+          .handle = 7, .addr = 0x400000, .range = 0x4000},
       };
       assert(agx_aurora_v2_ops.bo_bind(&dev, ops, ARRAY_SIZE(ops)) == 0);
-      assert(m.bind_calls == 1 && m.bind_count == 3);
+      assert(m.bind_calls == 1 && m.bind_count == 4);
       unsigned exec = AGX_BO_EXEC | AGX_BO_LOW_VA;
       unsigned shader = exec | AGX_BO_SHADER_HEAP;
-      bool code_default =
+      bool priv_default =
          !cached_env && !(uncached_env && !strcmp(uncached_env, "1"));
       assert(agx_aurora_cache_mapping(dev.aurora_v2, shader) ==
-             (expect_cached || code_default));
+             (expect_cached || priv_default));
+      assert(agx_aurora_cache_mapping(dev.aurora_v2, AGX_BO_GPU_CACHED) ==
+             (expect_cached || priv_default));
       assert(agx_aurora_cache_mapping(dev.aurora_v2, exec) == expect_cached);
       assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHAREABLE));
       assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHARED));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
+                                       AGX_BO_GPU_CACHED | AGX_BO_SHAREABLE));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
+                                       AGX_BO_GPU_CACHED | AGX_BO_SHARED));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
+                                       AGX_BO_GPU_CACHED | AGX_BO_HOST_PTR));
       const uint32_t cached = expect_cached ? DRM_AURORA_VM_PROT_CACHED : 0;
+      const uint32_t priv_cached =
+         (expect_cached || priv_default) ? DRM_AURORA_VM_PROT_CACHED : 0;
       assert(m.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
       assert(m.bind_ops[0].prot ==
              (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | cached));
       assert(m.bind_ops[1].prot == (DRM_AURORA_VM_PROT_READ | cached));
       assert(m.bind_ops[2].op == DRM_AURORA_VM_BIND_OP_UNMAP);
       assert(m.bind_ops[2].prot == 0);
+      assert(m.bind_ops[3].op == DRM_AURORA_VM_BIND_OP_MAP);
+      assert(m.bind_ops[3].prot ==
+             (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | priv_cached));
       teardown_device_and_queue(&dev);
       _exit(0);
    }
@@ -2180,6 +2195,67 @@ test_kick_no_query_access_flag(void)
    assert(m.last_kick_flags == 0);
 
    teardown_device_and_queue(&dev);
+}
+
+static void
+test_compute_placement(void)
+{
+   for (unsigned with = 0; with < 2; ++with) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.feat_compat = DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR |
+                           DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION |
+                           (with ? DRM_AURORA_FEAT_COMPUTE_PLACEMENT : 0);
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) ==
+             with);
+
+      /* Two producers followed by a consumer of the first only, then
+       * another consumer naming that same producer across a submit. */
+      struct cmd_stream cs = {0};
+      stream_compute(&cs, 0);
+      stream_compute(&cs, 1);
+      struct drm_asahi_cmd_compute_with_prior c = {
+         .legacy = {.cdm_ctrl_stream_base = 0x12000,
+                    .cdm_ctrl_stream_end = 0x12080,
+                    .flags = AGX_PLACEMENT_LIGHT},
+      };
+      size_t start = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, cs.buf + start, sizeof(hdr));
+      hdr.cdm_barrier = 1;
+      memcpy(cs.buf + start, &hdr, sizeof(hdr));
+      assert(submit_stream(&dev, &cs) == 0);
+      cs.size = 0;
+      c.prior_cdm = 1;
+      c.legacy.flags = AGX_PLACEMENT_HEAVY;
+      stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      assert(submit_stream(&dev, &cs) == 0);
+      const uint32_t cost[] = {
+         DRM_AURORA_COMPUTE_COST_AUTO, DRM_AURORA_COMPUTE_COST_AUTO,
+         DRM_AURORA_COMPUTE_COST_LIGHT, DRM_AURORA_COMPUTE_COST_HEAVY,
+      };
+      const uint64_t back[2][4] = {{0, 0, 1, 1}, {0, 0, 2, 3}};
+      uint32_t off = 0;
+      for (unsigned i = 0; i < 4; i++) {
+         struct drm_aurora_pkt_hdr ph;
+         struct drm_aurora_pkt_compute body;
+         memcpy(&ph, buf + off, sizeof(ph));
+         memcpy(&body, buf + off + sizeof(ph), sizeof(body));
+         assert(ph.type == DRM_AURORA_PKT_COMPUTE);
+         assert(body.prior_compute == back[with][i]);
+         assert(body.compute_flags == (with ? cost[i] : 0));
+         off += ph.size_bytes;
+      }
+      teardown_device_and_queue(&dev);
+   }
 }
 
 static void
@@ -2977,6 +3053,40 @@ test_mrt_and_zls_disjoint_render_prior(void)
    }
 }
 
+static void
+test_zls_depth_only_feature(void)
+{
+   static_assert(DRM_AURORA_FEAT_ZLS_DEPTH_ONLY == (1ULL << 21),
+                 "DRM_AURORA_FEAT_ZLS_DEPTH_ONLY uses bit 21 (above #6053 bits 17..19 and #6315 bit 20)");
+
+   const uint64_t cases[3] = {
+      DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS,
+      DRM_AURORA_FEAT_COMPUTE_PLACEMENT,
+      DRM_AURORA_FEAT_ZLS_DEPTH_ONLY,
+   };
+   const bool expect[3] = { false, false, true };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 16;
+      m.info.gpu_variant = 'G';
+      m.info.hal_generation = 200;
+      m.info.feat_compat = cases[i];
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ==
+             expect[i]);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -3019,8 +3129,10 @@ main(void)
    test_mrt_and_zls_disjoint_render_prior();
    test_cross_submit_exact_priors();
    test_kick_no_query_access_flag();
+   test_compute_placement();
    test_exact_compute_prior();
    test_progress_timeline_and_large_ring();
+   test_zls_depth_only_feature();
    printf("ok\n");
    return 0;
 }

@@ -255,6 +255,74 @@ check_vs_prolog_mask(struct hk_device *dev)
          check_vs_prolog_binary(dev, key.prolog);
       }
    }
+
+   /* Non-robust Vulkan vertex inputs populate binding/offset metadata for raw
+    * VBO coalescing only when the binding base is guaranteed 4-byte aligned. */
+   {
+      struct vk_vertex_input_state vi3 = {
+         .bindings_valid = 1,
+         .attributes_valid = 0x7,
+         .bindings[0] = {.stride = 20, .divisor = 1},
+         .attributes[0] = {.binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+         .attributes[1] = {.binding = 0, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 12},
+         .attributes[2] = {.binding = 0, .format = VK_FORMAT_R16G16_UINT, .offset = 16},
+      };
+      const uint16_t s20[MESA_VK_MAX_VERTEX_BINDINGS] = {20};
+      struct hk_shader vs3 = vs;
+      vs3.info.vs.use_prolog = true;
+      vs3.info.vs.attribs_read = 0x7;
+
+      struct hk_fast_link_key_vs key;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_binding);
+         CHECK(key.prolog.attribs[slot].binding == 0);
+         CHECK(key.prolog.attribs[slot].has_offset);
+      }
+      CHECK(key.prolog.attribs[0].offset == 0);
+      CHECK(key.prolog.attribs[1].offset == 12);
+      CHECK(key.prolog.attribs[2].offset == 16);
+
+      /* Robust vertex inputs must disable coalescing. */
+      dev->vk.enabled_features.robustBufferAccess = true;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      dev->vk.enabled_features.robustBufferAccess = false;
+      for (unsigned slot = 0; slot < 3; ++slot)
+         CHECK(!key.prolog.attribs[slot].has_offset);
+
+      /* legacyVertexAttributes must disable coalescing even on 32-bit bindings. */
+      dev->vk.enabled_features.legacyVertexAttributes = true;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      dev->vk.enabled_features.legacyVertexAttributes = false;
+      for (unsigned slot = 0; slot < 3; ++slot)
+         CHECK(!key.prolog.attribs[slot].has_offset);
+
+      /* 16-bit-only binding cannot assume 4-byte base alignment under Vulkan spec. */
+      struct vk_vertex_input_state vi16 = {
+         .bindings_valid = 1,
+         .attributes_valid = 0x3,
+         .bindings[0] = {.stride = 8, .divisor = 1},
+         .attributes[0] = {.binding = 0, .format = VK_FORMAT_R16G16_SFLOAT, .offset = 0},
+         .attributes[1] = {.binding = 0, .format = VK_FORMAT_R16G16_SFLOAT, .offset = 4},
+      };
+      const uint16_t s8[MESA_VK_MAX_VERTEX_BINDINGS] = {8};
+      vs3.info.vs.attribs_read = 0x3;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32,
+         false, &vi16, s8, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      CHECK(!key.prolog.attribs[0].has_offset);
+      CHECK(!key.prolog.attribs[1].has_offset);
+   }
 }
 
 /* A fixed raster sample count has a different key field on HAL300. Dynamic

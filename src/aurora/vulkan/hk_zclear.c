@@ -8,7 +8,7 @@
 #include <string.h>
 
 #include "c11/threads.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "util/os_misc.h"
 #include "util/set.h"
 #include "util/u_atomic.h"
@@ -56,7 +56,7 @@ hk_zclear_enabled_env(void)
 bool
 hk_zclear_device_enabled(const struct hk_device *dev)
 {
-   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZCLEAR_DEPTH_LOAD) &&
+   return agx_chip_zclear_depth_load(dev->dev.chip) &&
           hk_zclear_enabled_env();
 }
 
@@ -411,7 +411,7 @@ hk_zclear_resolve_mode(struct hk_device *dev,
                        struct vk_command_buffer *const *cmds, unsigned count,
                        bool enabled)
 {
-   if (!agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZCLEAR_DEPTH_LOAD))
+   if (!agx_chip_zclear_depth_load(dev->dev.chip))
       return;
 
    /* A sparse binding can map the same memory at another address. */

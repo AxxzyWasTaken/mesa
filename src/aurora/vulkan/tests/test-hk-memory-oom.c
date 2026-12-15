@@ -7,6 +7,7 @@
 #include "hk_cmd_pool.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
@@ -1371,6 +1372,132 @@ main(void)
 
    munmap(shared_a, host_sz);
    munmap(priv_a, host_sz * 2);
+
+   /* Verify pure DEVICE_LOCAL GPU-cached allocation flags, BO-cache
+    * isolation, ZERO_INITIALIZE fresh-BO allocation, and CPU-map refusal on
+    * drm/aurora. */
+   {
+      struct agx_aurora_v2_state v2 = { .private_cached = true };
+      dev->dev.aurora_v2 = &v2;
+      pdev->dev.aurora_v2 = &v2;
+      const uint8_t saved_count = pdev->mem_type_count;
+      const VkMemoryType saved_types[3] = {
+         pdev->mem_types[0], pdev->mem_types[1], pdev->mem_types[2],
+      };
+      pdev->mem_types[0] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = 0,
+      };
+      pdev->mem_types[1] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+         .heapIndex = 0,
+      };
+      pdev->mem_type_count = 2;
+      fake_available = 64 * 1024 * MIB;
+      passing = 32;
+
+      VkDeviceMemory priv_mem = VK_NULL_HANDLE;
+      VkDeviceMemory vis_mem = VK_NULL_HANDLE;
+      VkDeviceMemory exp_mem = VK_NULL_HANDLE;
+      VkDeviceMemory wsi_mem = VK_NULL_HANDLE;
+      VkDeviceMemory zero_mem = VK_NULL_HANDLE;
+
+      assert(alloc_type(dev, MIB, 0, &priv_mem) == VK_SUCCESS);
+      struct hk_device_memory *priv = hk_device_memory_from_handle(priv_mem);
+      assert((priv->bo->flags & AGX_BO_GPU_CACHED) != 0);
+      assert(hk_device_memory_copy_map(priv) == NULL);
+
+      void *mapped = (void *)0x1;
+      VkMemoryMapInfoKHR map_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+         .memory = priv_mem,
+         .size = VK_WHOLE_SIZE,
+      };
+      assert(hk_MapMemory2KHR(hk_device_to_handle(dev), &map_info, &mapped) ==
+             VK_ERROR_MEMORY_MAP_FAILED);
+      assert(mapped == NULL);
+
+      /* Free into cache: HOST_VISIBLE must not reuse GPU-cached BO;
+       * ZERO_INITIALIZE must allocate a fresh BO without CPU memset. */
+      struct agx_bo *priv_bo = priv->bo;
+      hk_FreeMemory(hk_device_to_handle(dev), priv_mem, &allocator);
+
+      const unsigned calls_before_vis = bo_calls;
+      assert(alloc_type(dev, MIB, 1, &vis_mem) == VK_SUCCESS);
+      assert(bo_calls == calls_before_vis + 1);
+      assert((hk_device_memory_from_handle(vis_mem)->bo->flags &
+              AGX_BO_GPU_CACHED) == 0);
+      hk_FreeMemory(hk_device_to_handle(dev), vis_mem, &allocator);
+
+      const unsigned calls_before_zero = bo_calls;
+      const VkMemoryAllocateFlagsInfo zero_flags = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .flags = VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT,
+      };
+      const VkMemoryAllocateInfo zero_ai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &zero_flags,
+         .allocationSize = MIB,
+         .memoryTypeIndex = 0,
+      };
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &zero_ai,
+                               &allocator, &zero_mem) == VK_SUCCESS);
+      assert(bo_calls == calls_before_zero + 1);
+      assert(hk_device_memory_from_handle(zero_mem)->bo != priv_bo);
+      assert((hk_device_memory_from_handle(zero_mem)->bo->flags &
+              AGX_BO_GPU_CACHED) != 0);
+      hk_FreeMemory(hk_device_to_handle(dev), zero_mem, &allocator);
+
+      /* Ordinary pure DEVICE_LOCAL allocation reuses from GPU-cached bucket. */
+      const unsigned calls_before_reuse = bo_calls;
+      assert(alloc_type(dev, MIB, 0, &priv_mem) == VK_SUCCESS);
+      assert(bo_calls == calls_before_reuse);
+      assert((hk_device_memory_from_handle(priv_mem)->bo->flags &
+              AGX_BO_GPU_CACHED) != 0);
+      hk_FreeMemory(hk_device_to_handle(dev), priv_mem, &allocator);
+
+      /* Exportable and WSI allocations on type 0 must NOT set AGX_BO_GPU_CACHED. */
+      const VkExportMemoryAllocateInfo exp_info = {
+         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      const VkMemoryAllocateInfo exp_ai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &exp_info,
+         .allocationSize = MIB,
+         .memoryTypeIndex = 0,
+      };
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &exp_ai,
+                               &allocator, &exp_mem) == VK_SUCCESS);
+      assert((hk_device_memory_from_handle(exp_mem)->bo->flags &
+              AGX_BO_GPU_CACHED) == 0);
+      hk_FreeMemory(hk_device_to_handle(dev), exp_mem, &allocator);
+
+      const struct wsi_memory_allocate_info wsi_info = {
+         .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA,
+      };
+      const VkMemoryAllocateInfo wsi_ai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &wsi_info,
+         .allocationSize = MIB,
+         .memoryTypeIndex = 0,
+      };
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &wsi_ai,
+                               &allocator, &wsi_mem) == VK_SUCCESS);
+      assert((hk_device_memory_from_handle(wsi_mem)->bo->flags &
+              AGX_BO_GPU_CACHED) == 0);
+      hk_FreeMemory(hk_device_to_handle(dev), wsi_mem, &allocator);
+
+      agx_bo_cache_evict_all(&dev->dev);
+      dev->dev.aurora_v2 = NULL;
+      pdev->dev.aurora_v2 = NULL;
+      pdev->mem_types[0] = saved_types[0];
+      pdev->mem_types[1] = saved_types[1];
+      pdev->mem_types[2] = saved_types[2];
+      pdev->mem_type_count = saved_count;
+   }
 
    test_budget_admission(dev);
 

@@ -677,7 +677,7 @@ agx3_cdm_sstt_flush_invalidate_pack(
       return false;
 
    memset(packed, 0, AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE);
-   if (!agx_chip_g17p_or_m5(chip))
+   if (!agx_chip_sparse_unmapped_alias_measured(chip))
       return false;
 
    agx3_cmdstream_store_le32(packed, UINT32_C(0x60024102));
@@ -689,7 +689,7 @@ agx3_cdm_sstt_flush_invalidate_validate(enum agx_chip chip,
                                         const void *packed,
                                         size_t available)
 {
-   return agx_chip_g17p_or_m5(chip) && packed &&
+   return agx_chip_sparse_unmapped_alias_measured(chip) && packed &&
           available >= AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE &&
           agx3_cmdstream_load_le32((const uint8_t *)packed) ==
              UINT32_C(0x60024102);

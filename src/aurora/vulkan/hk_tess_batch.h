@@ -66,7 +66,7 @@ static inline bool
 hk_tess_batchable(enum agx_chip chip, struct agx_draw draw, bool geometry,
                   bool counters)
 {
-   return (agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip)) &&
+   return agx_chip_native_or_m5(chip) &&
           !agx_is_indirect(draw.b) && !draw.restart && !geometry && !counters;
 }
 
@@ -131,7 +131,7 @@ static inline bool
 hk_gs_batchable(enum agx_chip chip, bool xfb, bool counters,
                 bool ray_traversal)
 {
-   return (agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip)) &&
+   return agx_chip_native_or_m5(chip) &&
           !xfb && !counters && !ray_traversal;
 }
 

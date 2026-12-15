@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_copy_core.h"
 #include "agx_test.h"
 
@@ -162,7 +163,9 @@ count_swaps(agx_context *ctx)
 
 } // namespace
 
-TEST(RAUniformPhi, HalfPhiFromUniformStaysLow)
+/* G17P's 16-bit uniform copy reaches the upper file via copy.ep1 (10 B),
+ * so a 16-bit uniform phi may allocate above half 128 without spilling. */
+TEST(RAUniformPhi, HalfPhiFromUniformMayUseTheUpperFile)
 {
    void *mem = ralloc_context(NULL);
    agx_shader_key key;
@@ -173,8 +176,29 @@ TEST(RAUniformPhi, HalfPhiFromUniformStaysLow)
 
    const int dest = highest_uniform_move(ctx, AGX_SIZE_16);
    ASSERT_GE(dest, 0) << "the phi's edge copy";
-   EXPECT_LT(dest, (int)AGX3_COPY_REG16_DEST_HALVES);
+   EXPECT_GE(dest, (int)AGX3_COPY_REG16_DEST_HALVES);
    ralloc_free(mem);
+}
+
+/* G18G keeps its seven-bit uniform copy destination bound at both widths. */
+TEST(RAUniformPhi, G18GUniformPhiStaysLow)
+{
+   for (enum agx_size size : {AGX_SIZE_16, AGX_SIZE_32}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key;
+      agx_context *ctx = diamond(mem, &key, size, 60);
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+
+      const int dest = highest_uniform_move(ctx, size);
+      ASSERT_GE(dest, 0) << "the phi's edge copy";
+      EXPECT_LT(dest, (int)AGX3_COPY_REG16_DEST_HALVES);
+      ralloc_free(mem);
+   }
 }
 
 /* G17P's 32-bit uniform copy names every register, so such a phi keeps the
@@ -502,5 +526,117 @@ TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
       }
    }
    EXPECT_EQ(samples, 1u);
+   ralloc_free(mem);
+}
+
+/* End-to-end AGX3B RA + agx_lower_pseudo + agx3_pack_binary under > 128 live
+ * halves: 32-bit/16-bit uniform MOVs (including high uniform bank >= 256) and
+ * 16-bit/32-bit register copies allocate into high halves (>= 128) without
+ * spilling and pack cleanly as native copy.ep1 (10 B) instructions. */
+TEST(RAUniformPhi, Agx3bHighPressureCopiesAllocateAbove128AndPack)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* Keep 65 32-bit values live across the moves/copies (130 + r0 > 128 halves)
+    * so all subsequent destinations must allocate in the upper bank (>= 128). */
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index live[65];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+
+   agx_index u32_mov = agx_mov(b, agx_uniform(300, AGX_SIZE_32));
+   agx_index u16_mov = agx_mov(b, agx_uniform(305, AGX_SIZE_16));
+   agx_index r16_copy = agx_mov(b, u16_mov);
+   agx_index r32_copy = agx_mov(b, u32_mov);
+
+   /* Keep every live value and copy destination alive past the copies so RA
+    * cannot coalesce away the register copies or reuse low halves. */
+   agx_unit_test(b, u32_mov);
+   agx_unit_test(b, u16_mov);
+   agx_unit_test(b, r16_copy);
+   agx_unit_test(b, r32_copy);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_GE(b->shader->max_reg, AGX3_COPY_REG16_DEST_HALVES);
+   EXPECT_LT(b->shader->max_reg, (unsigned)AGX3B_NUM_REGS);
+
+   unsigned spills = 0;
+   unsigned high_u32_movs = 0, high_u16_movs = 0;
+   unsigned high_r16_movs = 0, high_r32_movs = 0;
+   agx_foreach_instr_global_safe(b->shader, I) {
+      if (I->op == AGX_OPCODE_STACK_LOAD || I->op == AGX_OPCODE_STACK_STORE)
+         spills++;
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].type == AGX_INDEX_REGISTER &&
+          I->dest[0].value >= AGX3_COPY_REG16_DEST_HALVES) {
+         if (I->src[0].type == AGX_INDEX_UNIFORM &&
+             I->dest[0].size == AGX_SIZE_32)
+            high_u32_movs++;
+         else if (I->src[0].type == AGX_INDEX_UNIFORM &&
+                  I->dest[0].size == AGX_SIZE_16)
+            high_u16_movs++;
+         else if (I->src[0].type == AGX_INDEX_REGISTER &&
+                  I->dest[0].size == AGX_SIZE_16)
+            high_r16_movs++;
+         else if (I->src[0].type == AGX_INDEX_REGISTER &&
+                  I->dest[0].size == AGX_SIZE_32)
+            high_r32_movs++;
+      }
+      if (I->op == AGX_OPCODE_UNIT_TEST)
+         agx_remove_instruction(I);
+   }
+   EXPECT_EQ(spills, 0u);
+   EXPECT_GE(high_u32_movs, 1u);
+   EXPECT_GE(high_u16_movs, 1u);
+   EXPECT_GE(high_r16_movs, 1u);
+   EXPECT_GE(high_r32_movs, 1u);
+
+   agx_lower_pseudo(b->shader);
+
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+      << "AGX3B high-pressure copy pack failed: " << agx3_last_pack_refusal();
+   ASSERT_GT(bin.size, 0u);
+
+   /* Verify the packed instruction stream decodes cleanly and contains our
+    * 10-byte copy.ep1 instructions with dest >= 128. */
+   const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+   unsigned off = 0;
+   unsigned decoded_ep1_high_copies = 0;
+   uint64_t fields[AGX3_MAX_FIELDS];
+   while (off < bin.size) {
+      int32_t form = -1;
+      unsigned ins_len = 0;
+      for (unsigned try_len = 2; try_len <= 12 && off + try_len <= bin.size;
+           try_len += 2) {
+         form = agx3_decode(&agx3b_table, code + off, try_len, AGX3_MN_NONE,
+                            fields);
+         if (form >= 0) {
+            ins_len = try_len;
+            break;
+         }
+      }
+      ASSERT_GE(form, 0) << "failed to decode instruction at offset " << off;
+      if (agx3b_table.forms[form].mnemonic == AGX3_MN_copy &&
+          agx3b_table.forms[form].ep == 1 && fields[9] == 2 &&
+          fields[2] >= AGX3_COPY_REG16_DEST_HALVES) {
+         EXPECT_EQ(ins_len, 10u);
+         decoded_ep1_high_copies++;
+      }
+      off += ins_len;
+   }
+   EXPECT_GE(decoded_ep1_high_copies, 4u);
    ralloc_free(mem);
 }

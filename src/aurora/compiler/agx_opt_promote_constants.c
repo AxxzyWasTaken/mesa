@@ -120,6 +120,15 @@ agx3b_avoids_half_float_uniform_in_loop(const agx_context *ctx,
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_FMUL:
    case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
       return true;
    default:
       return false;
@@ -491,6 +500,16 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
        * stages constant vertex outputs and scalar texture publications with
        * zero GPRs and zero uniform slots. */
       return false;
+   }
+
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       agx3b_is_unary_float_op(I->op)) {
+      if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS)
+         return false;
+      agx_instr candidate = *I;
+      agx_index src0 = agx_replace_index(I->src[0], agx_uniform(uniform, size));
+      candidate.src = &src0;
+      return agx3b_uniform_unary_float_instruction(ctx, &candidate, false, NULL);
    }
 
    if (agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s, uniform, size))
