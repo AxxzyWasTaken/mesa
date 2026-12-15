@@ -314,7 +314,8 @@ test_zclear_depth_load(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZCLEAR_DEPTH_LOAD) ==
-                    (c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C),
                  c);
    }
 }

@@ -2298,7 +2298,7 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * that holds one value (struct hk_zclear_state). AGX_CAP_ZCLEAR_DEPTH_LOAD
     * relies on this hook running on every slow draw; enabling the capability
     * on a chip that does not enter hk_m5_note_render_resources_slow() (such
-    * as G18G or native AGX3) requires wiring the same invalidation there. */
+    * as G18G) requires wiring the same invalidation there. */
    if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled || mesh ||
                 gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                 gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -2458,6 +2458,12 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
+      if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
+                   gfx->shaders[MESA_SHADER_MESH] ||
+                   gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+                   gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+                   gfx->shaders[MESA_SHADER_GEOMETRY]))
+         hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
       return;
    }
    if (dev->dev.chip == AGX_CHIP_G18G) {
