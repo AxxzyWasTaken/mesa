@@ -276,35 +276,267 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(transfer_formats); ++i)
       transfer(screen, pipe, transfer_formats[i]);
 
-   /* Beyond the 2D single-level shape, and below 16x16 pixels, nothing is
-    * compressed. */
-   struct pipe_resource templ = {
-      .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
-      .width0 = SIZE, .height0 = SIZE, .depth0 = 1, .array_size = 2,
-      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+   /* 16-byte RGBA32 formats compress at 1x on 2D (single-level and mipmapped)
+    * and stay plain at 2x/4x and on 2D arrays / 3D. */
+   static const enum pipe_format formats_16b[] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_SINT,
    };
-   struct pipe_resource *res = screen->resource_create(screen, &templ);
-   CHECK(res && !compressed(res));
-   pipe_resource_reference(&res, NULL);
-   templ.target = PIPE_TEXTURE_2D;
-   templ.array_size = 1;
-   templ.last_level = 2;
-   res = screen->resource_create(screen, &templ);
-   CHECK(res && !compressed(res));
-   pipe_resource_reference(&res, NULL);
-   templ.last_level = 0;
-   templ.width0 = templ.height0 = 8;
-   res = screen->resource_create(screen, &templ);
-   CHECK(res && !compressed(res));
-   pipe_resource_reference(&res, NULL);
-   templ.format = PIPE_FORMAT_Z32_FLOAT;
-   templ.bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW;
-   templ.target = PIPE_TEXTURE_2D_ARRAY;
-   templ.array_size = 2;
-   templ.width0 = templ.height0 = SIZE;
-   res = screen->resource_create(screen, &templ);
-   CHECK(res && !compressed(res));
-   pipe_resource_reference(&res, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(formats_16b); ++i) {
+      struct pipe_resource templ16 = {
+         .target = PIPE_TEXTURE_2D, .format = formats_16b[i],
+         .width0 = SIZE, .height0 = SIZE, .depth0 = 1, .array_size = 1,
+         .last_level = 2,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *r16 = screen->resource_create(screen, &templ16);
+      CHECK(r16 && compressed(r16));
+      if (formats_16b[i] == PIPE_FORMAT_R32G32B32A32_FLOAT) {
+         struct pipe_resource *z32 =
+            create(screen, PIPE_FORMAT_Z32_FLOAT, 1, PIPE_BIND_DEPTH_STENCIL);
+         render(screen, pipe, r16, z32);
+         pipe_resource_reference(&z32, NULL);
+      }
+      pipe_resource_reference(&r16, NULL);
+
+      templ16.last_level = 0;
+      templ16.nr_samples = templ16.nr_storage_samples = 4;
+      r16 = screen->resource_create(screen, &templ16);
+      CHECK(r16 && !compressed(r16));
+      pipe_resource_reference(&r16, NULL);
+
+      templ16.nr_samples = templ16.nr_storage_samples = 1;
+      templ16.target = PIPE_TEXTURE_2D_ARRAY;
+      templ16.array_size = 2;
+      r16 = screen->resource_create(screen, &templ16);
+      CHECK(r16 && !compressed(r16));
+      pipe_resource_reference(&r16, NULL);
+   }
+
+   /* Expanded Gen10 MSAA color formats (matching agx_pbe_agx3_2d_multisample_pack). */
+   static const enum pipe_format msaa_extra[] = {
+      PIPE_FORMAT_R8G8B8A8_SNORM,
+      PIPE_FORMAT_R10G10B10A2_UNORM,
+      PIPE_FORMAT_B10G10R10A2_UNORM,
+      PIPE_FORMAT_R16G16_FLOAT,
+      PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_UNORM,
+      PIPE_FORMAT_R16G16B16A16_SNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(msaa_extra); ++i) {
+      struct pipe_resource *ms =
+         create(screen, msaa_extra[i], 4, PIPE_BIND_RENDER_TARGET);
+      struct pipe_resource *z32 =
+         create(screen, PIPE_FORMAT_Z32_FLOAT, 4, PIPE_BIND_DEPTH_STENCIL);
+      CHECK(compressed(ms));
+      render(screen, pipe, ms, z32);
+      pipe_resource_reference(&ms, NULL);
+      pipe_resource_reference(&z32, NULL);
+   }
+
+   /* Mipmapped 2D, 2D arrays (single-level and mipmapped), cubemaps (staying
+    * compressed when bound as a cube sampler view), and single-level 3D volumes
+    * compress on Gen10 (AGX3C) and pass render + transfer submission checks. */
+   {
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = SIZE, .height0 = SIZE, .depth0 = 1, .array_size = 1,
+         .last_level = 3,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *mip2d = screen->resource_create(screen, &templ);
+      CHECK(mip2d && compressed(mip2d));
+      struct pipe_framebuffer_state fb = {
+         .width = SIZE / 2, .height = SIZE / 2, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = mip2d, .format = mip2d->format, .level = 1},
+      };
+      pipe->set_framebuffer_state(pipe, &fb);
+      const union pipe_color_union c = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0x1, 0, NULL, &c, 0.0, 0);
+      flush_and_wait(screen, pipe);
+      struct pipe_framebuffer_state none = {0};
+      pipe->set_framebuffer_state(pipe, &none);
+      CHECK(compressed(mip2d));
+      pipe_resource_reference(&mip2d, NULL);
+
+      /* Mipmapped 2D filtered-mipmap formats stay plain on Gen10 (AGX3C) so
+       * agx_generate_mipmap_sampled() keeps its single-batch compute path. */
+      struct pipe_resource mip_r11_templ = templ;
+      mip_r11_templ.format = PIPE_FORMAT_R11G11B10_FLOAT;
+      struct pipe_resource *mip_r11 =
+         screen->resource_create(screen, &mip_r11_templ);
+      CHECK(mip_r11 && !compressed(mip_r11));
+      pipe_resource_reference(&mip_r11, NULL);
+
+      templ.target = PIPE_TEXTURE_2D_ARRAY;
+      templ.array_size = 4;
+      templ.last_level = 2;
+      struct pipe_resource *arr = screen->resource_create(screen, &templ);
+      CHECK(arr && compressed(arr));
+      fb = (struct pipe_framebuffer_state){
+         .width = SIZE / 2, .height = SIZE / 2, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = arr, .format = arr->format, .level = 1,
+                      .first_layer = 2, .last_layer = 2},
+      };
+      pipe->set_framebuffer_state(pipe, &fb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0x1, 0, NULL, &c, 0.0, 0);
+      flush_and_wait(screen, pipe);
+      pipe->set_framebuffer_state(pipe, &none);
+      struct pipe_box abox;
+      u_box_2d(0, 0, SIZE, SIZE, &abox);
+      abox.z = 1;
+      struct pipe_transfer *xfer = NULL;
+      void *amap = pipe->texture_map(pipe, arr, 0, PIPE_MAP_WRITE, &abox, &xfer);
+      CHECK(amap);
+      memset(amap, 0x7f, xfer->stride * SIZE);
+      pipe->texture_unmap(pipe, xfer);
+      flush_and_wait(screen, pipe);
+      CHECK(compressed(arr));
+      pipe_resource_reference(&arr, NULL);
+
+      templ.target = PIPE_TEXTURE_CUBE;
+      templ.array_size = 6;
+      templ.last_level = 2;
+      struct pipe_resource *cube = screen->resource_create(screen, &templ);
+      CHECK(cube && compressed(cube));
+      fb = (struct pipe_framebuffer_state){
+         .width = SIZE, .height = SIZE, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = cube, .format = cube->format,
+                      .first_layer = 3, .last_layer = 3},
+      };
+      pipe->set_framebuffer_state(pipe, &fb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0x1, 0, NULL, &c, 0.0, 0);
+      flush_and_wait(screen, pipe);
+      pipe->set_framebuffer_state(pipe, &none);
+      struct pipe_sampler_view sv_tmpl = {
+         .format = cube->format,
+         .target = PIPE_TEXTURE_CUBE,
+         .swizzle_r = PIPE_SWIZZLE_X, .swizzle_g = PIPE_SWIZZLE_Y,
+         .swizzle_b = PIPE_SWIZZLE_Z, .swizzle_a = PIPE_SWIZZLE_W,
+         .u.tex = {.first_level = 0, .last_level = 2,
+                   .first_layer = 0, .last_layer = 5},
+      };
+      struct pipe_sampler_view *sv =
+         pipe->create_sampler_view(pipe, cube, &sv_tmpl);
+      CHECK(sv);
+      pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &sv);
+      /* Gen10 samples compressed cubemaps natively without decompressing. */
+      CHECK(compressed(cube));
+      pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&sv, NULL);
+      pipe_resource_reference(&cube, NULL);
+
+      templ.target = PIPE_TEXTURE_3D;
+      templ.array_size = 1;
+      templ.depth0 = 4;
+      templ.last_level = 0;
+      struct pipe_resource *vol = screen->resource_create(screen, &templ);
+      CHECK(vol && compressed(vol));
+      fb = (struct pipe_framebuffer_state){
+         .width = SIZE, .height = SIZE, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = vol, .format = vol->format,
+                      .first_layer = 1, .last_layer = 1},
+      };
+      pipe->set_framebuffer_state(pipe, &fb);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0x1, 0, NULL, &c, 0.0, 0);
+      flush_and_wait(screen, pipe);
+      pipe->set_framebuffer_state(pipe, &none);
+      CHECK(compressed(vol));
+      pipe_resource_reference(&vol, NULL);
+
+      /* Mipmapped 3D and R11G11B10_FLOAT 3D stay plain. */
+      templ.last_level = 1;
+      struct pipe_resource *vol_mip = screen->resource_create(screen, &templ);
+      CHECK(vol_mip && !compressed(vol_mip));
+      pipe_resource_reference(&vol_mip, NULL);
+
+      templ.last_level = 0;
+      templ.format = PIPE_FORMAT_R11G11B10_FLOAT;
+      struct pipe_resource *vol_r11 = screen->resource_create(screen, &templ);
+      CHECK(vol_r11 && !compressed(vol_r11));
+      pipe_resource_reference(&vol_r11, NULL);
+   }
+
+   /* Depth arrays, depth cubemaps, and S8 stencil (standalone and separated
+    * from Z32_FLOAT_S8X24_UINT) compress at 1x on Gen10 (AGX3C); 2x/4x stencil compresses
+    * only when the kernel reports both MSAA depth and stencil compression. */
+   {
+      const bool msaa_stencil_zls =
+         msaa_zls &&
+         (dev->params.features & DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION);
+
+      struct pipe_resource dtempl = {
+         .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_Z32_FLOAT,
+         .width0 = SIZE, .height0 = SIZE, .depth0 = 1, .array_size = 4,
+         .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *darr = screen->resource_create(screen, &dtempl);
+      CHECK(darr && compressed(darr));
+      pipe_resource_reference(&darr, NULL);
+
+      dtempl.target = PIPE_TEXTURE_CUBE;
+      dtempl.array_size = 6;
+      struct pipe_resource *dcube = screen->resource_create(screen, &dtempl);
+      CHECK(dcube && compressed(dcube));
+      pipe_resource_reference(&dcube, NULL);
+
+      dtempl.target = PIPE_TEXTURE_2D;
+      dtempl.array_size = 1;
+      dtempl.format = PIPE_FORMAT_S8_UINT;
+      struct pipe_resource *s8 = screen->resource_create(screen, &dtempl);
+      CHECK(s8 && compressed(s8));
+      struct pipe_box sbox;
+      u_box_2d(0, 0, SIZE, SIZE, &sbox);
+      struct pipe_transfer *sxfer = NULL;
+      void *smap = pipe->texture_map(pipe, s8, 0, PIPE_MAP_WRITE, &sbox, &sxfer);
+      CHECK(smap);
+      memset(smap, 0x5a, sxfer->stride * SIZE);
+      pipe->texture_unmap(pipe, sxfer);
+      flush_and_wait(screen, pipe);
+      CHECK(compressed(s8));
+      pipe_resource_reference(&s8, NULL);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(sample_counts); ++i) {
+         const unsigned samples = sample_counts[i];
+         struct pipe_resource *zs =
+            create(screen, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, samples,
+                   PIPE_BIND_DEPTH_STENCIL);
+         struct agx_resource *azs = agx_resource(zs);
+         CHECK(azs->separate_stencil != NULL);
+         CHECK(compressed(zs) == (samples == 1 || msaa_zls));
+         CHECK(azs->separate_stencil->layout.compressed ==
+               (samples == 1 || msaa_stencil_zls));
+         struct pipe_resource *col =
+            create(screen, PIPE_FORMAT_R8G8B8A8_UNORM, samples,
+                   PIPE_BIND_RENDER_TARGET);
+         render(screen, pipe, col, zs);
+         pipe_resource_reference(&col, NULL);
+         pipe_resource_reference(&zs, NULL);
+      }
+
+      /* Mipmapped depth and sub-16px targets stay plain. */
+      dtempl.format = PIPE_FORMAT_Z32_FLOAT;
+      dtempl.last_level = 1;
+      struct pipe_resource *dmip = screen->resource_create(screen, &dtempl);
+      CHECK(dmip && !compressed(dmip));
+      pipe_resource_reference(&dmip, NULL);
+
+      dtempl.last_level = 0;
+      dtempl.width0 = dtempl.height0 = 8;
+      struct pipe_resource *dtiny = screen->resource_create(screen, &dtempl);
+      CHECK(dtiny && !compressed(dtiny));
+      pipe_resource_reference(&dtiny, NULL);
+
+      struct pipe_resource tiny_color = {
+         .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 8, .height0 = 8, .depth0 = 1, .array_size = 1,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *ctiny = screen->resource_create(screen, &tiny_color);
+      CHECK(ctiny && !compressed(ctiny));
+      pipe_resource_reference(&ctiny, NULL);
+   }
 
    pipe->bind_vs_state(pipe, NULL);
    pipe->bind_fs_state(pipe, NULL);
