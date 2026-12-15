@@ -1734,6 +1734,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t min_lod_free_stages;
    uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
+   uint32_t lod_bias_free_stages;
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
@@ -1931,6 +1932,11 @@ struct hk_graphics_state {
    /* Stages bound to an M5 shader compiled without sparse-buffer guards
     * that has a guarded twin to switch to once a sparse buffer exists. */
    uint32_t sparse_bda_free_stages;
+
+   /* Stages bound to a Gen4-sampler shader compiled without software LOD-bias
+    * lowering that has a biased twin to switch to once a non-zero mipLodBias
+    * sampler exists. */
+   uint32_t lod_bias_free_stages;
 
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
@@ -4933,9 +4939,11 @@ struct hk_cmd_buffer {
    struct util_dynarray lazy_twin_bos;
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
+   bool lazy_twin_needs_lod_bias;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
+   uint32_t lazy_twin_patched_lod_bias;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
 
@@ -5070,6 +5078,7 @@ struct hk_lazy_twin_site {
 
    bool needs_border;
    bool needs_minmax;
+   bool needs_lod_bias;
    uint32_t min_lod_unemulated_mask;
 
    uint64_t root_gpu;

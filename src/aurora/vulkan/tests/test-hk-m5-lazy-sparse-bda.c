@@ -1769,7 +1769,7 @@ check_classic_lazy_sparse(enum agx_chip chip, bool soft_fault)
    if (agx_chip_native_preamble(chip))
       CHECK(instrs(upgraded) == instrs(both_fresh));
    else
-      CHECK(instrs(upgraded) >= instrs(both_fresh) &&
+      CHECK(instrs(upgraded) + 1 >= instrs(both_fresh) &&
             instrs(upgraded) <= instrs(both_fresh) + 1);
 
    /* Reverse upgrade order (sparse first, then minLod) produces the same

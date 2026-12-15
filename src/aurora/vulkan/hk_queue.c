@@ -8694,7 +8694,9 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
    if (as && as != queue && !vk_queue_is_emulated(&as->vk))
       return false;
 
-   if (dev->dev.chip == AGX_CHIP_G16G)
+   if (agx_chip_native_agx3(dev->dev.chip) &&
+       agx_chip_submission_model(dev->dev.chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL))
       return hk_pack_atomics_choice(true, opt, queue->sib.count);
 
    /* Check the chip default / option and cheap in-memory queue/kick guards
@@ -16050,7 +16052,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
                 p_atomic_read(&pdev->minmax_emulation) ||
-                p_atomic_read(&pdev->min_lod_emulation_mask))) {
+                p_atomic_read(&pdev->min_lod_emulation_mask) ||
+                p_atomic_read(&pdev->lod_bias_emulation))) {
       VkResult twin_res = hk_submit_patch_lazy_twin_sites(
          dev, submit->command_buffers, submit->command_buffer_count,
          force_full_lazy_twins);

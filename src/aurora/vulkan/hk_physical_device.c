@@ -2397,6 +2397,55 @@ hk_minmax_emulation_remember(struct hk_physical_device *pdev)
 #endif
 }
 
+/* Like border emulation above: a Gen4-sampler program that creates its first
+ * non-zero mipLodBias sampler after compiling pipelines switches to biased
+ * twins and recalls the flag on the next run so pipelines compile biased
+ * immediately. */
+static bool
+hk_lod_bias_emulation_key(struct hk_physical_device *pdev, cache_key key)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!pdev->vk.disk_cache)
+      return false;
+   static const char tag[] = "hk lod bias emulation";
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   return true;
+#else
+   return false;
+#endif
+}
+
+void
+hk_lod_bias_emulation_recall(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   size_t size;
+   if (!hk_lod_bias_emulation_key(pdev, key))
+      return;
+   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+   if (seen)
+      p_atomic_set(&pdev->lod_bias_emulation, 1);
+   free(seen);
+#endif
+}
+
+void
+hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   cache_key key;
+   if (hk_lod_bias_emulation_key(pdev, key))
+      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+#endif
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2434,6 +2483,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
       hk_min_lod_emulation_recall(pdev);
       hk_sparse_bda_residency_recall(pdev);
       hk_minmax_emulation_recall(pdev);
+      hk_lod_bias_emulation_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;

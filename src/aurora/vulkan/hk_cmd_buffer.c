@@ -720,6 +720,8 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
       cmd->lazy_twin_needs_minmax = true;
+   if (dst->needs_lod_bias)
+      cmd->lazy_twin_needs_lod_bias = true;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
    if (dst->cs &&
        (dst->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
@@ -740,9 +742,11 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->lazy_twin_bos);
    cmd->lazy_twin_needs_border = false;
    cmd->lazy_twin_needs_minmax = false;
+   cmd->lazy_twin_needs_lod_bias = false;
    cmd->lazy_twin_min_lod_mask = 0;
    p_atomic_set(&cmd->lazy_twin_patched_border, 0);
    p_atomic_set(&cmd->lazy_twin_patched_minmax, 0);
+   p_atomic_set(&cmd->lazy_twin_patched_lod_bias, 0);
    p_atomic_set(&cmd->lazy_twin_patched_min_lod_mask, 0);
 }
 
@@ -751,6 +755,7 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
                                     const struct hk_cmd_buffer *cmd,
                                     bool force_full, bool *need_border_out,
                                     bool *need_minmax_out,
+                                    bool *need_lod_bias_out,
                                     uint32_t *target_min_lod_out)
 {
    if (!cmd->lazy_twin_sites.size)
@@ -767,6 +772,11 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
    const bool need_minmax =
       cmd->lazy_twin_needs_minmax && minmax_active &&
       !p_atomic_read(&cmd->lazy_twin_patched_minmax);
+   const bool lod_bias_active =
+      force_full || p_atomic_read(&pdev->lod_bias_emulation) != 0;
+   const bool need_lod_bias =
+      cmd->lazy_twin_needs_lod_bias && lod_bias_active &&
+      !p_atomic_read(&cmd->lazy_twin_patched_lod_bias);
    const uint32_t target_min_lod =
       (force_full ? cmd->lazy_twin_min_lod_mask
                   : (hk_physical_device_min_lod_mask(pdev) &
@@ -778,9 +788,11 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
       *need_border_out = need_border;
    if (need_minmax_out)
       *need_minmax_out = need_minmax;
+   if (need_lod_bias_out)
+      *need_lod_bias_out = need_lod_bias;
    if (target_min_lod_out)
       *target_min_lod_out = target_min_lod;
-   return need_border || need_minmax || need_min_lod;
+   return need_border || need_minmax || need_lod_bias || need_min_lod;
 }
 
 static void
@@ -803,16 +815,18 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL, NULL,
-                                            NULL))
+                                            NULL, NULL))
       return VK_SUCCESS;
 
    simple_mtx_lock(&dev->lazy_twin_patch_lock);
 
    bool need_border = false;
    bool need_minmax = false;
+   bool need_lod_bias = false;
    uint32_t target_min_lod = 0;
    if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, &need_border,
-                                            &need_minmax, &target_min_lod)) {
+                                            &need_minmax, &need_lod_bias,
+                                            &target_min_lod)) {
       simple_mtx_unlock(&dev->lazy_twin_patch_lock);
       return VK_SUCCESS;
    }
@@ -821,6 +835,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       p_atomic_read(&cmd->lazy_twin_patched_border);
    const uint32_t prev_patched_minmax =
       p_atomic_read(&cmd->lazy_twin_patched_minmax);
+   const uint32_t prev_patched_lod_bias =
+      p_atomic_read(&cmd->lazy_twin_patched_lod_bias);
    const uint32_t prev_patched_min_lod =
       p_atomic_read(&cmd->lazy_twin_patched_min_lod_mask);
    const bool border_active =
@@ -829,6 +845,9 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    const bool minmax_active =
       force_full ||
       p_atomic_read(&hk_device_physical(dev)->minmax_emulation) != 0;
+   const bool lod_bias_active =
+      force_full ||
+      p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation) != 0;
 
    const unsigned site_count =
       util_dynarray_num_elements(&cmd->lazy_twin_sites,
@@ -854,11 +873,14 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          site->needs_border && border_active && !prev_patched_border;
       const bool site_need_minmax =
          site->needs_minmax && minmax_active && !prev_patched_minmax;
+      const bool site_need_lod_bias =
+         site->needs_lod_bias && lod_bias_active && !prev_patched_lod_bias;
       const uint32_t site_target_min_lod =
          target_min_lod & site->min_lod_unemulated_mask;
       const bool site_need_min_lod =
          (site_target_min_lod & ~prev_patched_min_lod) != 0;
-      if (!site_need_border && !site_need_minmax && !site_need_min_lod)
+      if (!site_need_border && !site_need_minmax && !site_need_lod_bias &&
+          !site_need_min_lod)
          continue;
 
       simple_mtx_lock(&site->ref->lock);
@@ -963,6 +985,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          __atomic_store_n(&cmd->lazy_twin_patched_border, 1u, __ATOMIC_RELEASE);
       if (need_minmax || (cmd->lazy_twin_needs_minmax && minmax_active))
          __atomic_store_n(&cmd->lazy_twin_patched_minmax, 1u, __ATOMIC_RELEASE);
+      if (need_lod_bias || (cmd->lazy_twin_needs_lod_bias && lod_bias_active))
+         __atomic_store_n(&cmd->lazy_twin_patched_lod_bias, 1u, __ATOMIC_RELEASE);
       if (target_min_lod) {
          __atomic_store_n(&cmd->lazy_twin_patched_min_lod_mask,
                           prev_patched_min_lod | target_min_lod,
@@ -983,7 +1007,7 @@ hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
       if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL,
-                                               NULL, NULL))
+                                               NULL, NULL, NULL))
          continue;
       VkResult res = hk_cmd_buffer_patch_lazy_twin_sites(cmd, force_full);
       if (res != VK_SUCCESS)
@@ -8419,11 +8443,13 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
             : NULL;
       const bool vs_late_lazy =
          vs_api && vs_api->late_desc_lazy_twin &&
-         (vs_api->border_source || vs_api->minmax_source || vs_api->min_lod_source);
+         (vs_api->border_source || vs_api->minmax_source ||
+          vs_api->min_lod_source || vs_api->lod_bias_source);
       const struct hk_api_shader *fs_api = hk_bound_fs_obj(gfx);
       const bool fs_late_lazy =
          !cmd->in_meta && fs_api && fs_api->late_desc_lazy_twin &&
-         (fs_api->border_source || fs_api->minmax_source || fs_api->min_lod_source);
+         (fs_api->border_source || fs_api->minmax_source ||
+          fs_api->min_lod_source || fs_api->lod_bias_source);
       need_root_upload = !fast->root_growth_ok || other_non_sets ||
                          vs_needs_root || fs_needs_root ||
                          ((vs_late_lazy || fs_late_lazy) && hk_root_dirty(desc));
@@ -8617,7 +8643,8 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
       !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH] &&
       vs_api && vs_api->late_desc_lazy_twin &&
-      (vs_api->border_source || vs_api->minmax_source || vs_api->min_lod_source);
+      (vs_api->border_source || vs_api->minmax_source ||
+       vs_api->min_lod_source || vs_api->lod_bias_source);
    if (vs_late_lazy &&
        (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_VB_BASE |
                        HK_ROOT_DIRTY_VB_CLAMP)))

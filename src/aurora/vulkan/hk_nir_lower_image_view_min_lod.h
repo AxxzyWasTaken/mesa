@@ -50,4 +50,9 @@ bool hk_nir_lower_image_view_min_lod_post_desc_masked(
 bool hk_nir_lower_image_view_min_lod_post_desc(nir_shader *nir,
                                                unsigned descriptor_generation);
 
+bool hk_nir_tex_needs_lod_bias(const nir_tex_instr *tex);
+bool hk_nir_has_lod_bias_ops(const nir_shader *nir);
+bool hk_nir_lower_lod_bias_post_desc(nir_shader *nir,
+                                     unsigned descriptor_generation);
+
 #endif
