@@ -14518,6 +14518,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_ubo = pre->sync.vtx_ubo;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
+            dst->sync.indirect_vdm_pre_gfx = pre->sync.indirect_vdm_pre_gfx;
             dst->sync.pre_gfx_no_img_sync = pre->sync.pre_gfx_no_img_sync;
             dst->sync.xfer_img_bloom = pre->sync.xfer_img_bloom;
             const uint16_t pre_carry = hk_sync_stream_carry(&dst->sync,

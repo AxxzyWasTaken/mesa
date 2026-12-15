@@ -1986,12 +1986,14 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           !last->cdm_barrier_split &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
+          !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
+          !last->rt_stack_replay && !cs->rt_stack_replay &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==
               hk_cs_has_only_host_qcopies(cs)) &&
           (!dev->host_qreset_enabled ||
            hk_cs_is_pure_ts_qreset(last) == hk_cs_is_pure_ts_qreset(cs)) &&
-          !last->timestamp.end.handle &&
+          !last->timestamp.end.handle && !last->timestamp.end.event &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&
           !(last->sync.heap_slot && cs->sync.heap_slot &&
@@ -2008,6 +2010,35 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
                                          cs->compute_attachments.count,
                                          att_limit)) &&
           !hk_sync_merge_delays(cmd, last, cs)) {
+
+         /* When `cs` (e.g. a pre-graphics indirect-VDM build stream) depends
+          * on `last` (e.g. a compute culling stream), fusing them removes the
+          * inter-stream kernel CDM barrier. Ensure an in-stream strong CDM
+          * visibility barrier separates `last` and `cs` so writes in `last`
+          * are visible to reads in `cs` across all agx3b/agx3c/agx3d chips
+          * (agx3d launches already end in an inline flags=5 strong flush). */
+         const bool dep_on_last =
+            cs->sync.dep[HK_SYNC_CDM].cut == last ||
+            cs->sync.dep_ta[HK_SYNC_CDM].cut == last;
+         if (!g18 && dep_on_last && last->stats.cmds > 0 &&
+             cs->stats.cmds > 0) {
+            const bool alias_scope = hk_cmd_alias_scope(cmd);
+            if (hk_cdm_visibility_flush_needed(dev, last, alias_scope)) {
+               const size_t barrier_len =
+                  agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2
+                     ? AGX_CDM_BARRIER_LENGTH
+                     : AGX3_CDM_BARRIER_SIZE;
+               if ((size_t)((uint8_t *)last->end - (uint8_t *)last->current) <=
+                   AGX_CDM_BARRIER_LENGTH)
+                  hk_ensure_cs_has_space(cmd, last, barrier_len);
+               if (!vk_command_buffer_has_error(&cmd->vk)) {
+                  hk_cdm_visibility_flush(dev, last, alias_scope);
+                  if (!alias_scope)
+                     hk_cdm_note_alias_site(cmd, last);
+               }
+            }
+         }
 
          hk_sync_merge(cmd, last, cs);
          if (!hk_cs_merge_cdm(last, cs))

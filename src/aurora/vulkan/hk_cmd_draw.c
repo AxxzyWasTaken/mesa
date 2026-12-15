@@ -26979,6 +26979,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       hk_frame_anatomy_note_m5_fragment(cs);
    }
 
+   const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+   cmd->state.indirect_vdm_recording = true;
    if (coalesce) {
       libagx_build_indirect_vdm_coalesce(
          cmd, agx_1d(coalesce_wgs * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),
@@ -26988,6 +26990,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          cmd, agx_1d((max_draw_count + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
          AGX_BARRIER_ALL | AGX_PREGFX, desc_gpu);
    }
+   cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (republishes) {
       /* The GPU-built sub-stream ends on the last draw's vertex program rather
        * than draw 0's; clear host draw-ID/loader caches so a subsequent draw
