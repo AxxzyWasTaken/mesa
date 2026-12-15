@@ -3678,11 +3678,24 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                         unsigned full = dst_d.rows * sg_n * tile_gran * elem_bytes;
                         unsigned bytes = full <= AGX_CMAT_WG_SHARED_BYTES
                                             ? full : dst_d.rows * sg_n * elem_bytes;
+                        /* The compact layout fits at the advertised workgroup
+                         * size (256 * 8 subgroups * 4 bytes). Reductions are
+                         * not done in strips, so refuse a larger one rather
+                         * than run past the bounded scratch.
+                         */
+                        if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           ralloc_free(mem_ctx);
+                           return false;
+                        }
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      } else if ((flags & NIR_CMAT_REDUCE_COLUMN) && sg_m > 1) {
                         unsigned full = dst_d.cols * sg_m * tile_gran * elem_bytes;
                         unsigned bytes = full <= AGX_CMAT_WG_SHARED_BYTES
                                             ? full : dst_d.cols * sg_m * elem_bytes;
+                        if (bytes > AGX_CMAT_WG_SHARED_BYTES) {
+                           ralloc_free(mem_ctx);
+                           return false;
+                        }
                         max_scratch_bytes = MAX2(max_scratch_bytes, bytes);
                      }
                   }
