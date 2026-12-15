@@ -6485,6 +6485,70 @@ TEST(NativeForms, Gen1MeshClipCullPointSizeFollowHardwareUVSOrder)
    }
 }
 
+TEST(NativeForms, Gen1MeshPointSizeKeepsFixedWordWithDynamicSelectors)
+{
+   /* With two user slots and no linked fragment shader, user words take the
+    * draw's UVS indices, but the draw links none for point size: it must be
+    * exported at its fixed word, not through load_uvs_index_agx. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "gen1 mesh point size");
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 1;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_POINTS;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_PSIZ |
+      VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1) | VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 1),
+                                    nir_imm_int(&b, 1), nir_imm_int(&b, 0));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_per_vertex_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, zero,
+      .write_mask = 15, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_float(&b, 1), zero, zero,
+      .write_mask = 1, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_PSIZ, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_vec4(&b, 1, 2, 3, 4), zero, zero,
+      .write_mask = 15, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_vec2(&b, 5, 6), zero, zero,
+      .write_mask = 3, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+   nir_store_per_primitive_output(&b, zero, zero, zero, .write_mask = 1,
+      .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                       .num_slots = 1});
+   struct agx_m5_mesh_varyings v;
+   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v));
+   ASSERT_TRUE(v.dynamic);
+   const unsigned psiz = v.first[VARYING_SLOT_PSIZ];
+   EXPECT_EQ(psiz, 10u);
+   ASSERT_TRUE(agx_nir_lower_gen1_mesh(b.shader, &v));
+   nir_validate_shader(b.shader, "gen1 mesh point size");
+   unsigned index_loads = 0, psiz_fixed = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(in, block) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+         if (i->intrinsic == nir_intrinsic_load_uvs_index_agx) {
+            index_loads++;
+            EXPECT_NE(nir_intrinsic_io_semantics(i).location,
+                      VARYING_SLOT_PSIZ);
+         }
+         if (i->intrinsic == nir_intrinsic_store_mesh_uvb_agx &&
+             !nir_intrinsic_flags(i) && nir_src_is_const(i->src[0]) &&
+             (nir_src_comp_as_uint(i->src[0], 0) & 0xffff) == psiz)
+            psiz_fixed++;
+      }
+   }
+   EXPECT_EQ(index_loads, 2u);
+   EXPECT_EQ(psiz_fixed, 1u);
+   ralloc_free(b.shader);
+}
+
 TEST(NativeForms, Gen1MeshLayerExportsFromThreadgroupMemory)
 {
    /* A per-primitive layer (hk's multiview lowering writes one) reaches the

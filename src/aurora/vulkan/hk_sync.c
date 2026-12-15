@@ -2989,7 +2989,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Render-start USC cache invalidate elision on chips advertising
-    * AGX_CAP_VDM_USC_INVAL_ELIDE (G16G, G17P, G17G, G17S, G17C):
+    * AGX_CAP_VDM_USC_INVAL_ELIDE (G15G, G16G, G17P, G17G, G17S, G17C):
     *
     * When an earlier plain-graphics clean render in this same command buffer
     * already ran a render-start USC cache invalidate (st->usc_inval_vdm), no
@@ -3060,9 +3060,10 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev &&
          (dev->dev.params.features &
           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-         (dev->dev.chip == AGX_CHIP_G17P   ? hk_g17p_vdm_usc_elide_enabled()
-          : dev->dev.chip == AGX_CHIP_G16G ? hk_g16g_vdm_usc_elide_enabled()
-                                           : dev->load_hazard_frag);
+         (dev->dev.chip == AGX_CHIP_G17P        ? hk_g17p_vdm_usc_elide_enabled()
+          : dev->dev.chip == AGX_CHIP_G16G      ? hk_g16g_vdm_usc_elide_enabled()
+          : agx_chip_native_agx3(dev->dev.chip) ? true
+                                                : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
          agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&

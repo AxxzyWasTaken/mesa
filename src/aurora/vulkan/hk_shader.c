@@ -20404,12 +20404,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             if (varyings.components[slot] && slot != VARYING_SLOT_PSIZ)
                varyings.first[slot] = linked.slots[slot];
          }
-         if (varyings.components[VARYING_SLOT_PSIZ])
-            varyings.first[VARYING_SLOT_PSIZ] = shader->info.uvs.group_offs[UVS_PSIZ];
          if (varyings.lv)
             varyings.lv_first = shader->info.uvs.group_offs[UVS_LAYER_VIEWPORT];
          varyings.dynamic = false;
       }
+      /* Point size is a fixed word of the hardware vertex, linked or not
+       * (agx_nir_lower_uvs()). */
+      if (layout_ok && varyings.components[VARYING_SLOT_PSIZ])
+         varyings.first[VARYING_SLOT_PSIZ] = shader->info.uvs.group_offs[UVS_PSIZ];
       layout_ok &= varyings.size == shader->info.uvs.size;
       layout_ok &= !varyings.clip_distance_count ||
          varyings.clip_distance_first == shader->info.uvs.group_offs[UVS_CLIP_DIST];

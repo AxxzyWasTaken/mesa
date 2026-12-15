@@ -427,6 +427,8 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(!pass.zclear.start_from_value);
 
    /* Enabled on all native AGX3 and M5 chips; AGX2 and G18G stay disabled. */
+   f.dev.dev.chip = AGX_CHIP_G15G;
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G15S;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G16G;

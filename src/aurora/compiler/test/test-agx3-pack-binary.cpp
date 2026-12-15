@@ -23577,6 +23577,106 @@ TEST_F(AGX3PackBinary, Agx3bFloat2PositionProtocolUnchangedWithBatching)
    EXPECT_EQ(found, 1u);
 }
 
+/* A float2-position vertex shader whose single attribute load diverges from the
+ * witnessed AGX3B protocol (for example stride 16 / shift 2 -> total shift 4,
+ * stride 4 / shift 0 -> total shift 2, non-zero destination or index register,
+ * signed index, or an index not produced on r0 by GET_SR(VERTEX_ID)) must not
+ * enter g17p_position_protocol and fail its descriptor assertion; it must fall
+ * back cleanly to the general AGX3B vertex path. */
+TEST_F(AGX3PackBinary, Agx3bFloat2PositionShapeGuardRejectsNonWitnessedLoads)
+{
+   struct Case {
+      const char *name;
+      unsigned sr_reg;
+      unsigned dest_reg;
+      unsigned idx_reg;
+      unsigned shift;
+      bool idx_abs;
+      bool clobber_r0_before_load;
+      unsigned expected_shift;
+      unsigned expected_wait;
+   };
+   const Case cases[] = {
+      {"stride16_shift2", 0, 0, 0, 2, true, false, 4, 1},
+      {"stride4_shift0", 0, 0, 0, 0, true, false, 2, 1},
+      {"nonzero_dest_r2", 0, 2, 0, 1, true, false, 3, 1},
+      {"nonzero_idx_r2", 2, 0, 2, 1, true, false, 3, 1},
+      {"signed_idx", 0, 0, 0, 1, false, false, 3, 1},
+      {"wait_retired_before_load", 0, 0, 0, 1, true, true, 3, 0},
+   };
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G17P};
+
+   for (enum agx_chip chip : chips) {
+      for (const Case &c : cases) {
+         SCOPED_TRACE(c.name);
+         key.dev.chip = chip;
+
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+         b->shader->stage = MESA_SHADER_VERTEX;
+         b->shader->nir = rzalloc(b->shader, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_VERTEX;
+
+         agx_index sr_dst = agx_register(c.sr_reg, AGX_SIZE_32);
+         agx_get_sr_to(b, sr_dst, AGX_SR_VERTEX_ID);
+         if (c.clobber_r0_before_load)
+            agx_mov_imm_to(b, agx_register(0, AGX_SIZE_32), 0);
+
+         agx_index pos = agx_register(c.dest_reg, AGX_SIZE_32);
+         pos.channels_m1 = 1;
+         agx_index idx = agx_register(c.idx_reg, AGX_SIZE_32);
+         idx.abs = c.idx_abs;
+         idx.discard = true;
+         agx_device_load_to(b, pos, agx_uniform(0, AGX_SIZE_64), idx,
+                            AGX_FORMAT_I32, 0x3, c.shift, false);
+
+         agx_index x = agx_register(c.dest_reg, AGX_SIZE_32);
+         x.discard = true;
+         agx_st_vary(b, agx_immediate(0), x);
+         agx_index y = agx_register(c.dest_reg + 2, AGX_SIZE_32);
+         y.discard = true;
+         agx_st_vary(b, agx_immediate(1), y);
+
+         if (c.clobber_r0_before_load) {
+            agx_mov_imm_to(b, agx_register(4, AGX_SIZE_32), 0x3f800000);
+            agx_st_vary(b, agx_immediate(2), agx_register(4, AGX_SIZE_32));
+            agx_st_vary(b, agx_immediate(3), agx_register(4, AGX_SIZE_32));
+         } else {
+            agx_mov_imm_to(b, agx_register(0, AGX_SIZE_32), 0);
+            agx_st_vary(b, agx_immediate(2), agx_register(0, AGX_SIZE_32));
+            agx_mov_imm_to(b, agx_register(0, AGX_SIZE_32), 0x3f800000);
+            agx_st_vary(b, agx_immediate(3), agx_register(0, AGX_SIZE_32));
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << c.name << ": " << agx3_last_pack_refusal();
+
+         unsigned found = 0;
+         size_t off = 0;
+         while (off < code.size()) {
+            const char *display = NULL;
+            int len = agx3b_instr_length(code.data() + off, code.size() - off,
+                                         &display);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {};
+            if (agx3_decode(&agx3b_table, code.data() + off, (unsigned)len,
+                            AGX3_MN_lddev, f) >= 0) {
+               found++;
+               EXPECT_EQ(f[2], c.dest_reg);
+               EXPECT_EQ(f[16], c.idx_reg);
+               EXPECT_EQ(f[28], c.idx_abs ? 0u : 1u);
+               EXPECT_EQ(f[75], c.expected_shift);
+               EXPECT_EQ(f[12], 6u);
+               EXPECT_EQ(f[60], c.expected_wait);
+               EXPECT_EQ(f[79], 2u);
+            }
+            off += (unsigned)len;
+         }
+         EXPECT_EQ(found, 1u);
+      }
+   }
+}
+
 /* Four-load descriptor diamond feeding ICMPSEL (pinned unjoined on slots
  * 3/2/3/1) preceded by live class-1 joined batches on slots 1..6 must retire
  * the prior joined batches on slots 3, 2, and 1 cleanly and emit the grounded
