@@ -10383,6 +10383,287 @@ TEST_F(AGX3PackBinary, NegatedFloatRelationsMaterializeUnsupportedSigns)
    }
 }
 
+TEST_F(AGX3PackBinary, AGX3BFloatCompareKeepsNativeAbs)
+{
+   auto count_abs_bitops = [](agx_context *ctx) {
+      unsigned bitops = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if ((I->op == AGX_OPCODE_MOV_IMM && I->imm == UINT32_C(0x7fffffff)) ||
+             I->op == AGX_OPCODE_BITOP)
+            ++bitops;
+      }
+      return bitops;
+   };
+
+   auto has_native_abs_bytes = [](const std::vector<uint8_t> &bin,
+                                  enum agx_fcond cond, agx_instr *cmp) {
+      enum agx3_cf_fcond apple = AGX3_CF_FCOND_EQ;
+      switch (cond) {
+      case AGX_FCOND_EQ:
+         apple = AGX3_CF_FCOND_EQ;
+         break;
+      case AGX_FCOND_LT:
+         apple = AGX3_CF_FCOND_LT;
+         break;
+      case AGX_FCOND_GT:
+         apple = AGX3_CF_FCOND_GT;
+         break;
+      default:
+         return false;
+      }
+      const uint16_t regs[2] = {static_cast<uint16_t>(cmp->src[0].value), static_cast<uint16_t>(cmp->src[1].value)};
+      const bool abs[2] = {cmp->src[0].abs, cmp->src[1].abs};
+      const struct agx3_cf_source_hints hints[2] = {
+         {cmp->src[0].cache, cmp->src[0].discard},
+         {cmp->src[1].cache, cmp->src[1].discard},
+      };
+      uint8_t bytes[AGX3_CF_MAX_LENGTH];
+      uint8_t len = 0;
+      if (!agx3_cf_fcmp_reg_abs(AGX_ISA_ENCODING_AGX3B, apple, false, 0, regs,
+                                abs, hints, 0, bytes, &len))
+         return false;
+      return std::search(bin.begin(), bin.end(), bytes, bytes + len) !=
+             bin.end();
+   };
+
+   /* Register/register ordered EQ/LT/GT with abs[0], abs[1], and both. */
+   for (enum agx_fcond cond : {AGX_FCOND_EQ, AGX_FCOND_LT, AGX_FCOND_GT}) {
+      for (unsigned abs_mask : {1u, 2u, 3u}) {
+         for (bool invert : {false, true}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            b->shader->nir = rzalloc(mem_ctx, nir_shader);
+            b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+            agx_index a = agx_mov_imm(b, 32, 0xbf800000);
+            agx_index c = agx_mov_imm(b, 32, 0x40000000);
+            a.abs = abs_mask & 1;
+            c.abs = abs_mask & 2;
+            agx_instr *cmp = agx_if_fcmp(b, a, c, 1, cond, invert, NULL);
+            agx_stop(b);
+
+            EXPECT_FALSE(agx_lower_agx3_cf_constants(b->shader));
+            EXPECT_EQ(bool(cmp->src[0].abs), bool(abs_mask & 1));
+            EXPECT_EQ(bool(cmp->src[1].abs), bool(abs_mask & 2));
+            EXPECT_EQ(count_abs_bitops(b->shader), 0u);
+
+            agx_ra(b->shader);
+            agx_lower_pseudo(b->shader);
+            agx_opt_register_cache(b->shader);
+            const auto bin = pack(b);
+            EXPECT_FALSE(bin.empty());
+            EXPECT_TRUE(has_native_abs_bytes(bin, cond, cmp));
+         }
+      }
+   }
+
+   /* Nonzero minifloat partner (both operand orders): materialize 1.0 into a
+    * register and keep .abs native on the compare (zero 0x7fffffff bitops). */
+   for (enum agx_fcond cond : {AGX_FCOND_EQ, AGX_FCOND_LT, AGX_FCOND_GT}) {
+      for (bool imm_first : {false, true}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index a = agx_mov_imm(b, 32, 0xc0000000);
+         a.abs = true;
+         agx_index imm = agx_immediate_f(1.0f);
+         agx_instr *cmp = imm_first
+            ? agx_if_fcmp(b, imm, a, 1, cond, false, NULL)
+            : agx_if_fcmp(b, a, imm, 1, cond, false, NULL);
+         agx_stop(b);
+
+         EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+         EXPECT_EQ(cmp->src[0].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(cmp->src[1].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(bool(cmp->src[0].abs), !imm_first);
+         EXPECT_EQ(bool(cmp->src[1].abs), imm_first);
+         EXPECT_EQ(count_abs_bitops(b->shader), 0u);
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         const auto bin = pack(b);
+         EXPECT_FALSE(bin.empty());
+         EXPECT_TRUE(has_native_abs_bytes(bin, cond, cmp));
+      }
+   }
+
+   /* Uniform comparand with .abs: uniform lowering copies u0 into a GPR while
+    * preserving .abs, and packing emits agx3_cf_fcmp_reg_abs cleanly. */
+   for (bool abs_on_uniform : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index a = agx_mov_imm(b, 32, 0xc0000000);
+      agx_index u = agx_uniform(0, AGX_SIZE_32);
+      if (abs_on_uniform)
+         u.abs = true;
+      else
+         a.abs = true;
+      agx_instr *cmp = agx_if_fcmp(b, a, u, 1, AGX_FCOND_LT, false, NULL);
+      agx_stop(b);
+
+      EXPECT_FALSE(agx_lower_agx3_cf_constants(b->shader));
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(cmp->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(cmp->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(bool(cmp->src[0].abs), !abs_on_uniform);
+      EXPECT_EQ(bool(cmp->src[1].abs), abs_on_uniform);
+      EXPECT_EQ(count_abs_bitops(b->shader), 0u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      const auto bin = pack(b);
+      EXPECT_FALSE(bin.empty());
+      EXPECT_TRUE(has_native_abs_bytes(bin, AGX_FCOND_LT, cmp));
+   }
+
+   /* WHILE_FCMP and BREAK_IF_FCMP share the same native .abs path. */
+   for (bool is_break : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index a = agx_mov_imm(b, 32, 0xbf800000);
+      agx_index c = agx_mov_imm(b, 32, 0x40000000);
+      a.abs = true;
+      agx_instr *cmp = is_break
+         ? agx_break_if_fcmp(b, a, c, 1, false, AGX_FCOND_GT, NULL)
+         : agx_while_fcmp(b, a, c, 1, AGX_FCOND_LT, false, NULL);
+      agx_stop(b);
+
+      EXPECT_FALSE(agx_lower_agx3_cf_constants(b->shader));
+      EXPECT_TRUE(cmp->src[0].abs);
+      EXPECT_FALSE(cmp->src[1].abs);
+      EXPECT_EQ(count_abs_bitops(b->shader), 0u);
+   }
+}
+
+TEST_F(AGX3PackBinary, FloatCompareAbsNegativeGuardsMaterializeCleanly)
+{
+   auto count_clear_sign = [](agx_context *ctx) {
+      unsigned count = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->imm == UINT32_C(0x7fffffff))
+            ++count;
+      }
+      return count;
+   };
+
+   /* AGX3B unordered / inverted-or-nan relations (GE/LE/LTN/GTN) must
+    * materialize .abs because agx3_cf_fcmp_reg_abs rejects or_nan=true. */
+   for (enum agx_fcond cond :
+        {AGX_FCOND_GE, AGX_FCOND_LE, AGX_FCOND_LTN, AGX_FCOND_GTN}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index a = agx_mov_imm(b, 32, 0xbf800000);
+      agx_index c = agx_mov_imm(b, 32, 0x40000000);
+      a.abs = true;
+      agx_instr *cmp = agx_if_fcmp(b, a, c, 1, cond, false, NULL);
+      agx_stop(b);
+
+      EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+      EXPECT_FALSE(cmp->src[0].abs);
+      EXPECT_EQ(count_clear_sign(b->shader), 1u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      EXPECT_FALSE(pack(b).empty());
+   }
+
+   /* Combined abs+neg (-|a| < b) and cross-operand abs/neg (|a| < -b) must
+    * never reach the encoder with both .abs and .neg active. */
+   for (bool same_operand : {true, false}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index a = agx_mov_imm(b, 32, 0xbf800000);
+      agx_index c = agx_mov_imm(b, 32, 0x40000000);
+      a.abs = true;
+      if (same_operand)
+         a.neg = true;
+      else
+         c.neg = true;
+      agx_instr *cmp = agx_if_fcmp(b, a, c, 1, AGX_FCOND_LT, false, NULL);
+      agx_stop(b);
+
+      EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+      EXPECT_FALSE(cmp->src[0].abs);
+      EXPECT_EQ(count_clear_sign(b->shader), 1u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      EXPECT_FALSE(pack(b).empty());
+   }
+
+   /* Zero immediate (abs(a) < 0.0) keeps the compact zero immediate and
+    * materializes .abs cleanly without refusal. */
+   for (enum agx_fcond cond : {AGX_FCOND_EQ, AGX_FCOND_LT, AGX_FCOND_GT}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index a = agx_mov_imm(b, 32, 0xbf800000);
+      a.abs = true;
+      agx_instr *cmp =
+         agx_if_fcmp(b, a, agx_immediate_f(0.0f), 1, cond, false, NULL);
+      agx_stop(b);
+
+      EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+      EXPECT_FALSE(cmp->src[0].abs);
+      EXPECT_EQ(cmp->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(cmp->src[1].value, 0u);
+      EXPECT_EQ(count_clear_sign(b->shader), 1u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      EXPECT_FALSE(pack(b).empty());
+   }
+
+   /* AGX3C (M5) continues to materialize .abs cleanly without refusal. */
+   for (enum agx_fcond cond : {AGX_FCOND_EQ, AGX_FCOND_LT, AGX_FCOND_GT}) {
+      for (unsigned abs_mask : {1u, 2u, 3u}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->nir = rzalloc(mem_ctx, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+         agx_index a = agx_mov_imm(b, 32, 0xbf800000);
+         agx_index c = agx_mov_imm(b, 32, 0x40000000);
+         a.abs = abs_mask & 1;
+         c.abs = abs_mask & 2;
+         agx_instr *cmp = agx_if_fcmp(b, a, c, 1, cond, false, NULL);
+         agx_stop(b);
+
+         EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+         EXPECT_FALSE(cmp->src[0].abs);
+         EXPECT_FALSE(cmp->src[1].abs);
+         EXPECT_EQ(count_clear_sign(b->shader),
+                   unsigned((abs_mask & 1) + ((abs_mask >> 1) & 1)));
+
+         agx_ra(b->shader);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         EXPECT_FALSE(pack(b).empty());
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, AGX3CPreserveUnarySourceClearsLastUseBit)
 {
    for (enum agx3_sel_op op :

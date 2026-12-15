@@ -8059,12 +8059,43 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
             progress = true;
          }
       }
-      /* Native branch predicates have no qualified absolute-value operand.
-       * Clear the IEEE sign bit before RA, preserving zeros, infinities and
-       * NaN payloads. If abs is followed by negation, materialize that bit too
-       * so the register/zero predicate remains a plain operand. Negated
-       * equality and unordered relations likewise need plain operands;
-       * only strict LT/GT currently have a native negated encoding. */
+      const bool can_abs_fcond =
+         floating &&
+         (I->fcond == AGX_FCOND_EQ ||
+          I->fcond == AGX_FCOND_LT ||
+          I->fcond == AGX_FCOND_GT);
+      /* AGX3B encodes .abs natively on ordered register/register FCMP
+       * (EQ/LT/GT without .neg) via agx3_cf_fcmp_reg_abs(), while the
+       * immediate-comparand form (agx3_cf_fcmp_zero_imm) rejects .abs.
+       * Materialize a nonzero minifloat partner first so if (abs(x) < 1.0)
+       * lowers to mov_imm + if_fcmp.abs instead of clearing the sign bit
+       * first. Zero immediates stay intact for the register/zero path. */
+      if (floating && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          can_abs_fcond) {
+         for (unsigned s = 0; s < 2; ++s) {
+            agx_index src = I->src[s], other = I->src[1 - s];
+            if (src.type != AGX_INDEX_IMMEDIATE || src.value == 0 ||
+                src.value > UINT8_MAX ||
+                other.type == AGX_INDEX_IMMEDIATE ||
+                other.type == AGX_INDEX_NULL ||
+                other.size != AGX_SIZE_32 || agx_channels(other) != 1 ||
+                other.memory || !other.abs || other.neg)
+               continue;
+            float value = agx_minifloat_decode(src.value);
+            if (src.abs)
+               value = fabsf(value);
+            if (src.neg)
+               value = -value;
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+            I->src[s] = agx_mov_imm(&b, 32, fui(value));
+            progress = true;
+         }
+      }
+      /* Native AGX3B ordered register/register FCMP (EQ/LT/GT) encodes .abs
+       * directly via agx3_cf_fcmp_reg_abs() when neither operand has .neg;
+       * strict LT/GT without .abs has a native single-negated encoding.
+       * Materialize any remaining .abs/.neg modifiers before RA with exact
+       * sign-bit ops, preserving zeros, infinities and NaN payloads. */
       if (floating) {
          for (unsigned s = 0; s < 2; ++s) {
             agx_index src = I->src[s];
@@ -8074,7 +8105,21 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
                I->src[0].type != AGX_INDEX_IMMEDIATE &&
                I->src[1].type != AGX_INDEX_IMMEDIATE &&
                (I->src[0].neg != I->src[1].neg);
-            if ((!src.abs && (!src.neg || native_neg)) ||
+            const bool native_abs =
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+               can_abs_fcond &&
+               !I->src[0].neg && !I->src[1].neg &&
+               (I->src[0].abs || I->src[1].abs) &&
+               I->src[0].type != AGX_INDEX_IMMEDIATE &&
+               I->src[1].type != AGX_INDEX_IMMEDIATE &&
+               I->src[0].type != AGX_INDEX_NULL &&
+               I->src[1].type != AGX_INDEX_NULL &&
+               I->src[0].size == AGX_SIZE_32 &&
+               I->src[1].size == AGX_SIZE_32 &&
+               agx_channels(I->src[0]) == 1 &&
+               agx_channels(I->src[1]) == 1 &&
+               !I->src[0].memory && !I->src[1].memory;
+            if (((!src.abs || native_abs) && (!src.neg || native_neg)) ||
                 src.type == AGX_INDEX_IMMEDIATE ||
                 src.size != AGX_SIZE_32 || agx_channels(src) != 1)
                continue;
