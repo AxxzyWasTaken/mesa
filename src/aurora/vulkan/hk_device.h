@@ -476,6 +476,13 @@ struct hk_device {
    } rodata;
 
    struct hk_internal_shaders prolog_epilog;
+
+   /* Inline-blend fragment programs a draw needs but no cache holds are
+    * compiled here, off the recording thread (hk_fs_mono_queue_compile()).
+    * Not ok when the queue could not be created: those draws compile the
+    * program themselves, as before. */
+   struct util_queue fs_mono_queue;
+   bool fs_mono_queue_ok;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 

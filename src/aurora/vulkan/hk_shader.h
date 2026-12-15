@@ -11,6 +11,7 @@
 #include "aurora/compiler/agx_nir.h"
 #include "poly/nir/poly_nir.h"
 #include "util/hash_table.h"
+#include "util/u_dynarray.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
 #include "agx_linker.h"
@@ -469,6 +470,10 @@ struct hk_shader {
       struct hk_linked_shader *fast[HK_SHADER_FAST_LINK_SLOTS];
       uint32_t fast_hash[HK_SHADER_FAST_LINK_SLOTS];
       struct hash_table *ht;
+      /* Variants a later program replaced in ht and fast[]
+       * (hk_shader_fast_link_replace_locked()). Recorded command buffers may
+       * still use them, so they live as long as the shader. */
+      struct util_dynarray retired;
    } linked;
 
    /* The variant was compiled (hk_compile_nir) or deserialized from a
@@ -1119,6 +1124,10 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
 struct hk_linked_shader {
    struct agx_linked_shader b;
 
+   /* The inline-blend program queued to replace this variant
+    * (hk_fs_mono_queue_compile()), or NULL. */
+   struct hk_fs_mono_job *mono_job;
+
    /* A specialized fragment executable may own a different constant program
     * and uniform layout. Its launch source lives as long as this executable. */
    struct hk_shader *variant_source;
@@ -1246,7 +1255,10 @@ hk_shader_fast_link_lookup_lockfree_hashed(const struct hk_shader *shader,
 
    /* Fast path for slot 0: avoids computing a full-key hash for single-variant
     * shaders and dominant variants. */
-   struct hk_linked_shader *cand0 = shader->linked.fast[0];
+   /* Slots are only appended to or replaced by a program for the same key
+    * (hk_shader_fast_link_replace_locked()), both with release stores. */
+   struct hk_linked_shader *cand0 =
+      __atomic_load_n(&shader->linked.fast[0], __ATOMIC_ACQUIRE);
    if (memcmp(&cand0->fast_key, key, key_size) == 0)
       return cand0;
 
@@ -1262,7 +1274,8 @@ hk_shader_fast_link_lookup_lockfree_hashed(const struct hk_shader *shader,
    for (unsigned i = 1; i < count; ++i) {
       if (shader->linked.fast_hash[i] != key_hash)
          continue;
-      struct hk_linked_shader *cand = shader->linked.fast[i];
+      struct hk_linked_shader *cand =
+         __atomic_load_n(&shader->linked.fast[i], __ATOMIC_ACQUIRE);
       if (memcmp(&cand->fast_key, key, key_size) == 0)
          return cand;
    }
@@ -1298,7 +1311,8 @@ hk_shader_fast_link_promote_locked(struct hk_shader *shader,
                     __ATOMIC_RELEASE);
 }
 
-static inline void
+/* Returns false if the table could not take the variant (out of memory). */
+static inline bool
 hk_shader_fast_link_publish_locked_hashed(struct hk_shader *shader,
                                           struct hk_linked_shader *linked,
                                           const void *key, size_t key_size,
@@ -1307,11 +1321,37 @@ hk_shader_fast_link_publish_locked_hashed(struct hk_shader *shader,
    simple_mtx_assert_locked(&shader->linked.lock);
    memcpy(&linked->fast_key, key, key_size);
    linked->fast_key_hash = key_hash;
-   if (_mesa_hash_table_insert_pre_hashed(shader->linked.ht, key_hash,
-                                          &linked->fast_key, linked) &&
-       promote_fast) {
+   if (!_mesa_hash_table_insert_pre_hashed(shader->linked.ht, key_hash,
+                                           &linked->fast_key, linked))
+      return false;
+   if (promote_fast)
       hk_shader_fast_link_promote_locked(shader, linked);
+   return true;
+}
+
+/* Replace the published variant old with linked, a program for the same key.
+ * Lock-free readers see either one; old stays valid for the command buffers
+ * that recorded it. */
+static inline void
+hk_shader_fast_link_replace_locked(struct hk_shader *shader,
+                                   struct hk_linked_shader *old,
+                                   struct hk_linked_shader *linked)
+{
+   simple_mtx_assert_locked(&shader->linked.lock);
+   memcpy(&linked->fast_key, &old->fast_key, sizeof(old->fast_key));
+   linked->fast_key_hash = old->fast_key_hash;
+
+   struct hash_entry *ent = _mesa_hash_table_search_pre_hashed(
+      shader->linked.ht, old->fast_key_hash, &old->fast_key);
+   assert(ent && ent->data == old);
+   ent->key = &linked->fast_key;
+   ent->data = linked;
+
+   for (unsigned i = 0; i < shader->linked.fast_count; ++i) {
+      if (shader->linked.fast[i] == old)
+         __atomic_store_n(&shader->linked.fast[i], linked, __ATOMIC_RELEASE);
    }
+   util_dynarray_append(&shader->linked.retired, old);
 }
 
 static inline void
@@ -1328,6 +1368,10 @@ hk_shader_fast_link_publish_locked(struct hk_shader *shader,
 struct hk_linked_shader *hk_get_fast_linked(struct hk_device *dev,
                                             struct hk_shader *shader,
                                             void *key);
+
+/* Wait for, or drop, the inline-blend compiles queued for the shader's
+ * variants. Before the shader is destroyed. */
+void hk_fs_mono_drain(struct hk_device *dev, struct hk_shader *shader);
 
 /* Executable resource requirements may differ from the API shader's after
  * specialization. Use this for both loader and surrounding launch records. */
