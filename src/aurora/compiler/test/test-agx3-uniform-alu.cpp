@@ -4189,7 +4189,9 @@ TEST(AGX3UniformALU, Agx3CollectKeepsAligned32BitUniforms)
       }
       EXPECT_EQ(post_ra_uniform_movs, 2u) << t.name;
 
-      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+   struct util_dynarray bin = UTIL_DYNARRAY_INIT;
       EXPECT_TRUE(agx3_pack_binary(b->shader, &bin))
          << t.name << ": " << agx3_last_pack_refusal();
       util_dynarray_fini(&bin);
@@ -5545,5 +5547,65 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformBinaryPack)
    util_dynarray_fini(&bin_direct);
    util_dynarray_fini(&bin_gpr);
    util_dynarray_fini(&bin_single);
+   ralloc_free(mem);
+}
+
+TEST(AGX3UniformALU, Agx3bUnaryFloatUniformHighPressureRA)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->nir =
+      nir_shader_create(mem, MESA_SHADER_FRAGMENT, &agx_nir_options);
+
+   /* Hold high live register pressure right up to the 192-half AGX3B bank
+    * limit across multiple uniform-source non-LOG2 unary float ops and verify
+    * RA + binary packing succeed cleanly with every dest < 192. */
+   const unsigned N = 88;
+   agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index live[N];
+   live[0] = agx_fadd(b, seed, agx_uniform(2, AGX_SIZE_32));
+   for (unsigned i = 1; i < N; ++i)
+      live[i] = agx_fadd(b, live[i - 1], seed);
+
+   agx_index u_floor = agx_floor(b, agx_uniform(300, AGX_SIZE_32));
+   agx_index u_rcp = agx_rcp(b, agx_neg(agx_uniform(508, AGX_SIZE_32)));
+   agx_index u_exp2 = agx_exp2(b, agx_abs(agx_uniform(510, AGX_SIZE_32)));
+
+   agx_index acc = agx_fadd(b, agx_fadd(b, u_floor, u_rcp), u_exp2);
+   for (unsigned i = 0; i < N; ++i)
+      acc = agx_fadd(b, acc, live[i]);
+
+   agx_device_store(b, acc, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                    AGX_FORMAT_I32, BITFIELD_MASK(1), 0, false);
+   agx_stop(b);
+
+   agx_lower_uniform_sources(b->shader);
+   agx_dce(b->shader, true);
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_GE(b->shader->max_reg, 176u);
+
+   unsigned seen = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_FLOOR || I->op == AGX_OPCODE_RCP ||
+          I->op == AGX_OPCODE_EXP2) {
+         ASSERT_EQ(I->src[0].type, AGX_INDEX_UNIFORM);
+         ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+         EXPECT_LT(I->dest[0].value, 192u);
+         seen++;
+      }
+   }
+   EXPECT_EQ(seen, 3u);
+
+   struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+   EXPECT_GT(bin.size, 0u);
+   util_dynarray_fini(&bin);
    ralloc_free(mem);
 }
