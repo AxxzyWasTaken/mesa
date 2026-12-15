@@ -161,12 +161,16 @@ static const struct agx_soc agx_socs[] = {
    {0x8122, AGX_CHIP_G15G, 1, 1, DRM_ASAHI_GPU_HAL_200, AGX_SOC_NATIVE,
     agx_t8122_hal200_check},
 
-   /* T6030 (M3 Pro) and T6031 (M3 Max), AGX3 shaders on the legacy firmware
-    * interface. Binned parts differ only in their core masks, which every
-    * consumer reads from the parameters, so the masks are not checked. */
+   /* T6030 (M3 Pro) and T6031/T6034 (M3 Max), AGX3 shaders on the legacy
+    * firmware interface. T6034 is the 14-core CPU / 30-core GPU M3 Max bin
+    * (6 memory controllers in kernel, identical 4-cluster G15C userspace ABI).
+    * Binned parts differ only in their core masks, which every consumer reads
+    * from the parameters, so the masks are not checked. */
    {0x6030, AGX_CHIP_G15S, 1, 2, DRM_ASAHI_GPU_HAL_LEGACY, AGX_SOC_NATIVE,
     NULL},
    {0x6031, AGX_CHIP_G15C, 1, 4, DRM_ASAHI_GPU_HAL_LEGACY, AGX_SOC_NATIVE,
+    NULL},
+   {0x6034, AGX_CHIP_G15C, 1, 4, DRM_ASAHI_GPU_HAL_LEGACY, AGX_SOC_NATIVE,
     NULL},
 
    /* T8132 (M4). */
