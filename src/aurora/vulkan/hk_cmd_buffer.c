@@ -4549,7 +4549,12 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
                                  b->slot <= VARYING_SLOT_VAR31) ||
                                 b->slot == VARYING_SLOT_LAYER ||
                                 b->slot == VARYING_SLOT_VIEWPORT || clip_slot ||
-                                cull_slot;
+                                cull_slot ||
+                                /* PerVertexKHR vertex indices (flat) and
+                                 * barycentric weights */
+                                b->slot == POLY_VERTEX_INDEX_SLOT ||
+                                b->slot == POLY_BARYCENTRIC_SLOT ||
+                                b->slot == POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT;
          if (!user_slot || (cull_slot && (b->perspective || !b->smooth)) ||
              (b->perspective && !has_rhw))
             return false;

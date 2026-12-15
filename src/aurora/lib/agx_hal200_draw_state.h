@@ -61,6 +61,7 @@ struct agx_hal200_draw_state {
    uint32_t fragment_control;
    uint32_t nr_bindings;
    bool fragment_reads_z;
+   bool fragment_reads_barycentrics;
    /* enum agx_conservative_depth of the shader's depth layout. */
    uint32_t conservative_depth;
    bool early_fragment_tests;

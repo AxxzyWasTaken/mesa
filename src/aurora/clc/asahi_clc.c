@@ -491,7 +491,7 @@ target_supports_program(const char *target, const nir_function *func)
            * global store -- no atomics, barriers, printf or scratch, and the
            * same poly_load_index() the already-qualified
            * libagx_draw_without_adj uses.  Its ARITHMETIC has a host oracle:
-           * test-poly-adj-map checks poly_map_adj_vertex() against the
+           * poly-adj-map checks poly_map_adj_vertex() against the
            * per-topology sequences for all four adjacency primitives. */
           !strcmp(func->name, "libagx_write_adj_indices") ||
           /* Its indirect form.  Same mapping and the same index load, plus a
