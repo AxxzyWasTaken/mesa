@@ -14707,18 +14707,6 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    unsigned resource_count = 0, resource_use_count = 0;
    unsigned active_coord_resource = UINT32_MAX;
 
-   uint8_t native_coord_preferred_slot = 0;
-   agx_foreach_instr_global(ctx, stage_scan) {
-      if (!stage_scan->agx3_tex_coords_staged)
-         continue;
-      const bool register_operands =
-         stage_scan->nr_srcs == 6 &&
-         (stage_scan->src[3].type == AGX_INDEX_REGISTER ||
-          stage_scan->src[4].type == AGX_INDEX_REGISTER);
-      native_coord_preferred_slot = register_operands ? 6 : 1;
-      break;
-   }
-
    /* agx3_sample_stages_on_own_slot(): split staging only when the part has
     * more such samples than result slots (and on AGX3C, slot 8 is not pinned
     * by ray-traversal completion). */
@@ -14837,8 +14825,27 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                     I->op == AGX_OPCODE_RT_BARRIER_GEN1 ||
                     I->op == AGX_OPCODE_FENCE_UVB_GEN1;
          e->reissues_live_slot = I->op == AGX_OPCODE_LDCF;
-         if (I->agx3_tex_coord_start)
-            e->preferred_slot = native_coord_preferred_slot;
+         if (I->agx3_tex_coord_start) {
+            /* Unpublished staged samples pin their coordinate staging group to
+             * slot 6 (register descriptors) or slot 1. Fused scalar texture
+             * publications are relocatable like unfused publications and keep
+             * preferred_slot = 0 so successive samples overlap across free
+             * slots instead of serializing on slot 1. */
+            const agx_instr *staged = NULL;
+            agx_foreach_instr_in_block_from(slot_block, J, I) {
+               if (J->agx3_tex_coords_staged) {
+                  staged = J;
+                  break;
+               }
+            }
+            if (staged && !agx_is_texture_publication(staged)) {
+               const bool register_operands =
+                  staged->nr_srcs == 6 &&
+                  (staged->src[3].type == AGX_INDEX_REGISTER ||
+                   staged->src[4].type == AGX_INDEX_REGISTER);
+               e->preferred_slot = register_operands ? 6 : 1;
+            }
+         }
          /* Plain 2D and 3D register-LOD fetches have two independent
           * scoreboard generations: PACK_SMPIR/COPY publish staging on slot 2
           * and TEX returns on slot 1. Native array fetches instead use slot 1
