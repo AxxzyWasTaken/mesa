@@ -29542,7 +29542,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
     * without losing occupancy. */
    const bool can_retry_frag_sink =
       nir->info.stage == MESA_SHADER_FRAGMENT &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      agx_isa_is_agx3(key->dev.encoding) &&
       !key->dev.emit_agx3d && agx_nir_has_loop(nir);
    nir_shader *retry_nir = NULL;
    struct agx_shader_part saved_out;
