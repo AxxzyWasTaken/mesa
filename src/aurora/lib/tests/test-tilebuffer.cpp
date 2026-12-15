@@ -1357,7 +1357,7 @@ TEST(Interchange, ModifierSupport)
 
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      const bool capable = agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
+      const bool capable = agx_chip_gen9_interchange(chip);
 
       EXPECT_EQ(agx_chip_supports_interchange(chip), capable) << c;
 

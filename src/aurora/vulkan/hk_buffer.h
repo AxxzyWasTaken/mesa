@@ -188,27 +188,38 @@ hk_buffer_addr_range(const struct hk_buffer *buffer, uint64_t offset,
 VkResult hk_reserve_sparse_scratch(struct hk_device *dev, uint64_t size_B);
 void hk_release_sparse_scratch(struct hk_device *dev, uint64_t size_B);
 
-/* On G17P and M5, the writable alias of an unbound sparse buffer page is left
- * unmapped: soft faults read it as zero and drop stores. The shared scratch
- * page would instead return whatever any other unbound page received. The
- * read-only alias still maps the zero page. */
+/* Where soft faults allow it (agx_sparse_unmapped_alias()), the writable
+ * alias of an unbound sparse buffer page is left unmapped: soft faults read it
+ * as zero and drop stores. The shared scratch page would instead return
+ * whatever any other unbound page received. The read-only alias still maps
+ * the zero page. */
 static inline bool
 hk_sparse_buffer_unmapped(const struct agx_device *dev)
 {
-   return agx_chip_g17p_or_m5(dev->chip) && agx_has_soft_fault(dev);
+   return agx_sparse_unmapped_alias(dev);
 }
 
 /* Chips that lazily specialize sparse-buffer shader guards until the first
  * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
- * M5 defers physical BDA loads, SSBO store/atomic guards, and texel-buffer
- * residency checks; G17P defers SSBO store/atomic guards (when soft faults
- * leave unbound pages unmapped) and texel-buffer residency checks; G16G
- * defers texel-buffer residency checks (leaving unmapped-VA SSBO guards and
- * physical_sparse_map off, matching the g16 kernel contract). */
+ * M5 (AGX3C) defers physical BDA loads, SSBO store/atomic guards, and
+ * texel-buffer residency checks; G17P defers SSBO store/atomic guards (when
+ * soft faults leave unbound pages unmapped) and texel-buffer residency checks;
+ * Classic AGX3B chips (G15G/S/C, G16G) and AGX3D (G18G) defer texel-buffer
+ * residency checks (leaving unmapped-VA SSBO guards and physical_sparse_map
+ * off, matching the Classic kernel contract). */
 static inline bool
 hk_chip_lazy_sparse_bda(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G16G || agx_chip_g17p_or_m5(chip);
+   return agx_chip_agx3_path(chip);
+}
+
+/* hk_chip_lazy_sparse_bda() for a device: a chip that takes the sparse-map
+ * scheme through soft faults (agx_sparse_map_scheme(), e.g. G15S on
+ * drm/aurora) defers the same guards. */
+static inline bool
+hk_device_lazy_sparse_bda(const struct agx_device *dev)
+{
+   return hk_chip_lazy_sparse_bda(dev->chip) || agx_sparse_map_scheme(dev);
 }
 
 /* Binding-only sparse buffers on soft-fault chips (G17P / M5) leave unbound

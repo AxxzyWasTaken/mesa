@@ -426,18 +426,26 @@ test_set_guards_events_duplicates_and_sparse(void)
    hk_zclear_resolve_mode(&f.dev, large, 20, true);
    assert(!pass.zclear.start_from_value);
 
-   /* Chips without AGX_CAP_ZCLEAR_DEPTH_LOAD stay disabled. */
+   /* Enabled on all native AGX3 and M5 chips; AGX2 and G18G stay disabled. */
+   f.dev.dev.chip = AGX_CHIP_G15G;
+   assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G15S;
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G16G;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17P;
-   assert(!hk_zclear_device_enabled(&f.dev));
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G18G;
    assert(!hk_zclear_device_enabled(&f.dev));
-   f.dev.dev.chip = AGX_CHIP_G17G;
+   f.dev.dev.chip = AGX_CHIP_G13G;
    assert(!hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G17G;
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17S;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17C;
+   assert(hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G17D;
    assert(hk_zclear_device_enabled(&f.dev));
 }
 

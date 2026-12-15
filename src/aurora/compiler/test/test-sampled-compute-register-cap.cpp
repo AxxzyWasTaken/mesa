@@ -1656,3 +1656,119 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
    ralloc_free(b.shader);
    glsl_type_singleton_decref();
 }
+
+
+TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. agx3b (G15S / G16G / G17P) Gen1 RT compute shader with
+    *    nir_intersect_ray_gen1_agx and nir->info.ray_queries == 0 must recover
+    *    info.ray_traversal_depth_nonzero == true and compile within
+    *    AGX3B_NUM_REGS (192 halves) using RT register-budget retries. */
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_gen1_rt_budget");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 0;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 4)),
+                                   0x200000000ull);
+      nir_def *live[24];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+         live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                   .align_mul = 4);
+      }
+      nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                 nir_load_preamble(&b, 1, 64, .base = 12),
+                                 nir_iadd_imm(&b, gid, 0x210000),
+                                 nir_imm_int(&b, 0), .base = 123);
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         sum = nir_iadd(&b, sum, live[i]);
+      nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = agx3b_chips[c];
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_TRUE(part.info.ray_traversal_depth_nonzero);
+      EXPECT_LE(part.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
+      EXPECT_LE(part.info.nr_gprs, AGX_AGX3B_RT_REGISTER_BUDGET);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. agx3c (G17C) and agx3d (G18G) RT compute shaders compile cleanly
+    *    through RT register-budget retries within their register ceilings. */
+   const struct {
+      enum agx_chip chip;
+      bool emit_agx3d;
+      unsigned max_regs;
+   } m5_m6[] = {
+      {AGX_CHIP_G17C, false, AGX3C_NUM_REGS},
+      {AGX_CHIP_G18G, true, AGX3D_NUM_REGS},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(m5_m6); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3cd_rt_budget");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 4)),
+                                   0x200000000ull);
+      nir_def *live[24];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+         live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                   .align_mul = 4);
+      }
+      nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                            nir_imm_int64(&b, 0x200),
+                            nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
+                            nir_imm_int(&b, 0), gid);
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         sum = nir_iadd(&b, sum, live[i]);
+      nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = m5_m6[c].chip;
+      key.dev.emit_agx3d = m5_m6[c].emit_agx3d;
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_TRUE(part.info.ray_traversal_depth_nonzero);
+      EXPECT_LE(part.info.nr_gprs, m5_m6[c].max_regs);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}

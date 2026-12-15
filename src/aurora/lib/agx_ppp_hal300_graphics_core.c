@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "agx_ppp_hal300_graphics_core.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_vdm_state_core.h"
 #include <string.h>
 

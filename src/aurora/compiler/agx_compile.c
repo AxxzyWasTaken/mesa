@@ -12,7 +12,7 @@
 #include "agx3_transcode.h"
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_abi.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_range_analysis.h"
@@ -8642,62 +8642,6 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
  * Matches the register/immediate operand guards in agx3_pack_binary.c so this
  * predicate cannot drift from the packer. Hardware readback on M5 Pro confirms
  * sel_integer=true zero-extends 8-bit select immediates 0x00..0xff to 16 bits. */
-/* Whether AGX3B's native 16-bit float select encodes a pair of 8-bit raw
- * integer select immediates directly without mov_imm materialization. Matches
- * the immediate-select guards in agx3_pack_binary.c (zero-compare, register-
- * compare, and general agx3_alu_fcmp_select). */
-static bool
-agx3b_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
-{
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       I->op != AGX_OPCODE_FCMPSEL ||
-       I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
-       I->fcmpsel_minifloat_select ||
-       I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN ||
-       (I->dest[0].type != AGX_INDEX_NORMAL &&
-        I->dest[0].type != AGX_INDEX_REGISTER) ||
-       I->dest[0].size != AGX_SIZE_16 || agx_channels(I->dest[0]) != 1)
-      return false;
-
-   for (unsigned s = 2; s < 4; ++s) {
-      if (I->src[s].type != AGX_INDEX_IMMEDIATE ||
-          I->src[s].value > UINT8_MAX ||
-          I->src[s].abs || I->src[s].neg || I->src[s].memory ||
-          agx_channels(I->src[s]) != 1)
-         return false;
-   }
-
-   const bool c0_imm = I->src[0].type == AGX_INDEX_IMMEDIATE;
-   const bool c1_imm = I->src[1].type == AGX_INDEX_IMMEDIATE;
-   if (c0_imm && c1_imm)
-      return false;
-
-   for (unsigned s = 0; s < 2; ++s) {
-      if (I->src[s].memory || agx_channels(I->src[s]) != 1)
-         return false;
-      if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-         if (I->src[s].value > UINT8_MAX || I->src[s].abs || I->src[s].neg)
-            return false;
-      } else if (I->src[s].type == AGX_INDEX_UNIFORM) {
-         if (I->src[s].abs || I->src[s].neg)
-            return false;
-         const agx_index other = I->src[s ^ 1];
-         if (other.type == AGX_INDEX_UNIFORM)
-            return false;
-         if (s == 0 && (other.type != AGX_INDEX_IMMEDIATE || other.value != 0))
-            return false;
-      } else if (I->src[s].type == AGX_INDEX_NORMAL ||
-                 I->src[s].type == AGX_INDEX_REGISTER) {
-         if (I->src[s].size != AGX_SIZE_32 && I->src[s].size != AGX_SIZE_16)
-            return false;
-      } else {
-         return false;
-      }
-   }
-
-   return true;
-}
-
 static bool
 agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
 {
@@ -9337,12 +9281,15 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->fcmpsel_minifloat_select = false;
       }
 
-      /* General FSEL has register comparators or an implicit zero. Nonzero
-       * minifloats in compare slots must first become floating registers;
-       * selected values in slots 2/3 have integer bit-pattern semantics.
-       * FCMP is lowered to a boolean FSEL later, so normalize it here too.
+      /* Non-AGX3B (AGX3C / AGX3D) general FSEL has register comparators or an
+       * implicit zero. Nonzero minifloats in compare slots must first become
+       * floating registers; selected values in slots 2/3 have integer
+       * bit-pattern semantics. FCMP is lowered to a boolean FSEL later, so
+       * normalize it here too. AGX3B (G15*, G16*, G17P) shares its native FSEL
+       * encoders in agx3_pack_binary.c and skips this block uniformly by ISA
+       * encoding.
        */
-      if (ctx->key->dev.chip != AGX_CHIP_G17P &&
+      if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
           (I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_FCMP)) {
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMP) {
@@ -9359,8 +9306,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16 &&
-             !agx3c_fsel16_imm_encodable(ctx, I) &&
-             !agx3b_fsel16_imm_encodable(ctx, I)) {
+             !agx3c_fsel16_imm_encodable(ctx, I)) {
             /* Select alternatives are raw bit patterns unless the optimizer
              * recorded that it folded a minifloat into the select slot
              * (fcmpsel_minifloat_select). Half-tied shapes such as
@@ -9412,38 +9358,6 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                }
             }
          }
-         /* The native F32/F16 route is qualified for EQ/LT and two full
-          * register alternatives. Other full-result shapes use the general
-          * F32 comparator route. F16->F32 is exact, including signed zero;
-          * retain the condition, inversion, and selected bit patterns.
-          * AGX3B only: G17G selects 32-bit values on half comparands
-          * directly (port/rawit k_fcmpsel_mixed, k_fcmpsel_mixed2). */
-         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-             I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_32) {
-            const bool native_mixed =
-               I->src[0].size == AGX_SIZE_32 &&
-               I->src[0].type != AGX_INDEX_IMMEDIATE &&
-               I->src[1].size == AGX_SIZE_16 &&
-               I->src[1].type != AGX_INDEX_IMMEDIATE &&
-               !I->invert_cond &&
-               (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT) &&
-               I->src[2].type != AGX_INDEX_IMMEDIATE &&
-               I->src[3].type != AGX_INDEX_IMMEDIATE &&
-               I->src[2].size == AGX_SIZE_32 && I->src[3].size == AGX_SIZE_32;
-            if (!native_mixed) {
-               for (unsigned c = 0; c < 2; ++c) {
-                  /* A uniform comparand declares its own width (f43/f60);
-                   * agx3_alu_fcmp_select keeps a half uniform in place. */
-                  if (I->src[c].type == AGX_INDEX_IMMEDIATE ||
-                      I->src[c].type == AGX_INDEX_UNIFORM ||
-                      I->src[c].size != AGX_SIZE_16)
-                     continue;
-                  agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-                  agx_fmov_to(&b, wide, I->src[c]);
-                  I->src[c] = wide;
-               }
-            }
-         }
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->dest[0].size == AGX_SIZE_16 &&
@@ -9464,39 +9378,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                I->src[c] = wide;
             }
          }
-         /* AGX3B encodes .abs comparand modifiers directly on ordered F32
-          * register/zero/uniform FCMPSEL forms (matching G17P; a slot-0
-          * uniform beside a register is either exchanged into slot 1 or
-          * copied to a register by agx_lower_uniform_sources), so avoid
-          * stripping .abs into extra fadd moves on G15 and G16. */
-         const bool agx3b_native_abs =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-            I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 && I->nr_srcs == 4 &&
-            !I->saturate &&
-            I->fcond != AGX_FCOND_LTN && I->fcond != AGX_FCOND_GTN &&
-            !I->src[0].neg && !I->src[1].neg &&
-            !(I->src[0].type == AGX_INDEX_UNIFORM &&
-              I->src[1].type == AGX_INDEX_UNIFORM) &&
-            !(I->src[0].type == AGX_INDEX_IMMEDIATE &&
-              I->src[1].type == AGX_INDEX_IMMEDIATE) &&
-            (I->src[0].type != AGX_INDEX_IMMEDIATE ||
-             (I->src[0].value == 0 && !I->src[0].abs)) &&
-            (I->src[1].type != AGX_INDEX_IMMEDIATE ||
-             (I->src[1].value == 0 && !I->src[1].abs)) &&
-            (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-             (I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].abs &&
-              !I->src[0].memory) ||
-             (!I->src[0].memory && I->src[0].size == AGX_SIZE_32)) &&
-            (I->src[1].type == AGX_INDEX_IMMEDIATE ||
-             (I->src[1].type == AGX_INDEX_UNIFORM && !I->src[1].abs &&
-              !I->src[1].memory) ||
-             (!I->src[1].memory && I->src[1].size == AGX_SIZE_32));
          const bool modified = I->src[0].abs || I->src[0].neg ||
                                I->src[1].abs || I->src[1].neg;
          for (unsigned s = 0; s < 2; ++s) {
             agx_index src = I->src[s];
-            if (!agx3b_native_abs &&
-                src.type != AGX_INDEX_IMMEDIATE &&
+            if (src.type != AGX_INDEX_IMMEDIATE &&
                 src.type != AGX_INDEX_UNIFORM && modified &&
                 (src.abs || src.neg || src.size == AGX_SIZE_16)) {
                agx_index plain = agx_temp(ctx, AGX_SIZE_32);
@@ -10009,6 +9895,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          const unsigned register_pair = constant_pair ^ 1;
 
          if (I->src[constant_pair].type == AGX_INDEX_IMMEDIATE &&
+             (I->fcmpsel_minifloat_select ||
+              I->src[constant_pair].value == 0) &&
              I->src[register_pair].type != AGX_INDEX_IMMEDIATE &&
              I->src[register_pair].size == AGX_SIZE_16 &&
              !I->src[constant_pair].abs && !I->src[constant_pair].neg &&
@@ -22997,7 +22885,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_is_agx3_single_die(chip),
+      agx_chip_native_or_m5(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -23007,7 +22895,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_is_agx3_single_die(chip),
+      agx_chip_native_or_m5(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -23045,7 +22933,7 @@ agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
    const bool g18g = !g17p && chip == AGX_CHIP_G18G;
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
-   const bool signed_zero_select = agx_chip_is_agx3_single_die(chip);
+   const bool signed_zero_select = agx_chip_native_or_m5(chip);
    const bool preserve_branches =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
@@ -25789,6 +25677,7 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
       return tier != 208 && spills >= 16;
 
    switch (tier) {
+   case 160:
    case 176:
    case 184:
       return spills > AGX_M5_RT_640_SPILL_OPS ||
@@ -25799,7 +25688,7 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
       return spills >= 16 || scratch >= 32 ||
              inner_spills >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
    default:
-      UNREACHABLE("Invalid M5 register budget");
+      UNREACHABLE("Invalid RT register budget");
    }
 }
 
@@ -25850,6 +25739,7 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
    }
 
    switch (tier) {
+   case 160:
    case 176:
    case 184:
       if (old_inner >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS &&
@@ -25867,7 +25757,7 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
          return true;
       return old_spills >= 16 && new_spills <= old_spills - 16;
    default:
-      UNREACHABLE("Invalid M5 register budget");
+      UNREACHABLE("Invalid RT register budget");
    }
 }
 
@@ -25913,9 +25803,15 @@ agx_compile_function_with_rt_budget_retries(
       &ra_file_align);
    unsigned selected_budget = budget;
 
-   static const unsigned tiers[] = { 176, 184, 192, 208 };
+   const unsigned max_regs =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+         ? AGX3B_NUM_REGS
+         : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
+      if (tier <= budget || tier > max_regs)
+         continue;
       if (ra_file_align > 0 && (tier % ra_file_align) != 0)
          continue;
       const struct agx_shader_info *current = compiled ? out : NULL;
@@ -26320,15 +26216,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
 
    const bool cap_rt =
-      m5_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+      (m5_main || g18g_main || (agx3b_main && key->has_scratch)) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
       out->uses_ray_traversal;
+   const unsigned rt_max_regs =
+      agx3b_main ? AGX3B_NUM_REGS
+                 : (g18g_main ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   const unsigned rt_default_budget =
+      agx3b_main ? AGX_AGX3B_RT_REGISTER_BUDGET
+                 : AGX_M5_RT_DEFAULT_REGISTER_BUDGET;
    const int64_t rt_budget_opt =
       cap_rt ? debug_get_num_option("HK_M5_RT_REG_BUDGET", 0) : 0;
    const unsigned rt_budget =
       !cap_rt ? 0
               : (rt_budget_opt > 0
-                    ? CLAMP((unsigned)rt_budget_opt, 64u, AGX3C_NUM_REGS)
-                    : AGX_M5_RT_DEFAULT_REGISTER_BUDGET);
+                    ? CLAMP((unsigned)rt_budget_opt, 64u, rt_max_regs)
+                    : rt_default_budget);
    const bool retry_rt_budgets =
       cap_rt && rt_budget_opt <= 0 &&
       debug_get_bool_option("HK_M5_RT_REG_RETRY", true) &&
@@ -26359,9 +26262,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       did_select_shifted_half, hoist_window, &hoist_max_dist, retry_rt_budgets,
       rt_budget, &selected_budget);
    if (compiled && retry_rt_budgets &&
-       selected_budget == AGX_M5_RT_DEFAULT_REGISTER_BUDGET) {
+       selected_budget == rt_default_budget) {
       static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
       for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
+         if (step_up[i] >= selected_budget)
+            continue;
          if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
              agx_occupancy_for_register_count(step_up[i]).max_threads) {
             selected_budget = step_up[i];
@@ -29092,11 +28997,13 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx &&
                    intr->def.num_components == 8)
                   info->uses_matrix16 = true;
-               if (intr->intrinsic == nir_intrinsic_intersect_ray_agx &&
-                   nir_src_is_const(intr->src[2]) &&
-                   (nir_src_as_uint(intr->src[2]) &
-                    AGX3_RT_M5_QUERY_HEADER_MASK) ==
-                      AGX3_RT_M5_QUERY_HEADER_INSTANCE)
+               if ((intr->intrinsic == nir_intrinsic_intersect_ray_agx &&
+                    nir_src_is_const(intr->src[2]) &&
+                    (nir_src_as_uint(intr->src[2]) &
+                     AGX3_RT_M5_QUERY_HEADER_MASK) ==
+                       AGX3_RT_M5_QUERY_HEADER_INSTANCE) ||
+                   intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
+                   intr->intrinsic == nir_intrinsic_continue_ray_gen1_agx)
                   info->ray_traversal_depth_nonzero = true;
             }
          }
@@ -29540,7 +29447,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
     * without losing occupancy. */
    const bool can_retry_frag_sink =
       nir->info.stage == MESA_SHADER_FRAGMENT &&
-      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      agx_isa_is_agx3(key->dev.encoding) &&
       !key->dev.emit_agx3d && agx_nir_has_loop(nir);
    nir_shader *retry_nir = NULL;
    struct agx_shader_part saved_out;
@@ -29951,7 +29858,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_is_agx3_single_die(chip), true, false,
+      agx_chip_native_or_m5(chip), true, false,
       false, false);
 }
 
@@ -29960,7 +29867,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_is_agx3_single_die(chip), true, false,
+      agx_chip_native_or_m5(chip), true, false,
       true, false);
 }
 
