@@ -6,9 +6,9 @@
  */
 
 #include "agx_device.h"
-#include "agx_g17p_bind0.h"
+#include "agx3b_bind0.h"
 #include "agx_linker.h"
-#include "agx_m5_va.h"
+#include "agx3c_va.h"
 #include "agx3_code_container_core.h"
 #include "agx_va_runtime_hole.h"
 #include <errno.h>

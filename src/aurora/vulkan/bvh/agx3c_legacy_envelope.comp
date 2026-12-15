@@ -16,7 +16,7 @@
 
 #include "hk_build_interface.h"
 #include "agx3c_legacy_scale.h"
-#include "../../libagx/m5_as_metadata.h"
+#include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(libagx_m5_as_metadata, 8);
 

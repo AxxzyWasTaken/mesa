@@ -16,8 +16,8 @@
 
 #include "asahi_g15s_stream_gate.h"
 #include "aurora_noop.h"
-#include "asahi_m5_submit_gate.h"
-#include "asahi_g17p_stream_validator.h"
+#include "asahi_agx3c_submit_gate.h"
+#include "asahi_agx3b_stream_validator.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "drm-shim/drm_shim.h"
@@ -435,7 +435,7 @@ static const struct drm_asahi_params_global params_g17d = {
  * status (ASAHI_SHIM_VM_STATUS adds it) and independent queue features are
  * left out because this shim does not emulate their ioctls by default.
  * Select with ASAHI_SHIM_CHIP=g17s-kernel; submissions then pass the M5
- * submission gate (asahi_m5_submit_gate.c), which refuses what that kernel
+ * submission gate (asahi_agx3c_submit_gate.c), which refuses what that kernel
  * refuses. */
 static const struct drm_asahi_params_global params_g17s_kernel = {
    .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
@@ -2028,7 +2028,7 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
    fclose(log);
 }
 
-/* 0 (default) silent, 1 report, 2 reject. See asahi_g17p_stream_validator.h. */
+/* 0 (default) silent, 1 report, 2 reject. See asahi_agx3b_stream_validator.h. */
 static unsigned
 g17p_strict_descriptors(void)
 {

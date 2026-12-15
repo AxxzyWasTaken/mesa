@@ -14,7 +14,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
-#include "libagx/m5_as_metadata.h"
+#include "libagx/agx3c_as_metadata.h"
 #include "util/half_float.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
 

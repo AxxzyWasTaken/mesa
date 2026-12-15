@@ -43,7 +43,7 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 #include "aurora/genxml/agx3_cmdstream.h"
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include "aurora/lib/agx_rt_compute_gen1.h"

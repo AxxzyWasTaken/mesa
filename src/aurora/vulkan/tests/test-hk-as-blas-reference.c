@@ -14,7 +14,7 @@
  * libagx/copy.cl and libagx/as_properties.cl run on the GPU.
  */
 #include "aurora/libagx/gen1_as.h"
-#include "aurora/libagx/m5_as_metadata.h"
+#include "aurora/libagx/agx3c_as_metadata.h"
 #include "hk_agx3_as_format.h"
 
 #undef NDEBUG

@@ -34,7 +34,7 @@
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_device_aurora.h"
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
 #include "util/hash_table.h"
@@ -863,7 +863,7 @@ hk_g17p_grid_helper_resident(nir_builder *b, nir_def *root, nir_def *grid_addr)
  * the command stream can turn a runtime VkDispatchIndirectCommand into a
  * launch geometry except a program that reads it and writes the block.
  *
- * The contract this implements is agx3_g17p_grid_helper_core.h's, which was
+ * The contract this implements is agx3b_grid_helper_core.h's, which was
  * grounded byte-exactly against Apple's own compiler: geometry[0..2] are
  * GLOBAL THREAD counts (threadgroups * local size), geometry[3..5] are the
  * local size.  The kernel is written in NIR rather than reusing Apple's

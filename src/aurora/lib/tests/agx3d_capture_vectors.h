@@ -2,7 +2,7 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * GENERATED -- do not edit. Regenerate with gen_g18g_capture_vectors.py from
+ * GENERATED -- do not edit. Regenerate with gen_agx3d_capture_vectors.py from
  * the native Metal oracle captures on the J873 (Apple M6, G18G, macOS
  * 26A428); sessions 20260925-a and 20260925-b produce this file byte for
  * byte.
@@ -14,8 +14,8 @@
  * Addresses are the GPU VAs of the capture.
  */
 
-#ifndef G18G_CAPTURE_VECTORS_H
-#define G18G_CAPTURE_VECTORS_H
+#ifndef AGX3D_CAPTURE_VECTORS_H
+#define AGX3D_CAPTURE_VECTORS_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -1357,4 +1357,4 @@ static const struct g18g_capture_mode g18g_capture_modes[] = {
     NULL, 0, NULL, 0},
 };
 
-#endif /* G18G_CAPTURE_VECTORS_H */
+#endif /* AGX3D_CAPTURE_VECTORS_H */

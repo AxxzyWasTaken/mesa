@@ -25,7 +25,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
-#include "../../libagx/m5_as_metadata.h"
+#include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(uvec3, 4);
 
