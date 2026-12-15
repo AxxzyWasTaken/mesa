@@ -2466,7 +2466,7 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
       return;
    }
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       hk_g18_note_render_resources(cmd, cs);
       return;
    }
@@ -2620,7 +2620,7 @@ hk_m5_tile_program_bound(enum agx_chip chip,
                          const struct agx3_ioto_uniform_range *ranges,
                          unsigned range_count, size_t *capacity)
 {
-   const bool g18 = chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(chip);
    if (!agx3_g17g_graphics_program_bound(g18 ? AGX_CHIP_G17G : chip, ranges,
                                          range_count, capacity))
       return false;
@@ -2670,7 +2670,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
                    const struct agx3_g17p_graphics_program_desc *d, bool store,
                    struct agx3_g17p_graphics_program *program)
 {
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       struct g18_tile_cache_key {
          uint64_t shader_va;
          uint32_t shader_binary_size;
@@ -4517,7 +4517,7 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
    const bool imageblock = agx_chip_native_imageblock(dev->dev.chip);
    const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
-   if (dev->dev.chip == AGX_CHIP_G18G && samples == 1) {
+   if (agx_chip_is_agx3d(dev->dev.chip) && samples == 1) {
       if (!layered) {
          bool raw32 = true;
          unsigned active = 0;
@@ -4545,7 +4545,7 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
                                                               layered);
       }
    }
-   if (dev->dev.chip == AGX_CHIP_G18G && (samples == 2 || samples == 4) &&
+   if (agx_chip_is_agx3d(dev->dev.chip) && (samples == 2 || samples == 4) &&
        (!layered || hk_dev_has_g18_layered_msaa_48b(&dev->dev))) {
       struct agx_tilebuffer_layout tib =
          agx_build_tilebuffer_layout_resident(formats, count, samples, layered,
@@ -7625,7 +7625,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
       unsigned stride_pages = z_layout->layer_stride_B / AIL_PAGESIZE;
       render->cr.depth.stride = ((stride_pages - 1) << 14) | 1;
-      if (dev->dev.chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->dev.chip) &&
           z_layout->policy == AIL_LAYOUT_POLICY_M5) {
          /* Gallium agx_zls_layer_stride(): an M5-policy layout rendered as one
           * layer has no array stride on G18G either (the M6 vkcube frame sent
@@ -7705,7 +7705,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
              "Page aligned S layers");
       unsigned stride_pages = s_layout->layer_stride_B / AIL_PAGESIZE;
       render->cr.stencil.stride = ((stride_pages - 1) << 14) | 1;
-      if (dev->dev.chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->dev.chip) &&
           s_layout->policy == AIL_LAYOUT_POLICY_M5 &&
           !hk_zls_m5_layer_stride(
              true,
@@ -10155,7 +10155,7 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 static struct hk_cs *
 hk_refresh_pre_gfx_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
-   if (hk_cmd_buffer_device(cmd)->dev.chip != AGX_CHIP_G18G)
+   if (!agx_chip_is_agx3d(hk_cmd_buffer_device(cmd)->dev.chip))
       return cs;
    return hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
 }
@@ -11658,8 +11658,8 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
       }
       /* AGX3C pixrel(..., last=true, wait=0) before 4-byte END (0x0e); G18G
        * (AGX3D) keeps the same 6-byte pixrel before 2-byte END (0x08 0x04). */
-      const size_t end_len = chip == AGX_CHIP_G18G ? 2 : 4;
-      const bool has_end = chip == AGX_CHIP_G18G
+      const size_t end_len = agx_chip_is_agx3d(chip) ? 2 : 4;
+      const bool has_end = agx_chip_is_agx3d(chip)
          ? (n >= 8 && code[n - 2] == 0x08 && code[n - 1] == 0x04)
          : (n >= 10 && code[n - 4] == 0x0e);
       if (has_end) {
@@ -12510,7 +12510,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       pixel.link.sample_shading = false;
       pixel.defer_monolithic_msaa = true;
       agx_nir_fs_epilog_ex(&eb, &pixel, &epilog_res);
-   } else if (dev->dev.chip == AGX_CHIP_G18G &&
+   } else if (agx_chip_is_agx3d(dev->dev.chip) &&
               (ekey->nr_samples == 2 || ekey->nr_samples == 4)) {
       build_g18_msaa4_fs_epilog_ex(&eb, ekey, &epilog_res);
    } else if (uniform_blend ||
@@ -12636,7 +12636,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
            hk_g17p_count_intrinsics(eb.shader, nir_intrinsic_sample_mask_agx) > 1))
          NIR_PASS(_, eb.shader, agx_nir_hoist_g17p_zs_writes);
       if (!inline_samples && !uniform_blend &&
-          dev->dev.chip != AGX_CHIP_G18G &&
+          !agx_chip_is_agx3d(dev->dev.chip) &&
           (!agx_chip_g17_m5(dev->dev.chip) || ekey->nr_samples > 1))
          NIR_PASS(_, eb.shader, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
    }
@@ -13416,7 +13416,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
         (key->epilog.link.sample_shading ||
          key->epilog.native_spills)))
          ? build_g17p_fs_epilog
-      : dev->dev.chip == AGX_CHIP_G18G &&
+      : agx_chip_is_agx3d(dev->dev.chip) &&
             (key->epilog.nr_samples == 2 || key->epilog.nr_samples == 4)
          ? build_g18_msaa4_fs_epilog
          : agx_nir_fs_epilog;
@@ -16300,7 +16300,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    struct hk_shader *fs = hk_bound_fs(cmd);
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       /* General HAL300 fragment state, following the M5 GL path: one
        * graphics-core payload with the fragment program and varying table,
        * pointer-recorded beside the viewport/scissor/bias block that
@@ -17797,7 +17797,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       agx_chip_agx3_path(dev->dev.chip) &&
       agx_tilebuffer_spills(in->tib);
    if (key->epilog.native_spills) {
-      if (dev->dev.chip == AGX_CHIP_G18G)
+      if (agx_chip_is_agx3d(dev->dev.chip))
          key->epilog.native_spill_generation = 10;
       uint16_t base;
       if (!hk_g17p_relocated_blend_constant_base(fs, &base) ||
@@ -26059,7 +26059,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
     * G18G re-encodes vertex loaders into AGX3D rather than populating the
     * AGX3C multi-draw ioto patch template; keep republishing multi-draws on
     * hk_g17p_emit_indirect_record(), which still avoids hk_draw_impl(). */
-   if ((batch && !republishes) || (republishes && chip == AGX_CHIP_G18G) ||
+   if ((batch && !republishes) || (republishes && agx_chip_is_agx3d(chip)) ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL)
       return start;
 

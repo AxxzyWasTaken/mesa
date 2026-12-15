@@ -22932,7 +22932,7 @@ void
 agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
 {
    const bool g17p = agx_chip_native_agx3(chip);
-   const bool g18g = !g17p && chip == AGX_CHIP_G18G;
+   const bool g18g = !g17p && agx_chip_is_agx3d(chip);
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
    const bool signed_zero_select = agx_chip_agx3bc_path(chip);

@@ -799,7 +799,7 @@ g18g_graphics_program_generate(
     * re-encoder. Retain the target for imageblock admission before selecting
     * the intermediate encoding; G17G must not inherit G18-only layouts. */
    const enum agx_chip target_chip = chip;
-   if (chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(chip))
       chip = AGX_CHIP_G17G;
    size_t bound;
    if (chip != AGX_CHIP_G17G || !desc || !program ||
@@ -827,7 +827,7 @@ g18g_graphics_program_generate(
         * and sample counts stay closed. */
        (desc->fragment &&
         !((desc->imageblock.sample_size_B == 8 ||
-           (target_chip == AGX_CHIP_G18G &&
+           (agx_chip_is_agx3d(target_chip) &&
             (desc->imageblock.sample_size_B == 16 ||
              /* Native464: three RGBA32 targets occupy48 bytes/sample in
               * both the fragment and background/EOT SPECLM records. */
@@ -847,11 +847,11 @@ g18g_graphics_program_generate(
             * mixed-format workloads spell 56-byte samples the same way
             * (f22 = 56; capture 1121 also 72). The layout admits a sample
             * only where the kernel admits its tile. */
-           !(target_chip == AGX_CHIP_G18G &&
+           !(agx_chip_is_agx3d(target_chip) &&
              (desc->imageblock.sample_size_B == 40 ||
               desc->imageblock.sample_size_B == 56 ||
               desc->imageblock.sample_size_B == 72)) &&
-           !(target_chip == AGX_CHIP_G18G &&
+           !(agx_chip_is_agx3d(target_chip) &&
              desc->imageblock.sample_size_B >= 48 &&
              desc->imageblock.sample_size_B <= 128 &&
              !(desc->imageblock.sample_size_B & 15)) &&

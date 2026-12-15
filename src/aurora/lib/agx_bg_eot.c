@@ -32,7 +32,7 @@ static bool
 agx_g18_msaa4_tib(const struct agx_device *dev,
                   const struct agx_tilebuffer_layout *tib)
 {
-   return dev->chip == AGX_CHIP_G18G &&
+   return agx_chip_is_agx3d(dev->chip) &&
           (tib->nr_samples == 2 || tib->nr_samples == 4);
 }
 
@@ -96,7 +96,7 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
     * shaders. Native packed CODE blocks do not each own such a lead. */
    const bool m5 = agx_chip_g17_m5(cache->dev->chip);
    const size_t lead_size =
-      cache->dev->chip == AGX_CHIP_G18G ? AGX3_G18G_CONTAINER_LEAD_SIZE
+      agx_chip_is_agx3d(cache->dev->chip) ? AGX3_G18G_CONTAINER_LEAD_SIZE
       : m5 ? (size_t)cache->dev->params.num_clusters_total * 0x300u + 0x40u
            : 0x340;
    /* LDSHDR's existing auxiliary fetch-span metadata is based on compiler
@@ -128,7 +128,7 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
       return false;
    }
 
-   if (cache->dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(cache->dev->chip)) {
       if (!agx3_build_g18g_container_lead(image, lead_size)) {
          free(image);
          return false;
@@ -148,7 +148,7 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
       main_span, main_offset ? text : NULL, true);
    /* G18G: the compiled text is agx3d already; only the synthesized stop
     * program is agx3c. */
-   if (built && !main_offset && cache->dev->chip == AGX_CHIP_G18G)
+   if (built && !main_offset && agx_chip_is_agx3d(cache->dev->chip))
       agx3_build_container_stop_program_agx3d(
          image + lead_size + AGX3_CODE_BLOCK_HEADER_SIZE);
    const uint64_t allocation = built
@@ -231,11 +231,11 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
       unsigned bindless_base = 0;
       NIR_PASS(_, shader, agx_nir_lower_tilebuffer_with_conversions, tib, NULL,
                &bindless_base, NULL, NULL, false,
-               dev->chip == AGX_CHIP_G18G,
-               dev->chip == AGX_CHIP_G18G,
-               dev->chip == AGX_CHIP_G18G,
+               agx_chip_is_agx3d(dev->chip),
+               agx_chip_is_agx3d(dev->chip),
+               agx_chip_is_agx3d(dev->chip),
                agx_chip_agx3bc_path(dev->chip),
-               dev->chip == AGX_CHIP_G18G);
+               agx_chip_is_agx3d(dev->chip));
       NIR_PASS(_, shader, agx_nir_lower_monolithic_msaa, tib->nr_samples);
       NIR_PASS(_, shader, agx_nir_lower_multisampled_image_store);
       NIR_PASS(_, shader, agx_nir_lower_texture);
@@ -446,7 +446,7 @@ agx_compile_background_shader(const struct agx_device *dev,
    /* Run 1139: a G18 single-sample mixed-format tile's background stores each
     * attachment once with its lane form (agx3_g17p_multi_background_protocol). */
    compiler_key.g18_native_mixed =
-      dev->chip == AGX_CHIP_G18G &&
+      agx_chip_is_agx3d(dev->chip) &&
       (key->mixed_mrt ? agx_g18g_native_mixed_layered_mask(&key->tib) != 0
                       : agx_g18g_native_mixed_mask(&key->tib) != 0);
    /* Native464's resident multi-target MS background owns a combined
@@ -456,7 +456,7 @@ agx_compile_background_shader(const struct agx_device *dev,
     * for layered 2x/4x MSAA passes within the 48-byte / 96 KiB MSAA tile
     * budget; Gallium (mixed_mrt=false) stays on the existing non-layered MS
     * MRT mask. Preserve the established single-target MS dependency path above. */
-   if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
+   if (agx_chip_is_agx3d(dev->chip) && background_targets >= 2 &&
        ((background_targets <= 3 &&
          util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
         (key->mixed_mrt &&
@@ -466,7 +466,7 @@ agx_compile_background_shader(const struct agx_device *dev,
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */
    unsigned clear_base =
-      dev->chip == AGX_CHIP_G18G && has_load ? 8 : 4;
+      agx_chip_is_agx3d(dev->chip) && has_load ? 8 : 4;
    if (agx_chip_g17_m5(dev->chip) &&
        (key->mixed_mrt || background_targets > 1)) {
       for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
@@ -608,7 +608,7 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
                             struct agx_bg_eot_key *key,
                             enum agx_bg_eot_error *error)
 {
-   const bool g18g = cache->dev->chip == AGX_CHIP_G18G;
+   const bool g18g = agx_chip_is_agx3d(cache->dev->chip);
    if (agx_chip_hal300_path(cache->dev->chip) && !key->tib.sample_size_B &&
        key->tib.nr_samples <= 1 && !key->tib.layered &&
        !key->reserved_preamble && !agx_tilebuffer_spills(&key->tib)) {
@@ -667,8 +667,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
                              struct agx_bg_eot_key *key,
                              enum agx_bg_eot_error *error)
 {
-   const bool g18g = cache->dev->chip == AGX_CHIP_G18G;
-   const unsigned g18_mrt = cache->dev->chip == AGX_CHIP_G18G
+   const bool g18g = agx_chip_is_agx3d(cache->dev->chip);
+   const unsigned g18_mrt = agx_chip_is_agx3d(cache->dev->chip)
                               ? agx_g18g_word_mrt_mask(&key->tib) |
                                    agx_g18g_raw32_mrt_mask(&key->tib) |
                                    agx_g18g_ms_mrt_mask(&key->tib) |
@@ -702,10 +702,10 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
        */
       if (key->op[0] != AGX_EOT_STORE ||
           (key->tib.nr_samples != 1 && !g18_msaa) ||
-          (key->tib.layered && cache->dev->chip != AGX_CHIP_G18G) ||
+          (key->tib.layered && !agx_chip_is_agx3d(cache->dev->chip)) ||
           key->tib.spilled[0] ||
           agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
-          (!(cache->dev->chip == AGX_CHIP_G18G &&
+          (!(agx_chip_is_agx3d(cache->dev->chip) &&
              (key->tib.logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT ||
               key->tib.logical_format[0] == PIPE_FORMAT_R9G9B9E5_FLOAT)) &&
            !agx_g17g_rt0_eot_physical_format_supported(
@@ -955,7 +955,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    }
 
    /* Run 1139: the compacted key of a G18 single-sample mixed-format tile. */
-   const bool g18_native_mixed = cache->dev->chip == AGX_CHIP_G18G &&
+   const bool g18_native_mixed = agx_chip_is_agx3d(cache->dev->chip) &&
                                  agx_g18g_native_mixed_mask(&key->tib) != 0;
    struct agx_shader_key compiler_key = {
       .dev = agx_gather_device_key(cache->dev),
@@ -1185,7 +1185,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
       const bool lead_ok = m5
          ? agx3_build_m5_container_lead(image, lead_size,
                                         cache->dev->params.num_clusters_total)
-         : cache->dev->chip == AGX_CHIP_G18G
+         : agx_chip_is_agx3d(cache->dev->chip)
          /* G18G kernels keep the six-slot G17P lead they ran with (j873). */
          ? (agx3_build_container_lead(image, AGX_CHIP_G17P, 0), true)
          : (agx3_build_container_lead(image, cache->dev->chip, cache->dev->params.num_cores_per_cluster), true);

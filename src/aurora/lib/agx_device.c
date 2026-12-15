@@ -1826,7 +1826,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->libagx_programs = libagx_g13g;
    } else if (dev->chip == AGX_CHIP_G17P) {
       dev->libagx_programs = libagx_g17p;
-   } else if (dev->chip == AGX_CHIP_G18G) {
+   } else if (agx_chip_is_agx3d(dev->chip)) {
       /* Compiled as G17G and re-encoded as agx3d (asahi_clc), launched
        * through the M5 compute profile (agx_launch_precomp). */
       dev->libagx_programs = libagx_g18g;
@@ -1976,7 +1976,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      if (dev->chip == AGX_CHIP_G18G) {
+      if (agx_chip_is_agx3d(dev->chip)) {
          memset(map, 0, usc_base_size);
          if (!agx3_build_g18g_container_lead(map, usc_base_size))
             goto fail;

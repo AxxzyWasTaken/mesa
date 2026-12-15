@@ -339,7 +339,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_external_memory_host = agx_has_host_import(dev),
       .EXT_fragment_shader_interlock =
          !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip) ||
-         dev->chip == AGX_CHIP_G18G,
+         agx_chip_is_agx3d(dev->chip),
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -513,7 +513,7 @@ hk_get_device_features(
        * and a grounded memory-scoped CDM alias flush (sparseResidencyAliased);
        * keep both off on G18G until grounded while exposing sparseBinding,
        * sparseResidencyBuffer, and 2D/3D sparse image residency. */
-      .shaderResourceResidency = sparse && dev->chip != AGX_CHIP_G18G,
+      .shaderResourceResidency = sparse && !agx_chip_is_agx3d(dev->chip),
       .shaderResourceMinLod = true,
       .sparseBinding = sparse,
 
@@ -522,7 +522,7 @@ hk_get_device_features(
       .sparseResidency4Samples =
          sparse && agx_chip_has_sparse_residency_msaa(dev->chip),
       .sparseResidency8Samples = false,
-      .sparseResidencyAliased = sparse && dev->chip != AGX_CHIP_G18G,
+      .sparseResidencyAliased = sparse && !agx_chip_is_agx3d(dev->chip),
       .sparseResidencyImage2D = sparse,
       .sparseResidencyBuffer = sparse,
 
@@ -2699,7 +2699,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_query = true;
       supported_extensions.KHR_ray_tracing_position_fetch = true;
       supported_extensions.KHR_ray_tracing_pipeline =
-         pdev->dev.chip == AGX_CHIP_G18G || hk_m5_rt_supported(&pdev->dev);
+         agx_chip_is_agx3d(pdev->dev.chip) || hk_m5_rt_supported(&pdev->dev);
       supported_extensions.KHR_ray_tracing_maintenance1 =
          supported_extensions.KHR_ray_tracing_pipeline;
       supported_extensions.EXT_pipeline_library_group_handles =
@@ -2729,7 +2729,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * is lowered on M5 (AGX3C) and G18G (AGX3D tiled16); AGX3B stays off until
     * hardware-verified. */
    supported_extensions.NV_cooperative_matrix2 =
-      m5_cmat || pdev->dev.chip == AGX_CHIP_G18G;
+      m5_cmat || agx_chip_is_agx3d(pdev->dev.chip);
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);

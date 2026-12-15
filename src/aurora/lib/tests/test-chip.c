@@ -781,6 +781,7 @@ main(void)
                c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G);
       CHECK_EQ(agx_chip_has_variable_sample_locations(c),
                agx_chip_is_admitted(c) && c != AGX_CHIP_G18G);
+      CHECK_EQ(agx_chip_is_agx3d(c), c == AGX_CHIP_G18G);
       CHECK_EQ(agx_chip_zls_full_render_bounds(c), c == AGX_CHIP_G18G);
       CHECK_EQ(agx_chip_has_fragment_shader_barycentric(c),
                agx_chip_agx3_path(c) || c == AGX_CHIP_G13X ||

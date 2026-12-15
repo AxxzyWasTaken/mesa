@@ -311,7 +311,7 @@ agx_vdm_index_list_hal300_unk2(enum agx_chip chip, uint32_t uvs_word4)
 {
    const uint32_t n = (uvs_word4 & 0xffu) + ((uvs_word4 >> 16) & 0xffu);
 
-   if (chip != AGX_CHIP_G18G)
+   if (!agx_chip_is_agx3d(chip))
       return 7u;
 
    return n <= 9    ? 7u
@@ -327,7 +327,7 @@ agx_vdm_index_list_hal300_unk2(enum agx_chip chip, uint32_t uvs_word4)
 static inline enum agx_chip
 agx_vdm_index_list_record_chip(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G18G ? AGX_CHIP_G17G : chip;
+   return agx_chip_is_agx3d(chip) ? AGX_CHIP_G17G : chip;
 }
 
 /* Direct, indexed and indirect Index Lists, G18G included.
