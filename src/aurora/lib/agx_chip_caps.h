@@ -87,10 +87,10 @@ enum agx_chip_cap {
 
    /* Compressed single-sample depth layers holding a tracked uniform clear
     * value may start subsequent full-area depth-only LOAD passes from
-    * isp_bgobjdepth with z_load cleared (hk_zclear.c). Requires the HAL300
-    * render-resource draw-write hook (hk_m5_note_render_resources_slow()).
-    * Qualified on G17C; G17G, G17S, G17D, and G18G stay off until verified
-    * on hardware. */
+    * isp_bgobjdepth with z_load cleared (hk_zclear.c). Requires the draw-write
+    * invalidation hook in hk_m5_note_render_resources().
+    * Qualified on G16G, G17S, and G17C; G17G, G17D, G17P, and G18G stay off
+    * until verified on hardware. */
    AGX_CAP_ZCLEAR_DEPTH_LOAD = 1u << 12,
 
    /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
@@ -161,8 +161,8 @@ enum agx_chip_cap {
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
         AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK |            \
-        AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC |    \
-        AGX_CAP_ZLS_DEPTH_ONLY,                                                \
+        AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_ZCLEAR_DEPTH_LOAD |              \
+        AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC | AGX_CAP_ZLS_DEPTH_ONLY,          \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
