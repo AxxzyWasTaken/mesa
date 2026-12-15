@@ -21587,8 +21587,9 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
           ? (1u << 5) : 0u) |
       (obj->border_source != NULL ? (1u << 6) : 0u) |
       (twin_kind == HK_TWIN_MIN_LOD ? (1u << 7) : 0u);
-   /* hk_compile_twin() compiles for these as well. */
+   /* hk_compile_twin() compiles for these as well, and keeps sw_vs_source. */
    const uint8_t per_vertex_twin = obj->per_vertex_twin;
+   const uint8_t has_sw_vs_source = obj->sw_vs_source != NULL;
    const uint64_t per_vertex_slots = hk_twin_per_vertex_slots(obj, src, NULL);
 
    struct mesa_blake3 ctx;
@@ -21603,6 +21604,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    _mesa_blake3_update(&ctx, &effective_min_lod_mask,
                        sizeof(effective_min_lod_mask));
    _mesa_blake3_update(&ctx, &per_vertex_twin, sizeof(per_vertex_twin));
+   _mesa_blake3_update(&ctx, &has_sw_vs_source, sizeof(has_sw_vs_source));
    _mesa_blake3_update(&ctx, &per_vertex_slots, sizeof(per_vertex_slots));
    hk_hash_border_source(&ctx, src);
    if (src != obj->min_lod_source)
