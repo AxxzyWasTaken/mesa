@@ -1142,11 +1142,11 @@ agx3_alu_fadd_stage_ex(enum agx_isa_encoding enc, uint16_t staging_dest,
 }
 
 bool
-agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
-                         uint8_t staging_slot,
-                         const struct agx3_stage_fadd_src src[2],
-                         uint16_t wait_mask,
-                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
+                             uint8_t staging_slot,
+                             const struct agx3_stage_fadd_src src[2],
+                             bool saturate, uint16_t wait_mask,
+                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    if (enc != AGX_ISA_ENCODING_AGX3B || !src || !out || !len ||
        (staging_dest & 1) || staging_dest >= 256 || staging_slot < 1 ||
@@ -1203,12 +1203,14 @@ agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FADD_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FADD_UNIFORM ? 19
                                                                    : 18;
-      struct agx3_field_kv fields[24] = {
+      struct agx3_field_kv fields[26] = {
          {5, staging_dest}, {12, staging_slot}, {13, 0},
          {42, kind_B}, {val_B, sB->value},
          {25, kind_A}, {val_A, sA->value},
       };
       unsigned n = 7;
+      if (saturate)
+         fields[n++] = (struct agx3_field_kv){14, 1};
       if (sB->kind == AGX3_STAGE_FADD_REGISTER) {
          fields[n++] = (struct agx3_field_kv){44, sB->hint == AGX3_ALU_HINT_CACHE};
          fields[n++] = (struct agx3_field_kv){46, sB->hint == AGX3_ALU_HINT_DISCARD};
@@ -1246,6 +1248,17 @@ agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
    memcpy(out, best, best_len);
    *len = best_len;
    return true;
+}
+
+bool
+agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
+                         uint8_t staging_slot,
+                         const struct agx3_stage_fadd_src src[2],
+                         uint16_t wait_mask,
+                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   return agx3_alu_fadd_stage_full_sat(enc, staging_dest, staging_slot, src,
+                                       false, wait_mask, out, len);
 }
 
 bool

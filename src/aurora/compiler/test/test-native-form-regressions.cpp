@@ -2859,8 +2859,9 @@ TEST(NativeForms, TextureFmaStagingAdmission)
       }
       const bool progress = agx3_fuse_fma_texture_publications(b->shader);
       const bool full =
-         invalid == 0 || invalid == 3 || invalid == 4 || invalid == 9 ||
-         invalid == 10 || invalid == 12 || invalid == 13;
+         invalid == 0 || invalid == 3 || invalid == 4 || invalid == 5 ||
+         invalid == 9 || invalid == 10 || invalid == 12 || invalid == 13 ||
+         invalid == 16;
       const bool first_ok = full || invalid == 2;
       const bool second_ok = full || invalid == 5 || invalid == 6;
       const bool any_ok = first_ok || second_ok;
@@ -3958,7 +3959,10 @@ TEST(NativeForms, TextureFmulAndFaddStagingFusionAndRejections)
          EXPECT_EQ(second->src[0].type, AGX_INDEX_UNIFORM);
       }
 
-      const bool first_ok = k <= CASE_LAST_SUPPORTED;
+      const bool first_ok = k <= CASE_LAST_SUPPORTED ||
+                            k == CASE_REJECT_FMUL_SAT ||
+                            k == CASE_REJECT_FADD_SAT ||
+                            k == CASE_REJECT_FFMA_TWO_IMMS;
       const bool second_ok = k != CASE_REJECT_AGX3C;
       EXPECT_EQ(agx3_fuse_fma_texture_publications(b->shader),
                 first_ok || second_ok) << k;
@@ -4163,12 +4167,12 @@ TEST(NativeForms, TextureFmulAndFaddPublicationPacksWithoutCopy)
       else if (bad == 2)
          x = agx_fmul_to(b, out_null, agx_uniform(21, AGX_SIZE_32), r2);
       else if (bad == 3) {
-         x = agx_fmul_to(b, out_null, r2, r4);
-         x->saturate = true;
+         x = agx_ffma_to(b, out_null, agx_immediate_f(0.5f),
+                         agx_immediate_f(1.0f), r4);
       } else if (bad == 4) {
          x = agx_fmul_to(b, out_null, r2, r4);
       } else if (bad == 5) {
-         x = agx_ffma_to(b, out_null, r2, agx_immediate_f(0.5f),
+         x = agx_fadd_to(b, out_null, agx_immediate_f(0.5f),
                          agx_immediate_f(1.0f));
       } else if (bad == 6) {
          x = agx_ffma_to(b, out_null, agx_uniform(20, AGX_SIZE_32),

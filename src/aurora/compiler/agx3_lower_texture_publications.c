@@ -1019,11 +1019,11 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
 {
    if (!I || I->nr_dests != 1 ||
        I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
-       agx_channels(I->dest[0]) != 1 || I->saturate || I->agx3_tex_coord_stage)
+       agx_channels(I->dest[0]) != 1 || I->agx3_tex_coord_stage)
       return false;
 
    if (I->op == AGX_OPCODE_PERSP_MUL_AGX3) {
-      if (I->nr_srcs != 2 || I->imm > 0x7f)
+      if (I->saturate || I->nr_srcs != 2 || I->imm > 0x7f)
          return false;
       for (unsigned i = 0; i < 2; ++i) {
          const agx_index src = I->src[i];
@@ -1068,7 +1068,7 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
    /* Require at least one GPR operand, at most one immediate, and at least
     * one GPR multiplicand on FFMA (refusing U*U+R and multi-immediate forms
     * while admitting R*U+U, R*U+imm, R*imm+U, R*R+U, R*R+imm, R*U+R, etc.). */
-   if (regs == 0 || imms > 1)
+   if (regs == 0 || imms > (fma ? 2u : 1u))
       return false;
    if (fma && I->src[0].type != AGX_INDEX_NORMAL &&
        I->src[1].type != AGX_INDEX_NORMAL)
