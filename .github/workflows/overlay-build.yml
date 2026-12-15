@@ -1,7 +1,7 @@
 name: overlay-build
 run-name: overlay ${{ inputs.ref }} fc${{ inputs.fedora }} ${{ inputs.label }}
 
-# Build-only Mesa overlay on GitHub-hosted Arm64. Dispatch on aurora-wip
+# Build-only Mesa overlay on Namespace Arm64 runners. Dispatch on aurora-wip
 # and name the commit to build in `ref` (any branch, tag or SHA here).
 # The artifact is a DESTDIR tarball of the Gallium + Vulkan drivers for
 # Fedora 44 or 45 aarch64 plus build-info.txt and SHA256SUMS. Nothing is
@@ -36,7 +36,9 @@ permissions:
 
 jobs:
   mesa:
-    runs-on: ubuntu-24.04-arm
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/mesa' &&
+          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     # fc44 reuses the asahi.yml CI image (build deps preinstalled).
     container: ${{ inputs.fedora == '45' && 'registry.fedoraproject.org/fedora:45' || 'ghcr.io/aurora-silicon/mesa-ci:fedora44' }}
     timeout-minutes: 90
@@ -68,6 +70,7 @@ jobs:
           EXTRA: ${{ inputs.extra }}
           REL: ${{ inputs.fedora }}
           LABEL: ${{ inputs.label }}
+          RUNNER_LABEL: ${{ github.repository == 'aurora-silicon/mesa' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$PWD/src"
@@ -112,7 +115,7 @@ jobs:
             [[ -f "stage/usr/share/vulkan/icd.d/$icd" ]] || icd=asahi_icd.aarch64.json
             echo "repo=$GITHUB_REPOSITORY"; echo "sha=$sha"; echo "drivers=$drv"
             echo "fedora=$REL"; echo "llvm=$(llvm-config --version 2>/dev/null || true)"; echo "extra=$EXTRA"
-            echo "label=$LABEL"; echo "runner=ubuntu-24.04-arm ($(nproc) CPUs)"
+            echo "label=$LABEL"; echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"
             echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/$icd"
           } > "$D/build-info.txt"
