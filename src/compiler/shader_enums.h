@@ -1347,6 +1347,14 @@ enum gl_access_qualifier
     * out-of-bounds component write is dropped.
     */
    ACCESS_ROBUST_PER_COMPONENT = (1 << 29),
+
+   /**
+    * This load reads one part of a matrix, array or struct that the shader
+    * loads at once. Every load with this flag and the same parent deref is
+    * part of an access that covers the whole parent, so a bounds check of
+    * the access as a whole may treat them together.
+    */
+   ACCESS_COMPOSITE_PART = (1 << 30),
 };
 
 enum gl_tess_spacing

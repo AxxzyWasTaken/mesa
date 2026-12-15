@@ -196,6 +196,8 @@ struct hk_shader_info {
 
       struct poly_gs_info gs;
 
+      /* Compute only. Scheduling estimate, never a packing bound. */
+      uint16_t sibling_loop_ops;
 
 
       /* Used to initialize the union for other stages */
@@ -269,6 +271,8 @@ struct hk_shader_info {
    bool agx3_combined_sampler_valid;
    bool agx3_uses_root;
    bool agx3_gen1_fragment_rq;
+   /* Lowered to compact 88 B/thread Profile 1 SCS (0x0058000060010070). */
+   bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
@@ -1525,6 +1529,14 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
+/* hk_ssbo_addr_has_map() for a device: other chips carry the map slot where
+ * unbound sparse pages are left unmapped (agx_sparse_unmapped_alias()). */
+static inline bool
+hk_device_ssbo_addr_has_map(const struct agx_device *dev)
+{
+   return hk_ssbo_addr_has_map(dev->chip) || agx_sparse_unmapped_alias(dev);
+}
+
 static inline bool
 hk_cmat_robust_ssbo(bool feature_enabled,
                     const struct vk_pipeline_robustness_state *rs)
@@ -1533,6 +1545,25 @@ hk_cmat_robust_ssbo(bool feature_enabled,
           (rs->storage_buffers !=
               VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
            rs->null_storage_buffer_descriptor);
+}
+
+/* Whether an FP16xFP16 cooperative matrix of dimension `size` executes with a
+ * native FP16 accumulator in agx_nir_lower_cmat().
+ *
+ * AGX2 uses simd_matrix_fmadd16 (8x8), while AGX3B, AGX3C, and AGX3D use
+ * native f16matmad8x8 (and tile four 8x8 products for 16x16 when GEMM16 is
+ * absent).  Hardware 16x16 GEMM accumulates only in f32: widening f16
+ * accumulators to f32 and rounding back on every multiply-add adds exact
+ * conversion overhead per K-step, so only advertise native f16 accumulation. */
+static inline bool
+hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
+                             unsigned size)
+{
+   const bool native_f16_accum8 = enc == AGX_ISA_ENCODING_AGX2 ||
+                                  enc == AGX_ISA_ENCODING_AGX3B ||
+                                  enc == AGX_ISA_ENCODING_AGX3C ||
+                                  enc == AGX_ISA_ENCODING_AGX3D;
+   return native_f16_accum8 && (size == 8 || !gemm16);
 }
 
 static inline nir_address_format

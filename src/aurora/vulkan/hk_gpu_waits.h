@@ -133,6 +133,9 @@ struct hk_gpu_wait_timeline {
    bool gpu_only_perm_tainted;
    uint64_t gpu_only_value;
    uint64_t gpu_only_ext_value;
+   /* Highest GPU-submitted signal value ever begun on this timeline while
+    * untainted (valid across queues of this device). */
+   uint64_t gpu_max_value;
    /* Records in increasing value order, oldest first. */
    uint8_t count;
    struct hk_gpu_wait_record records[HK_GPU_WAIT_TIMELINE_RECORDS];
@@ -289,6 +292,13 @@ void hk_gpu_waits_taint_signals(struct hk_device *dev, uint32_t signal_count,
 bool hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
                                    const struct vk_sync *sync,
                                    uint64_t wait_value);
+
+/* Read-only check: if sync is an untainted private timeline tracked since init,
+ * writes the highest GPU-submitted signal value ever begun on it to
+ * *gpu_max_out and returns true. */
+bool hk_gpu_waits_timeline_gpu_max(struct hk_device *dev,
+                                   const struct vk_sync *sync,
+                                   uint64_t *gpu_max_out);
 
 /* A queue is being destroyed: drop every record referencing it. */
 void hk_gpu_waits_clear_queue(struct hk_device *dev,

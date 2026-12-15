@@ -79,6 +79,122 @@ agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
    return true;
 }
 
+bool
+agx3b_is_unary_float_op(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_SINC_AGX3:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+agx3b_uniform_unary_float_instruction(const agx_context *ctx,
+                                      const agx_instr *I, bool post_ra,
+                                      enum agx3b_unary_float_op *out_op)
+{
+   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+       ctx->is_preamble || I->nr_dests != 1 || I->nr_srcs != 1 || I->saturate)
+      return false;
+
+   enum agx3b_unary_float_op uop;
+   switch (I->op) {
+   case AGX_OPCODE_ROUNDEVEN:
+      uop = AGX3B_UNARY_ROUNDEVEN;
+      break;
+   case AGX_OPCODE_TRUNC:
+      uop = AGX3B_UNARY_TRUNC;
+      break;
+   case AGX_OPCODE_CEIL:
+      uop = AGX3B_UNARY_CEIL;
+      break;
+   case AGX_OPCODE_FLOOR:
+      uop = AGX3B_UNARY_FLOOR;
+      break;
+   case AGX_OPCODE_RCP:
+      uop = AGX3B_UNARY_RCP;
+      break;
+   case AGX_OPCODE_RSQRT:
+      uop = AGX3B_UNARY_RSQRT;
+      break;
+   case AGX_OPCODE_SRSQRT:
+      uop = AGX3B_UNARY_SQRT_STEP;
+      break;
+   case AGX_OPCODE_LOG2:
+      uop = AGX3B_UNARY_LOG2;
+      break;
+   case AGX_OPCODE_EXP2:
+      uop = AGX3B_UNARY_EXP2;
+      break;
+   case AGX_OPCODE_SINC_AGX3:
+      uop = AGX3B_UNARY_SINC;
+      break;
+   default:
+      return false;
+   }
+
+   const agx_index dest = I->dest[0], src = I->src[0];
+   if ((dest.type != AGX_INDEX_REGISTER &&
+        (post_ra || dest.type != AGX_INDEX_NORMAL)) ||
+       dest.memory || dest.abs || dest.neg || dest.discard ||
+       agx_channels(dest) != 1 ||
+       (dest.size != AGX_SIZE_16 && dest.size != AGX_SIZE_32))
+      return false;
+
+   if (post_ra &&
+       (dest.value >= 192 || (dest.size == AGX_SIZE_32 && (dest.value & 1))))
+      return false;
+
+   if (src.type != AGX_INDEX_UNIFORM || src.memory || src.cache ||
+       src.discard || src.kill || agx_channels(src) != 1 || src.value >= 512 ||
+       (src.size != AGX_SIZE_16 &&
+        !(src.size == AGX_SIZE_32 && !(src.value & 1))))
+      return false;
+
+   const bool dest_half = dest.size == AGX_SIZE_16;
+   const bool src_half = src.size == AGX_SIZE_16;
+   switch (uop) {
+   case AGX3B_UNARY_ROUNDEVEN:
+   case AGX3B_UNARY_TRUNC:
+   case AGX3B_UNARY_CEIL:
+   case AGX3B_UNARY_FLOOR:
+   case AGX3B_UNARY_RSQRT:
+      if (dest_half != src_half || (src_half && (src.abs || src.neg)))
+         return false;
+      break;
+   case AGX3B_UNARY_EXP2:
+      if (dest_half != src_half || (src_half && src.abs))
+         return false;
+      break;
+   case AGX3B_UNARY_SQRT_STEP:
+      if (dest_half || (src_half && (src.abs || src.neg)))
+         return false;
+      break;
+   case AGX3B_UNARY_SINC:
+      if (dest_half || src_half)
+         return false;
+      break;
+   case AGX3B_UNARY_RCP:
+   case AGX3B_UNARY_LOG2:
+      break;
+   }
+
+   if (out_op)
+      *out_op = uop;
+   return true;
+}
+
 /*
  * Not all instructions can take uniforms. Memory instructions can take
  * uniforms for their base source. Most forms use the lower half of the
@@ -133,6 +249,26 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
                  (size == AGX_SIZE_32 && !(value & 1))) &&
                 value < 512 && src_index < (op == AGX_OPCODE_FFMA ? 3 : 2);
       return encoding == AGX_ISA_ENCODING_AGX2 && !is_64;
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+      /* AGX3B unary float ops (f32rint/f32rcp/f32rsqrt/f32sqrtstep/f32log2/
+       * f32exp2) read directly from the 9-bit uniform file (f25=3, f19=0..511;
+       * aligned even u0..u510 for f32). Instruction-level width/modifier rules
+       * are enforced by agx3b_uniform_unary_float_instruction(). */
+      if (encoding == AGX_ISA_ENCODING_AGX3B)
+         return src_index == 0 && value < 512 &&
+                (size == AGX_SIZE_16 || (size == AGX_SIZE_32 && !(value & 1)));
+      return encoding == AGX_ISA_ENCODING_AGX2 && !is_64;
+   case AGX_OPCODE_SINC_AGX3:
+      return encoding == AGX_ISA_ENCODING_AGX3B && src_index == 0 &&
+             size == AGX_SIZE_32 && !(value & 1) && value < 512;
    case AGX_OPCODE_FLTNORM_AGX3:
       /* G17P colour packing has native uniform operands in both lanes.
        * Preserve aligned float32 sources instead of allocating temporary
@@ -1893,6 +2029,10 @@ agx_lower_uniform_sources(agx_context *ctx)
              I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
             (ctx->is_preamble || I->src[s].abs || I->src[s].neg ||
              I->src[s].memory || agx_channels(I->src[s]) != 1);
+         const bool copy_unary_float_uniform =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            agx3b_is_unary_float_op(I->op) &&
+            !agx3b_uniform_unary_float_instruction(ctx, I, false, NULL);
          /* A G17P select compares a uniform (a half, or an aligned word)
           * against an immediate zero directly, as Apple does for constant
           * buffer values and constant-program flags (agx3_alu_fcmp_select,
@@ -1996,7 +2136,7 @@ agx_lower_uniform_sources(agx_context *ctx)
              (s == first_uniform ||
               copy_minmax || copy_float_uniforms || copy_float_modifier ||
               copy_compare_uniform || copy_tex || copy_st_vary_uniform ||
-              copy_g18g_half_export ||
+              copy_unary_float_uniform || copy_g18g_half_export ||
               !(native_integer || native_m5_float || uniform_imm_compare ||
                 (s < 3 && keep_m5_float_uniform[s]) ||
                 (s < 4 && keep_isel_uniform[s]) ||

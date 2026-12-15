@@ -18,7 +18,7 @@
 #include <string.h>
 
 #include "aurora/compiler/agx3_graphics_program.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"

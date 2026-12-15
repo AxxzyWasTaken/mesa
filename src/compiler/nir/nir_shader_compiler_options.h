@@ -758,6 +758,18 @@ typedef struct nir_shader_compiler_options {
    /** Backend supports store_global_bounded intrinsics. */
    bool has_store_global_bounded;
 
+   /**
+    * Bounded storage-buffer loads only need their bounds checked per access,
+    * not per component (robustBufferAccess without robustBufferAccess2: an
+    * access with any byte out of bounds is out of bounds as a whole), so
+    * nir_lower_explicit_io keeps their vectors unless the access asks for
+    * per-component checks. spirv_to_nir marks the parts of a composite
+    * storage load ACCESS_COMPOSITE_PART, and nir_opt_load_store_vectorize
+    * merges robust storage loads only within one such composite load.
+    * Stores are still split. Requires has_load_global_bounded.
+    */
+   bool bounded_ssbo_loads_whole_access;
+
    /** Backend supports load/store_global_offset*/
    bool has_global_offset;
 

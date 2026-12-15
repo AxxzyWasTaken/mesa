@@ -84,15 +84,32 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
    return pipeline;
 }
 
+static uint32_t
+hk_rt_pipeline_wg_size_x_log2(const struct hk_ray_tracing_pipeline *pipeline)
+{
+   const struct hk_api_shader *s =
+      pipeline->shader ? pipeline->shader
+                       : (pipeline->kernel_count ? pipeline->kernels[0].shader
+                                                 : NULL);
+   if (s) {
+      const uint32_t wg_x = s->variants[0].b.info.workgroup_size[0];
+      if (wg_x == HK_RT_WORKGROUP_SIZE_X_64)
+         return HK_RT_WORKGROUP_SIZE_X_64_LOG2;
+      if (wg_x == HK_RT_WORKGROUP_SIZE_X_32)
+         return HK_RT_WORKGROUP_SIZE_X_32_LOG2;
+   }
+   return hk_rt_workgroup_size_x_log2();
+}
+
 static size_t
 hk_rt_global_stack_bytes(const struct hk_ray_tracing_pipeline *pipeline)
 {
    if (!pipeline->global_stack_stride)
       return 0;
 
-   return ALIGN_POT(
-      (size_t)HK_G18G_RT_GLOBAL_STACK_SLOTS * pipeline->global_stack_stride,
-      AIL_PAGESIZE);
+   const size_t slots = (size_t)HK_G18G_RT_GLOBAL_STACK_GROUPS *
+                        (size_t)(1u << hk_rt_pipeline_wg_size_x_log2(pipeline));
+   return ALIGN_POT(slots * pipeline->global_stack_stride, AIL_PAGESIZE);
 }
 
 static bool
@@ -213,7 +230,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
                                    record_addr, record_dims_addr, groups.gpu,
                                    dims_addr, handles_addr, templates.gpu,
                                    slot.gpu, count,
-                                   HK_RT_WORKGROUP_SIZE_X_LOG2);
+                                   hk_rt_pipeline_wg_size_x_log2(pipeline));
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
    if (!cs)
@@ -282,7 +299,7 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    libagx_trace_rays_select_setup(cmd, agx_1d(1), AGX_BARRIER_ALL, record_addr,
                                   record_dims_addr, groups_addr, dims_addr,
                                   handles_addr, count,
-                                  HK_RT_WORKGROUP_SIZE_X_LOG2);
+                                  hk_rt_pipeline_wg_size_x_log2(pipeline));
 
    /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
@@ -337,16 +354,16 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                                    &replay_bytes))
       return;
 
+   const uint32_t wg_log2 = hk_rt_pipeline_wg_size_x_log2(pipeline);
    uint32_t groups[3];
    if (pipeline->global_stack_stride) {
       const uint64_t total_rays = (uint64_t)width * height * depth;
-      const uint64_t needed_groups =
-         DIV_ROUND_UP(total_rays, HK_RT_WORKGROUP_SIZE_X);
+      const uint64_t needed_groups = DIV_ROUND_UP(total_rays, 1u << wg_log2);
       groups[0] = (uint32_t)MIN2(needed_groups, HK_G18G_RT_GLOBAL_STACK_GROUPS);
       groups[1] = 1;
       groups[2] = 1;
    } else {
-      hk_rt_launch_group_count(width, height, depth, groups);
+      hk_rt_launch_group_count_for_wg(width, height, depth, wg_log2, groups);
    }
 
    const VkDispatchIndirectCommand group_count = {
@@ -393,7 +410,8 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
 
    libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
                                     record_dims_addr, group_count_addr,
-                                    dims_addr, HK_RT_WORKGROUP_SIZE_X_LOG2);
+                                    dims_addr,
+                                    hk_rt_pipeline_wg_size_x_log2(pipeline));
 
    if (pipeline->global_stack_stride) {
       /* When simultaneous use isolates the megakernel launch into its own

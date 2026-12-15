@@ -35,11 +35,15 @@ hk_gen1_query_state(struct hk_cmd_buffer *cmd,
    if (!dev)
       return 0;
 
-   if (dev->gen1_rq_state) {
-      if (!dev->gen1_rq_state->va || !dev->gen1_rq_state->va->addr)
+   const bool compact = scs && dev->gen1_rq_instances &&
+      scs->packed == UINT64_C(0x0058000060010070);
+   struct agx_bo *cached =
+      compact ? dev->gen1_rq_compact_state : dev->gen1_rq_state;
+   if (cached) {
+      if (!cached->va || !cached->va->addr)
          return 0;
-      hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_state);
-      return dev->gen1_rq_state->va->addr;
+      hk_cmd_buffer_retain_bo(cmd, cached);
+      return cached->va->addr;
    }
 
    if (!scs || !dev->gen1_rq_user_image)
@@ -71,9 +75,10 @@ hk_gen1_query_state(struct hk_cmd_buffer *cmd,
  * launches also publish the packed SCS layout through a profile pointer.
  */
 bool
-hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
-                           unsigned context_words, bool profile,
-                           struct agx3_ioto_uniform_range *range)
+hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
+                              unsigned context_words, bool profile,
+                              bool candidates,
+                              struct agx3_ioto_uniform_range *range)
 {
    if (!cmd || !context || !range)
       return false;
@@ -91,7 +96,8 @@ hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
        context_words > HK_GEN1_RQ_MAX_CONTEXT_WORDS)
       return false;
 
-   const uint64_t packed = hk_gen1_ray_query_scs_layout(dev);
+   const bool use_candidates = candidates && dev->gen1_rq_candidates;
+   const uint64_t packed = hk_gen1_ray_query_scs_layout_for(dev, use_candidates);
    struct agx_scs_layout_gen2 scs;
    if (!agx_scs_layout_gen1_init(packed, &scs)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -159,7 +165,7 @@ hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
       context[3] = packed >> 32;
       context[20] = scs.end[5];
    }
-   if (dev->gen1_rq_candidates) {
+   if (use_candidates) {
       const uint32_t constants[] = {
          0x3fffffff, 0x3f7ffffe, 0x3f800001, 0x6000,     0x8000,
          0x10000,    0x60400,    0x3ffd0fe0, 0x914348a1, 0x100,
@@ -190,6 +196,16 @@ hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_code);
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_ift);
    return true;
+}
+
+bool
+hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
+                           unsigned context_words, bool profile,
+                           struct agx3_ioto_uniform_range *range)
+{
+   struct hk_device *dev = cmd ? hk_cmd_buffer_device(cmd) : NULL;
+   return hk_gen1_upload_rq_uniforms_ex(cmd, context, context_words, profile,
+                                        dev && dev->gen1_rq_candidates, range);
 }
 
 bool

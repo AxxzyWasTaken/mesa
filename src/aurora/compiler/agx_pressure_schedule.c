@@ -4323,8 +4323,12 @@ agx_ilp_effective_register_budget(agx_context *ctx)
          return MIN2(budget, rt_budget);
       }
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          ctx->key->has_scratch)
-         return MIN2(budget, AGX_AGX3B_RT_REGISTER_BUDGET);
+          ctx->key->has_scratch) {
+         unsigned rt_budget = ctx->m5_rt_register_budget
+                                 ? ctx->m5_rt_register_budget
+                                 : AGX_AGX3B_RT_REGISTER_BUDGET;
+         return MIN2(budget, rt_budget);
+      }
    }
 
    /* Keep the ILP scheduler budget at TIGHT (144) rather than DENSE (136) so

@@ -205,9 +205,15 @@ hk_DestroyEvent(VkDevice device, VkEvent _event,
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetEventStatus(VkDevice device, VkEvent _event)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   return p_atomic_read(event->status) ? VK_EVENT_SET : VK_EVENT_RESET;
+   VkResult result =
+      p_atomic_read(event->status) ? VK_EVENT_SET : VK_EVENT_RESET;
+   /* A submission failed by GPU recovery never writes the event; without
+    * this, a host polling for VK_EVENT_SET spins forever. */
+   VkResult status = vk_device_check_status(&dev->vk);
+   return status == VK_SUCCESS ? result : status;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -445,13 +451,10 @@ hk_dependency_waits_for_host(const VkDependencyInfo *info)
    return src == VK_PIPELINE_STAGE_2_NONE;
 }
 
-/* A wait polls the event word on the GPU, so a later host vkSetEvent is
- * honoured. A poll whose set never comes hangs the queue, which only G17P
- * recovers from; elsewhere the wait is the plain barrier below. */
 static bool
 hk_event_wait_polls(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P;
+   return hk_chip_event_wait_polls(dev->dev.chip);
 }
 
 VKAPI_ATTR void VKAPI_CALL

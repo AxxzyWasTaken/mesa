@@ -9,7 +9,7 @@
 #include "hk_image.h"
 #include "hk_physical_device.h"
 #include "hk_sparse.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 
 static void
 check_queries(struct hk_physical_device *pdev)
@@ -421,7 +421,7 @@ main(void)
       pdev->vk.supported_features.sparseResidency4Samples =
          agx_chip_has_sparse_residency_msaa(chips[i]);
       pdev->vk.supported_features.sparseResidencyImage3D =
-         agx_chip_has_cap(chips[i], AGX_CAP_SPARSE_RESIDENCY_3D);
+         agx_chip_has_sparse_residency_3d(chips[i]);
       assert(pdev->vk.supported_features.sparseResidencyImage3D);
       pdev->vk.properties.image2DViewOf3DSparse =
          pdev->vk.supported_features.sparseBinding &&

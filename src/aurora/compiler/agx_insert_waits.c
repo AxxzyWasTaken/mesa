@@ -6,7 +6,7 @@
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 
 #define AGX_MAX_PENDING (8)
 
