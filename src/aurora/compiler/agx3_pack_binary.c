@@ -1584,56 +1584,129 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
       if ((I->op != AGX_OPCODE_ST_VARY_MUL_AGX3 && !fma) ||
           I->nr_srcs != (fma ? 4 : 3))
          return false;
-      uint16_t src[3] = {0};
-      bool live[3] = {0}, discard[3] = {0}, neg[3] = {0};
       const bool agx3b = enc == AGX_ISA_ENCODING_AGX3B;
-      const bool uniform0 = I->src[1].type == AGX_INDEX_UNIFORM &&
-                            (fma || agx3b);
-      const bool imm0 = agx3b && I->src[1].type == AGX_INDEX_IMMEDIATE;
-      const bool is_fadd = fma && imm0 &&
-                           I->src[1].value == agx_minifloat_encode(1.0f);
-      const bool fadd_imm1 = is_fadd && I->src[3].type == AGX_INDEX_IMMEDIATE;
-      for (unsigned s = 1; s < I->nr_srcs; ++s) {
-         agx_index x = I->src[s];
-         const bool is_imm = (imm0 && s == 1) || (fadd_imm1 && s == 3);
-         const bool allow_neg = is_fadd && (s == 2 || (s == 3 && !fadd_imm1));
-         if (x.size != (is_imm ? AGX_SIZE_16 : AGX_SIZE_32) ||
-             agx_channels(x) != 1 || x.abs || (x.neg && !allow_neg) ||
-             x.memory ||
-             !(agx3_src_is_register(x) ||
-               (s == 1 && (uniform0 || imm0)) ||
-               (s == 3 && fadd_imm1)))
-            return false;
-         src[s - 1] = x.value;
-         neg[s - 1] = x.neg;
-         if (x.type != AGX_INDEX_UNIFORM && x.type != AGX_INDEX_IMMEDIATE) {
-            discard[s - 1] = x.discard || x.kill;
-            live[s - 1] = x.cache && !discard[s - 1];
-         }
-      }
       bool ok = false;
-      if (is_fadd) {
-         const uint16_t add_src[2] = {src[1], src[2]};
-         const bool add_neg[2] = {neg[1], neg[2]};
-         const enum agx3_alu_hint add_hints[2] = {
-            discard[1] ? AGX3_ALU_HINT_DISCARD
-            : live[1]  ? AGX3_ALU_HINT_CACHE
-                       : AGX3_ALU_HINT_NONE,
-            discard[2] ? AGX3_ALU_HINT_DISCARD
-            : live[2]  ? AGX3_ALU_HINT_CACHE
-                       : AGX3_ALU_HINT_NONE,
-         };
-         ok = agx3_alu_fadd_stage_ex(enc, staging_half, slot, add_src, add_neg,
-                                     fadd_imm1, add_hints, wait_mask, bytes,
-                                     &len);
-         if (!ok && (add_neg[0] || add_neg[1] || fadd_imm1))
+      if (agx3b) {
+         const bool is_fadd =
+            fma && I->src[1].type == AGX_INDEX_IMMEDIATE && !I->src[1].abs &&
+            !I->src[1].neg && !I->src[1].memory &&
+            I->src[1].size == AGX_SIZE_16 &&
+            I->src[1].value == agx_minifloat_encode(1.0f);
+         if (is_fadd) {
+            struct agx3_stage_fadd_src add_src[2] = {};
+            bool valid = true;
+            for (unsigned s = 0; valid && s < 2; ++s) {
+               const agx_index v = I->src[2 + s];
+               if (agx_channels(v) != 1 || v.memory) {
+                  valid = false;
+               } else if (v.type == AGX_INDEX_IMMEDIATE) {
+                  valid = v.size == AGX_SIZE_16 && !v.abs && !v.neg &&
+                          v.value <= UINT8_MAX;
+                  add_src[s] = (struct agx3_stage_fadd_src){
+                     .kind = AGX3_STAGE_FADD_IMMEDIATE,
+                     .value = v.value,
+                     .hint = AGX3_ALU_HINT_NONE,
+                  };
+               } else if (v.type == AGX_INDEX_UNIFORM) {
+                  valid = v.size == AGX_SIZE_32 && !(v.value & 1) &&
+                          v.value < 512;
+                  add_src[s] = (struct agx3_stage_fadd_src){
+                     .kind = AGX3_STAGE_FADD_UNIFORM,
+                     .value = v.value,
+                     .abs = v.abs,
+                     .neg = v.neg,
+                     .hint = AGX3_ALU_HINT_NONE,
+                  };
+               } else if (agx3_src_is_register(v)) {
+                  const bool disc = v.discard || v.kill;
+                  valid = v.size == AGX_SIZE_32 && !(v.value & 1) &&
+                          v.value < 256;
+                  add_src[s] = (struct agx3_stage_fadd_src){
+                     .kind = AGX3_STAGE_FADD_REGISTER,
+                     .value = v.value,
+                     .abs = v.abs,
+                     .neg = v.neg,
+                     .hint = disc      ? AGX3_ALU_HINT_DISCARD
+                             : v.cache ? AGX3_ALU_HINT_CACHE
+                                       : AGX3_ALU_HINT_NONE,
+                  };
+               } else {
+                  valid = false;
+               }
+            }
+            if (valid) {
+               ok = agx3_alu_fadd_stage_full_sat(enc, staging_half, slot,
+                                                 add_src, I->saturate,
+                                                 wait_mask, bytes, &len);
+            }
+         }
+         if (!ok) {
+            const unsigned count = fma ? 3 : 2;
+            struct agx3_stage_float_src fsrc[3] = {};
+            for (unsigned i = 0; i < count; ++i) {
+               const agx_index v = I->src[1 + i];
+               if (agx_channels(v) != 1 || v.memory)
+                  return false;
+               if (v.type == AGX_INDEX_IMMEDIATE) {
+                  if (v.size != AGX_SIZE_16 || v.abs || v.neg ||
+                      v.value > UINT8_MAX)
+                     return false;
+                  fsrc[i] = (struct agx3_stage_float_src){
+                     .kind = AGX3_STAGE_FMA_IMMEDIATE,
+                     .value = v.value,
+                  };
+               } else if (v.type == AGX_INDEX_UNIFORM) {
+                  if (v.size != AGX_SIZE_32 || (v.value & 1) || v.value >= 512)
+                     return false;
+                  fsrc[i] = (struct agx3_stage_float_src){
+                     .kind = AGX3_STAGE_FMA_UNIFORM,
+                     .value = v.value,
+                     .abs = v.abs,
+                     .neg = v.neg,
+                  };
+               } else if (agx3_src_is_register(v)) {
+                  const bool disc = v.discard || v.kill;
+                  if (v.size != AGX_SIZE_32 || (v.value & 1) || v.value >= 256)
+                     return false;
+                  fsrc[i] = (struct agx3_stage_float_src){
+                     .kind = AGX3_STAGE_FMA_REGISTER,
+                     .value = v.value,
+                     .abs = v.abs,
+                     .neg = v.neg,
+                     .live = v.cache && !disc,
+                     .discard = disc,
+                  };
+               } else {
+                  return false;
+               }
+            }
+            ok = fma ? agx3_stage_fma_full_sat(enc, staging_half, slot, fsrc,
+                                               I->saturate, wait_mask, bytes,
+                                               &len)
+                     : agx3_stage_mul_full_sat(enc, staging_half, slot, fsrc,
+                                               I->saturate, wait_mask, bytes,
+                                               &len);
+         }
+      } else {
+         if (I->saturate)
             return false;
-      }
-      if (!ok) {
+         uint16_t src[3] = {0};
+         bool live[3] = {0}, discard[3] = {0};
+         const bool uniform0 = I->src[1].type == AGX_INDEX_UNIFORM && fma;
+         for (unsigned s = 1; s < I->nr_srcs; ++s) {
+            agx_index x = I->src[s];
+            if (x.size != AGX_SIZE_32 || agx_channels(x) != 1 || x.abs ||
+                x.neg || x.memory ||
+                !(agx3_src_is_register(x) || (s == 1 && uniform0)))
+               return false;
+            src[s - 1] = x.value;
+            if (x.type != AGX_INDEX_UNIFORM) {
+               discard[s - 1] = x.discard || x.kill;
+               live[s - 1] = x.cache && !discard[s - 1];
+            }
+         }
          const enum agx3_stage_fma_source source0 =
-            uniform0 ? AGX3_STAGE_FMA_UNIFORM
-            : imm0   ? AGX3_STAGE_FMA_IMMEDIATE
-                     : AGX3_STAGE_FMA_REGISTER;
+            uniform0 ? AGX3_STAGE_FMA_UNIFORM : AGX3_STAGE_FMA_REGISTER;
          ok = fma ? agx3_stage_fma(enc, staging_half, slot, src, source0,
                                    live, discard, wait_mask, bytes, &len)
                   : agx3_stage_mul(enc, staging_half, slot, src, source0,
@@ -16579,7 +16652,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_persp_mul_encode(enc, &desc, bytes, &len))
                   AGX3_REFUSE(I);
             } else if (I->op == AGX_OPCODE_FADD) {
-               if (I->nr_srcs != 2 || I->saturate)
+               if (I->nr_srcs != 2)
                   AGX3_REFUSE(I);
                const bool flip = I->src[0].type == AGX_INDEX_IMMEDIATE ||
                                  I->src[0].type == AGX_INDEX_UNIFORM;
@@ -16623,14 +16696,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      };
                   }
                }
-               if (!agx3_alu_fadd_stage_full(enc, staging_dest,
-                                             native_coord_slot, src, wait,
-                                             bytes, &len))
+               if (!agx3_alu_fadd_stage_full_sat(enc, staging_dest,
+                                                 native_coord_slot, src,
+                                                 I->saturate, wait, bytes,
+                                                 &len))
                   AGX3_REFUSE(I);
             } else if (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_FFMA) {
                const bool fma = I->op == AGX_OPCODE_FFMA;
                const unsigned count = fma ? 3 : 2;
-               if (I->nr_srcs != count || I->saturate)
+               if (I->nr_srcs != count)
                   AGX3_REFUSE(I);
                const bool flip =
                   fma ? (I->src[1].type == AGX_INDEX_UNIFORM ||
@@ -16680,10 +16754,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   }
                }
                const bool ok =
-                  fma ? agx3_stage_fma_full(enc, staging_dest, native_coord_slot,
-                                            src, wait, bytes, &len)
-                      : agx3_stage_mul_full(enc, staging_dest, native_coord_slot,
-                                            src, wait, bytes, &len);
+                  fma ? agx3_stage_fma_full_sat(enc, staging_dest,
+                                                native_coord_slot, src,
+                                                I->saturate, wait, bytes, &len)
+                      : agx3_stage_mul_full_sat(enc, staging_dest,
+                                                native_coord_slot, src,
+                                                I->saturate, wait, bytes, &len);
                if (!ok)
                   AGX3_REFUSE(I);
             } else {

@@ -515,6 +515,13 @@ bool agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
                               uint16_t wait_mask,
                               uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+bool agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc,
+                                  uint16_t staging_dest, uint8_t staging_slot,
+                                  const struct agx3_stage_fadd_src src[2],
+                                  bool saturate, uint16_t wait_mask,
+                                  uint8_t out[AGX3_ALU_MAX_LENGTH],
+                                  uint8_t *len);
+
 /* Native f32 FMA with a minifloat multiplier and an optionally negated f32
  * register addend. The addend modifier remains fused and rounds only once. */
 bool agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,

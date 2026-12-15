@@ -18117,7 +18117,12 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       return false;
    }
 
+   bool immutable_uniforms = true;
    agx_foreach_instr_global(ctx, I) {
+      immutable_uniforms &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                            I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
       agx_foreach_ssa_dest(I, d)
          defs[I->dest[d].value] = I;
       agx_foreach_ssa_src(I, s)
@@ -18140,7 +18145,7 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       if (!P ||
           (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA &&
            (!is_agx3b || P->op != AGX_OPCODE_FADD)) ||
-          P->nr_dests != 1 || P->saturate ||
+          P->nr_dests != 1 || (!is_agx3b && P->saturate) ||
           P->dest[0].size != AGX_SIZE_32 || agx_channels(P->dest[0]) != 1)
          continue;
 
@@ -18149,43 +18154,60 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       agx_index a = add ? agx_immediate_f(1.0f) : P->src[0];
       agx_index b = add ? P->src[0] : P->src[1];
       agx_index c = add ? P->src[1] : (P->op == AGX_OPCODE_FFMA ? P->src[2] : agx_null());
-      if ((P->op == AGX_OPCODE_FFMA || (is_agx3b && P->op == AGX_OPCODE_FMUL)) &&
-          (b.type == AGX_INDEX_UNIFORM ||
-           (is_agx3b && b.type == AGX_INDEX_IMMEDIATE)) &&
-          a.type == AGX_INDEX_NORMAL) {
-         agx_index t = a;
-         a = b;
-         b = t;
-      }
-      if (add) {
-         if (b.type == AGX_INDEX_IMMEDIATE && c.type == AGX_INDEX_NORMAL) {
-            agx_index t = b;
-            b = c;
-            c = t;
+      if (is_agx3b) {
+         const unsigned count = P->op == AGX_OPCODE_FFMA ? 3 : 2;
+         unsigned regs = 0, uniforms = 0, imms = 0;
+         bool ok = P->nr_srcs == count;
+         for (unsigned s = 0; ok && s < count; ++s) {
+            const agx_index src = P->src[s];
+            if (agx_channels(src) != 1 || src.memory) {
+               ok = false;
+            } else if (src.type == AGX_INDEX_IMMEDIATE) {
+               ok = src.size == AGX_SIZE_16 && !src.abs && !src.neg &&
+                    src.value < 256;
+               imms++;
+            } else if (src.type == AGX_INDEX_UNIFORM) {
+               ok = immutable_uniforms && src.size == AGX_SIZE_32 &&
+                    !(src.value & 1) && src.value < 512;
+               uniforms++;
+            } else if (src.type == AGX_INDEX_NORMAL) {
+               ok = src.size == AGX_SIZE_32;
+               regs++;
+            } else {
+               ok = false;
+            }
          }
-         agx_index b_chk = b;
-         agx_index c_chk = c;
-         if (b_chk.type == AGX_INDEX_NORMAL)
-            b_chk.neg = false;
-         if (c_chk.type == AGX_INDEX_NORMAL)
-            c_chk.neg = false;
-         if (!agx3_vertex_alu_operand(b_chk, false, false) ||
-             !agx3_vertex_alu_operand(c_chk, false, true))
+         if (!ok || regs == 0)
             continue;
+         if (add) {
+            if (uniforms > 1 || imms > 1)
+               continue;
+         } else if (P->op == AGX_OPCODE_FMUL) {
+            if (imms > 1)
+               continue;
+         } else {
+            if (imms > 2 ||
+                (P->src[0].type != AGX_INDEX_NORMAL &&
+                 P->src[1].type != AGX_INDEX_NORMAL))
+               continue;
+         }
       } else {
-         const bool allow_u0 = fma || is_agx3b;
-         const bool allow_i0 = is_agx3b;
-         if (!agx3_vertex_alu_operand(a, allow_u0, allow_i0) ||
+         if (P->op == AGX_OPCODE_FFMA && b.type == AGX_INDEX_UNIFORM &&
+             a.type == AGX_INDEX_NORMAL) {
+            agx_index t = a;
+            a = b;
+            b = t;
+         }
+         if (!agx3_vertex_alu_operand(a, fma, false) ||
              !agx3_vertex_alu_operand(b, false, false) ||
              (fma && !agx3_vertex_alu_operand(c, false, false)))
             continue;
       }
 
       agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
-      if (fma)
-         agx_st_vary_fma_agx3(&bld, I->src[0], a, b, c);
-      else
-         agx_st_vary_mul_agx3(&bld, I->src[0], a, b);
+      agx_instr *fused = fma ? agx_st_vary_fma_agx3(&bld, I->src[0], a, b, c)
+                             : agx_st_vary_mul_agx3(&bld, I->src[0], a, b);
+      fused->saturate = P->saturate;
 
       agx_remove_instruction(I);
       agx_remove_instruction(P);

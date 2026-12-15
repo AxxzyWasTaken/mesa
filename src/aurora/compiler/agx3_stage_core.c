@@ -206,7 +206,8 @@ agx3_stage_mul(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
 static bool
 stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
                          uint8_t slot, const struct agx3_stage_float_src *src,
-                         uint16_t wait_mask, uint8_t out[16], uint8_t *len)
+                         bool saturate, uint16_t wait_mask, uint8_t out[16],
+                         uint8_t *len)
 {
    if (enc != AGX_ISA_ENCODING_AGX3B || !src || !out || !len || dest >= 256 ||
        (dest & 1) || slot < 1 || slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
@@ -242,7 +243,7 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
    /* Require at least one GPR operand, at most one immediate, and at least
     * one GPR multiplicand (refusing U*U+R and multi-immediate forms while
     * admitting R*U+U, R*U+imm, R*imm+U, R*R+U, R*R+imm, R*U+R, R*imm+R). */
-   if (regs == 0 || imms > 1 ||
+   if (regs == 0 || imms > (fma ? 2u : 1u) ||
        (src[0].kind != AGX3_STAGE_FMA_REGISTER &&
         src[1].kind != AGX3_STAGE_FMA_REGISTER))
       return false;
@@ -280,12 +281,14 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FMA_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FMA_UNIFORM ? 19
                                                                   : 18;
-      struct agx3_field_kv fields[32] = {
+      struct agx3_field_kv fields[34] = {
          KV(5, dest), KV(12, slot), KV(13, 0),
          KV(42, kind_B), KV(val_B, sB->value),
          KV(25, kind_A), KV(val_A, sA->value),
       };
       unsigned n = 7;
+      if (saturate)
+         fields[n++] = (struct agx3_field_kv)KV(14, 1);
       if (sB->kind == AGX3_STAGE_FMA_REGISTER) {
          fields[n++] = (struct agx3_field_kv)KV(44, sB->live);
          fields[n++] = (struct agx3_field_kv)KV(46, sB->discard);
@@ -345,12 +348,30 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
 }
 
 bool
+agx3_stage_mul_full_sat(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
+                        const struct agx3_stage_float_src src[2], bool saturate,
+                        uint16_t wait_mask, uint8_t out[16], uint8_t *len)
+{
+   return stage_mul_fma_full_agx3b(enc, false, dest, slot, src, saturate,
+                                   wait_mask, out, len);
+}
+
+bool
+agx3_stage_fma_full_sat(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
+                        const struct agx3_stage_float_src src[3], bool saturate,
+                        uint16_t wait_mask, uint8_t out[16], uint8_t *len)
+{
+   return stage_mul_fma_full_agx3b(enc, true, dest, slot, src, saturate,
+                                   wait_mask, out, len);
+}
+
+bool
 agx3_stage_mul_full(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
                     const struct agx3_stage_float_src src[2],
                     uint16_t wait_mask, uint8_t out[16], uint8_t *len)
 {
-   return stage_mul_fma_full_agx3b(enc, false, dest, slot, src, wait_mask, out,
-                                   len);
+   return agx3_stage_mul_full_sat(enc, dest, slot, src, false, wait_mask, out,
+                                  len);
 }
 
 bool
@@ -358,8 +379,8 @@ agx3_stage_fma_full(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
                     const struct agx3_stage_float_src src[3],
                     uint16_t wait_mask, uint8_t out[16], uint8_t *len)
 {
-   return stage_mul_fma_full_agx3b(enc, true, dest, slot, src, wait_mask, out,
-                                   len);
+   return agx3_stage_fma_full_sat(enc, dest, slot, src, false, wait_mask, out,
+                                  len);
 }
 
 static bool

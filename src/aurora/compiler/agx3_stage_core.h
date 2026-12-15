@@ -71,6 +71,18 @@ bool agx3_stage_fma_full(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
                          const struct agx3_stage_float_src src[3],
                          uint16_t wait_mask, uint8_t out[16], uint8_t *len);
 
+bool agx3_stage_mul_full_sat(enum agx_isa_encoding enc, uint16_t dest,
+                             uint8_t slot,
+                             const struct agx3_stage_float_src src[2],
+                             bool saturate, uint16_t wait_mask, uint8_t out[16],
+                             uint8_t *len);
+
+bool agx3_stage_fma_full_sat(enum agx_isa_encoding enc, uint16_t dest,
+                             uint8_t slot,
+                             const struct agx3_stage_float_src src[3],
+                             bool saturate, uint16_t wait_mask, uint8_t out[16],
+                             uint8_t *len);
+
 /* General-register source liveness is independent of staging liveness.
  * Vertex outputs may export the same GPR more than once; do not kill that
  * source merely because each staging value has a single UVSW consumer. */

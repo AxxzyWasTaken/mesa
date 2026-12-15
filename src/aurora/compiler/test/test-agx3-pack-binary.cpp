@@ -20202,10 +20202,54 @@ TEST(AGX3VertexExportAlu, StageFullFloatEncodeDecodeDisasmRoundTrip)
    expect_fma_fail(AGX_ISA_ENCODING_AGX3D, true, 0, 1, fma_ok, 0);
 
    const struct agx3_stage_float_src fma_two_imm[3] = {
-      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
       {AGX3_STAGE_FMA_IMMEDIATE, 0x30, false, false, false, false},
       {AGX3_STAGE_FMA_IMMEDIATE, 0x28, false, false, false, false},
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
    };
+   {
+      /* R * #imm + #imm and saturate (f14=1) encode and round-trip cleanly on AGX3B. */
+      const struct agx3_stage_float_src fma_r_ii[3] = {
+         {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+         {AGX3_STAGE_FMA_IMMEDIATE, 0x30, false, false, false, false},
+         {AGX3_STAGE_FMA_IMMEDIATE, 0x28, false, false, false, false},
+      };
+      for (bool sat : {false, true}) {
+         uint8_t out[16] = {0}, len = 0;
+         ASSERT_TRUE(agx3_stage_fma_full_sat(AGX_ISA_ENCODING_AGX3B, 8, 2,
+                                             fma_r_ii, sat, 0x05, out, &len));
+         uint64_t fields[AGX3_MAX_FIELDS];
+         memset(fields, 0xff, sizeof(fields));
+         ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+         EXPECT_EQ(fields[9], 5u);
+         EXPECT_EQ(fields[14], (uint64_t)sat);
+         check_disasm(out, len, "f32fma");
+      }
+      const struct agx3_stage_float_src mul_u_sat[2] = {
+         {AGX3_STAGE_FMA_REGISTER, 4, true, false, false, false},
+         {AGX3_STAGE_FMA_UNIFORM, 308, false, false, false, false},
+      };
+      uint8_t out[16] = {0}, len = 0;
+      ASSERT_TRUE(agx3_stage_mul_full_sat(AGX_ISA_ENCODING_AGX3B, 10, 3,
+                                          mul_u_sat, true, 0x03, out, &len));
+      uint64_t fields[AGX3_MAX_FIELDS];
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[14], 1u);
+      check_disasm(out, len, "f32mul");
+
+      const struct agx3_stage_fadd_src add_u_sat[2] = {
+         {AGX3_STAGE_FADD_REGISTER, 4, false, true, AGX3_ALU_HINT_NONE},
+         {AGX3_STAGE_FADD_UNIFORM, 300, false, false, AGX3_ALU_HINT_NONE},
+      };
+      ASSERT_TRUE(agx3_alu_fadd_stage_full_sat(AGX_ISA_ENCODING_AGX3B, 12, 4,
+                                               add_u_sat, true, 0x03, out, &len));
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[14], 1u);
+      check_disasm(out, len, "f32add");
+   }
    const struct agx3_stage_float_src fma_uu_r[3] = {
       {AGX3_STAGE_FMA_UNIFORM, 20, false, false, false, false},
       {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false},
@@ -25923,4 +25967,63 @@ TEST_F(AGX3PackBinary, Agx3bSplitSampleReusesCachedXYAcrossDeviceLoad)
    ASSERT_FALSE(code.empty());
    /* Both split 2D samples reuse bank 0 across the intervening DEVICE_LOAD. */
    EXPECT_EQ(b->shader->agx3_staging_halfs, 4u);
+}
+
+TEST(AGX3VertexExportAlu, Agx3bFullStagedVertexOutputFusionAndPack)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index r0 = agx_register(0, AGX_SIZE_32);
+   agx_index r2 = agx_register(2, AGX_SIZE_32);
+   agx_index u300 = agx_uniform(300, AGX_SIZE_32);
+   agx_index u308 = agx_uniform(308, AGX_SIZE_32);
+   agx_index u510 = agx_uniform(510, AGX_SIZE_32);
+
+   /* 0: FADD(r, high u300) with neg + sat */
+   agx_instr *i0 = agx_st_vary_fma_agx3(b, agx_immediate(0),
+                                        agx_immediate_f(1.0f), agx_neg(r0),
+                                        u300);
+   i0->saturate = true;
+   /* 1: FMUL(abs(r), #2.0) */
+   agx_st_vary_mul_agx3(b, agx_immediate(1), agx_abs(r0),
+                        agx_immediate_f(2.0f));
+   /* 2: FMUL.sat(r, high u308) */
+   agx_instr *i2 = agx_st_vary_mul_agx3(b, agx_immediate(2), r0, u308);
+   i2->saturate = true;
+   /* 3: FFMA(r, #0.5, #0.5) (dual immediate) */
+   agx_st_vary_fma_agx3(b, agx_immediate(3), r0, agx_immediate_f(0.5f),
+                        agx_immediate_f(0.5f));
+   /* 4: FFMA(u300, abs(r), neg(u510)) (dual high-bank uniform + mods) */
+   agx_st_vary_fma_agx3(b, agx_immediate(4), u300, agx_abs(r2), agx_neg(u510));
+   /* 5: FFMA.sat(r, r, u308) */
+   agx_instr *i5 = agx_st_vary_fma_agx3(b, agx_immediate(5), r0, r2, u308);
+   i5->saturate = true;
+   agx_stop(b);
+
+   struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin));
+   EXPECT_GT(bin.size, 0u);
+   util_dynarray_fini(&bin);
+
+   /* AGX3C must still reject saturate on ST_VARY_MUL_AGX3. */
+   agx_shader_key m5_key = {};
+   m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   m5_key.dev.chip = AGX_CHIP_G17G;
+   agx_builder *b_m5 = agx_test_builder(mem);
+   b_m5->shader->key = &m5_key;
+   b_m5->shader->stage = MESA_SHADER_VERTEX;
+   agx_instr *m5_i = agx_st_vary_mul_agx3(b_m5, agx_immediate(0), r0, r2);
+   m5_i->saturate = true;
+   agx_stop(b_m5);
+   struct util_dynarray m5_bin = UTIL_DYNARRAY_INIT;
+   EXPECT_FALSE(agx3_pack_binary(b_m5->shader, &m5_bin));
+   util_dynarray_fini(&m5_bin);
+
+   ralloc_free(mem);
 }
