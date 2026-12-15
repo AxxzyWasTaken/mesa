@@ -456,6 +456,20 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          b, nir_amul_imm(b, index, sizeof(struct hk_buffer_address)),
          hk_root_descriptor_offset(dynamic_buffers));
 
+      if (binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
+          ctx->ssbo_addr_format == nir_address_format_64bit_global) {
+         assert(num_components == 1 && bit_size == 64);
+         nir_def *desc = load_root(b, 1, 64, root_desc_offset, 16);
+         if (buffer_binding || always_valid) {
+            nir_intrinsic_instr *desc_intr = nir_def_as_intrinsic(desc);
+            nir_intrinsic_set_access(
+               desc_intr, nir_intrinsic_access(desc_intr) |
+                             (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
+                             (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+         }
+         return desc;
+      }
+
       assert(num_components == (map_address ? 5 : 4) && bit_size == 32);
       nir_def *desc = load_root(b, 4, 32, root_desc_offset, 16);
       if (buffer_binding || always_valid) {
@@ -562,6 +576,14 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
           map_address)
          return storage_address(b, desc, ctx);
 
+      if ((binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+           (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+            buffer_binding && num_components == 1 && bit_size == 64)) &&
+          ctx->ssbo_addr_format == nir_address_format_64bit_global) {
+         assert(num_components == 1 && bit_size == 64);
+         return desc;
+      }
+
       if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
          assert(num_components == (map_address ? 5 : 4) && bit_size == 32);
@@ -620,6 +642,10 @@ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
     * hand the ray-query lowering the wrong-shaped value. */
    if (desc_type == nir_descriptor_type_acceleration_structure)
       return load_descriptor(b, 1, 64, set, binding, index, 0, false, ctx);
+
+   if (desc_type == nir_descriptor_type_storage_buffer &&
+       ctx->ssbo_addr_format == nir_address_format_64bit_global)
+      return load_descriptor(b, 1, 64, set, binding, index, 0, true, ctx);
 
    const unsigned components =
       desc_type == nir_descriptor_type_storage_buffer &&
@@ -2428,6 +2454,18 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
 
    nir_def *desc;
    switch (ctx->ssbo_addr_format) {
+   case nir_address_format_64bit_global: {
+      nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
+      nir_def *offset = nir_channel(b, addr, 3);
+      /* Mask off the binding stride */
+      base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
+      desc = nir_load_global_constant_offset(
+         b, 1, 64, base, offset, .align_mul = 16, .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+      nir_def_rewrite_uses(&intrin->def, desc);
+      return true;
+   }
+
    case nir_address_format_64bit_global_32bit_offset:
    case nir_address_format_64bit_global_32bit_offset_map: {
       nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
@@ -2859,7 +2897,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .clamp_desc_array_bounds = hk_desc_index_clamped(rs),
 
       .ssbo_addr_format = hk_buffer_addr_format(
-         rs->storage_buffers, rs->null_storage_buffer_descriptor, false),
+         rs->storage_buffers, rs->null_storage_buffer_descriptor, false,
+         rs->shader_64bit_indexing),
       .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
    };
 
@@ -2880,7 +2919,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
    ctx.ssbo_addr_format = hk_buffer_addr_format(
       rs->storage_buffers, rs->null_storage_buffer_descriptor,
       ssbo_addr_has_map ||
-      ctx.descriptor_generation == AGX_DESCRIPTOR_GENERATION_10);
+      ctx.descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
+      rs->shader_64bit_indexing);
 
    /* First lower everything but complex SSBOs, then lower complex SSBOs.
     *

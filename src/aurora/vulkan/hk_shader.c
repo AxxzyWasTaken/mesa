@@ -316,7 +316,8 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
          hk_device_ssbo_addr_has_map(
-            &((struct hk_physical_device *)vk_pdev)->dev)),
+            &((struct hk_physical_device *)vk_pdev)->dev),
+         rs->shader_64bit_indexing),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
@@ -12651,8 +12652,12 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          bool lower_sparse)
 {
-   if (HK_PERF(dev, NOROBUST))
-      rs = &vk_robustness_disabled;
+   struct vk_pipeline_robustness_state norobust_rs;
+   if (HK_PERF(dev, NOROBUST)) {
+      norobust_rs = vk_robustness_disabled;
+      norobust_rs.shader_64bit_indexing = rs->shader_64bit_indexing;
+      rs = &norobust_rs;
+   }
    const struct vk_pipeline_robustness_state effective_rs =
       hk_effective_raw_access_robustness(nir, rs);
    rs = &effective_rs;
@@ -12660,7 +12665,8 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    const nir_address_format ssbo_addr_format =
       hk_buffer_addr_format(rs->storage_buffers,
                             rs->null_storage_buffer_descriptor,
-                            hk_device_ssbo_addr_has_map(&dev->dev));
+                            hk_device_ssbo_addr_has_map(&dev->dev),
+                            rs->shader_64bit_indexing);
 
    if (lower_sparse) {
       if (agx_chip_g17_m5(dev->dev.chip)) {
@@ -12999,8 +13005,12 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       bool lower_minmax, bool minmax_border_active,
                       bool lower_sparse_texel, bool can_post_lower)
 {
-   if (HK_PERF(dev, NOROBUST))
-      rs = &vk_robustness_disabled;
+   struct vk_pipeline_robustness_state norobust_rs_pre;
+   if (HK_PERF(dev, NOROBUST)) {
+      norobust_rs_pre = vk_robustness_disabled;
+      norobust_rs_pre.shader_64bit_indexing = rs->shader_64bit_indexing;
+      rs = &norobust_rs_pre;
+   }
 
    bool lowered_complex = false;
    /* Software sampler LOD bias must run before image-view minLod so explicit
@@ -13254,8 +13264,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    const bool already_preprocessed = nir->info.io_lowered;
    bool lowered_complex = false;
 
+   struct vk_pipeline_robustness_state norobust_rs_ex;
    if (HK_PERF(dev, NOROBUST)) {
-      rs = &vk_robustness_disabled;
+      norobust_rs_ex = vk_robustness_disabled;
+      norobust_rs_ex.shader_64bit_indexing = rs->shader_64bit_indexing;
+      rs = &norobust_rs_ex;
    }
    const struct vk_pipeline_robustness_state effective_rs =
       hk_effective_raw_access_robustness(nir, rs);
@@ -13624,7 +13637,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (!defer_sparse_bda) {
       const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
-         hk_device_ssbo_addr_has_map(&dev->dev));
+         hk_device_ssbo_addr_has_map(&dev->dev),
+         rs->shader_64bit_indexing);
       NIR_PASS(lowered_buf_io, nir, hk_nir_lower_bounded_ssbo_vector_stores,
                rs->storage_buffers, ssbo_addr_format);
       if (ssbo_addr_format == nir_address_format_64bit_global_32bit_offset ||
@@ -17129,7 +17143,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * offset. Null-descriptor bounds need no exact offset: their size is
        * zero, so every access fails the check. */
       .checked_offsets =
-         rs && (rs->storage_buffers !=
+         rs && (rs->shader_64bit_indexing ||
+                rs->storage_buffers !=
                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
                 rs->uniform_buffers !=
                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
@@ -18436,7 +18451,8 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
       .promote_constants = true,
       .promote_textures = true,
       .checked_offsets =
-         rs && (rs->storage_buffers !=
+         rs && (rs->shader_64bit_indexing ||
+                rs->storage_buffers !=
                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
                 rs->uniform_buffers !=
                    VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
@@ -19845,7 +19861,8 @@ hk_maybe_build_byte_stencil(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_device_ssbo_addr_has_map(&dev->dev));
+      hk_device_ssbo_addr_has_map(&dev->dev),
+      info->robustness->shader_64bit_indexing);
    out->tiled_nir = hk_nir_build_tiled_byte_stencil(NULL, nir, &out->plan,
                                                     ssbo_addr_format);
    return out->tiled_nir != NULL;
@@ -19867,7 +19884,8 @@ hk_maybe_build_2d_stencil(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_device_ssbo_addr_has_map(&dev->dev));
+      hk_device_ssbo_addr_has_map(&dev->dev),
+      info->robustness->shader_64bit_indexing);
    out->tiled_nir = hk_nir_build_tiled_2d_stencil(NULL, nir, &out->plan,
                                                   ssbo_addr_format);
    if (out->tiled_nir && hk_2d_stencil_sobel_nms_supported(&out->plan))
@@ -19897,7 +19915,8 @@ hk_maybe_build_compute_opt(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_device_ssbo_addr_has_map(&dev->dev));
+      hk_device_ssbo_addr_has_map(&dev->dev),
+      info->robustness->shader_64bit_indexing);
    out->opt_nir = hk_nir_build_compute_opt(NULL, nir, &out->plan,
                                            ssbo_addr_format);
    return out->opt_nir != NULL;

@@ -388,6 +388,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_sampler_filter_minmax = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
+      .EXT_shader_64bit_indexing = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
       .EXT_shader_image_atomic_int64 = true,
@@ -1003,6 +1004,9 @@ hk_get_device_features(
       .robustBufferAccess2 = true,
       .robustImageAccess2 = true,
       .nullDescriptor = true,
+
+      /* VK_EXT_shader_64bit_indexing */
+      .shader64BitIndexing = supported_extensions->EXT_shader_64bit_indexing,
 
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = supported_extensions->EXT_shader_atomic_float,

@@ -1612,8 +1612,12 @@ hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
 
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
-                      bool null_descriptor, bool map_metadata)
+                      bool null_descriptor, bool map_metadata,
+                      bool shader_64bit_indexing)
 {
+   if (shader_64bit_indexing)
+      return nir_address_format_64bit_global;
+
    /* A null buffer descriptor has a zero range.  Preserve that range through
     * explicit-I/O lowering even when ordinary robustness is disabled so null
     * loads return zero and null stores are discarded before touching the

@@ -73,7 +73,7 @@ lower_for_agx_passes(nir_shader *s, struct hk_descriptor_set_layout *layout)
    NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_ssbo,
             hk_buffer_addr_format(
                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false,
-               true));
+               true, false));
    NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_ubo,
             hk_ubo_addr_format(
                VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT));
@@ -287,7 +287,7 @@ check_ssbo_addr_format_matches_descriptor_gen(void)
 
    const nir_address_format g18_fmt = hk_buffer_addr_format(
       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false,
-      hk_ssbo_addr_has_map(AGX_CHIP_G18G));
+      hk_ssbo_addr_has_map(AGX_CHIP_G18G), false);
    CHECK(g18_fmt == nir_address_format_64bit_global_32bit_offset_map);
    CHECK(nir_address_format_num_components(g18_fmt) == 5);
 }
