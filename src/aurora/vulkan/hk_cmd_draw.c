@@ -4196,8 +4196,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G) has
     * an empty end-of-tile program only for single-layer, non-spilling colour
     * tiles (hk_build_m5_empty_bg_eot()), multisampled ones included. */
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cs != render->zls_first_cs || cmd->in_meta || render->color_read ||
        render->view_mask || render->layer_count > 1 ||
        (hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
@@ -4331,8 +4330,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    render->first_draw_seen = true;
    render->color_covered = 0;
    render->depth_covered = false;
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cmd->in_meta ||
        cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
@@ -8744,7 +8742,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * under queue->sync.stage_overlap when no explicit vertex dependency
     * exists. M5 and G18G schedule their render passes like native AGX3. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_native_or_m5(chip) && chip != AGX_CHIP_G18G)
+   if (!agx_chip_agx3_path(chip))
       hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
    if (suspend_resumable && cs && cs->end == end_before &&
@@ -9961,7 +9959,7 @@ hk_init_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out)
    out->patch_coord_buffer = hk_heap_base(cmd);
 }
 
-static void
+static bool
 hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
                       struct agx_draw draw)
 {
@@ -9969,43 +9967,45 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
 
    hk_init_tess_params(cmd, out);
 
-   uint32_t draw_stride_el = 5;
-   size_t draw_stride_B = draw_stride_el * sizeof(uint32_t);
+   const size_t draw_stride_B = HK_TESS_OUT_DRAW_STRIDE_B;
 
    if (!agx_is_indirect(draw.b) && !draw.restart) {
-      unsigned in_patches = draw.b.count[0] / out->input_patch_size;
-      unsigned unrolled_patches = in_patches * draw.b.count[1];
+      struct hk_direct_tess_blob_layout layout;
+      if (!hk_direct_tess_blob_layout(draw.b.count[0], draw.b.count[1],
+                                      out->input_patch_size,
+                                      out->output_patch_size,
+                                      out->tcs_stride_el, &layout)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
 
-      uint32_t alloc = 0;
-      uint32_t tcs_out_offs = alloc;
-      alloc += unrolled_patches * out->tcs_stride_el * sizeof(uint32_t);
+      struct agx_ptr blob = hk_pool_alloc(cmd, layout.total_B, 4);
+      if (!blob.cpu)
+         return false;
 
-      uint32_t patch_coord_offs = alloc;
-      alloc += unrolled_patches * sizeof(uint32_t);
-
-      uint32_t count_offs = alloc;
-      alloc += unrolled_patches * sizeof(uint32_t);
-
-      /* Single API draw */
-      uint32_t draw_offs = alloc;
-      alloc += draw_stride_B;
-
-      struct agx_ptr blob = hk_pool_alloc(cmd, alloc, 4);
-      out->tcs_buffer = blob.gpu + tcs_out_offs;
-      out->patches_per_instance = in_patches;
-      out->coord_allocs = blob.gpu + patch_coord_offs;
-      out->nr_patches = unrolled_patches;
-      out->out_draws = blob.gpu + draw_offs;
-      out->counts = blob.gpu + count_offs;
+      out->tcs_buffer = blob.gpu + layout.tcs_out_offs;
+      out->patches_per_instance = layout.in_patches;
+      out->coord_allocs = blob.gpu + layout.patch_coord_offs;
+      out->nr_patches = layout.unrolled_patches;
+      out->out_draws = blob.gpu + layout.draw_offs;
+      out->counts = blob.gpu + layout.count_offs;
    } else {
       /* Allocate 3x indirect global+local grids for VS/TCS/tess */
       uint32_t grid_stride = sizeof(uint32_t) * 6;
-      gfx->tess.grids = hk_pool_alloc(cmd, grid_stride * 3, 4).gpu;
+      struct agx_ptr grids = hk_pool_alloc(cmd, grid_stride * 3, 4);
+      if (!grids.cpu)
+         return false;
 
-      out->out_draws = hk_pool_alloc(cmd, draw_stride_B, 4).gpu;
+      struct agx_ptr out_draws = hk_pool_alloc(cmd, draw_stride_B, 4);
+      if (!out_draws.cpu)
+         return false;
+
+      gfx->tess.grids = grids.gpu;
+      out->out_draws = out_draws.gpu;
    }
 
    gfx->tess.out_draws = out->out_draws;
+   return true;
 }
 
 static struct hk_api_shader *
@@ -15518,9 +15518,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    if (check_vp_root) {
-      if (agx_chip_g17p_or_m5(dev->dev.chip) ||
-          (agx_chip_gen1_mesh(dev->dev.chip) &&
-           dev->vk.enabled_features.meshShader)) {
+      if (agx_chip_native_or_m5(dev->dev.chip) &&
+          dev->vk.enabled_features.meshShader) {
          const float height = dyn->vp.viewports[0].height;
          const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
          if (unlikely(memcmp(&desc->root.line_y_bias, &bias, sizeof(bias)) != 0))
@@ -17266,6 +17265,10 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
          .stride = binding.stride,
          .divisor = binding.divisor,
          .instanced = binding.input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
+         .binding = attr.binding,
+         .has_binding = attr.binding < 32,
+         .offset = attr.offset,
+         .has_offset = attr.offset <= UINT16_MAX,
       };
    }
 }
@@ -17392,6 +17395,36 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
                                                    sw_vs->info.vs.attribs_read))
             key->prolog.attribs[slot].unaligned = true;
+      }
+
+      /* Coalescing reads 32-bit-aligned chunks across adjacent attributes in
+       * one binding: require non-robust vertex inputs (matching Vulkan OOB
+       * rules without runtime per-attribute clamp equality), disabled
+       * legacyVertexAttributes (so dynamic VB rebinds cannot drop 4-byte
+       * alignment without invalidating the fast-link key), and a binding
+       * guaranteed 4-byte aligned by Vulkan format alignment rules. */
+      uint32_t binding_align4_mask = 0;
+      if (key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
+          !dev->vk.enabled_features.legacyVertexAttributes) {
+         u_foreach_bit(a, vi->attributes_valid) {
+            const struct vk_vertex_attribute_state attr = vi->attributes[a];
+            if (attr.binding >= 32 || (attr.offset & 3u) != 0)
+               continue;
+            const enum pipe_format pfmt = hk_format_to_pipe_format(attr.format);
+            const enum pipe_format ifmt = agx_vbo_internal_format(pfmt);
+            if (ifmt != PIPE_FORMAT_NONE &&
+                util_format_get_blocksize(ifmt) >= 4)
+               binding_align4_mask |= BITFIELD_BIT(attr.binding);
+         }
+      }
+      u_foreach_bit(a, vi->attributes_valid) {
+         if (!(sw_vs->info.vs.attribs_read & BITFIELD64_BIT(a)))
+            continue;
+         unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
+                                         BITFIELD64_MASK(a));
+         const unsigned b = vi->attributes[a].binding;
+         if (b >= 32 || !(binding_align4_mask & BITFIELD_BIT(b)))
+            key->prolog.attribs[slot].has_offset = false;
       }
    }
 }
@@ -18255,7 +18288,7 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G18G ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        cmd->in_meta || !cs || !gfx->root || !hw_vs || hw_vs != sw_vs ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        !linked_vs || !hw_vs->b.info.agx3_preamble_hoistable ||
@@ -18871,12 +18904,11 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Mesh lines read the bias from the root (hk_shader.c line_bias_root_B).
-    * G16G sets it only on devices that can draw meshes, so its other devices
-    * keep their root uploads. */
+    * Set it only on devices that can draw meshes, so ordinary graphics
+    * workloads keep their root uploads across viewport height changes. */
    if (IS_DIRTY(VP_VIEWPORTS) &&
-       (agx_chip_g17p_or_m5(dev->dev.chip) ||
-        (agx_chip_gen1_mesh(dev->dev.chip) &&
-         dev->vk.enabled_features.meshShader))) {
+       agx_chip_native_or_m5(dev->dev.chip) &&
+       dev->vk.enabled_features.meshShader) {
       const float height = dyn->vp.viewports[0].height;
       const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
       if (desc->root.line_y_bias != bias) {
@@ -19221,6 +19253,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct agx_ptr tess_args = {0};
    if (gfx->shaders[MESA_SHADER_TESS_EVAL]) {
       tess_args = hk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
+      if (!tess_args.cpu)
+         return;
       if (gfx->descriptors.root.draw.tess_params != tess_args.gpu) {
          gfx->descriptors.root.draw.tess_params = tess_args.gpu;
          hk_root_mark_dirty(&gfx->descriptors);
@@ -19320,8 +19354,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Tess parameters consume the final root address, so allocate their stable
     * storage before root publication and fill it only after publication. */
    if (tess_args.cpu) {
-      assert(gfx->root);
-      hk_upload_tess_params(cmd, tess_args.cpu, draw);
+      if (!gfx->root || !hk_upload_tess_params(cmd, tess_args.cpu, draw))
+         return;
    }
 
    /* Hardware dynamic state must be deferred until after the root and fast
@@ -23982,6 +24016,55 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static bool
+hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+                         enum mesa_prim prim, struct agx_draw *out_draw)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool materialize_ib = agx_chip_agx3_path(dev->dev.chip);
+   uint32_t count = 0;
+   uint32_t ib_B = 0;
+
+   if (!hk_direct_adj_remap(draw.b.count[0], prim, materialize_ib, &count,
+                            &ib_B)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+
+   /* Software indexing hands the remap to the VS prolog, which a G17P
+    * hardware vertex shader never observes: it reads its invocation
+    * index straight from SR 0xdd rather than the
+    * AGX_ABI_VIN_VERTEX_ID the prolog exports, so every adjacency
+    * draw fetched in[i] where it owed in[map(i)].  Materialise the
+    * mapping as an index buffer instead and let the input assembler
+    * apply it, which is the one path the vertex stage does see. */
+   if (count > 0 && materialize_ib) {
+      uint64_t ib = hk_pool_alloc(cmd, ib_B, 4).gpu;
+      if (!ib)
+         return false;
+
+      /* Take the index buffer straight off the draw rather than out
+       * of poly_vertex_params, which is only uploaded when the linked
+       * vertex shader asked for software indexing. */
+      libagx_write_adj_indices(
+         cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_PREGFX, ib,
+         draw.indexed ? agx_draw_index_buffer(draw) : 0,
+         draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
+         draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
+         draw.indexed ? draw.index_bias : draw.start, prim);
+
+      *out_draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
+                                   draw.start_instance, ib, ib_B,
+                                   AGX_INDEX_SIZE_U32, false);
+   } else {
+      *out_draw = (struct agx_draw){
+         .b = agx_3d(count, draw.b.count[1], 1),
+      };
+   }
+
+   return true;
+}
+
 static __attribute__((hot)) void
 hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
              struct hk_robust_index_batch *batch)
@@ -24300,6 +24383,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                           "allocation size is conservative");
 
             uint64_t out_draw = hk_pool_alloc(cmd, size, 4).gpu;
+            if (!out_draw)
+               return;
             struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
             if (agx_chip_agx3_path(dev->dev.chip)) {
@@ -24334,39 +24419,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                draw = agx_draw_indirect(out_draw);
             }
          } else {
-            unsigned count = libagx_remap_adj_count(draw.b.count[0], prim);
-            struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-            /* Software indexing hands the remap to the VS prolog, which a G17P
-             * hardware vertex shader never observes: it reads its invocation
-             * index straight from SR 0xdd rather than the
-             * AGX_ABI_VIN_VERTEX_ID the prolog exports, so every adjacency
-             * draw fetched in[i] where it owed in[map(i)].  Materialise the
-             * mapping as an index buffer instead and let the input assembler
-             * apply it, which is the one path the vertex stage does see. */
-            if (count > 0 &&
-                agx_chip_agx3_path(dev->dev.chip)) {
-               unsigned ib_B = count * sizeof(uint32_t);
-               uint64_t ib = hk_pool_alloc(cmd, ib_B, 4).gpu;
-
-               /* Take the index buffer straight off the draw rather than out
-                * of poly_vertex_params, which is only uploaded when the linked
-                * vertex shader asked for software indexing. */
-               libagx_write_adj_indices(
-                  cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_PREGFX, ib,
-                  draw.indexed ? agx_draw_index_buffer(draw) : 0,
-                  draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
-                  draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-                  draw.indexed ? draw.index_bias : draw.start, prim);
-
-               draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
-                                       draw.start_instance, ib, ib_B,
-                                       AGX_INDEX_SIZE_U32, false);
-            } else {
-               draw = (struct agx_draw){
-                  .b = agx_3d(count, draw.b.count[1], 1),
-               };
-            }
+            if (!hk_lower_direct_adj_draw(cmd, draw, prim, &draw))
+               return;
          }
       }
 

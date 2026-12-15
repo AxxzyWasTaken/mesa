@@ -849,8 +849,11 @@ main(void)
    check_m5_qtb_layout();
    check_m5_root_bounds_words();
    check_m5_quantization_scale();
-   for (uint32_t generation = 10; generation < 20; ++generation)
-      assert(hk_agx3_gen1_records_first(generation) == (generation == 15));
+   for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
+      const bool expect_g15 =
+         agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_G15;
+      assert(hk_agx3_gen1_records_first(chip) == expect_g15);
+   }
    const struct hk_gen1_leaf_programs *blocks_first = hk_gen1_leaf_programs(false);
    const struct hk_gen1_leaf_programs *records_first = hk_gen1_leaf_programs(true);
    size_t own_B;

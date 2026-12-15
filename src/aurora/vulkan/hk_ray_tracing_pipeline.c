@@ -4637,15 +4637,13 @@ hk_compile_rt_kernel(
 }
 
 /*
- * On G15G, G15S, G16G, G17P, and M5, one kernel per ray-generation group;
+ * On native AGX3 (G15/G16/G17P) and M5, one kernel per ray-generation group;
  * elsewhere the pipeline is compiled as a single megakernel.
  */
 static bool
 hk_rt_per_raygen_kernels(const struct hk_device *dev)
 {
-   return agx_chip_g17p_or_m5(dev->dev.chip) ||
-          dev->dev.chip == AGX_CHIP_G15G || dev->dev.chip == AGX_CHIP_G15S ||
-          dev->dev.chip == AGX_CHIP_G16G;
+   return agx_chip_native_or_m5(dev->dev.chip);
 }
 
 /*
@@ -5004,7 +5002,7 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
    const bool is_library =
       (vk_rt_pipeline_create_flags(info) &
        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
-   if (!is_library && agx_chip_g17p_or_m5(dev->dev.chip)) {
+   if (!is_library && hk_chip_lazy_sparse_bda(dev->dev.chip)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       const uint32_t sparse_bda =
          p_atomic_read(&pdev->sparse_bda_residency) != 0;

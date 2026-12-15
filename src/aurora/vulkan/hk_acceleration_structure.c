@@ -3700,8 +3700,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
     * cache keys tell the two kinds of device apart (HK_FEAT_RAY_TRACING). */
    dev->g17p_native_as = hk_gen1_as_enabled(&dev->dev) &&
                          hk_rt_features_enabled(&dev->vk.enabled_features);
-   dev->gen1_records_first =
-      hk_agx3_gen1_records_first(dev->dev.params.gpu_generation);
+   dev->gen1_records_first = hk_agx3_gen1_records_first(dev->dev.chip);
    /* AS-only G16S devices must never allocate the generated intersectors,
     * fixed ray program binds, IFT or render/compute SCS state. The kernel
     * deliberately rejects traversal on the 25G83 firmware variant. */

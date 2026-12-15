@@ -16012,8 +16012,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
-      if (agx_chip_native_or_m5(dev->dev.chip) ||
-          dev->dev.chip == AGX_CHIP_G18G)
+      if (agx_chip_agx3_path(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
    unsigned nr_vbos = 0;
@@ -20209,13 +20208,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       NIR_PASS(_, nir, nir_opt_constant_folding);
       const bool sw_task = agx_chip_gen1_mesh(dev->dev.chip) &&
          !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
-      if (agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_native_or_m5(dev->dev.chip))
          NIR_PASS(_, nir, hk_lower_mesh_queries, !sw_task);
       const bool clip_m1_1 =
          hk_mesh_clip_m1_1(dev->vk.enabled_features.depthClipControl, state);
       /* G17P and M5 remap the exported z instead (agx_nir_lower_gen1_mesh /
        * agx_nir_lower_m5_mesh). */
-      if (clip_m1_1 && !(agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip))) {
+      if (clip_m1_1 && !agx_chip_native_or_m5(dev->dev.chip)) {
          /* Mesh outputs cannot go through output temporaries. Refuse what
           * the lowering cannot convert rather than render the wrong depth. */
          if (!agx_nir_clip_m1_1_complete(nir)) {
@@ -20246,8 +20245,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    m5_mesh_layout:;
       bool layout_ok = m5_mesh ? agx_m5_mesh_gather_varyings(nir, &varyings)
                               : agx_gen1_mesh_gather_varyings(nir, &varyings);
-      varyings.clip_m1_1 = clip_m1_1 && (agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip));
-      if ((agx_chip_gen1_mesh(dev->dev.chip) || m5_mesh) &&
+      varyings.clip_m1_1 = clip_m1_1 && agx_chip_native_or_m5(dev->dev.chip);
+      if (agx_chip_native_or_m5(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
          varyings.line_bias_root_B = hk_root_descriptor_offset(line_y_bias);
          if (layout_ok && stipple_mode != 0)
@@ -20783,6 +20782,32 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                      dev, shader,
                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT),
                };
+
+               /* Static vertex input compiles before vb.addr/vb.range are
+                * known: gate coalescing on non-robust vertex inputs, disabled
+                * legacyVertexAttributes, and a spec-guaranteed 4-byte-aligned
+                * binding (any attribute on that binding with a 4-byte-aligned
+                * offset and >=4-byte fetch element alignment). */
+               uint32_t binding_align4_mask = 0;
+               if (agx_rs.level == AGX_ROBUSTNESS_DISABLED &&
+                   !dev->vk.enabled_features.legacyVertexAttributes) {
+                  for (unsigned a = 0; a < AGX_MAX_ATTRIBS; ++a) {
+                     const struct agx_velem_key *k = &key->vs.attribs[a];
+                     if (!k->format || !k->has_binding || !k->has_offset ||
+                         (k->offset & 3u) != 0)
+                        continue;
+                     const enum pipe_format ifmt =
+                        agx_vbo_internal_format(k->format);
+                     if (ifmt != PIPE_FORMAT_NONE &&
+                         util_format_get_blocksize(ifmt) >= 4)
+                        binding_align4_mask |= BITFIELD_BIT(k->binding);
+                  }
+               }
+               for (unsigned s = 0; s < AGX_MAX_ATTRIBS; ++s) {
+                  if (!attribs[s].has_binding ||
+                      !(binding_align4_mask & BITFIELD_BIT(attribs[s].binding)))
+                     attribs[s].has_offset = false;
+               }
 
                if (hk_chip_raw_vbo_fetch(dev->dev.chip))
                   agx_nir_lower_vbo_raw(clone, attribs, agx_rs,
@@ -23165,8 +23190,7 @@ enum hk_serialized_variant {
 static bool
 hk_shader_has_pack_loop_bound(enum agx_chip chip, mesa_shader_stage stage)
 {
-   return stage == MESA_SHADER_COMPUTE &&
-          (agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G);
+   return stage == MESA_SHADER_COMPUTE && agx_chip_agx3_path(chip);
 }
 
 static void
@@ -25373,7 +25397,7 @@ struct hk_shader *
 hk_shader_get_preamble_cs(struct hk_device *dev, struct hk_shader *vs)
 {
    if (!vs || !vs->preamble_nir || !vs->b.info.agx3_preamble_hoistable ||
-       !agx_chip_native_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G18G)
+       !agx_chip_native_or_m5(dev->dev.chip))
       return NULL;
 
    if (p_atomic_read(&vs->preamble_cs_attempted))

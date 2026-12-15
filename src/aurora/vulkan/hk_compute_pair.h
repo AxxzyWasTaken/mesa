@@ -315,8 +315,7 @@ struct hk_compute_pair_dispatch {
 static inline bool
 hk_compute_pair_fusion_chip(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
-          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+   return agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
 }
 
 /* Chips whose standalone compute-dispatch path compiles and selects compute
@@ -326,7 +325,7 @@ static inline bool
 hk_compute_alt_chip(enum agx_chip chip)
 {
    return agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 ||
-          agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+          agx_chip_agx3_path(chip);
 }
 
 bool hk_fused_compute_shader_eligible(const struct hk_device *dev,
