@@ -10779,7 +10779,9 @@ test_g17p_barycentric_coords(void)
       }
    }
 
-   /* 2. Noperspective load_barycentric_coord_pixel (no RHW needed) */
+   /* 2. Noperspective load_barycentric_coord_pixel: derived from the
+    * perspective words and RHW, the linear words telling points and lines
+    * apart (linear_hw_weights()). */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-linear-pixel");
@@ -10792,17 +10794,22 @@ test_g17p_barycentric_coords(void)
       bool ok = compile_agx3b_fs_part(s, &part);
       ralloc_free(s);
       if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 1 ||
-          part.info.varyings.fs.nr_cf != 2) {
+          part.info.varyings.fs.nr_bindings != 3 ||
+          part.info.varyings.fs.nr_cf != 5) {
          fprintf(stderr, "bary linear pixel failed: ok=%d bindings=%u cf=%u\n",
                  ok, part.info.varyings.fs.nr_bindings,
                  part.info.varyings.fs.nr_cf);
          free(part.binary);
          return false;
       }
-      const struct agx_cf_binding *bc_b = &part.info.varyings.fs.bindings[0];
-      bool match = bc_b->barycentric && bc_b->smooth && !bc_b->perspective &&
-                   bc_b->offset == 0 && bc_b->count == 2;
+      const struct agx_cf_binding *rhw = &part.info.varyings.fs.bindings[0];
+      const struct agx_cf_binding *persp_b = &part.info.varyings.fs.bindings[1];
+      const struct agx_cf_binding *lin_b = &part.info.varyings.fs.bindings[2];
+      bool match = rhw->slot == VARYING_SLOT_POS && rhw->offset == 3 &&
+                   !rhw->perspective && persp_b->barycentric &&
+                   persp_b->perspective && persp_b->count == 2 &&
+                   lin_b->barycentric && !lin_b->perspective &&
+                   lin_b->count == 2;
       free(part.binary);
       if (!match) {
          fprintf(stderr, "bary linear pixel binding mismatch\n");

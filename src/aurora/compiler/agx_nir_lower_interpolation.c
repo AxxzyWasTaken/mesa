@@ -132,51 +132,154 @@ is_barycentric_coord_intrinsic(nir_intrinsic_op op)
 }
 
 static nir_def *
+barycentric_at(nir_builder *b, nir_intrinsic_instr *intr,
+               enum glsl_interp_mode mode)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+      return nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
+   case nir_intrinsic_load_barycentric_coord_centroid:
+      return nir_load_barycentric_centroid(b, 32, .interp_mode = mode);
+   case nir_intrinsic_load_barycentric_coord_sample:
+      return nir_load_barycentric_sample(b, 32, .interp_mode = mode);
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+      return nir_load_barycentric_at_sample(b, 32, intr->src[0].ssa,
+                                            .interp_mode = mode);
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+      return nir_load_barycentric_at_offset(b, 32, intr->src[0].ssa,
+                                            .interp_mode = mode);
+   default:
+      UNREACHABLE("not a barycentric coord intrinsic");
+   }
+}
+
+static nir_def *
+barycentric_coefficients(nir_builder *b, gl_varying_slot slot,
+                         unsigned component, enum glsl_interp_mode mode)
+{
+   return nir_load_coefficients_agx(
+      b, nir_imm_int(b, 0), .component = component, .interp_mode = mode,
+      .io_semantics = {.location = slot, .num_slots = 1});
+}
+
+/*
+ * The rasterizer's barycentric words of a vertex the clipper makes are those
+ * of a perspective-correct varying, whatever the vertex stage's other
+ * varyings are: measured on G17P, a clipped triangle and a clipped line read
+ * BaryCoord exactly and BaryCoordNoPersp up to 0.13 off through the linear
+ * coefficients. So derive the linear weights of hardware vertices 0 and 1
+ * from the perspective ones.
+ *
+ * The perspective coefficients hold the planes of q_i = b_i / w, affine in
+ * the screen, and those are the original primitive's however it was clipped;
+ * so is the plane of 1 / w (W), and q_2 = 1 / w - q_0 - q_1. The linear weight
+ * is l_i = w_i q_i with w_i the clip w of vertex i, and the l_i add to 1
+ * everywhere: sum w_i q_i is the constant 1, whose x, y and constant terms
+ * give w_i. A line's q_2 is 0 and its gradients parallel, so its two w_i
+ * come from the constant term and the larger gradient term; a point's weights
+ * are (1, 0). The linear planes, wrong values on a clipped primitive but
+ * still adding to 1, tell the three apart.
+ */
+static nir_def *
+linear_hw_weights(nir_builder *b, nir_intrinsic_instr *intr, nir_def *bary)
+{
+   nir_def *weights = nir_load_interpolated_input(
+      b, 2, 32, barycentric_at(b, intr, INTERP_MODE_SMOOTH), nir_imm_int(b, 0),
+      .component = 0, .dest_type = nir_type_float32,
+      .io_semantics = {.location = AGX_BARYCENTRIC_PERSP_SLOT, .num_slots = 1});
+   nir_def *rhw = nir_load_interpolated_input(
+      b, 1, 32, bary, nir_imm_int(b, 0), .component = 3,
+      .dest_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+
+   nir_def *q[3];
+   for (unsigned i = 0; i < 2; ++i) {
+      q[i] = barycentric_coefficients(b, AGX_BARYCENTRIC_PERSP_SLOT, i,
+                                      INTERP_MODE_SMOOTH);
+   }
+   nir_def *plane_w = barycentric_coefficients(b, VARYING_SLOT_POS, 3,
+                                               INTERP_MODE_NOPERSPECTIVE);
+   q[2] = nir_fsub(b, plane_w, nir_fadd(b, q[0], q[1]));
+
+   /* Triangle: w = M^-1 (0, 0, 1) with M's columns the planes (A, B, C). */
+   nir_def *A[3], *B[3], *C[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      A[i] = nir_channel(b, q[i], 0);
+      B[i] = nir_channel(b, q[i], 1);
+      C[i] = nir_channel(b, q[i], 2);
+   }
+   nir_def *cross[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      const unsigned j = (i + 1) % 3, k = (i + 2) % 3;
+      cross[i] = nir_fsub(b, nir_fmul(b, A[j], B[k]), nir_fmul(b, B[j], A[k]));
+   }
+   nir_def *det = nir_ffma(
+      b, C[0], cross[0], nir_ffma(b, C[1], cross[1], nir_fmul(b, C[2], cross[2])));
+
+   /* Line: [g_0 g_1; C_0 C_1] (w_0, w_1) = (0, 1), g the larger gradient. */
+   nir_def *use_a = nir_fge(b, nir_fadd(b, nir_fabs(b, A[0]), nir_fabs(b, A[1])),
+                            nir_fadd(b, nir_fabs(b, B[0]), nir_fabs(b, B[1])));
+   nir_def *g0 = nir_bcsel(b, use_a, A[0], B[0]);
+   nir_def *g1 = nir_bcsel(b, use_a, A[1], B[1]);
+   nir_def *line_det = nir_fsub(b, nir_fmul(b, g0, C[1]), nir_fmul(b, g1, C[0]));
+
+   /* A point's linear planes are the constant (1, 0); a line's b0 and b1
+    * planes add to 1, so their gradients are parallel.
+    *
+    * Parallel means a cross term at most 2^-16 of the summed products, so a
+    * triangle thinner than about 65536:1 counts as a line and gets a line's
+    * weights, the third one 0.
+    */
+   nir_def *p0 = barycentric_coefficients(b, AGX_BARYCENTRIC_LINEAR_SLOT, 0,
+                                          INTERP_MODE_NOPERSPECTIVE);
+   nir_def *p1 = barycentric_coefficients(b, AGX_BARYCENTRIC_LINEAR_SLOT, 1,
+                                          INTERP_MODE_NOPERSPECTIVE);
+   nir_def *a0 = nir_channel(b, p0, 0), *b0 = nir_channel(b, p0, 1);
+   nir_def *a1 = nir_channel(b, p1, 0), *b1 = nir_channel(b, p1, 1);
+   nir_def *a0b1 = nir_fmul(b, a0, b1), *a1b0 = nir_fmul(b, a1, b0);
+   nir_def *point = nir_ior(
+      b, cf_constant_marker(b, p0),
+      nir_feq_imm(b, nir_fadd(b, nir_fabs(b, a0), nir_fabs(b, b0)), 0.0));
+   nir_def *line = nir_iand(
+      b, nir_inot(b, point),
+      nir_fge(b,
+              nir_fmul_imm(b, nir_fadd(b, nir_fabs(b, a0b1), nir_fabs(b, a1b0)),
+                           0x1.0p-16),
+              nir_fabs(b, nir_fsub(b, a0b1, a1b0))));
+
+   nir_def *w0 = nir_bcsel(b, line, nir_fneg(b, g1), cross[0]);
+   nir_def *w1 = nir_bcsel(b, line, g0, cross[1]);
+   nir_def *d = nir_bcsel(b, line, line_det, det);
+
+   /* l_i = w_i q_i at the location, q_i = b_i / w there. */
+   nir_def *scale = nir_fdiv(b, rhw, d);
+   nir_def *l0 = nir_fmul(b, nir_fmul(b, w0, nir_channel(b, weights, 0)), scale);
+   nir_def *l1 = nir_fmul(b, nir_fmul(b, w1, nir_channel(b, weights, 1)), scale);
+
+   return nir_bcsel(b, point, nir_imm_vec2(b, 1.0, 0.0), nir_vec2(b, l0, l1));
+}
+
+static nir_def *
 lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr)
 {
    bool perspective =
       nir_intrinsic_interp_mode(intr) != INTERP_MODE_NOPERSPECTIVE;
-   enum glsl_interp_mode mode =
-      perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE;
-   gl_varying_slot slot =
-      perspective ? AGX_BARYCENTRIC_PERSP_SLOT : AGX_BARYCENTRIC_LINEAR_SLOT;
-
-   nir_def *bary;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_barycentric_coord_pixel:
-      bary = nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
-      break;
-   case nir_intrinsic_load_barycentric_coord_centroid:
-      bary = nir_load_barycentric_centroid(b, 32, .interp_mode = mode);
-      break;
-   case nir_intrinsic_load_barycentric_coord_sample:
-      bary = nir_load_barycentric_sample(b, 32, .interp_mode = mode);
-      break;
-   case nir_intrinsic_load_barycentric_coord_at_sample:
-      bary = nir_load_barycentric_at_sample(b, 32, intr->src[0].ssa,
-                                            .interp_mode = mode);
-      break;
-   case nir_intrinsic_load_barycentric_coord_at_offset:
-      bary = nir_load_barycentric_at_offset(b, 32, intr->src[0].ssa,
-                                            .interp_mode = mode);
-      break;
-   default:
-      UNREACHABLE("not a barycentric coord intrinsic");
-   }
+   nir_def *bary = barycentric_at(
+      b, intr, perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
 
    /* Hardware AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD provides 2 components
     * (u, v); reconstruct the third weight as (1 - u - v). For at_offset, the
     * emitted load_interpolated_input is lowered immediately on the next
     * iteration of nir_shader_lower_instructions().
     */
-   nir_def *uv = nir_load_interpolated_input(
-      b, 2, 32, bary, nir_imm_int(b, 0),
-      .component = 0,
-      .dest_type = nir_type_float32,
-      .io_semantics = {
-         .location = slot,
-         .num_slots = 1,
-      });
+   nir_def *uv =
+      perspective
+         ? nir_load_interpolated_input(
+              b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
+              .dest_type = nir_type_float32,
+              .io_semantics = {.location = AGX_BARYCENTRIC_PERSP_SLOT,
+                               .num_slots = 1})
+         : linear_hw_weights(b, intr, bary);
 
    nir_def *u = nir_channel(b, uv, 0);
    nir_def *v = nir_channel(b, uv, 1);
