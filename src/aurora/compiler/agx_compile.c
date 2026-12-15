@@ -18097,9 +18097,13 @@ agx3_sink_vertex_outputs(agx_context *ctx)
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             I->src[1].type == AGX_INDEX_UNIFORM && !(I->src[1].value & 1) &&
             I->src[1].value < 512 && !I->src[1].abs && !I->src[1].neg;
+         const bool imm_val =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE && !I->src[1].abs &&
+            !I->src[1].neg;
          if (I->nr_dests || I->nr_srcs != 2 ||
              I->src[0].type != AGX_INDEX_IMMEDIATE || I->src[0].value >= ARRAY_SIZE(stores) ||
-             (I->src[1].type != AGX_INDEX_NORMAL && !uniform_val) ||
+             (I->src[1].type != AGX_INDEX_NORMAL && !uniform_val && !imm_val) ||
              I->src[1].memory ||
              I->src[1].size != AGX_SIZE_32 || agx_channels(I->src[1]) != 1 ||
              stores[I->src[0].value])
@@ -18208,11 +18212,22 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       const agx_index value = I->src[1];
       if (value.type != AGX_INDEX_NORMAL || value.size != AGX_SIZE_32 ||
           agx_channels(value) != 1 || value.abs || value.neg ||
-          value.memory || uses[value.value] != 1)
+          value.memory)
          continue;
 
       const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
       agx_instr *P = defs[value.value];
+      if (is_agx3b && P && P->op == AGX_OPCODE_MOV_IMM && P->nr_dests == 1 &&
+          P->dest[0].size == AGX_SIZE_32 && agx_channels(P->dest[0]) == 1) {
+         I->src[1] = agx_immediate32((uint32_t)P->imm);
+         if (--uses[value.value] == 0)
+            agx_remove_instruction(P);
+         progress = true;
+         continue;
+      }
+
+      if (uses[value.value] != 1)
+         continue;
       if (!P ||
           (P->op != AGX_OPCODE_FMUL && P->op != AGX_OPCODE_FFMA &&
            (!is_agx3b || P->op != AGX_OPCODE_FADD)) ||

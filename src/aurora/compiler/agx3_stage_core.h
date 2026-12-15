@@ -93,11 +93,26 @@ bool agx3_stage_copy_source(enum agx_isa_encoding enc, uint16_t dest,
 
 /* Stage an aligned 32-bit uniform directly into the staging file on AGX3B
  * (4 bytes without waits, 10 bytes with waits), avoiding a GPR materialization
- * copy for uniform vertex outputs. */
+ * copy for uniform vertex outputs and scalar texture publications. */
 bool agx3_stage_copy_uniform(enum agx_isa_encoding enc, uint16_t dest,
                              uint16_t uniform_half, uint8_t slot,
                              uint16_t wait_mask,
                              uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
+
+/* Stage 32-bit zero (0x00000000) directly into the staging file on AGX3B
+ * (`clr.ep0` 4 bytes when dest < 128, slot == 1, !kill, and wait_mask fits
+ * g57; `clr.ep1` 10 bytes for dest 0..8190 even, slot 0..6, kill 0..1, and
+ * full 6-bit wait_mask 0x00..0x3f). AGX3B only; other encodings fail closed. */
+bool agx3_stage_clr(enum agx_isa_encoding enc, uint16_t dest, bool kill,
+                    uint8_t slot, uint16_t wait_mask,
+                    uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
+
+/* Stage an arbitrary 32-bit immediate directly into the staging file on AGX3B
+ * (`ldimm.ep2` 10 bytes for dest 0..8190 even, slot 0..6, kill 0..1, and full
+ * 6-bit wait_mask 0x00..0x3f). AGX3B only; other encodings fail closed. */
+bool agx3_stage_ldimm(enum agx_isa_encoding enc, uint16_t dest, uint32_t value,
+                      bool kill, uint8_t slot, uint16_t wait_mask,
+                      uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len);
 
 /* Set staging publication f13 independently of GPR last-use f27. Native
  * G17P DEPTHF producers set f13 on both coverage and depth staging words.
