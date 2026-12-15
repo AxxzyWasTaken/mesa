@@ -167,7 +167,7 @@ test_admission_rules(void)
       assert(hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G17P, 0, &ci));
       assert(hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G16G, 0, &ci));
       /* Pure non-storage policy remains untouched. */
-      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &ci));
+      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &ci, 0));
       assert(!hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G17S, 0, &ci));
       assert(!hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G14G, 0, &ci));
 

@@ -290,6 +290,9 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
    const bool nocompress = (pdev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
    const bool gen9 = !nocompress && agx_chip_native_agx3(chip);
    const bool m5 = !nocompress && agx_chip_hal300_path(chip);
+   const bool legacy_g15_zls =
+      agx_dev_g15_legacy_zls_compression_restricted(&pdev->dev);
+   const bool cube_depth = (gen9 && !legacy_g15_zls) || m5;
    const VkImageUsageFlags color_rt =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -315,18 +318,19 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
                                         VK_IMAGE_USAGE_SAMPLED_BIT) ==
           (gen9 || m5));
 
-   /* Single-sample depth (d32f, d32s8, and cube-compatible depth arrays)
-    * compresses across Gen9 and M5. */
+   /* Single-sample single-layer depth compresses across Gen9 and M5, while
+    * cube-compatible (6-layer) depth arrays stay uncompressed on legacy G15
+    * when agx_dev_g15_legacy_zls_compression_restricted() applies. */
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT, 0,
                                         depth_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(
              pdev, VK_FORMAT_D32_SFLOAT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-             depth_rt) == (gen9 || m5));
+             depth_rt) == cube_depth);
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT_S8_UINT, 0,
                                         depth_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(
              pdev, VK_FORMAT_D32_SFLOAT_S8_UINT,
-             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, depth_rt) == (gen9 || m5));
+             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, depth_rt) == cube_depth);
 
    /* DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED advertisement and feature
     * stripping follow hk_chip_shared_compression_supported() across HAL200
@@ -939,6 +943,7 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    dev->vk.physical = &pdev->vk;
    dev->vk.alloc = *vk_default_allocator();
    dev->dev.chip = pdev->dev.chip;
+   dev->dev.params.features = pdev->dev.params.features;
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
    VkDevice device = hk_device_to_handle(dev);
 
@@ -1184,6 +1189,7 @@ check_m5_shared_storage_creation(struct hk_physical_device *pdev)
    dev->vk.physical = &pdev->vk;
    dev->vk.alloc = *vk_default_allocator();
    dev->dev.chip = pdev->dev.chip;
+   dev->dev.params.features = pdev->dev.params.features;
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
    VkDevice device = hk_device_to_handle(dev);
 
@@ -1340,6 +1346,7 @@ check_image_creation(struct hk_physical_device *pdev)
    dev->vk.physical = &pdev->vk;
    dev->vk.alloc = *vk_default_allocator();
    dev->dev.chip = pdev->dev.chip;
+   dev->dev.params.features = pdev->dev.params.features;
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
    VkDevice device = hk_device_to_handle(dev);
 
@@ -1484,6 +1491,8 @@ check_image_creation(struct hk_physical_device *pdev)
    assert(hk_image_from_handle(image)->planes[0].layout.compressed);
    hk_DestroyImage(device, image, NULL);
 
+   const bool full_gen9_zls =
+      !agx_dev_g15_legacy_zls_compression_restricted(&dev->dev);
    zi.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
    zi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
               VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -1491,7 +1500,28 @@ check_image_creation(struct hk_physical_device *pdev)
               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    assert(hk_CreateImage(device, &zi, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed);
-   assert(hk_image_from_handle(image)->planes[1].layout.compressed);
+   assert(hk_image_from_handle(image)->planes[1].layout.compressed ==
+          full_gen9_zls);
+   hk_DestroyImage(device, image, NULL);
+
+   /* 4x MSAA depth and layered depth stay plain on legacy G15 and compress
+    * on 27.2 G15, G16G, and G17P. */
+   VkImageCreateInfo d_msaa = zi;
+   d_msaa.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   d_msaa.format = VK_FORMAT_D32_SFLOAT;
+   d_msaa.samples = VK_SAMPLE_COUNT_4_BIT;
+   assert(hk_CreateImage(device, &d_msaa, NULL, &image) == VK_SUCCESS);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+          full_gen9_zls);
+   hk_DestroyImage(device, image, NULL);
+
+   VkImageCreateInfo d_arr = zi;
+   d_arr.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   d_arr.format = VK_FORMAT_D32_SFLOAT;
+   d_arr.arrayLayers = 2;
+   assert(hk_CreateImage(device, &d_arr, NULL, &image) == VK_SUCCESS);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+          full_gen9_zls);
    hk_DestroyImage(device, image, NULL);
 
    vk_object_base_finish(&dev->vk.base);
@@ -1533,12 +1563,19 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       pdev->dev.chip = cases[i].chip;
       pdev->dev.debug = 0;
+      pdev->dev.params.features = 0;
       assert(query_feedback_disables_color_compression(pdev) ==
              cases[i].expect_feedback_disables);
       check_interchange_modifiers(pdev);
       check_r11g11b10_eot_class(&pdev->dev);
       if (agx_chip_native_agx3(pdev->dev.chip))
          check_image_creation(pdev);
+      if (agx_chip_native_g15(pdev->dev.chip)) {
+         pdev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+         check_image_creation(pdev);
+         check_hal200_format_and_modifier_contracts(pdev);
+         pdev->dev.params.features = 0;
+      }
       if (hk_chip_shared_compression_supported(pdev->dev.chip)) {
          check_m5_layered_storage_compression(pdev);
          check_m5_r11_mipmapped_layered_storage(pdev);
