@@ -259,7 +259,8 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
 
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT;
+      VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    if ((color || depth) && info->imageType == VK_IMAGE_TYPE_2D)
       allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    if (color_1_8b && info->imageType == VK_IMAGE_TYPE_3D)
@@ -576,7 +577,8 @@ hk_g17p_shared_compression_shape(enum agx_chip chip, VkFormat format,
 {
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT;
+      VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -708,7 +710,8 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
 
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    if (color_1_8b && info->imageType == VK_IMAGE_TYPE_2D)
       allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    if (color_1_8b && three_d)
@@ -784,7 +787,8 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
 {
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -794,6 +798,9 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
    if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
       return false;
 
+   /* Replay data does not affect the layout of non-sparse images. */
+   const VkStructureType replay_type =
+      VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
    const VkImageFormatListCreateInfo *format_list = NULL;
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
@@ -808,7 +815,7 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
          memcpy(&external, next, sizeof(external));
          if (external.handleTypes)
             return false;
-      } else {
+      } else if (type != replay_type) {
          return false;
       }
       next = following;
@@ -915,7 +922,8 @@ hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |

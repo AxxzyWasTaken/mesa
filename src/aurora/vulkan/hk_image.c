@@ -592,14 +592,19 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * holds. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
 
-   /* The chain may hold a format list and a zero-handle external memory
-    * structure (format queries build one); anything shared stays plain. */
+   /* The chain may hold a format list, capture/replay descriptor data (a no-op
+    * for non-sparse layout), and a zero-handle external memory structure
+    * (format queries build one); anything shared stays plain. */
    bool format_list = false, chain_ok = true;
    vk_foreach_struct_const(stype, ext, info->pNext) {
       if (stype == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
          format_list = true;
+      else if (stype ==
+               VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
+         continue;
       else if (stype != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO ||
                ((const VkExternalMemoryImageCreateInfo *)ext)->handleTypes)
          chain_ok = false;

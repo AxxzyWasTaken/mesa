@@ -210,6 +210,7 @@ check_shape_for_chip(VkFormat format, bool is_depth, uint32_t chip_id)
             ((1u << bit) == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT ||
              (1u << bit) == VK_IMAGE_CREATE_EXTENDED_USAGE_BIT ||
              (1u << bit) == VK_IMAGE_CREATE_ALIAS_BIT ||
+             (1u << bit) == VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT ||
              (is_depth && (1u << bit) ==
                           VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)));
    }
@@ -549,7 +550,8 @@ check_shared(void)
       i.flags = 1u << bit;
       CHECK(SHARED(i) == ((1u << bit) == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT ||
                           (1u << bit) == VK_IMAGE_CREATE_EXTENDED_USAGE_BIT ||
-                          (1u << bit) == VK_IMAGE_CREATE_ALIAS_BIT));
+                          (1u << bit) == VK_IMAGE_CREATE_ALIAS_BIT ||
+                          (1u << bit) == VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT));
    }
 
    /* One level, one layer, one sample, 2D, at least 16x16. */
@@ -1262,6 +1264,84 @@ check_m5_storage_default(void)
    CHECK((HK_M5_STORAGE_COMPRESSION_DEFAULT | HK_M5_STORAGE_R16) == 0xffff);
 }
 
+/* VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT (injected by
+ * capture/replay layers such as GFXReconstruct on every image) does not affect
+ * non-sparse image layout or compression metadata and must preserve HAL200/M5
+ * compression eligibility. */
+static void
+check_capture_replay_flag(void)
+{
+   const VkImageCreateFlags cr =
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   const VkOpaqueCaptureDescriptorDataCreateInfoEXT replay_ext = {
+      .sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT,
+   };
+
+   VkImageCreateInfo color = image(VK_FORMAT_R8G8B8A8_UNORM, 1280, 720, 1,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT);
+   color.flags |= cr;
+   color.pNext = &replay_ext;
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO, 0,
+                                        &color));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &color));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17G, 0, &color));
+
+   VkImageCreateInfo depth = image(VK_FORMAT_D32_SFLOAT_S8_UINT, 1280, 720, 1,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT);
+   depth.flags |= cr;
+   depth.pNext = &replay_ext;
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO, 0,
+                                        &depth));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO, 1,
+                                        &depth));
+   CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 0, &depth));
+   CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 1, &depth));
+
+   /* The separate M5 multisample depth policies still exclude capture
+    * and replay, even with the kernel capability enabled. */
+   const uint64_t cap = DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
+   for (unsigned n = 2; n <= 4; n *= 2) {
+      for (unsigned replay = 0; replay < 2; ++replay) {
+         VkImageCreateInfo z = depth;
+         z.samples = (VkSampleCountFlagBits)n;
+         z.pNext = replay ? &replay_ext : NULL;
+         CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17G, 0, &z,
+                                                      cap));
+         z.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17G, 0, &z, cap));
+      }
+   }
+
+   VkImageCreateInfo msaa = color;
+   msaa.samples = VK_SAMPLE_COUNT_4_BIT;
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO, 0,
+                                        &msaa));
+   CHECK(hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17G, 0, &msaa));
+
+   /* Skipping replay data must not bypass checks on the rest of the chain. */
+   const VkExternalMemoryImageCreateInfo external = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkOpaqueCaptureDescriptorDataCreateInfoEXT replay = replay_ext;
+   replay.pNext = &external;
+   msaa.pNext = &replay;
+   CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17G, 0, &msaa));
+
+   VkImageCreateInfo shared =
+      swapchain_image(VK_FORMAT_B8G8R8A8_SRGB, 1920, 1080,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+   shared.flags |= cr;
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &shared));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &shared));
+   shared.pNext = &replay_ext;
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &shared));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &shared));
+}
+
 int
 main(void)
 {
@@ -1289,6 +1369,7 @@ main(void)
    check_m5_msaa_color();
    check_m5_depth_msaa();
    check_m5_storage_default();
+   check_capture_replay_flag();
    printf("HAL200/M5 compression policy: %u checks passed\n", checks);
    return 0;
 }
