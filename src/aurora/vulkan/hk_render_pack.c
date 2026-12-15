@@ -117,6 +117,19 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          is_color && !b_susp &&
          x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
          y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      if (is_color && x->g17p_storage_decomp && !x->g17p_uncompressed_eot &&
+          (a_susp || b_res || b_susp))
+         return "g17p storage suspend/resume";
+      if (is_color && x->g17p_storage_decomp && !x->g17p_uncompressed_eot &&
+          x->store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+         if (store_drop)
+            return "g17p storage store drop";
+         if (y->g17p_uncompressed_eot)
+            return "g17p storage uncompressed eot";
+      }
+      if (is_color && x->g17p_storage_decomp &&
+          x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
+         return "g17p storage eot mismatch";
       if (y->store_op != x->store_op && !store_drop)
          return "store op";
       if (x->resolve_mode != VK_RESOLVE_MODE_NONE)
@@ -511,6 +524,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .unsafe = cs->render_pack_unsafe,
       .pushed_attachment =
          pushes_attachment(cmd, &cmd->render_pack.tail_pass),
+      .has_g17p_storage_dirty = cmd->render_pack.tail_has_g17p_storage_dirty,
    };
 }
 
@@ -620,6 +634,7 @@ run_eval_next(const struct hk_render_pack_run_state *run,
    next.writes_memory |= bs->m5_shader_writes_memory;
    next.unsafe |= bs->render_pack_unsafe;
    next.pushed_attachment |= pushes_attachment(b, &eb->head_pass);
+   next.has_g17p_storage_dirty |= eb->tail_has_g17p_storage_dirty;
    next.tail_applied = false;
    return next;
 }
@@ -647,6 +662,15 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
       return "dependency";
    if (first->sync.usc_inval_elided)
       return "usc inval needed";
+
+   const bool g17p_dirty =
+      run->has_g17p_storage_dirty || ea->tail_has_g17p_storage_dirty;
+   if (g17p_dirty) {
+      if (b->g17p_storage.uses_storage_shader)
+         return "g17p storage shader";
+      if (eb->head_has_pregfx)
+         return "g17p storage pre-graphics";
+   }
 
    const struct hk_render_pack_run_state next = run_eval_next(run, a, b, bs);
    const bool ordered = next.ordered;
@@ -747,6 +771,8 @@ hk_render_pack_pre_cs_refusal(
       return NULL;
    if (!state || !run_vdm_tail_req || (run_post > 0 && !run_post_tail_req))
       return "null";
+   if (state->has_g17p_storage_dirty)
+      return "g17p storage pre-graphics";
 
    /* Every hoisted pre_cs runs before the packed render stream while every
     * earlier member's post_cs runs after it. Hoisting past an earlier post_cs

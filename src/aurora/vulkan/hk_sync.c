@@ -2488,6 +2488,10 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
    pre_gfx->sync.pre_gfx_no_img_sync = false;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, HK_SYNC_ALL, dep);
+   if (cmd->sync.in_pass && cmd->sync.pass_tile_last) {
+      const struct hk_sync_dep tile_last = {.cut = cmd->sync.pass_tile_last};
+      dep_max(&dep[hk_sync_sq(cmd->sync.pass_tile_last)], &tile_last);
+   }
    clamp_dep_before(cmd, pre_gfx, dep, true);
    hk_sync_stream_wait(pre_gfx, dep);
 }
@@ -2729,9 +2733,14 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (cmd->state.g17p_storage_decomp_recording) {
          /* Lazy Gen9 storage-RT decompression runs in pre_gfx before a render
           * pass whose shader accesses a storage image: wait on every prior
-          * dependency (including VDM colour stores and image barriers),
-          * clamped strictly before pre_gfx below. */
+          * dependency (including VDM colour stores, earlier split streams of
+          * the active pass, and image barriers), clamped strictly before
+          * pre_gfx below. */
          req_for_kinds(cmd, HK_SYNC_ALL, dep);
+         if (st->in_pass && st->pass_tile_last) {
+            const struct hk_sync_dep tile_last = {.cut = st->pass_tile_last};
+            dep_max(&dep[hk_sync_sq(st->pass_tile_last)], &tile_last);
+         }
       } else {
          /* The pre-graphics work of a pipeline without software
           * pre-rasterization stages (draw parameter patching, index rewriting,

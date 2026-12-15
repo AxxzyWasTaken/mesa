@@ -4556,6 +4556,12 @@ struct hk_cmd_buffer {
        * attachments through memory; the next draw ends the stream first. */
       bool m5_ordered_split;
 
+      /* M5/G17P: the open merged render stream continues a pass that stored
+       * a compressed g17p_storage_decomp colour attachment. Any subsequent
+       * storage-image draw must split the merged stream before pre_gfx
+       * decompression so the earlier pass's compressed EOT completes first. */
+      bool m5_g17p_storage_merged;
+
       /* Cumulative GPU-built indirect Ioto bytes reserved in this recording,
        * bounding LOW_VA pressure across repeated indirect-count commands. */
       size_t indirect_vdm_ioto_bytes;
@@ -6949,6 +6955,11 @@ const char *hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd,
                                         const struct hk_cs *cs,
                                         bool allow_suspend_resume,
                                         bool allow_pregfx_heap);
+const char *hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd);
+bool hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
+                               const VkRenderingInfo *info,
+                               bool allow_owned_deferred_clear);
+bool hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd);
 
 /* Return whether a physical render was finalized (empty renders can vanish). */
 static bool
@@ -7010,6 +7021,7 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
    }
 
    cmd->current_cs.gfx = NULL;
+   cmd->state.m5_g17p_storage_merged = false;
    if (cmd->used_gfx) {
       hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
       cmd->state.gfx.render.kept_local_read_barrier = false;
