@@ -370,6 +370,10 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
             cap_ssa_limit(limits, flags, alloc, I->src[0], 192u, 0, &any);
       }
 
+      if (is_agx3b &&
+          agx3b_uniform_unary_float_instruction(ctx, I, false, NULL))
+         cap_ssa_limit(limits, flags, alloc, I->dest[0], 192u, 0, &any);
+
       if (is_agx3b && I->op == AGX_OPCODE_CONVERT && I->nr_dests == 1 &&
           I->nr_srcs == 2 && I->src[0].type == AGX_INDEX_IMMEDIATE &&
           I->src[1].size == AGX_SIZE_16 &&

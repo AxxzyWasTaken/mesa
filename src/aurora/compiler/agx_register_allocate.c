@@ -613,6 +613,8 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
        (I->op == AGX_OPCODE_LOG2 ||
+        (d == 0 &&
+         agx3b_uniform_unary_float_instruction(rctx->shader, I, false, NULL)) ||
         BITSET_TEST(rctx->log2_gpr, I->dest[d].value)))
       limit = MIN2(limit, 192);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -5324,6 +5326,14 @@ agx_ra(agx_context *ctx)
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_LOG2 && I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(log2_gpr, I->src[0].value);
+
+      /* AGX3B uniform-source unary float ops (agx3b_alu_unary_uniform) encode
+       * their destination in halves 0..191; bound dest[0] in RA so shaders with
+       * >192 live halves cannot assign dest >= 192 and refuse at pack time. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          agx3b_uniform_unary_float_instruction(ctx, I, false, NULL) &&
+          I->dest[0].type == AGX_INDEX_NORMAL)
+         BITSET_SET(log2_gpr, I->dest[0].value);
 
       /* AGX3B narrow int2flt (agx3_alu_narrow_int_to_float) encodes both its
        * destination and half source in halves 0..191. Bound them in RA so high
