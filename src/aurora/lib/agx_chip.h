@@ -2019,14 +2019,13 @@ agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 
 /* Clean render passes ordered after an earlier clean render in the same
  * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
- * barrier word (hk_sync_stream_created()). Enabled on G15G and single-die
- * HAL200/HAL300 AGX3B/AGX3C chips; G15S/G15C and dual-die G17D keep
- * unconditional USC invalidates. */
+ * barrier word (hk_sync_stream_created()). Enabled on all single-die
+ * AGX3B/AGX3C chips (G15G/S/C, G16G, G17P, G17G/S/C); dual-die G17D and
+ * bring-up AGX3D G18G keep unconditional USC invalidates. */
 static inline bool
 agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip) &&
-          (!agx_chip_native_g15(chip) || chip == AGX_CHIP_G15G);
+   return agx_chip_is_agx3_single_die(chip);
 }
 
 /* Compressed single-sample depth layers holding a tracked uniform clear value
@@ -2053,12 +2052,12 @@ agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 
 /* Single-sample depth-only render passes (no colour or stencil attachments, no
  * shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true) on
- * HAL200 native AGX3 and M5 HAL300 chips. G16G additionally requires
- * DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
+ * native AGX3B and M5 AGX3C chips. Classic-submission chips (G15G/S/C and
+ * G16G) additionally require DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit time. */
 static inline bool
 agx_chip_zls_depth_only(enum agx_chip chip)
 {
-   return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip);
+   return agx_chip_native_or_m5(chip);
 }
 
 /* API counts include position. AGX3 path chips carry 128 API output components
