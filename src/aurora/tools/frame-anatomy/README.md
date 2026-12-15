@@ -22,7 +22,10 @@ establish GPU execution utilization or idle time.
 Coverage counts describe the entire session. Only profiler stamps and copied
 query ends are trusted. Query pool readbacks may already have been reused.
 `partial` flags sparse sampling, missing or rejected observations, and incomplete
-logs. The tool never extrapolates unsampled work. Missing counters are zero,
+logs. When the submit includes a command count, `unrecorded_commands` counts
+commands without a corresponding render or compute record, for example an
+appended host flush. `missing_records` counts promised records absent from the
+log. The tool never extrapolates unsampled work. Missing counters are zero,
 except that without a footer the total missed and unsampled submits are unknown.
 
 The default sampling period is 200 submits. With `BRL_FRAME_ANATOMY_TS=edges`

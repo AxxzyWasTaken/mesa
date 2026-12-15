@@ -81,8 +81,16 @@ class Session:
             raise ValueError('duplicate submit, possibly interleaved devices')
         if self.top_gaps:
             self.submits[seq] = int(fields['q']), int(fields['cpu_ns'])
-        self.remaining[seq] = int(fields['recs'])
-        self.counts['dropped_slots'] += int(fields['dropped'])
+        records = int(fields['recs'])
+        commands = int(fields.get('cmds', records))
+        dropped = int(fields['dropped'])
+        if not 0 <= dropped <= records <= commands:
+            raise ValueError('inconsistent command totals')
+        self.remaining[seq] = records
+        # An appended host flush is counted in cmds but has no R/C record.
+        if commands > records:
+            self.counts['unrecorded_commands'] += commands - records
+        self.counts['dropped_slots'] += dropped
         if int(fields['result']) != 0:
             self.failed.add(seq)
 
@@ -139,7 +147,8 @@ class Session:
                    self.header['every'] != 1 or
                    any(counts[key] for key in (
                        'missing_submits', 'unsampled_submits', 'failed_submits',
-                       'missing_records', 'unretired_records', 'failed_records',
+                       'unrecorded_commands', 'missing_records', 'unretired_records',
+                       'failed_records',
                        'dropped_slots', 'missing_pairs', 'query_pairs', 'invalid_pairs')))
         result = dict(**self.header, footer_seen=footer is not None, partial=partial,
                       coverage=counts, observed=measure(self.events, window))

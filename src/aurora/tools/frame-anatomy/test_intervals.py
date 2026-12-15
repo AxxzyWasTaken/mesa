@@ -114,6 +114,17 @@ class IntervalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'gap count'):
             decode(top_gaps=-1)
 
+    def test_command_without_record(self):
+        report = decode('S s=1 cmds=2 recs=1 dropped=0 result=0',
+                        'C s=1 i=0 ts=pp ts_ns=5,10', END)
+        self.assertTrue(report['partial'])
+        self.assertEqual(report['coverage']['unrecorded_commands'], 1)
+        self.assertEqual(report['coverage']['missing_records'], 0)
+        self.assertEqual(report['coverage']['dropped_slots'], 0)
+        self.assertEqual(report['observed']['union_ns'], 5)
+        with self.assertRaisesRegex(ValueError, 'command totals'):
+            decode('S s=1 cmds=0 recs=1 dropped=0 result=0')
+
     def test_bad_input(self):
         with self.assertRaisesRegex(ValueError, 'window'):
             decode(window=(5, 5))
