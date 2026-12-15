@@ -99,7 +99,8 @@ check_formats(void)
    for (unsigned f = 1; f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++f) {
       const bool c = hk_g17p_compression_color_format((VkFormat)f);
       const bool c16 = hk_g17p_compression_color_format_16b((VkFormat)f);
-      const bool d = hk_g17p_compression_depth_format((VkFormat)f);
+      const bool r11 = (VkFormat)f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      const bool d = hk_agx3b_compression_depth_stencil_format((VkFormat)f);
       CHECK(!(c && d));
       CHECK(!(c && c16));
       CHECK(!(c16 && d));
@@ -107,28 +108,28 @@ check_formats(void)
       color16 += c16;
       depth += d;
 
+      const bool expect = c || c16 || r11 || d;
       VkImageCreateInfo i = image((VkFormat)f, 64, 64, 1, color_usage);
-      CHECK(ELIGIBLE(i) == (c || c16 || d));
+      CHECK(ELIGIBLE(i) == expect);
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i) == expect);
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i) == expect);
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i) == expect);
    }
-   CHECK(color == 46);
+   CHECK(color == 52);
    CHECK(color16 == 3);
-   CHECK(depth == 3);
+   CHECK(depth == 5);
 
-   /* No packed/padded RGB, no stencil or combined depth/stencil, no
+   /* No packed/padded RGB, no unsupported packed depth/stencil, no
     * block-compressed or YCbCr formats. */
    static const VkFormat rejected[] = {
       VK_FORMAT_R32G32B32_SFLOAT,
       VK_FORMAT_R8G8B8_UNORM,        VK_FORMAT_R16G16B16_SFLOAT,
-      VK_FORMAT_B10G11R11_UFLOAT_PACK32,
       VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_R4G4B4A4_UNORM_PACK16,
-      VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_S8_UINT,
-      VK_FORMAT_D24_UNORM_S8_UINT,   VK_FORMAT_D16_UNORM_S8_UINT,
+      VK_FORMAT_A1R5G5B5_UNORM_PACK16,
+      VK_FORMAT_D24_UNORM_S8_UINT,
       VK_FORMAT_X8_D24_UNORM_PACK32,
       VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
       VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_FORMAT_G8B8G8R8_422_UNORM,
@@ -227,7 +228,7 @@ check_shape_for_chip(VkFormat format, bool is_depth, uint32_t chip_id)
    i.imageType = VK_IMAGE_TYPE_1D;
    CHECK(!CHIP_ELIGIBLE(i));
    i = base; i.imageType = VK_IMAGE_TYPE_3D;
-   CHECK(CHIP_ELIGIBLE(i) == (!is_depth && !is_color_16b));
+   CHECK(CHIP_ELIGIBLE(i) == !is_depth);
    i = base; i.extent.depth = 2;
    CHECK(!CHIP_ELIGIBLE(i));
    i = base; i.arrayLayers = 2;
@@ -498,7 +499,7 @@ check_shared(void)
       CHECK(SHARED(i) == hk_g17p_compression_color_format((VkFormat)f));
       shared += SHARED(i);
    }
-   CHECK(shared == 46);
+   CHECK(shared == 52);
    static const VkFormat refused_formats[] = {
       VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT_S8_UINT,
       VK_FORMAT_S8_UINT, VK_FORMAT_R32G32B32A32_SFLOAT,
@@ -1109,14 +1110,15 @@ check_g16g_hal200_compression(void)
       VK_FORMAT_R8_UNORM,
    };
 
-   /* Full format sweep on G16G (M4) matches G17P: all 46 1-8B colour formats,
-    * all 3 16B colour formats, and all 3 depth formats compress; R11G11B10F
-    * and standalone S8 stay plain. */
+   /* Full format sweep across all AGX3B / Gen9 parts (G15G/S/C, G16G, G17P):
+    * all 52 1-8B colour formats, B10G11R11_UFLOAT_PACK32, all 3 16B colour
+    * formats, and all 5 depth/stencil formats compress uniformly. */
    for (unsigned f = 1; f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++f) {
       const VkFormat fmt = (VkFormat)f;
       const bool expect = hk_g17p_compression_color_format(fmt) ||
                           hk_g17p_compression_color_format_16b(fmt) ||
-                          hk_g17p_compression_depth_format(fmt);
+                          fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                          hk_agx3b_compression_depth_stencil_format(fmt);
       VkImageCreateInfo i = image(fmt, 64, 64, 1, color_usage);
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &i) ==
             expect);
@@ -1207,6 +1209,8 @@ check_g16g_hal200_compression(void)
       bad = image(color_16b_formats[f], 64, 64, 1, color_usage);
       bad.imageType = VK_IMAGE_TYPE_3D;
       bad.extent.depth = 4;
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad));
+      bad.mipLevels = 2;
       CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &bad));
    }
 
@@ -1239,6 +1243,14 @@ check_g16g_hal200_compression(void)
    }
    VkImageCreateInfo r11 =
       image(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1920, 1080, 1, color_usage);
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &r11));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G15S, 0, 0, &r11));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &r11));
+   r11.samples = VK_SAMPLE_COUNT_2_BIT;
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &r11));
+   r11.samples = VK_SAMPLE_COUNT_1_BIT;
+   r11.imageType = VK_IMAGE_TYPE_3D;
+   r11.extent.depth = 4;
    CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &r11));
 
    /* Classic-submission non-attachment crossover on G16G: textures never used as
