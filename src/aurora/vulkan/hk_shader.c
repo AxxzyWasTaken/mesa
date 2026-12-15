@@ -1286,9 +1286,21 @@ static bool
 hk_may_meet_per_vertex(const struct hk_device *dev,
                        const struct vk_features *features)
 {
+   if (!agx_chip_clipped_barycentrics(dev->dev.chip))
+      return false;
    return features ? features->fragmentShaderBarycentric
                    : dev->vk.physical->supported_features
                         .fragmentShaderBarycentric;
+}
+
+/* The slots of a fragment shader's PerVertexKHR inputs that it reads from
+ * what the stage before stored; with explicit-vertex flat bindings
+ * (agx_chip_clipped_barycentrics()), none. */
+static uint64_t
+hk_fs_per_vertex_inputs(const struct hk_device *dev, nir_shader *nir)
+{
+   return agx_chip_clipped_barycentrics(dev->dev.chip)
+             ? agx_nir_per_vertex_inputs(nir) : 0;
 }
 
 /* Whether the last pre-rasterization stage applies agx_nir_lower_clip_m1_1.
@@ -16035,7 +16047,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
       /* A mesh shader's fragment twin read them already. */
-      shader->info.fs.per_vertex_inputs = agx_nir_per_vertex_inputs(nir);
+      shader->info.fs.per_vertex_inputs = hk_fs_per_vertex_inputs(dev, nir);
       if (shader->info.fs.per_vertex_inputs) {
          /* And the weight varyings (hk_lower_fs_barycentric_weights()). */
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -16566,7 +16578,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * SR28 is the compute grid-Z register and does not hold a fragment
        * layer on this generation. */
       NIR_PASS(_, nir, agx_nir_lower_interpolation,
-               agx_chip_agx3_path(dev->dev.chip));
+               agx_chip_agx3_path(dev->dev.chip),
+               agx_chip_clipped_barycentrics(dev->dev.chip));
       if (agx_chip_native_agx3(dev->dev.chip)) {
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   hk_g17p_lower_is_first_fan,
@@ -18117,7 +18130,8 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    if (!nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
 
-   NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
+   NIR_PASS(_, nir, agx_nir_lower_interpolation, true,
+            agx_chip_clipped_barycentrics(dev->dev.chip));
    if (agx_chip_native_agx3(dev->dev.chip)) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_g17p_lower_is_first_fan,
                nir_metadata_control_flow,
@@ -20178,12 +20192,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       /* After interstage linking, which would drop an input that no
        * previous stage writes, and before the sample lowering. */
-      if (agx_nir_per_vertex_inputs(nir)) {
+      if (hk_fs_per_vertex_inputs(dev, nir)) {
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
                   NULL);
       }
-      if (lr_nir && agx_nir_per_vertex_inputs(lr_nir)) {
+      if (lr_nir && hk_fs_per_vertex_inputs(dev, lr_nir)) {
          NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass,
                   hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
                   NULL);
@@ -23185,7 +23199,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    uint64_t fs_per_vertex_slots = 0;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT)
-         fs_per_vertex_slots = agx_nir_per_vertex_inputs(shaders[i]);
+         fs_per_vertex_slots = hk_fs_per_vertex_inputs(dev, shaders[i]);
    }
    const bool fs_per_vertex = fs_per_vertex_slots != 0;
 

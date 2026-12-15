@@ -62,7 +62,13 @@ struct agx_cf_binding {
    /* Hardware-generated barycentric coordinate coefficient source (vec2) */
    uint8_t barycentric : 1;
 
-   uint8_t pad : 7;
+   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
+   uint8_t explicit_vertex : 1;
+
+   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
+   uint8_t vertex : 2;
+
+   uint8_t pad : 4;
 };
 static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
 
@@ -85,7 +91,9 @@ struct agx_varyings_fs {
    /* Whether gl_FragCoord.z is read */
    bool reads_z;
 
-   /* Whether the barycentric coordinates are read */
+   /* Whether the barycentric coordinates are read. Linked, whether they are
+    * read from the two words the clipper adds after W and Z: agx_fast_link()
+    * clears it where agx_chip_clipped_barycentrics() is false. */
    bool reads_barycentrics;
 
    /* Coefficient register bindings */
@@ -896,7 +904,9 @@ bool agx_nir_lower_sample_mask_one_update(nir_shader *s);
 bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
 bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
-bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
+/* clipped_barycentrics: agx_chip_clipped_barycentrics() */
+bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
+                                 bool clipped_barycentrics);
 /* The slots of the PerVertexKHR inputs. */
 uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 

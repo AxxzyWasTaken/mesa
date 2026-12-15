@@ -4389,8 +4389,11 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool fan = gfx->topology == AGX_PRIMITIVE_TRIANGLE_FAN &&
                           (gfx->provoking == 1 || gfx->provoking == 2);
          if (b->perspective || b->barycentric ||
+             (b->explicit_vertex && b->vertex > 2) ||
              (!point && !line && !triangle && !fan))
             return false;
+      } else if (b->explicit_vertex) {
+         return false;
       }
       if (b->slot == VARYING_SLOT_POS) {
          /* System coefficients precede user coefficients: optional W,
@@ -4468,7 +4471,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * into VK_ERROR_FEATURE_NOT_PRESENT for no conformance gain. */
          if (b->barycentric) {
             if (b->offset != 0 || b->count != 2 || !b->smooth ||
-                (b->perspective && !has_rhw))
+                b->explicit_vertex || (b->perspective && !has_rhw))
                return false;
             ++user_bindings;
             next_cf += b->count;

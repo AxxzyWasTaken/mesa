@@ -532,17 +532,22 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
          if (b.smooth) {
             cfg.shade_model = b.perspective ? AGX_SHADE_MODEL_PERSPECTIVE
                                             : AGX_SHADE_MODEL_LINEAR;
+         } else if (b.explicit_vertex) {
+            assert(b.vertex <= 2);
+            unsigned hw_vertex = (provoking_vertex + b.vertex) % 3;
+            cfg.shade_model = translate_flat_shade_model(hw_vertex);
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);
          }
 
          if (b.barycentric) {
-            assert(b.offset == 0 && b.count == 2 && b.smooth);
+            assert(b.offset == 0 && b.count == 2 && b.smooth &&
+                   !b.explicit_vertex);
             /* The rasterizer adds b0 and b1 to each vertex when
              * OUTPUT_SELECT asks for them, and clipping interpolates them
              * like any varying. */
             cfg.source = AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD;
-            cfg.base_slot = bary_base;
+            cfg.base_slot = fs->reads_barycentrics ? bary_base : 0;
          } else if (b.slot == VARYING_SLOT_PNTC ||
              (b.slot >= VARYING_SLOT_TEX0 && b.slot <= VARYING_SLOT_TEX7 &&
               (sprite_coord_enable &

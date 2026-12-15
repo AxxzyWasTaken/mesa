@@ -2052,6 +2052,20 @@ agx_chip_zclear_depth_load(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/*
+ * Whether OUTPUT_SELECT bit 22 makes the clipper interpolate the barycentric
+ * words like a varying (measured on G17P and G15G), and fragment shaders read
+ * PerVertexKHR inputs from what the stage before stored. The HAL300 records
+ * have not been seen carrying bit 22 or the varyings those inputs add, so
+ * the M5 parts and G18G keep explicit-vertex flat bindings and the
+ * rasterizer's barycentric planes.
+ */
+static inline bool
+agx_chip_clipped_barycentrics(enum agx_chip chip)
+{
+   return !agx_chip_hal300_path(chip);
+}
+
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
  * interpolation and explicit per-vertex flat bindings) is enabled across all
  * AGX3 path chips and hardware-qualified G13X/G14G. */

@@ -5186,7 +5186,7 @@ TEST(AGX3UniformALU, Agx3bPublishTextureScalarEndToEndCompile)
    agx_preprocess_nir(b.shader);
    NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
    NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
 
    struct agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
