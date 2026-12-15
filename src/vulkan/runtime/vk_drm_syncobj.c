@@ -55,6 +55,8 @@ vk_drm_syncobj_init(struct vk_device *device,
    sobj->host_seq_value = 0;
    sobj->host_seq_seen = 0;
    sobj->host_seq = 0;
+   sobj->host_seq_hist_head = 0;
+   sobj->host_seq_hist_count = 0;
 
    uint32_t flags = 0;
    if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) && initial_value)
@@ -176,6 +178,8 @@ vk_drm_syncobj_clear_host_seq(struct vk_device *device,
    sobj->host_seq_value = 0;
    sobj->host_seq_seen = 0;
    sobj->host_seq = 0;
+   sobj->host_seq_hist_head = 0;
+   sobj->host_seq_hist_count = 0;
    simple_mtx_unlock(&device->host_seq_mtx);
 }
 
@@ -189,8 +193,10 @@ void
 vk_drm_syncobj_set_host_seq(struct vk_device *device, struct vk_sync *sync,
                             const void *src, uint32_t seq, uint64_t value)
 {
+   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
    if (!vk_sync_type_is_drm_syncobj(sync->type) ||
-       !(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+       !(flags & VK_SYNC_IS_TIMELINE) ||
+       (flags & VK_SYNC_IS_SHARED))
       return;
 
    struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
@@ -200,6 +206,41 @@ vk_drm_syncobj_set_host_seq(struct vk_device *device, struct vk_sync *sync,
       sobj->host_seq_src = src;
       sobj->host_seq_value = value;
       sobj->host_seq = seq;
+      if (src != NULL) {
+         if (sobj->host_seq_hist_count > 0) {
+            uint8_t last = (sobj->host_seq_hist_head +
+                            sobj->host_seq_hist_count - 1) %
+                           VK_DRM_SYNCOBJ_HOST_SEQ_HIST;
+            if (sobj->host_seq_hist[last].value == value) {
+               sobj->host_seq_hist[last].src = src;
+               sobj->host_seq_hist[last].seq = seq;
+            } else if (sobj->host_seq_hist_count < VK_DRM_SYNCOBJ_HOST_SEQ_HIST) {
+               uint8_t idx = (sobj->host_seq_hist_head +
+                              sobj->host_seq_hist_count) %
+                             VK_DRM_SYNCOBJ_HOST_SEQ_HIST;
+               sobj->host_seq_hist[idx] = (struct vk_drm_syncobj_host_seq_entry) {
+                  .src = src, .value = value, .seq = seq,
+               };
+               sobj->host_seq_hist_count++;
+            } else {
+               uint8_t idx = sobj->host_seq_hist_head;
+               sobj->host_seq_hist[idx] = (struct vk_drm_syncobj_host_seq_entry) {
+                  .src = src, .value = value, .seq = seq,
+               };
+               sobj->host_seq_hist_head =
+                  (sobj->host_seq_hist_head + 1) % VK_DRM_SYNCOBJ_HOST_SEQ_HIST;
+            }
+         } else {
+            sobj->host_seq_hist_head = 0;
+            sobj->host_seq_hist_count = 1;
+            sobj->host_seq_hist[0] = (struct vk_drm_syncobj_host_seq_entry) {
+               .src = src, .value = value, .seq = seq,
+            };
+         }
+      } else {
+         sobj->host_seq_hist_head = 0;
+         sobj->host_seq_hist_count = 0;
+      }
    }
    simple_mtx_unlock(&device->host_seq_mtx);
 }
@@ -247,10 +288,12 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
 {
    struct host_seq_target targets[VK_DRM_SYNCOBJ_HOST_SEQ_MAX_SRCS];
    uint32_t target_count = 0;
+   bool can_spin = true;
 
    simple_mtx_lock(&device->host_seq_mtx);
    for (uint32_t i = 0; i < wait_count; i++) {
-      if (!(vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE))
+      const enum vk_sync_flags flags = vk_sync_get_flags(waits[i].sync);
+      if (!(flags & VK_SYNC_IS_TIMELINE) || (flags & VK_SYNC_IS_SHARED))
          goto unknown;
 
       /* Waiting for 0 on a timeline is a no-op */
@@ -258,24 +301,47 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
          continue;
 
       const struct vk_drm_syncobj *sobj = to_drm_syncobj(waits[i].sync);
+      if (waits[i].wait_value <= sobj->host_seq_seen)
+         continue;
+
       if (sobj->host_seq_src == NULL ||
           waits[i].wait_value > sobj->host_seq_value)
          goto unknown;
 
+      const void *entry_src = sobj->host_seq_src;
+      uint32_t entry_seq = sobj->host_seq;
+      uint64_t entry_val = sobj->host_seq_value;
+      for (uint8_t h = 0; h < sobj->host_seq_hist_count; h++) {
+         uint8_t idx = (sobj->host_seq_hist_head + h) %
+                       VK_DRM_SYNCOBJ_HOST_SEQ_HIST;
+         if (sobj->host_seq_hist[idx].value >= waits[i].wait_value) {
+            entry_src = sobj->host_seq_hist[idx].src;
+            entry_seq = sobj->host_seq_hist[idx].seq;
+            entry_val = sobj->host_seq_hist[idx].value;
+            break;
+         }
+      }
+      /* Never spin waiting on a newer pipelined submission than wait_value:
+       * still allow the single non-spinning check above in case that newer
+       * point has already completed, but otherwise hand off to the kernel.
+       */
+      if (entry_val != waits[i].wait_value)
+         can_spin = false;
+
       uint32_t t;
       for (t = 0; t < target_count; t++) {
-         if (targets[t].src == sobj->host_seq_src)
+         if (targets[t].src == entry_src)
             break;
       }
       if (t == target_count) {
          if (target_count == ARRAY_SIZE(targets))
             goto unknown;
          targets[target_count++] = (struct host_seq_target) {
-            .src = sobj->host_seq_src,
-            .seq = sobj->host_seq,
+            .src = entry_src,
+            .seq = entry_seq,
          };
-      } else if ((int32_t)(sobj->host_seq - targets[t].seq) > 0) {
-         targets[t].seq = sobj->host_seq;
+      } else if ((int32_t)(entry_seq - targets[t].seq) > 0) {
+         targets[t].seq = entry_seq;
       }
    }
    simple_mtx_unlock(&device->host_seq_mtx);
@@ -285,7 +351,7 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
       return true;
    }
 
-   if (device->host_seq_spin_us == 0)
+   if (!can_spin || device->host_seq_spin_us == 0)
       return false;
 
    /* A poll (the deadline has already passed) gets the single check above.
@@ -334,6 +400,59 @@ unknown:
    return false;
 }
 
+bool
+vk_drm_syncobj_host_seq_is_signaled(struct vk_device *device,
+                                    struct vk_sync *sync,
+                                    uint64_t value)
+{
+   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
+   if (value == 0)
+      return (flags & VK_SYNC_IS_TIMELINE) != 0;
+
+   if (device->host_seq_passed == NULL ||
+       !vk_sync_type_is_drm_syncobj(sync->type) ||
+       !(flags & VK_SYNC_IS_TIMELINE) ||
+       (flags & VK_SYNC_IS_SHARED))
+      return false;
+
+   struct vk_drm_syncobj *sobj = to_drm_syncobj(sync);
+
+   simple_mtx_lock(&device->host_seq_mtx);
+   if (sobj->host_seq_seen >= value) {
+      simple_mtx_unlock(&device->host_seq_mtx);
+      return true;
+   }
+   const void *src = sobj->host_seq_src;
+   uint32_t seq = sobj->host_seq;
+   uint64_t seq_value = sobj->host_seq_value;
+   if (src != NULL && value <= seq_value) {
+      for (uint8_t h = 0; h < sobj->host_seq_hist_count; h++) {
+         uint8_t idx = (sobj->host_seq_hist_head + h) %
+                       VK_DRM_SYNCOBJ_HOST_SEQ_HIST;
+         if (sobj->host_seq_hist[idx].value >= value) {
+            src = sobj->host_seq_hist[idx].src;
+            seq = sobj->host_seq_hist[idx].seq;
+            seq_value = sobj->host_seq_hist[idx].value;
+            break;
+         }
+      }
+   }
+   simple_mtx_unlock(&device->host_seq_mtx);
+
+   if (src == NULL || value > seq_value)
+      return false;
+
+   if (!device->host_seq_passed(device, src, seq))
+      return false;
+
+   simple_mtx_lock(&device->host_seq_mtx);
+   if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_SHARED) &&
+       sobj->host_seq_src != NULL)
+      sobj->host_seq_seen = MAX2(sobj->host_seq_seen, seq_value);
+   simple_mtx_unlock(&device->host_seq_mtx);
+   return true;
+}
+
 static VkResult
 vk_drm_syncobj_get_value(struct vk_device *device,
                          struct vk_sync *sync,
@@ -351,12 +470,23 @@ vk_drm_syncobj_get_value(struct vk_device *device,
     * the host sequence before the kernel signaled the syncobj; never report
     * less than that.
     */
-   if (device->host_seq_passed != NULL) {
+   if (device->host_seq_passed != NULL &&
+       !(vk_sync_get_flags(sync) & VK_SYNC_IS_SHARED)) {
       simple_mtx_lock(&device->host_seq_mtx);
-      if (sobj->host_seq_src != NULL &&
-          sobj->host_seq_value > sobj->host_seq_seen &&
-          device->host_seq_passed(device, sobj->host_seq_src, sobj->host_seq))
-         sobj->host_seq_seen = sobj->host_seq_value;
+      if (sobj->host_seq_src != NULL) {
+         for (uint8_t h = sobj->host_seq_hist_count; h > 0; h--) {
+            uint8_t idx = (sobj->host_seq_hist_head + h - 1) %
+                          VK_DRM_SYNCOBJ_HOST_SEQ_HIST;
+            const struct vk_drm_syncobj_host_seq_entry *e =
+               &sobj->host_seq_hist[idx];
+            if (e->value <= sobj->host_seq_seen)
+               break;
+            if (device->host_seq_passed(device, e->src, e->seq)) {
+               sobj->host_seq_seen = e->value;
+               break;
+            }
+         }
+      }
       *value = MAX2(*value, sobj->host_seq_seen);
       simple_mtx_unlock(&device->host_seq_mtx);
    }
@@ -648,6 +778,7 @@ vk_drm_syncobj_export_opaque_fd(struct vk_device *device,
       return vk_errorf(device, VK_ERROR_UNKNOWN,
                        "DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD failed: %m");
    }
+   vk_drm_syncobj_clear_host_seq(device, sobj);
 
    return VK_SUCCESS;
 }

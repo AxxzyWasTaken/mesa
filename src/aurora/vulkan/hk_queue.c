@@ -111,6 +111,96 @@ queue_signal_timeline(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
+bool
+hk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src, uint32_t seq)
+{
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct hk_queue *queue = (struct hk_queue *)src;
+
+   if (unlikely(vk_device_is_lost_no_report(vk_dev)))
+      return false;
+
+   /* If the VM has faulted, fall back to the kernel wait so check_status
+    * reports VK_ERROR_DEVICE_LOST rather than claiming completion. */
+   if (dev->vm_status_mirror.word &&
+       unlikely(__atomic_load_n(dev->vm_status_mirror.word,
+                                __ATOMIC_ACQUIRE) != 0))
+      return false;
+
+   const uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
+   if (signalled != 0 && (int32_t)((uint32_t)signalled - seq) >= 0)
+      return true;
+
+   const uint32_t qid = p_atomic_read(&queue->drm.id);
+   if (unlikely(qid == UINT32_MAX))
+      return false;
+
+   uint64_t done = 0;
+   if (!agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done))
+      return false;
+
+   if (done != 0 && (int32_t)((uint32_t)done - seq) >= 0) {
+      if (!p_atomic_read(&queue->sib.used))
+         hk_queue_note_signalled(queue, done);
+      return true;
+   }
+
+   return false;
+}
+
+static inline void
+hk_queue_record_host_seq(struct hk_device *dev, struct hk_queue *queue,
+                         uint32_t signal_count,
+                         const struct vk_sync_signal *signals,
+                         uint64_t queue_point)
+{
+   if (!dev->vk.host_seq_passed || !signal_count || !queue_point ||
+       p_atomic_read(&queue->sib.used) ||
+       !agx_aurora_v2_has_progress_timeline(&dev->dev))
+      return;
+
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      vk_drm_syncobj_set_host_seq(&dev->vk, signals[i].sync, queue,
+                                  (uint32_t)queue_point,
+                                  signals[i].signal_value);
+   }
+}
+
+static inline bool
+hk_queue_waits_known_internal(const struct hk_queue *queue,
+                              const struct vk_queue_submit *submit)
+{
+   return queue->waits_known_internal_active &&
+          queue->waits_known_internal_waits == submit->waits &&
+          queue->waits_known_internal_wait_count == submit->wait_count;
+}
+
+static bool
+hk_queue_query_syncobj_done(struct hk_device *dev, struct hk_queue *queue,
+                            uint64_t *done_out)
+{
+   const uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
+   const uint32_t qid = p_atomic_read(&queue->drm.id);
+   uint64_t done = 0;
+   if (qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
+       p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled &&
+       agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done)) {
+      done = MAX2(done, signalled);
+      hk_queue_note_signalled(queue, done);
+      *done_out = done;
+      return true;
+   }
+
+   if (!queue->drm.syncobj ||
+       drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0)
+      return false;
+
+   if (done)
+      hk_queue_note_signalled(queue, done);
+   *done_out = done;
+   return true;
+}
+
 /* Query whether an earlier empty submission's waits on empty_wait_syncobj are
  * still pending, clearing empty_wait_point once observed complete. */
 static bool
@@ -155,11 +245,7 @@ hk_queue_has_pending_external_wait(struct hk_device *dev,
          queue->drm.ext_wait_covered_point = 0;
       } else {
          uint64_t done = 0;
-         const bool queried =
-            queue->drm.syncobj &&
-            drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) == 0;
-         if (queried && done)
-            hk_queue_note_signalled(queue, done);
+         const bool queried = hk_queue_query_syncobj_done(dev, queue, &done);
          if (!queried || done < queue->drm.external_wait_point)
             return true;
          queue->drm.external_wait_point = 0;
@@ -205,11 +291,7 @@ hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
          queue->drm.ext_wait_covered_point = 0;
       } else {
          uint64_t done = 0;
-         const bool queried =
-            queue->drm.syncobj &&
-            drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) == 0;
-         if (queried && done)
-            hk_queue_note_signalled(queue, done);
+         const bool queried = hk_queue_query_syncobj_done(dev, queue, &done);
          if (!queried || done < queue->drm.external_wait_point)
             return true;
          queue->drm.external_wait_point = 0;
@@ -239,6 +321,20 @@ hk_wait_host_or_gpu_internal(struct hk_device *dev,
 
    uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
    if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
+      if (wait->wait_value == 0)
+         return true;
+      if (vk_drm_syncobj_host_seq_is_signaled(&dev->vk, sync, wait->wait_value))
+         return true;
+      if (vk_sync_is_private(sync) &&
+          wait->wait_value <= p_atomic_read_u64(&sync->cpu_signaled_value)) {
+         if (!p_atomic_read(&sync->has_gpu_signal))
+            return true;
+         uint64_t gpu_max = 0;
+         if (hk_gpu_waits_timeline_gpu_max(dev, sync, &gpu_max) &&
+             (gpu_max == 0 ||
+              vk_drm_syncobj_host_seq_is_signaled(&dev->vk, sync, gpu_max)))
+            return true;
+      }
       uint64_t point = 0;
       return drmSyncobjQuery(dev->dev.fd, &handle, &point, 1) == 0 &&
              point >= wait->wait_value;
@@ -379,9 +475,12 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
    /* Transfer unresolved waits into the dedicated empty-wait timeline so they
     * never chain onto queue->drm.syncobj's own in-flight GPU work. */
+   const bool waits_known_internal =
+      hk_queue_waits_known_internal(queue, submit);
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
-      const bool wait_internal = hk_wait_host_or_gpu_internal(dev, wait);
+      const bool wait_internal =
+         waits_known_internal || hk_wait_host_or_gpu_internal(dev, wait);
       if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
          continue;
 
@@ -468,8 +567,16 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
           ? HK_GPU_WAITS_ORDERED_TIMELINE
           : 0) |
       (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
-   return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
-                                         ordered, 0, queue_signal_timeline);
+   VkResult res = hk_queue_finish_submit_signals(
+      dev, queue, submit, 0, VK_SUCCESS, ordered, 0, queue_signal_timeline);
+   if (res == VK_SUCCESS && submit->signal_count > 0 &&
+       queue->drm.timeline_value != 0 &&
+       p_atomic_read(&queue->drm.non_kick_timeline_point) <
+          queue->drm.timeline_value) {
+      hk_queue_record_host_seq(dev, queue, submit->signal_count,
+                               submit->signals, queue->drm.timeline_value);
+   }
+   return res;
 }
 
 /* The ray-query stage state of a G17P render whose vertex or fragment
@@ -2196,8 +2303,9 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
       VkResult async_status = hk_device_check_async_fences(dev);
       if (async_status != VK_SUCCESS)
          return async_status;
-      agx_destroy_command_queue(&dev->dev, queue->drm.id);
+      const uint32_t old_id = queue->drm.id;
       p_atomic_set(&queue->drm.id, UINT32_MAX);
+      agx_destroy_command_queue(&dev->dev, old_id);
       queue->drm.async_submit = false;
    }
 
@@ -2269,7 +2377,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    queue->sync.load_hazard_frag = load_hazard_frag;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
-   queue->sib.used = false;
+   p_atomic_set(&queue->sib.used, false);
    queue->sib.packed_atomic_point = 0;
 }
 
@@ -2632,7 +2740,7 @@ hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
    uint64_t done = 0;
    const uint32_t qid = p_atomic_read(&queue->drm.id);
    const bool use_progress =
-      qid != UINT32_MAX && !queue->sib.used &&
+      qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
       p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled;
    if (use_progress &&
        agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done)) {
@@ -5926,7 +6034,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (hk_queue_has_pending_external_wait_for_qreset(dev, queue)) {
                if (unlikely(dev->host_qreset_stats))
                   p_atomic_inc(&dev->host_qreset_counters.fb_ext_wait);
-            } else if (!hk_submit_waits_host_or_gpu_internal(dev, submit)) {
+            } else if (!hk_queue_waits_known_internal(queue, submit) &&
+                       !hk_submit_waits_host_or_gpu_internal(dev, submit)) {
                if (unlikely(dev->host_qreset_stats))
                   p_atomic_inc(&dev->host_qreset_counters.fb_wait_pending);
             } else {
@@ -6275,9 +6384,13 @@ check_ts_aliases:
             }
 
             int fd = dev->dev.fd;
+            const bool waits_known_internal =
+               hk_queue_waits_known_internal(queue, submit);
             for (unsigned i = 0; i < submit->wait_count; ++i) {
                struct vk_sync_wait *wait = &submit->waits[i];
-               const bool wait_internal = hk_wait_host_or_gpu_internal(dev, wait);
+               const bool wait_internal =
+                  waits_known_internal ||
+                  hk_wait_host_or_gpu_internal(dev, wait);
                if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value,
                                      NULL))
                   continue;
@@ -6813,6 +6926,7 @@ check_ts_aliases:
    const bool external_wait_in_flight =
       submit->signal_count > 0 && hk_queue_has_pending_external_wait(dev, queue);
    const bool waits_gpu_internal =
+      hk_queue_waits_known_internal(queue, submit) ||
       hk_submit_waits_host_or_gpu_internal(dev, submit);
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
@@ -8124,6 +8238,11 @@ check_ts_aliases:
             ? 0
             : (completion_eligible ? queue->drm.timeline_value : 0),
          NULL);
+      if (result == VK_SUCCESS && !host_owns_signals && completion_eligible &&
+          aurora_progress_anchor && !sib_target) {
+         hk_queue_record_host_seq(dev, queue, submit->signal_count,
+                                  submit->signals, queue->drm.timeline_value);
+      }
    }
    hk_cmd_pending_end(dev, pending, queue, result);
    if (result == VK_SUCCESS) {
@@ -8148,7 +8267,7 @@ check_ts_aliases:
       queue->sib.submitted[sib_target][HK_SYNC_VDM] += nr_vdm;
       queue->sib.submitted[sib_target][HK_SYNC_CDM] += nr_cdm;
       if (sib_target) {
-         queue->sib.used = true;
+         p_atomic_set(&queue->sib.used, true);
          queue->sib.last_point = queue->drm.timeline_value;
          queue->gpu_wait_generation++;
       } else if (packed_atomics) {
@@ -8162,6 +8281,11 @@ check_ts_aliases:
          dev, queue, submit, 0, result, signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0,
          queue_signal_timeline);
+      if (result == VK_SUCCESS && completion_eligible &&
+          aurora_progress_anchor && !sib_target) {
+         hk_queue_record_host_seq(dev, queue, submit->signal_count,
+                                  submit->signals, queue->drm.timeline_value);
+      }
    }
    if (result != VK_SUCCESS && stripped_qreset > 0)
       *untouched = false;
@@ -15298,7 +15422,8 @@ hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
       return VK_SUCCESS;
    }
 
-   if (!hk_submit_waits_host_or_gpu_internal(dev, submit)) {
+   if (!hk_queue_waits_known_internal(queue, submit) &&
+       !hk_submit_waits_host_or_gpu_internal(dev, submit)) {
       if (unlikely(dev->host_qreset_stats))
          p_atomic_inc(&dev->host_qreset_counters.fb_wait_pending);
       if (unlikely(dev->frame_anatomy)) {
@@ -15503,9 +15628,7 @@ hk_single_queue_timeline_point_pending(struct hk_device *dev,
       return expected != 0;
    }
    uint64_t done = 0;
-   if (queue->drm.syncobj &&
-       drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) == 0) {
-      hk_queue_note_signalled(queue, done);
+   if (hk_queue_query_syncobj_done(dev, queue, &done)) {
       if (done >= pt) {
          uint64_t expected = pt;
          if (__atomic_compare_exchange_n(point_field, &expected, 0, false,
@@ -15752,8 +15875,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
+   queue->waits_known_internal_active =
+      (effective_submit == submit) && !submit_has_external_wait;
+   queue->waits_known_internal_waits = submit->waits;
+   queue->waits_known_internal_wait_count = submit->wait_count;
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->waits_known_internal_active = false;
+   queue->waits_known_internal_waits = NULL;
+   queue->waits_known_internal_wait_count = 0;
    hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
                                  queue->drm.timeline_value);
    if (result != VK_SUCCESS && !untouched)
