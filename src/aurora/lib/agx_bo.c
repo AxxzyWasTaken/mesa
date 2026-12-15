@@ -809,8 +809,18 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    size = ALIGN_POT(size, AIL_PAGESIZE);
    align = MAX2(align, AIL_PAGESIZE);
 
+   /* GPU-cached BOs cannot be safely zeroed from the CPU while bound with
+    * PTE_ATTR_CACHED. Allocate a fresh kernel-zeroed BO instead of reusing
+    * one from the BO cache, and strip AGX_BO_ZERO_ON_REUSE so it can still
+    * recycle for ordinary GPU-cached allocations when freed. */
+   const bool skip_cache =
+      (flags & (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE)) ==
+      (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE);
+   if (skip_cache)
+      flags &= ~AGX_BO_ZERO_ON_REUSE;
+
    /* See if we have a BO already in the cache */
-   bo = agx_bo_cache_fetch(dev, size, align, flags, true);
+   bo = skip_cache ? NULL : agx_bo_cache_fetch(dev, size, align, flags, true);
    reused = bo != NULL;
 
    /* Update stats based on the first attempt to fetch */
@@ -845,7 +855,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     */
    if (!bo)
       bo = dev->ops.bo_alloc(dev, size, align, flags, NULL);
-   if (!bo) {
+   if (!bo && !skip_cache) {
       bo = agx_bo_cache_fetch(dev, size, align, flags, false);
       reused = bo != NULL;
    }
@@ -890,6 +900,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
    if (reused && (flags & AGX_BO_ZERO_ON_REUSE)) {
+      assert(!(bo->flags & AGX_BO_GPU_CACHED));
       void *map = agx_bo_map(bo);
       if (!map) {
          simple_mtx_lock(&dev->bo_map_lock);

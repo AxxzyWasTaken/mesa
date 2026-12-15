@@ -2254,7 +2254,19 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
                                  VkMemoryRequirements2 *pMemoryRequirements)
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
-   uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   /* Host image copies map the image memory on the CPU, and external/WSI
+    * scanout images must remain uncached. Exclude non-HOST_VISIBLE
+    * (GPU-cached) memory types for both. */
+   if ((image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+       (pdev->dev.aurora_v2 && image->vk.external_handle_types != 0)) {
+      memory_types = 0;
+      for (unsigned i = 0; i < pdev->mem_type_count; i++) {
+         if (pdev->mem_types[i].propertyFlags &
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            memory_types |= BITFIELD_BIT(i);
+      }
+   }
    bool sparse =
       image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
