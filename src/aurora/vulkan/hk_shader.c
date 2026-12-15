@@ -21476,7 +21476,9 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    const bool is_emulation_twin =
       !mesh_fs && (src == obj->border_source || src == obj->min_lod_source ||
                    src == obj->sparse_bda_source);
-   if (result == VK_SUCCESS && is_emulation_twin &&
+   /* A per-vertex twin is drawn in its shader's place, so it emulates minLod
+    * as that shader does. */
+   if (result == VK_SUCCESS && (is_emulation_twin || per_vertex_twin) &&
        twin_kind != HK_TWIN_MIN_LOD &&
        twin_kind != HK_TWIN_SPARSE_BDA && obj->min_lod_source &&
        !shader->min_lod_source) {
@@ -21700,6 +21702,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
        hk_emulation_twin_load(dev, key, binary_version, obj->vk.stage,
                               want_border, want_min_lod_mask, pAllocator,
                               out)) {
+      /* Not serialized: the key holds it. */
+      hk_twin_per_vertex_slots(obj, src, &(*out)->per_vertex_twin);
       p_atomic_set(&(*out)->prelink_pending, 1);
       return VK_SUCCESS;
    }
