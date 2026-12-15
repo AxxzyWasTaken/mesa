@@ -2852,7 +2852,9 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             if (c == 0)
                comps[c] = val64;
             else if (c == 3)
-               comps[c] = nir_imm_int64(b, 1);
+               /* Preserve load32.w: 1 on valid R32G32_UINT descriptors, 0 on
+                * null descriptors (required for formatless null loads). */
+               comps[c] = nir_u2u64(b, nir_channel(b, &load32->def, 3));
             else
                comps[c] = nir_imm_int64(b, 0);
          }

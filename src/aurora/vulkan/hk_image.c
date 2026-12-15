@@ -584,8 +584,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * compress as those of colour attachments do; bit 13 selects BGRA8 UNORM and
  * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
  * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
- * formats, whose image atomics would need 64-bit image atomics that the
- * device does not expose. Use ASAHI_MESA_DEBUG=nocompress to disable
+ * formats, which have no image atomics of their own (mutable R32G32_* images
+ * listing an R64_* view format are excluded from compression by
+ * hk_can_compress()). Use ASAHI_MESA_DEBUG=nocompress to disable
  * compression globally. */
 
 static bool
@@ -843,9 +844,13 @@ hk_g17p_shared_compression_supported(const struct agx_device *dev,
       }
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       for (unsigned i = 0; i < list->viewFormatCount; ++i) {
-         if (list->pViewFormats[i] != VK_FORMAT_UNDEFINED &&
-             !ail_formats_compatible(
-                p_format, hk_format_to_pipe_format(list->pViewFormats[i])))
+         if (list->pViewFormats[i] == VK_FORMAT_UNDEFINED)
+            continue;
+         const enum pipe_format view_format =
+            hk_format_to_pipe_format(list->pViewFormats[i]);
+         if (view_format == PIPE_FORMAT_R64_UINT ||
+             view_format == PIPE_FORMAT_R64_SINT ||
+             !ail_formats_compatible(p_format, view_format))
             return false;
       }
    }

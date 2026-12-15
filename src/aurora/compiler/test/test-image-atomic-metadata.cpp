@@ -471,6 +471,54 @@ TEST(ImageAtomicMetadata, ImageLoadStore64NonAtomicAndAtomic)
          ralloc_free(b.shader);
       }
 
+      /* 64-bit 4-component imageLoad (both formatted and formatless) must
+       * derive comps[3] from u2u64(load32.w) rather than hardcoding 1, so
+       * valid R32G32_UINT descriptors return 1 and null descriptors return 0. */
+      for (enum pipe_format fmt : {PIPE_FORMAT_R64_UINT, PIPE_FORMAT_NONE}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "img64_alpha_from_load32");
+         nir_def *handle = nir_imm_int(&b, 1);
+         nir_def *coord = nir_imm_ivec4(&b, 3, 5, 0, 0);
+         nir_def *sample = nir_undef(&b, 1, 32);
+         nir_def *lod = nir_imm_int(&b, 0);
+         nir_def *loaded = nir_bindless_image_load(
+            &b, 4, 64, handle, coord, sample, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .format = fmt,
+            .dest_type = nir_type_uint64);
+         nir_intrinsic_instr *out = nir_store_ssbo(
+            &b, loaded, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            .write_mask = 0xf, .align_mul = 8);
+
+         if (generation)
+            agx_nir_lower_texture_with_buffer_metadata(b.shader, generation,
+                                                       false, 0, false);
+         else
+            agx_nir_lower_texture(b.shader);
+
+         nir_validate_shader(b.shader, "img64_alpha_from_load32");
+
+         /* Inspect the vec4 stored to SSBO: channel 3 must be u2u64 of
+          * component 3 of the 32-bit load (not a constant 1). */
+         nir_instr *vec_instr = nir_def_instr(out->src[0].ssa);
+         ASSERT_EQ(vec_instr->type, nir_instr_type_alu);
+         nir_alu_instr *vec = nir_instr_as_alu(vec_instr);
+         ASSERT_EQ(vec->op, nir_op_vec4);
+         EXPECT_FALSE(nir_src_is_const(vec->src[3].src));
+         nir_instr *w_instr = nir_def_instr(vec->src[3].src.ssa);
+         ASSERT_EQ(w_instr->type, nir_instr_type_alu);
+         nir_alu_instr *w_conv = nir_instr_as_alu(w_instr);
+         EXPECT_EQ(w_conv->op, nir_op_u2u64);
+         nir_scalar w_src = nir_scalar_chase_movs(
+            nir_get_scalar(w_conv->src[0].src.ssa, w_conv->src[0].swizzle[0]));
+         EXPECT_EQ(w_src.comp, 3u);
+         nir_instr *load32_instr = nir_def_instr(w_src.def);
+         ASSERT_EQ(load32_instr->type, nir_instr_type_intrinsic);
+         EXPECT_EQ(nir_instr_as_intrinsic(load32_instr)->intrinsic,
+                   nir_intrinsic_bindless_image_load);
+         EXPECT_EQ(w_src.def->bit_size, 32u);
+         ralloc_free(b.shader);
+      }
+
       /* ACCESS_ATOMIC 64-bit image load/store lowers to 64-bit ACCESS_ATOMIC
        * global load/store (and mem_to_tex fence), ready for
        * agx_nir_lower_global_atomic64(). */

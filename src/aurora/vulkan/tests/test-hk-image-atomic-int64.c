@@ -258,6 +258,17 @@ build_image_atomic64_shader(mesa_shader_stage stage,
          .access = ACCESS_ATOMIC | ACCESS_COHERENT, .src_type = alu_type);
    }
 
+   /* Coherent non-atomic 64-bit imageLoad + imageStore */
+   nir_def *coh_load = nir_image_deref_load(
+      &b, 4, 64, img, coord, sample, lod, .image_dim = dim, .format = format,
+      .access = ACCESS_COHERENT, .dest_type = alu_type);
+   acc = nir_iadd(&b, acc, nir_channel(&b, coh_load, 0));
+   nir_def *coh_store_v4 = nir_vec4(&b, acc, nir_imm_int64(&b, 0),
+                                    nir_imm_int64(&b, 0), nir_imm_int64(&b, 1));
+   nir_image_deref_store(
+      &b, img, coord, sample, coh_store_v4, lod, .image_dim = dim,
+      .format = format, .access = ACCESS_COHERENT, .src_type = alu_type);
+
    /* Non-atomic 64-bit imageStore */
    nir_def *store_v4 = nir_vec4(&b, acc, nir_imm_int64(&b, 0),
                                 nir_imm_int64(&b, 0), nir_imm_int64(&b, 1));
@@ -285,7 +296,7 @@ check_compile_ex(enum agx_chip chip, mesa_shader_stage stage,
    dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
    pdev->vk.instance = &instance->vk;
    pdev->dev.chip = chip;
-   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_clusters_total = (chip == AGX_CHIP_G13X) ? 4 : 1;
    pdev->dev.params.num_cores_per_cluster = 10;
    pdev->dev.shader_base = UINT64_C(0x100000000);
    dev->vk.base.device = &dev->vk;
@@ -377,6 +388,7 @@ main(void)
 
    const enum agx_chip chips[] = {
       AGX_CHIP_G13G,
+      AGX_CHIP_G13X,
       AGX_CHIP_G15S,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,

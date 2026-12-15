@@ -26,6 +26,7 @@ struct tracked_image {
    enum glsl_sampler_dim dim;
    bool array;
    nir_alu_type type;
+   bool is_r64;
    bool indexed;
    bool has_lod;
    bool loaded, stored, unsupported;
@@ -68,13 +69,31 @@ dim_coordinate_count(enum glsl_sampler_dim dim, bool array)
 }
 
 static bool
+format_is_r64(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R64_UINT || format == PIPE_FORMAT_R64_SINT;
+}
+
+static bool
+access_is_r64(enum pipe_format format, nir_alu_type type)
+{
+   if (format_is_r64(format))
+      return true;
+
+   const nir_alu_type base = nir_alu_type_get_base_type(type);
+   return format == PIPE_FORMAT_NONE &&
+          nir_alu_type_get_type_size(type) == 64 &&
+          (base == nir_type_int || base == nir_type_uint);
+}
+
+static bool
 format_round_trips(enum pipe_format format)
 {
    if (format == PIPE_FORMAT_NONE || (unsigned)format >= PIPE_FORMAT_COUNT)
       return false;
 
    if (format == PIPE_FORMAT_R11G11B10_FLOAT ||
-       format == PIPE_FORMAT_R9G9B9E5_FLOAT)
+       format == PIPE_FORMAT_R9G9B9E5_FLOAT || format_is_r64(format))
       return true;
 
    const struct util_format_description *desc =
@@ -227,9 +246,10 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
    }
 
    /* Volatile, coherent, or atomic image reads must reach memory, not a
-    * remembered store. */
-   if (load && (nir_intrinsic_access(intr) &
-                (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+    * remembered store. Atomic image stores also bypass the PBE path. */
+   if ((load && (nir_intrinsic_access(intr) &
+                 (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) ||
+       (store && (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
       t->unsupported = true;
 
    const enum pipe_format format = nir_intrinsic_format(intr);
@@ -237,14 +257,20 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
    const bool array = nir_intrinsic_image_array(intr);
    const nir_alu_type type = load ? nir_intrinsic_dest_type(intr)
                                   : nir_intrinsic_src_type(intr);
+   const bool is_r64 = access_is_r64(format, type);
+   const unsigned expected_bits = is_r64 ? 64 : 32;
    const nir_def *coord = intr->src[1].ssa;
    const nir_def *sample = intr->src[2].ssa;
    const unsigned lod_src = load ? 3 : 4;
    const nir_def *lod = intr->src[lod_src].ssa;
    const nir_def *value = load ? &intr->def : intr->src[3].ssa;
+   const bool valid_comps =
+      is_r64 ? (value->num_components >= 1 && value->num_components <= 4)
+             : (value->num_components == 4);
 
-   if (!dim_supported(dim, array) || value->num_components != 4 ||
-       value->bit_size != 32 || nir_alu_type_get_type_size(type) != 32 ||
+   if (!dim_supported(dim, array) || !valid_comps ||
+       value->bit_size != expected_bits ||
+       nir_alu_type_get_type_size(type) != expected_bits ||
        (index && (index->num_components != 1 || index->bit_size != 32)) ||
        coord->bit_size != 32 ||
        coord->num_components < dim_coordinate_count(dim, array) ||
@@ -258,13 +284,16 @@ gather_access(struct forward_state *state, nir_intrinsic_instr *intr)
       t->dim = dim;
       t->array = array;
       t->type = type;
+      t->is_r64 = is_r64;
       t->indexed = index != NULL;
    } else if (t->format != format || t->dim != dim || t->array != array ||
-              t->type != type || t->indexed != (index != NULL)) {
+              t->type != type || t->is_r64 != is_r64 ||
+              t->indexed != (index != NULL)) {
       t->unsupported = true;
    }
 
-   if (!format_round_trips(format) || !format_matches_type(format, type))
+   if (!(is_r64 && format == PIPE_FORMAT_NONE) &&
+       (!format_round_trips(format) || !format_matches_type(format, type)))
       t->unsupported = true;
 
    if (!t->unsupported && (!nir_src_is_const(intr->src[lod_src]) ||
@@ -286,9 +315,11 @@ value_type(const struct tracked_image *t)
 {
    switch (nir_alu_type_get_base_type(t->type)) {
    case nir_type_int:
-      return glsl_ivec4_type();
+      return t->is_r64 ? glsl_vector_type(GLSL_TYPE_INT64, 4)
+                       : glsl_ivec4_type();
    case nir_type_uint:
-      return glsl_uvec4_type();
+      return t->is_r64 ? glsl_vector_type(GLSL_TYPE_UINT64, 4)
+                       : glsl_uvec4_type();
    default:
       return glsl_vec4_type();
    }
@@ -335,8 +366,14 @@ record_store(nir_builder *b, const struct tracked_image *t,
    b->cursor = nir_after_instr(&intr->instr);
 
    nir_def *coord = nir_trim_vector(b, intr->src[1].ssa, coordinate_count(t));
-   nir_def *value = nir_format_unpack_rgba(
-      b, nir_format_pack_rgba(b, t->format, intr->src[3].ssa), t->format);
+   nir_def *value =
+      t->is_r64
+         ? nir_vec4(b, nir_channel(b, intr->src[3].ssa, 0),
+                    nir_imm_int64(b, 0), nir_imm_int64(b, 0),
+                    nir_imm_int64(b, 1))
+         : nir_format_unpack_rgba(
+              b, nir_format_pack_rgba(b, t->format, intr->src[3].ssa),
+              t->format);
 
    /* A robust store outside the view writes nothing, so it leaves the
     * previous record in place. */
@@ -391,8 +428,9 @@ forward_load(nir_builder *b, const struct tracked_image *t,
                        nir_ieq(b, intr->src[3].ssa, nir_load_var(b, t->lod)));
    }
 
-   nir_def *result = nir_bcsel(b, match, nir_load_var(b, t->value),
-                               &intr->def);
+   nir_def *stored = nir_trim_vector(b, nir_load_var(b, t->value),
+                                     intr->def.num_components);
+   nir_def *result = nir_bcsel(b, match, stored, &intr->def);
    nir_def_rewrite_uses_after(&intr->def, result);
 }
 

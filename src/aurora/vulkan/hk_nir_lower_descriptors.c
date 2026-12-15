@@ -767,8 +767,11 @@ load_image_handle(nir_builder *b, const struct lower_descriptors_ctx *ctx,
  * (ACCESS_COHERENT also marks the accesses that MakeAvailable/MakeVisible
  * cover, see nir_lower_memory_model) access the texel in memory directly,
  * through the address computation that image atomics use. Only plain
- * 32-bit-channel formats, whose texels are their memory words, take this
- * path; storage images are never compressed.
+ * 32-bit-channel and non-atomic 64-bit integer formats, whose texels are
+ * their memory words, take this path; storage images are never compressed.
+ * 64-bit ACCESS_ATOMIC loads and stores stay on the bindless PBE path so
+ * lower_bindless_image_atomic64_load_store() and agx_nir_lower_global_atomic64()
+ * serialize them through the striped spinlock table alongside 64-bit atomics.
  */
 static bool
 image_access_needs_memory_path(nir_intrinsic_instr *intr,
@@ -778,11 +781,18 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    if (!ctx->coherent_images_in_memory)
       return false;
 
-   if (intr->intrinsic != nir_intrinsic_image_deref_load &&
-       intr->intrinsic != nir_intrinsic_image_deref_store)
+   const bool is_load = intr->intrinsic == nir_intrinsic_image_deref_load;
+   const bool is_store = intr->intrinsic == nir_intrinsic_image_deref_store;
+   if (!is_load && !is_store)
       return false;
 
-   if (!(nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (!(access & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+      return false;
+
+   const unsigned bit_size =
+      is_load ? intr->def.bit_size : nir_src_bit_size(intr->src[3]);
+   if ((access & ACCESS_ATOMIC) && bit_size == 64)
       return false;
 
    switch (nir_intrinsic_image_dim(intr)) {
@@ -800,6 +810,8 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
       if (var)
          format = var->data.image.format;
    }
+   if (format == PIPE_FORMAT_NONE && bit_size == 64)
+      format = PIPE_FORMAT_R64_UINT;
 
    switch (format) {
    case PIPE_FORMAT_R32_FLOAT:
@@ -811,6 +823,14 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
    case PIPE_FORMAT_R32G32B32A32_UINT:
+      if (bit_size != 32)
+         return false;
+      *format_out = format;
+      return true;
+   case PIPE_FORMAT_R64_SINT:
+   case PIPE_FORMAT_R64_UINT:
+      if (bit_size != 64)
+         return false;
       *format_out = format;
       return true;
    default:
@@ -892,6 +912,36 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
       b, in_bounds,
       agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
                                util_format_get_blocksize(format)));
+   if (intr->def.bit_size == 64) {
+      assert(channels == 1);
+      nir_def *zero = nir_imm_zero(b, intr->def.num_components, 64);
+
+      nir_push_if(b, in_bounds);
+      nir_def *address = nir_bindless_image_texel_address(
+         b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
+         .image_array = array, .format = format, .access = access);
+      nir_def *val = nir_load_global(b, 1, 64, address, .align_mul = 8,
+                                     .access = access & (ACCESS_COHERENT |
+                                                         ACCESS_VOLATILE));
+      b->shader->info.use_lowered_image_to_global = true;
+      nir_def *loaded;
+      if (intr->def.num_components == 1) {
+         loaded = val;
+      } else {
+         nir_def *chans[4] = {
+            val,
+            nir_imm_int64(b, 0),
+            nir_imm_int64(b, 0),
+            nir_imm_int64(b, 1),
+         };
+         loaded = nir_vec(b, chans, intr->def.num_components);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_def_replace(&intr->def, nir_if_phi(b, loaded, zero));
+      return;
+   }
+
    nir_def *zero = nir_imm_zero(b, channels, 32);
 
    nir_push_if(b, in_bounds);
@@ -962,7 +1012,7 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
       b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
       .image_array = array, .format = format, .access = access);
    nir_store_global(b, nir_trim_vector(b, intr->src[3].ssa, channels),
-                    address, .align_mul = 4,
+                    address, .align_mul = nir_src_bit_size(intr->src[3]) / 8,
                     .write_mask = BITFIELD_MASK(channels),
                     .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE));
    b->shader->info.use_lowered_image_to_global = true;
