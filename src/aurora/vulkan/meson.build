@@ -2832,6 +2832,10 @@ if with_tests
     link_with : [libasahi_compiler, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 60, suite : ['asahi'])
+  test('borealis_frame_intervals', prog_python,
+    args : ['-B', files('../tools/frame-anatomy/test_intervals.py')],
+    suite : ['asahi'])
+
   test('hk_frame_anatomy', executable('hk_frame_anatomy_test',
     files('tests/test-hk-frame-anatomy.c', 'hk_frame_anatomy.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
