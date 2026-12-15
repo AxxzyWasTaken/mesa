@@ -24,7 +24,7 @@ extern "C" {
 #include "agx_compile.h"
 #include "agx_debug.h"
 #include "compiler/nir/nir_builder.h"
-#include "agx_nir_m5_mesh.h"
+#include "agx_nir_agx3c_mesh.h"
 #include "agx3_mesh_core.h"
 #include "agx_mesh_abi.h"
 #include <gtest/gtest.h>

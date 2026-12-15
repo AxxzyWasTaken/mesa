@@ -5,8 +5,8 @@
  * The bounded caller admits only single-sample RGBA8-family stores.
  * Metadata: four GPR dwords, sixteen staging bytes per target, and
  * eight-byte-spaced tile offsets after the PBE table pointer. */
-#ifndef AGX3_G17G_ARRAY_EOT_H
-#define AGX3_G17G_ARRAY_EOT_H
+#ifndef AGX3C_ARRAY_EOT_H
+#define AGX3C_ARRAY_EOT_H
 #include <stdint.h>
 
 /* G17G text SHA256 f8496e57ce9b1dd898d43aef81bacc9a1b812bb355e181f0e106e33f540ebf2b; G18 c86221caa7cbe17315eaa2aa29f3351f99fff8963447e51ac4636f805cde5e5a. */

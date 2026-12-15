@@ -13,7 +13,7 @@
 #include "agx3_uniform_integer.h"
 #include "agx3_mem_core.h"
 #include "agx3_scs_core.h"
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "agx3_local_tps_core.h"
 #include "agx3_isel_core.h"
 #include "agx3_cf_core.h"

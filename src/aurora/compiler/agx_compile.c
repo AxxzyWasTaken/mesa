@@ -39,7 +39,7 @@
 #include "agx_opcodes.h"
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
 #include "nir.h"

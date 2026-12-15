@@ -69,7 +69,7 @@ agx_g17p_rt0_eot_text_supported(const struct agx_shader_part *bin)
    /* The 2D-ARRAY multi-target program of two to eight targets. It carries the
     * layer wire in addition to the XY tile origin, so it has a longer common
     * lead and a 54-byte tail each, and Apple's metadata asks for five GPR
-    * dwords rather than four. See agx3_g17p_array_eot.h. */
+    * dwords rather than four. See agx3b_array_eot.h. */
    const bool array_mrt = bin && bin->info.agx3_staging_halfs >= 16 &&
                           bin->info.agx3_staging_halfs <=
                              8 * AGX_MAX_RENDER_TARGETS &&

@@ -7,7 +7,7 @@
  * Apple's builtin end-of-tile factory (metal-nt -arch applegpu_g17p, BTNF
  * root field 2 = 5) emits the same program for two to eight same-partition 2D
  * targets whatever their formats: the raw32 text for that target count in
- * agx3_g17p_quad_eot.h with each target's IMGWBLK selector byte replaced.
+ * agx3b_quad_eot.h with each target's IMGWBLK selector byte replaced.
  * Sweeping internal formats 0..23 and components 1..4 shows the selector is
  * a function of the target's own format alone, and 42 mixed combinations of
  * two to four targets reproduce template-plus-selectors byte for byte. The
@@ -20,7 +20,7 @@
 #include "util/format/u_format.h"
 #include "agx3_compose/agx3_decode.h"
 #include "agx3_fltnorm_core.h"
-#include "agx3_g17p_quad_eot.h"
+#include "agx3b_quad_eot.h"
 #include "agx3_graphics_program.h"
 #include "agx3_sr_core.h"
 #include "agx_bg_eot.h"
@@ -255,7 +255,7 @@ check_layout_classification(const struct layout *l)
        * a 2D-ARRAY end-of-tile program that differs from the 2D one only in
        * also publishing the layer wire, and the per-target IMGWBLK selector is
        * still the only format-dependent byte; those texts are recorded in
-       * agx3_g17p_array_eot.h. Verified on G17P: the 4,050-case
+       * agx3b_array_eot.h. Verified on G17P: the 4,050-case
        * renderpasses.*.multisample_resolve.layers_{3,6} family runs 3,168
        * Pass / 882 NotSupported / 0 Fail with this admitted. */
       struct agx_tilebuffer_layout layered = tib;

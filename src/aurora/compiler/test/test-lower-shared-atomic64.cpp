@@ -11,7 +11,7 @@ extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
-#include "agx_nir_m5_mesh.h"
+#include "agx_nir_agx3c_mesh.h"
 }
 
 namespace {

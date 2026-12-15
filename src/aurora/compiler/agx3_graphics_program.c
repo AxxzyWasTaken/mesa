@@ -785,7 +785,7 @@ agx3_g17p_graphics_program_template_relocate(
 }
 
 /* G18G only: the G18G layer's G17G-form program builder, kept apart from
- * agx3c's agx3_m5_graphics_program.c, which serves the other GPUs on the
+ * agx3c's agx3c_graphics_program.c, which serves the other GPUs on the
  * G17G-family encoding. Its range bound is agx3_g17g_graphics_program_bound()
  * at AGX_CHIP_G17G. */
 static bool
