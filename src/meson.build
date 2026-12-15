@@ -10,7 +10,7 @@ mesa_python_path = [
 # Keep the shader compiler and its floating-point options untouched.
 borealis_lto_args = []
 borealis_lto_link = []
-if with_asahi_vk and host_machine.cpu_family() == 'aarch64' and cc.get_id() == 'gcc'
+if with_aurora_vk and host_machine.cpu_family() == 'aarch64' and cc.get_id() == 'gcc'
   borealis_lto_args = ['-flto=6', '-ffat-lto-objects']
   borealis_lto_link = ['-flto=6']
 endif
@@ -126,8 +126,8 @@ if with_gfxstream_vk
   endif
   subdir('gfxstream')
 endif
-if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
-  subdir('asahi')
+if with_gallium_aurora or with_aurora_vk or with_tools.contains('aurora')
+  subdir('aurora')
 endif
 if with_kosmickrisp_vk
   subdir('kosmickrisp')
