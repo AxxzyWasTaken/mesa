@@ -8642,62 +8642,6 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
  * Matches the register/immediate operand guards in agx3_pack_binary.c so this
  * predicate cannot drift from the packer. Hardware readback on M5 Pro confirms
  * sel_integer=true zero-extends 8-bit select immediates 0x00..0xff to 16 bits. */
-/* Whether AGX3B's native 16-bit float select encodes a pair of 8-bit raw
- * integer select immediates directly without mov_imm materialization. Matches
- * the immediate-select guards in agx3_pack_binary.c (zero-compare, register-
- * compare, and general agx3_alu_fcmp_select). */
-static bool
-agx3b_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
-{
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       I->op != AGX_OPCODE_FCMPSEL ||
-       I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
-       I->fcmpsel_minifloat_select ||
-       I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN ||
-       (I->dest[0].type != AGX_INDEX_NORMAL &&
-        I->dest[0].type != AGX_INDEX_REGISTER) ||
-       I->dest[0].size != AGX_SIZE_16 || agx_channels(I->dest[0]) != 1)
-      return false;
-
-   for (unsigned s = 2; s < 4; ++s) {
-      if (I->src[s].type != AGX_INDEX_IMMEDIATE ||
-          I->src[s].value > UINT8_MAX ||
-          I->src[s].abs || I->src[s].neg || I->src[s].memory ||
-          agx_channels(I->src[s]) != 1)
-         return false;
-   }
-
-   const bool c0_imm = I->src[0].type == AGX_INDEX_IMMEDIATE;
-   const bool c1_imm = I->src[1].type == AGX_INDEX_IMMEDIATE;
-   if (c0_imm && c1_imm)
-      return false;
-
-   for (unsigned s = 0; s < 2; ++s) {
-      if (I->src[s].memory || agx_channels(I->src[s]) != 1)
-         return false;
-      if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-         if (I->src[s].value > UINT8_MAX || I->src[s].abs || I->src[s].neg)
-            return false;
-      } else if (I->src[s].type == AGX_INDEX_UNIFORM) {
-         if (I->src[s].abs || I->src[s].neg)
-            return false;
-         const agx_index other = I->src[s ^ 1];
-         if (other.type == AGX_INDEX_UNIFORM)
-            return false;
-         if (s == 0 && (other.type != AGX_INDEX_IMMEDIATE || other.value != 0))
-            return false;
-      } else if (I->src[s].type == AGX_INDEX_NORMAL ||
-                 I->src[s].type == AGX_INDEX_REGISTER) {
-         if (I->src[s].size != AGX_SIZE_32 && I->src[s].size != AGX_SIZE_16)
-            return false;
-      } else {
-         return false;
-      }
-   }
-
-   return true;
-}
-
 static bool
 agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
 {
@@ -9337,12 +9281,15 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->fcmpsel_minifloat_select = false;
       }
 
-      /* General FSEL has register comparators or an implicit zero. Nonzero
-       * minifloats in compare slots must first become floating registers;
-       * selected values in slots 2/3 have integer bit-pattern semantics.
-       * FCMP is lowered to a boolean FSEL later, so normalize it here too.
+      /* Non-AGX3B (AGX3C / AGX3D) general FSEL has register comparators or an
+       * implicit zero. Nonzero minifloats in compare slots must first become
+       * floating registers; selected values in slots 2/3 have integer
+       * bit-pattern semantics. FCMP is lowered to a boolean FSEL later, so
+       * normalize it here too. AGX3B (G15*, G16*, G17P) shares its native FSEL
+       * encoders in agx3_pack_binary.c and skips this block uniformly by ISA
+       * encoding.
        */
-      if (ctx->key->dev.chip != AGX_CHIP_G17P &&
+      if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
           (I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_FCMP)) {
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMP) {
@@ -9359,8 +9306,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16 &&
-             !agx3c_fsel16_imm_encodable(ctx, I) &&
-             !agx3b_fsel16_imm_encodable(ctx, I)) {
+             !agx3c_fsel16_imm_encodable(ctx, I)) {
             /* Select alternatives are raw bit patterns unless the optimizer
              * recorded that it folded a minifloat into the select slot
              * (fcmpsel_minifloat_select). Half-tied shapes such as
@@ -9412,38 +9358,6 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                }
             }
          }
-         /* The native F32/F16 route is qualified for EQ/LT and two full
-          * register alternatives. Other full-result shapes use the general
-          * F32 comparator route. F16->F32 is exact, including signed zero;
-          * retain the condition, inversion, and selected bit patterns.
-          * AGX3B only: G17G selects 32-bit values on half comparands
-          * directly (port/rawit k_fcmpsel_mixed, k_fcmpsel_mixed2). */
-         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-             I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_32) {
-            const bool native_mixed =
-               I->src[0].size == AGX_SIZE_32 &&
-               I->src[0].type != AGX_INDEX_IMMEDIATE &&
-               I->src[1].size == AGX_SIZE_16 &&
-               I->src[1].type != AGX_INDEX_IMMEDIATE &&
-               !I->invert_cond &&
-               (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT) &&
-               I->src[2].type != AGX_INDEX_IMMEDIATE &&
-               I->src[3].type != AGX_INDEX_IMMEDIATE &&
-               I->src[2].size == AGX_SIZE_32 && I->src[3].size == AGX_SIZE_32;
-            if (!native_mixed) {
-               for (unsigned c = 0; c < 2; ++c) {
-                  /* A uniform comparand declares its own width (f43/f60);
-                   * agx3_alu_fcmp_select keeps a half uniform in place. */
-                  if (I->src[c].type == AGX_INDEX_IMMEDIATE ||
-                      I->src[c].type == AGX_INDEX_UNIFORM ||
-                      I->src[c].size != AGX_SIZE_16)
-                     continue;
-                  agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-                  agx_fmov_to(&b, wide, I->src[c]);
-                  I->src[c] = wide;
-               }
-            }
-         }
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->dest[0].size == AGX_SIZE_16 &&
@@ -9464,39 +9378,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                I->src[c] = wide;
             }
          }
-         /* AGX3B encodes .abs comparand modifiers directly on ordered F32
-          * register/zero/uniform FCMPSEL forms (matching G17P; a slot-0
-          * uniform beside a register is either exchanged into slot 1 or
-          * copied to a register by agx_lower_uniform_sources), so avoid
-          * stripping .abs into extra fadd moves on G15 and G16. */
-         const bool agx3b_native_abs =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-            I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 && I->nr_srcs == 4 &&
-            !I->saturate &&
-            I->fcond != AGX_FCOND_LTN && I->fcond != AGX_FCOND_GTN &&
-            !I->src[0].neg && !I->src[1].neg &&
-            !(I->src[0].type == AGX_INDEX_UNIFORM &&
-              I->src[1].type == AGX_INDEX_UNIFORM) &&
-            !(I->src[0].type == AGX_INDEX_IMMEDIATE &&
-              I->src[1].type == AGX_INDEX_IMMEDIATE) &&
-            (I->src[0].type != AGX_INDEX_IMMEDIATE ||
-             (I->src[0].value == 0 && !I->src[0].abs)) &&
-            (I->src[1].type != AGX_INDEX_IMMEDIATE ||
-             (I->src[1].value == 0 && !I->src[1].abs)) &&
-            (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-             (I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].abs &&
-              !I->src[0].memory) ||
-             (!I->src[0].memory && I->src[0].size == AGX_SIZE_32)) &&
-            (I->src[1].type == AGX_INDEX_IMMEDIATE ||
-             (I->src[1].type == AGX_INDEX_UNIFORM && !I->src[1].abs &&
-              !I->src[1].memory) ||
-             (!I->src[1].memory && I->src[1].size == AGX_SIZE_32));
          const bool modified = I->src[0].abs || I->src[0].neg ||
                                I->src[1].abs || I->src[1].neg;
          for (unsigned s = 0; s < 2; ++s) {
             agx_index src = I->src[s];
-            if (!agx3b_native_abs &&
-                src.type != AGX_INDEX_IMMEDIATE &&
+            if (src.type != AGX_INDEX_IMMEDIATE &&
                 src.type != AGX_INDEX_UNIFORM && modified &&
                 (src.abs || src.neg || src.size == AGX_SIZE_16)) {
                agx_index plain = agx_temp(ctx, AGX_SIZE_32);
@@ -10009,6 +9895,8 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          const unsigned register_pair = constant_pair ^ 1;
 
          if (I->src[constant_pair].type == AGX_INDEX_IMMEDIATE &&
+             (I->fcmpsel_minifloat_select ||
+              I->src[constant_pair].value == 0) &&
              I->src[register_pair].type != AGX_INDEX_IMMEDIATE &&
              I->src[register_pair].size == AGX_SIZE_16 &&
              !I->src[constant_pair].abs && !I->src[constant_pair].neg &&
