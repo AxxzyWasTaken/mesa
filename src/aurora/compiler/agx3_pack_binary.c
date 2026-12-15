@@ -14594,6 +14594,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    !(m5_inline_format ||
                      (agx3_g17p_8norm_format(P->format) &&
                       (P->mask == 3 || P->mask == 15)) ||
+                     (ctx->key->m5_uniform_blend &&
+                      ((load && P->format == AGX_FORMAT_I16) ||
+                       P->format == AGX_FORMAT_F16) &&
+                      P->mask == 15) ||
                      ((P->format == AGX_FORMAT_RGB10A2 ||
                        P->format == AGX_FORMAT_RGB9E5) && P->mask == 1)) ||
                     P->pixel_offset || P->explicit_coords)
