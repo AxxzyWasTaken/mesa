@@ -12,6 +12,7 @@
 #include "agx3_copy_core.h"
 
 #include "agx3_binder.h"
+#include "agx3_compose/agx3_decode.h"
 
 #include "util/macros.h"
 
@@ -29,6 +30,13 @@ static unsigned failures;
          ++failures;                                                           \
       }                                                                        \
    } while (0)
+
+static bool
+agx3b_ep0_wait_ok(uint16_t wait_mask)
+{
+   return wait_mask == 0 || (wait_mask & (wait_mask - 1)) == 0 ||
+          wait_mask == 0x03u;
+}
 
 static bool
 reference_reg_to_uniform(uint16_t uniform_half, uint16_t src_half, bool kill,
@@ -128,24 +136,31 @@ main(void)
       }
       uint8_t o[AGX3_COPY_MAX_LENGTH];
       uint8_t l = 0;
-      CHECK(!agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B, 128, 5, true, false, true, 0, o, &l));
+      CHECK(!agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B, 256, 5, true, false, true, 0, o, &l));
       CHECK(!agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B, 0, 256, true, false, true, 0, o, &l));
 
-      /* Register allocation reads AGX3_COPY_REG16_DEST_HALVES to decide when a
-       * half victim could become unencodable, and skips the restriction
-       * entirely on a register file that never reaches it
-       * (agx_register_allocate.c, find_constrained_region).  Pin the boundary
-       * from both sides so the constant cannot drift away from the field:
-       * one below is the largest encodable destination, the constant itself is
-       * the first refused one. */
+      /* Pin the ep0/ep1 split at AGX3_COPY_REG16_DEST_HALVES (128) from both
+       * sides: half 127 stays four-byte ep0, half 128 escalates to ten-byte
+       * ep1 for both reg16 and uniform_to_reg16, and half 256 fails closed. */
       CHECK(agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B,
                                    AGX3_COPY_REG16_DEST_HALVES - 1, 5, true,
-                                   false, true, 0, o, &l));
-      CHECK(!agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B,
-                                    AGX3_COPY_REG16_DEST_HALVES, 5, true,
-                                    false, true, 0, o, &l));
-      CHECK(!agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B,
-                                               AGX3_COPY_REG16_DEST_HALVES, 5,
+                                   false, true, 0, o, &l) &&
+            l == 4);
+      CHECK(agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B,
+                                   AGX3_COPY_REG16_DEST_HALVES, 5, true,
+                                   false, true, 0, o, &l) &&
+            l == 10);
+      CHECK(agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B,
+                                              AGX3_COPY_REG16_DEST_HALVES - 1, 5,
+                                              true, o, &l) &&
+            l == 4);
+      CHECK(agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B,
+                                              AGX3_COPY_REG16_DEST_HALVES, 5,
+                                              true, o, &l) &&
+            l == 10);
+      CHECK(!agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B, 256, 5,
+                                               true, o, &l));
+      CHECK(!agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B, 0, 512,
                                                true, o, &l));
       CHECK(!agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX2, 0, 5, true, false, true, 0, o, &l));
 
@@ -248,8 +263,10 @@ main(void)
                                               true, cached, &cached_len));
       CHECK(cached_len == 4 && memcmp(o, cached, 4) != 0);
 
-      /* Fail closed outside the witnessed domain. */
-      CHECK(!agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B, 128, 5,
+      /* High destinations escalate to ten-byte ep1; fail closed at 256+. */
+      CHECK(agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B, 128, 5,
+                                              true, o, &l) && l == 10);
+      CHECK(!agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B, 256, 5,
                                                true, o, &l));
       CHECK(!agx3_copy_encode_uniform_to_reg16(AGX_ISA_ENCODING_AGX3B, 0, 512,
                                                true, o, &l));
@@ -453,6 +470,214 @@ main(void)
    /* AGX2 has no `copy`; its move is a bitop that reads the uniform file. */
    CHECK(!agx3_copy_encode_uniform_to_reg32(AGX_ISA_ENCODING_AGX2, 4, 4, out,
                                             &len));
+
+   /* Verbatim metal-nt -arch applegpu_g17p reg32 copy.ep1 witnesses. */
+   {
+      static const struct {
+         uint16_t dest, src;
+         uint8_t bytes[10];
+      } g17p_ep1[] = {
+         {134, 20, {0x3b, 0x15, 0x0f, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x00}},
+         {190, 118, {0xfb, 0x77, 0x4f, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x00}},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(g17p_ep1); ++i) {
+         uint8_t buf[AGX3_COPY_MAX_LENGTH];
+         uint8_t blen = 0;
+         CHECK(agx3_copy_encode_reg32(AGX_ISA_ENCODING_AGX3B, g17p_ep1[i].dest,
+                                      g17p_ep1[i].src, false, false, true, 0,
+                                      buf, &blen));
+         CHECK(blen == 10 && memcmp(buf, g17p_ep1[i].bytes, 10) == 0);
+      }
+   }
+
+   /* Exhaustive AGX3B encode + agx3_decode round-trip across low (< 128) and
+    * high (128..255) halves, low & high uniform banks (u0..u511), all valid
+    * cache/discard hints, and all 64 6-bit wait masks (0x00..0x3f). */
+   {
+      static const uint16_t src32_samples[] = {0, 2, 126, 128, 190, 254};
+      static const uint16_t src16_samples[] = {0, 1, 127, 128, 191, 255};
+      static const uint16_t uni32_samples[] = {0, 2, 126, 128, 254, 256, 510};
+      static const uint16_t uni16_samples[] = {0, 1, 127, 128, 255, 256, 510, 511};
+      uint64_t fields[AGX3_MAX_FIELDS];
+
+      /* reg32: all even dest 0..254 x sample src x all 64 wait masks + hints */
+      for (uint16_t dest = 0; dest < 256; dest += 2) {
+         for (unsigned si = 0; si < ARRAY_SIZE(src32_samples); ++si) {
+            const uint16_t src = src32_samples[si];
+            for (uint16_t wait = 0; wait < 64; ++wait) {
+               const unsigned h = (dest / 2 + si + wait) % 6;
+               const bool dc = (h & 1) != 0;
+               const bool sc = (h >> 1) == 1;
+               const bool sd = (h >> 1) == 2;
+               uint8_t buf[AGX3_COPY_MAX_LENGTH];
+               uint8_t blen = 0;
+               const uint8_t want_len =
+                  (dest < AGX3_COPY_REG16_DEST_HALVES && agx3b_ep0_wait_ok(wait))
+                     ? 4u : 10u;
+               CHECK(agx3_copy_encode_reg32(AGX_ISA_ENCODING_AGX3B, dest, src,
+                                            dc, sc, sd, wait, buf, &blen));
+               CHECK(blen == want_len);
+               int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                          fields);
+               CHECK(form >= 0 &&
+                     agx3b_table.forms[form].ep == (want_len == 4u ? 0 : 1));
+               if (form >= 0) {
+                  CHECK(fields[9] == 2 && fields[10] == 2 &&
+                        fields[23] == 2 && fields[24] == 2 &&
+                        fields[2] == dest && fields[16] == src &&
+                        fields[11] == (uint64_t)dc &&
+                        fields[25] == (uint64_t)sc &&
+                        fields[27] == (uint64_t)sd);
+                  for (unsigned b = 0; b < 6; ++b)
+                     CHECK(fields[30 + b] == ((wait >> b) & 1u));
+               }
+            }
+         }
+      }
+      /* reg32: every even src 0..254 with low & high dest */
+      static const uint16_t dest32_check[] = {6, 126, 128, 254};
+      for (unsigned di = 0; di < ARRAY_SIZE(dest32_check); ++di) {
+         const uint16_t dest = dest32_check[di];
+         for (uint16_t src = 0; src < 256; src += 2) {
+            uint8_t buf[AGX3_COPY_MAX_LENGTH];
+            uint8_t blen = 0;
+            const uint8_t want_len = dest < AGX3_COPY_REG16_DEST_HALVES ? 4u : 10u;
+            CHECK(agx3_copy_encode_reg32(AGX_ISA_ENCODING_AGX3B, dest, src,
+                                         true, false, true, 0, buf, &blen));
+            CHECK(blen == want_len);
+            int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                       fields);
+            CHECK(form >= 0 && fields[2] == dest && fields[16] == src);
+         }
+      }
+
+      /* reg16: all dest 0..255 x sample src x all 64 wait masks + hints */
+      for (uint16_t dest = 0; dest < 256; ++dest) {
+         for (unsigned si = 0; si < ARRAY_SIZE(src16_samples); ++si) {
+            const uint16_t src = src16_samples[si];
+            for (uint16_t wait = 0; wait < 64; ++wait) {
+               const unsigned h = (dest + si + wait) % 6;
+               const bool dc = (h & 1) != 0;
+               const bool sc = (h >> 1) == 1;
+               const bool sd = (h >> 1) == 2;
+               uint8_t buf[AGX3_COPY_MAX_LENGTH];
+               uint8_t blen = 0;
+               const uint8_t want_len =
+                  (dest < AGX3_COPY_REG16_DEST_HALVES && agx3b_ep0_wait_ok(wait))
+                     ? 4u : 10u;
+               CHECK(agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B, dest, src,
+                                            dc, sc, sd, wait, buf, &blen));
+               CHECK(blen == want_len);
+               int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                          fields);
+               CHECK(form >= 0 &&
+                     agx3b_table.forms[form].ep == (want_len == 4u ? 0 : 1));
+               if (form >= 0) {
+                  CHECK(fields[9] == 2 && fields[10] == 1 &&
+                        fields[23] == 2 && fields[24] == 1 &&
+                        fields[2] == dest && fields[16] == src &&
+                        fields[11] == (uint64_t)dc &&
+                        fields[25] == (uint64_t)sc &&
+                        fields[27] == (uint64_t)sd);
+                  for (unsigned b = 0; b < 6; ++b)
+                     CHECK(fields[30 + b] == ((wait >> b) & 1u));
+               }
+            }
+         }
+      }
+      /* reg16: every src 0..255 with low & high dest */
+      static const uint16_t dest16_check[] = {0, 127, 128, 255};
+      for (unsigned di = 0; di < ARRAY_SIZE(dest16_check); ++di) {
+         const uint16_t dest = dest16_check[di];
+         for (uint16_t src = 0; src < 256; ++src) {
+            uint8_t buf[AGX3_COPY_MAX_LENGTH];
+            uint8_t blen = 0;
+            const uint8_t want_len = dest < AGX3_COPY_REG16_DEST_HALVES ? 4u : 10u;
+            CHECK(agx3_copy_encode_reg16(AGX_ISA_ENCODING_AGX3B, dest, src,
+                                         false, true, false, 0, buf, &blen));
+            CHECK(blen == want_len);
+            int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                       fields);
+            CHECK(form >= 0 && fields[2] == dest && fields[16] == src);
+         }
+      }
+
+      /* uniform_to_reg16: all dest 0..255 x sample uniforms, plus all u0..u511 */
+      for (uint16_t dest = 0; dest < 256; ++dest) {
+         for (unsigned ui = 0; ui < ARRAY_SIZE(uni16_samples); ++ui) {
+            const uint16_t u = uni16_samples[ui];
+            for (unsigned dc = 0; dc < 2; ++dc) {
+               uint8_t buf[AGX3_COPY_MAX_LENGTH];
+               uint8_t blen = 0;
+               const uint8_t want_len =
+                  dest < AGX3_COPY_REG16_DEST_HALVES ? 4u : 10u;
+               CHECK(agx3_copy_encode_uniform_to_reg16(
+                  AGX_ISA_ENCODING_AGX3B, dest, u, dc != 0, buf, &blen));
+               CHECK(blen == want_len);
+               int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                          fields);
+               CHECK(form >= 0 &&
+                     agx3b_table.forms[form].ep == (want_len == 4u ? 0 : 1));
+               if (form >= 0) {
+                  CHECK(fields[9] == 2 && fields[10] == 1 &&
+                        fields[23] == 3 && fields[24] == 1 &&
+                        fields[2] == dest && fields[17] == u &&
+                        fields[11] == dc);
+               }
+            }
+         }
+      }
+      for (unsigned di = 0; di < ARRAY_SIZE(dest16_check); ++di) {
+         const uint16_t dest = dest16_check[di];
+         for (uint16_t u = 0; u < 512; ++u) {
+            uint8_t buf[AGX3_COPY_MAX_LENGTH];
+            uint8_t blen = 0;
+            const uint8_t want_len = dest < AGX3_COPY_REG16_DEST_HALVES ? 4u : 10u;
+            CHECK(agx3_copy_encode_uniform_to_reg16(
+               AGX_ISA_ENCODING_AGX3B, dest, u, (u & 1) != 0, buf, &blen));
+            CHECK(blen == want_len);
+            int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                       fields);
+            CHECK(form >= 0 && fields[2] == dest && fields[17] == u);
+         }
+      }
+
+      /* uniform_to_reg32: all even dest 0..254 x sample uniforms, plus all even u0..u510 */
+      for (uint16_t dest = 0; dest < 256; dest += 2) {
+         for (unsigned ui = 0; ui < ARRAY_SIZE(uni32_samples); ++ui) {
+            const uint16_t u = uni32_samples[ui];
+            uint8_t buf[AGX3_COPY_MAX_LENGTH];
+            uint8_t blen = 0;
+            const uint8_t want_len = dest < AGX3_COPY_REG16_DEST_HALVES ? 4u : 10u;
+            CHECK(agx3_copy_encode_uniform_to_reg32(
+               AGX_ISA_ENCODING_AGX3B, dest, u, buf, &blen));
+            CHECK(blen == want_len);
+            int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                       fields);
+            CHECK(form >= 0 &&
+                  agx3b_table.forms[form].ep == (want_len == 4u ? 0 : 1));
+            if (form >= 0) {
+               CHECK(fields[9] == 2 && fields[10] == 2 &&
+                     fields[23] == 3 && fields[24] == 2 &&
+                     fields[2] == dest && fields[17] == u);
+            }
+         }
+      }
+      for (unsigned di = 0; di < ARRAY_SIZE(dest32_check); ++di) {
+         const uint16_t dest = dest32_check[di];
+         for (uint16_t u = 0; u < 512; u += 2) {
+            uint8_t buf[AGX3_COPY_MAX_LENGTH];
+            uint8_t blen = 0;
+            const uint8_t want_len = dest < AGX3_COPY_REG16_DEST_HALVES ? 4u : 10u;
+            CHECK(agx3_copy_encode_uniform_to_reg32(
+               AGX_ISA_ENCODING_AGX3B, dest, u, buf, &blen));
+            CHECK(blen == want_len);
+            int32_t form = agx3_decode(&agx3b_table, buf, blen, AGX3_MN_copy,
+                                       fields);
+            CHECK(form >= 0 && fields[2] == dest && fields[17] == u);
+         }
+      }
+   }
 
    printf("%u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
