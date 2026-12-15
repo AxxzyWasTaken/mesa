@@ -3335,6 +3335,8 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
               nir_src_is_const(intr->src[0])) {
       const uint64_t address = nir_src_as_uint(intr->src[0]);
       switch (address) {
+      /* A store's handle names the PBE, so its fields are
+       * AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET lower. */
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET:
          value = nir_imm_int(b, f->elements);
          break;
@@ -3358,6 +3360,8 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             value = nir_imm_int(b, f->tail);
          break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET:
+      case 0x1000 + AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET -
+              AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET:
          value = nir_imm_int(b, f->rgb32);
          break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET:
@@ -3594,7 +3598,10 @@ test_g17p_buffer_image_metadata(void)
       nir_scalar y = nir_scalar_resolved(load->src[1].ssa, 1);
       nir_scalar store_x = nir_scalar_resolved(store->src[1].ssa, 0);
       nir_scalar store_y = nir_scalar_resolved(store->src[1].ssa, 1);
-      bool ok = size_ok && f.loads == 5 &&
+      /* Each access reads the view's tail, and its kind, address and size
+       * for the raw-memory path of views past 2^28 texels; the size query
+       * reads the size. */
+      bool ok = size_ok && f.loads == 2 * 4 + 1 &&
          nir_intrinsic_image_dim(load) == GLSL_SAMPLER_DIM_2D &&
          nir_intrinsic_image_dim(store) == GLSL_SAMPLER_DIM_2D &&
          nir_scalar_is_const(x) && nir_scalar_is_const(y) &&
@@ -3768,8 +3775,10 @@ test_g17p_buffer_image_bounds(void)
          progress |= nir_opt_dce(b.shader);
       } while (progress);
       ralloc_free(b.shader);
-      if (f.loads != 1) {
-         fprintf(stderr, "ACCESS_IN_BOUNDS expected 1 load (tail), got %u\n",
+      /* The tail, and the raw kind and address of a view past 2^28 texels */
+      if (f.loads != 3) {
+         fprintf(stderr, "ACCESS_IN_BOUNDS expected 3 loads (tail, raw kind "
+                         "and address), got %u\n",
                  f.loads);
          return false;
       }

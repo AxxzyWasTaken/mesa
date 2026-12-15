@@ -188,6 +188,7 @@ struct BufferGraphEvaluator {
             case nir_op_ieq: result[c] = src(0) == src(1); break;
             case nir_op_ine: result[c] = src(0) != src(1); break;
             case nir_op_iand: result[c] = src(0) & src(1); break;
+            case nir_op_ior: result[c] = src(0) | src(1); break;
             case nir_op_ixor: result[c] = src(0) ^ src(1); break;
             case nir_op_inot: result[c] = ~src(0); break;
             case nir_op_bcsel: result[c] = src(0) ? src(1) : src(2); break;
@@ -301,6 +302,69 @@ struct BufferGraphEvaluator {
       }
    }
 };
+
+/* Reads of a view past 2^28 texels (AGX_G17P_BUFFER_TEXTURE_RAW_LONG_*) */
+static unsigned
+count_long_reads(struct exec_list *list)
+{
+   unsigned count = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count += count_long_reads(&nif->then_list);
+         count += count_long_reads(&nif->else_list);
+      } else if (node->type == nir_cf_node_block) {
+         /* libagx_buffer_raw_load() starts by comparing the kind with
+          * its first long kind. */
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_alu ||
+                nir_instr_as_alu(instr)->op != nir_op_ieq)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            for (unsigned i = 0; i < 2; ++i) {
+               count += nir_src_is_const(alu->src[1 - i].src) &&
+                        nir_src_as_uint(alu->src[1 - i].src) ==
+                           AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 &&
+                        is_metadata(alu->src[i].src.ssa,
+                                    AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET);
+            }
+         }
+      }
+   }
+   return count;
+}
+
+/* A long view is raw memory on whichever side of a group's choice it lands:
+ * a 32-bit group sends every kind but RAW_NONE to the memory side, a narrower
+ * one only RGB32, so its hardware side must still read long views as memory.
+ */
+TEST(BufferFormatGroups, ReadsLongViewsOnEitherSideOfTheChoice)
+{
+   for (unsigned bit_size : {32u, 16u}) {
+      SCOPED_TRACE(::testing::Message() << bit_size << "-bit");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "long buffer views");
+      nir_def *input = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *handle = nir_imm_int(&b, 7);
+      nir_def *lod = nir_imm_int(&b, 0);
+      const nir_alu_type type =
+         nir_alu_type(nir_type_uint | bit_size);
+      std::vector<nir_def *> reads;
+      for (unsigned i = 0; i < 4; ++i)
+         reads.push_back(&buffer_fetch(&b, handle, nir_iadd_imm(&b, input, i),
+                                      lod, type, false, bit_size)->def);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_global(&b, reads[i], nir_imm_int64(&b, 0x200000 + 16 * i));
+      lower_buffer_shader(b.shader);
+      auto choices = format_choices(b.shader);
+      ASSERT_EQ(choices.size(), 1u);
+      /* The memory side's in-bounds and per-read copies */
+      EXPECT_EQ(count_long_reads(&choices[0]->then_list), 2 * 4u);
+      EXPECT_EQ(count_long_reads(&choices[0]->else_list),
+                bit_size == 32 ? 0u : 4u);
+      ralloc_free(b.shader);
+   }
+}
 
 TEST(BufferFormatGroups, GroupsIndependentReadsAndPreservesBothReadPaths)
 {
