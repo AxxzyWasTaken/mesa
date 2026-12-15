@@ -22,6 +22,7 @@
  * later is a deliberate change to this table, not a silent behaviour drift.
  */
 
+#include <inttypes.h>
 #include "agx_compile.h"
 #include "agx_debug.h"
 #include "poly/nir/poly_nir.h"
@@ -10705,6 +10706,42 @@ compile_agx3b_fs_part(nir_shader *s, struct agx_shader_part *part)
    return agx_compile_shader_nir(s, &key, part);
 }
 
+/* agx_nir_per_vertex_inputs() decides whether a fragment shader's draws store
+ * and read PerVertexKHR values (a passthrough geometry shader, a mesh vertex
+ * area): BaryCoordKHR and flat inputs alone must not count. */
+static bool
+test_per_vertex_inputs_slots(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-slots");
+   nir_def *bc = nir_load_barycentric_coord_pixel(
+      &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *flat = nir_load_input(
+      &b, 1, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_def *sum = nir_fadd(&b, nir_channel(&b, bc, 0), flat);
+   fs_store_colour(&b, nir_vec4(&b, sum, sum, sum, sum));
+   if (agx_nir_per_vertex_inputs(b.shader) != 0) {
+      fprintf(stderr, "per-vertex slots of a shader without PerVertexKHR\n");
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+   nir_load_input_vertex(&b, 1, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0),
+                         .dest_type = nir_type_float32,
+                         .io_semantics = {.location = VARYING_SLOT_VAR3,
+                                          .num_slots = 2});
+   const uint64_t slots = agx_nir_per_vertex_inputs(b.shader);
+   ralloc_free(b.shader);
+   if (slots != (BITFIELD64_BIT(VARYING_SLOT_VAR3) |
+                 BITFIELD64_BIT(VARYING_SLOT_VAR4))) {
+      fprintf(stderr, "per-vertex slots 0x%" PRIx64 "\n", slots);
+      return false;
+   }
+   return true;
+}
+
 static bool
 test_g17p_barycentric_coords(void)
 {
@@ -11783,6 +11820,7 @@ main(int argc, char **argv)
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
+   RUN(test_per_vertex_inputs_slots);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

@@ -261,6 +261,11 @@ main(void)
       struct agx_m5_mesh_varyings varyings;
       assert(agx_gen1_mesh_gather_varyings(s, &varyings, UINT64_MAX) ==
              (vec4s == 7));
+      /* Drawn with a fragment shader reading nothing per vertex, the mesh
+       * shader stores neither a vertex area nor a corner word. */
+      assert(agx_gen1_mesh_gather_varyings(s, &varyings, 0) &&
+             varyings.vertex_words == 0 && varyings.vertex_area_B == 0 &&
+             varyings.primitive_stride_B == 0);
       if (vec4s == 8) {
          const uint64_t read = BITFIELD64_BIT(VARYING_SLOT_VAR1) |
                                BITFIELD64_BIT(VARYING_SLOT_VAR7);
