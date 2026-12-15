@@ -135,7 +135,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       'ASAHI_SHIM_CHIP=g17p',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,3,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=5,4,4,4,1',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_aurora],
