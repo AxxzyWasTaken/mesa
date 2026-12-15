@@ -49,6 +49,7 @@ int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
 
 static unsigned drm_query_calls;
 static uint64_t drm_query_value;
+static unsigned drm_wait_calls;
 
 int
 __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
@@ -72,6 +73,7 @@ __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
    (void)num_handles;
    (void)timeout_nsec;
    (void)flags;
+   drm_wait_calls++;
    if (first_signaled)
       *first_signaled = 0;
    return -ETIME;
@@ -83,6 +85,7 @@ struct mock_sync_provider {
    unsigned kernel_signals;
    uint64_t kernel_value;
    uint32_t next_handle;
+   bool wait_returns_etime;
 };
 
 static int
@@ -125,6 +128,34 @@ mock_timeline_signal(struct util_sync_provider *base, const uint32_t *handles,
 }
 
 static int
+mock_reset(struct util_sync_provider *base, const uint32_t *handles,
+           uint32_t count)
+{
+   (void)base;
+   (void)handles;
+   (void)count;
+   return 0;
+}
+
+static int
+mock_import_sync_file(struct util_sync_provider *base, uint32_t handle, int fd)
+{
+   (void)base;
+   (void)handle;
+   (void)fd;
+   return 0;
+}
+
+static int
+mock_export_sync_file(struct util_sync_provider *base, uint32_t handle, int *fd)
+{
+   (void)base;
+   (void)handle;
+   *fd = 88;
+   return 0;
+}
+
+static int
 mock_wait(struct util_sync_provider *base, uint32_t *handles, unsigned count,
           int64_t timeout, unsigned flags, uint32_t *first)
 {
@@ -135,6 +166,10 @@ mock_wait(struct util_sync_provider *base, uint32_t *handles, unsigned count,
    (void)first;
    struct mock_sync_provider *p = (struct mock_sync_provider *)base;
    p->kernel_waits++;
+   if (p->wait_returns_etime) {
+      errno = ETIME;
+      return -1;
+   }
    return 0;
 }
 
@@ -215,15 +250,21 @@ fixture_init(struct fixture *f, uint32_t spin_us)
    f->v2.queues[1].queue_id = 22;
    f->v2.queues[1].progress = &f->prog_b;
 
+   simple_mtx_init(&f->dev.host_seq.lock, mtx_plain);
    f->q_a.drm.id = 11;
    f->q_b.drm.id = 22;
+   hk_queue_host_seq_init(&f->dev, &f->q_a);
+   hk_queue_host_seq_init(&f->dev, &f->q_b);
    f->dev.vm_status_mirror.word = &f->vm_error_word;
 
    f->provider.base = (struct util_sync_provider){
       .create = mock_create,
       .destroy = mock_destroy,
+      .reset = mock_reset,
       .signal = mock_signal,
       .timeline_signal = mock_timeline_signal,
+      .import_sync_file = mock_import_sync_file,
+      .export_sync_file = mock_export_sync_file,
       .wait = mock_wait,
       .timeline_wait = mock_timeline_wait,
       .query = mock_query,
@@ -232,6 +273,7 @@ fixture_init(struct fixture *f, uint32_t spin_us)
    };
    f->dev.vk.sync = &f->provider.base;
    f->dev.vk.host_seq_passed = hk_queue_host_seq_passed;
+   f->dev.vk.host_seq_status = hk_queue_host_seq_status;
    f->dev.vk.host_seq_spin_us = spin_us;
    simple_mtx_init(&f->dev.vk.host_seq_mtx, mtx_plain);
    list_inithead(&f->dev.vk.queues);
@@ -249,11 +291,15 @@ fixture_init(struct fixture *f, uint32_t spin_us)
 
    drm_query_calls = 0;
    drm_query_value = 0;
+   drm_wait_calls = 0;
 }
 
 static void
 fixture_fini(struct fixture *f)
 {
+   hk_queue_host_seq_finish(&f->dev, &f->q_a);
+   hk_queue_host_seq_finish(&f->dev, &f->q_b);
+   simple_mtx_destroy(&f->dev.host_seq.lock);
    simple_mtx_destroy(&f->dev.gpu_waits.lock);
    simple_mtx_destroy(&f->dev.vk.host_seq_mtx);
    simple_mtx_destroy(&f->v2.queues_lock);
@@ -307,16 +353,16 @@ test_fast_path_and_bounded_spin(void)
    init_timeline(&f, &tl, 0, 0);
 
    /* Instant hit when completed_timeline already reached target seq. */
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, &f.q_a, 7, 10);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, f.q_a.host_seq_src, 7, 10);
    __atomic_store_n(&f.prog_a.completed_timeline, 7, __ATOMIC_RELEASE);
 
    CHECK(wait_timeline(&f, &tl, 10, INT64_MAX) == VK_SUCCESS);
    CHECK(f.provider.kernel_waits == 0);
-   CHECK(p_atomic_read(&f.q_a.drm.signalled_value) >= 7);
+   CHECK(__atomic_load_n(&f.q_a.host_seq_slot->signalled_value, __ATOMIC_ACQUIRE) >= 7);
 
    /* Bounded spin hit: another thread simulates hard-IRQ advancing
     * completed_timeline while vk_drm_syncobj_host_seq_wait spins. */
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, &f.q_a, 8, 11);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, f.q_a.host_seq_src, 8, 11);
    struct spin_advancer adv = {.prog = &f.prog_a, .target = 8};
    thrd_t thr;
    CHECK(thrd_create(&thr, spin_advance_thread, &adv) == thrd_success);
@@ -326,7 +372,7 @@ test_fast_path_and_bounded_spin(void)
 
    /* Timeout / miss falls back to kernel instead of spinning forever. */
    f.dev.vk.host_seq_spin_us = 100;
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, &f.q_a, 9, 12);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, f.q_a.host_seq_src, 9, 12);
    CHECK(wait_timeline(&f, &tl, 12, INT64_MAX) == VK_SUCCESS);
    CHECK(f.provider.kernel_waits == 1);
 
@@ -343,7 +389,7 @@ test_external_and_shared_exclusion(void)
    /* Already-shared timeline must never use host_seq. */
    struct vk_drm_syncobj shared_tl;
    init_timeline(&f, &shared_tl, VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED, 0);
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &shared_tl.base, &f.q_a, 4, 5);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &shared_tl.base, f.q_a.host_seq_src, 4, 5);
    __atomic_store_n(&f.prog_a.completed_timeline, 4, __ATOMIC_RELEASE);
 
    CHECK(shared_tl.host_seq_src == NULL);
@@ -353,7 +399,7 @@ test_external_and_shared_exclusion(void)
    /* Private timeline exported via opaque FD clears host_seq and falls back. */
    struct vk_drm_syncobj exported_tl;
    init_timeline(&f, &exported_tl, VK_SYNC_IS_SHAREABLE, 0);
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &exported_tl.base, &f.q_a, 4, 6);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &exported_tl.base, f.q_a.host_seq_src, 4, 6);
    CHECK(wait_timeline(&f, &exported_tl, 6, INT64_MAX) == VK_SUCCESS);
    CHECK(f.provider.kernel_waits == 1);
 
@@ -366,7 +412,7 @@ test_external_and_shared_exclusion(void)
    CHECK(f.provider.kernel_waits == 2);
 
    /* Subsequent set_host_seq on now-shared timeline is ignored. */
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &exported_tl.base, &f.q_a, 4, 7);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &exported_tl.base, f.q_a.host_seq_src, 4, 7);
    CHECK(exported_tl.host_seq_src == NULL);
    CHECK(wait_timeline(&f, &exported_tl, 7, INT64_MAX) == VK_SUCCESS);
    CHECK(f.provider.kernel_waits == 3);
@@ -385,13 +431,13 @@ test_multi_queue_switch(void)
    init_timeline(&f, &tl, 0, 0);
 
    /* Queue A signals value 1 at seq 3 and completes. */
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, &f.q_a, 3, 1);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, f.q_a.host_seq_src, 3, 1);
    __atomic_store_n(&f.prog_a.completed_timeline, 3, __ATOMIC_RELEASE);
    CHECK(wait_timeline(&f, &tl, 1, INT64_MAX) == VK_SUCCESS);
    CHECK(f.provider.kernel_waits == 0);
 
    /* Queue B signals value 2 at seq 5 (not complete yet). */
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, &f.q_b, 5, 2);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, f.q_b.host_seq_src, 5, 2);
    __atomic_store_n(&f.prog_b.completed_timeline, 4, __ATOMIC_RELEASE);
 
    /* Waiting on value 1 still succeeds with 0 kernel waits via host_seq_seen. */
@@ -419,31 +465,31 @@ test_fault_and_queue_replacement_fallback(void)
 
    struct vk_drm_syncobj tl;
    init_timeline(&f, &tl, 0, 0);
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, &f.q_a, 10, 5);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &tl.base, f.q_a.host_seq_src, 10, 5);
    __atomic_store_n(&f.prog_a.completed_timeline, 10, __ATOMIC_RELEASE);
 
    /* VM fault forces fallback to kernel wait even when completed_timeline >= 10. */
    __atomic_store_n(&f.vm_error_word, -EIO, __ATOMIC_RELEASE);
-   CHECK(!hk_queue_host_seq_passed(&f.dev.vk, &f.q_a, 10));
+   CHECK(!hk_queue_host_seq_passed(&f.dev.vk, f.q_a.host_seq_src, 10));
    CHECK(wait_timeline(&f, &tl, 5, INT64_MAX) == VK_SUCCESS);
    CHECK(f.provider.kernel_waits == 1);
 
    /* Clear VM fault: now test kernel queue replacement (drm.id == UINT32_MAX). */
    __atomic_store_n(&f.vm_error_word, 0, __ATOMIC_RELEASE);
    hk_queue_note_signalled(&f.q_a, 10);
-   p_atomic_set(&f.q_a.drm.id, UINT32_MAX);
+   hk_queue_set_drm_id(&f.q_a, UINT32_MAX);
    /* Prior point <= 10 still passes via signalled_value. */
-   CHECK(hk_queue_host_seq_passed(&f.dev.vk, &f.q_a, 10));
+   CHECK(hk_queue_host_seq_passed(&f.dev.vk, f.q_a.host_seq_src, 10));
    /* Newer point 11 safely returns false while drm.id == UINT32_MAX. */
-   CHECK(!hk_queue_host_seq_passed(&f.dev.vk, &f.q_a, 11));
+   CHECK(!hk_queue_host_seq_passed(&f.dev.vk, f.q_a.host_seq_src, 11));
 
    /* Device lost causes host_seq_passed to return false and wait_many to fail
     * with VK_ERROR_DEVICE_LOST. */
-   p_atomic_set(&f.q_a.drm.id, 11);
+   hk_queue_set_drm_id(&f.q_a, 11);
    __atomic_store_n(&f.prog_a.completed_timeline, 11, __ATOMIC_RELEASE);
    p_atomic_set(&f.dev.vk._lost.lost, 1);
    f.dev.vk._lost.reported = true;
-   CHECK(!hk_queue_host_seq_passed(&f.dev.vk, &f.q_a, 10));
+   CHECK(!hk_queue_host_seq_passed(&f.dev.vk, f.q_a.host_seq_src, 10));
    CHECK(wait_timeline(&f, &tl, 5, INT64_MAX) == VK_ERROR_DEVICE_LOST);
 
    fixture_fini(&f);
@@ -484,7 +530,7 @@ test_submit_wait_query_elision(void)
    };
    uint64_t tok = hk_gpu_waits_begin_submit(&f.dev, 1, &sig2);
    hk_gpu_waits_end_submit(&f.dev, &f.q_a, tok, 1, &sig2, VK_SUCCESS, 0, 4);
-   vk_drm_syncobj_set_host_seq(&f.dev.vk, &pp_tl.base, &f.q_a, 4, 2);
+   vk_drm_syncobj_set_host_seq(&f.dev.vk, &pp_tl.base, f.q_a.host_seq_src, 4, 2);
    __atomic_store_n(&f.prog_a.completed_timeline, 3, __ATOMIC_RELEASE);
    CHECK(vk_sync_signal(&f.dev.vk, &pp_tl.base, 3) == VK_SUCCESS);
 
@@ -523,6 +569,208 @@ test_submit_wait_query_elision(void)
    printf("hk_host_seq submit_wait_query_elision: PASS\n");
 }
 
+static void
+init_binary(struct fixture *f, struct vk_drm_syncobj *sobj,
+            enum vk_sync_flags extra_flags)
+{
+   memset(sobj, 0, sizeof(*sobj));
+   CHECK(vk_sync_init(&f->dev.vk, &sobj->base, &f->wrapped_type, extra_flags,
+                      0) == VK_SUCCESS);
+}
+
+static VkResult
+wait_fences(struct fixture *f, uint32_t count, const struct vk_sync_wait *waits,
+            enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
+{
+   return f->wrapped_type.wait_many(&f->dev.vk, count, waits, wait_flags,
+                                    abs_timeout_ns);
+}
+
+static void
+test_binary_fence_poll_spin_reset_and_fault(void)
+{
+   struct fixture f;
+   fixture_init(&f, 50000 /* 50 ms budget for deterministic spin thread */);
+
+   struct vk_drm_syncobj fence;
+   init_binary(&f, &fence, 0);
+
+   uint64_t gen = vk_drm_syncobj_prepare_binary_host_seq(&f.dev.vk, &fence.base);
+   CHECK(gen != 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.dev.vk, &fence.base,
+                                      f.q_a.host_seq_src, 10, gen);
+
+   const struct vk_sync_wait w = { .sync = &fence.base, .stage_mask = ~0ull };
+
+   /* 1. timeout=0 poll before completion -> VK_TIMEOUT with 0 kernel waits! */
+   __atomic_store_n(&f.prog_a.completed_timeline, 9, __ATOMIC_RELEASE);
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 0);
+
+   /* 2. Short timeout (10 us) before completion -> VK_TIMEOUT with 0 kernel waits! */
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE,
+                     os_time_get_absolute_timeout(10000)) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 0);
+   CHECK(p_atomic_read(&f.dev.vk.host_seq_spin_misses) == 0);
+
+   /* 3. VM fault while pending must NOT silently return VK_TIMEOUT; must fall back! */
+   __atomic_store_n(&f.vm_error_word, -EIO, __ATOMIC_RELEASE);
+   f.provider.wait_returns_etime = true;
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 1);
+   __atomic_store_n(&f.vm_error_word, 0, __ATOMIC_RELEASE);
+   f.provider.wait_returns_etime = false;
+
+   /* 4. Bounded spin sees background completion land with 0 new kernel waits. */
+   struct spin_advancer adv = { .prog = &f.prog_a, .target = 10 };
+   thrd_t thr;
+   CHECK(thrd_create(&thr, spin_advance_thread, &adv) == thrd_success);
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, INT64_MAX) == VK_SUCCESS);
+   CHECK(thrd_join(thr, NULL) == thrd_success);
+   CHECK(f.provider.kernel_waits == 1);
+
+   /* 5. Post-completion timeout=0 poll returns VK_SUCCESS with 0 new kernel waits. */
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+   CHECK(f.provider.kernel_waits == 1);
+
+   /* 6. vkResetFences clears host_seq so post-reset poll returns VK_TIMEOUT via
+    * kernel even though completed_timeline >= old seq 10! */
+   CHECK(vk_sync_reset(&f.dev.vk, &fence.base) == VK_SUCCESS);
+   CHECK(fence.host_seq_src == NULL);
+   f.provider.wait_returns_etime = true;
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 2);
+
+   /* 7. Submit-vs-reset generation race: concurrent reset drops stale publish. */
+   gen = vk_drm_syncobj_prepare_binary_host_seq(&f.dev.vk, &fence.base);
+   CHECK(vk_sync_reset(&f.dev.vk, &fence.base) == VK_SUCCESS);
+   vk_drm_syncobj_set_binary_host_seq(&f.dev.vk, &fence.base,
+                                      f.q_a.host_seq_src, 10, gen);
+   CHECK(fence.host_seq_src == NULL);
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 3);
+
+   fixture_fini(&f);
+   printf("hk_host_seq binary_fence_poll_spin_reset_and_fault: PASS\n");
+}
+
+static void
+test_binary_multi_fence_and_wait_elision(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+
+   struct vk_drm_syncobj f_a1, f_a2, f_b, f_ext;
+   init_binary(&f, &f_a1, 0);
+   init_binary(&f, &f_a2, 0);
+   init_binary(&f, &f_b, 0);
+   init_binary(&f, &f_ext, 0);
+
+   vk_drm_syncobj_set_binary_host_seq(&f.dev.vk, &f_a1.base, f.q_a.host_seq_src, 5, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.dev.vk, &f_a2.base, f.q_a.host_seq_src, 9, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.dev.vk, &f_b.base, f.q_b.host_seq_src, 7, 0);
+
+   const struct vk_sync_wait all3[3] = {
+      { .sync = &f_a1.base }, { .sync = &f_a2.base }, { .sync = &f_b.base },
+   };
+   __atomic_store_n(&f.prog_a.completed_timeline, 4, __ATOMIC_RELEASE);
+   __atomic_store_n(&f.prog_b.completed_timeline, 6, __ATOMIC_RELEASE);
+   CHECK(wait_fences(&f, 3, all3, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(wait_fences(&f, 3, all3, VK_SYNC_WAIT_ANY, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 0);
+
+   /* f_a1 passes (5 <= 6), f_a2 and f_b pending -> WAIT_ANY succeeds, WAIT_ALL times out. */
+   __atomic_store_n(&f.prog_a.completed_timeline, 6, __ATOMIC_RELEASE);
+   CHECK(wait_fences(&f, 3, all3, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS);
+   CHECK(wait_fences(&f, 3, all3, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 0);
+
+   /* Mixed host_seq + non-host_seq fence. */
+   const struct vk_sync_wait mixed_pending[2] = {
+      { .sync = &f_a2.base }, { .sync = &f_ext.base },
+   };
+   /* WAIT_ALL poll sees f_a2 PENDING -> VK_TIMEOUT (0 kernel waits). */
+   CHECK(wait_fences(&f, 2, mixed_pending, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 0);
+   /* WAIT_ANY sees f_a2 PENDING and f_ext uncovered -> must fall back to kernel. */
+   CHECK(wait_fences(&f, 2, mixed_pending, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS);
+   CHECK(f.provider.kernel_waits == 1);
+
+   /* Once f_a2 passes, mixed WAIT_ANY succeeds with 0 new kernel waits! */
+   __atomic_store_n(&f.prog_a.completed_timeline, 9, __ATOMIC_RELEASE);
+   CHECK(wait_fences(&f, 2, mixed_pending, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS);
+   CHECK(f.provider.kernel_waits == 1);
+
+   /* Binary semaphore wait in hk_submit_has_external_wait: 0 drmSyncobjWait ioctls
+    * for both PENDING and PASSED host_seq-backed private binary semaphores! */
+   struct vk_sync_wait wb = { .sync = &f_b.base, .wait_value = 0 };
+   struct vk_queue_submit sub = { .wait_count = 1, .waits = &wb };
+   drm_wait_calls = 0;
+   CHECK(hk_submit_has_external_wait(&f.dev, &sub)); /* f_b@7 pending (6 < 7) */
+   CHECK(drm_wait_calls == 0);
+   __atomic_store_n(&f.prog_b.completed_timeline, 7, __ATOMIC_RELEASE);
+   CHECK(!hk_submit_has_external_wait(&f.dev, &sub)); /* f_b@7 passed */
+   CHECK(drm_wait_calls == 0);
+
+   fixture_fini(&f);
+   printf("hk_host_seq binary_multi_fence_and_wait_elision: PASS\n");
+}
+
+static void
+test_queue_teardown_lifetime_safety(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+
+   /* Heap-allocate a queue, bind a VkFence to it, then destroy + poison + free
+    * the queue while the VkFence is still alive! */
+   struct hk_queue *dyn_q = calloc(1, sizeof(*dyn_q));
+   CHECK(dyn_q != NULL);
+   dyn_q->drm.id = 11;
+   hk_queue_host_seq_init(&f.dev, dyn_q);
+   CHECK(dyn_q->host_seq_src != NULL);
+
+   struct vk_drm_syncobj fence;
+   init_binary(&f, &fence, 0);
+   uint64_t gen = vk_drm_syncobj_prepare_binary_host_seq(&f.dev.vk, &fence.base);
+   vk_drm_syncobj_set_binary_host_seq(&f.dev.vk, &fence.base,
+                                      dyn_q->host_seq_src, 5, gen);
+
+   const struct vk_sync_wait w = { .sync = &fence.base };
+   __atomic_store_n(&f.prog_a.completed_timeline, 4, __ATOMIC_RELEASE);
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT);
+   CHECK(f.provider.kernel_waits == 0);
+
+   /* Retire & free dyn_q completely while fence is still live. */
+   const void *stale_src = dyn_q->host_seq_src;
+   hk_queue_host_seq_finish(&f.dev, dyn_q);
+   memset(dyn_q, 0xdd, sizeof(*dyn_q));
+   free(dyn_q);
+
+   /* Even after completed_timeline advances past 5, stale_src must report
+    * VK_HOST_SEQ_UNKNOWN (zero UAF) and fall back to the kernel. */
+   __atomic_store_n(&f.prog_a.completed_timeline, 10, __ATOMIC_RELEASE);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, stale_src, 5) == VK_HOST_SEQ_UNKNOWN);
+   CHECK(wait_fences(&f, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+   CHECK(f.provider.kernel_waits == 1);
+
+   /* Creating a brand-new queue that reuses the same slot must bump the
+    * generation so the old fence can NEVER alias the new queue (ABA safety)! */
+   struct hk_queue *dyn_q2 = calloc(1, sizeof(*dyn_q2));
+   CHECK(dyn_q2 != NULL);
+   dyn_q2->drm.id = 11;
+   hk_queue_host_seq_init(&f.dev, dyn_q2);
+   CHECK(dyn_q2->host_seq_src != NULL && dyn_q2->host_seq_src != stale_src);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, stale_src, 5) == VK_HOST_SEQ_UNKNOWN);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, dyn_q2->host_seq_src, 5) ==
+         VK_HOST_SEQ_PASSED);
+
+   hk_queue_host_seq_finish(&f.dev, dyn_q2);
+   free(dyn_q2);
+   fixture_fini(&f);
+   printf("hk_host_seq queue_teardown_lifetime_safety: PASS\n");
+}
+
 int
 main(void)
 {
@@ -531,5 +779,8 @@ main(void)
    test_multi_queue_switch();
    test_fault_and_queue_replacement_fallback();
    test_submit_wait_query_elision();
+   test_binary_fence_poll_spin_reset_and_fault();
+   test_binary_multi_fence_and_wait_elision();
+   test_queue_teardown_lifetime_safety();
    return EXIT_SUCCESS;
 }

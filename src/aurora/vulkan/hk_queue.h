@@ -114,6 +114,15 @@ struct hk_host_qcopy_worker {
 #define HK_RENDER_RQ_VERTEX   (1u << 0)
 #define HK_RENDER_RQ_FRAGMENT (1u << 1)
 
+#define HK_HOST_SEQ_MAX_SLOTS 64
+
+struct hk_host_seq_slot {
+   uint64_t signalled_value;
+   uint32_t drm_id;
+   uint32_t generation; /* odd = active, even = retired/free */
+   bool sib_used;
+};
+
 struct hk_queue {
    struct vk_queue vk;
 
@@ -430,6 +439,10 @@ struct hk_queue {
    /* Per-queue lazy command pool + reusable helper CB slots for cross-CB
     * Gen9 storage-RT decompression prepends. */
    struct hk_g17p_storage_queue_state g17p_storage;
+
+   /* Device-owned host_seq slot and opaque (generation, slot) handle. */
+   struct hk_host_seq_slot *host_seq_slot;
+   const void *host_seq_src;
 };
 
 /* A timestamp carrier already waits for the entire prior command prefix.
@@ -480,6 +493,33 @@ hk_queue_note_signalled_at(struct hk_queue *queue, uint64_t point,
          break;
       seen = prev;
    }
+
+   struct hk_host_seq_slot *slot = queue->host_seq_slot;
+   if (slot != NULL) {
+      uint64_t sseen = __atomic_load_n(&slot->signalled_value, __ATOMIC_RELAXED);
+      while (sseen < point) {
+         if (__atomic_compare_exchange_n(&slot->signalled_value, &sseen, point,
+                                         false, __ATOMIC_RELEASE,
+                                         __ATOMIC_RELAXED))
+            break;
+      }
+   }
+}
+
+static inline void
+hk_queue_set_drm_id(struct hk_queue *queue, uint32_t id)
+{
+   p_atomic_set(&queue->drm.id, id);
+   if (queue->host_seq_slot != NULL)
+      __atomic_store_n(&queue->host_seq_slot->drm_id, id, __ATOMIC_RELEASE);
+}
+
+static inline void
+hk_queue_set_sib_used(struct hk_queue *queue, bool used)
+{
+   p_atomic_set(&queue->sib.used, used);
+   if (queue->host_seq_slot != NULL)
+      __atomic_store_n(&queue->host_seq_slot->sib_used, used, __ATOMIC_RELEASE);
 }
 
 static inline void
@@ -701,6 +741,10 @@ VkResult hk_queue_init_kick(struct hk_device *dev,
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_device_quiesce_lost_submissions(struct hk_device *dev);
+void hk_queue_host_seq_init(struct hk_device *dev, struct hk_queue *queue);
+void hk_queue_host_seq_finish(struct hk_device *dev, struct hk_queue *queue);
+enum vk_host_seq_status hk_queue_host_seq_status(struct vk_device *vk_dev,
+                                                 const void *src, uint32_t seq);
 bool hk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src,
                               uint32_t seq);
 void hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns);

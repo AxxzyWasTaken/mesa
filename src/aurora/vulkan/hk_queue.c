@@ -111,58 +111,185 @@ queue_signal_timeline(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
-bool
-hk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src, uint32_t seq)
+#define HK_HOST_SEQ_STACK_SIGNALS 16
+#define HK_HOST_SEQ_GEN_MASK      0x00ffffffu
+
+static inline const void *
+hk_host_seq_encode_src(uint32_t slot_idx, uint32_t generation)
+{
+   return (const void *)(uintptr_t)(((uintptr_t)generation << 8) |
+                                    (uintptr_t)(slot_idx + 1u));
+}
+
+void
+hk_queue_host_seq_init(struct hk_device *dev, struct hk_queue *queue)
+{
+   queue->host_seq_slot = NULL;
+   queue->host_seq_src = NULL;
+
+   simple_mtx_lock(&dev->host_seq.lock);
+   for (uint32_t i = 0; i < HK_HOST_SEQ_MAX_SLOTS; ++i) {
+      struct hk_host_seq_slot *slot = &dev->host_seq.slots[i];
+      if ((slot->generation & 1u) != 0)
+         continue;
+
+      uint32_t gen = ((slot->generation + 1u) | 1u) & HK_HOST_SEQ_GEN_MASK;
+      __atomic_store_n(&slot->signalled_value,
+                       p_atomic_read(&queue->drm.signalled_value),
+                       __ATOMIC_RELAXED);
+      __atomic_store_n(&slot->drm_id, p_atomic_read(&queue->drm.id),
+                       __ATOMIC_RELAXED);
+      __atomic_store_n(&slot->sib_used, p_atomic_read(&queue->sib.used),
+                       __ATOMIC_RELAXED);
+      __atomic_store_n(&slot->generation, gen, __ATOMIC_RELEASE);
+      queue->host_seq_slot = slot;
+      queue->host_seq_src = hk_host_seq_encode_src(i, gen);
+      break;
+   }
+   simple_mtx_unlock(&dev->host_seq.lock);
+}
+
+void
+hk_queue_host_seq_finish(struct hk_device *dev, struct hk_queue *queue)
+{
+   struct hk_host_seq_slot *slot = queue->host_seq_slot;
+   if (!slot)
+      return;
+
+   simple_mtx_lock(&dev->host_seq.lock);
+   uint32_t next_gen = ((slot->generation + 1u) & ~1u) & HK_HOST_SEQ_GEN_MASK;
+   __atomic_store_n(&slot->generation, next_gen, __ATOMIC_RELEASE);
+   __atomic_store_n(&slot->drm_id, UINT32_MAX, __ATOMIC_RELEASE);
+   __atomic_store_n(&slot->signalled_value, 0, __ATOMIC_RELEASE);
+   __atomic_store_n(&slot->sib_used, false, __ATOMIC_RELEASE);
+   queue->host_seq_slot = NULL;
+   queue->host_seq_src = NULL;
+   simple_mtx_unlock(&dev->host_seq.lock);
+}
+
+enum vk_host_seq_status
+hk_queue_host_seq_status(struct vk_device *vk_dev, const void *src, uint32_t seq)
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
-   struct hk_queue *queue = (struct hk_queue *)src;
 
    if (unlikely(vk_device_is_lost_no_report(vk_dev)))
-      return false;
+      return VK_HOST_SEQ_UNKNOWN;
 
    /* If the VM has faulted, fall back to the kernel wait so check_status
-    * reports VK_ERROR_DEVICE_LOST rather than claiming completion. */
+    * reports VK_ERROR_DEVICE_LOST rather than claiming completion or
+    * returning VK_TIMEOUT. */
    if (dev->vm_status_mirror.word &&
        unlikely(__atomic_load_n(dev->vm_status_mirror.word,
                                 __ATOMIC_ACQUIRE) != 0))
-      return false;
+      return VK_HOST_SEQ_UNKNOWN;
 
-   const uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
+   const uintptr_t raw = (uintptr_t)src;
+   const uint32_t low = (uint32_t)(raw & 0xffu);
+   const uint32_t expected_gen = (uint32_t)((raw >> 8) & HK_HOST_SEQ_GEN_MASK);
+   if (unlikely(low == 0 || low > HK_HOST_SEQ_MAX_SLOTS ||
+                (expected_gen & 1u) == 0))
+      return VK_HOST_SEQ_UNKNOWN;
+
+   struct hk_host_seq_slot *slot = &dev->host_seq.slots[low - 1u];
+   if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
+                expected_gen))
+      return VK_HOST_SEQ_UNKNOWN;
+
+   const uint64_t signalled =
+      __atomic_load_n(&slot->signalled_value, __ATOMIC_ACQUIRE);
+   const uint32_t qid = __atomic_load_n(&slot->drm_id, __ATOMIC_ACQUIRE);
+   const bool sib_used = __atomic_load_n(&slot->sib_used, __ATOMIC_ACQUIRE);
+
+   if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
+                expected_gen))
+      return VK_HOST_SEQ_UNKNOWN;
+
    if (signalled != 0 && (int32_t)((uint32_t)signalled - seq) >= 0)
-      return true;
+      return VK_HOST_SEQ_PASSED;
 
-   const uint32_t qid = p_atomic_read(&queue->drm.id);
    if (unlikely(qid == UINT32_MAX))
-      return false;
+      return VK_HOST_SEQ_UNKNOWN;
 
    uint64_t done = 0;
    if (!agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done))
-      return false;
+      return VK_HOST_SEQ_UNKNOWN;
+
+   if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
+                expected_gen))
+      return VK_HOST_SEQ_UNKNOWN;
 
    if (done != 0 && (int32_t)((uint32_t)done - seq) >= 0) {
-      if (!p_atomic_read(&queue->sib.used))
-         hk_queue_note_signalled(queue, done);
-      return true;
+      if (!sib_used && done > signalled) {
+         simple_mtx_lock(&dev->host_seq.lock);
+         if (slot->generation == expected_gen && !slot->sib_used &&
+             done > slot->signalled_value)
+            __atomic_store_n(&slot->signalled_value, done, __ATOMIC_RELEASE);
+         simple_mtx_unlock(&dev->host_seq.lock);
+      }
+      return VK_HOST_SEQ_PASSED;
    }
 
-   return false;
+   return VK_HOST_SEQ_PENDING;
+}
+
+bool
+hk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src, uint32_t seq)
+{
+   return hk_queue_host_seq_status(vk_dev, src, seq) == VK_HOST_SEQ_PASSED;
+}
+
+static inline void
+hk_queue_clear_binary_waits_host_seq(struct hk_device *dev,
+                                     uint32_t wait_count,
+                                     const struct vk_sync_wait *waits)
+{
+   if (!dev->vk.host_seq_passed && !dev->vk.host_seq_status)
+      return;
+
+   for (uint32_t i = 0; i < wait_count; ++i)
+      vk_drm_syncobj_clear_binary_host_seq(&dev->vk, waits[i].sync);
+}
+
+static inline void
+hk_queue_prepare_host_seq(struct hk_device *dev, uint32_t signal_count,
+                          const struct vk_sync_signal *signals,
+                          uint64_t *gens, uint32_t cap)
+{
+   if (!dev->vk.host_seq_passed && !dev->vk.host_seq_status)
+      return;
+
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      const uint64_t gen =
+         vk_drm_syncobj_prepare_binary_host_seq(&dev->vk, signals[i].sync);
+      if (gens && i < cap)
+         gens[i] = gen;
+   }
 }
 
 static inline void
 hk_queue_record_host_seq(struct hk_device *dev, struct hk_queue *queue,
                          uint32_t signal_count,
                          const struct vk_sync_signal *signals,
+                         const uint64_t *gens, uint32_t cap,
                          uint64_t queue_point)
 {
-   if (!dev->vk.host_seq_passed || !signal_count || !queue_point ||
+   if ((!dev->vk.host_seq_passed && !dev->vk.host_seq_status) ||
+       !signal_count || !queue_point || !queue->host_seq_src ||
        p_atomic_read(&queue->sib.used) ||
        !agx_aurora_v2_has_progress_timeline(&dev->dev))
       return;
 
    for (uint32_t i = 0; i < signal_count; ++i) {
-      vk_drm_syncobj_set_host_seq(&dev->vk, signals[i].sync, queue,
-                                  (uint32_t)queue_point,
-                                  signals[i].signal_value);
+      struct vk_sync *sync = signals[i].sync;
+      if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
+         vk_drm_syncobj_set_host_seq(&dev->vk, sync, queue->host_seq_src,
+                                     (uint32_t)queue_point,
+                                     signals[i].signal_value);
+      } else if (gens && i < cap && gens[i] != 0) {
+         vk_drm_syncobj_set_binary_host_seq(&dev->vk, sync,
+                                            queue->host_seq_src,
+                                            (uint32_t)queue_point, gens[i]);
+      }
    }
 }
 
@@ -340,6 +467,12 @@ hk_wait_host_or_gpu_internal(struct hk_device *dev,
              point >= wait->wait_value;
    }
 
+   const enum vk_host_seq_status hs =
+      vk_drm_syncobj_host_seq_query_sync(&dev->vk, sync, 0);
+   if (hs == VK_HOST_SEQ_PASSED)
+      return true;
+   if (hs == VK_HOST_SEQ_PENDING)
+      return false;
    return drmSyncobjWait(dev->dev.fd, &handle, 1, 0, 0, NULL) == 0;
 }
 
@@ -513,10 +646,14 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
+   hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count, submit->waits);
+
    if (host_job) {
       hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
       const uint64_t tok =
          hk_gpu_waits_begin_submit(dev, submit->signal_count, submit->signals);
+      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
+                                NULL, 0);
       hk_host_qcopy_reset_binary_signals(dev, host_job);
       hk_host_qcopy_arm(dev, queue, host_job, queue->drm.timeline_value,
                         queue->drm.empty_wait_point);
@@ -567,6 +704,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
           ? HK_GPU_WAITS_ORDERED_TIMELINE
           : 0) |
       (pure_gpu_internal ? HK_GPU_WAITS_PURE_GPU_INTERNAL : 0);
+   uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
+   hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
+                             host_seq_gens, ARRAY_SIZE(host_seq_gens));
    VkResult res = hk_queue_finish_submit_signals(
       dev, queue, submit, 0, VK_SUCCESS, ordered, 0, queue_signal_timeline);
    if (res == VK_SUCCESS && submit->signal_count > 0 &&
@@ -574,7 +714,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
        p_atomic_read(&queue->drm.non_kick_timeline_point) <
           queue->drm.timeline_value) {
       hk_queue_record_host_seq(dev, queue, submit->signal_count,
-                               submit->signals, queue->drm.timeline_value);
+                               submit->signals, host_seq_gens,
+                               ARRAY_SIZE(host_seq_gens),
+                               queue->drm.timeline_value);
    }
    return res;
 }
@@ -2304,7 +2446,7 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
       if (async_status != VK_SUCCESS)
          return async_status;
       const uint32_t old_id = queue->drm.id;
-      p_atomic_set(&queue->drm.id, UINT32_MAX);
+      hk_queue_set_drm_id(queue, UINT32_MAX);
       agx_destroy_command_queue(&dev->dev, old_id);
       queue->drm.async_submit = false;
    }
@@ -2324,7 +2466,7 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
       *replaced = had_queue;
       queue->drm.render_rq = render_rq;
       queue->drm.async_submit = async_submit;
-      p_atomic_set(&queue->drm.id, id);
+      hk_queue_set_drm_id(queue, id);
       return VK_SUCCESS;
    }
 
@@ -2377,7 +2519,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    queue->sync.load_hazard_frag = load_hazard_frag;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
-   p_atomic_set(&queue->sib.used, false);
+   hk_queue_set_sib_used(queue, false);
    queue->sib.packed_atomic_point = 0;
 }
 
@@ -6427,11 +6569,15 @@ check_ts_aliases:
                                              submit->command_buffer_count,
                                              qreset_mask, stream_count);
             }
+            hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count,
+                                                 submit->waits);
             if (submit->signal_count > 0) {
                hk_gpu_waits_taint_signals(dev, submit->signal_count,
                                           submit->signals);
                const uint64_t tok = hk_gpu_waits_begin_submit(
                   dev, submit->signal_count, submit->signals);
+               hk_queue_prepare_host_seq(dev, submit->signal_count,
+                                         submit->signals, NULL, 0);
                hk_host_qcopy_reset_binary_signals(dev, empty_job);
                hk_host_qcopy_arm(dev, queue, empty_job,
                                  queue->drm.timeline_value,
@@ -8112,10 +8258,15 @@ check_ts_aliases:
    if (has_signals && (!pure_gpu_internal || host_owns_signals))
       hk_gpu_waits_taint_signals(dev, submit->signal_count, submit->signals);
 
+   hk_queue_clear_binary_waits_host_seq(dev, submit->wait_count, submit->waits);
+   uint64_t host_seq_gens[HK_HOST_SEQ_STACK_SIGNALS];
    uint64_t gpu_waits_token = 0;
-   if (has_signals && !forward_signals)
+   if (has_signals && !forward_signals) {
       gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
                                                   submit->signals);
+      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
+                                host_seq_gens, ARRAY_SIZE(host_seq_gens));
+   }
 
    if (stripped_qreset > 0) {
       /* All prep, sync resolution, and payload building succeeded: write
@@ -8241,7 +8392,9 @@ check_ts_aliases:
       if (result == VK_SUCCESS && !host_owns_signals && completion_eligible &&
           aurora_progress_anchor && !sib_target) {
          hk_queue_record_host_seq(dev, queue, submit->signal_count,
-                                  submit->signals, queue->drm.timeline_value);
+                                  submit->signals, host_seq_gens,
+                                  ARRAY_SIZE(host_seq_gens),
+                                  queue->drm.timeline_value);
       }
    }
    hk_cmd_pending_end(dev, pending, queue, result);
@@ -8267,7 +8420,7 @@ check_ts_aliases:
       queue->sib.submitted[sib_target][HK_SYNC_VDM] += nr_vdm;
       queue->sib.submitted[sib_target][HK_SYNC_CDM] += nr_cdm;
       if (sib_target) {
-         p_atomic_set(&queue->sib.used, true);
+         hk_queue_set_sib_used(queue, true);
          queue->sib.last_point = queue->drm.timeline_value;
          queue->gpu_wait_generation++;
       } else if (packed_atomics) {
@@ -8277,6 +8430,8 @@ check_ts_aliases:
    /* After an untouched refusal the queue point does not exist: nothing to
     * forward, and the outputs keep their payloads. */
    if (forward_signals && !*untouched) {
+      hk_queue_prepare_host_seq(dev, submit->signal_count, submit->signals,
+                                host_seq_gens, ARRAY_SIZE(host_seq_gens));
       result = hk_queue_finish_submit_signals(
          dev, queue, submit, 0, result, signals_ordered,
          completion_eligible ? queue->drm.timeline_value : 0,
@@ -8284,7 +8439,9 @@ check_ts_aliases:
       if (result == VK_SUCCESS && completion_eligible &&
           aurora_progress_anchor && !sib_target) {
          hk_queue_record_host_seq(dev, queue, submit->signal_count,
-                                  submit->signals, queue->drm.timeline_value);
+                                  submit->signals, host_seq_gens,
+                                  ARRAY_SIZE(host_seq_gens),
+                                  queue->drm.timeline_value);
       }
    }
    if (result != VK_SUCCESS && stripped_qreset > 0)
@@ -16255,6 +16412,7 @@ hk_queue_create(struct hk_device *dev,
     * reusing point 1 lets it return before the first submit has completed. */
    queue->drm.timeline_value = initial_value;
    queue->drm.signalled_value = initial_value;
+   hk_queue_host_seq_init(dev, queue);
 
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.empty_wait_syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
@@ -16363,6 +16521,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    hk_gpu_waits_clear_queue(dev, queue);
    hk_query_stamps_clear_queue(dev, queue);
    hk_cmd_pending_finish_queue(dev, queue);
+   hk_queue_host_seq_finish(dev, queue);
    if (queue->async_fences.linked) {
       simple_mtx_lock(&dev->async_fences.lock);
       if (queue->async_fences.linked) {

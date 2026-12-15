@@ -1284,6 +1284,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->empty_cdm_coalesce_enabled =
       debug_get_bool_option("HK_EMPTY_CDM_COALESCE", true);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
+   simple_mtx_init(&dev->host_seq.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
@@ -1299,6 +1300,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        agx_aurora_v2_has_progress_timeline(&dev->dev) &&
        debug_get_bool_option("HK_HOST_SEQ", true)) {
       dev->vk.host_seq_passed = hk_queue_host_seq_passed;
+      dev->vk.host_seq_status = hk_queue_host_seq_status;
       dev->vk.host_seq_spin_us =
          (uint32_t)debug_get_num_option("HK_HOST_SEQ_SPIN_US", 200);
    }
@@ -1570,6 +1572,7 @@ fail_dev:
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
 fail_fd:
@@ -1639,6 +1642,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
