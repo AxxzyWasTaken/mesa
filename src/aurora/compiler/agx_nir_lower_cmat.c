@@ -3065,8 +3065,9 @@ k_order_visible(nir_shader *nir)
    return false;
 }
 
-/* Whether the shader has an operation only 16x16 matrices take: a product
- * of A and B operands of different types, or a 2x2 reduction.
+/* Only integer products and 2x2 reductions require 16x16 pieces.
+ * For 8x8 products, lower_cmat widens FP8 inputs to FP16 and mixed
+ * FP16/BF16 inputs to FP32 before emitting matmad.
  */
 static bool
 needs_16x16_pieces(nir_shader *nir)
@@ -3083,8 +3084,7 @@ needs_16x16_pieces(nir_shader *nir)
             if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
                enum glsl_base_type a_type = matrix_desc(intr->src[1]).element_type;
                enum glsl_base_type b_type = matrix_desc(intr->src[2]).element_type;
-               if (a_type != b_type ||
-                   a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8 ||
+               if (a_type == GLSL_TYPE_INT8 || a_type == GLSL_TYPE_UINT8 ||
                    b_type == GLSL_TYPE_INT8 || b_type == GLSL_TYPE_UINT8)
                   return true;
             }
@@ -3102,8 +3102,8 @@ needs_16x16_pieces(nir_shader *nir)
  * and with 16x16 pieces such matrices stay whole beside larger ones.
  * A shader with a larger matrix that is a multiple of 8 but not of 16 (the
  * result of a reduction of an 8x8 matrix that changes its dimensions, say)
- * is split into 8x8 pieces instead, unless it has products of mixed types
- * or 2x2 reductions, which need 16x16 matrices.
+ * is split into 8x8 pieces instead, unless it has integer products or
+ * 2x2 reductions, which need 16x16 matrices.
  * *pairing is whether the pieces of A and B matrices whose K is a multiple of
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
