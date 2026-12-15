@@ -7049,6 +7049,34 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    return next;
 }
 
+/* The stream for an AGX3B compute ray-query launch, given the open stream
+ * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout, so when
+ * adjacent dispatches switch between compact (88 B/thread) and candidate
+ * (304 B/thread) profiles, end the open stream and open the next one waiting
+ * on it so the two kicks never share per-core SCS[0x600c] or overlap on
+ * multi-channel compute. */
+static inline struct hk_cs *
+hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs **ptr, struct hk_cs *cs,
+                                  bool uses_ray_traversal,
+                                  bool shader_rq_compact)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool rq_compact = shader_rq_compact && dev->gen1_rq_instances;
+   if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
+       cs->gen1_native_rq_compact == rq_compact)
+      return cs;
+
+   hk_cmd_buffer_end_compute_internal(cmd, ptr);
+   struct hk_cs *next = hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   if (next) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+      dep[hk_sync_sq(cs)].cut = cs;
+      hk_sync_apply_dep(cmd, next, dep);
+   }
+   return next;
+}
+
 /* Return true when the VDM was replaced/removed, false when it needs normal
  * graphics finalization (for example, a native background clear). */
 bool hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);

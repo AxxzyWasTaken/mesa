@@ -23368,6 +23368,12 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
        hk_g17p_rt_enabled(&dev->dev) && !dev->gen1_native_rq)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
+   /* Compact 88 B/thread Profile 1 ray-query shaders rely on the device's
+    * immutable compact user-state BO; refuse a cached or application-supplied
+    * binary when that state is absent so compilation falls back cleanly. */
+   if (info.agx3b_gen1_rq_compact && !dev->gen1_rq_compact_state)
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
    /* The same for the M5 intersector, whose state a device also lacks when
     * one of its allocations failed. That device has the cache keys of one
     * that traverses in hardware: miss here, so the pipeline is compiled for

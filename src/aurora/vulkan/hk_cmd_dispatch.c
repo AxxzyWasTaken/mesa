@@ -3361,6 +3361,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
       bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
+      const bool rq_compact =
+         !internal_graphics && s->info.agx3b_gen1_rq_compact &&
+         dev->gen1_rq_instances;
+      const uint64_t scs_layout =
+         hk_gen1_ray_query_scs_layout_for(dev, !rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -3372,8 +3377,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
             grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
-            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
-                                              &contract);
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) && !internal_graphics &&
                  cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
          /* Application indirect dispatches (vkCmdDispatchIndirect, and
@@ -3382,22 +3386,25 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * workgroup, and address SCS slots by resident warp/lane: nothing
           * depends on the grid. The shared indirect grid helper launches
           * them, including its variant for sparse argument buffers. */
-         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+         valid = valid && dev->gen1_rq_instances &&
+            (rq_compact ? dev->gen1_rq_compact_state != NULL
+                        : dev->gen1_rq_candidates) &&
             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
-            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
-                                              &contract);
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
          /* The shared native indirect helper already publishes a private
           * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
           * validated Gen1 resident window under an explicit diagnostic. */
          valid = valid &&
-            dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+            dev->gen1_rq_instances &&
+            (rq_compact ? dev->gen1_rq_compact_state != NULL
+                        : dev->gen1_rq_candidates) &&
             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&
-            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev), &contract);
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
          if (valid)
             setup = agx_get_precompiled(&dev->bg_eot, LIBAGX_TRACE_RAYS_INDIRECT_SETUP);
          valid = valid && setup && setup->info.main_size && setup->info.nr_gprs &&
@@ -7477,14 +7484,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    cmd->state.cs.lazy_split_local = split_local;
    cmd->state.cs.lazy_in_threads = in_threads;
 
-   const bool agx3b_rq_profile_mismatch =
-      selected->b.info.uses_ray_traversal &&
-      hk_cmd_buffer_device(cmd)->gen1_native_rq &&
-      cs->gen1_native_rq &&
-      cs->gen1_native_rq_compact !=
-         (selected->info.agx3b_gen1_rq_compact &&
-          hk_cmd_buffer_device(cmd)->gen1_rq_instances);
-   if (cs->g18_dispatch_sealed || agx3b_rq_profile_mismatch) {
+   if (cs->g18_dispatch_sealed) {
       cs = hk_cmd_buffer_get_cs(cmd, true);
       if (!cs) {
          cmd->state.cs.lazy_unsplit_local[0] = 0;
@@ -7495,6 +7495,18 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->state.cs.lazy_in_threads = false;
          return;
       }
+   }
+   cs = hk_cmd_buffer_agx3b_rq_profile_cs(
+      cmd, &cmd->current_cs.cs, cs, selected->b.info.uses_ray_traversal,
+      selected->info.agx3b_gen1_rq_compact);
+   if (!cs) {
+      cmd->state.cs.lazy_unsplit_local[0] = 0;
+      cmd->state.cs.lazy_unsplit_local[1] = 0;
+      cmd->state.cs.lazy_unsplit_local[2] = 0;
+      cmd->state.cs.lazy_coalesced_local = false;
+      cmd->state.cs.lazy_split_local = false;
+      cmd->state.cs.lazy_in_threads = false;
+      return;
    }
    /* A single-kick trace (hk_trace_rays_single_kick()) launches whichever
     * of its kernels the GPU selects from the one stream that names them all,
