@@ -545,6 +545,15 @@ struct hk_device {
       int32_t pending_count;
    } async_fences;
 
+   /* Device-owned queue completion slots referenced by vk_drm_syncobj host_seq
+    * handles (encoding slot + generation).  Keeping these slots on hk_device
+    * guarantees zero use-after-free even if a queue is destroyed while a
+    * VkFence or VkSemaphore still references its sequence. */
+   struct {
+      simple_mtx_t lock;
+      struct hk_host_seq_slot slots[HK_HOST_SEQ_MAX_SLOTS];
+   } host_seq;
+
    /* In-flight kernel host writes to bound timestamp buffers (timestamp
     * queries and stamped occlusion availability slots), used to emit
     * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS on compute commands whose query

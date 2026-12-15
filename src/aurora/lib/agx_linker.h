@@ -213,6 +213,11 @@ struct agx_vs_prolog_key {
    /* Adjacency primitive to emulate */
    enum mesa_prim adjacency;
 
+   /* With a triangle strip with adjacency, whether the first vertex provokes:
+    * the order of odd triangles follows it (poly_map_adj_vertex()).
+    */
+   bool flatshade_first;
+
    /* Robustness settings for the vertex fetch */
    struct agx_robustness robustness;
 };

@@ -53,6 +53,9 @@ struct hk_mesh_info {
    uint32_t max_primitives;
    uint32_t vertex_stride_B;
    uint32_t primitive_stride_B;
+   /* G17P: bytes of per-primitive storage a workgroup takes: the records,
+    * then the vertex area for PerVertexKHR inputs. */
+   uint32_t g17p_storage_B;
    uint32_t local_size[3];
 
    

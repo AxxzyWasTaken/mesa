@@ -1866,6 +1866,43 @@ int main(void)
       CHECK((r[1].wait_mask & (1u << 0)) != 0);
    }
 
+   /* A static spill store reads its data late. Redefining that register
+    * retires the store on a separate carrier (war_mask), not in the
+    * redefiner's own wait; the carrier also covers r0's in-flight producer. */
+   {
+      struct agx3_slot_instr spill = st(8);
+      spill.is_async = true;
+      spill.late_src_mask = 1;
+      spill.war_by_carrier = true;
+      struct agx3_slot_instr p[] = {ld(0), spill, ld(8), alu(8, 4, 6)};
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      const uint16_t store_bit = (uint16_t)(1u << (r[1].slot - 1));
+      const uint16_t r0_bit = (uint16_t)(1u << (r[0].slot - 1));
+      CHECK(r[2].war_mask == (store_bit | r0_bit));
+      CHECK(!(r[2].wait_mask & (store_bit | r0_bit)));
+      CHECK(r[3].war_mask == 0);
+      /* Without the flag the store's slot joins the redefiner's wait. */
+      p[1].war_by_carrier = false;
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[2].war_mask == 0 && (r[2].wait_mask & store_bit));
+   }
+
+   /* The redefiner itself reads r0 from the load just before it: the carrier
+    * runs first and rewrites r0, so it retires that load, not the
+    * redefiner's own wait. */
+   {
+      struct agx3_slot_instr spill = st(8);
+      spill.is_async = true;
+      spill.late_src_mask = 1;
+      spill.war_by_carrier = true;
+      struct agx3_slot_instr p[] = {spill, ld(0), alu(8, 0, 4)};
+      CHECK(agx3_slot_assign(p, 3, 6, r));
+      const uint16_t store_bit = (uint16_t)(1u << (r[0].slot - 1));
+      const uint16_t r0_bit = (uint16_t)(1u << (r[1].slot - 1));
+      CHECK(r[2].war_mask == (store_bit | r0_bit));
+      CHECK(!(r[2].wait_mask & (store_bit | r0_bit)));
+   }
+
    /* Malformed inputs. */
    CHECK(!agx3_slot_assign(NULL, 1, 6, r));
    { struct agx3_slot_instr p=ld(0); CHECK(!agx3_slot_assign(&p,1,0,r)); CHECK(!agx3_slot_assign(&p,1,9,r)); CHECK(!agx3_slot_assign(&p,1,6,NULL)); }

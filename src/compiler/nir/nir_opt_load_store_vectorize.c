@@ -1574,6 +1574,19 @@ try_vectorize(nir_function_impl *impl, struct vectorize_ctx *ctx,
    unsigned high_size = high->num_components * high_bit_size;
    unsigned new_size = MAX2(diff * 8u + high_size, low_size);
 
+   /* A bounded load checked as a whole is out of bounds when any of its parts
+    * is, and its in-bounds parts then lose their values. Only the parts of
+    * one composite load may share it: the shader's access covers them all.
+    */
+   if (!first->is_store && mode == nir_var_mem_ssbo &&
+       (mode & ctx->options->robust_modes) &&
+       ctx->shader->options->bounded_ssbo_loads_whole_access &&
+       !(first->deref && second->deref &&
+         (first->access & second->access & ACCESS_COMPOSITE_PART) &&
+         nir_deref_instr_parent(first->deref) ==
+            nir_deref_instr_parent(second->deref)))
+      return false;
+
    /* find a good bit size for the new load/store */
    unsigned new_bit_size = 0;
    if (new_bitsize_acceptable(ctx, low_bit_size, low, high, new_size)) {

@@ -101,7 +101,7 @@ test_post_lower_equivalence(void)
             }
          }
       }
-      agx_nir_lower_interpolation(shaders[s], false);
+      agx_nir_lower_interpolation(shaders[s], false, true);
    }
 
    struct agx_shader_key key_ref = g17p_key(false);
@@ -266,7 +266,7 @@ build_test_fs_main(bool uniform_only)
    }
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
    return b.shader;
 }
 
@@ -416,7 +416,7 @@ test_preoptimized_fs_inline_undef_clamp(void)
    nir_export_agx(&b, u, .base = 6);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
    nir_shader *src = b.shader;
 
    nir_builder eb = nir_builder_init_simple_shader(
@@ -1125,7 +1125,7 @@ test_preoptimized_fs_inline_loop_invariant_reassoc(bool blended,
    }
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
    nir_shader *src = b.shader;
 
    nir_shader *ref_nir = nir_shader_clone(NULL, src);

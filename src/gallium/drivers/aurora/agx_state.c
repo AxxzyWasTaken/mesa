@@ -3291,7 +3291,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       /* G17P fragment Layer is a flat coefficient, as in Honeykrisp. The
        * compute grid-Z register is not a fragment Layer system value. */
       NIR_PASS(_, nir, agx_nir_lower_interpolation,
-               agx_chip_native_or_g18g(dev->chip));
+               agx_chip_native_or_g18g(dev->chip),
+               agx_chip_clipped_barycentrics(dev->chip));
    }
 
    /* Coverage updates (gl_SampleMask writes, discards) are compiled for the
@@ -6757,7 +6758,8 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    const unsigned samples = agx_prepare_meta_nir(
       dev, eb.shader, build_g17p_fs_epilog, ekey, false, ekey->nr_samples);
    NIR_PASS(_, eb.shader, agx_nir_lower_interpolation,
-            agx_chip_native_or_g18g(dev->chip));
+            agx_chip_native_or_g18g(dev->chip),
+            agx_chip_clipped_barycentrics(dev->chip));
 
    if (!agx_inline_blend_epilog_admitted(eb.shader) ||
        !agx_nir_inline_fs_epilog(nir, eb.shader))
@@ -16005,6 +16007,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->varying_table = batch->varyings;
    state->nr_bindings = fs->cf.nr_bindings;
    state->fragment_reads_z = fs->cf.reads_z;
+   state->fragment_reads_barycentrics = fs->cf.reads_barycentrics;
    /* G17P's native depth contract must preserve late shader side effects.
     * An unchanged depth output alone does not permit early rejection when
     * image or SSBO stores precede the fragment tests. */

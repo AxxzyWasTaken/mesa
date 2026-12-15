@@ -200,17 +200,19 @@ field_packers(enum agx_chip chip)
    CHECK(!agx_ppp_hal200_occlusion_pack(chip, 1, 0, 0, &w, &w2));
    CHECK(!agx_ppp_hal200_occlusion_pack(chip, 2, 32768, 0, &w, &w2));
 
-   CHECK(agx_ppp_hal200_output_select_pack(chip, 0x001c0007, true, true, &w));
+   CHECK(agx_ppp_hal200_output_select_pack(chip, 0x001c0007, true, true, false, &w));
    EXPECT_WORD("output-select-all", w);
-   CHECK(agx_ppp_hal200_output_select_pack(chip, 0, false, false, &w));
+   CHECK(agx_ppp_hal200_output_select_pack(chip, 0, false, false, false, &w));
    EXPECT_WORD("output-select-none", w);
-   CHECK(agx_ppp_hal200_output_select_pack(chip, 0x00040000, true, false, &w));
+   CHECK(agx_ppp_hal200_output_select_pack(chip, 0x00040000, true, false, false, &w));
    EXPECT_WORD("output-select-psiz", w);
+   CHECK(agx_ppp_hal200_output_select_pack(chip, 0, true, false, true, &w) &&
+         w == ((UINT32_C(1) << 16) | (UINT32_C(1) << 22)));
    /* A viewport target without a render target, and a foreign bit. */
    CHECK(!agx_ppp_hal200_output_select_pack(chip, 0x00080000, false, false,
-                                            &w));
+                                            false, &w));
    CHECK(!agx_ppp_hal200_output_select_pack(chip, 0x00010000, false, false,
-                                            &w));
+                                            false, &w));
 
    CHECK(agx_ppp_hal200_output_size_pack(0x2c, 0x05, &w));
    EXPECT_WORD("output-size", w);
@@ -1124,7 +1126,7 @@ refused(enum agx_chip chip)
    CHECK(!agx_ppp_hal200_depth_clip_pack(chip, true, 0, &w));
    CHECK(!agx_ppp_hal200_rasterizer_discard_pack(chip, false, 0, 0, &w, &w2));
    CHECK(!agx_ppp_hal200_occlusion_pack(chip, 0, 0, 0, &w, &w2));
-   CHECK(!agx_ppp_hal200_output_select_pack(chip, 0, false, false, &w));
+   CHECK(!agx_ppp_hal200_output_select_pack(chip, 0, false, false, false, &w));
    CHECK(!agx_ppp_hal200_viewport_count_pack(chip, 1, &w));
    CHECK(!agx_ppp_hal200_depth_face_pack(chip, false, false, 0, 0, &w));
    CHECK(!agx_ppp_hal200_raster_state_build(chip, &raster_fields, &raster));

@@ -317,13 +317,13 @@ KERNEL(64)
 libagx_write_adj_indices(global uint *out, uint64_t index_buffer,
                          uint index_buffer_range_el, uint count,
                          uint index_size_B, uint first_vertex,
-                         enum mesa_prim prim)
+                         enum mesa_prim prim, uint flatshade_first)
 {
    uint i = cl_global_id.x;
    if (i >= count)
       return;
 
-   uint src = poly_map_adj_vertex(i, prim);
+   uint src = poly_map_adj_vertex(i, prim, flatshade_first);
 
    out[i] = first_vertex + (index_size_B
                                ? poly_load_index(index_buffer,
@@ -343,7 +343,8 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
                                   constant uint *in_draw,
                                   global uint *out_draw, uint64_t index_buffer,
                                   uint index_buffer_range_el,
-                                  uint index_size_B, enum mesa_prim prim)
+                                  uint index_size_B, enum mesa_prim prim,
+                                  uint flatshade_first)
 {
    uint tid = cl_local_id.x;
 
@@ -382,7 +383,7 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
    global uint *out = (global uint *)(heap->base + offs_sh);
 
    for (uint i = tid; i < count; i += 1024) {
-      uint src = poly_map_adj_vertex(i, prim);
+      uint src = poly_map_adj_vertex(i, prim, flatshade_first);
 
       out[i] =
          index_size_B

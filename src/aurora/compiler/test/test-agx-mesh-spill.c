@@ -114,7 +114,7 @@ lower(bool m5, unsigned shared_B, unsigned vec4s, unsigned vertices,
    nir_shader *s = mesh_shader(shared_B, vec4s, vertices, primitives);
    struct agx_m5_mesh_varyings varyings;
    const bool gathered = m5 ? agx_m5_mesh_gather_varyings(s, &varyings)
-                            : agx_gen1_mesh_gather_varyings(s, &varyings);
+                            : agx_gen1_mesh_gather_varyings(s, &varyings, 0);
    assert(gathered);
    varyings.spill_root_B = pool ? ROOT_B : 0;
    varyings.spill_B = ~0u;
@@ -211,7 +211,7 @@ main(void)
                              .num_slots = 1});
       }
       struct agx_m5_mesh_varyings varyings;
-      assert(agx_gen1_mesh_gather_varyings(s, &varyings));
+      assert(agx_gen1_mesh_gather_varyings(s, &varyings, 0));
       if (mode == 1)
          assert(varyings.primitive_stride_B > 0);
       if (mode == 2)
@@ -250,6 +250,33 @@ main(void)
       ralloc_free(s);
    }
    printf("G17P epilogue TGSM fence: ok\n");
+
+   /* G17P with a PerVertexKHR fragment shader: the vertex area keeps the
+    * user words the fragment shader reads per vertex in the per-primitive
+    * storage. All 7 vec4s at 256 vertices (29696 B) fit; all 8 (33792 B, now
+    * reachable through the spill) exceed what the hardware takes and are
+    * refused, as before the spill; 2 of the 8 (9216 B) fit. */
+   for (unsigned vec4s = 7; vec4s <= 8; ++vec4s) {
+      nir_shader *s = mesh_shader(0, vec4s, 256, 256);
+      struct agx_m5_mesh_varyings varyings;
+      assert(agx_gen1_mesh_gather_varyings(s, &varyings, UINT64_MAX) ==
+             (vec4s == 7));
+      /* Drawn with a fragment shader reading nothing per vertex, the mesh
+       * shader stores neither a vertex area nor a corner word. */
+      assert(agx_gen1_mesh_gather_varyings(s, &varyings, 0) &&
+             varyings.vertex_words == 0 && varyings.vertex_area_B == 0 &&
+             varyings.primitive_stride_B == 0);
+      if (vec4s == 8) {
+         const uint64_t read = BITFIELD64_BIT(VARYING_SLOT_VAR1) |
+                               BITFIELD64_BIT(VARYING_SLOT_VAR7);
+         assert(agx_gen1_mesh_gather_varyings(s, &varyings, read));
+         assert(varyings.vertex_words == 8 &&
+                varyings.vertex_first[VARYING_SLOT_VAR1] == 0 &&
+                varyings.vertex_first[VARYING_SLOT_VAR7] == 4);
+      }
+      ralloc_free(s);
+   }
+   printf("G17P per-vertex storage bound: ok\n");
    glsl_type_singleton_decref();
    return 0;
 }
