@@ -1920,7 +1920,7 @@ emit_layout_entry(struct hk_cmd_buffer *cmd, VkImageType image_type,
          (barrier & AGX_PREGFX) ? cmd->current_cs.pre_gfx
          : (barrier & AGX_POSTGFX) ? cmd->current_cs.post_gfx
                                    : cmd->current_cs.cs;
-      if (cs && agx_chip_native_or_g18g(dev->dev.chip))
+      if (cs && agx_chip_uses_attachment_hints(dev->dev.chip))
          hk_drm_attachment_set_add(&cs->compute_attachments, base,
                                    layout->size_B);
       if (reset_only)

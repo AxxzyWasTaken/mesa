@@ -500,7 +500,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
       const bool compressed_tex =
          layout->compressed &&
-         !(agx_chip_native_or_g18g(dev->dev.chip) &&
+         !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
          !g17p_storage_uncompressed;
       if (compressed_tex) {

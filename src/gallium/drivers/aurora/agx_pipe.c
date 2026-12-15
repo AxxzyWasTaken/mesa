@@ -2104,7 +2104,7 @@ agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
     * the AGX3/G18G kernel ZLS validation rejects 0xffffc001, so return 0
     * (matching Borealis). AGX2 keeps the existing underflowed word so G13/G14
     * command streams stay unchanged. */
-   if (agx_chip_native_or_g18g(dev->chip) && single_layer && pages == 0) {
+   if (agx_chip_uses_indexed_sampler_path(dev->chip) && single_layer && pages == 0) {
       assert(layout->depth_px == 1);
       return 0;
    }
@@ -2302,7 +2302,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
     * zero is only a real clear value when depth or stencil storage exists.
     * Honeykrisp submits M5 renders on the G17 runtime the same way
     * (hk_drm_g17p_depth_clear). */
-   if ((agx_chip_native_or_g18g(dev->chip) ||
+   if ((agx_chip_uses_indexed_sampler_path(dev->chip) ||
         agx_m5_render_resources(dev)) && !zres &&
        !sres)
       c->isp_bgobjdepth = fui(1.0f);

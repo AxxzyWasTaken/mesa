@@ -1269,7 +1269,7 @@ asahi_append_compute_attachments(struct hk_device *dev,
    /* Attachment spans are hints for the native AGX3 firmware interface.
     * AGX2 has never sent them, so G13 and G14 keep that submission. G18G
     * (M6) sends them as well. */
-   if (!agx_chip_native_or_g18g(dev->dev.chip))
+   if (!agx_chip_uses_attachment_hints(dev->dev.chip))
       return;
 
    /* The kernel takes only mapped spans, and an unbound page of a sparse
@@ -6073,7 +6073,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
-   const bool native_attachments = agx_chip_native_or_g18g(dev->dev.chip);
+   const bool native_attachments = agx_chip_uses_attachment_hints(dev->dev.chip);
    const bool fragment_attachments = agx_uses_fragment_attachments(&dev->dev);
    const bool has_compute_res = hk_queue_compute_resources(dev);
    const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);

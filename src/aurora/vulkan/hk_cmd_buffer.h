@@ -6259,8 +6259,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
     * rather than appending a helper after later dependent streams. */
    if (compute && *ptr && cmd->state.imm_write_recording &&
        (*ptr)->stats.cmds > 0 &&
-       agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip) &&
-       !agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip)) {
+       agx_chip_isa_encoding(hk_cmd_buffer_device(cmd)->dev.chip) ==
+          AGX_ISA_ENCODING_AGX3D) {
       hk_cmd_buffer_end_compute_internal(cmd, ptr);
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
@@ -6993,7 +6993,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
 static inline uint32_t
 hk_compute_attachment_limit(const struct hk_device *dev)
 {
-   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
+   if (!agx_chip_uses_attachment_hints(dev->dev.chip) ||
        !dev->dev.params.max_attachments)
       return 0;
 

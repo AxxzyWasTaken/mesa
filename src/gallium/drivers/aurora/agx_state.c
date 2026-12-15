@@ -3291,7 +3291,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       /* G17P fragment Layer is a flat coefficient, as in Honeykrisp. The
        * compute grid-Z register is not a fragment Layer system value. */
       NIR_PASS(_, nir, agx_nir_lower_interpolation,
-               agx_chip_native_or_g18g(dev->chip),
+               agx_chip_uses_indexed_sampler_path(dev->chip),
                agx_chip_clipped_barycentrics(dev->chip));
    }
 
@@ -3780,7 +3780,7 @@ agx_compile_variant(struct agx_device *dev,
    /* G17G has no proven custom border colour either; it shares G17P's
     * sampler table with the clamp-to-zero bank. */
    const bool custom_borders =
-      (agx_chip_native_or_g18g(dev->chip) &&
+      (agx_chip_uses_indexed_sampler_path(dev->chip) &&
        ((so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
         ((so->type == MESA_SHADER_VERTEX ||
           so->type == MESA_SHADER_TESS_EVAL) &&
@@ -5910,7 +5910,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, true);
       so->info.uses_sample_shading = nir->info.fs.uses_sample_shading;
       so->info.needs_sample_count =
-         agx_chip_native_or_g18g(dev->chip) &&
+         agx_chip_uses_indexed_sampler_path(dev->chip) &&
          agx_nir_needs_sample_count(nir);
    }
 
@@ -6758,7 +6758,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    const unsigned samples = agx_prepare_meta_nir(
       dev, eb.shader, build_g17p_fs_epilog, ekey, false, ekey->nr_samples);
    NIR_PASS(_, eb.shader, agx_nir_lower_interpolation,
-            agx_chip_native_or_g18g(dev->chip),
+            agx_chip_uses_indexed_sampler_path(dev->chip),
             agx_chip_clipped_barycentrics(dev->chip));
 
    if (!agx_inline_blend_epilog_admitted(eb.shader) ||
@@ -8091,7 +8091,7 @@ translate_sampler_state_count(struct agx_context *ctx, mesa_shader_stage stage)
 
    /* Clamp to binding table maximum, anything larger will be bindless */
    return agx_translate_sampler_state_count(MIN2(sampler_count(ctx, stage), 16),
-                                            !agx_chip_native_or_g18g(dev->chip) &&
+                                            !agx_chip_uses_indexed_sampler_path(dev->chip) &&
                                                ctx->stage[stage].custom_borders);
 }
 
@@ -8578,7 +8578,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       const bool needs_pbe =
          cs->so->info.image_pbe_mask & BITFIELD64_BIT(i);
       agx_batch_track_image(batch, stage, view, needs_pbe);
-      if (agx_chip_native_or_g18g(dev->chip) &&
+      if (agx_chip_uses_indexed_sampler_path(dev->chip) &&
           view->resource->target == PIPE_BUFFER)
          batch->stage_uniforms[stage].image_buffer_size[i] =
             agx_texture_buffer_size_el(view->format, view->u.buf.size);
