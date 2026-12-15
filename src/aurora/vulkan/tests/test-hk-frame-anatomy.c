@@ -105,7 +105,12 @@ main(void)
    b.anatomy_m5_as_build = 1;
    b.anatomy_m5_as_update = 5;
 
+   a.placement_ops = 128;
+   a.pack_dispatches = 1;
+   b.sib_indirect = true;
    hk_cs_merge_cdm_until(&a, &b, b.current);
+   CHECK(a.pack_dispatches == 1);
+   CHECK(a.placement_ops == 0);
    CHECK(a.m5_native_rq);
    CHECK(a.anatomy_m5_rt_trace_rays == 3);
    CHECK(a.anatomy_m5_rt_inline_rq == 5);

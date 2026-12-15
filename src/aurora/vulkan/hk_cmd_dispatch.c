@@ -44,7 +44,7 @@
 #include "libagx_shaders.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3_g17p_grid_helper_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include "aurora/lib/agx_rt_compute_gen1.h"
 #include "util/log.h"
@@ -1865,15 +1865,19 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
-      if (!hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context),
-                                      false, &ranges[range_count]))
-         return false;
-      range_count++;
-      if (!cs) {
+      const bool rq_compact =
+         s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances;
+      if (!cs || (cs->gen1_native_rq && cs->gen1_native_rq_compact != rq_compact)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return false;
       }
+      if (!hk_gen1_upload_rq_uniforms_ex(cmd, context, ARRAY_SIZE(context),
+                                         false, !rq_compact,
+                                         &ranges[range_count]))
+         return false;
+      range_count++;
       cs->gen1_native_rq = true;
+      cs->gen1_native_rq_compact = rq_compact;
    }
    struct agx3_g17p_compute_program_desc desc;
    if (!hk_g17p_linked_program_desc(dev, s, linked, kind, ranges, range_count,
@@ -2448,7 +2452,7 @@ hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
           sparse_map_addr != 0 ||
           agx_chip_indirect_geometry_flush(dev->dev.chip) ||
           agx_chip_cdm_wide_visibility(dev->dev.chip) ||
-          !agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK);
+          !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip);
 }
 
 void
@@ -2820,7 +2824,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = preamble_cs ? preamble_cs->only_linked : NULL;
-   if (!agx_chip_native_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G18G ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        !preamble_cs || !linked || !linked->b.bo || !linked->b.bo->va ||
        !linked->b.size || !linked->b.nr_gprs || !preamble_cs->b.info.agx3_staging_known ||
        preamble_cs->b.info.has_preamble ||
@@ -3357,6 +3361,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
       bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
+      const bool rq_compact =
+         !internal_graphics && s->info.agx3b_gen1_rq_compact &&
+         dev->gen1_rq_instances;
+      const uint64_t scs_layout =
+         hk_gen1_ray_query_scs_layout_for(dev, !rq_compact);
       struct hk_gen1_rt_indirect_contract contract;
       if (agx_is_indirect(grid) && internal_graphics &&
           s->info.stage == MESA_SHADER_TESS_EVAL) {
@@ -3368,8 +3377,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
             grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
             local_size.x == 64 && local_size.y == 1 && local_size.z == 1 &&
-            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
-                                              &contract);
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid) && !internal_graphics &&
                  cmd->state.cs.descriptors.root.cs.trace_rays_addr == 0) {
          /* Application indirect dispatches (vkCmdDispatchIndirect, and
@@ -3378,22 +3386,25 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * workgroup, and address SCS slots by resident warp/lane: nothing
           * depends on the grid. The shared indirect grid helper launches
           * them, including its variant for sparse argument buffers. */
-         valid = valid && dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+         valid = valid && dev->gen1_rq_instances &&
+            (rq_compact ? dev->gen1_rq_compact_state != NULL
+                        : dev->gen1_rq_candidates) &&
             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
-            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev),
-                                              &contract);
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
       } else if (agx_is_indirect(grid)) {
          struct agx_precompiled_shader *setup = NULL;
          /* The shared native indirect helper already publishes a private
           * six-u32 geometry block. Admit only RT's 32x1x1 profile and the
           * validated Gen1 resident window under an explicit diagnostic. */
          valid = valid &&
-            dev->gen1_rq_instances && dev->gen1_rq_candidates &&
+            dev->gen1_rq_instances &&
+            (rq_compact ? dev->gen1_rq_compact_state != NULL
+                        : dev->gen1_rq_candidates) &&
             grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
             local_size.x == 32 && local_size.y == 1 && local_size.z == 1 &&
             cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0 &&
             cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr == 0 &&
-            hk_gen1_rt_indirect_contract_init(hk_gen1_ray_query_scs_layout(dev), &contract);
+            hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
          if (valid)
             setup = agx_get_precompiled(&dev->bg_eot, LIBAGX_TRACE_RAYS_INDIRECT_SETUP);
          valid = valid && setup && setup->info.main_size && setup->info.nr_gprs &&
@@ -5305,14 +5316,14 @@ hk_fused_compute_shader_eligible_ranges(
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES],
    size_t *range_count)
 {
-   const bool is_g18 = dev && dev->dev.chip == AGX_CHIP_G18G;
-   if (!dev || !s || !p ||
-       (!agx_chip_native_or_m5(dev->dev.chip) && !is_g18))
+   if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return false;
+   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
    struct hk_linked_shader *linked = s->only_linked;
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
-      (is_m5 || is_g18) ? (1u << 16) : AGX3_G17P_MAX_COMPUTE_SPILL_B;
+      agx_chip_hal300_path(dev->dev.chip) ? (1u << 16)
+                                          : AGX3_G17P_MAX_COMPUTE_SPILL_B;
    if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B))
       return false;
    if (memcmp(s->b.info.workgroup_size, p->exec_local, sizeof(p->exec_local)))
@@ -5528,10 +5539,9 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       64u);
    if (dev && s && p && s->only_linked && hk_fused_compute_agx2(dev))
       return ALIGN_POT(hk_fused_compute_agx2_usc_size(s->only_linked), 64u);
-   const bool is_g18 = dev && dev->dev.chip == AGX_CHIP_G18G;
-   if (!dev || !s || !p ||
-       (!agx_chip_native_or_m5(dev->dev.chip) && !is_g18))
+   if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return fallback;
+   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
 
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
@@ -7486,6 +7496,18 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          return;
       }
    }
+   cs = hk_cmd_buffer_agx3b_rq_profile_cs(
+      cmd, &cmd->current_cs.cs, cs, selected->b.info.uses_ray_traversal,
+      selected->info.agx3b_gen1_rq_compact);
+   if (!cs) {
+      cmd->state.cs.lazy_unsplit_local[0] = 0;
+      cmd->state.cs.lazy_unsplit_local[1] = 0;
+      cmd->state.cs.lazy_unsplit_local[2] = 0;
+      cmd->state.cs.lazy_coalesced_local = false;
+      cmd->state.cs.lazy_split_local = false;
+      cmd->state.cs.lazy_in_threads = false;
+      return;
+   }
    /* A single-kick trace (hk_trace_rays_single_kick()) launches whichever
     * of its kernels the GPU selects from the one stream that names them all,
     * so every kernel's resource profile must land in that stream. Take each
@@ -7572,6 +7594,12 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    } else {
       const uint64_t threads =
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
+      if (hk_cmd_buffer_device(cmd)->dev.compute_placement) {
+         const struct agx_shader_info *info = &selected->b.info;
+         cs->placement_ops = hk_placement_ops(
+            info->stats.instrs, info->device_loads, info->stats.texture_operations,
+            info->has_loops, selected->info.sibling_loop_ops);
+      }
       cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                            ? UINT64_MAX : cs->sib_threads + threads;
 
@@ -8106,8 +8134,7 @@ hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
       return false;
 
    const struct hk_uploader *up =
-      (agx_chip_is_agx3_single_die(dev->dev.chip) ||
-       dev->dev.chip == AGX_CHIP_G18G)
+      agx_chip_agx3_path(dev->dev.chip)
          ? &cmd->uploader.root
          : &cmd->uploader.main;
    const uint32_t off = align(up->offset, 8u);
@@ -8861,6 +8888,12 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          cmd->g17p_storage.writes_buffer_mem = true;
    }
    cs->uses_global_atomics |= fast->uses_global_atomics;
+   if (hk_cmd_buffer_device(cmd)->dev.compute_placement) {
+      const struct agx_shader_info *info = &fast->s->b.info;
+      cs->placement_ops = hk_placement_ops(
+         info->stats.instrs, info->device_loads, info->stats.texture_operations,
+         info->has_loops, fast->s->info.sibling_loop_ops);
+   }
    cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                         ? UINT64_MAX : cs->sib_threads + threads;
    uint64_t work = 0;

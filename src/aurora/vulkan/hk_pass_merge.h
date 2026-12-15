@@ -16,7 +16,7 @@
 static inline bool
 hk_pass_merge_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether consecutive 2x/4x MSAA render-pass instances may continue in one

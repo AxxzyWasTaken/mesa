@@ -12,7 +12,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/isa/disasm.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_pbe_agx3_core.h"
 #include "agx_pack.h"
 #include "hk_buffer.h"
@@ -155,6 +155,12 @@ test_admission_rules(void)
       VK_FORMAT_R32_SFLOAT,
       VK_FORMAT_R32_UINT,
       VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+      VK_FORMAT_R32G32B32A32_SFLOAT,
+      VK_FORMAT_R32G32B32A32_UINT,
+      VK_FORMAT_R8_SRGB,
+      VK_FORMAT_B8G8R8A8_UINT,
+      VK_FORMAT_A2R10G10B10_UINT_PACK32,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(admitted_fmts); ++i) {
       VkImageCreateInfo ci = base_storage_rt_info(admitted_fmts[i]);
@@ -225,13 +231,12 @@ test_admission_rules(void)
       hk_DestroyImage(device, img_h, NULL);
    }
 
-   /* Rejected cases: R11G11B10F, RGBA32F, storage-only (even with TRANSFER_DST),
-    * sparse, external, MSAA, 3D, feedback loop, host transfer, disjoint, small. */
+   /* Rejected cases: RGB9E5 (store class mismatch), depth, storage-only (even
+    * with TRANSFER_DST), sparse, external, MSAA, 3D, feedback loop, host
+    * transfer, disjoint, small. */
    const VkImageCreateInfo rejected[] = {
-      /* R11G11B10F excluded (NaN loss in Gen9 compression). */
-      base_storage_rt_info(VK_FORMAT_B10G11R11_UFLOAT_PACK32),
-      /* 16-byte format excluded. */
-      base_storage_rt_info(VK_FORMAT_R32G32B32A32_SFLOAT),
+      /* RGB9E5 excluded (EOT stores through R32_UINT class). */
+      base_storage_rt_info(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32),
       /* Depth format excluded. */
       base_storage_rt_info(VK_FORMAT_D32_SFLOAT),
    };

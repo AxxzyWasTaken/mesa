@@ -33,7 +33,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "hk_agx3_vdm_decode.h"
 #include "aurora/lib/agx_ioto_load_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_buffer.h"
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_pool.h"
@@ -1986,16 +1986,20 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           !last->cdm_barrier_split &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
+          !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
+          !last->rt_stack_replay && !cs->rt_stack_replay &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==
               hk_cs_has_only_host_qcopies(cs)) &&
           (!dev->host_qreset_enabled ||
            hk_cs_is_pure_ts_qreset(last) == hk_cs_is_pure_ts_qreset(cs)) &&
-          !last->timestamp.end.handle &&
+          !last->timestamp.end.handle && !last->timestamp.end.event &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&
           !(last->sync.heap_slot && cs->sync.heap_slot &&
             last->sync.heap_slot != cs->sync.heap_slot) &&
+          !(last->gen1_native_rq && cs->gen1_native_rq &&
+            last->gen1_native_rq_compact != cs->gen1_native_rq_compact) &&
           hk_m5_rt_window_holds(m5_window,
                                 last->m5_native_rq || cs->m5_native_rq,
                                 MAX2(last->m5_max_workgroup_threads,
@@ -2006,6 +2010,35 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
                                          cs->compute_attachments.count,
                                          att_limit)) &&
           !hk_sync_merge_delays(cmd, last, cs)) {
+
+         /* When `cs` (e.g. a pre-graphics indirect-VDM build stream) depends
+          * on `last` (e.g. a compute culling stream), fusing them removes the
+          * inter-stream kernel CDM barrier. Ensure an in-stream strong CDM
+          * visibility barrier separates `last` and `cs` so writes in `last`
+          * are visible to reads in `cs` across all agx3b/agx3c/agx3d chips
+          * (agx3d launches already end in an inline flags=5 strong flush). */
+         const bool dep_on_last =
+            cs->sync.dep[HK_SYNC_CDM].cut == last ||
+            cs->sync.dep_ta[HK_SYNC_CDM].cut == last;
+         if (!g18 && dep_on_last && last->stats.cmds > 0 &&
+             cs->stats.cmds > 0) {
+            const bool alias_scope = hk_cmd_alias_scope(cmd);
+            if (hk_cdm_visibility_flush_needed(dev, last, alias_scope)) {
+               const size_t barrier_len =
+                  agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2
+                     ? AGX_CDM_BARRIER_LENGTH
+                     : AGX3_CDM_BARRIER_SIZE;
+               if ((size_t)((uint8_t *)last->end - (uint8_t *)last->current) <=
+                   AGX_CDM_BARRIER_LENGTH)
+                  hk_ensure_cs_has_space(cmd, last, barrier_len);
+               if (!vk_command_buffer_has_error(&cmd->vk)) {
+                  hk_cdm_visibility_flush(dev, last, alias_scope);
+                  if (!alias_scope)
+                     hk_cdm_note_alias_site(cmd, last);
+               }
+            }
+         }
 
          hk_sync_merge(cmd, last, cs);
          if (!hk_cs_merge_cdm(last, cs))
@@ -3104,7 +3137,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
    }
    const bool pure_ssbo_weak =
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
+      agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
@@ -8719,7 +8752,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    s = hk_linked_shader_source(s, linked);
    if (s->info.agx3_combined_sampler_valid)
       return 0;
-   if (!agx_chip_native_agx3(dev->dev.chip) ||
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
        !hk_root_blend_const_only_dirty(desc))
@@ -10017,7 +10050,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
-      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+      if (agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
           (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
            AGX_VDM_BARRIER_CORE_USC_INVAL))
          cs->agx3_vdm_barrier_ptr = (uint32_t *)map;
@@ -10386,8 +10419,7 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) || cmd->in_meta ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        render->view_mask || render->layer_count != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -10579,8 +10611,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* An empty final stream of a pass with earlier draws is not an empty
     * render. Replacing it with the load-op clears would erase those draws. */
    const bool continuation = cmd->sync.pass_vdm != cs;
-   if (continuation && !agx_chip_native_or_m5(dev->dev.chip) &&
-       dev->dev.chip != AGX_CHIP_G18G)
+   if (continuation && !agx_chip_agx3_path(dev->dev.chip))
       return false;
 
    /* Two reasons to keep the graphics representation on AGX3 rather than
@@ -10624,8 +10655,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Native AGX3 / HAL300: a multisample clear-only pass stays a render. As
     * compute it is a separate job that every later render's vertex half must
     * wait for; as a render that writes only its attachments it is not. */
-   const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
-                             agx_chip_native_or_m5(dev->dev.chip)) &&
+   const bool m5_ms_clear = agx_chip_agx3_path(dev->dev.chip) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
    const bool continued_empty =
       cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
@@ -10813,8 +10843,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
       allow_subresource ? (aspects != 0 && (aspects & ~valid_aspects) == 0)
                         : (aspects == valid_aspects);
 
-   return (agx_chip_native_or_m5(dev->dev.chip) ||
-           dev->dev.chip == AGX_CHIP_G18G) && !cmd->in_meta &&
+   return agx_chip_agx3_path(dev->dev.chip) && !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&

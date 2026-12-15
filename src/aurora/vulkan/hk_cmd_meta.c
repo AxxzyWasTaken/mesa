@@ -5172,7 +5172,7 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 static bool
 hk_pbe_queued_buffer_copy(const struct hk_device *dev)
 {
-   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+   return agx_chip_pbe_queued_buffer_copy(dev->dev.chip) &&
           agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
 }
 
@@ -8435,10 +8435,10 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Keep compressed M5 B10G11R11 uploads bit-exact (including non-canonical
+   /* Keep compressed Gen9/Gen10 (AGX3B/AGX3C) B10G11R11 uploads bit-exact (including non-canonical
     * NaN payloads) by resetting/decompressing touched metadata tiles and
     * writing raw 32-bit words directly into the GPU-tiled body. */
-   if (agx_chip_hal300_path(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        hk_m5_copy_compressed_r11_buffer_to_image(
           cmd, src_buffer, dst_image, pCopyBufferToImageInfo))
       return;
@@ -8697,7 +8697,7 @@ hk_xfer_copyimagetobuffer2(VkCommandBuffer commandBuffer,
       if (!hk_g17p_copy_compressed_image_to_buffer(
              cmd, src_image, pCopyImageToBufferInfo))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   } else if (agx_chip_hal300_path(dev->dev.chip) &&
+   } else if (agx_chip_agx3_path(dev->dev.chip) &&
               hk_m5_copy_compressed_r11_image_to_buffer(
                  cmd, src_image, pCopyImageToBufferInfo)) {
       /* Handled read-only and bit-exact via hybrid metadata/raw-body copy. */
@@ -8812,7 +8812,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_g17_m5(dev->dev.chip) ||
+      agx_chip_hal300_path(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
@@ -9540,7 +9540,7 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
    if (hk_agx3_copy_identical_image(cmd, src_image, dst_image, pCopyImageInfo))
       return;
 
-   if (agx_chip_hal300_path(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        (hk_m5_copy_compressed_r11_image(cmd, src_image, dst_image,
                                         pCopyImageInfo) ||
         hk_m5_copy_compressed_r11_image_staged(cmd, src_image, dst_image,

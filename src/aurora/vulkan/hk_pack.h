@@ -14,6 +14,21 @@
 #include "hk_pack_loop_bound.h"
 #include "hk_sync.h"
 
+/* Placement only. Add a unit for each load or sample in the binary.
+ * For loops, static size alone can drastically underestimate work.
+ * Leave unknown trip counts to the scheduler. */
+static inline uint16_t
+hk_placement_ops(uint32_t instrs, uint32_t loads, uint32_t samples, bool loops,
+                 uint16_t loop_ops)
+{
+   if (loops && !loop_ops)
+      return 0;
+
+   uint64_t ops = loops && loop_ops > instrs ? loop_ops : instrs;
+   ops += (uint64_t)loads + samples;
+   return ops > UINT16_MAX ? UINT16_MAX : ops;
+}
+
 struct agx_bo;
 
 struct hk_cmd_buffer;

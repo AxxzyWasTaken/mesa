@@ -515,6 +515,12 @@ struct hk_sync_stream {
     * and image-only (HK_SYNC_GFX_IMG) dependencies stay on the render itself
     * unless non-robust-index pre-graphics work later enters this stream. */
    bool robust_index_pre_gfx;
+   /* Pure GPU indirect-VDM build pre-graphics stream: reads only draw-indirect
+    * and count buffers and writes driver-owned VDM / Ioto memory, never
+    * attachments or images. Fragment-only (HK_SYNC_GFX_FRAG) and image-only
+    * (HK_SYNC_GFX_IMG) dependencies stay on the render itself unless other
+    * pre-graphics work later enters this stream. */
+   bool indirect_vdm_pre_gfx;
    /* Pre-graphics CDM stream created while no active pre-rasterization stage
     * reads images or writes external memory and the tilebuffer does not spill:
     * HK_SYNC_GFX_IMG is omitted from its carried requirements unless upgraded
@@ -578,7 +584,7 @@ hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
    uint16_t carry = hk_sync_full_kinds(kind);
    if (stream->depth_only_pre_gfx)
       carry &= ~HK_SYNC_GFX_FRAG;
-   if (stream->robust_index_pre_gfx)
+   if (stream->robust_index_pre_gfx || stream->indirect_vdm_pre_gfx)
       carry &= ~(HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
    if (stream->pre_gfx_no_img_sync)
       carry &= ~HK_SYNC_GFX_IMG;

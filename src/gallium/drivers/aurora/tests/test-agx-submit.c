@@ -248,6 +248,7 @@ struct coalesced_record {
    uint16_t render_vdm_barriers[32];
    uint16_t render_cdm_barriers[32];
    uint64_t render_flags[32];
+   uint64_t render_zls_ctrl[32];
    uint16_t ta_vdm[32], ta_cdm[32];
    uint64_t anchor;
    uint16_t compute_vdm_barriers[32];
@@ -373,6 +374,7 @@ inspect_coalesced_submit(struct agx_device *dev, struct drm_asahi_submit *submit
             rec->render_cdm_barriers[rec->renders] = h->cdm_barrier;
             const unsigned i = rec->renders;
             rec->render_flags[i] = rc->flags;
+            rec->render_zls_ctrl[i] = rc->zls_ctrl;
             rec->ta_vdm[i] = h->vdm_barrier;
             rec->ta_cdm[i] = h->cdm_barrier;
             if (rc->flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
@@ -3171,6 +3173,173 @@ run_clear_absorption_checks(struct pipe_screen *screen)
    }
 }
 
+static void
+run_zls_depth_only_checks(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   int (*saved_submit)(struct agx_device *, struct drm_asahi_submit *,
+                       struct agx_submit_virt *) = dev->ops.submit;
+   dev->ops.submit = inspect_coalesced_submit;
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+
+   const uint64_t saved_features = dev->params.features;
+   const char *opt = getenv("AURORA_ENABLE_ZLS_DEPTH_ONLY");
+   const bool opt_enabled = !(opt && !strcmp(opt, "0"));
+   const bool chip_eligible = agx_chip_zls_depth_only(dev->chip);
+   const bool env_allows = agx_chip_g17_m5(dev->chip) || opt_enabled;
+
+   struct pipe_resource z32_templ = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_Z32_FLOAT,
+      .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *z32 = screen->resource_create(screen, &z32_templ);
+   CHECK(z32);
+
+   struct pipe_resource z16_templ = z32_templ;
+   z16_templ.format = PIPE_FORMAT_Z16_UNORM;
+   struct pipe_resource *z16 = screen->resource_create(screen, &z16_templ);
+   CHECK(z16);
+
+   struct pipe_resource zs_templ = z32_templ;
+   zs_templ.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   struct pipe_resource *zs = screen->resource_create(screen, &zs_templ);
+   CHECK(zs);
+
+   struct pipe_resource ms_templ = z32_templ;
+   ms_templ.nr_samples = ms_templ.nr_storage_samples = 4;
+   struct pipe_resource *z32_ms = screen->resource_create(screen, &ms_templ);
+   CHECK(z32_ms);
+
+   struct pipe_resource col_templ = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *col = screen->resource_create(screen, &col_templ);
+   CHECK(col);
+
+   const union pipe_color_union clear_col = {.f = {0.25f, 0.5f, 0.75f, 1.0f}};
+
+   /* 1. Single-sample depth-only (Z32F and Z16) with feature bit set. */
+   dev->params.features = saved_features | DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+   struct pipe_resource *depths[2] = {z32, z16};
+   for (unsigned i = 0; i < 2; ++i) {
+      struct pipe_framebuffer_state fb = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
+         .zsbuf = {.texture = depths[i], .format = depths[i]->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      coalesced_calls = 0;
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &clear_col, 0.5, 0);
+      ctx->batch->draws = 1;
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) ==
+            (chip_eligible && env_allows));
+   }
+
+   /* 2. Negative: missing DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY clears bit 0 on gated AGX3B. */
+   dev->params.features = saved_features & ~DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+   {
+      struct pipe_framebuffer_state fb = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
+         .zsbuf = {.texture = z32, .format = z32->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      coalesced_calls = 0;
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &clear_col, 0.5, 0);
+      ctx->batch->draws = 1;
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      const bool expect_without_feat =
+         chip_eligible && env_allows &&
+         agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC;
+      CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == expect_without_feat);
+   }
+
+   dev->params.features = saved_features | DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+
+   /* 3. Negative: colour attachment present -> bit 0 clear. */
+   {
+      struct pipe_framebuffer_state fb = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 1,
+         .cbufs[0] = {.texture = col, .format = col->format},
+         .zsbuf = {.texture = z32, .format = z32->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      coalesced_calls = 0;
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0x1, 0, NULL,
+                  &clear_col, 0.5, 0);
+      ctx->batch->draws = 1;
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(!(coalesced_log[0].render_zls_ctrl[0] & 1ull));
+   }
+
+   /* 4. Negative: stencil attachment present -> bit 0 clear. */
+   {
+      struct pipe_framebuffer_state fb = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
+         .zsbuf = {.texture = zs, .format = zs->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      coalesced_calls = 0;
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL, 0, 0, NULL,
+                  &clear_col, 0.5, 0);
+      ctx->batch->draws = 1;
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(!(coalesced_log[0].render_zls_ctrl[0] & 1ull));
+   }
+
+   /* 5. Negative: multisampled (4x) depth-only pass -> bit 0 clear. */
+   {
+      struct pipe_framebuffer_state fb = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
+         .samples = 4,
+         .zsbuf = {.texture = z32_ms, .format = z32_ms->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      coalesced_calls = 0;
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &clear_col, 0.5, 0);
+      ctx->batch->draws = 1;
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(!(coalesced_log[0].render_zls_ctrl[0] & 1ull));
+   }
+
+   /* 6. Negative: shader memory writes in batch -> bit 0 clear. */
+   {
+      struct pipe_framebuffer_state fb = {
+         .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
+         .zsbuf = {.texture = z32, .format = z32->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      coalesced_calls = 0;
+      pctx->clear(pctx, PIPE_CLEAR_DEPTH, 0, 0, NULL, &clear_col, 0.5, 0);
+      ctx->batch->draws = 1;
+      ctx->batch->m5_shader_writes = true;
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(!(coalesced_log[0].render_zls_ctrl[0] & 1ull));
+   }
+
+   struct pipe_framebuffer_state none = {0};
+   pctx->set_framebuffer_state(pctx, &none);
+   dev->params.features = saved_features;
+   dev->ops.submit = saved_submit;
+   agx_sync_all(ctx, "zls depth only");
+   pipe_resource_reference(&z32, NULL);
+   pipe_resource_reference(&z16, NULL);
+   pipe_resource_reference(&zs, NULL);
+   pipe_resource_reference(&z32_ms, NULL);
+   pipe_resource_reference(&col, NULL);
+   pctx->destroy(pctx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3205,6 +3374,10 @@ main(int argc, char **argv)
    }
    if (argc == 2 && !strcmp(argv[1], "g18-compute-resources")) {
       run_g18_compute_resources(screen);
+      goto done;
+   }
+   if (argc == 2 && !strcmp(argv[1], "zls-depth-only")) {
+      run_zls_depth_only_checks(screen);
       goto done;
    }
 
@@ -3248,6 +3421,7 @@ main(int argc, char **argv)
       run_post_barrier_single_draw_check(screen);
       run_stage_prefix_checks(screen);
    }
+   run_zls_depth_only_checks(screen);
 done:
    screen->destroy(screen);
    driDestroyOptionInfo(&info);

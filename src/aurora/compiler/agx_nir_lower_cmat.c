@@ -1636,6 +1636,29 @@ reduce_2x2_layouts_match(nir_cmat_call_instr *call)
    return left == 1;
 }
 
+/* The butterfly adds the same pairs in opposite operand orders on
+ * different lanes. Regrouping FP16 additions when combining the pieces
+ * can then round the same sum differently on each lane. Preserve
+ * the tree for whole-matrix sums, which must replicate a single scalar.
+ * Other calls may share the combine function, so specialize a copy.
+ */
+static nir_function *
+ordered_sum(nir_shader *nir, nir_function *callee)
+{
+   nir_function *fn = nir_function_clone(nir, callee);
+   nir_function_set_impl(fn, nir_function_impl_clone(nir, callee->impl));
+   nir_foreach_block(block, fn->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_fadd && alu->def.bit_size == 16)
+            alu->fp_math_ctrl |= nir_fp_no_reassoc | nir_fp_no_transform;
+      }
+   }
+   return fn;
+}
+
 /* Lower coopMatPerElementNV and coopMatReduceNV (and the partial reductions
  * of split matrices) to calls of their functions on the elements, and inline
  * those. This runs before anything else lowers the
@@ -1650,6 +1673,7 @@ agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
    tiled16 = use_tiled16;
    bool progress = false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_function *original = NULL, *ordered = NULL;
    nir_builder b = nir_builder_create(impl);
    nir_foreach_block_safe(block, impl) {
       nir_foreach_instr_safe(instr, block) {
@@ -1662,11 +1686,28 @@ agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
          } else if (call->op == nir_cmat_call_op_per_element_op &&
                     per_element_layouts_match(call)) {
             lower_per_element(&b, call);
-         } else if (call->op == nir_cmat_call_op_reduce && reduce_layouts_match(call)) {
-            lower_reduce(&b, call);
-         } else if (call->op == nir_cmat_call_op_reduce_finish &&
-                    reduce_finish_layouts_match(call)) {
-            lower_reduce_finish(&b, call);
+         } else if (call->op == nir_cmat_call_op_reduce ||
+                    call->op == nir_cmat_call_op_reduce_finish) {
+            bool finish = call->op == nir_cmat_call_op_reduce_finish;
+            if (!(finish ? reduce_finish_layouts_match(call) : reduce_layouts_match(call)))
+               continue;
+
+            const struct glsl_type *type = nir_src_as_deref(call->params[1])->type;
+            const nir_cmat_reduce all = NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN;
+            if (nir_cmat_call_reduce_flags(call) == all &&
+                glsl_get_cmat_description(type)->element_type == GLSL_TYPE_FLOAT16) {
+               /* Reuse the specialized function across pieces of a split. */
+               if (original != call->callee) {
+                  original = call->callee;
+                  ordered = ordered_sum(nir, original);
+               }
+               call->callee = ordered;
+            }
+
+            if (finish)
+               lower_reduce_finish(&b, call);
+            else
+               lower_reduce(&b, call);
          } else if (call->op == nir_cmat_call_op_reduce_2x2 &&
                     reduce_2x2_layouts_match(call)) {
             lower_reduce_2x2(&b, call);

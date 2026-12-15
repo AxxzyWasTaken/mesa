@@ -15,7 +15,7 @@
 #include "hk_m5_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_vdm_barrier_core.h"
 _Static_assert(sizeof(struct drm_asahi_cmd_render) == 320, "legacy render");
 _Static_assert(sizeof(struct drm_asahi_cmd_compute) == 128,
@@ -4311,13 +4311,13 @@ test_usc_inval_elision(void)
       .pMemoryBarriers = &frag_mb,
    };
 
-   /* 1. G16G, G17P, G17G, G17S, and G17C with load_hazard_frag: ordered
+   /* 1. All single-die AGX3B/AGX3C chips with load_hazard_frag: ordered
     * consecutive clean renders elide render-start USC invalidate once the
     * anchor covers the same prior waits. */
    {
       const enum agx_chip enabled[] = {
-         AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
-         AGX_CHIP_G17C};
+         AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
       for (unsigned i = 0; i < ARRAY_SIZE(enabled); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(enabled[i]);
          uint32_t b1 = 0, b2 = 0, b3 = 0;
@@ -4340,10 +4340,10 @@ test_usc_inval_elision(void)
       }
    }
 
-   /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and M5 !load_hazard_frag
+   /* 2. Chips without agx_chip_vdm_usc_inval_elide() and M5 !load_hazard_frag
     * never elide. */
    {
-      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G15S};
+      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G18G};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(blocked[i]);
          uint32_t b1 = 0, b2 = 0;
@@ -5097,6 +5097,43 @@ test_usc_inval_elision(void)
       hk_sync_vertex_images_bloom(cmd, r2, 1u);
       T("G16G vtx_images restores USC inval",
         b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+
+   /* 20. G15G/G15S/G15C with load_hazard_frag == false and
+    * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: positive elision when V2 is
+    * advertised, negative refusal when V2 is absent. */
+   {
+      const enum agx_chip g15_chips[] = {
+         AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C};
+      for (unsigned i = 0; i < ARRAY_SIZE(g15_chips); ++i) {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(g15_chips[i], true);
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         dev->load_hazard_frag = false;
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+         uint32_t b1 = 0, b2 = 0;
+
+         hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+         struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+         hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+         struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+
+         T("G15 !load_hazard_frag anchor r1 keeps USC inval",
+           b1 == word_inval && !r1->sync.usc_inval_elided &&
+           cmd->sync.usc_inval_vdm == r1);
+         T("G15 !load_hazard_frag ordered r2 elides USC inval",
+           b2 == word_plain && r2->sync.usc_inval_elided &&
+           cmd->sync.has_usc_inval_elided);
+
+         struct hk_cmd_buffer *cmd_nov2 = timestamp_cmd(g15_chips[i], true);
+         hk_cmd_buffer_device(cmd_nov2)->load_hazard_frag = false;
+         uint32_t nb1 = 0, nb2 = 0;
+         add_vdm_with_barrier(cmd_nov2, &nb1);
+         hk_sync_pipeline_barrier_info(cmd_nov2, &frag_dep, true);
+         struct hk_cs *nr2 = add_vdm_with_barrier(cmd_nov2, &nb2);
+         T("G15 missing RENDER_STAGE_PREFIXES_V2 never elides USC inval",
+           nb1 == word_inval && nb2 == word_inval &&
+           !nr2->sync.usc_inval_elided);
+      }
    }
 }
 
@@ -9374,6 +9411,93 @@ main(void)
          (HK_SYNC_GFX | HK_SYNC_XFER)) == 0 &&
         (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &
          (HK_SYNC_GFX | HK_SYNC_XFER)) == 0);
+
+      /* AGX2 serialized stage_overlap with per-slot geometry heap ring:
+       * heap resets are never deferred on serialized queues, same-slot reuse
+       * raises both fragment and TA barriers (within and across submits), and
+       * distinct slots do not falsely serialize TA. */
+      struct hk_queue *shq = new_queue(false);
+      shq->sync.serialize = true;
+      shq->sync.stage_overlap = true;
+
+      struct hk_cmd_buffer *hc = new_cmd();
+      hk_sync_begin_rendering(hc, false);
+      struct hk_cs *hr0 = test_alloc(sizeof(*hr0));
+      hr0->type = HK_CS_VDM;
+      list_addtail(&hr0->node, &hc->control_streams);
+      hk_sync_stream_created(hc, hr0, &hc->current_cs.gfx, false);
+      hc->current_cs.gfx = hr0;
+      hk_sync_heap_slot_used(hc, 0);
+      hc->sync.heap_reset_recording = true;
+      struct hk_cs *rst0 = test_alloc(sizeof(*rst0));
+      rst0->type = HK_CS_CDM;
+      list_addtail(&rst0->node, &hc->control_streams);
+      hk_sync_stream_created(hc, rst0, &hc->current_cs.post_gfx, true);
+      hc->sync.heap_reset_recording = false;
+      rst0->stats.cmds = 1;
+      hk_sync_end_rendering(hc, false);
+      hc->current_cs.gfx = NULL;
+      hc->current_cs.post_gfx = NULL;
+      hk_sync_barrier(hc, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+      /* Second pass uses slot 1 (disjoint from slot 0). */
+      hk_sync_begin_rendering(hc, false);
+      struct hk_cs *hr1 = test_alloc(sizeof(*hr1));
+      hr1->type = HK_CS_VDM;
+      list_addtail(&hr1->node, &hc->control_streams);
+      hk_sync_stream_created(hc, hr1, &hc->current_cs.gfx, false);
+      hc->current_cs.gfx = hr1;
+      hk_sync_heap_slot_used(hc, 1);
+      hc->sync.heap_reset_recording = true;
+      struct hk_cs *rst1 = test_alloc(sizeof(*rst1));
+      rst1->type = HK_CS_CDM;
+      list_addtail(&rst1->node, &hc->control_streams);
+      hk_sync_stream_created(hc, rst1, &hc->current_cs.post_gfx, true);
+      hc->sync.heap_reset_recording = false;
+      rst1->stats.cmds = 1;
+      hk_sync_end_rendering(hc, false);
+      hc->current_cs.gfx = NULL;
+      hc->current_cs.post_gfx = NULL;
+      hk_sync_barrier(hc, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+      /* Third pass reuses slot 0 in the same submit -> must block TA on rst0. */
+      hk_sync_begin_rendering(hc, false);
+      struct hk_cs *hr2 = test_alloc(sizeof(*hr2));
+      hr2->type = HK_CS_VDM;
+      list_addtail(&hr2->node, &hc->control_streams);
+      hk_sync_stream_created(hc, hr2, &hc->current_cs.gfx, false);
+      hc->current_cs.gfx = hr2;
+      hk_sync_heap_slot_used(hc, 0);
+      hk_sync_end_rendering(hc, false);
+      hc->current_cs.gfx = NULL;
+
+      T("agx2 serialized heap reset is never deferred",
+        !hk_sync_cs_is_deferrable_heap_reset(shq, rst0));
+      T("agx2 stage_overlap heap ring submit 1 resolves",
+        hk_sync_resolve_submit(shq, &hc, 1, false, false, 0, NULL));
+      T("agx2 stage_overlap disjoint slot 1 keeps TA clear of slot 0",
+        hr1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        hr1->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+      T("agx2 stage_overlap same-submit slot 0 reuse blocks TA on slot 0 reset",
+        hr2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        hr2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+
+      /* Next submit reusing slot 1 must block TA on prior submit via heap_slot_ever. */
+      struct hk_cmd_buffer *hc2 = new_cmd();
+      hk_sync_begin_rendering(hc2, false);
+      struct hk_cs *hr3 = test_alloc(sizeof(*hr3));
+      hr3->type = HK_CS_VDM;
+      list_addtail(&hr3->node, &hc2->control_streams);
+      hk_sync_stream_created(hc2, hr3, &hc2->current_cs.gfx, false);
+      hc2->current_cs.gfx = hr3;
+      hk_sync_heap_slot_used(hc2, 1);
+      hk_sync_end_rendering(hc2, false);
+      hc2->current_cs.gfx = NULL;
+      T("agx2 stage_overlap heap ring submit 2 resolves",
+        hk_sync_resolve_submit(shq, &hc2, 1, false, false, 0, NULL));
+      T("agx2 stage_overlap cross-submit slot 1 reuse blocks TA via heap_slot_ever",
+        hr3->sync.resolved.barrier_ta[HK_SYNC_VDM] == 0 &&
+        hr3->sync.resolved.barrier_ta[HK_SYNC_CDM] == 0);
    }
    {
       /* Per-slot sync_undo rollback restores hk_sync_queue byte-for-byte

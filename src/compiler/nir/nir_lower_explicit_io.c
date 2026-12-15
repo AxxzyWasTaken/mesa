@@ -1571,7 +1571,13 @@ nir_lower_explicit_io_instr(nir_builder *b,
    switch (intrin->intrinsic) {
    case nir_intrinsic_load_deref: {
       nir_def *value;
-      if (scalarize) {
+      /* A storage load whose bounds the driver checks per access stays
+       * whole, unless the access itself asks for per-component checks. */
+      const bool whole_ssbo_load =
+         vec_stride <= scalar_size && deref->modes == nir_var_mem_ssbo &&
+         b->shader->options->bounded_ssbo_loads_whole_access &&
+         !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT);
+      if (scalarize && !whole_ssbo_load) {
          nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {
             NULL,
          };

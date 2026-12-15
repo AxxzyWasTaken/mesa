@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #pragma once
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "nir.h"
 #include "util/macros.h"
 
@@ -59,11 +59,11 @@ bool hk_split_workgroup_size_ex(const uint16_t api_local[3],
 
 /* Chips that reshape pure-global direct compute workgroups (coalescing small
  * workgroups up to 256/512 threads and splitting large workgroups on narrow
- * grids): single-die native AGX3/M5 plus single-die G18G. */
+ * grids): all AGX3 path chips. */
 static inline bool
 hk_chip_coalesces_workgroups(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_agx3_path(chip);
 }
 
 static inline bool

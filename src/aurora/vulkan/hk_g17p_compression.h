@@ -4,7 +4,6 @@
  */
 #pragma once
 #include "aurora/lib/agx_chip.h"
-#include "aurora/lib/agx_chip_caps.h"
 #include "hk_g17p_meta_copy_core.h"
 #include "drm-uapi/asahi_drm.h"
 #include "vulkan/vulkan_core.h"
@@ -34,12 +33,21 @@
  *    the render pass via libagx_agx3_decompress /
  *    libagx_reset_compression_metadata (with emrt_texture packed uncompressed
  *    on Gen9).
- *  - Not R11G11B10F: attachments store through the format's own class
- *    (hk_eot_pbe_format()), and a compressed tile of that class reads a NaN
- *    field back as zero, however it was written. Rendering NaN into an
- *    R11G11B10F attachment has to keep it, so they stay plain.
- *  - Depth: D16_UNORM, D32_SFLOAT and both planes of D32_SFLOAT_S8_UINT,
- *    one level, one sample (single-layer or arrays), plus the depth plane at
+ *  - R11G11B10F (VK_FORMAT_B10G11R11_UFLOAT_PACK32): single-sample 2D
+ *    (single-layer, arrays, cubemaps, any mip count) including lazy-decompressed
+ *    COLOR_ATTACHMENT | STORAGE targets. End-of-tile stores go through its own
+ *    PBE class (hk_eot_pbe_format()), in-place decompression decodes through
+ *    LIBAGX_AGX3_DECOMPRESS_R11G11B10, and transfers use the bit-exact Gen9/Gen10 R11
+ *    hybrid raw-subtile / NaN-preserving copy paths in hk_cmd_meta.c. 3D and
+ *    MSAA stay plain to keep bit-exact copy semantics.
+ *  - 16-byte colour (R32G32B32A32_{UINT,SINT,SFLOAT}): single-sample 2D
+ *    (single-layer, arrays, cubemaps), single-level 3D volumes (supported by
+ *    hk_g17p_decompress_image_level_supported()), and single-sample 2D/array/
+ *    cube lazy-decompressed COLOR_ATTACHMENT | STORAGE targets. Multisampled
+ *    16-byte targets stay plain (exceeding AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE).
+ *  - Depth/stencil: D16_UNORM, D32_SFLOAT, both planes of D32_SFLOAT_S8_UINT
+ *    and D16_UNORM_S8_UINT, and standalone S8_UINT, one level, one sample
+ *    (single-layer or arrays, cube-compatible), plus the depth plane at
  *    2x and 4x (one level, plane 0 only, single-layer or arrays). Multisampled
  *    depth goes through ZLS rather than the colour tilebuffer's background
  *    reload program, so it is unaffected by
@@ -88,11 +96,13 @@ hk_g17p_compression_color_format(VkFormat format)
    case VK_FORMAT_R8_SNORM:
    case VK_FORMAT_R8_UINT:
    case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R8_SRGB:
    /* 2 bytes */
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
    case VK_FORMAT_R8G8_UINT:
    case VK_FORMAT_R8G8_SINT:
+   case VK_FORMAT_R8G8_SRGB:
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
@@ -107,6 +117,9 @@ hk_g17p_compression_color_format(VkFormat format)
    case VK_FORMAT_R8G8B8A8_SINT:
    case VK_FORMAT_R8G8B8A8_SRGB:
    case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SNORM:
+   case VK_FORMAT_B8G8R8A8_UINT:
+   case VK_FORMAT_B8G8R8A8_SINT:
    case VK_FORMAT_B8G8R8A8_SRGB:
    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
    case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
@@ -116,9 +129,9 @@ hk_g17p_compression_color_format(VkFormat format)
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-   /* Not B10G11R11_UFLOAT: G17P packs it into one tile word, and its
-    * end-of-tile programs store that word through the format's own class
-    * (hk_eot_pbe_format()), which loses NaN when compressed. */
+   case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+   /* B10G11R11_UFLOAT_PACK32 is admitted separately in AGX3B and AGX3C private
+    * policies (no DRM fourcc for shared modifiers, single-sample non-3D only). */
    case VK_FORMAT_R16G16_UNORM:
    case VK_FORMAT_R16G16_SNORM:
    case VK_FORMAT_R16G16_UINT:
@@ -166,6 +179,28 @@ hk_g17p_compression_depth_format(VkFormat format)
           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
+/* Depth/stencil formats admitted on AGX3B / Gen9 (G15G/S/C, G16G, G17P).
+ * Covers all single-plane and split ZLS formats: D16_UNORM, D32_SFLOAT,
+ * D32_SFLOAT_S8_UINT, D16_UNORM_S8_UINT, and standalone S8_UINT. Kept separate
+ * from hk_g17p_compression_depth_format() so AGX3C / Gen10 policies stay
+ * unchanged. */
+static inline bool
+hk_agx3b_compression_depth_stencil_format(VkFormat format)
+{
+   return hk_g17p_compression_depth_format(format) ||
+          format == VK_FORMAT_D16_UNORM_S8_UINT ||
+          format == VK_FORMAT_S8_UINT;
+}
+
+/* Depth plane formats eligible for 2x/4x MSAA ZLS compression on AGX3B / Gen9.
+ * Stencil (standalone S8_UINT or plane 1 of split D/S) stays plain at 2x/4x. */
+static inline bool
+hk_agx3b_compression_depth_msaa_format(VkFormat format)
+{
+   return hk_g17p_compression_depth_format(format) ||
+          format == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+
 /* Whether every Vulkan-supported image-view format in `format`'s Vulkan
  * compatibility class shares the exact same AIL compression channel layout.
  * Under VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT without a VkImageFormatListCreateInfo:
@@ -191,6 +226,7 @@ hk_format_mutable_class_always_compatible(VkFormat format)
    case VK_FORMAT_D16_UNORM:
    case VK_FORMAT_D32_SFLOAT:
    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+   case VK_FORMAT_D16_UNORM_S8_UINT:
    case VK_FORMAT_S8_UINT:
       return true;
    default:
@@ -210,30 +246,32 @@ static inline bool
 hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
                                unsigned plane, const VkImageCreateInfo *info)
 {
+   const bool split_ds =
+      info && (info->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+               info->format == VK_FORMAT_D16_UNORM_S8_UINT);
    if (!agx_chip_native_agx3(chip) || !info ||
-       (plane != 0 && !(plane == 1 &&
-                        info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
+       (plane != 0 && !(plane == 1 && split_ds)))
       return false;
 
-   /* Keep depth/stencil off the extended colour shapes: their mip chains and
-    * standalone S8 reach colour-alias transfer paths that refuse them, which
-    * makes legal commands fail at EndCommandBuffer. Single-level depth arrays
-    * are admitted below.
+   /* Keep depth/stencil mip chains plain (ZLS control enables compression per
+    * layout rather than per mip level). Single-level depth/stencil 2D, arrays,
+    * and cubemaps are admitted below, including D16_UNORM_S8_UINT and
+    * standalone S8_UINT.
     *
-    * All admitted native AGX3B / Gen9 parts (G15G, G15S, G15C, G16G, G17P)
-    * share the Gen9 PBE, ZLS, texture, and AIL compression metadata encodings
-    * for layered, cube, and 3D colour, 16-byte single-sample 2D/array/cube
-    * colour, 1-8B 2x/4x MSAA colour, and single-level 1x/2x/4x depth
-    * (single-layer and arrays). Any spilled compressed colour target is
-    * decompressed in-place before the render pass by libagx_agx3_decompress /
-    * libagx_reset_compression_metadata. */
+    * All admitted AGX3B / Gen9 parts (G15G, G15S, G15C, G16G, G17P) share the
+    * Gen9 PBE, ZLS, texture, and AIL compression metadata encodings for
+    * layered, cube, and 3D colour (1-8B and 16B single-level), single-sample
+    * 2D/array/cube B10G11R11_UFLOAT_PACK32, 1-8B 2x/4x MSAA colour, and
+    * single-level 1x depth/stencil + 2x/4x depth (single-layer and arrays).
+    * Any spilled compressed colour target is decompressed in-place before the
+    * render pass by libagx_agx3_decompress / libagx_reset_compression_metadata. */
    (void)chip_id;
+   const bool r11g11b10 = info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
-   /* Not B10G11R11_UFLOAT: a compressed tile of its class reads NaN back as
-    * zero, and a render or copy into the attachment must keep NaN. */
-   const bool color_1_8b = hk_g17p_compression_color_format(info->format);
+   const bool color_1_8b =
+      hk_g17p_compression_color_format(info->format) || r11g11b10;
    const bool color = color_1_8b || color_16b;
-   const bool depth = hk_g17p_compression_depth_format(info->format);
+   const bool depth = hk_agx3b_compression_depth_stencil_format(info->format);
 
    /* Shared images keep their plain layout contract. Read each header field
     * by copy: the chain's structures have other types, and Mesa builds with
@@ -259,10 +297,11 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
 
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT;
+      VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    if ((color || depth) && info->imageType == VK_IMAGE_TYPE_2D)
       allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-   if (color_1_8b && info->imageType == VK_IMAGE_TYPE_3D)
+   if (color && !r11g11b10 && info->imageType == VK_IMAGE_TYPE_3D)
       allowed_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
                        VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
    /* Zink marks every depth attachment sample-location compatible, including
@@ -310,7 +349,8 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
          plane == 0 &&
          (info->samples == VK_SAMPLE_COUNT_2_BIT ||
           info->samples == VK_SAMPLE_COUNT_4_BIT) &&
-         depth && !(info->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+         hk_agx3b_compression_depth_msaa_format(info->format) &&
+         !(info->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
       /* Single-level depth arrays across native HAL200 (single-sample both
        * planes, including cube-compatible single-sample depth arrays, and
        * 2x/4x MSAA plane 0). Every access to one layer addresses its metadata
@@ -335,11 +375,14 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
       return depth && info->mipLevels == 1;
    }
 
-   /* 16-byte texels stay on single-sample 2D shapes (single-layer, arrays,
-    * and cubemaps): 3D targets cannot use libagx_agx3_decompress on 8-MRT
-    * spill, and multisampled 16-byte targets exceed the uncovered-tile MSAA
-    * reload bound (AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE). */
-   if (color_16b && (three_d || multisampled))
+   /* Multisampled 16-byte targets exceed the AGX3B uncovered-tile MSAA reload
+    * bound (AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE). Single-level 3D
+    * 16-byte targets decompress per-slice via hk_g17p_decompress_image_level_supported().
+    * B10G11R11 stays on single-sample 2D/array/cube shapes so every transfer
+    * goes through the bit-exact Gen9/Gen10 R11 copy path. */
+   if (color_16b && multisampled)
+      return false;
+   if (r11g11b10 && (three_d || multisampled))
       return false;
 
    if ((info->imageType != VK_IMAGE_TYPE_2D && !three_d) ||
@@ -462,16 +505,20 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
-   if (!hk_g17p_compression_color_format(info->format))
+   if (!hk_g17p_compression_color_format(info->format) &&
+       !hk_g17p_compression_color_format_16b(info->format) &&
+       info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
    /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
     * can be overwritten via an uncompressed storage PBE after a no-init
     * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
-    * compression metadata behind. */
+    * compression metadata behind. Descriptor-buffer capture/replay does not
+    * alter non-sparse image layout. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
    const VkImageUsageFlags allowed_usage =
@@ -495,23 +542,25 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
 }
 
 /* Whether an AGX3 chip shares single-level colour images compressed through
- * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or M5/Gen10). */
+ * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or HAL300/Gen10:
+ * M5 and G18G). */
 static inline bool
 hk_chip_shared_compression_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether shader storage-image stores through a Gen10 compressed PBE
  * descriptor are qualified to merge into compressed tiles and maintain
- * compression metadata. Keep image creation (hk_m5_storage_compression_eligible),
- * shared-modifier storage (hk_m5_shared_storage_compression_supported) and
- * compute meta blits (hk_agx3_gen10_mip_blit_supported) on this single gate so
- * they cannot drift apart. */
+ * compression metadata (all Gen10 / HAL300 parts: M5 and G18G). Keep image
+ * creation (hk_m5_storage_compression_eligible), shared-modifier storage
+ * (hk_m5_shared_storage_compression_supported) and compute meta blits
+ * (hk_agx3_gen10_mip_blit_supported) on this single gate so they cannot drift
+ * apart. */
 static inline bool
 hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip);
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /* Non-atomic colour swapchain/shared formats whose shader storage stores go
@@ -576,7 +625,8 @@ hk_g17p_shared_compression_shape(enum agx_chip chip, VkFormat format,
 {
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT;
+      VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -617,7 +667,7 @@ hk_g17p_shared_compression_eligible(enum agx_chip chip, unsigned plane,
 static inline bool
 hk_chip_zeroed_compression_reads_zero(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip);
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /* M5 lossless compression of colour render targets.
@@ -667,7 +717,7 @@ static inline bool
 hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
-   if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
+   if (!agx_chip_hal300_path(chip) || plane != 0 || !info)
       return false;
 
    /* Read the chain as hk_g17p_compression_eligible() does. */
@@ -688,11 +738,13 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
-   /* B10G11R11_UFLOAT_PACK32 too, unlike G17P: M5 keeps the tile word as a
-    * packed float and stores it through the format's own class
-    * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. */
+   /* B10G11R11_UFLOAT_PACK32 too on M5, unlike G17P and G18G: M5 keeps the
+    * tile word as a packed float and stores it through the format's own class
+    * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. G18G
+    * stores R11G11B10 EOT through R32_UINT (hk_g17p_store_class_matches()). */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
-                           info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+                           (agx_chip_g17_m5(chip) &&
+                            info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    if (!color_1_8b && !color_16b)
       return false;
@@ -708,7 +760,8 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
 
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    if (color_1_8b && info->imageType == VK_IMAGE_TYPE_2D)
       allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    if (color_1_8b && three_d)
@@ -784,16 +837,20 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
 {
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 
-   if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
+   if (!agx_chip_hal300_path(chip) || plane != 0 || !info)
       return false;
 
+   /* Replay data does not affect the layout of non-sparse images. */
+   const VkStructureType replay_type =
+      VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
    const VkImageFormatListCreateInfo *format_list = NULL;
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
@@ -808,7 +865,7 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
          memcpy(&external, next, sizeof(external));
          if (external.handleTypes)
             return false;
-      } else {
+      } else if (type != replay_type) {
          return false;
       }
       next = following;
@@ -889,7 +946,7 @@ static inline bool
 hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
-   if (!agx_chip_g17_m5(chip) || !info ||
+   if (!agx_chip_hal300_path(chip) || !info ||
        (plane != 0 && !(plane == 1 &&
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
       return false;
@@ -915,7 +972,8 @@ hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags allowed_usage =
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -957,7 +1015,7 @@ hk_m5_depth_msaa_compression_eligible(enum agx_chip chip, unsigned plane,
       (plane == 1 && info && info->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
        (kernel_features & DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION));
    return (kernel_features & capability) &&
-          agx_chip_g17_m5(chip) && plane_ok && info && !info->pNext &&
+          agx_chip_hal300_path(chip) && plane_ok && info && !info->pNext &&
           info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
           info->arrayLayers == 1 && info->mipLevels == 1 &&
           (info->samples == VK_SAMPLE_COUNT_2_BIT ||
