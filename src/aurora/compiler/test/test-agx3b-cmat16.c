@@ -987,6 +987,42 @@ check_rectangular_reduction(unsigned rows, unsigned cols, nir_cmat_reduce flags,
    return ok;
 }
 
+static bool
+check_workgroup_grid(unsigned threads, enum glsl_cmat_use use,
+                     unsigned want_m, unsigned want_n)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "workgroup tile distribution");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   const struct glsl_type *type =
+      cmat_type(256, 64, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP, use);
+   nir_variable *v = nir_local_variable_create(b.impl, type, "matrix");
+   /* As in space-to-depth, an unused 32x32 declaration would limit B
+    * to two subgroup columns with 16x16 tiles.
+    */
+   nir_variable_create(b.shader, nir_var_shader_temp,
+                       cmat_type(32, 32, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP, use),
+                       "unused");
+   unsigned m = 0, n = 0;
+   bool pairing;
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   /* Flexible splitting creates separate tile variables. The original
+    * variable still records the subgroup dimensions before dead-code cleanup.
+    */
+   const struct glsl_cmat_description *d = glsl_get_cmat_description(v->type);
+   ok &= m == want_m && n == want_n && d->scope == SCOPE_SUBGROUP &&
+         d->rows == (use == GLSL_CMAT_USE_B ? 256 : 256 / want_m) &&
+         d->cols == (use == GLSL_CMAT_USE_A ? 64 : 64 / want_n);
+   if (!ok)
+      fprintf(stderr, "use %u, %u threads: got %ux%u grid and %ux%u tile\n",
+              use, threads, m, n, d->rows, d->cols);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1031,6 +1067,12 @@ main(void)
       pass &= check_rectangular_reduction(16, 48, NIR_CMAT_REDUCE_ROW, false, t);
       pass &= check_rectangular_reduction(48, 16, NIR_CMAT_REDUCE_COLUMN, false, t);
    }
+   pass &= check_workgroup_grid(128, GLSL_CMAT_USE_A, 4, 1);
+   pass &= check_workgroup_grid(256, GLSL_CMAT_USE_A, 8, 1);
+   pass &= check_workgroup_grid(128, GLSL_CMAT_USE_B, 1, 4);
+   pass &= check_workgroup_grid(256, GLSL_CMAT_USE_B, 2, 4);
+   pass &= check_workgroup_grid(128, GLSL_CMAT_USE_ACCUMULATOR, 2, 2);
+   pass &= check_workgroup_grid(256, GLSL_CMAT_USE_ACCUMULATOR, 4, 2);
    pass &= run_length_loop();
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
