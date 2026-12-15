@@ -4206,7 +4206,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (s && !linked && s->info.stage == MESA_SHADER_VERTEX)
       linked = cmd->state.gfx.linked[MESA_SHADER_VERTEX];
-   const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    const bool internal = s && s->info.stage != MESA_SHADER_COMPUTE;
    const uint32_t scratch_bytes =
       (s && linked)
@@ -5351,7 +5351,7 @@ hk_fused_compute_shader_eligible_ranges(
 {
    if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return false;
-   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool is_g18 = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_linked_shader *linked = s->only_linked;
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
@@ -5574,7 +5574,7 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       return ALIGN_POT(hk_fused_compute_agx2_usc_size(s->only_linked), 64u);
    if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return fallback;
-   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool is_g18 = agx_chip_is_agx3d(dev->dev.chip);
 
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
@@ -5653,7 +5653,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    };
    size_t ioto_used = 0;
 
-   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool is_g18 = agx_chip_is_agx3d(dev->dev.chip);
    if (is_g18) {
       if ((ioto_va & 63u) ||
           linked->b.size > AGX_USC_WINDOW_SIZE - (shader_va - dev->dev.shader_base))
@@ -6127,7 +6127,7 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
       return false;
    if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2)
       return s->only_linked != NULL;
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       struct hk_linked_shader *linked = s->only_linked;
       if (!linked ||
           !hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16))

@@ -382,7 +382,7 @@ hk_fold_oq_into_compute(struct hk_cmd_buffer *cmd, struct hk_cs *post)
     * into an occupied stream would therefore drop post at its original
     * position and emit the stores after later consumers such as
     * vkCmdCopyQueryPoolResults(). */
-   if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(hk_cmd_buffer_device(cmd)->dev.chip))
       return false;
 
    if (post->timestamp.start.handle || post->timestamp.end.handle ||
@@ -516,7 +516,7 @@ hk_oq_render_stamps_supported(const struct agx_device *dev)
     * compute command or fragment stage of the queue starts.
     */
    return agx_chip_native_hal200(chip) || agx_chip_g17_m5(chip) ||
-          chip == AGX_CHIP_G18G ||
+          agx_chip_is_agx3d(chip) ||
           (agx_chip_native_agx3(chip) &&
            (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)) ||
           (dev->params.features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS);

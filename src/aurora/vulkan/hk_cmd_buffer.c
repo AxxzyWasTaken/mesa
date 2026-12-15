@@ -2011,7 +2011,7 @@ void
 hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    const uint32_t att_limit = hk_compute_attachment_limit(dev);
    struct hk_cs *last = NULL;
@@ -2974,7 +2974,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (!agx_chip_agx3bc_path(dev->dev.chip)) {
       if (unlikely(cmd->pass_merge.valid))
          hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
-      if (dev->dev.chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->dev.chip) &&
           (cmd->render_pack.head_open || cmd->render_pack.tail_open))
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
@@ -2990,7 +2990,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * keep local attachment and non-splitting barriers inside the active
        * physical render pass, and split only when hk_classify_pass_barrier()
        * reports a real split reason. */
-      if (dev->dev.chip == AGX_CHIP_G18G && cmd->sync.in_pass) {
+      if (agx_chip_is_agx3d(dev->dev.chip) && cmd->sync.in_pass) {
          bool used_local_read = false;
          const uint32_t reasons =
             hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
@@ -3066,7 +3066,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       if (unlikely(cmd->pass_merge.valid))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
-      if (dev->dev.chip == AGX_CHIP_G18G)
+      if (agx_chip_is_agx3d(dev->dev.chip))
          hk_render_pack_barrier_done(cmd);
       return;
    }
@@ -4763,7 +4763,7 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
        * composer constraint there. */
       const struct hk_device *dev = hk_cmd_buffer_device(cmd);
       const bool layout =
-         dev->dev.chip == AGX_CHIP_G18G ||
+         agx_chip_is_agx3d(dev->dev.chip) ||
          hk_g17p_basic_fragment_layout(dev, cmd);
 
       if (!smooth || !layout) {
@@ -7882,7 +7882,7 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
        !hk_g17p_graphics_program_desc_init(cmd, s, linked, ranges,
                                            range_count, &desc) ||
        !hk_agx3_g17g_graphics_program_bound(
-          dev->dev.chip == AGX_CHIP_G18G ? AGX_CHIP_G17G : dev->dev.chip,
+          agx_chip_is_agx3d(dev->dev.chip) ? AGX_CHIP_G17G : dev->dev.chip,
           ranges, range_count, &capacity)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
@@ -7891,7 +7891,7 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
    /* Room for the agx3d re-encoding: twice the G17G bound covers every
     * witness (agx_ioto_capacity). Callers refuse a longer program. */
    const size_t reserve_capacity =
-      dev->dev.chip == AGX_CHIP_G18G ? 2 * capacity : capacity;
+      agx_chip_is_agx3d(dev->dev.chip) ? 2 * capacity : capacity;
    hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
    if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
       hk_cmd_buffer_retain_bo(cmd, s->bo);
@@ -7907,7 +7907,7 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       return 0;
    }
 
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       if (desc.scratch_size) {
          desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
          const struct agx_tilebuffer_layout *tib =
@@ -8593,7 +8593,7 @@ hk_upload_usc_words_internal(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (likely(agx_chip_agx3bc_path(dev->dev.chip)))
       return hk_agx3_upload_graphics_program(cmd, dev, s, linked);
 
-   if (dev->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->dev.chip))
       return hk_g18g_upload_graphics_program(cmd, dev, s, linked);
 
    return hk_agx2_upload_usc_words(cmd, dev, s, linked);
@@ -9668,14 +9668,14 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->bg_eot, idx);
    if (!prog) {
-      if (dev->dev.chip == AGX_CHIP_G18G)
+      if (agx_chip_is_agx3d(dev->dev.chip))
          mesa_loge("missing precompiled helper %u on %s (barrier=%u)",
                    idx, agx_chip_name(dev->dev.chip), barrier);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
 
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       struct hk_cs **target =
          (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
          : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx

@@ -8072,7 +8072,7 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
             const bool g18_render_scratch =
-               dev->dev.chip == AGX_CHIP_G18G &&
+               agx_chip_is_agx3d(dev->dev.chip) &&
                (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
                 cs->g18_render_resources.fragment_scratch_bytes != 0u);
             if (g18_render_scratch) {

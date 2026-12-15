@@ -967,7 +967,7 @@ static inline bool
 agx_has_descriptor_buffer(const struct agx_device *dev)
 {
    return agx_chip_has_descriptor_buffer(dev->chip) &&
-          (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
+          (!agx_chip_is_agx3d(dev->chip) || agx_g18_graphics_scratch(dev));
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

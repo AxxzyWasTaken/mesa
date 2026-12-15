@@ -525,10 +525,25 @@ agx_chip_info(enum agx_chip chip)
 
 /* Whether a chip executes the AGX2 instruction set (callable from libagx
  * OpenCL kernels without indexing agx_chip_infos[]). */
+#define AGX_CHIP_ROW_TEST_ENCODING(row, isa, encoding, cs, descriptor,         \
+                                   sampler, ioto, submission, path, records,   \
+                                   quirks, chip, wanted_enc)                   \
+   | (((chip) == AGX_CHIP_##row) &                                             \
+      ((AGX_ISA_ENCODING_##encoding) == (wanted_enc)))
+
 static inline bool
 agx_chip_is_agx2_isa(enum agx_chip chip)
 {
    return false AGX_CHIPS(AGX_CHIP_ROW_TEST_ISA, chip, AGX_ISA_AGX2);
+}
+
+/* Whether a chip uses the AGX3D instruction encoding (callable from both C
+ * and libagx OpenCL kernels without indexing agx_chip_infos[]). */
+static inline bool
+agx_chip_is_agx3d(enum agx_chip chip)
+{
+   return false AGX_CHIPS(AGX_CHIP_ROW_TEST_ENCODING, chip,
+                          AGX_ISA_ENCODING_AGX3D);
 }
 
 /* Whether a chip is witnessed to take a record (enum agx_chip_record). */
@@ -1520,7 +1535,7 @@ static inline bool
 agx_chip_has_variable_sample_locations(enum agx_chip chip)
 {
    return agx_chip_is_admitted(chip) &&
-          agx_chip_isa_encoding(chip) != AGX_ISA_ENCODING_AGX3D;
+          !agx_chip_is_agx3d(chip);
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
@@ -2155,7 +2170,7 @@ agx_chip_gen9_interchange(enum agx_chip chip)
 static inline bool
 agx_chip_zls_full_render_bounds(enum agx_chip chip)
 {
-   return agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3D;
+   return agx_chip_is_agx3d(chip);
 }
 
 /* The AGX3D (G18G) render ABI supports the native1130 mixed-format
@@ -2164,7 +2179,7 @@ agx_chip_zls_full_render_bounds(enum agx_chip chip)
 static inline bool
 agx_chip_native_mixed_epilog(enum agx_chip chip)
 {
-   return agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3D;
+   return agx_chip_is_agx3d(chip);
 }
 
 /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)

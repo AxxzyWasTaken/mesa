@@ -51,16 +51,16 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
     * Preserve the previous tile value while executing the other side effects.
     */
    key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
-   key->sample_loop_mrt = chip == AGX_CHIP_G18G && key->nr_samples > 1;
+   key->sample_loop_mrt = agx_chip_is_agx3d(chip) && key->nr_samples > 1;
    /* G18G: both AGX3 tile interfaces move packed bytes. The RGB transfer
     * function belongs around blending; alpha remains linear. R11G11B10 is
     * explicitly packed into one raw tile word, with a matching R32_UINT store
     * PBE. */
-   key->lower_srgb = chip == AGX_CHIP_G18G;
-   key->lower_r11g11b10 = chip == AGX_CHIP_G18G;
-   key->ms_whole_sample = chip == AGX_CHIP_G18G;
-   key->native_epilog = chip == AGX_CHIP_G18G;
-   if (chip == AGX_CHIP_G18G &&
+   key->lower_srgb = agx_chip_is_agx3d(chip);
+   key->lower_r11g11b10 = agx_chip_is_agx3d(chip);
+   key->ms_whole_sample = agx_chip_is_agx3d(chip);
+   key->native_epilog = agx_chip_is_agx3d(chip);
+   if (agx_chip_is_agx3d(chip) &&
        (key->nr_samples == 1 || key->nr_samples == 2 || key->nr_samples == 4)) {
       /* Match the render-pass layout when the caller leaves tile budgets unset.
        * Native G18's 48-byte MS samples retain 32x32 at 2x and 32x16 at 4x:
@@ -226,7 +226,7 @@ static size_t
 agx3_container_lead_size(const struct agx_device *dev)
 {
    /* G18G's lead holds four agx3d helper tables. */
-   if (dev->chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->chip))
       return AGX3_G18G_CONTAINER_LEAD_SIZE;
 
    return agx_chip_g17_m5(dev->chip)
@@ -292,7 +292,7 @@ agx3_build_container(const struct agx_device *dev, uint8_t *image,
    const bool m5 = agx_chip_g17_m5(dev->chip);
    const size_t lead_size = agx3_container_lead_size(dev);
    memset(image, 0, agx3_container_size(dev, code_size));
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       if (!agx3_build_g18g_container_lead(image, lead_size))
          return false;
    } else if (m5) {
@@ -306,7 +306,7 @@ agx3_build_container(const struct agx_device *dev, uint8_t *image,
                  AGX3_CONTAINER_BLOCK_HDR + AGX3_CONTAINER_CONST_PROG +
                     ALIGN_POT(code_size, 64));
    uint8_t *constant = image + lead_size + AGX3_CONTAINER_BLOCK_HDR;
-   if (dev->chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->chip)) {
       agx3_build_container_stop_program_agx3d(constant);
       return true;
    }
@@ -446,7 +446,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          struct agx_shader_part *part = parts[i];
          const uint32_t off = part->info.agx3_colour_link.entry_offset;
          uint8_t gate[AGX3_PIXEL_MAX_LENGTH], gate_size;
-         if (dev->chip == AGX_CHIP_G18G) {
+         if (agx_chip_is_agx3d(dev->chip)) {
             /* Native G18 pixwait512 (native330). The compiler relocated
              * entry_offset with the instruction-boundary transcode map. */
             static const uint8_t g18_gate[] = {0x07,0x30,0x00,0x05,0x00,0x00};
@@ -455,7 +455,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          }
          if ((off & 1) || off > part->info.main_size ||
              part->info.main_size - off < AGX3_PIXEL_MAX_LENGTH ||
-             (dev->chip != AGX_CHIP_G18G &&
+             (!agx_chip_is_agx3d(dev->chip) &&
               !agx3_pixel_colour_entry(agx_chip_g17_m5(dev->chip)
                                           ? AGX_ISA_ENCODING_AGX3C
                                           : AGX_ISA_ENCODING_AGX3B,
@@ -638,7 +638,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          if (nop_entry[i]) {
             uint8_t *gate = linked_map + offset +
                             part->info.agx3_colour_link.entry_offset;
-            const uint8_t nop_lo = dev->chip == AGX_CHIP_G18G ? 0x08 : 0x06;
+            const uint8_t nop_lo = agx_chip_is_agx3d(dev->chip) ? 0x08 : 0x06;
             for (unsigned h = 0; h < AGX3_PIXEL_MAX_LENGTH; h += 2) {
                gate[h] = nop_lo;
                gate[h + 1] = 0x00;
@@ -646,7 +646,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          }
       }
       /* agx3b/agx3c bytes; G18G (agx3d) keeps the epilog's own wait. */
-      if (i == 2 && main && dev->chip != AGX_CHIP_G18G &&
+      if (i == 2 && main && !agx_chip_is_agx3d(dev->chip) &&
           main->info.agx3_colour_link.rt_query_write_acquired) {
          const struct agx3_colour_link_info *link = &part->info.agx3_colour_link;
          if (link->rt_query_wait_count != 1 || link->rt_query_wait_unsupported)

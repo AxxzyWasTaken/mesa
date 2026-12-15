@@ -4570,7 +4570,7 @@ hk_compile_rt_kernel(
       compiler.callable_dispatch = false;
    }
 
-   if (dev->dev.chip == AGX_CHIP_G18G &&
+   if (agx_chip_is_agx3d(dev->dev.chip) &&
        hk_rt_estimate_stack_size(&compiler, pipeline,
                                  create_info->maxPipelineRayRecursionDepth) >
           HK_G18G_RT_TPS_STACK_LIMIT) {

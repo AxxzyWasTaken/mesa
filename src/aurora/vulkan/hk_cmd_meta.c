@@ -56,7 +56,7 @@ hk_meta_copy_block_based(struct vk_command_buffer *vk_cmd,
    struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   return dev->dev.chip != AGX_CHIP_G18G &&
+   return !agx_chip_is_agx3d(dev->dev.chip) &&
           image->image_type != VK_IMAGE_TYPE_1D && image->samples == 1;
 }
 
@@ -1470,8 +1470,7 @@ get_image_copy_descriptor_set_layout(struct vk_device *device,
           * declaring a texel buffer made image-source copies fetch through a
           * garbage heap index (correct only for a 64-texel-wide image). */
          .descriptorType =
-            container_of(device, struct hk_device, vk)->dev.chip ==
-                     AGX_CHIP_G18G &&
+            agx_chip_is_agx3d(container_of(device, struct hk_device, vk)->dev.chip) &&
                   type != BUF2IMG
                ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
@@ -1549,8 +1548,7 @@ get_image_copy_pipeline(struct vk_device *device, struct vk_meta_device *meta,
        * Meta pipelines are cached per device, so no extra key is needed. */
       .nir = build_image_copy_shader(key,
          !agx_chip_agx3_path(container_of(device, struct hk_device, vk)->dev.chip),
-         container_of(device, struct hk_device, vk)->dev.chip ==
-            AGX_CHIP_G18G),
+         agx_chip_is_agx3d(container_of(device, struct hk_device, vk)->dev.chip)),
    };
    const VkPipelineShaderStageCreateInfo cs_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1811,8 +1809,8 @@ hk_meta_dispatch_to_image(struct vk_command_buffer *cmd,
    push->grid_el[2] = per_layer ? 1 : layers;
 
    if (!block_based &&
-       hk_cmd_buffer_device(container_of(cmd, struct hk_cmd_buffer, vk))
-             ->dev.chip == AGX_CHIP_G18G) {
+       agx_chip_is_agx3d(hk_cmd_buffer_device(
+          container_of(cmd, struct hk_cmd_buffer, vk))->dev.chip)) {
       /* Plain image stores index the destination by global invocation id plus
        * dst_offset_el in the kernel: no tile expansion, just cover the grid. */
       disp->CmdPushConstants(vk_command_buffer_to_handle(cmd), pipeline_layout,
