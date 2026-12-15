@@ -1779,6 +1779,330 @@ TEST_F(HoistLoads, Agx3DefersIndependentLiveOutLoadBeforeLoadDependentIf)
    agx_validate(b->shader, "pre-branch independent load deferral");
 }
 
+TEST_F(HoistLoads, OrderSampleConsumersFifoWithAddends)
+{
+   /* Four texture samples issued as s0, s1, s2, s3 followed by reverse-LIFO
+    * consumers (s3, add2+s2, add1+s1, add0+s0) and a reduction tree.
+    * agx_order_sample_consumers() should reorder the first-level consumer
+    * groups into FIFO sample order (add0+s0, add1+s1, add2+s2, s3) while
+    * keeping all four sample issues and the trailing reduction untouched on
+    * AGX3B across compute and fragment stages. */
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, MESA_SHADER_FRAGMENT},
+   };
+
+   for (const auto &tc : cases) {
+      agx_shader_key key = {};
+      key.dev.encoding = tc.enc;
+      key.dev.chip = tc.chip;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = tc.stage;
+
+      agx_index base = agx_mov_imm(b, 32, 1);
+      agx_index step = agx_mov_imm(b, 32, 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = base;
+      col->src[1] = step;
+
+      auto sample = [&](agx_index c) {
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_texture_sample_to(b, dst, c, agx_zero(), agx_zero(), agx_zero(),
+                               agx_zero(), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 0x1, false, false, false,
+                               AGX_GATHER_NONE, false);
+         return dst;
+      };
+
+      agx_index s0 = sample(coords);
+      agx_index s1 = sample(coords);
+      agx_index s2 = sample(coords);
+      agx_index s3 = sample(coords);
+
+      /* Reverse LIFO consumption */
+      agx_index c3 = agx_ffma(b, s3, s3, base);
+      agx_index a2 = agx_fadd(b, base, step);
+      agx_index c2 = agx_ffma(b, s2, s2, a2);
+      agx_index a1 = agx_ffma(b, step, base, base);
+      agx_index c1 = agx_ffma(b, s1, s1, a1);
+      agx_index a0 = agx_ffma(b, step, step, base);
+      agx_index c0 = agx_ffma(b, s0, s0, a0);
+
+      agx_index r0 = agx_fadd(b, c0, c1);
+      agx_index r1 = agx_fadd(b, c2, c3);
+      agx_index r2 = agx_fadd(b, r0, r1);
+      agx_unit_test(b, r2);
+
+      EXPECT_TRUE(agx_order_sample_consumers(b->shader));
+      agx_validate(b->shader, "order sample consumers fifo");
+
+      unsigned pos_c0 = 0, pos_c1 = 0, pos_c2 = 0, pos_c3 = 0;
+      unsigned pos_a0 = 0, pos_a1 = 0, pos_a2 = 0, pos_r0 = 0;
+      unsigned idx = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL) {
+            const unsigned v = I->dest[0].value;
+            if (v == c0.value) pos_c0 = idx;
+            if (v == c1.value) pos_c1 = idx;
+            if (v == c2.value) pos_c2 = idx;
+            if (v == c3.value) pos_c3 = idx;
+            if (v == a0.value) pos_a0 = idx;
+            if (v == a1.value) pos_a1 = idx;
+            if (v == a2.value) pos_a2 = idx;
+            if (v == r0.value) pos_r0 = idx;
+         }
+         idx++;
+      }
+
+      EXPECT_LT(pos_a0, pos_c0);
+      EXPECT_LT(pos_c0, pos_a1);
+      EXPECT_LT(pos_a1, pos_c1);
+      EXPECT_LT(pos_c1, pos_a2);
+      EXPECT_LT(pos_a2, pos_c2);
+      EXPECT_LT(pos_c2, pos_c3);
+      EXPECT_LT(pos_c3, pos_r0);
+
+      /* Already in FIFO order: second call must be a no-op. */
+      EXPECT_FALSE(agx_order_sample_consumers(b->shader));
+   }
+}
+
+TEST_F(HoistLoads, OrderSampleConsumersVec4SplitFifoOnAgx3B)
+{
+   /* Vec4 texture samples immediately followed by SPLITs and reverse-LIFO
+    * consumers should still be recognized and reordered into FIFO order
+    * without moving any SPLIT or sample instruction. */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index base = agx_mov_imm(b, 32, 1);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coords, 2);
+   col->src[0] = base;
+   col->src[1] = base;
+   agx_index s[4], x[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      s[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, s[i], coords, agx_zero(), agx_zero(), agx_zero(),
+                            agx_zero(), agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
+   }
+   for (unsigned i = 0; i < 4; ++i) {
+      x[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, s[i]);
+      sp->dest[0] = x[i];
+      sp->dest[1] = agx_null();
+      sp->dest[2] = agx_null();
+      sp->dest[3] = agx_null();
+   }
+
+   agx_index c3 = agx_ffma(b, x[3], x[3], base);
+   agx_index c2 = agx_ffma(b, x[2], x[2], base);
+   agx_index c1 = agx_ffma(b, x[1], x[1], base);
+   agx_index c0 = agx_ffma(b, x[0], x[0], base);
+   agx_index r = agx_fadd(b, agx_fadd(b, c0, c1), agx_fadd(b, c2, c3));
+   agx_unit_test(b, r);
+
+   EXPECT_TRUE(agx_order_sample_consumers(b->shader));
+   agx_validate(b->shader, "order sample consumers vec4 split agx3b");
+
+   unsigned pos_c[4] = {};
+   unsigned idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL) {
+         const unsigned v = I->dest[0].value;
+         if (v == c0.value) pos_c[0] = idx;
+         if (v == c1.value) pos_c[1] = idx;
+         if (v == c2.value) pos_c[2] = idx;
+         if (v == c3.value) pos_c[3] = idx;
+      }
+      idx++;
+   }
+
+   EXPECT_LT(pos_c[0], pos_c[1]);
+   EXPECT_LT(pos_c[1], pos_c[2]);
+   EXPECT_LT(pos_c[2], pos_c[3]);
+   EXPECT_FALSE(agx_order_sample_consumers(b->shader));
+}
+
+TEST_F(HoistLoads, OrderSampleConsumersRespectsDependencies)
+{
+   /* When the consumer of the older sample depends on the consumer of the
+    * newer sample, agx_order_sample_consumers() must keep the original order. */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_mov_imm(b, 32, 1);
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coords, 2);
+   col->src[0] = base;
+   col->src[1] = base;
+   auto sample = [&](agx_index c) {
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_sample_to(b, dst, c, agx_zero(), agx_zero(), agx_zero(),
+                            agx_zero(), agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0x1, false, false, false,
+                            AGX_GATHER_NONE, false);
+      return dst;
+   };
+
+   agx_index s0 = sample(coords);
+   agx_index s1 = sample(coords);
+   agx_index c1 = agx_ffma(b, s1, s1, base);
+   agx_index c0 = agx_ffma(b, s0, s0, c1);
+   agx_unit_test(b, c0);
+
+   EXPECT_FALSE(agx_order_sample_consumers(b->shader));
+   agx_validate(b->shader, "order sample consumers dep preserved");
+}
+
+TEST_F(HoistLoads, OrderSampleConsumersRespectsDerivativesBarriersAndSubgroups)
+{
+   /* Consumers separated by a derivative (dfdx), barrier, discard/sample_mask,
+    * or subgroup ballot must never be reordered across the boundary. */
+   enum boundary_kind {
+      BOUNDARY_DFDX,
+      BOUNDARY_BARRIER,
+      BOUNDARY_BALLOT,
+      BOUNDARY_SAMPLE_MASK,
+   };
+
+   for (enum boundary_kind kind :
+        {BOUNDARY_DFDX, BOUNDARY_BARRIER, BOUNDARY_BALLOT,
+         BOUNDARY_SAMPLE_MASK}) {
+      SCOPED_TRACE(kind);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage =
+         kind == BOUNDARY_BARRIER ? MESA_SHADER_COMPUTE : MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_mov_imm(b, 32, 1);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = base;
+      col->src[1] = base;
+      auto sample = [&](agx_index c) {
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_texture_sample_to(b, dst, c, agx_zero(), agx_zero(), agx_zero(),
+                               agx_zero(), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 0x1, false, false, false,
+                               AGX_GATHER_NONE, false);
+         return dst;
+      };
+
+      agx_index s0 = sample(coords);
+      agx_index s1 = sample(coords);
+      agx_index c1 = agx_ffma(b, s1, s1, base);
+
+      agx_index extra = base;
+      if (kind == BOUNDARY_DFDX) {
+         extra = agx_temp(b->shader, AGX_SIZE_32);
+         agx_dfdx_to(b, extra, base);
+      } else if (kind == BOUNDARY_BARRIER) {
+         agx_threadgroup_barrier(b);
+      } else if (kind == BOUNDARY_BALLOT) {
+         extra = agx_temp(b->shader, AGX_SIZE_32);
+         agx_ballot_to(b, extra, agx_icmp(b, base, agx_immediate(0), AGX_ICOND_UEQ, false));
+      } else {
+         agx_sample_mask_agx3(b, agx_mov_imm(b, 16, 1), agx_mov_imm(b, 16, 1), 2);
+      }
+
+      agx_index c0 = agx_ffma(b, s0, s0, base);
+      agx_index out = agx_fadd(b, agx_fadd(b, c1, c0), extra);
+      agx_unit_test(b, out);
+
+      EXPECT_FALSE(agx_order_sample_consumers(b->shader));
+      agx_validate(b->shader, "order sample consumers boundary safety");
+   }
+}
+
+TEST_F(HoistLoads, OrderSampleConsumersEndToEndAgx3BCompile)
+{
+   /* Compile multi-tap sampled fragment and compute shaders on AGX3B through
+    * the full backend pipeline with agx_order_sample_consumers() active. */
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         stage, &agx_nir_options, "agx3b-fifo-sample-consumers");
+      if (stage == MESA_SHADER_COMPUTE) {
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+      }
+
+      nir_def *coord =
+         stage == MESA_SHADER_FRAGMENT
+            ? nir_trim_vector(&b, nir_load_frag_coord(&b), 2)
+            : nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+      nir_def *taps[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *uv =
+            stage == MESA_SHADER_FRAGMENT
+               ? nir_fadd(&b, coord, nir_imm_vec2(&b, 0.25f * i, 0.125f * i))
+               : nir_iadd(&b, coord, nir_imm_ivec2(&b, i, i));
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+         tex->op = stage == MESA_SHADER_FRAGMENT ? nir_texop_tex : nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->texture_index = 0;
+         tex->sampler_index = 0;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, uv);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         taps[i] = &tex->def;
+      }
+
+      /* Consume in reverse order */
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (int i = 3; i >= 0; --i) {
+         nir_def *c = nir_channel(&b, taps[i], 0);
+         acc = nir_ffma(&b, c, c, acc);
+      }
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_agx(&b, acc, ptr, nir_imm_int(&b, 0), .base = 0,
+                    .format = PIPE_FORMAT_R32_UINT);
+      agx_preprocess_nir_g17p(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.reserved_preamble = 4;
+      key.has_scratch = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_GT(part.info.stats.instrs, 0u);
+      EXPECT_EQ(part.info.stats.texture_operations, 4u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 static void
 compile_agx3b_chained_loads(mesa_shader_stage stage, unsigned num_loads,
                             agx_shader_info *info_out)

@@ -680,7 +680,7 @@ typedef struct agx_block {
    bool loop_header;
 
    /* Set by agx_ilp_schedule() when a block was scheduled with an explicit
-    * live-width or pressure/sample budget so agx_hoist_loads() preserves it. */
+    * live-width or pressure/sample load budget so agx_hoist_loads() preserves it. */
    bool no_hoist_loads;
 
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
@@ -842,11 +842,9 @@ typedef struct {
    unsigned m5_load_width_budget;
    unsigned m5_load_width_target;
 
-
    /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
-    * register halves, e.g. current occupancy tier ceiling minus 4, <= 132)
-    * for confirmed dense, spill-free, non-loop M5 compute sample blocks
-    * (0 disables the trial). */
+    * register halves, e.g. current occupancy tier ceiling minus 4) for
+    * spill-free dense sampled compute non-loop blocks (0 disables the trial). */
    unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1538,6 +1536,7 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 #define AGX_HOIST_WINDOW 64
 bool agx_hoist_loads(agx_context *ctx);
+bool agx_order_sample_consumers(agx_context *ctx);
 
 /* A refused compile does not report its hoist distance. Only a successful
  * compile with no loads moved proves the unhoisted schedule is redundant.

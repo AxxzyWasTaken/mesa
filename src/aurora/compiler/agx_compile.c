@@ -20803,10 +20803,13 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
       !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
+   const bool dense_sample_trial =
+      ctx->m5_dense_sample_cap > 0 && ctx->stage == MESA_SHADER_COMPUTE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble;
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        (ctx->is_preamble ||
         ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST ||
-        m5_pf_subpeak_chained))
+        m5_pf_subpeak_chained || dense_sample_trial))
       AGX_PASS(ctx, agx_ilp_schedule);
 
    if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
@@ -20832,6 +20835,23 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
         ctx->m5_hoist_window != 0)) {
       agx_hoist_loads(ctx);
       agx_validate(ctx, "agx_hoist_loads");
+   }
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble) {
+      if (agx_order_sample_consumers(ctx))
+         agx_validate(ctx, "agx_order_sample_consumers");
+   }
+   if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       !out->uses_ray_traversal &&
+       ctx->nir->info.ray_queries == 0 && ctx->alloc <= 16384) {
+      struct agx_sample_overlap_stats ov = {0};
+      agx_measure_sample_overlaps(ctx, &ov);
+      out->nonloop_sample_overlaps = ov.nonloop_overlaps;
+      out->nonloop_sample_issue_dist = ov.nonloop_issue_dist;
+      out->loop_sample_overlaps = ov.loop_overlaps;
+      out->nonloop_mem_overlaps = ov.nonloop_mem_overlaps;
+      out->has_dense_sample_block = ov.has_nonloop_multi_sample;
    }
    if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
@@ -25871,6 +25891,29 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
    return true;
 }
 
+static bool
+agx_m5_diamond_share_better(const struct agx_shader_info *base,
+                            const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+
+   return cand_threads >= base_threads &&
+          agx_spill_ops(&cand->stats) <= agx_spill_ops(&base->stats) &&
+          agx_effective_scratch_B(cand) <= agx_effective_scratch_B(base) &&
+          cand->stats.texture_operations == base->stats.texture_operations &&
+          cand->stats.cf_drains <= base->stats.cf_drains &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          cand->stats.carriers <= base->stats.carriers &&
+          cand->stats.instrs < base->stats.instrs &&
+          cand->stats.native <= base->stats.native;
+}
+
 bool
 agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand,
@@ -25944,11 +25987,9 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
       agx_occupancy_for_register_count(base->nr_gprs);
    const struct agx_occupancy cand_occ =
       agx_occupancy_for_register_count(cand->nr_gprs);
-   const unsigned tier_limit = MIN2(base_occ.max_registers, 136u);
-
    /* Never cross into a lower occupancy tier or exceed the current tier cap. */
    if (cand_occ.max_threads < base_occ.max_threads ||
-       cand->nr_gprs > tier_limit)
+       cand->nr_gprs > base_occ.max_registers)
       return false;
 
    /* No extra memory loads, texture ops, waits, or control-flow drains. */
@@ -27576,26 +27617,35 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* Trial-selected bounded texture sample schedule for confirmed dense,
-    * spill-free M5 compute shaders with non-loop multi-sample blocks:
-    * batch independent texture samples under the strict modeled RA ceiling
-    * of the shader's current occupancy tier minus 4 halves (clamped <= 132,
-    * never crossing into a lower tier). Keep baseline on ties. */
-   if (m5_compute && !agx3b_main && !g18g_main && !out->uses_ray_traversal &&
-       (out->sampled_cap_dense || ever_sampled_cap_dense) &&
-       out->has_dense_sample_block && out->nr_gprs > 0 &&
-       out->nr_gprs <= 136u && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+   /* Trial-selected bounded texture sample schedule for spill-free dense
+    * sampled compute shaders with non-loop multi-sample blocks on M5 and AGX3B:
+    * batch independent texture samples under the strict modeled RA ceiling of
+    * the shader's current occupancy tier minus 4 halves (clamped <= 132 on M5,
+    * never crossing into a lower tier or spilling). AGX3B keeps
+    * agx_sampled_compute_register_cap == 0 and qualifies directly via
+    * texture_operations >= 4. Keep baseline on ties. */
+   const bool agx3b_dense_eligible =
+      m5_compute && agx3b_main && out->stats.texture_operations >= 4u &&
+      out->nr_gprs <= AGX3B_NUM_REGS;
+   const bool m5_dense_eligible =
+      m5_compute && !agx3b_main && !g18g_main &&
+      (out->sampled_cap_dense || ever_sampled_cap_dense) &&
+      out->nr_gprs <= 136u;
+   if ((agx3b_dense_eligible || m5_dense_eligible) &&
+       !out->uses_ray_traversal && out->has_dense_sample_block &&
+       out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0) {
       const struct agx_occupancy cur_occ =
          agx_occupancy_for_register_count(out->nr_gprs);
-      const unsigned tier_limit = MIN2(cur_occ.max_registers, 136u);
+      const unsigned max_dense_regs = agx3b_main ? AGX3B_NUM_REGS : 136u;
+      const unsigned tier_limit = MIN2(cur_occ.max_registers, max_dense_regs);
       if (tier_limit > 4u) {
          const unsigned dense_cap = tier_limit - 4u;
          const struct {
             unsigned hw;
             unsigned hcap;
          } dense_trials[] = {
-            {hoist_window, 0u},
+            {hoist_window, selected_hoist_ra_cap},
             {AGX_HOIST_WINDOW, dense_cap},
          };
          const unsigned nr_dense_trials = hoist_window == 0 ? 2u : 1u;
@@ -27620,7 +27670,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                &shifted, selected_remat_cap, selected_split_remat,
                selected_sched_mode, dense_trials[di].hw, dense_trials[di].hcap,
                0, 0, dense_cap, NULL, NULL);
-            if (ok && agx_m5_dense_sample_sched_better(out, &info)) {
+            if (ok && info.nr_gprs <= tier_limit &&
+                agx_m5_dense_sample_sched_better(out, &info)) {
                util_dynarray_fini(binary);
                *binary = trial;
                *key = trial_key;
@@ -29127,6 +29178,56 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          binary.size = saved_size;
          compiled = agx_compile_function(nir, impl, key, &binary,
                                          &out->info, &offset, false, NULL);
+      }
+
+      /* On main AGX3B fragments, try hoisting identical guarded loads
+       * shared across an empty-else diamond before the branch, keeping the
+       * transform only when it cuts instructions without regressing occupancy,
+       * spills, scoreboard carriers, or control-flow drains. */
+      if (compiled && func->is_entrypoint &&
+          key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          nir->info.stage == MESA_SHADER_FRAGMENT &&
+          !key->is_helper && !nir->info.internal &&
+          out->info.stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+          !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
+          agx_nir_has_shareable_diamond_loads(nir)) {
+         nir_shader *diamond_nir = nir_shader_clone(NULL, nir);
+         if (diamond_nir &&
+             agx_nir_opt_share_diamond_guarded_loads(diamond_nir)) {
+            nir_opt_dce(diamond_nir);
+            nir_divergence_analysis(diamond_nir);
+            struct util_dynarray trial_binary = UTIL_DYNARRAY_INIT;
+            bool prefix_ok = true;
+            if (saved_size) {
+               void *dst = util_dynarray_grow_bytes(&trial_binary, 1, saved_size);
+               if (dst)
+                  memcpy(dst, binary.data, saved_size);
+               else
+                  prefix_ok = false;
+            }
+            struct agx_shader_info trial_info = saved_info;
+            struct agx_shader_key trial_key = saved_key;
+            unsigned trial_offset = 0;
+            bool trial_shifted = false;
+            const bool trial_ok =
+               prefix_ok &&
+               agx_compile_function(diamond_nir,
+                                    nir_shader_get_entrypoint(diamond_nir),
+                                    &trial_key, &trial_binary, &trial_info,
+                                    &trial_offset, opt_select_shifted_half,
+                                    &trial_shifted);
+            if (trial_ok &&
+                agx_m5_diamond_share_better(&out->info, &trial_info)) {
+               util_dynarray_fini(&binary);
+               binary = trial_binary;
+               out->info = trial_info;
+               *key = trial_key;
+               offset = trial_offset;
+            } else {
+               util_dynarray_fini(&trial_binary);
+            }
+         }
+         ralloc_free(diamond_nir);
       }
 
 
