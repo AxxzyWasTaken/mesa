@@ -36,6 +36,8 @@ struct hk_rt_stage_nir {
    uint32_t ref_cnt;
    struct nir_shader *nir;
    uint32_t bcsel_exp;
+   uint32_t used_hit_fields;
+   bool used_hit_fields_valid;
 };
 
 struct hk_ray_tracing_pipeline {
