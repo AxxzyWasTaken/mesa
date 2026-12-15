@@ -320,15 +320,17 @@ test_zclear_depth_load(void)
    }
 }
 
-/* AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC is enabled on G16G and G17P; other chips
- * stay off until hardware-verified. */
+/* AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC is enabled on G13X, G14G, G15G, G16G,
+ * and G17P; other chips stay off until hardware-verified. */
 static void
 test_fragment_shader_barycentric(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) ==
-                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G13X || c == AGX_CHIP_G14G ||
+                     c == AGX_CHIP_G15G || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
    }
 }

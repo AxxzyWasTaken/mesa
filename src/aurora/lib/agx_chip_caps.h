@@ -95,8 +95,8 @@ enum agx_chip_cap {
 
    /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
     * interpolation and explicit per-vertex flat bindings) is enabled on this
-    * chip. Qualified on G16G and G17P; other chips stay off until
-    * hardware-verified. */
+    * chip. Qualified on G13X, G14G, G15G, G16G, and G17P; other chips stay off
+    * until hardware-verified. */
    AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC = 1u << 13,
 
    /* Single-sample depth-only render passes (no colour or stencil attachments,
@@ -133,14 +133,15 @@ enum agx_chip_cap {
  */
 #define AGX_CHIP_CAPS(X, ...)                                                  \
    X(G13G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
-   X(G13X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
-   X(G14G, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
+   X(G13X, AGX_CAPS_AGX2 | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC, __VA_ARGS__)   \
+   X(G14G, AGX_CAPS_AGX2 | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC, __VA_ARGS__)   \
    X(G14X, AGX_CAPS_AGX2, __VA_ARGS__)                                         \
    X(G15P, 0, __VA_ARGS__)                                                     \
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
-        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY,           \
+        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
+        AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC,                                   \
      __VA_ARGS__)                                                              \
    X(G15S,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
