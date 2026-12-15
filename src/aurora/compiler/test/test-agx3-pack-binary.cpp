@@ -15660,8 +15660,11 @@ TEST_F(AGX3PackBinary, ReciprocalWidthsRefuseUngroundedModes)
          src.channels_m1 = 1;
       if (mode == 11)
          src = agx_immediate(0);
+      /* Aligned 16- and 32-bit uniforms (u0..u511 / even u0..u510) are now
+       * encoded natively by agx3b_alu_unary_uniform(); odd 32-bit uniforms
+       * remain refused. */
       if (mode == 12)
-         src = agx_uniform(0, AGX_SIZE_16);
+         src = agx_uniform(1, AGX_SIZE_32);
       /* 192, not 128: f2 and f18 of f32rcp ep0 accept [0, 191] in Apple's own
        * composer tables, with 192 distinct encodings and no aliasing, and the
        * packer's gate now agrees with them rather than refusing sixty-four

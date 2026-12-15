@@ -19734,6 +19734,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             continue;
          }
 
+         enum agx3b_unary_float_op unary_uop;
+         if (agx3b_uniform_unary_float_instruction(ctx, I, true, &unary_uop)) {
+            const agx_index dest = I->dest[0], src = I->src[0];
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+            if (!agx3b_alu_unary_uniform(enc, unary_uop, dest.value, src.value,
+                                         dest.size == AGX_SIZE_16,
+                                         src.size == AGX_SIZE_16, src.abs,
+                                         src.neg, dest.cache, wait, bytes,
+                                         &len) ||
+                !agx3_append(emission, bytes, len))
+               AGX3_REFUSE(I);
+            continue;
+         }
+
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_SRSQRT) {
             if (enc == AGX_ISA_ENCODING_AGX3C && wait) {
