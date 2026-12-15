@@ -196,7 +196,7 @@ test_mesh_line_stipple_lowering(void)
       nir_shader *s = build_simple_line_mesh_shader();
       struct agx_m5_mesh_varyings v = {0};
       bool gathered = m5 ? agx_m5_mesh_gather_varyings(s, &v)
-                         : agx_gen1_mesh_gather_varyings(s, &v);
+                         : agx_gen1_mesh_gather_varyings(s, &v, 0);
       assert(gathered);
       assert(v.size == 4);
 

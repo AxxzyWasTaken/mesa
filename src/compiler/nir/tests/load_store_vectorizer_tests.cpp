@@ -2238,6 +2238,41 @@ TEST_F(nir_load_store_vectorize_test, ssbo_offset_overflow_robust_indirect_strid
    ASSERT_EQ(count_intrinsics(nir_intrinsic_load_ssbo), 1);
 }
 
+/* Robust SSBO loads checked as a whole merge only the parts of one composite
+ * load: the columns of a matrix the shader loads at once, not two loads that
+ * happen to be adjacent.
+ */
+TEST_F(nir_load_store_vectorize_test, ssbo_robust_whole_access_composite_parts)
+{
+   options.bounded_ssbo_loads_whole_access = true;
+   const glsl_type *mat = glsl_explicit_matrix_type(
+      glsl_matrix_type(GLSL_TYPE_FLOAT, 2, 2), 8, false);
+   nir_variable *var = nir_variable_create(
+      b->shader, nir_var_mem_ssbo, glsl_array_type(mat, 0, 16), "var");
+   nir_deref_instr *deref = nir_build_deref_var(b, var);
+   nir_def *index = nir_load_local_invocation_index(b);
+
+   nir_deref_instr *whole = nir_build_deref_array(b, deref, index);
+   nir_load_deref_with_access(b, nir_build_deref_array_imm(b, whole, 0),
+                              ACCESS_COMPOSITE_PART);
+   nir_load_deref_with_access(b, nir_build_deref_array_imm(b, whole, 1),
+                              ACCESS_COMPOSITE_PART);
+
+   nir_deref_instr *apart =
+      nir_build_deref_array(b, deref, nir_iadd_imm(b, index, 1));
+   nir_load_deref(b, nir_build_deref_array_imm(b, apart, 0));
+   nir_load_deref(b, nir_build_deref_array_imm(b, apart, 1));
+
+   nir_validate_shader(b->shader, NULL);
+   ASSERT_EQ(count_intrinsics(nir_intrinsic_load_deref), 4);
+
+   EXPECT_TRUE(run_vectorizer(nir_var_mem_ssbo, false, nir_var_mem_ssbo));
+
+   ASSERT_EQ(count_intrinsics(nir_intrinsic_load_deref), 3);
+   EXPECT_EQ(nir_intrinsic_access(get_intrinsic(nir_intrinsic_load_deref, 0)),
+             ACCESS_COMPOSITE_PART);
+}
+
 TEST_F(nir_load_store_vectorize_test, shared_offset_overflow_robust_indirect_stride12)
 {
    nir_variable *var = nir_variable_create(b->shader, nir_var_mem_shared,

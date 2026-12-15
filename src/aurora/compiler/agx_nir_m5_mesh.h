@@ -67,6 +67,17 @@ struct agx_m5_mesh_varyings {
    uint16_t spill_root_B;
    /* Set by the lowering: bytes of the pool slot it uses, 0 for none. */
    uint32_t spill_B;
+   /* G17P PerVertexKHR inputs: the 32-bit words of each user slot that every
+    * vertex stores in the vertex area of the per-primitive storage, after
+    * the max_primitives records; each record then also holds its corners'
+    * vertex indices, a byte each, in word corner_word. All zero: no vertex
+    * area. Set before agx_gen1_mesh_record_layout(), which fills the rest. */
+   uint8_t vertex_comps[64];
+   uint16_t max_primitives;
+   uint8_t vertex_first[64];
+   uint8_t vertex_words;
+   uint8_t corner_word;
+   uint32_t vertex_area_B;
 };
 
 /* A mesh workgroup's slot of the spill pool (agx_mesh_spill_root). base is
@@ -99,7 +110,11 @@ bool agx_nir_lower_m5_task_payload(nir_shader *shader, unsigned max_payload_B,
 bool agx_nir_lower_m5_task(nir_shader *shader, unsigned max_payload_B,
                            bool grid_record);
 bool agx_nir_lower_m5_mesh_task_record(nir_shader *shader);
-bool agx_gen1_mesh_gather_varyings(const nir_shader *, struct agx_m5_mesh_varyings *);
+/* per_vertex_slots: the slots a fragment shader reads as PerVertexKHR inputs,
+ * whose values the mesh shader stores per vertex (UINT64_MAX: every user
+ * slot, for a fragment shader not known yet); 0 for none. */
+bool agx_gen1_mesh_gather_varyings(const nir_shader *, struct agx_m5_mesh_varyings *,
+                                   uint64_t per_vertex_slots);
 void agx_mesh_reserve_line_stipple(struct agx_m5_mesh_varyings *v, bool m5_mesh,
                                    uint16_t root_B);
 struct nir_def *agx_nir_mesh_line_stipple_record(struct nir_builder *b,
