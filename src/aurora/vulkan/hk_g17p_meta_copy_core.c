@@ -582,12 +582,16 @@ hk_g17p_buffer_to_image_copy_supported(
                         ? VK_FORMAT_R32_UINT
                         : VK_FORMAT_R16_UINT;
    } else if ((copy->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-               copy->format == VK_FORMAT_D16_UNORM_S8_UINT) &&
+               copy->format == VK_FORMAT_D16_UNORM_S8_UINT ||
+               copy->format == VK_FORMAT_S8_UINT) &&
               copy->aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
-      /* A compressed stencil plane takes the same graphics copy through its
-       * bit-compatible R8_UINT view, in the same single-level 2D shapes. */
-      if (copy->plane_count != 2 || copy->image_type != VK_IMAGE_TYPE_2D ||
-          copy->mip_levels != 1 ||
+      /* A compressed stencil plane (split or standalone S8_UINT) takes the
+       * same graphics copy through its bit-compatible R8_UINT view, in the
+       * same single-level 2D shapes. */
+      const unsigned expected_planes =
+         copy->format == VK_FORMAT_S8_UINT ? 1 : 2;
+      if (copy->plane_count != expected_planes ||
+          copy->image_type != VK_IMAGE_TYPE_2D || copy->mip_levels != 1 ||
           (copy->array_layers != 1 && !agx_chip_agx3_path(copy->chip)))
          return false;
       plane_format = VK_FORMAT_R8_UINT;

@@ -48,7 +48,7 @@ agx3_copy_encode_reg16(enum agx_isa_encoding encoding, uint16_t dest_half,
    const unsigned slots = agx3c ? 8 : 6;
    if (out == NULL || len == NULL ||
        (encoding != AGX_ISA_ENCODING_AGX3B && !agx3c) ||
-       dest_half >= (agx3c ? 256 : AGX3_COPY_REG16_DEST_HALVES) || src_half >= 256 ||
+       dest_half >= 256 || src_half >= 256 ||
        wait_mask >= (1u << slots) || (src_cache && src_discard))
       return false;
 
@@ -68,7 +68,7 @@ agx3_copy_encode_reg16(enum agx_isa_encoding encoding, uint16_t dest_half,
          overrides[n++] = (struct agx3_field_kv)KV(30 + i, 1);
    }
    for (int ep = dest_half >= AGX3_COPY_REG16_DEST_HALVES ? 1 : 0;
-        ep <= (agx3c ? 1 : 0); ++ep) {
+        ep <= 1; ++ep) {
       if (agx3_bind_compose(encoding, AGX3_MN_copy, ep,
                             agx3c ? baseline_c : baseline_b,
                             agx3c ? AGX3_COPY_ARRAY_SIZE(baseline_c)
@@ -86,9 +86,8 @@ agx3_copy_encode_reg32(enum agx_isa_encoding encoding, uint16_t dest_half,
                        uint8_t out[AGX3_COPY_MAX_LENGTH], uint8_t *len)
 {
    if (out == NULL || len == NULL || encoding != AGX_ISA_ENCODING_AGX3B ||
-       dest_half >= 128 || src_half >= 256 || ((dest_half | src_half) & 1) ||
-       wait_mask >= (1u << 6) || (wait_mask & (wait_mask - 1)) ||
-       (src_cache && src_discard))
+       dest_half >= 256 || src_half >= 256 || ((dest_half | src_half) & 1) ||
+       wait_mask >= (1u << 6) || (src_cache && src_discard))
       return false;
 
    const struct agx3_field_kv baseline[] = {
@@ -106,9 +105,14 @@ agx3_copy_encode_reg32(enum agx_isa_encoding encoding, uint16_t dest_half,
       if (wait_mask & (1u << i))
          overrides[n++] = (struct agx3_field_kv)KV(30 + i, 1);
    }
-   return agx3_bind_compose(encoding, AGX3_MN_copy, 0, baseline,
+   for (int ep = dest_half >= AGX3_COPY_REG16_DEST_HALVES ? 1 : 0; ep <= 1;
+        ++ep) {
+      if (agx3_bind_compose(encoding, AGX3_MN_copy, ep, baseline,
                             AGX3_COPY_ARRAY_SIZE(baseline), overrides, n,
-                            out, len);
+                            out, len))
+         return true;
+   }
+   return false;
 }
 
 bool
@@ -240,7 +244,7 @@ agx3_copy_encode_uniform_to_reg16(enum agx_isa_encoding encoding,
    const bool m5 = encoding == AGX_ISA_ENCODING_AGX3C;
    if (out == NULL || len == NULL ||
        (encoding != AGX_ISA_ENCODING_AGX3B && !m5) ||
-       dest_half >= (m5 ? 256 : 128) || uniform_half >= 512)
+       dest_half >= 256 || uniform_half >= 512)
       return false;
 
    /* The 16-bit widths of agx3_copy_encode_reg16() with the uniform source

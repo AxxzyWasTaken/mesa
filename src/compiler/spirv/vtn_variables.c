@@ -807,6 +807,13 @@ _vtn_variable_load_store(struct vtn_builder *b, bool load,
    case GLSL_TYPE_INTERFACE:
    case GLSL_TYPE_ARRAY:
    case GLSL_TYPE_STRUCT: {
+      /* Bounds-checked as a whole, the parts of a composite storage load are
+       * one access and may be checked together.
+       */
+      if (load && ptr->mode == vtn_variable_mode_ssbo &&
+          b->shader->options->bounded_ssbo_loads_whole_access)
+         access |= ACCESS_COMPOSITE_PART;
+
       unsigned elems = glsl_get_length(ptr->type->pointed->type);
       struct vtn_access_chain chain = {
          .length = 1,

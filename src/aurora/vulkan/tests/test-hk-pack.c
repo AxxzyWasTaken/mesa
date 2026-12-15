@@ -2975,9 +2975,24 @@ test_empty_cb_bridging(void)
    }
 }
 
+static void
+test_placement(void)
+{
+   T("short direct", hk_placement_cost(65536, 1, false, 53) == AGX_PLACEMENT_LIGHT);
+   T("expensive direct", hk_placement_cost(65536, 1, false, 1024) == AGX_PLACEMENT_HEAVY);
+   T("mixed", hk_placement_cost(65536, 2, false, 1024) == 0);
+   T("indirect", hk_placement_cost(65536, 1, true, 1024) == 0);
+   T("unknown trip count", hk_placement_cost(65536, 1, false, 0) == 0);
+   T("saturation", hk_placement_cost(UINT64_MAX, 1, false, 1024) == 0);
+   T("memory", hk_placement_ops(50, 3, 2, false, 0) == 55);
+   T("loop", hk_placement_ops(68, 1, 0, true, 1536) == 1537);
+   T("unknown loop", hk_placement_ops(68, 1, 0, true, 0) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
+   test_placement();
    const bool negctl = argc > 1 && !strcmp(argv[1], "--negctl");
    test_context = ralloc_context(NULL);
    if (!test_context)

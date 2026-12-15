@@ -352,14 +352,14 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
          }
       }
 
-      if ((is_agx3b || is_g18g) && I->op == AGX_OPCODE_MOV &&
+      if (is_g18g && I->op == AGX_OPCODE_MOV &&
           I->nr_dests >= 1 && I->nr_srcs >= 1 &&
           I->src[0].type == AGX_INDEX_UNIFORM)
          cap_ssa_limit(limits, flags, alloc, I->dest[0],
                        AGX3_COPY_REG16_DEST_HALVES, 0, &any);
 
       if (I->op == AGX_OPCODE_PHI && I->nr_dests >= 1 && phi_reads_uniform(I) &&
-          (is_g18g || (is_agx3b && I->dest[0].size == AGX_SIZE_16)))
+          is_g18g)
          cap_ssa_limit(limits, flags, alloc, I->dest[0],
                        AGX3_COPY_REG16_DEST_HALVES, 0, &any);
 
@@ -369,6 +369,10 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
          if (I->nr_srcs >= 1)
             cap_ssa_limit(limits, flags, alloc, I->src[0], 192u, 0, &any);
       }
+
+      if (is_agx3b &&
+          agx3b_uniform_unary_float_instruction(ctx, I, false, NULL))
+         cap_ssa_limit(limits, flags, alloc, I->dest[0], 192u, 0, &any);
 
       if (is_agx3b && I->op == AGX_OPCODE_CONVERT && I->nr_dests == 1 &&
           I->nr_srcs == 2 && I->src[0].type == AGX_INDEX_IMMEDIATE &&

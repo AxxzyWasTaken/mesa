@@ -25,19 +25,16 @@ extern "C" {
 
 /* The compact COPY's destination field (f2) is seven bits wide at EVERY
  * width, so no four-byte copy can name a destination at or above this half
- * index. G17P half copies refuse there; G17S uses its eight-byte ep1 half
- * copy, and the 32-bit uniform form uses ten-byte ep1. Register allocation
- * uses this boundary for G17P half-copy restrictions. The SOURCE fields are not
- * narrow this way: Apple's own ep0 copies carry sources well past it. */
+ * index. AGX3B escalates to ten-byte ep1 and AGX3C to eight-byte ep1 at or
+ * above this boundary (and when multi-slot waits do not fit ep0); G18G keeps
+ * its seven-bit uniform copy bound here. The SOURCE fields are not narrow this
+ * way: Apple's own ep0 copies carry sources well past it. */
 #define AGX3_COPY_REG16_DEST_HALVES 128u
 
 /*
- * Encode `copy dest32, uniform32` (half-register indices). Destinations below
- * half 128 use compact ep0 (7-bit f2); half 128+ use extended ep1.
- */
-/*
- * Encode `copy dest16, src16` (ep0 below half 128, ep1 from half 128 to keep
- * the high destination bit), with scoreboard waits on f30 + (slot - 1).
+ * Encode `copy dest16, src16` and `copy dest32, src32` (ep0 below half 128
+ * when the wait mask fits ep0, ep1 from half 128 or for general multi-slot
+ * waits), with scoreboard waits on f30 + (slot - 1).
  */
 bool agx3_copy_encode_reg16(enum agx_isa_encoding encoding, uint16_t dest_half,
                             uint16_t src_half, bool dest_cache, bool src_cache,
@@ -81,7 +78,8 @@ bool agx3_copy_encode_uniform_to_reg32(enum agx_isa_encoding encoding,
                                        uint8_t *len);
 
 /*
- * Encode `copy dest16, uniform16` (f9=2, f10=1, f23=3, f24=1, f17=uniform).
+ * Encode `copy dest16, uniform16` (f9=2, f10=1, f23=3, f24=1, f17=uniform):
+ * ep0 below half 128, ep1 from half 128 on AGX3B (10 B) and AGX3C (8 B).
  * Carries no wait bits; callers must retire pending producers before issuing.
  */
 bool agx3_copy_encode_uniform_to_reg16(enum agx_isa_encoding encoding,

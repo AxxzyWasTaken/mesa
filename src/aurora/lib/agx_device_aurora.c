@@ -94,7 +94,7 @@ agx_aurora_v2_open_device(struct agx_device *dev)
    const char *c = getenv("AURORA_GPU_CACHED");
    const bool uncached = u && !strcmp(u, "1");
    st->gpu_cached = !uncached && c && !strcmp(c, "1");
-   st->code_cached = !uncached && !c;
+   st->private_cached = !uncached && !c;
 
    dev->aurora_v2 = st;
    return true;
@@ -290,7 +290,14 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS)
       f |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL)
+   /* Opt in per packet. Use the same explicit synchronization as on
+    * existing multi-channel queues and never spread in both layers. */
+   const uint64_t placement = DRM_AURORA_FEAT_COMPUTE_PLACEMENT |
+                              DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR |
+                              DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION;
+   dev->compute_placement = (info.feat_compat & placement) == placement;
+   if (dev->compute_placement ||
+       (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL))
       f |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
    /* Per-dispatch storage: the kernel sizes the compute pool from the
     * program list carried in DRM_AURORA_SUB_RESOURCES. */
@@ -324,6 +331,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * on M5. */
    if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RAY_QUERY)
       f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   if (info.feat_compat & DRM_AURORA_FEAT_ZLS_DEPTH_ONLY)
+      f |= DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
    p->features = f;
 
    return sizeof(*p);
@@ -450,7 +459,11 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          dst->prot |= DRM_AURORA_VM_PROT_READ;
       if (src->flags & DRM_ASAHI_BIND_WRITE)
          dst->prot |= DRM_AURORA_VM_PROT_WRITE;
-      if (dst->op != DRM_AURORA_VM_BIND_OP_UNMAP && dev->aurora_v2->gpu_cached)
+      if (dst->op != DRM_AURORA_VM_BIND_OP_UNMAP &&
+          (dev->aurora_v2->gpu_cached ||
+           (dst->op == DRM_AURORA_VM_BIND_OP_MAP &&
+            dev->aurora_v2->private_cached &&
+            (src->flags & AGX_BIND_CACHED))))
          dst->prot |= DRM_AURORA_VM_PROT_CACHED;
    }
 
@@ -1651,8 +1664,18 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          pkt.body.prior_render = agx_aurora_v2_prior_render(
             st->info.feat_compat, q->submitted_renders, !q->ordinals_desynced,
             renders, hdr.vdm_barrier, prior_vdm);
-         pkt.body.prior_compute =
-            hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
+         if (dev->compute_placement) {
+            pkt.body.compute_flags |=
+               (c.flags & AGX_PLACEMENT_LIGHT) ? DRM_AURORA_COMPUTE_COST_LIGHT :
+               (c.flags & AGX_PLACEMENT_HEAVY) ? DRM_AURORA_COMPUTE_COST_HEAVY :
+                                                 DRM_AURORA_COMPUTE_COST_AUTO;
+            pkt.body.prior_compute = agx_aurora_v2_prior_compute(
+               st->info.feat_compat, q->submitted_computes,
+               !q->ordinals_desynced, computes, hdr.cdm_barrier, prior_cdm);
+         } else {
+            pkt.body.prior_compute =
+               hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
+         }
 
          struct {
             struct drm_aurora_sub_hdr hdr;

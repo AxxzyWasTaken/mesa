@@ -54,7 +54,7 @@
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx3_cdm_decode_core.h"
 #include "aurora/lib/agx_tile_mip.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "compiler/glsl_types.h"
@@ -555,7 +555,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
    bool ok = true;
 
    const bool want_ix =
-      agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE);
+      agx_chip_gen9_interchange(dev->chip);
    bool ext_only = true;
    const bool ix_bgra = screen->is_dmabuf_modifier_supported(
       screen, DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -4049,7 +4049,7 @@ main(void)
     * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B. */
    if (agx_chip_native_agx3(dev->chip)) {
       const bool want_depth_comp =
-         agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION);
+         agx_chip_gen9_depth_compression(dev->chip);
       const struct {
          enum pipe_texture_target target;
          enum pipe_format format;
