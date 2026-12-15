@@ -27,10 +27,13 @@ struct test_provider {
  * it takes for it to advance to gpu_seq_next (0 = never).
  */
 static uint32_t gpu_seq;
+static uint32_t gpu_seq_b;
 static uint32_t gpu_seq_next;
 static unsigned gpu_seq_advance_after;
 static unsigned passed_calls;
 static const void *passed_src;
+static bool force_unknown;
+static bool binary_wait_returns_etime;
 
 static void
 require(bool condition, const char *message)
@@ -69,11 +72,50 @@ handle_to_fd(struct util_sync_provider *p, uint32_t handle, int *fd)
 }
 
 static int
+mock_reset(struct util_sync_provider *base, const uint32_t *handles,
+           uint32_t count)
+{
+   return 0;
+}
+
+static int
+mock_signal(struct util_sync_provider *base, const uint32_t *handles,
+            uint32_t count)
+{
+   return 0;
+}
+
+static int
+mock_import_sync_file(struct util_sync_provider *base, uint32_t handle, int fd)
+{
+   return 0;
+}
+
+static int
+mock_export_sync_file(struct util_sync_provider *base, uint32_t handle, int *fd)
+{
+   *fd = 88;
+   return 0;
+}
+
+static int
+mock_transfer(struct util_sync_provider *base, uint32_t dst_handle,
+              uint64_t dst_point, uint32_t src_handle, uint64_t src_point,
+              uint32_t flags)
+{
+   return 0;
+}
+
+static int
 binary_wait(struct util_sync_provider *base, uint32_t *handles,
             unsigned count, int64_t timeout, unsigned flags, uint32_t *first)
 {
    struct test_provider *p = (struct test_provider *)base;
    p->kernel_waits++;
+   if (binary_wait_returns_etime) {
+      errno = ETIME;
+      return -1;
+   }
    return 0;
 }
 
@@ -96,14 +138,25 @@ query(struct util_sync_provider *base, uint32_t *handles, uint64_t *points,
    return 0;
 }
 
-static bool
-host_seq_passed(struct vk_device *device, const void *src, uint32_t seq)
+static int queue_a, queue_b;
+
+static enum vk_host_seq_status
+host_seq_status(struct vk_device *device, const void *src, uint32_t seq)
 {
    passed_calls++;
    passed_src = src;
+   if (force_unknown)
+      return VK_HOST_SEQ_UNKNOWN;
    if (gpu_seq_advance_after && passed_calls >= gpu_seq_advance_after)
       gpu_seq = gpu_seq_next;
-   return (int32_t)(gpu_seq - seq) >= 0;
+   uint32_t cur = (src == &queue_b) ? gpu_seq_b : gpu_seq;
+   return (int32_t)(cur - seq) >= 0 ? VK_HOST_SEQ_PASSED : VK_HOST_SEQ_PENDING;
+}
+
+static bool
+host_seq_passed(struct vk_device *device, const void *src, uint32_t seq)
+{
+   return host_seq_status(device, src, seq) == VK_HOST_SEQ_PASSED;
 }
 
 struct fixture {
@@ -114,11 +167,18 @@ struct fixture {
    struct vk_drm_syncobj binary;
 };
 
-static int queue_a, queue_b;
-
 static void
 fixture_init(struct fixture *f, uint32_t spin_us)
 {
+   gpu_seq = 0;
+   gpu_seq_b = 0;
+   gpu_seq_next = 0;
+   gpu_seq_advance_after = 0;
+   passed_calls = 0;
+   passed_src = NULL;
+   force_unknown = false;
+   binary_wait_returns_etime = false;
+
    memset(f, 0, sizeof(*f));
    f->device._lost.reported = true;
    f->device.host_seq_passed = host_seq_passed;
@@ -129,6 +189,11 @@ fixture_init(struct fixture *f, uint32_t spin_us)
       .destroy = destroy,
       .fd_to_handle = fd_to_handle,
       .handle_to_fd = handle_to_fd,
+      .reset = mock_reset,
+      .signal = mock_signal,
+      .import_sync_file = mock_import_sync_file,
+      .export_sync_file = mock_export_sync_file,
+      .transfer = mock_transfer,
       .wait = binary_wait,
       .timeline_wait = timeline_wait,
       .query = query,
@@ -148,10 +213,13 @@ fixture_init(struct fixture *f, uint32_t spin_us)
            "binary init");
 
    gpu_seq = 0;
+   gpu_seq_b = 0;
    gpu_seq_next = 0;
    gpu_seq_advance_after = 0;
    passed_calls = 0;
    passed_src = NULL;
+   force_unknown = false;
+   binary_wait_returns_etime = false;
 }
 
 static VkResult
@@ -281,11 +349,11 @@ test_uncovered_waits_use_kernel(void)
    require(wait_one(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE) == VK_SUCCESS &&
            f.provider.kernel_waits == 2, "binary wait skipped the kernel");
 
-   /* Wait-any and wait-pending keep their kernel semantics */
+   /* Wait-any uses host_seq when covered and passed; wait-pending stays kernel */
    require(wait_one(&f, &f.timeline, 6, VK_SYNC_WAIT_ANY) == VK_SUCCESS &&
-           f.provider.kernel_waits == 3, "wait-any skipped the kernel");
+           f.provider.kernel_waits == 2, "wait-any did not use host_seq");
    require(wait_one(&f, &f.timeline, 6, VK_SYNC_WAIT_PENDING) == VK_SUCCESS &&
-           f.provider.kernel_waits == 4, "wait-pending skipped the kernel");
+           f.provider.kernel_waits == 3, "wait-pending skipped the kernel");
 
    /* An older signal never lowers the record */
    vk_drm_syncobj_set_host_seq(&f.device, &f.timeline.base, &queue_b, 9, 2);
@@ -463,6 +531,282 @@ test_pipelined_ring_and_inexact_no_spin(void)
    printf("pipelined ring and inexact no-spin: PASS\n");
 }
 
+static void
+init_binary(struct fixture *f, struct vk_drm_syncobj *sobj,
+            enum vk_sync_flags flags)
+{
+   memset(sobj, 0, sizeof(*sobj));
+   sobj->base.type = &f->type;
+   sobj->base.flags = flags;
+   require(f->type.init(&f->device, &sobj->base, 0) == VK_SUCCESS,
+           "binary init");
+}
+
+static VkResult
+wait_many_timeout(struct fixture *f, uint32_t count,
+                  const struct vk_sync_wait *waits,
+                  enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
+{
+   return f->type.wait_many(&f->device, count, waits, flags, abs_timeout_ns);
+}
+
+static void
+test_binary_fence_poll_spin_and_reset(void)
+{
+   struct fixture f;
+   fixture_init(&f, 100);
+   f.device.host_seq_status = host_seq_status;
+
+   uint64_t gen = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &f.binary.base);
+   require(gen != 0, "prepare binary returned 0");
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &f.binary.base, &queue_a, 10, gen);
+
+   /* Before seq 10: timeout == 0 poll returns VK_TIMEOUT with 0 kernel waits. */
+   gpu_seq = 9;
+   require(wait_one_timeout(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           f.provider.kernel_waits == 0,
+           "binary poll did not return VK_TIMEOUT without kernel");
+   require(vk_drm_syncobj_host_seq_query_sync(&f.device, &f.binary.base, 0) ==
+              VK_HOST_SEQ_PENDING,
+           "binary query_sync should be PENDING");
+   require(!vk_drm_syncobj_host_seq_is_signaled(&f.device, &f.binary.base, 0),
+           "pending binary reported signaled");
+
+   /* Short timeout (10 us) returns VK_TIMEOUT with 0 kernel waits & 0 spin misses. */
+   require(wait_one_timeout(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE,
+                            os_time_get_absolute_timeout(10000)) == VK_TIMEOUT &&
+           f.provider.kernel_waits == 0 &&
+           p_atomic_read(&f.device.host_seq_spin_misses) == 0,
+           "short binary timeout hit kernel or counted miss");
+
+   /* Unknown status falls back to kernel (never silently returns VK_TIMEOUT). */
+   force_unknown = true;
+   binary_wait_returns_etime = true;
+   require(wait_one_timeout(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           f.provider.kernel_waits == 1,
+           "unknown status did not fall back to kernel");
+   force_unknown = false;
+   binary_wait_returns_etime = false;
+
+   /* Spin sees completion land without kernel wait. */
+   f.device.host_seq_spin_us = 10000;
+   gpu_seq_next = 10;
+   gpu_seq_advance_after = passed_calls + 4;
+   require(wait_one(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE) == VK_SUCCESS &&
+           f.provider.kernel_waits == 1,
+           "binary spin hit fell back to kernel");
+   require(vk_drm_syncobj_host_seq_is_signaled(&f.device, &f.binary.base, 0),
+           "passed binary not reported signaled");
+
+   /* Instant poll returns VK_SUCCESS with 0 kernel waits. */
+   require(wait_one_timeout(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 1,
+           "passed binary poll hit kernel");
+
+   /* vkResetFences clears host_seq so post-reset poll NEVER returns falsely signaled
+    * even though gpu_seq >= old seq 10! */
+   require(f.type.reset(&f.device, &f.binary.base) == VK_SUCCESS, "reset");
+   require(f.binary.host_seq_src == NULL, "reset kept host_seq_src");
+   binary_wait_returns_etime = true;
+   require(wait_one_timeout(&f, &f.binary, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           f.provider.kernel_waits == 2,
+           "post-reset binary returned falsely signaled or skipped kernel");
+
+   /* reset_many clears all fences. */
+   struct vk_drm_syncobj b2;
+   init_binary(&f, &b2, 0);
+   gen = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &f.binary.base);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &f.binary.base, &queue_a, 10, gen);
+   uint64_t gen2 = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &b2.base);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &b2.base, &queue_a, 10, gen2);
+   struct vk_sync *reset_list[2] = { &f.binary.base, &b2.base };
+   require(f.type.reset_many(&f.device, 2, reset_list) == VK_SUCCESS, "reset_many");
+   require(f.binary.host_seq_src == NULL && b2.host_seq_src == NULL,
+           "reset_many kept host_seq_src");
+
+   /* Generation race: concurrent reset between prepare and set drops stale publish. */
+   gen = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &f.binary.base);
+   require(f.type.reset(&f.device, &f.binary.base) == VK_SUCCESS, "concurrent reset");
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &f.binary.base, &queue_a, 10, gen);
+   require(f.binary.host_seq_src == NULL,
+           "stale publish survived concurrent reset");
+
+   printf("binary fence poll, spin, reset, and gen race: PASS\n");
+}
+
+static void
+test_binary_multi_fence_all_any_and_mixed(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+   f.device.host_seq_status = host_seq_status;
+
+   struct vk_drm_syncobj f1, f2, f3, ext;
+   init_binary(&f, &f1, 0);
+   init_binary(&f, &f2, 0);
+   init_binary(&f, &f3, 0);
+   init_binary(&f, &ext, 0);
+
+   /* f1 = queue_a@5, f2 = queue_a@10, f3 = queue_b@8, ext = uncovered */
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &f1.base, &queue_a, 5, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &f2.base, &queue_a, 10, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &f3.base, &queue_b, 8, 0);
+
+   const struct vk_sync_wait same_q[2] = {
+      { .sync = &f1.base }, { .sync = &f2.base },
+   };
+   gpu_seq = 4;
+   require(wait_many_timeout(&f, 2, same_q, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           wait_many_timeout(&f, 2, same_q, VK_SYNC_WAIT_ANY, 0) == VK_TIMEOUT &&
+           f.provider.kernel_waits == 0,
+           "same-queue all/any pending hit kernel");
+
+   /* seq 7: f1 passed, f2 still pending -> WAIT_ANY succeeds, WAIT_ALL times out. */
+   gpu_seq = 7;
+   require(wait_many_timeout(&f, 2, same_q, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           wait_many_timeout(&f, 2, same_q, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 0,
+           "same-queue partial completion failed");
+
+   gpu_seq = 10;
+   require(wait_many_timeout(&f, 2, same_q, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 0,
+           "same-queue all passed hit kernel");
+
+   /* Multi-queue f1 (q_a@5) + f3 (q_b@8). */
+   const struct vk_sync_wait multi_q[2] = {
+      { .sync = &f1.base }, { .sync = &f3.base },
+   };
+   gpu_seq = 5;
+   gpu_seq_b = 7;
+   require(wait_many_timeout(&f, 2, multi_q, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           wait_many_timeout(&f, 2, multi_q, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 0,
+           "multi-queue partial completion failed");
+   gpu_seq_b = 8;
+   require(wait_many_timeout(&f, 2, multi_q, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 0,
+           "multi-queue all passed hit kernel");
+
+   /* Mixed host_seq (f2 = q_a@10) + uncovered (ext): */
+   const struct vk_sync_wait mixed[2] = {
+      { .sync = &f2.base }, { .sync = &ext.base },
+   };
+   gpu_seq = 9;
+   /* Mixed WAIT_ALL poll with covered fence PENDING -> VK_TIMEOUT (0 kernel)! */
+   require(wait_many_timeout(&f, 2, mixed, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT &&
+           f.provider.kernel_waits == 0,
+           "mixed WAIT_ALL poll with pending fence hit kernel");
+   /* Mixed WAIT_ANY with covered fence PENDING -> MUST hit kernel for ext! */
+   require(wait_many_timeout(&f, 2, mixed, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 1,
+           "mixed WAIT_ANY pending skipped kernel");
+   /* Mixed WAIT_ANY with covered fence PASSED -> VK_SUCCESS (0 new kernel)! */
+   gpu_seq = 10;
+   require(wait_many_timeout(&f, 2, mixed, VK_SYNC_WAIT_ANY, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 1,
+           "mixed WAIT_ANY passed hit kernel");
+   /* Mixed WAIT_ALL with covered fence PASSED -> MUST hit kernel for ext! */
+   require(wait_many_timeout(&f, 2, mixed, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+           f.provider.kernel_waits == 2,
+           "mixed WAIT_ALL passed skipped kernel");
+
+   /* WAIT_ANY over two timelines must only advance host_seq_seen on the passed one. */
+   struct vk_drm_syncobj tl_a, tl_b;
+   memset(&tl_a, 0, sizeof(tl_a));
+   memset(&tl_b, 0, sizeof(tl_b));
+   tl_a.base.type = &f.type;
+   tl_a.base.flags = VK_SYNC_IS_TIMELINE;
+   tl_b.base.type = &f.type;
+   tl_b.base.flags = VK_SYNC_IS_TIMELINE;
+   require(f.type.init(&f.device, &tl_a.base, 0) == VK_SUCCESS &&
+           f.type.init(&f.device, &tl_b.base, 0) == VK_SUCCESS, "tl init");
+   vk_drm_syncobj_set_host_seq(&f.device, &tl_a.base, &queue_a, 5, 10);
+   vk_drm_syncobj_set_host_seq(&f.device, &tl_b.base, &queue_b, 20, 30);
+   gpu_seq = 5;
+   gpu_seq_b = 1;
+   const struct vk_sync_wait tl_any[2] = {
+      { .sync = &tl_a.base, .wait_value = 10 },
+      { .sync = &tl_b.base, .wait_value = 30 },
+   };
+   require(wait_many_timeout(&f, 2, tl_any, VK_SYNC_WAIT_ANY, INT64_MAX) == VK_SUCCESS &&
+           f.provider.kernel_waits == 2,
+           "timeline WAIT_ANY hit kernel");
+   require(tl_a.host_seq_seen == 10 && tl_b.host_seq_seen == 0,
+           "timeline WAIT_ANY corrupted unpassed timeline host_seq_seen");
+
+   printf("binary multi-fence WAIT_ALL, WAIT_ANY, and mixed: PASS\n");
+}
+
+static void
+test_binary_invalidation_paths(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+   f.device.host_seq_status = host_seq_status;
+
+   struct vk_drm_syncobj dst, src;
+   init_binary(&f, &dst, 0);
+   init_binary(&f, &src, 0);
+
+   /* 1. CPU signal clears host_seq and invalidates pending gen. */
+   uint64_t g = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &src.base);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, g);
+   require(f.type.signal(&f.device, &src.base, 0) == VK_SUCCESS &&
+           src.host_seq_src == NULL, "CPU signal kept host_seq");
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, g);
+   require(src.host_seq_src == NULL, "CPU signal did not bump gen");
+
+   /* 2. signal_many clears binary host_seq. */
+   g = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &src.base);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, g);
+   const struct vk_sync_signal sig = { .sync = &src.base, .signal_value = 0 };
+   require(f.type.signal_many(&f.device, 1, &sig) == VK_SUCCESS &&
+           src.host_seq_src == NULL, "signal_many kept host_seq");
+
+   /* 3. move clears both dst and src host_seq. */
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &dst.base, &queue_a, 10, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, 0);
+   require(f.type.move(&f.device, &dst.base, &src.base) == VK_SUCCESS &&
+           dst.host_seq_src == NULL && src.host_seq_src == NULL,
+           "move kept host_seq");
+
+   /* 4. import/export opaque_fd and sync_file clear host_seq. */
+   int fd = -1;
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, 0);
+   require(f.type.export_sync_file(&f.device, &src.base, &fd) == VK_SUCCESS &&
+           src.host_seq_src == NULL, "export_sync_file kept host_seq");
+
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, 0);
+   require(f.type.import_sync_file(&f.device, &src.base, 5) == VK_SUCCESS &&
+           src.host_seq_src == NULL, "import_sync_file kept host_seq");
+
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, 0);
+   require(f.type.export_opaque_fd(&f.device, &src.base, &fd) == VK_SUCCESS &&
+           src.host_seq_src == NULL, "export_opaque_fd kept host_seq");
+
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, 0);
+   require(f.type.import_opaque_fd(&f.device, &src.base, 5) == VK_SUCCESS &&
+           src.host_seq_src == NULL, "import_opaque_fd kept host_seq");
+
+   /* 5. Shared binary fence ignores prepare and set. */
+   vk_sync_add_flags(&src.base, VK_SYNC_IS_SHARED);
+   require(vk_drm_syncobj_prepare_binary_host_seq(&f.device, &src.base) == 0,
+           "shared binary prepare returned non-zero");
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &src.base, &queue_a, 10, 0);
+   require(src.host_seq_src == NULL, "shared binary accepted set_binary_host_seq");
+
+   /* 6. Binary semaphore wait consume (clear_binary_host_seq) clears & bumps gen. */
+   g = vk_drm_syncobj_prepare_binary_host_seq(&f.device, &dst.base);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &dst.base, &queue_a, 10, g);
+   vk_drm_syncobj_clear_binary_host_seq(&f.device, &dst.base);
+   require(dst.host_seq_src == NULL, "clear_binary_host_seq kept host_seq");
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &dst.base, &queue_a, 10, g);
+   require(dst.host_seq_src == NULL, "clear_binary_host_seq did not bump gen");
+
+   printf("binary invalidation paths: PASS\n");
+}
+
 int
 main(void)
 {
@@ -475,5 +819,8 @@ main(void)
    test_export_and_shared_exclude_host_seq();
    test_host_seq_seen_and_is_signaled();
    test_pipelined_ring_and_inexact_no_spin();
+   test_binary_fence_poll_spin_and_reset();
+   test_binary_multi_fence_all_any_and_mixed();
+   test_binary_invalidation_paths();
    return EXIT_SUCCESS;
 }

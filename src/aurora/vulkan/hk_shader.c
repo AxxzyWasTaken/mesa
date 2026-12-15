@@ -35,6 +35,7 @@
 #include "hk_nir_border_index.h"
 #include "util/u_debug.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
@@ -270,12 +271,38 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
    return AGX3_G17P_MAX_SPILL_B;
 }
 
+/* agx_get_nir_options() returns one of two option sets; each has a copy
+ * that keeps bounded storage loads whole. */
+static nir_shader_compiler_options hk_nir_options_whole_ssbo_loads[2];
+
+static void
+hk_init_nir_options_whole_ssbo_loads(void)
+{
+   hk_nir_options_whole_ssbo_loads[0] = agx_nir_options;
+   hk_nir_options_whole_ssbo_loads[1] =
+      *agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_VERTEX);
+   for (unsigned i = 0; i < 2; ++i)
+      hk_nir_options_whole_ssbo_loads[i].bounded_ssbo_loads_whole_access = true;
+}
+
 const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
-                   UNUSED const struct vk_pipeline_robustness_state *rs)
+                   const struct vk_pipeline_robustness_state *rs)
 {
    struct hk_physical_device *pdev = (struct hk_physical_device *)vk_pdev;
-   return agx_get_nir_options(agx_chip_isa_encoding(pdev->dev.chip), stage);
+   const nir_shader_compiler_options *base =
+      agx_get_nir_options(agx_chip_isa_encoding(pdev->dev.chip), stage);
+
+   /* robustBufferAccess storage loads are clamped as a whole
+    * (lower_load_global_clamped), so their vectors need not be split. */
+   if (rs->storage_buffers ==
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT) {
+      static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+      util_call_once(&once, hk_init_nir_options_whole_ssbo_loads);
+      return &hk_nir_options_whole_ssbo_loads[base == &agx_nir_options ? 0 : 1];
+   }
+
+   return base;
 }
 
 struct spirv_to_nir_options
@@ -9334,6 +9361,51 @@ hk_nir_lower_bounded_ssbo_vector_stores(
    return any;
 }
 
+/* robustBufferAccess lets an out-of-bounds storage read return "values from
+ * anywhere within the memory range(s) bound to the buffer" (zeros are only
+ * required by robustBufferAccess2). Clamp the offset to the last one at which
+ * the whole access, at its own alignment, is inside the descriptor: one umin
+ * per load against a limit that depends only on the descriptor, instead of a
+ * bounds check that redirects the load to the zero page or zeroes its result.
+ * A descriptor smaller than the access (a null one has size 0) reads the zero
+ * page.
+ */
+static void
+lower_load_global_clamped(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = intr->src[0].ssa;
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *bound = intr->src[2].ssa;
+
+   const unsigned load_size =
+      intr->def.bit_size / 8 * intr->def.num_components;
+   /* A constant offset comes with a huge align_mul and align_offset equal to
+    * the offset; capping the alignment keeps the zero-page fallback offset
+    * (align_offset) inside the zero page. */
+   const unsigned align_mul = MIN2(nir_intrinsic_align_mul(intr), 256);
+   const unsigned align_offset = nir_intrinsic_align_offset(intr) % align_mul;
+   assert(offset->bit_size == 32 && bound->bit_size == 32);
+
+   /* The largest offset congruent to align_offset modulo align_mul at which
+    * load_size bytes end within bound, if bound holds one. */
+   nir_def *fits = nir_uge_imm(b, bound, load_size + align_offset);
+   nir_def *limit = nir_iadd_imm(
+      b, nir_iand_imm(b, nir_iadd_imm(b, bound, -(load_size + align_offset)),
+                      ~(align_mul - 1)),
+      align_offset);
+   limit = nir_bcsel(b, fits, limit, nir_imm_int(b, align_offset));
+   base = nir_bcsel(b, fits, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   offset = nir_umin(b, offset, limit);
+
+   nir_def *val = nir_load_global(
+      b, intr->def.num_components, intr->def.bit_size,
+      nir_iadd(b, base, nir_u2u64(b, offset)), .align_mul = align_mul,
+      .align_offset = align_offset, .access = nir_intrinsic_access(intr));
+
+   nir_def_replace(&intr->def, val);
+}
+
 struct global_load_lowering {
    /* Share the record address where the unfolded check pays a 64-bit add
     * per load anyway. On AGX3B the compiler gives device loads an unscaled
@@ -9350,6 +9422,8 @@ struct global_load_lowering {
    /* With soft faults, storage-buffer loads use the soft-fault form as well:
     * load, then zero the value when the access is out of bounds. */
    bool storage_result_select;
+   /* robustBufferAccess storage buffers: lower_load_global_clamped. */
+   bool clamp_storage;
 };
 
 static bool
@@ -9790,6 +9864,12 @@ lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
 {
    const struct global_load_lowering *state = data;
+   if (state->clamp_storage &&
+       intrin->intrinsic == nir_intrinsic_load_global_bounded) {
+      lower_load_global_clamped(b, intrin);
+      return true;
+   }
+
    if (takes_bounded_check(intrin, state)) {
       lower_load_global_bounded(
          b, intrin,
@@ -12279,6 +12359,9 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
                      isa_enc == AGX_ISA_ENCODING_AGX3D),
       .soft_fault = soft_fault,
       .storage_result_select = soft_fault,
+      .clamp_storage =
+         rs->storage_buffers ==
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
    };
    if (optimize) {
       bool alg_progress;
@@ -12829,6 +12912,12 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
          NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
 
+   /* 2D as 2D array exactly where hk_image_view describes it so. This runs
+    * after the image-view minLod class scans (hk_nir_min_lod_candidate_mask()),
+    * which must see the declared 2D dimension that hk_image_view matches. */
+   if (agx_chip_native_or_m5(dev->dev.chip))
+      NIR_PASS(_, nir, agx_nir_lower_g17p_2d_to_array);
+
    const bool hw_txf_bounds =
       agx_chip_hw_texel_fetch_bounds(dev->dev.chip) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
@@ -13328,12 +13417,18 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * potential 32-bit wrap hides adjacency from later
     * nir_opt_load_store_vectorize. A uniform buffer does not change during a
     * draw or dispatch, so its loads may also be marked reorderable before CSE
-    * and vectorization. */
-   const nir_variable_mode pre_lower_vec_modes =
-      nir_var_mem_ubo | nir_var_mem_ssbo;
+    * and vectorization.
+    *
+    * Storage loads that the driver checks as a whole
+    * (bounded_ssbo_loads_whole_access) are not widened: a whole vector is out
+    * of bounds when any of its components is, and would then drop the
+    * in-bounds component that robustBufferAccess must return. The vectorizer
+    * only merges the parts of one composite load for them. */
+   const nir_variable_mode widen_ssbo =
+      nir->options->bounded_ssbo_loads_whole_access ? 0 : nir_var_mem_ssbo;
    bool lowered_pre_vec = false;
    NIR_PASS(lowered_pre_vec, nir, nir_lower_array_deref_of_vec,
-            pre_lower_vec_modes, NULL,
+            nir_var_mem_ubo | widen_ssbo, NULL,
             nir_lower_direct_array_deref_of_vec_load);
    NIR_PASS(lowered_pre_vec, nir, nir_shader_intrinsics_pass,
             hk_ubo_loads_reorderable, nir_metadata_control_flow, NULL);
@@ -13349,7 +13444,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
              ? 0
              : nir_var_mem_ssbo);
       NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(_, nir, hk_nir_pre_lower_vectorize, pre_lower_vec_modes,
+      NIR_PASS(_, nir, hk_nir_pre_lower_vectorize, nir_var_mem_ubo | nir_var_mem_ssbo,
                robust_modes, defer_sparse_bda && sparse_store_guards,
                rs->storage_buffers !=
                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);

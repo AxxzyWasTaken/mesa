@@ -2379,7 +2379,8 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool upgrade_pre =
       pre && hk_sync_before(pre, cs) &&
-      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
+      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
+       pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre)
       return;
@@ -2403,6 +2404,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
       pre->sync.depth_only_pre_gfx = false;
+      pre->sync.indirect_vdm_pre_gfx = false;
       hk_sync_stream_wait(pre, pdep);
    }
    usc_inval_update_coverage(cs);
@@ -2485,6 +2487,7 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
       return;
    pre_gfx->sync.depth_only_pre_gfx = false;
    pre_gfx->sync.robust_index_pre_gfx = false;
+   pre_gfx->sync.indirect_vdm_pre_gfx = false;
    pre_gfx->sync.pre_gfx_no_img_sync = false;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, HK_SYNC_ALL, dep);
@@ -2625,9 +2628,11 @@ void
 hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs)
 {
-   if (!cs || !cs->sync.robust_index_pre_gfx)
+   if (!cs ||
+       (!cs->sync.robust_index_pre_gfx && !cs->sync.indirect_vdm_pre_gfx))
       return;
    cs->sync.robust_index_pre_gfx = false;
+   cs->sync.indirect_vdm_pre_gfx = false;
    uint16_t mask = HK_SYNC_GFX_IMG;
    if (!cs->sync.depth_only_pre_gfx)
       mask |= HK_SYNC_GFX_FRAG;
@@ -2766,10 +2771,15 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_robust_idx_batch_enabled() &&
             cmd->state.robust_index_recording &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
-         /* A depth-only pass or a pure robust-index repair stream has no color
-          * attachment work in pre_gfx. Keep fragment-only dependencies on the
-          * render itself so draw preparation can run while the preceding fragment
-          * work finishes. */
+         cs->sync.indirect_vdm_pre_gfx =
+            cmd->state.indirect_vdm_recording &&
+            st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
+            !agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
+         /* A depth-only pass, a pure robust-index repair stream, or a pure GPU
+          * indirect-VDM build stream has no color attachment work in pre_gfx.
+          * Keep fragment-only dependencies on the render itself so draw
+          * preparation can run while the preceding fragment work finishes and
+          * fuse with an adjacent preceding compute stream. */
          uint16_t classes = stream_carry(cs);
          if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
              !non_vs_needs_img &&
@@ -2777,7 +2787,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.pre_gfx_no_img_sync = tight;
             classes &= ~HK_SYNC_GFX_IMG;
          }
-         if (cs->sync.robust_index_pre_gfx)
+         if (cs->sync.robust_index_pre_gfx || cs->sync.indirect_vdm_pre_gfx)
             classes &= ~HK_SYNC_GFX_IMG;
          req_for_kinds_ta(cmd, cs->sync.kind, dep);
          u_foreach_bit(k, classes) {
@@ -3282,9 +3292,16 @@ hk_sync_merge_delays(struct hk_cmd_buffer *cmd, const struct hk_cs *into,
                      const struct hk_cs *from)
 {
    const bool from_waits_on_into = from->sync.dep[HK_SYNC_CDM].cut == into;
+   /* A pre-graphics stream belongs to the render that follows it (which
+    * already waits on `from`). Even when `from` stripped a fragment/image
+    * dependency on `into`, skip only the pending-req tail check in
+    * cdm_waited_by_render() so `into` + `from` can fuse; any render stream in
+    * this command buffer waiting on `into` without waiting on `from` is still
+    * caught by the VDM loops. */
+   const bool from_is_pre_gfx = from->sync.pre_seq != 0;
    if (cdm_raise_delays_work(cmd, into, &from->sync.dep[HK_SYNC_VDM],
                              from_waits_on_into) ||
-       cdm_waited_by_render(cmd, into, from_waits_on_into))
+       cdm_waited_by_render(cmd, into, from_waits_on_into || from_is_pre_gfx))
       return true;
 
    /* If a later render waits on `into` (and not on `from`, which follows it),
@@ -4015,6 +4032,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    into->sync.robust_index_pre_gfx &= from->sync.robust_index_pre_gfx;
+   into->sync.indirect_vdm_pre_gfx &= from->sync.indirect_vdm_pre_gfx;
    into->robust_index_only &= from->robust_index_only;
    into->sync.pre_gfx_no_img_sync &= from->sync.pre_gfx_no_img_sync;
    if (from->sync.heap_slot) {

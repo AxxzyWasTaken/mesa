@@ -919,6 +919,7 @@ print_access(enum gl_access_qualifier access, print_state *state, const char *se
       { ACCESS_UBO_GRANULE_64_AGX, "ubo-granule-64-agx" },
       { ACCESS_ROBUST_PER_ELEMENT, "robust-per-element" },
       { ACCESS_ROBUST_PER_COMPONENT, "robust-per-component" },
+      { ACCESS_COMPOSITE_PART, "composite-part" },
    };
 
    bool first = true;
