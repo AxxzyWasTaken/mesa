@@ -13297,7 +13297,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * pipeline robustness mode requires view-bounds semantics. Older Apple
     * generations already return the specified value in hardware. */
    const bool lower_g17p_robust_images =
-      dev->dev.chip == AGX_CHIP_G17P &&
+      agx_chip_view_bounds_robust_images(dev->dev.chip) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
    const bool native_robust_images =
       agx_chip_explicit_robust_image_bounds(dev->dev.chip) &&
@@ -14601,7 +14601,7 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
     * each varying at a constant index that linking relocates.
     */
    NIR_PASS(_, nir, agx_nir_lower_uvs, &shader->info.uvs,
-            layer_as_varying, dev->dev.chip == AGX_CHIP_G17P,
+            layer_as_varying, agx_chip_relocatable_uvs(dev->dev.chip),
             layer_zero_root_offset);
 }
 

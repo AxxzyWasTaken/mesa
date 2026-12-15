@@ -2014,47 +2014,14 @@ hk_get_device_properties(const struct agx_device *dev,
       .activeComputeUnitCount = agx_get_num_cores(dev),
    };
 
-   /* Strict residency relies on soft faults: unbound pages of the writable
-    * alias are left unmapped, so they read zero and drop stores (see
-    * agx_sparse_unmapped_alias()). On a kernel without soft faults, G17P falls
-    * back to the driconf override (vkd3d-proton). */
-   if (agx_chip_g17p_or_m5(dev->chip))
-      properties->sparseResidencyNonResidentStrict =
-         agx_sparse_unmapped_alias(dev) ||
-         (dev->chip == AGX_CHIP_G17P &&
-          instance->drirc.misc.sparse_strict_residency);
-
-   /* Without soft faults, G15S maps unbound pages to a zeroed fill page, so
-    * they read zero, but the page is writable: a store or copy into an unbound
-    * page is read back afterwards, which strict residency forbids. Report it
-    * there only where the driconf asks (vkd3d-proton, for tiled resources
-    * tier 2). */
-   if (dev->chip == AGX_CHIP_G15S)
-      properties->sparseResidencyNonResidentStrict =
-         agx_sparse_unmapped_alias(dev) ||
-         instance->drirc.misc.sparse_strict_residency;
-
-   /* Likewise G16G, without the driconf fallback. */
-   if (dev->chip == AGX_CHIP_G16G)
-      properties->sparseResidencyNonResidentStrict =
-         agx_sparse_unmapped_alias(dev);
-
-   /* G15G, G15C and G18G map unbound pages to a writable fill page, so stores
-    * or copies into unbound pages can be read back and do not satisfy Vulkan
-    * sparseResidencyNonResidentStrict. They have no strict sparse row under
-    * soft faults yet (agx_chip_sparse_unmapped_alias_measured()), so keep the
-    * property false regardless of drirc overrides. */
-   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G15C ||
-       dev->chip == AGX_CHIP_G18G)
-      properties->sparseResidencyNonResidentStrict = false;
-
-   /* G13 and G14 back the writable alias of an unbound page with the shared
-    * fill page, as G17P does: a store or copy into an unbound page is read
-    * back afterwards, and through the writable alias any unbound page returns
-    * what another one received.  Same rule as G17P. */
-   if (agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_AGX2)
-      properties->sparseResidencyNonResidentStrict =
-         instance->drirc.misc.sparse_strict_residency;
+   /* Strict residency relies on soft faults with unmapped writable aliases
+    * (agx_sparse_unmapped_alias()). Where unmapped aliases are inactive, only
+    * chips carrying AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK honor the
+    * driconf override (vkd3d-proton). */
+   properties->sparseResidencyNonResidentStrict =
+      agx_sparse_unmapped_alias(dev) ||
+      (agx_chip_sparse_strict_driconf_fallback(dev->chip) &&
+       instance->drirc.misc.sparse_strict_residency);
 
    properties->subgroupQuadOperationsInAllStages =
       agx_chip_has_shader_quad_control(dev->chip);

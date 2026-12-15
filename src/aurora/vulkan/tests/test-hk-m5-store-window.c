@@ -277,12 +277,12 @@ check_m5_chip_predicates(void)
    CHECK(!agx_chip_g17_m5(AGX_CHIP_G17P));
    CHECK(!agx_chip_g17_m5(AGX_CHIP_G18G));
 
-   CHECK(agx_chip_g17p_or_m5(AGX_CHIP_G17P));
-   CHECK(agx_chip_g17p_or_m5(AGX_CHIP_G17G));
-   CHECK(agx_chip_g17p_or_m5(AGX_CHIP_G17S));
-   CHECK(agx_chip_g17p_or_m5(AGX_CHIP_G17C));
-   CHECK(!agx_chip_g17p_or_m5(AGX_CHIP_G16G));
-   CHECK(!agx_chip_g17p_or_m5(AGX_CHIP_G18G));
+   CHECK(agx_chip_always_sparse_map(AGX_CHIP_G17P));
+   CHECK(agx_chip_always_sparse_map(AGX_CHIP_G17G));
+   CHECK(agx_chip_always_sparse_map(AGX_CHIP_G17S));
+   CHECK(agx_chip_always_sparse_map(AGX_CHIP_G17C));
+   CHECK(!agx_chip_always_sparse_map(AGX_CHIP_G16G));
+   CHECK(!agx_chip_always_sparse_map(AGX_CHIP_G18G));
 }
 
 int

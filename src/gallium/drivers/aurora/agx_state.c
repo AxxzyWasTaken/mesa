@@ -23410,7 +23410,8 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
    /* Only G17G reaches this path: every native AGX3 part, G17P included,
     * took the block above. dev is the declaration that block uses. */
-   if (agx_chip_g17p_or_m5(dev->chip)) {
+   if (agx_chip_isa_encoding(dev->chip) == AGX_ISA_ENCODING_AGX3C &&
+       agx_chip_command_stream_generation(dev->chip) == AGX_CS_GENERATION_HAL300) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
       const bool resource_pair = batch->texture_count[stage] != 0;

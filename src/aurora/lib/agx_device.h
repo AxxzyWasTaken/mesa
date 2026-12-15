@@ -621,7 +621,7 @@ agx_sparse_unmapped_alias(const struct agx_device *dev)
 {
    return agx_chip_sparse_unmapped_alias_measured(dev->chip) &&
           agx_has_soft_fault(dev) &&
-          (agx_chip_g17p_or_m5(dev->chip) || dev->aurora_v2 != NULL);
+          (agx_chip_always_sparse_map(dev->chip) || dev->aurora_v2 != NULL);
 }
 
 /* Whether storage buffers carry the sparse-map word and the queue flushes
@@ -631,7 +631,7 @@ agx_sparse_unmapped_alias(const struct agx_device *dev)
 static inline bool
 agx_sparse_map_scheme(const struct agx_device *dev)
 {
-   return agx_chip_g17p_or_m5(dev->chip) || agx_sparse_unmapped_alias(dev);
+   return agx_chip_always_sparse_map(dev->chip) || agx_sparse_unmapped_alias(dev);
 }
 
 /* The kernel refuses render commands on this device (for example G14 on GPU

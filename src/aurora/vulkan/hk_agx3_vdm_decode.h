@@ -76,7 +76,7 @@ hk_shader_binary_version(enum agx_chip chip)
 {
    if (agx_chip_isa(chip) == AGX_ISA_AGX2)
       return HK_AGX2_SHADER_BINARY_VERSION;
-   if (agx_chip_g17p_or_m5(chip))
+   if (agx_chip_always_sparse_map(chip))
       return HK_AGX3_SHADER_BINARY_VERSION;
    return HK_CLASSIC_SHADER_BINARY_VERSION;
 }
