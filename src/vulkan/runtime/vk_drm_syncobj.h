@@ -31,9 +31,41 @@
 extern "C" {
 #endif
 
+#define VK_DRM_SYNCOBJ_HOST_SEQ_HIST 32
+
+struct vk_drm_syncobj_host_seq_entry {
+   const void *src;
+   uint64_t value;
+   uint32_t seq;
+};
+
 struct vk_drm_syncobj {
    struct vk_sync base;
    uint32_t syncobj;
+
+   /* Host-visible submit sequences recorded for this syncobj (see
+    * vk_device::host_seq_passed / vk_device::host_seq_status):
+    * - For timeline syncobjs: \c host_seq_src / \c host_seq_value /
+    *   \c host_seq hold the newest record, while \c host_seq_hist retains the
+    *   last VK_DRM_SYNCOBJ_HOST_SEQ_HIST ascending points so pipelined waits
+    *   on earlier in-flight points check and spin on their own sequence rather
+    *   than draining newer submissions.  \c host_seq_seen is the highest
+    *   point a fast wait or value query has already reported.
+    * - For binary syncobjs: \c host_seq_src / \c host_seq hold the active
+    *   submission sequence (\c host_seq_value == 0), and \c host_seq_gen
+    *   increments on every prepare, reset, consume, CPU signal, import,
+    *   export, copy, or move so a racing submit thread cannot publish a stale
+    *   record after a concurrent reset.
+    * NULL \c host_seq_src means no record.  Protected by vk_device::host_seq_mtx.
+    */
+   const void *host_seq_src;
+   uint64_t host_seq_value;
+   uint64_t host_seq_seen;
+   uint64_t host_seq_gen;
+   uint32_t host_seq;
+   uint8_t host_seq_hist_head;
+   uint8_t host_seq_hist_count;
+   struct vk_drm_syncobj_host_seq_entry host_seq_hist[VK_DRM_SYNCOBJ_HOST_SEQ_HIST];
 };
 
 void vk_drm_syncobj_finish(struct vk_device *device,
@@ -70,6 +102,26 @@ VkResult vk_drm_syncobj_copy_payloads(struct vk_device *device,
 
 struct util_sync_provider;
 struct vk_sync_type vk_drm_syncobj_get_type_from_provider(struct util_sync_provider *sync);
+void vk_drm_syncobj_set_host_seq(struct vk_device *device,
+                                 struct vk_sync *sync,
+                                 const void *src, uint32_t seq,
+                                 uint64_t value);
+uint64_t vk_drm_syncobj_prepare_binary_host_seq(struct vk_device *device,
+                                                struct vk_sync *sync);
+void vk_drm_syncobj_set_binary_host_seq(struct vk_device *device,
+                                        struct vk_sync *sync,
+                                        const void *src, uint32_t seq,
+                                        uint64_t expected_gen);
+void vk_drm_syncobj_clear_binary_host_seq(struct vk_device *device,
+                                          struct vk_sync *sync);
+enum vk_host_seq_status
+vk_drm_syncobj_host_seq_query_sync(struct vk_device *device,
+                                   struct vk_sync *sync,
+                                   uint64_t value);
+bool vk_drm_syncobj_host_seq_is_signaled(struct vk_device *device,
+                                         struct vk_sync *sync,
+                                         uint64_t value);
+
 struct vk_sync_type vk_drm_syncobj_get_type(int drm_fd);
 
 #ifdef __cplusplus

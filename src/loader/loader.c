@@ -54,8 +54,8 @@
 #include "util/u_debug.h"
 #include "git_sha1.h"
 
-#include "asahi/lib/agx_chip.h"
-#include "asahi/lib/agx_drm_names.h"
+#include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx_drm_names.h"
 #include "drm-uapi/nouveau_drm.h"
 
 #define MAX_DRM_DEVICES 64
@@ -227,18 +227,18 @@ nouveau_zink_predicate(int fd, const char *driver)
 }
 
 /* GL on the GPUs whose chip table row says so (agx_chip_gl_through_zink(),
- * the M5 Ultra today) runs through zink over Borealis; the asahi Gallium
+ * the M5 Ultra today) runs through zink over Borealis; the Aurora Gallium
  * screen refuses them by the same bit. Such a GPU is one whose device tree
  * node has a compatible naming that chip ("apple,agx-g17d",
  * agx_chip_from_compatible()). libdrm reads the compatibles from sysfs
  * without opening the device, so a GL stack (EGL, GBM, the DRI frontends) on
  * the GPU's render node needs no MESA_LOADER_DRIVER_OVERRIDE. The display
- * controller's fd needs nothing here: kmsro tries the asahi screen, which
+ * controller's fd needs nothing here: kmsro tries the Aurora screen, which
  * refuses such a GPU, and falls back to zink. Every other device, the other
  * M5 members included, keeps its driver.
  */
 static bool
-asahi_zink_predicate(int fd, const char *kernel_driver)
+agx_zink_predicate(int fd, const char *kernel_driver)
 {
 #ifndef HAVE_LIBDRM
    return false;
@@ -520,13 +520,20 @@ static char *drm_get_id_path_tag_for_fd(int fd)
    return tag;
 }
 
-bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
+bool loader_drm_devices_match(drmDevicePtr dev1, drmDevicePtr dev2)
+{
+   char *tag = drm_construct_id_path_tag(dev1);
+   bool ret = drm_device_matches_tag(dev2, tag);
+   free(tag);
+   return ret;
+}
+
+bool loader_get_user_preferred_device(drmDevicePtr default_dev, drmDevicePtr *preferred_dev)
 {
    const char *dri_prime = os_get_option("DRI_PRIME");
    bool debug = debug_get_bool_option("DRI_PRIME_DEBUG", false);
-   char *default_tag = NULL;
    drmDevicePtr devices[MAX_DRM_DEVICES];
-   int i, num_devices, fd = -1;
+   int i, num_devices = -1;
    struct {
       enum {
          PRIME_IS_INTEGER,
@@ -572,10 +579,6 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
       }
    }
 
-   default_tag = drm_get_id_path_tag_for_fd(*fd_render_gpu);
-   if (default_tag == NULL)
-      goto err;
-
    num_devices = drmGetDevices2(0, devices, MAX_DRM_DEVICES);
    if (num_devices <= 0)
       goto err;
@@ -600,7 +603,7 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
          }
          log_(_LOADER_WARNING, " %s", devices[i]->nodes[DRM_NODE_RENDER]);
 
-         if (drm_device_matches_tag(devices[i], default_tag)) {
+         if (loader_drm_devices_match(devices[i], default_dev)) {
             log_(_LOADER_WARNING, " [default]");
          }
          log_(_LOADER_WARNING, "\n");
@@ -631,7 +634,7 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
       switch (prime.semantics) {
          case PRIME_IS_INTEGER: {
             /* Skip the default device */
-            if (drm_device_matches_tag(devices[i], default_tag)) {
+            if (loader_drm_devices_match(devices[i], default_dev)) {
                log_(debug ? _LOADER_WARNING : _LOADER_INFO,
                     "skipped (default device)\n");
                continue;
@@ -677,20 +680,52 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
 
       log_(debug ? _LOADER_WARNING : _LOADER_INFO,
            "selected (%s)\n", devices[i]->nodes[DRM_NODE_RENDER]);
-      fd = loader_open_device(devices[i]->nodes[DRM_NODE_RENDER]);
-      if (fd < 0) {
-         log_(debug ? _LOADER_WARNING : _LOADER_INFO,
-              "DRI_PRIME: failed to open '%s'\n",
-              devices[i]->nodes[DRM_NODE_RENDER]);
-      }
+      drmFreeDevice(preferred_dev);
+      *preferred_dev = devices[i];
+      devices[i] = NULL;
       break;
    }
    drmFreeDevices(devices, num_devices);
 
-   if (i == num_devices || fd < 0)
+   if (i == num_devices)
       goto err;
 
-   bool is_render_and_display_gpu_diff = !!strcmp(default_tag, prime.str);
+   free(prime.str);
+   return !loader_drm_devices_match(default_dev, *preferred_dev);
+ err:
+   log_(debug ? _LOADER_WARNING : _LOADER_INFO,
+        "DRI_PRIME: error. Using the default GPU\n");
+   free(prime.str);
+ no_prime_gpu_offloading:
+   return false;
+}
+
+bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
+{
+   int fd = -1;
+   bool is_render_and_display_gpu_diff;
+   drmDevicePtr render_dev, preferred_dev;
+   bool debug = debug_get_bool_option("DRI_PRIME_DEBUG", false);
+
+   if (drmGetDevice2(*fd_render_gpu, 0, &render_dev) != 0)
+      return false;
+   if (drmGetDevice2(*fd_render_gpu, 0, &preferred_dev) != 0) {
+      drmFreeDevice(&render_dev);
+      return false;
+   };
+   is_render_and_display_gpu_diff = loader_get_user_preferred_device(
+      render_dev, &preferred_dev);
+   fd = loader_open_device(preferred_dev->nodes[DRM_NODE_RENDER]);
+
+   if (fd < 0) {
+      log_(debug ? _LOADER_WARNING : _LOADER_INFO,
+           "DRI_PRIME: failed to open '%s'\n",
+           render_dev->nodes[DRM_NODE_RENDER]);
+      drmFreeDevice(&render_dev);
+      drmFreeDevice(&preferred_dev);
+      return false;
+   }
+
    if (original_fd) {
       if (is_render_and_display_gpu_diff) {
          *original_fd = *fd_render_gpu;
@@ -704,18 +739,9 @@ bool loader_get_user_preferred_fd(int *fd_render_gpu, int *original_fd)
       *fd_render_gpu = fd;
    }
 
-   free(default_tag);
-   free(prime.str);
+   drmFreeDevice(&render_dev);
+   drmFreeDevice(&preferred_dev);
    return is_render_and_display_gpu_diff;
- err:
-   log_(debug ? _LOADER_WARNING : _LOADER_INFO,
-        "DRI_PRIME: error. Using the default GPU\n");
-   free(default_tag);
-   free(prime.str);
- no_prime_gpu_offloading:
-   if (original_fd)
-      *original_fd = *fd_render_gpu;
-   return false;
 }
 
 static bool
@@ -824,7 +850,7 @@ loader_get_pci_driver(int fd)
    }
 
 out:
-   log_(driver ? _LOADER_DEBUG : _LOADER_WARNING,
+   log_(driver ? _LOADER_DEBUG : _LOADER_INFO,
          "pci id for fd %d: %04x:%04x, driver %s\n",
          fd, vendor_id, chip_id, driver);
    return driver;
@@ -856,9 +882,16 @@ loader_get_driver_for_fd(int fd)
    if (!driver)
       driver = loader_get_kernel_driver_name(fd);
 
-   if (driver && asahi_zink_predicate(fd, driver)) {
+   if (driver && agx_zink_predicate(fd, driver)) {
       free(driver);
       driver = strdup("zink");
+   } else if (agx_is_native_drm_driver(driver) &&
+              strcmp(driver, AGX_DRM_DRIVER_NAME)) {
+      /* Both kernel ABIs use the Aurora DRI entrypoint. The winsys
+       * selects the UAPI from the actual render node's DRM name.
+       */
+      free(driver);
+      driver = strdup(AGX_DRM_DRIVER_NAME);
    }
 
    return driver;

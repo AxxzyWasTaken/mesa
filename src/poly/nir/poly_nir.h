@@ -48,6 +48,12 @@ struct poly_gs_info {
 
    /* Static topology used if shape = POLY_GS_SHAPE_STATIC_INDEXED */
    uint8_t topology[64];
+
+   /* The outputs the rasterization variant stores for PerVertexKHR fragment
+    * inputs, and the bytes they take per input primitive
+    * (poly_geometry_params::per_vertex_stride_B). Zero unless requested. */
+   uint32_t per_vertex_stride_B;
+   uint64_t per_vertex_outputs;
 };
 
 /* Optional driver pass that removes dead work NIR DCE keeps, such as a
@@ -85,7 +91,8 @@ bool poly_nir_lower_gs_with_options(struct nir_shader *gs,
                                     struct poly_gs_info *info,
                                     bool eliminate_local_ray_queries,
                                     enum poly_gs_side_effects side_effects,
-                                    poly_nir_remove_dead_fn remove_dead);
+                                    poly_nir_remove_dead_fn remove_dead,
+                                    bool per_vertex);
 
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
@@ -117,6 +124,13 @@ struct poly_passthrough_gs_key {
    uint8_t clip_distance_array_size;
    uint8_t cull_distance_array_size;
 
+   /* Also write POLY_VERTEX_INDEX_SLOT */
+   bool vertex_indices;
+
+   /* Also write POLY_BARYCENTRIC_SLOT (bit 0) and/or
+    * POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT (bit 1) */
+   uint8_t barycentrics;
+
    /* Transform feedback buffer strides */
    uint8_t xfb_stride[MAX_XFB_BUFFERS];
 
@@ -135,5 +149,25 @@ poly_passthrough_gs_key_size(uint16_t output_count)
       nir_xfb_info_size(output_count);
 }
 
+
+/* A passthrough geometry shader with poly_passthrough_gs_key::vertex_indices
+ * gives every vertex it emits, in components 0-2 of this flat output, the
+ * indices of its primitive's vertices 0, 1 and 2 (the last repeated for lines
+ * and points) in the vertex output buffer (poly_vertex_output_address()). A
+ * fragment shader reads its primitive's vertices there, as the stage before
+ * wrote them, however the rasterizer clipped the primitive.
+ */
+#define POLY_VERTEX_INDEX_SLOT VARYING_SLOT_COL0
+
+/* With poly_passthrough_gs_key::barycentrics, the weights of vertices 0 and 1
+ * at each vertex it emits, (1, 0), (0, 1) or (0, 0): to interpolate
+ * perspective-correct, and linearly. */
+#define POLY_BARYCENTRIC_SLOT VARYING_SLOT_COL1
+#define POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT VARYING_SLOT_FOGC
+
+/* The index in the vertex output buffer of vertex @vert of the primitive a
+ * geometry shader invocation reads. */
+struct nir_def *poly_nir_gs_input_vertex(struct nir_builder *b,
+                                         struct nir_def *vert);
 
 void poly_nir_passthrough_gs(struct nir_builder *b, const void *key_);

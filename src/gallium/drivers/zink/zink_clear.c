@@ -604,7 +604,14 @@ zink_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
                          bool render_condition_enabled)
 {
    struct zink_context *ctx = zink_context(pctx);
-   struct pipe_resource *pres = dst->texture;
+   struct zink_resource *res = zink_resource(dst->texture);
+   if (width == 0 || height == 0)
+      return;
+   /* video planes can't be rendered to, and multi-planar formats can't use vkCmdClearColorImage */
+   if (!res->obj->render_target || res->plane > 0) {
+      util_clear_render_target(pctx, dst, color, dstx, dsty, width, height);
+      return;
+   }
    bool render_condition_active = ctx->render_condition_active;
    if (!render_condition_enabled && render_condition_active) {
       zink_stop_conditional_render(ctx);
@@ -613,7 +620,7 @@ zink_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
    util_blitter_save_framebuffer(ctx->blitter, &ctx->fb_state);
    set_clear_fb(pctx, dst, NULL);
    struct pipe_scissor_state scissor = {dstx, dsty, dstx + width, dsty + height};
-   zink_blit_barriers(ctx, NULL, zink_resource(pres), false);
+   zink_blit_barriers(ctx, NULL, res, false);
    ctx->blitting = true;
    pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xf, 0, &scissor, color, 0, 0);
    util_blitter_restore_fb_state(ctx->blitter);
@@ -737,8 +744,10 @@ zink_fb_clear_reset(struct zink_context *ctx, unsigned i)
 static bool
 fb_depth_intersects(const struct pipe_surface *psurf, int z, int depth)
 {
-   return (z >= psurf->first_layer && z + depth - 1 <= psurf->last_layer) ||
-          (psurf->first_layer >= z && psurf->last_layer <= z + depth - 1);
+   /* The surface includes last_layer. The box excludes its upper end. */
+   const int end = z + depth;
+   return depth != 0 && MIN2(z, end) <= psurf->last_layer &&
+          MAX2(z, end) > psurf->first_layer;
 }
 
 void

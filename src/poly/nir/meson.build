@@ -65,6 +65,16 @@ if with_tests
     suite : 'poly',
   )
   test(
+    'poly-adj-map',
+    executable(
+      'poly-adj-map',
+      '../tests/poly_adj_map_tests.c',
+      include_directories : [inc_poly, inc_src, inc_include],
+      dependencies : [idep_mesautil],
+    ),
+    suite : 'poly',
+  )
+  test(
     'poly-heap-math',
     executable(
       'poly-heap-math',

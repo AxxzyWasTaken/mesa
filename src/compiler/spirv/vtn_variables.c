@@ -64,6 +64,7 @@ ptr_decoration_cb(struct vtn_builder *b, struct vtn_value *val, int member,
 
 struct access_align {
    enum gl_access_qualifier access;
+   enum gl_access_qualifier clear_access;
    uint32_t alignment;
 };
 
@@ -80,6 +81,32 @@ access_align_cb(struct vtn_builder *b, struct vtn_value *val, int member,
 
    case SpvDecorationNonUniformEXT:
       aa->access |= ACCESS_NON_UNIFORM;
+      break;
+
+   case SpvDecorationNonReadable:
+      aa->access |= ACCESS_NON_READABLE;
+      break;
+
+   case SpvDecorationNonWritable:
+      aa->access |= ACCESS_NON_WRITEABLE;
+      break;
+
+   case SpvDecorationCoherent:
+      aa->access |= ACCESS_COHERENT;
+      break;
+
+   case SpvDecorationVolatile:
+      aa->access |= ACCESS_VOLATILE;
+      break;
+
+   case SpvDecorationRestrict:
+      if (!(aa->clear_access & ACCESS_RESTRICT))
+         aa->access |= ACCESS_RESTRICT;
+      break;
+
+   case SpvDecorationAliased:
+      aa->access &= ~ACCESS_RESTRICT;
+      aa->clear_access |= ACCESS_RESTRICT;
       break;
 
    default:
@@ -100,14 +127,17 @@ vtn_decorate_pointer(struct vtn_builder *b, struct vtn_value *val,
 
    ptr = vtn_align_pointer(b, ptr, aa.alignment);
 
-   /* If we're adding access flags, make a copy of the pointer.  We could
-    * probably just OR them in without doing so but this prevents us from
-    * leaking them any further than actually specified in the SPIR-V.
+   const enum gl_access_qualifier new_access =
+      (ptr->access & ~aa.clear_access) | aa.access;
+
+   /* If we're modifying access flags, make a copy of the pointer.  We could
+    * probably just mutate it in place without doing so but this prevents us
+    * from leaking them any further than actually specified in the SPIR-V.
     */
-   if (aa.access & ~ptr->access) {
+   if (new_access != ptr->access) {
       struct vtn_pointer *copy = vtn_alloc(b, struct vtn_pointer);
       *copy = *ptr;
-      copy->access |= aa.access;
+      copy->access = new_access;
       return copy;
    }
 
@@ -687,6 +717,20 @@ _vtn_variable_load_store(struct vtn_builder *b, bool load,
                          enum gl_access_qualifier access,
                          struct vtn_ssa_value **inout)
 {
+   if (ptr->type->pointed->base_type == vtn_base_type_accel_struct &&
+       ptr->var && ptr->var->var &&
+       ptr->var->var->data.mode == nir_var_resource_heap) {
+      /* Acceleration structures loaded from the resource heap are
+       * descriptors, not raw data.
+       */
+      vtn_assert(load);
+      nir_deref_instr *deref = vtn_pointer_to_deref(b, ptr);
+      (*inout)->def = nir_load_heap_descriptor_deref(&b->nb, 1, 64, &deref->def,
+                                                     .access = access,
+                                                     .resource_type = nir_resource_type_acceleration_structure);
+      return;
+   }
+
    if (ptr->mode == vtn_variable_mode_uniform ||
        ptr->mode == vtn_variable_mode_image) {
       if (ptr->type->pointed->base_type == vtn_base_type_image ||
@@ -763,6 +807,13 @@ _vtn_variable_load_store(struct vtn_builder *b, bool load,
    case GLSL_TYPE_INTERFACE:
    case GLSL_TYPE_ARRAY:
    case GLSL_TYPE_STRUCT: {
+      /* Bounds-checked as a whole, the parts of a composite storage load are
+       * one access and may be checked together.
+       */
+      if (load && ptr->mode == vtn_variable_mode_ssbo &&
+          b->shader->options->bounded_ssbo_loads_whole_access)
+         access |= ACCESS_COMPOSITE_PART;
+
       unsigned elems = glsl_get_length(ptr->type->pointed->type);
       struct vtn_access_chain chain = {
          .length = 1,
@@ -1019,6 +1070,8 @@ vtn_get_builtin_location(struct vtn_builder *b,
    case SpvBuiltInSampleMask:
       if (*mode == nir_var_shader_out) {
          *location = FRAG_RESULT_SAMPLE_MASK;
+         assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+         b->shader->info.fs.sample_mask_out_declared = true;
       } else {
          *location = SYSTEM_VALUE_SAMPLE_MASK_IN;
          set_mode_system_value(b, mode);
@@ -1881,19 +1934,19 @@ vtn_storage_class_to_mode(struct vtn_builder *b,
       break;
    case SpvStorageClassCallableDataKHR:
       mode = vtn_variable_mode_call_data;
-      nir_mode = nir_var_shader_temp;
+      nir_mode = nir_var_shader_call_data_out;
       break;
    case SpvStorageClassIncomingCallableDataKHR:
       mode = vtn_variable_mode_call_data_in;
-      nir_mode = nir_var_shader_call_data;
+      nir_mode = nir_var_shader_call_data_in;
       break;
    case SpvStorageClassRayPayloadKHR:
       mode = vtn_variable_mode_ray_payload;
-      nir_mode = nir_var_shader_temp;
+      nir_mode = nir_var_shader_call_data_out;
       break;
    case SpvStorageClassIncomingRayPayloadKHR:
       mode = vtn_variable_mode_ray_payload_in;
-      nir_mode = nir_var_shader_call_data;
+      nir_mode = nir_var_shader_call_data_in;
       break;
    case SpvStorageClassHitAttributeKHR:
       mode = vtn_variable_mode_hit_attrib;
@@ -2660,8 +2713,8 @@ vtn_get_mem_operands(struct vtn_builder *b, const uint32_t *w, unsigned count,
    return true;
 }
 
-static enum gl_access_qualifier
-spv_access_to_gl_access(SpvMemoryAccessMask access)
+enum gl_access_qualifier
+vtn_access_from_spirv(SpvMemoryAccessMask access)
 {
    unsigned result = 0;
 
@@ -2969,6 +3022,132 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       break;
    }
 
+   case SpvOpRawAccessChainNV: {
+      vtn_fail_if(count < 7 || count > 8,
+                  "OpRawAccessChainNV expects 7 or 8 words, got %u", count);
+
+      struct vtn_type *ptr_type = vtn_get_type(b, w[1]);
+      vtn_fail_if(ptr_type->base_type != vtn_base_type_pointer ||
+                  !ptr_type->pointed || !ptr_type->pointed->type,
+                  "OpRawAccessChainNV Result Type must be a typed OpTypePointer");
+
+      struct vtn_value *base_val = vtn_pointer_value(b, w[3]);
+      struct vtn_pointer *base = vtn_value_to_pointer(b, base_val);
+      vtn_fail_if(base->type->base_type != vtn_base_type_pointer ||
+                  !base->type->pointed,
+                  "OpRawAccessChainNV Base must be a typed OpTypePointer");
+      vtn_fail_if(ptr_type->storage_class != base->type->storage_class,
+                  "OpRawAccessChainNV Result Type storage class must match Base");
+      vtn_fail_if(ptr_type->storage_class != SpvStorageClassStorageBuffer &&
+                  ptr_type->storage_class != SpvStorageClassUniform &&
+                  ptr_type->storage_class != SpvStorageClassPhysicalStorageBuffer,
+                  "OpRawAccessChainNV Base must have StorageBuffer, Uniform, "
+                  "or PhysicalStorageBuffer storage class");
+      vtn_fail_if(ptr_type->storage_class == SpvStorageClassUniform &&
+                  base->mode != vtn_variable_mode_ssbo,
+                  "OpRawAccessChainNV Uniform Base must point to a BufferBlock");
+      vtn_fail_if(glsl_type_is_struct_or_ifc(ptr_type->pointed->type) ||
+                  glsl_type_is_array(ptr_type->pointed->type) ||
+                  glsl_type_is_matrix(ptr_type->pointed->type),
+                  "OpRawAccessChainNV Result Type pointee must not be a "
+                  "struct, array, or matrix");
+      vtn_fail_if(!base->deref && vtn_type_is_block_array(b, base->type->pointed),
+                  "OpRawAccessChainNV Base must not be an unindexed block array");
+
+      const uint64_t stride = vtn_constant_uint(b, w[4]);
+
+      struct vtn_value *index_val = vtn_untyped_value(b, w[5]);
+      struct vtn_value *offset_val = vtn_untyped_value(b, w[6]);
+      nir_def *index = vtn_get_nir_ssa(b, w[5]);
+      nir_def *offset = vtn_get_nir_ssa(b, w[6]);
+      vtn_fail_if(!index_val->type || !index_val->type->type ||
+                  !glsl_type_is_integer(index_val->type->type) ||
+                  index->num_components != 1 || index->bit_size != 32,
+                  "OpRawAccessChainNV Element index must be a 32-bit scalar integer");
+      vtn_fail_if(!offset_val->type || !offset_val->type->type ||
+                  !glsl_type_is_integer(offset_val->type->type) ||
+                  offset->num_components != 1 || offset->bit_size != 32,
+                  "OpRawAccessChainNV Byte offset must be a 32-bit scalar integer");
+
+      const uint32_t raw_operands = count > 7 ? w[7] : 0;
+      const uint32_t valid_operands =
+         SpvRawAccessChainOperandsRobustnessPerComponentNVMask |
+         SpvRawAccessChainOperandsRobustnessPerElementNVMask;
+      vtn_fail_if(raw_operands & ~valid_operands,
+                  "OpRawAccessChainNV has unsupported RawAccessChainOperands 0x%x",
+                  raw_operands);
+      const SpvRawAccessChainOperandsMask operands =
+         (SpvRawAccessChainOperandsMask)raw_operands;
+      const bool per_component =
+         (operands & SpvRawAccessChainOperandsRobustnessPerComponentNVMask) != 0;
+      const bool per_element =
+         (operands & SpvRawAccessChainOperandsRobustnessPerElementNVMask) != 0;
+      vtn_fail_if(per_component && per_element,
+                  "OpRawAccessChainNV cannot specify both "
+                  "RobustnessPerComponentNV and RobustnessPerElementNV");
+      vtn_fail_if((per_component || per_element) &&
+                  ptr_type->storage_class == SpvStorageClassPhysicalStorageBuffer,
+                  "OpRawAccessChainNV robustness operands are invalid on "
+                  "PhysicalStorageBuffer");
+      vtn_fail_if(per_element && stride == 0,
+                  "OpRawAccessChainNV RobustnessPerElementNV requires non-zero Stride");
+
+      enum gl_access_qualifier access = base->access;
+      if (vtn_value_is_non_uniform(b, base_val) ||
+          vtn_value_is_non_uniform(b, index_val) ||
+          vtn_value_is_non_uniform(b, offset_val))
+         access |= ACCESS_NON_UNIFORM;
+      if (base->mode == vtn_variable_mode_ssbo &&
+          b->options->workarounds.force_ssbo_non_uniform)
+         access |= ACCESS_NON_UNIFORM;
+      if (per_element) {
+         access &= ~ACCESS_ROBUST_PER_COMPONENT;
+         access |= ACCESS_ROBUST_PER_ELEMENT;
+      } else if (per_component) {
+         access &= ~ACCESS_ROBUST_PER_ELEMENT;
+         access |= ACCESS_ROBUST_PER_COMPONENT;
+      }
+
+      nir_deref_instr *tail = vtn_pointer_to_deref(b, base);
+      const unsigned ptr_bit_size = tail->def.bit_size;
+
+      /* Index and Offset are unsigned 32-bit values per SPV_NV_raw_access_chains;
+       * zero-extend to the pointer bit size so 64-bit PhysicalStorageBuffer
+       * derefs never sign-extend them during explicit IO lowering. */
+      nir_def *off = nir_u2uN(&b->nb, offset, ptr_bit_size);
+      if (stride > 0) {
+         nir_def *idx = nir_u2uN(&b->nb, index, ptr_bit_size);
+         if (stride <= UINT32_MAX) {
+            tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
+                                        glsl_uint8_t_type(), (uint32_t)stride);
+            tail = nir_build_deref_ptr_as_array(&b->nb, tail, idx);
+         } else {
+            off = nir_iadd(&b->nb, nir_imul_imm(&b->nb, idx, stride), off);
+         }
+      }
+
+      if (!nir_def_is_const(off) ||
+          nir_src_as_uint(nir_src_for_ssa(off)) != 0) {
+         tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
+                                     glsl_uint8_t_type(), 1);
+         tail = nir_build_deref_ptr_as_array(&b->nb, tail, off);
+      }
+
+      tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
+                                  vtn_type_get_nir_type(b, ptr_type->pointed,
+                                                        base->mode),
+                                  0);
+
+      struct vtn_pointer *ptr = vtn_zalloc(b, struct vtn_pointer);
+      ptr->type = ptr_type;
+      ptr->mode = base->mode;
+      ptr->var = base->var;
+      ptr->deref = tail;
+      ptr->access = access;
+      vtn_push_pointer(b, w[2], ptr);
+      break;
+   }
+
    case SpvOpCopyMemory: {
       struct vtn_value *dest_val = vtn_pointer_value(b, w[1]);
       struct vtn_value *src_val = vtn_pointer_value(b, w[2]);
@@ -3001,8 +3180,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       vtn_emit_make_visible_barrier(b, src_access, src_scope, src->mode);
 
       vtn_variable_copy(b, dest, src,
-                        spv_access_to_gl_access(dest_access),
-                        spv_access_to_gl_access(src_access));
+                        vtn_access_from_spirv(dest_access),
+                        vtn_access_from_spirv(src_access));
 
       vtn_emit_make_available_barrier(b, dest_access, dest_scope, dest->mode);
       break;
@@ -3034,8 +3213,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
                                    vtn_pointer_to_deref(b, dest),
                                    vtn_pointer_to_deref(b, src),
                                    size,
-                                   spv_access_to_gl_access(dest_access),
-                                   spv_access_to_gl_access(src_access));
+                                   vtn_access_from_spirv(dest_access),
+                                   vtn_access_from_spirv(src_access));
 
       vtn_emit_make_available_barrier(b, dest_access, dest_scope, dest->mode);
       break;
@@ -3059,7 +3238,7 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       vtn_emit_make_visible_barrier(b, access, scope, src->mode);
 
-      vtn_push_ssa_value(b, w[2], vtn_variable_load(b, src, spv_access_to_gl_access(access)));
+      vtn_push_ssa_value(b, w[2], vtn_variable_load(b, src, vtn_access_from_spirv(access)));
       break;
    }
 
@@ -3110,10 +3289,10 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       src = vtn_align_pointer(b, src, b->options->buffer_descriptor_alignment);
 
       nir_deref_instr *src_deref = vtn_pointer_to_deref(b, src);
-      nir_def *ptr = nir_load_buffer_ptr_deref(&b->nb, num_components, bit_size,
-                                               &src_deref->def,
-                                               .access = access,
-                                               .resource_type = resource_type);
+      nir_def *ptr = nir_load_heap_descriptor_deref(&b->nb, num_components, bit_size,
+                                                    &src_deref->def,
+                                                    .access = access,
+                                                    .resource_type = resource_type);
 
       vtn_push_pointer(b, w[2], vtn_pointer_from_ssa(b, ptr, res_type));
       break;
@@ -3159,7 +3338,7 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       dest = vtn_align_pointer(b, dest, alignment);
 
       struct vtn_ssa_value *src = vtn_ssa_value(b, w[2]);
-      vtn_variable_store(b, src, dest, spv_access_to_gl_access(access));
+      vtn_variable_store(b, src, dest, vtn_access_from_spirv(access));
 
       vtn_emit_make_available_barrier(b, access, scope, dest->mode);
       break;

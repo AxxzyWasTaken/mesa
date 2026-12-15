@@ -1,0 +1,718 @@
+#include <cstdint>
+#include <gtest/gtest.h>
+#include "agx_test.h"
+#include "compiler/nir/nir_constant_expressions.h"
+extern "C" {
+#include "agx_nir.h"
+}
+
+static nir_const_value
+evaluate_minmax(nir_scalar value, nir_def *a, nir_def *b, uint64_t x,
+                uint64_t y, unsigned mode)
+{
+   if (value.def == a || value.def == b)
+      return nir_const_value_for_uint(value.def == a ? x : y,
+                                      value.def->bit_size);
+   if (nir_scalar_is_const(value))
+      return nir_const_value_for_uint(nir_scalar_as_uint(value),
+                                      value.def->bit_size);
+   if (!nir_scalar_is_alu(value)) {
+      ADD_FAILURE() << "Unexpected instruction";
+      return {};
+   }
+   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(value.def));
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   nir_const_value sources[NIR_ALU_MAX_INPUTS] = {};
+   nir_const_value *pointers[NIR_ALU_MAX_INPUTS] = {};
+   unsigned bits = nir_alu_type_get_type_size(info->output_type) == 0
+                   ? alu->def.bit_size : 0;
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      nir_scalar src = nir_scalar_chase_alu_src(value, i);
+      sources[i] = evaluate_minmax(src, a, b, x, y, mode);
+      pointers[i] = &sources[i];
+      if (!bits && nir_alu_type_get_type_size(info->input_types[i]) == 0)
+         bits = src.def->bit_size;
+   }
+   nir_const_value result = {};
+   nir_eval_const_opcode(alu->op, &result, nullptr, 1, bits ? bits : 32,
+                         pointers, mode);
+   return result;
+}
+
+TEST(MinmaxCanonical, PreservesSpecialValuesAcrossWidthsAndFlushModes)
+{
+   for (unsigned bits : {16u, 32u, 64u}) {
+      const unsigned fraction = bits == 16 ? 10 : bits == 32 ? 23 : 52;
+      const uint64_t sign = uint64_t(1) << (bits - 1);
+      const uint64_t mask = sign | (sign - 1);
+      const uint64_t mantissa = (uint64_t(1) << fraction) - 1;
+      const uint64_t exponent = (sign - 1) & ~mantissa;
+      const unsigned ftz = bits == 16
+         ? FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16 : bits == 32
+         ? FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32
+         : FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP64;
+      for (bool flush : {false, true}) {
+         for (bool maximum : {false, true}) {
+            nir_builder nb = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "selected minmax result");
+            nb.shader->info.float_controls_execution_mode = flush ? ftz : 0;
+            nb.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+            nir_def *a = agx_test_load_preamble(&nb, 1, bits, 0);
+            nir_def *b = agx_test_load_preamble(&nb, 1, bits, 4);
+            nir_def *out = maximum ? nir_fmax(&nb, a, b) : nir_fmin(&nb, a, b);
+            nir_def *keep = nir_mov(&nb, out);
+            ASSERT_TRUE(nir_lower_alu(nb.shader));
+            nir_scalar result = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+            auto canonical = [&](uint64_t word) {
+               return flush && !(word & exponent) ? word & sign : word;
+            };
+            auto nan = [&](uint64_t word) {
+               return (word & exponent) == exponent && (word & mantissa);
+            };
+            auto check = [&](uint64_t x, uint64_t y) {
+               x &= mask; y &= mask;
+               const uint64_t quiet = uint64_t(1) << (fraction - 1);
+               if (bits == 64 && ((nan(x) && !(x & quiet)) ||
+                                  (nan(y) && !(y & quiet))))
+                  return;
+               uint64_t cx = canonical(x), cy = canonical(y);
+               nir_const_value actual = evaluate_minmax(
+                  result, a, b, x, y, flush ? ftz : 0);
+               uint64_t got = nir_const_value_as_uint(actual, bits);
+               if (nan(cx) && nan(cy)) {
+                  EXPECT_TRUE(nan(got));
+                  return;
+               }
+               uint64_t expected;
+               if (nan(cx)) expected = cy;
+               else if (nan(cy)) expected = cx;
+               else if (!(cx & ~sign) && !(cy & ~sign))
+                  expected = maximum ? cx & cy : cx | cy;
+               else {
+                  uint64_t ox = cx & sign ? (~cx & mask) : cx | sign;
+                  uint64_t oy = cy & sign ? (~cy & mask) : cy | sign;
+                  expected = (maximum ? ox > oy : ox < oy) ? cx : cy;
+               }
+               EXPECT_EQ(got, expected) << bits << " " << flush << " "
+                  << maximum << " " << x << " " << y;
+            };
+            const uint64_t edges[] = {0, sign, 1, sign | 1, mantissa,
+               sign | mantissa, mantissa + 1, sign | (mantissa + 1),
+               exponent - 1, sign | (exponent - 1), exponent, sign | exponent,
+               exponent | 1, sign | exponent | 1, exponent | mantissa,
+               sign | exponent | mantissa};
+            for (uint64_t x : edges)
+               for (uint64_t y : edges) check(x, y);
+            uint64_t random = 0x987654321fedcbaULL;
+            for (unsigned i = 0; i < 10000; ++i) {
+               random ^= random << 13; random ^= random >> 7;
+               random ^= random << 17;
+               uint64_t x = random;
+               random ^= random << 13; random ^= random >> 7;
+               random ^= random << 17;
+               check(x, random);
+            }
+            nir_validate_shader(nb.shader, "selected minmax result");
+            ralloc_free(nb.shader);
+         }
+      }
+   }
+}
+
+TEST(MinmaxCanonical, FmulzAbsMinRewriteIsBitExactAcrossSpecialValues)
+{
+   for (unsigned bits : {16u, 32u}) {
+      const unsigned fraction = bits == 16 ? 10 : 23;
+      const uint64_t sign = uint64_t(1) << (bits - 1);
+      const uint64_t mask = sign | (sign - 1);
+      const uint64_t mantissa = (uint64_t(1) << fraction) - 1;
+      const uint64_t exponent = (sign - 1) & ~mantissa;
+      const unsigned ftz = bits == 16
+         ? FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16
+         : FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      for (bool flush : {false, true}) {
+         for (bool use_fneu : {false, true}) {
+            nir_builder nb = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz abs min");
+            nb.shader->info.float_controls_execution_mode = flush ? ftz : 0;
+            nb.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+            nir_def *a = agx_test_load_preamble(&nb, 1, bits, 0);
+            nir_def *b = agx_test_load_preamble(&nb, 1, bits, 4);
+            nir_def *z = nir_imm_floatN_t(&nb, 0.0, bits);
+            nir_def *aa = nir_fabs(&nb, a);
+            nir_def *ab = nir_fabs(&nb, b);
+            nir_def *mn = bits == 32 ? nir_fmin_agx(&nb, aa, ab)
+                                     : nir_fmin(&nb, aa, ab);
+            nir_def *prod = nir_fmul(&nb, a, b);
+            nir_def *sel = use_fneu
+               ? nir_bcsel(&nb, nir_fneu(&nb, mn, z), prod, z)
+               : nir_bcsel(&nb, nir_feq(&nb, mn, z), z, prod);
+            nir_def *keep = nir_mov(&nb, sel);
+            nir_store_global(&nb, keep, nir_imm_int64(&nb, 0));
+
+            nir_shader *ref = nir_shader_clone(NULL, nb.shader);
+            ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+            NIR_PASS(_, nb.shader, nir_opt_dce);
+            nir_validate_shader(nb.shader, "fmulz abs min");
+
+            /* Confirm fabs and fmin[_agx] were eliminated while the 2-bcsel
+             * cascade remains live. */
+            unsigned fabs_cnt = 0, fmin_cnt = 0, bcsel_cnt = 0;
+            nir_foreach_function_impl(impl, nb.shader) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type != nir_instr_type_alu)
+                        continue;
+                     nir_op op = nir_instr_as_alu(instr)->op;
+                     if (op == nir_op_fabs)
+                        fabs_cnt++;
+                     if (op == nir_op_fmin || op == nir_op_fmin_agx)
+                        fmin_cnt++;
+                     if (op == nir_op_bcsel)
+                        bcsel_cnt++;
+                  }
+               }
+            }
+            EXPECT_EQ(fabs_cnt, 0u);
+            EXPECT_EQ(fmin_cnt, 0u);
+            EXPECT_EQ(bcsel_cnt, 2u);
+
+            nir_def *ref_a = NULL, *ref_b = NULL, *ref_keep = NULL;
+            nir_foreach_function_impl(impl, ref) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic == nir_intrinsic_load_preamble) {
+                           if (nir_intrinsic_base(intr) == 0)
+                              ref_a = &intr->def;
+                           else
+                              ref_b = &intr->def;
+                        }
+                     } else if (instr->type == nir_instr_type_alu &&
+                                nir_instr_as_alu(instr)->op == nir_op_mov) {
+                        ref_keep = &nir_instr_as_alu(instr)->def;
+                     }
+                  }
+               }
+            }
+            ASSERT_NE(ref_a, nullptr);
+            ASSERT_NE(ref_b, nullptr);
+            ASSERT_NE(ref_keep, nullptr);
+
+            nir_scalar opt_s = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+            nir_scalar ref_s = nir_scalar_chase_alu_src(nir_get_scalar(ref_keep, 0), 0);
+            const uint64_t edges[] = {0, sign, 1, sign | 1, mantissa,
+               sign | mantissa, mantissa + 1, sign | (mantissa + 1),
+               exponent - 1, sign | (exponent - 1), exponent, sign | exponent,
+               exponent | 1, sign | exponent | 1, exponent | mantissa,
+               sign | exponent | mantissa};
+            for (uint64_t x : edges) {
+               for (uint64_t y : edges) {
+                  uint64_t got = nir_const_value_as_uint(
+                     evaluate_minmax(opt_s, a, b, x & mask, y & mask, flush ? ftz : 0), bits);
+                  uint64_t exp_val = nir_const_value_as_uint(
+                     evaluate_minmax(ref_s, ref_a, ref_b, x & mask, y & mask, flush ? ftz : 0), bits);
+                  const bool got_nan = (got & exponent) == exponent && (got & mantissa);
+                  const bool exp_nan = (exp_val & exponent) == exponent && (exp_val & mantissa);
+                  if (got_nan && exp_nan)
+                     continue;
+                  EXPECT_EQ(got, exp_val) << bits << " " << flush << " " << use_fneu
+                                          << " " << x << " " << y;
+               }
+            }
+            ralloc_free(ref);
+            ralloc_free(nb.shader);
+         }
+      }
+   }
+}
+
+TEST(MinmaxCanonical, FmulzAbsMinEdgeCasesAndGuards)
+{
+   /* Negative non-zero constant must NOT be rewritten: min(|a|, -1.0) == 0.0
+    * is always false, whereas a == 0.0 would be true when a == 0. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz neg const guard");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), nir_imm_float(&nb, -1.0f));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), a);
+      nir_mov(&nb, sel);
+      EXPECT_FALSE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      ralloc_free(nb.shader);
+   }
+
+   /* Positive subnormal constant must NOT be treated as positive non-zero
+    * because under FTZ min(|a|, subnorm) flushes to 0 even when a != 0. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz subnorm const guard");
+      nb.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), nir_imm_int(&nb, 1u));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), a);
+      nir_mov(&nb, sel);
+      EXPECT_FALSE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      ralloc_free(nb.shader);
+   }
+
+   /* Same operand (a == b) and positive constant collapse to a single bcsel. */
+   for (bool use_pos_const : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz single select");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *aa = nir_fabs(&nb, a);
+      nir_def *rhs = use_pos_const ? nir_imm_float(&nb, 2.5f) : aa;
+      nir_def *mn = nir_fmin_agx(&nb, aa, rhs);
+      nir_def *other = nir_fadd(&nb, a, nir_imm_float(&nb, 1.0f));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), other);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      NIR_PASS(_, nb.shader, nir_opt_dce);
+      nir_validate_shader(nb.shader, "fmulz single select");
+      unsigned bcsels = 0, fabs_cnt = 0;
+      nir_foreach_function_impl(impl, nb.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               bcsels += (op == nir_op_bcsel);
+               fabs_cnt += (op == nir_op_fabs);
+            }
+         }
+      }
+      EXPECT_EQ(bcsels, 1u);
+      EXPECT_EQ(fabs_cnt, 0u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Direct feq(fabs(x), 0.0) and fneu(fneg(x), 0.0) strip redundant modifiers. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "zero cmp strip");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *eq = nir_feq(&nb, nir_fabs(&nb, a), nir_imm_float(&nb, 0.0f));
+      nir_def *ne = nir_fneu(&nb, nir_fneg(&nb, a), nir_imm_float(&nb, 0.0f));
+      nir_store_global(&nb, nir_b2i32(&nb, nir_ior(&nb, eq, ne)),
+                       nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      NIR_PASS(_, nb.shader, nir_opt_dce);
+      nir_validate_shader(nb.shader, "zero cmp strip");
+      unsigned mods = 0, cmps = 0;
+      nir_foreach_function_impl(impl, nb.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               mods += (op == nir_op_fabs || op == nir_op_fneg);
+               cmps += (op == nir_op_feq || op == nir_op_fneu);
+            }
+         }
+      }
+      EXPECT_EQ(mods, 0u);
+      EXPECT_EQ(cmps, 2u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Redundant zero guard around fmul(a, a) folds away completely, even when
+    * preserve_signed_zero is set, because (+0)*(+0) == (-0)*(-0) == +0.0. */
+   for (bool sz_pres : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmul self zero guard");
+      if (sz_pres)
+         nb.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *sq = nir_fmul(&nb, a, a);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), sq);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "fmul self zero guard");
+      unsigned bcsels = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  bcsels++;
+      EXPECT_EQ(bcsels, 0u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Zero guard around fmul(a, finite_const) folds under nsz, but stays when
+    * preserve_signed_zero is requested (since (-0.0)*c == -0.0 != +0.0). */
+   for (bool sz_pres : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmul finite partner");
+      if (sz_pres)
+         nb.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *prod = nir_fmul(&nb, a, nir_imm_float(&nb, 64.0f));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), prod);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      bool progress = agx_nir_opt_fmulz_abs_min(nb.shader);
+      nir_validate_shader(nb.shader, "fmul finite partner");
+      EXPECT_EQ(progress, !sz_pres);
+      unsigned bcsels = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  bcsels++;
+      EXPECT_EQ(bcsels, sz_pres ? 1u : 0u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Non-negative fmin_agx operand without explicit fabs (e.g. fsat) splits. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz nonneg operand");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *b = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *sb = nir_fsat(&nb, b);
+      nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), sb);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, sb));
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "fmulz nonneg operand");
+      unsigned fmins = 0, bcsels = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu) {
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  fmins += (op == nir_op_fmin_agx);
+                  bcsels += (op == nir_op_bcsel);
+               }
+      EXPECT_EQ(fmins, 0u);
+      /* sb is finite (fsat), so feq(a, 0.0) also folds away leaving only feq(sb, 0.0). */
+      EXPECT_EQ(bcsels, 1u);
+      ralloc_free(nb.shader);
+   }
+
+   /* Open-coded signed-zero fmax tiebreaker:
+    * - non-zero constant folds away completely via (c & 0x7fffffff) != 0;
+    * - two fabs() operands fold away completely (neither can be -0.0);
+    * - two general operands simplify to feq(a, b) unless FP32 denorms are preserved. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "open-coded sz fmax const");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *c = nir_imm_float(&nb, 0.0001f);
+      nir_def *mm = nir_fmax_agx(&nb, a, c);
+      nir_def *cond = nir_ieq_imm(&nb, nir_iand_imm(&nb, nir_ior(&nb, a, c), 0x7fffffffu), 0);
+      nir_def *sel = nir_bcsel(&nb, cond, nir_iand(&nb, a, c), mm);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "open-coded sz fmax const");
+      unsigned bcsels = 0, fmaxs = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu) {
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  bcsels += (op == nir_op_bcsel);
+                  fmaxs += (op == nir_op_fmax_agx);
+               }
+      EXPECT_EQ(bcsels, 0u);
+      EXPECT_EQ(fmaxs, 1u);
+      ralloc_free(nb.shader);
+   }
+
+   for (bool denorm_pres : {false, true}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "open-coded sz fmax general");
+      if (denorm_pres)
+         nb.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *b = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *mm = nir_fmax_agx(&nb, a, b);
+      nir_def *cond = nir_ieq_imm(&nb, nir_iand_imm(&nb, nir_ior(&nb, a, b), 0x7fffffffu), 0);
+      nir_def *sel = nir_bcsel(&nb, cond, nir_iand(&nb, a, b), mm);
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      bool progress = agx_nir_opt_fmulz_abs_min(nb.shader);
+      nir_validate_shader(nb.shader, "open-coded sz fmax general");
+      EXPECT_EQ(progress, !denorm_pres);
+      unsigned feqs = 0, ieqs = 0;
+      nir_foreach_function_impl(impl, nb.shader)
+         nir_foreach_block(block, impl)
+            nir_foreach_instr(instr, block)
+               if (instr->type == nir_instr_type_alu) {
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  feqs += (op == nir_op_feq);
+                  ieqs += (op == nir_op_ieq);
+               }
+      EXPECT_EQ(feqs, denorm_pres ? 0u : 1u);
+      EXPECT_EQ(ieqs, denorm_pres ? 1u : 0u);
+      ralloc_free(nb.shader);
+   }
+}
+
+static unsigned
+count_alu_op(nir_shader *shader, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_alu &&
+                 nir_instr_as_alu(instr)->op == op;
+   return n;
+}
+
+static unsigned
+count_vector_load_const(nir_shader *shader)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_load_const &&
+                 nir_instr_as_load_const(instr)->def.num_components > 1;
+   return n;
+}
+
+/* bcsel(ieq(iand(ior(a, b), 0x7fffffff), 0), iand(a, b), fmax_agx(a, b)) */
+static nir_def *
+open_coded_sz_fmax(nir_builder *nb, nir_def *a, nir_def *b)
+{
+   nir_def *cond = nir_ieq_imm(
+      nb, nir_iand_imm(nb, nir_ior(nb, a, b), 0x7fffffffu), 0);
+   return nir_bcsel(nb, cond, nir_iand(nb, a, b), nir_fmax_agx(nb, a, b));
+}
+
+TEST(MinmaxCanonical, OpenCodedSignedZeroTiebreakProofs)
+{
+   /* The tiebreak compares raw bits. An operand bounded by a subnormal
+    * constant can flush to +-0 (fadd(u2f32(0), 0x1) or fmax_agx(-1.0, 0x1)
+    * under FP32 FTZ), so it does not prove the tie dead: the select must stay
+    * (in its 3-op feq form). A normal bound still removes it. */
+   for (unsigned mode : {0u, (unsigned)FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32}) {
+      for (bool use_fadd : {false, true}) {
+         for (bool subnormal : {true, false}) {
+            nir_builder nb = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "sz tiebreak bound");
+            nb.shader->info.float_controls_execution_mode = mode;
+            nir_def *x = agx_test_load_preamble(&nb, 1, 32, 0);
+            nir_def *b = agx_test_load_preamble(&nb, 1, 32, 4);
+            nir_def *bound = subnormal ? nir_imm_int(&nb, 1)
+                                       : nir_imm_float(&nb, 1.0f);
+            nir_def *a = use_fadd ? nir_fadd(&nb, nir_u2f32(&nb, x), bound)
+                                  : nir_fmax_agx(&nb, x, bound);
+            nir_store_global(&nb, open_coded_sz_fmax(&nb, a, b),
+                             nir_imm_int64(&nb, 0));
+            ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+            nir_validate_shader(nb.shader, "sz tiebreak bound");
+            EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), subnormal ? 1u : 0u)
+               << "mode " << mode << " fadd " << use_fadd;
+            EXPECT_EQ(count_alu_op(nb.shader, nir_op_feq), subnormal ? 1u : 0u);
+            EXPECT_EQ(count_alu_op(nb.shader, nir_op_ieq), 0u);
+            ralloc_free(nb.shader);
+         }
+      }
+   }
+
+   /* fsat(-0.0) may be -0.0 (NIR leaves the zero of fmax(-0.0, 0.0) open), so
+    * two fsat operands keep the tiebreak; two fabs operands cannot be -0.0
+    * and drop it. */
+   for (bool use_fsat : {true, false}) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sz tiebreak fsat");
+      nir_def *x = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *a = use_fsat ? nir_fsat(&nb, x) : nir_fabs(&nb, x);
+      nir_def *b = use_fsat ? nir_fsat(&nb, y) : nir_fabs(&nb, y);
+      nir_store_global(&nb, open_coded_sz_fmax(&nb, a, b),
+                       nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "sz tiebreak fsat");
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), use_fsat ? 1u : 0u);
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_feq), use_fsat ? 1u : 0u);
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_fmax_agx), 1u);
+      ralloc_free(nb.shader);
+   }
+}
+
+TEST(MinmaxCanonical, FmulzAbsMinRescalarizesOnlyFoldedConstants)
+{
+   /* A fold that creates no constant leaves an existing vector constant
+    * alone. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fold keeps vec const");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, a));
+      nir_store_global(&nb, sel, nir_imm_int64(&nb, 0));
+      nir_store_global(&nb, nir_imm_vec2(&nb, 1.0f, 2.0f), nir_imm_int64(&nb, 16));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "fold keeps vec const");
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), 0u);
+      EXPECT_EQ(count_vector_load_const(nb.shader), 1u);
+      ralloc_free(nb.shader);
+   }
+
+   /* A folded compare that reaches a vector through constant folding, with no
+    * constant-condition bcsel, still leaves only scalar constants. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "folded cmp to vec");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *cond = nir_ieq_imm(
+         &nb, nir_iand_imm(&nb, nir_ior(&nb, a, nir_imm_float(&nb, 1.0f)),
+                           0x7fffffffu), 0);
+      nir_def *v = nir_vec2(&nb, nir_b2i32(&nb, cond),
+                            nir_b2i32(&nb, nir_inot(&nb, cond)));
+      nir_store_global(&nb, v, nir_imm_int64(&nb, 0));
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_validate_shader(nb.shader, "folded cmp to vec");
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_ieq), 0u);
+      EXPECT_EQ(count_vector_load_const(nb.shader), 0u);
+      ralloc_free(nb.shader);
+   }
+}
+
+TEST(MinmaxCanonical, G18GFminmaxNegAndFmulzAbsMinCompile)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+
+   /* fneg(fmin_agx(fneg(a), fneg(b))) should fold via agx_nir_opt_fminmax_neg
+    * on G18G so the redundant negation is eliminated compared to FTZ mode
+    * where the pass is disabled. */
+   auto compile_fminmax_neg = [&](bool ftz) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g fminmax neg");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+      if (ftz) {
+         nb.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      }
+      nir_def *base = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *a = nir_load_global(&nb, 1, 32, base);
+      nir_def *b = nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, base, 4));
+      nir_def *m = nir_fmin_agx(&nb, nir_fneg(&nb, a), nir_fneg(&nb, b));
+      nir_def *n = nir_fneg(&nb, m);
+      nir_store_global(&nb, n, nir_iadd_imm(&nb, base, 8));
+
+      agx_preprocess_nir(nb.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      unsigned size = part.info.main_size;
+      free(part.binary);
+      ralloc_free(nb.shader);
+      return size;
+   };
+
+   unsigned opt_size = compile_fminmax_neg(false);
+   unsigned ftz_size = compile_fminmax_neg(true);
+   EXPECT_GT(opt_size, 0u);
+   EXPECT_LT(opt_size, ftz_size);
+
+   /* fmulz(|a|, |b|) == 0 pattern compiles cleanly on G18G via
+    * agx_nir_opt_fmulz_abs_min. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g fmulz abs min");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+      nir_def *base = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *a = nir_load_global(&nb, 1, 32, base);
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, a, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), nir_fmul(&nb, a, a));
+      nir_store_global(&nb, sel, nir_iadd_imm(&nb, base, 4));
+
+      agx_preprocess_nir(nb.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(nb.shader);
+   }
+}
+
+TEST(MinmaxCanonical, AGX2FminmaxNegAndFmulzAbsMinCompile)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G13G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.reserved_preamble = 16;
+
+   /* max(-a, -0.5) * max(-a, -0.5) folds via agx_nir_opt_fminmax_neg on AGX2
+    * so the negation is eliminated compared to FTZ mode where the pass is
+    * disabled. */
+   auto compile_fminmax_neg = [&](bool ftz) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2 fminmax neg");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+      if (ftz) {
+         nb.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      }
+      nir_def *base = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *a = nir_load_global(&nb, 1, 32, base);
+      nir_def *m = nir_fmax_agx(&nb, nir_fneg(&nb, a), nir_imm_float(&nb, -0.5f));
+      nir_def *sq = nir_fmul(&nb, m, m);
+      nir_store_global(&nb, sq, nir_iadd_imm(&nb, base, 4));
+
+      agx_preprocess_nir(nb.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      unsigned instrs = part.info.stats.instrs;
+      free(part.binary);
+      ralloc_free(nb.shader);
+      return instrs;
+   };
+
+   unsigned opt_instrs = compile_fminmax_neg(false);
+   unsigned ftz_instrs = compile_fminmax_neg(true);
+   EXPECT_GT(opt_instrs, 0u);
+   EXPECT_LT(opt_instrs, ftz_instrs);
+
+   /* fmin_agx(fabs(nz1), fabs(nz2)) == 0.0 ? 0.0 : nz1 * nz2 folds away the
+    * dead zero guard via agx_nir_opt_fmulz_abs_min on AGX2. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2 fmulz abs min");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+      nir_def *base = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *a = nir_load_global(&nb, 1, 32, base);
+      nir_def *b = nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, base, 4));
+      nir_def *nz1 = nir_fadd_imm(&nb, nir_fmul(&nb, a, a), 1.0f);
+      nir_def *nz2 = nir_fadd_imm(&nb, nir_fmul(&nb, b, b), 2.0f);
+      nir_def *m = nir_fmin_agx(&nb, nir_fabs(&nb, nz1), nir_fabs(&nb, nz2));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, m, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f),
+                               nir_fmul(&nb, nz1, nz2));
+      nir_store_global(&nb, sel, nir_iadd_imm(&nb, base, 8));
+
+      agx_preprocess_nir(nb.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(nb.shader);
+   }
+}

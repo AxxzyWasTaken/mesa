@@ -94,6 +94,7 @@ struct vk_shader_compile_info {
     *    - VK_PIPELINE_CREATE_2_DISALLOW_OPACITY_MICROMAP_BIT_ARM
    */
    VkPipelineCreateFlags2KHR rt_flags;
+   VkShaderCreateFlagsMESA internal_flags;
    VkShaderStageFlags next_stage_mask;
    struct nir_shader *nir;
 
@@ -221,6 +222,13 @@ vk_shader_destroy(struct vk_device *device,
    shader->ops->destroy(device, shader, alloc);
 }
 
+enum vk_shader_hash_state_flag_bits {
+   /** The fragment stage in this partition cannot discard or write
+    * SampleMask (proven from SPIR-V or precompiled NIR).
+    */
+   VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT = BITFIELD_BIT(0),
+};
+
 struct vk_device_shader_ops {
    /** Retrieves a NIR compiler options struct
     *
@@ -281,6 +289,16 @@ struct vk_device_shader_ops {
                       const struct vk_features *enabled_features,
                       VkShaderStageFlags stages,
                       blake3_hash blake3_out);
+
+   /** Optional variant of hash_state that also receives partition-level
+    * shader hints (vk_shader_hash_state_flag_bits).
+    */
+   void (*hash_state_with_hints)(struct vk_physical_device *device,
+                                 const struct vk_graphics_pipeline_state *state,
+                                 const struct vk_features *enabled_features,
+                                 VkShaderStageFlags stages,
+                                 uint32_t hints,
+                                 blake3_hash blake3_out);
 
    /** Compile (and potentially link) a set of shaders
     *
