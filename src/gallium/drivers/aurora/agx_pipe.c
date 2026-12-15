@@ -12,7 +12,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/layout/layout.h"
 #include "aurora/genxml/agx3_cmdstream.h"
-#include "aurora/lib/agx_g17p_compression.h"
+#include "aurora/lib/agx3b_compression.h"
 #include "aurora/lib/agx_zls_pixels.h"
 #include "aurora/lib/decode.h"
 #include "drm-uapi/asahi_drm.h"

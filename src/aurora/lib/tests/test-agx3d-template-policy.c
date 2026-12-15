@@ -4,7 +4,7 @@
  */
 
 /*
- * The G18G graphics template policy (agx_g18g_template_policy.h) over draw
+ * The G18G graphics template policy (agx3d_template_policy.h) over draw
  * sequences, as agx_m5_graphics_program_cached() applies it: a REPLACE makes
  * a new template from agx_g18g_template_replacement(), a DROP gives the
  * shape's agx3d form up for good.
@@ -12,7 +12,7 @@
 
 #include <stdio.h>
 
-#include "aurora/lib/agx_g18g_template_policy.h"
+#include "aurora/lib/agx3d_template_policy.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \

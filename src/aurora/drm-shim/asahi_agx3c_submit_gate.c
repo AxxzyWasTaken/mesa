@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "asahi_m5_submit_gate.h"
+#include "asahi_agx3c_submit_gate.h"
 
 #include <errno.h>
 #include <stdbool.h>

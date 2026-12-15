@@ -63,7 +63,7 @@
 #include "hk_agx3b_restart_state.h"
 #include "hk_physical_device.h"
 #include "hk_private.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "hk_shader.h"
 #include "hk_early_reject.h"
 #include "hk_partial_mrt_hsr.h"
@@ -72,7 +72,7 @@
 #include "hk_agx3b_patch.h"
 #include "util/disk_cache.h"
 #include "agx_debug.h"
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/compiler/agx3_transcode.h"
 
 #include "aurora/genxml/agx_pack.h"

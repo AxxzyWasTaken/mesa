@@ -1,8 +1,8 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
-#ifndef AGX_M5_VA_H
-#define AGX_M5_VA_H
+#ifndef AGX3C_VA_H
+#define AGX3C_VA_H
 
 #include <stdbool.h>
 #include <stdint.h>

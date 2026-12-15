@@ -1,8 +1,8 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
-#ifndef LIBAGX_M5_AS_METADATA_H
-#define LIBAGX_M5_AS_METADATA_H
+#ifndef LIBAGX_AGX3C_AS_METADATA_H
+#define LIBAGX_AGX3C_AS_METADATA_H
 
 #ifndef VULKAN
 #include "compiler/libcl/libcl.h"

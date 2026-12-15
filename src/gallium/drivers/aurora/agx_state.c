@@ -22,11 +22,11 @@
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx3_code_container_core.h"
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_chip.h"
-#include "aurora/lib/agx_g17p_draw_state_upload.h"
+#include "aurora/lib/agx3b_draw_state_upload.h"
 #include "aurora/lib/agx_helpers.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_ppp.h"
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
@@ -68,7 +68,7 @@
 #include "poly/geometry.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "util/u_atomic.h"
-#include "aurora/lib/agx_g18g_template_policy.h"
+#include "aurora/lib/agx3d_template_policy.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
 #include "util/blend.h"
@@ -10421,7 +10421,7 @@ struct agx_m5_graphics_template {
    /* G18G: the agx3d form of bytes, NULL if none could be made: the shape
     * is then composed in full without trying again. */
    struct agx3_reencode_template *agx3d;
-   /* When agx3d is kept, replaced or given up (agx_g18g_template_policy.h) */
+   /* When agx3d is kept, replaced or given up (agx3d_template_policy.h) */
    struct agx_g18g_template_state agx3d_state;
    uint8_t bytes[];
 };
@@ -22397,7 +22397,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
 
-   /* No J873 capture holds an indirect Index List (test-ppp-hal300-g18g.c),
+   /* No J873 capture holds an indirect Index List (test-ppp-hal300-agx3d.c),
     * so agx_vdm_draw() has no G18G encoding for one. Read the arguments of
     * an API draw on the CPU, as the paths above and draw-auto do, until one
     * is witnessed. The tessellation draw's arguments live in a batch-private

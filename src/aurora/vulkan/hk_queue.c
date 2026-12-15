@@ -56,7 +56,7 @@
 #include "hk_pipeline_statistics_core.h"
 #include "util/libsync.h"
 #include "util/cache_ops.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "util/list.h"
 #include "util/log.h"

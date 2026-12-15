@@ -4,7 +4,7 @@
  */
 
 #include "agx_bg_eot.h"
-#include "agx_g17p_wide_mrt_eot.h"
+#include "agx3b_wide_mrt_eot.h"
 #include "util/simple_mtx.h"
 #include "util/u_debug.h"
 #include "agx_compile.h"

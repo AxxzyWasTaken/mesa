@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
-#include "agx_m5_va.h"
+#include "agx3c_va.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

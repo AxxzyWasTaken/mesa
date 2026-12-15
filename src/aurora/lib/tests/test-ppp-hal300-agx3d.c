@@ -6,7 +6,7 @@
  *
  * Every record below comes from the J873 native Metal captures (Apple M6,
  * macOS 26A428, runs/mini-26A428/sessions-20260925-{a,b}) through
- * g18g_capture_vectors.h. For each of the thirteen oracle modes this packs,
+ * agx3d_capture_vectors.h. For each of the thirteen oracle modes this packs,
  * with AGX_CHIP_G18G, what Mesa would write for the same draw and requires
  * Apple's bytes back:
  *
@@ -46,7 +46,7 @@
 #include "../agx_vdm_stream_terminate_core.h"
 #include "../agx_vdm_tessellate_core.h"
 #include "../agx_zls_pixels.h"
-#include "g18g_capture_vectors.h"
+#include "agx3d_capture_vectors.h"
 
 #include <stdio.h>
 #include <string.h>

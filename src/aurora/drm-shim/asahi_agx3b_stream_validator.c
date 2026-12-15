@@ -3,13 +3,13 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "asahi_g17p_stream_validator.h"
+#include "asahi_agx3b_stream_validator.h"
 
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "aurora/lib/agx_ioto_core.h"
 #include "aurora/lib/agx_ioto_program_core.h"
-#include "aurora/lib/agx_g17p_draw_state_upload.h"
+#include "aurora/lib/agx3b_draw_state_upload.h"
 #include "aurora/lib/agx_ppp_viewport_payload_core.h"
 #include "aurora/lib/agx_ppp_w_clamp_cull2_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"

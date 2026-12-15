@@ -5,7 +5,7 @@
 
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/libagx/libagx_dgc.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "agx_pack.h"
 
 #include <stdio.h>

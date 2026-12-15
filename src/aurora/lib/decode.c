@@ -22,7 +22,7 @@
 #include "agx3_cdm_decode_core.h"
 #include "agx3_cdm_direct_launch_semantic_core.h"
 #include "agx_ioto_core.h"
-#include "agx_m5_va.h"
+#include "agx3c_va.h"
 #include "agx_ppp_decode_core.h"
 #include "agx_va_runtime_hole.h"
 #include "agx_vdm_decode_core.h"

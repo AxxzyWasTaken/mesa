@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # Copyright 2026 Aurora Silicon
 # SPDX-License-Identifier: MIT
-"""Generate g18g_capture_vectors.h from native J873 (G18G) Metal captures.
+"""Generate agx3d_capture_vectors.h from native J873 (G18G) Metal captures.
 
-  gen_g18g_capture_vectors.py SESSION [SESSION ...] [-o OUT] [--check FILE]
+  gen_agx3d_capture_vectors.py SESSION [SESSION ...] [-o OUT] [--check FILE]
 
 SESSION is a capture session directory of the native Metal oracle
 (kept outside this tree), holding one <mode>/ per oracle mode with
@@ -251,7 +251,7 @@ def render(vectors):
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * GENERATED -- do not edit. Regenerate with gen_g18g_capture_vectors.py from
+ * GENERATED -- do not edit. Regenerate with gen_agx3d_capture_vectors.py from
  * the native Metal oracle captures on the J873 (Apple M6, G18G, macOS
  * 26A428); sessions 20260925-a and 20260925-b produce this file byte for
  * byte.
@@ -263,8 +263,8 @@ def render(vectors):
  * Addresses are the GPU VAs of the capture.
  */
 
-#ifndef G18G_CAPTURE_VECTORS_H
-#define G18G_CAPTURE_VECTORS_H
+#ifndef AGX3D_CAPTURE_VECTORS_H
+#define AGX3D_CAPTURE_VECTORS_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -326,7 +326,7 @@ struct g18g_capture_mode {
                    f'0x{v["base"]:x},\n    g18g_{name}_stream, {len(v["stream"])},\n'
                    f'    {ppp}, {pbe}}},')
     out.append('};\n')
-    out.append('#endif /* G18G_CAPTURE_VECTORS_H */\n')
+    out.append('#endif /* AGX3D_CAPTURE_VECTORS_H */\n')
     return '\n'.join(out)
 
 

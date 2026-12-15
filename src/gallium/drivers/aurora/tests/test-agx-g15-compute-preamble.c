@@ -18,7 +18,7 @@
 #include <xf86drm.h>
 
 #include "aurora/compiler/agx_compile.h"
-#include "aurora/lib/agx_g17p_draw_state_upload.h"
+#include "aurora/lib/agx3b_draw_state_upload.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "aurora/lib/agx_vdm_state_core.h"
