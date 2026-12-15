@@ -6938,12 +6938,14 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          }
       }
 
-      /* On M5, two-immediate FFMA (agx3_falu_fma_two_imm_m5 / _narrow_m5)
-       * encodes src.abs directly via f30 once any negation has folded into the
-       * multiplier immediate above. */
-      if (m5 && I->nr_dests == 1 &&
+      /* On M5 and AGX3B, two-immediate FFMA (agx3_falu_fma_two_imm_m5 /
+       * _narrow_m5 / agx3_falu_fma_two_imm_mod) encodes src.abs directly via
+       * f30 (and saturate via f14 on AGX3B) once any negation has folded into
+       * the multiplier immediate above. */
+      if ((m5 || ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
+          I->nr_dests == 1 &&
           (I->dest[0].size == AGX_SIZE_32 ||
-           I->dest[0].size == AGX_SIZE_16) &&
+           (m5 && I->dest[0].size == AGX_SIZE_16)) &&
           agx_channels(I->dest[0]) == 1 &&
           I->src[2].type == AGX_INDEX_IMMEDIATE &&
           (I->src[0].type == AGX_INDEX_IMMEDIATE) !=
@@ -6956,16 +6958,14 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
              !I->src[2].abs && !I->src[2].neg &&
              reg.size == AGX_SIZE_32 && !reg.memory && !reg.neg &&
              agx_channels(reg) == 1 &&
-             (!I->saturate || I->dest[0].size == AGX_SIZE_16))
+             (!m5 || !I->saturate || I->dest[0].size == AGX_SIZE_16))
             continue;
       }
 
-      /* On AGX3B, two-immediate FFMA lacks src.abs, whereas
+      /* On AGX3B, half-source two-immediate FFMA lacks src.abs, whereas
        * agx3_falu_fma_mul_imm_mod() encodes src.abs natively with a register
-       * addend. Materializing the addend immediate drops the masking BITOP
-       * (2 ops instead of 3, and 1 op inside loops once mov_imm is hoisted or
-       * CSEd) while preserving bit-exact IEEE-754 FMA semantics. */
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       * addend. Materialize only the addend immediate for that half-reg case. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1 &&
           I->src[2].type == AGX_INDEX_IMMEDIATE &&
@@ -6977,7 +6977,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
          if (imm.value <= 0xff && !imm.memory && !imm.abs && !imm.neg &&
              I->src[2].value <= 0xff && !I->src[2].memory &&
              !I->src[2].abs && !I->src[2].neg &&
-             (reg.size == AGX_SIZE_32 || reg.size == AGX_SIZE_16) &&
+             reg.size == AGX_SIZE_16 &&
              !reg.memory && reg.abs && !reg.neg &&
              agx_channels(reg) == 1) {
             I->src[2] =
@@ -8856,36 +8856,26 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          }
       }
 
-      /* AGX3B's immediate-addend FMA forms carry no saturate bit. Materialize
-       * any immediate addend that reaches a saturated FFMA so the register or
-       * immediate-multiplier saturate forms encode it cleanly. */
+      /* AGX3B natively encodes saturated 32-bit FMUL (f32mul.ep2/3) and
+       * immediate-addend FFMA (f32fma.ep4/5) with minifloat immediates via
+       * f14=1. Fold any .abs/.neg modifier on those minifloat immediates into
+       * the 8-bit minifloat sign bit instead of materializing a MOV_IMM. */
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_FFMA && I->saturate && I->nr_dests == 1 &&
-          I->nr_srcs == 3 && I->dest[0].size == AGX_SIZE_32 &&
-          I->src[2].type == AGX_INDEX_IMMEDIATE) {
-         float value = agx_minifloat_decode(I->src[2].value);
-         if (I->src[2].abs)
-            value = fabsf(value);
-         if (I->src[2].neg)
-            value = -value;
-         I->src[2] = agx_mov_imm(&b, 32, fui(value));
-      }
-
-      /* AGX3B's immediate-operand FMUL forms carry no saturate bit. Materialize
-       * any immediate operand that reaches a saturated FMUL so the register or
-       * uniform saturate forms encode it cleanly. */
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_FMUL && I->saturate && I->nr_dests == 1 &&
-          I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32) {
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+          (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_FFMA) &&
+          I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32) {
+         agx_foreach_src(I, s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE ||
+                I->src[s].value > UINT8_MAX || I->src[s].memory ||
+                (!I->src[s].abs && !I->src[s].neg))
                continue;
-            float value = agx_minifloat_decode(I->src[s].value);
-            if (I->src[s].abs)
-               value = fabsf(value);
-            if (I->src[s].neg)
-               value = -value;
-            I->src[s] = agx_mov_imm(&b, 32, fui(value));
+            if (I->src[s].abs) {
+               I->src[s].value &= 0x7f;
+               I->src[s].abs = false;
+            }
+            if (I->src[s].neg) {
+               I->src[s].value ^= 0x80;
+               I->src[s].neg = false;
+            }
          }
       }
 

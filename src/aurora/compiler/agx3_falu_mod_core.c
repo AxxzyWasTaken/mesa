@@ -543,7 +543,7 @@ fma_addend_imm_width_mod(enum agx_isa_encoding enc, uint16_t dest,
    if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || !m || !runtime || !out || !len ||
        (!dest_half && (dest & 1)) || (dest_half && !m5) || dest >= 256 || !slot_ok(src0, m->src0_16) ||
        !slot_ok(src1, m->src1_16) || m->addend_abs || m->addend_neg ||
-       m->addend_16 || (!m5 && (m->src0_16 || m->src1_16 || m->saturate)) ||
+       m->addend_16 || (!m5 && (m->src0_16 || m->src1_16)) ||
        runtime->wait_mask > (m5 ? 0xff : 0x3f))
       return false;
    for (unsigned i = 0; i < 2; ++i)
@@ -568,7 +568,7 @@ fma_addend_imm_width_mod(enum agx_isa_encoding enc, uint16_t dest,
     * carries eight dependency slots. Override the G17P template's f102
     * too, so a specimen's slot-6 wait cannot leak into the instruction. */
    for (unsigned i = 0; i < (m5 ? 8 : 6); ++i)
-      if (m5 || (runtime->wait_mask & (1u << i)))
+      if (m5 || m->saturate || (runtime->wait_mask & (1u << i)))
          ov[n++] = (struct agx3_field_kv)KV(97+i, !!(runtime->wait_mask & (1u << i)));
    for (unsigned ep = 0; ep <= (m5 ? 7 : 5); ++ep) {
       if (agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,m5 ? 13 : 11,ov,n,out,len))
@@ -636,7 +636,7 @@ fma_two_imm(enum agx_isa_encoding enc, uint16_t dest,
    if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !runtime || !out || !len ||
        dest >= 256 || src >= 256 || (!src_half && (src & 1)) ||
        (!dest_half && (dest & 1)) || (src_half && m5) ||
-       (!m5 && (dest_half || src_abs || saturate)) ||
+       (!m5 && (dest_half || (src_half && (src_abs || saturate)))) ||
        runtime->wait_mask > (m5 ? 0xff : 0x3f) ||
        (runtime->cache[0] && runtime->discard[0]))
       return false;
@@ -672,6 +672,17 @@ agx3_falu_fma_two_imm(enum agx_isa_encoding enc, uint16_t dest,
 {
    return fma_two_imm(enc, dest, src, multiplier, addend, false, false, false,
                        false, runtime, out, len);
+}
+
+bool
+agx3_falu_fma_two_imm_mod(enum agx_isa_encoding enc, uint16_t dest,
+                          uint16_t src, uint8_t multiplier, uint8_t addend,
+                          bool src_abs, bool saturate,
+                          const struct agx3_falu_runtime *runtime,
+                          uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
+{
+   return fma_two_imm(enc, dest, src, multiplier, addend, false, false,
+                      src_abs, saturate, runtime, out, len);
 }
 
 bool

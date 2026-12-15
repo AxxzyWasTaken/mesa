@@ -590,12 +590,12 @@ agx3_alu_fmul_minifloat_narrow(
 {
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
    if (!out || !len || (!gpu1 && enc != AGX_ISA_ENCODING_AGX3B) ||
-        dest >= 256 ||
+       dest >= 256 ||
        src >= 256 || (src & 1) || (!dest_half && (dest & 1)) ||
        immediate > 0xff ||
        (unsigned)hint > AGX3_ALU_HINT_CACHE ||
        (wait_mask & ~(gpu1 ? UINT16_C(0xff) : UINT16_C(0x3f))) ||
-       ((src_abs || saturate) && !gpu1))
+       (!gpu1 && ((src_abs && !saturate) || (dest_half && saturate))))
       return false;
 
    /* f10 is the DESTINATION width and f26 the source's; they are independent,
@@ -636,10 +636,10 @@ agx3_alu_fmul_minifloat_narrow(
       {44, hint == AGX3_ALU_HINT_CACHE}, {11, dest_cache},
    };
    unsigned n = 6;
-   if (gpu1)
+   if (gpu1 || src_abs)
       fields[n++] = (struct agx3_field_kv){47, src_abs};
-   /* G17G saturate(x * 1/16) differs from the plain scale only in f14;
-    * ABS uses f47 and narrowing independently selects f10=1. */
+   /* Saturate sets f14=1 (ep2 plain, ep3 with f47 abs on AGX3B/AGX3C);
+    * narrowing independently selects f10=1. */
    if (saturate)
       fields[n++] = (struct agx3_field_kv){14, 1};
    for (unsigned slot = 0; slot < (gpu1 ? 8 : 6); ++slot)
@@ -648,9 +648,10 @@ agx3_alu_fmul_minifloat_narrow(
 
    uint8_t encoded[AGX3_ALU_MAX_LENGTH], encoded_len = 0;
    bool composed = false;
-   /* Native G17G scale kernels use ep1 for ready inputs and ep3 when
-    * waiting on slot8. Preserve the G17P ep1-only admission. */
-   for (unsigned ep = 1; ep <= (gpu1 ? 3 : 1); ++ep) {
+   /* Unsaturated AGX3B stays on ep1; saturated AGX3B uses ep2 (8B) for plain
+    * sources and ep3 (12B) for f47 abs, carrying all six wait bits natively.
+    * Native G17G scale kernels use ep1..ep3. */
+   for (unsigned ep = 1; ep <= ((gpu1 || saturate) ? 3 : 1); ++ep) {
       if (agx3_bind_compose(enc, AGX3_MN_f32mul, ep, base, gpu1 ? 10 : 8,
                              fields, n, encoded, &encoded_len)) {
          composed = true;

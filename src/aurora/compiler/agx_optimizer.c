@@ -998,13 +998,13 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
-      /* AGX3B's immediate-addend FMA and immediate-operand FMUL forms carry no
-       * saturate bit, so keep a constant operand in its register on a saturated
-       * FFMA (addend) or saturated FMUL. G18G's saturated and f32->f16
-       * narrowing FADD/FMUL/FFMA forms take register/uniform operands only, so
-       * never inline immediates into them. */
+      /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
+       * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
+       * in registers. G18G's saturated and f32->f16 narrowing FADD/FMUL/FFMA
+       * forms take register/uniform operands only, so never inline immediates
+       * into them. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->saturate &&
+          I->saturate && I->dest[0].size != AGX_SIZE_32 &&
           ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
          continue;
       if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
@@ -1258,8 +1258,8 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
     * Pulling that modifier into its producer invents saturated forms for
     * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
-    * and FMUL do have saturated forms (except FFMA with an immediate addend
-    * and FMUL with an immediate operand), and G18G encodes saturated 32-bit
+    * and FMUL all have native saturated forms (including minifloat immediates
+    * via f32mul.ep2/3 and f32fma.ep4/5), and G18G encodes saturated 32-bit
     * and f32->f16 narrowing FFMA, FADD, and FMUL when no operand is an
     * immediate; every other producer keeps the separate saturate. */
    if (ctx->key &&
@@ -1271,12 +1271,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
           I->dest[0].size == AGX_SIZE_32 &&
           use->dest[0].size == AGX_SIZE_32 &&
           (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-           I->op == AGX_OPCODE_FMUL) &&
-          !(I->op == AGX_OPCODE_FFMA &&
-            I->src[2].type == AGX_INDEX_IMMEDIATE) &&
-          !(I->op == AGX_OPCODE_FMUL &&
-            (I->src[0].type == AGX_INDEX_IMMEDIATE ||
-             I->src[1].type == AGX_INDEX_IMMEDIATE))) {
+           I->op == AGX_OPCODE_FMUL)) {
          allow_sat = true;
       } else if (agx_is_g18g(&ctx->key->dev) &&
                  I->dest[0].size == AGX_SIZE_32 &&

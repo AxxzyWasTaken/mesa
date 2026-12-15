@@ -24030,7 +24030,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->nr_dests == 1 &&
              I->nr_srcs == 2 &&
              (I->op == AGX_OPCODE_FADD || !I->saturate ||
-              enc == AGX_ISA_ENCODING_AGX3C) &&
+              enc == AGX_ISA_ENCODING_AGX3C ||
+              (enc == AGX_ISA_ENCODING_AGX3B &&
+               I->dest[0].size == AGX_SIZE_32)) &&
              agx3_src_is_register(I->dest[0]) &&
              (I->dest[0].size == AGX_SIZE_32 ||
               (I->op == AGX_OPCODE_FMUL &&
@@ -24163,7 +24165,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 * destination as a retained intermediate; the plain FMUL then
                 * consumes it in place. This adds no register, spill, wait, or
                 * serialization and preserves the source's real lifetime. */
-               if (reg.abs && enc != AGX_ISA_ENCODING_AGX3C) {
+               if (reg.abs && !I->saturate && enc != AGX_ISA_ENCODING_AGX3C) {
                   uint8_t abs_bytes[AGX3_ALU_MAX_LENGTH], abs_len = 0;
                   uint8_t mul_bytes[AGX3_ALU_MAX_LENGTH], mul_len = 0;
                   if (I->dest[0].size != AGX_SIZE_32 ||
@@ -24179,11 +24181,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      AGX3_REFUSE(I);
                   continue;
                }
-               /* Every grounded minifloat multiply is a compact form, at both
-                * destination widths, so a multi-slot wait needs the identity
-                * prelude here exactly as it does on the compact ADD below. */
+               /* Unsaturated AGX3B minifloat multiplies stay on compact ep1,
+                * so a multi-slot wait needs the identity prelude; saturated
+                * ep2/ep3 carry all six wait bits natively. */
                uint16_t encoded_wait = wait;
-               if (enc == AGX_ISA_ENCODING_AGX3B &&
+               if (enc == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
                    !agx3_fuse_compact_minifloat_wait(emission, enc, I,
                                                      &encoded_wait))
                   AGX3_REFUSE(I);
@@ -24698,7 +24700,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_FFMA &&
-             !I->saturate && I->nr_dests == 1 && I->nr_srcs == 3 &&
+             (!I->saturate || enc == AGX_ISA_ENCODING_AGX3B) &&
+             I->nr_dests == 1 && I->nr_srcs == 3 &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
              agx3_mod_src_ok(I->src[0]) &&
              agx_channels(I->src[0]) == 1 &&
@@ -24724,18 +24727,29 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                runtime.discard[i] = src.discard;
             }
             uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], length;
-            if (!agx3_falu_fma_addend_imm_mod(enc, I->dest[0].value,
-                    src0.value, src1.value, I->src[2].value,
-                    src0.abs, src0.neg, src1.abs, src1.neg,
-                    &runtime, bytes, &length) ||
-                !agx3_append(emission, bytes, length))
+            const bool ok = I->saturate
+               ? agx3_falu_fma_addend_imm_width_mod(
+                    enc, I->dest[0].value, src0.value, src1.value,
+                    I->src[2].value,
+                    &(const struct agx3_falu_mods){
+                       .src0_abs = src0.abs, .src0_neg = src0.neg,
+                       .src1_abs = src1.abs, .src1_neg = src1.neg,
+                       .saturate = true,
+                    },
+                    &runtime, bytes, &length)
+               : agx3_falu_fma_addend_imm_mod(
+                    enc, I->dest[0].value, src0.value, src1.value,
+                    I->src[2].value, src0.abs, src0.neg, src1.abs, src1.neg,
+                    &runtime, bytes, &length);
+            if (!ok || !agx3_append(emission, bytes, length))
                AGX3_REFUSE(I);
             continue;
          }
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              I->op == AGX_OPCODE_FFMA &&
-             !I->saturate && I->nr_dests == 1 && I->nr_srcs == 3 &&
+             (!I->saturate || enc == AGX_ISA_ENCODING_AGX3B) &&
+             I->nr_dests == 1 && I->nr_srcs == 3 &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
              I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value <= 255 &&
              !I->src[2].abs && !I->src[2].neg && !I->src[2].memory) {
@@ -24749,15 +24763,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * (g18ref-out/probe/m6-alu-misc ffma_neg_kk). */
             const bool m5_two_imm = enc == AGX_ISA_ENCODING_AGX3C &&
                                     !ctx->key->dev.emit_agx3d;
-            const bool fold_neg = enc == AGX_ISA_ENCODING_AGX3C && reg.neg;
+            const bool fold_neg = (enc == AGX_ISA_ENCODING_AGX3B ||
+                                   enc == AGX_ISA_ENCODING_AGX3C) &&
+                                  reg.neg;
             agx_index reg_plain = reg;
             reg_plain.neg = false;
-            if (m5_two_imm)
+            if (m5_two_imm || enc == AGX_ISA_ENCODING_AGX3B)
                reg_plain.abs = false;
             const bool agx3b_half_reg =
-               enc == AGX_ISA_ENCODING_AGX3B && !reg.neg && !reg.abs &&
-               agx3_src_is_register(reg_plain) && !reg_plain.memory &&
-               reg_plain.size == AGX_SIZE_16 && reg_plain.value < 256;
+               enc == AGX_ISA_ENCODING_AGX3B && !I->saturate && !reg.neg &&
+               !reg.abs && agx3_src_is_register(reg_plain) &&
+               !reg_plain.memory && reg_plain.size == AGX_SIZE_16 &&
+               reg_plain.value < 256;
             if (imm.type == AGX_INDEX_IMMEDIATE && imm.value <= 255 &&
                 !imm.abs && !imm.neg && !imm.memory &&
                 (!reg.neg || fold_neg) &&
@@ -24780,9 +24797,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      ? agx3_falu_fma_two_imm_m5(I->dest[0].value,
                            reg.value, multiplier, I->src[2].value,
                            reg.abs, false, &runtime, bytes, &length)
-                     : agx3_falu_fma_two_imm(enc, I->dest[0].value,
-                           reg.value, multiplier, I->src[2].value,
-                           &runtime, bytes, &length));
+                     : (enc == AGX_ISA_ENCODING_AGX3B &&
+                        (reg.abs || I->saturate)
+                        ? agx3_falu_fma_two_imm_mod(enc, I->dest[0].value,
+                              reg.value, multiplier, I->src[2].value,
+                              reg.abs, I->saturate, &runtime, bytes, &length)
+                        : agx3_falu_fma_two_imm(enc, I->dest[0].value,
+                              reg.value, multiplier, I->src[2].value,
+                              &runtime, bytes, &length)));
                if (!ok || !agx3_append(emission, bytes, length))
                   AGX3_REFUSE(I);
                continue;

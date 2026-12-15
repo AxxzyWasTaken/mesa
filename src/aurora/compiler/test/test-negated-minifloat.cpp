@@ -147,11 +147,19 @@ TEST(NegatedMinifloat, PreservesLoadWaitAndRejectsOtherModifiers)
             EXPECT_EQ(actual, expected);
          }
    for (bool compare : {false, true})
-      for (unsigned mode : {1u, 2u, 4u, 5u})
+      for (unsigned mode : {1u, 2u, 4u, 5u}) {
+         /* Saturated FMUL(-r, #imm) is natively encoded on AGX3B via f32mul.ep2. */
+         if (!compare && mode == 4u) {
+            EXPECT_FALSE(pack(false, 0x40, true, false, false, 0, false,
+                              AGX_FCOND_GE, false, false, mode)
+                            .empty());
+            continue;
+         }
          EXPECT_TRUE(pack(compare, 0x40, true, false, false, 0, false,
                           AGX_FCOND_GE, false, false, mode)
                         .empty())
             << compare << mode;
+      }
    EXPECT_TRUE(pack(true, 0x40, true, false, false, 0, false, AGX_FCOND_GE,
                     false, false, 3)
                   .empty());
