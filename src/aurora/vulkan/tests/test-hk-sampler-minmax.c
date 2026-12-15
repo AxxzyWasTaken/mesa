@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: MIT */
-#undef NDEBUG
-#include <assert.h>
 #include <string.h>
 
 #include "compiler/nir/nir_builder.h"
@@ -12,6 +10,12 @@
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
 #include "vk_alloc.h"
+
+/* Keep assert() active in NDEBUG builds, while letting NIR headers above see
+ * the build's NDEBUG so nir_validate_shader() matches libnir (inline no-op
+ * when NDEBUG is defined). */
+#undef NDEBUG
+#include <assert.h>
 
 /* Capture descriptors added by hk_CreateSampler without a GPU heap. */
 static struct hk_native_sampler_descriptor packed[4];
