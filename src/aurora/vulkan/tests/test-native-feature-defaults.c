@@ -756,15 +756,22 @@ main(void)
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G14X));
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G15P));
 
-   /* 64-bit float shared-memory atomics are enabled on native AGX3
-    * (G15/G16/G17P), M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2
-    * parts stay off until qualified on their hardware. */
-   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+   /* 64-bit integer and float shared-memory atomics are enabled across all
+    * admitted Apple Silicon chips (AGX2 and AGX3). */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(agx_chip_has_shared_int64_atomics(elide_chips[i]));
       assert(agx_chip_has_shared_float64_atomics(elide_chips[i]));
+   }
+   assert(agx_chip_has_shared_int64_atomics(AGX_CHIP_G18G));
+   assert(agx_chip_has_shared_int64_atomics(AGX_CHIP_G13G));
+   assert(agx_chip_has_shared_int64_atomics(AGX_CHIP_G14X));
+   assert(!agx_chip_has_shared_int64_atomics(AGX_CHIP_G15P));
+   assert(!agx_chip_has_shared_int64_atomics(AGX_CHIP_UNKNOWN));
    assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G18G));
    assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G13G));
-   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
+   assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G15P));
+   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_UNKNOWN));
 
    /* G18G enables VK_EXT_descriptor_buffer only when the kernel advertises
     * DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for spilling graphics shaders. */

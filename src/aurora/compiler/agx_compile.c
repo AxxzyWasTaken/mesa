@@ -27905,6 +27905,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
       }
 
       NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
       /* Late sysval lowering creates large loads. Load lowering creates

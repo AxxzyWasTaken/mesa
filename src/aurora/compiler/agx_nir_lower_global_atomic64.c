@@ -1,0 +1,273 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "util/u_dynarray.h"
+#include "agx_nir.h"
+
+/*
+ * AGX device atomics are 32-bit only across AGX2 and AGX3.  To support
+ * VK_KHR_shader_atomic_int64 (shaderBufferInt64Atomics) and 64-bit float
+ * buffer atomics (lowered via 64-bit global cmpxchg loops), lower 64-bit
+ * integer global atomics and 64-bit ACCESS_ATOMIC global loads/stores to a
+ * striped 32-bit spinlock array in device memory (4096 dwords = 16 KiB =
+ * AIL_PAGESIZE), whose GPU virtual address is published through the root
+ * descriptor table.
+ *
+ * SIMT deadlock freedom: each active lane loops until its 32-bit cmpxchg
+ * acquires its lock slot (0 -> 1).  The device acquire fence, 2x32-bit
+ * coherent/volatile critical section, device release fence, atomic xchg
+ * unlock (1 -> 0), and loop break all execute inside the acquired branch of
+ * the same iteration, so lanes in the same subgroup targeting the same lock
+ * slot simply retry on the next iteration after the winner unlocks and breaks
+ * out.
+ *
+ * Fragment shaders guard the entire spinlock with !nir_is_helper_invocation()
+ * so helper and demoted lanes never spin on or mutate memory (returning 0).
+ */
+
+#define AGX_GLOBAL_ATOMIC64_LOCKS 4096u
+
+static bool
+is_int_atomic_op(nir_atomic_op op)
+{
+   switch (op) {
+   case nir_atomic_op_iadd:
+   case nir_atomic_op_imin:
+   case nir_atomic_op_umin:
+   case nir_atomic_op_imax:
+   case nir_atomic_op_umax:
+   case nir_atomic_op_iand:
+   case nir_atomic_op_ior:
+   case nir_atomic_op_ixor:
+   case nir_atomic_op_xchg:
+   case nir_atomic_op_cmpxchg:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_global_atomic64(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+      return intr->def.bit_size == 64 &&
+             is_int_atomic_op(nir_intrinsic_atomic_op(intr));
+   case nir_intrinsic_load_global:
+      return intr->def.bit_size == 64 && intr->def.num_components == 1 &&
+             (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+   case nir_intrinsic_store_global:
+      return nir_src_bit_size(intr->src[0]) == 64 &&
+             intr->src[0].ssa->num_components == 1 &&
+             (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+   default:
+      return false;
+   }
+}
+
+static void
+emit_device_fence(nir_builder *b, nir_memory_semantics semantics)
+{
+   nir_barrier(b, .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_DEVICE,
+               .memory_semantics = semantics,
+               .memory_modes = nir_var_mem_global | nir_var_mem_ssbo);
+}
+
+static nir_def *
+load_word(nir_builder *b, nir_def *addr, enum gl_access_qualifier extra_access)
+{
+   return nir_load_global(b, 1, 32, addr, .align_mul = 4,
+                          .access = ACCESS_COHERENT | ACCESS_VOLATILE |
+                                    extra_access);
+}
+
+static void
+store_value(nir_builder *b, nir_def *value, nir_def *addr, nir_def *addr_hi,
+            enum gl_access_qualifier extra_access)
+{
+   const enum gl_access_qualifier access =
+      ACCESS_COHERENT | ACCESS_VOLATILE | extra_access;
+   nir_store_global(b, nir_unpack_64_2x32_split_x(b, value), addr,
+                    .write_mask = 1, .align_mul = 4, .access = access);
+   nir_store_global(b, nir_unpack_64_2x32_split_y(b, value), addr_hi,
+                    .write_mask = 1, .align_mul = 4, .access = access);
+}
+
+static nir_def *
+build_lock_va(nir_builder *b, nir_def *addr, uint32_t lock_table_root_offset)
+{
+   nir_def *root_ptr =
+      nir_iadd_imm(b, nir_load_root_agx(b), lock_table_root_offset);
+   nir_def *table_va = nir_load_global(
+      b, 1, 64, root_ptr, .align_mul = 8,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                ACCESS_CAN_SPECULATE);
+
+   nir_def *addr64 = nir_ushr_imm(b, addr, 3);
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, addr64);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, addr64);
+   nir_def *h = nir_imul_imm(b, nir_ixor(b, lo, hi), 0x9e3779b1u);
+   nir_def *slot = nir_iand_imm(b, nir_ixor(b, h, nir_ushr_imm(b, h, 16)),
+                                AGX_GLOBAL_ATOMIC64_LOCKS - 1u);
+   return nir_iadd(b, table_va, nir_u2u64(b, nir_ishl_imm(b, slot, 2)));
+}
+
+static nir_def *
+emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
+                   uint32_t lock_table_root_offset,
+                   enum gl_access_qualifier extra_access)
+{
+   const bool store = intr->intrinsic == nir_intrinsic_store_global;
+   const bool swap = intr->intrinsic == nir_intrinsic_global_atomic_swap;
+   const bool rmw = intr->intrinsic == nir_intrinsic_global_atomic;
+   const enum gl_access_qualifier lock_access =
+      ACCESS_COHERENT | ACCESS_VOLATILE | extra_access;
+
+   nir_def *lock_addr = build_lock_va(b, addr, lock_table_root_offset);
+   nir_def *old_val = NULL;
+
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *prev = nir_global_atomic_swap(
+         b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1),
+         .atomic_op = nir_atomic_op_cmpxchg, .access = lock_access);
+
+      nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
+      {
+         emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+
+         nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
+
+         if (store) {
+            store_value(b, intr->src[0].ssa, addr, addr_hi, extra_access);
+         } else {
+            nir_def *lo = load_word(b, addr, extra_access);
+            nir_def *hi = load_word(b, addr_hi, extra_access);
+            old_val = nir_pack_64_2x32_split(b, lo, hi);
+
+            if (swap) {
+               nir_def *cmp = intr->src[1].ssa;
+               nir_def *rep = intr->src[2].ssa;
+               nir_if *match = nir_push_if(b, nir_ieq(b, old_val, cmp));
+               {
+                  store_value(b, rep, addr, addr_hi, extra_access);
+               }
+               nir_pop_if(b, match);
+            } else if (rmw) {
+               const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+               nir_def *rhs = intr->src[1].ssa;
+               nir_def *next =
+                  (aop == nir_atomic_op_xchg)
+                     ? rhs
+                     : nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
+                                      rhs);
+               store_value(b, next, addr, addr_hi, extra_access);
+            }
+         }
+
+         emit_device_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE);
+
+         nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
+                           .atomic_op = nir_atomic_op_xchg,
+                           .access = lock_access);
+
+         nir_jump(b, nir_jump_break);
+      }
+      nir_pop_if(b, acquired);
+   }
+   nir_pop_loop(b, loop);
+
+   return old_val;
+}
+
+static void
+lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
+                           uint32_t lock_table_root_offset)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   const bool store = intr->intrinsic == nir_intrinsic_store_global;
+   nir_def *addr = nir_get_io_offset_src(intr)->ssa;
+   nir_def *old_val = NULL;
+
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      /* Guard the entire spinlock with !is_helper_invocation so helper and
+       * demoted lanes never spin on or mutate memory. Mark the inner lock
+       * atomics and payload accesses ACCESS_INCLUDE_HELPERS so
+       * nir_lower_helper_writes() does not re-wrap them individually. */
+      nir_def *active = nir_inot(b, nir_is_helper_invocation(b, 1));
+      nir_def *zero = NULL;
+      nir_if *active_if = nir_push_if(b, active);
+      {
+         old_val = emit_spinlock_body(b, intr, addr, lock_table_root_offset,
+                                      ACCESS_INCLUDE_HELPERS);
+      }
+      if (!store) {
+         nir_push_else(b, active_if);
+         zero = nir_imm_int64(b, 0);
+      }
+      nir_pop_if(b, active_if);
+
+      if (!store)
+         old_val = nir_if_phi(b, old_val, zero);
+   } else {
+      old_val = emit_spinlock_body(b, intr, addr, lock_table_root_offset, 0);
+   }
+
+   if (store) {
+      nir_instr_remove(&intr->instr);
+   } else {
+      nir_def_replace(&intr->def, old_val);
+   }
+}
+
+bool
+agx_nir_lower_global_atomic64(nir_shader *shader,
+                              uint32_t lock_table_root_offset)
+{
+   if (lock_table_root_offset == 0)
+      return false;
+
+   struct util_dynarray targets = UTIL_DYNARRAY_INIT;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (is_global_atomic64(intr))
+               util_dynarray_append(&targets, intr);
+         }
+      }
+   }
+
+   if (util_dynarray_num_elements(&targets, nir_intrinsic_instr *) == 0) {
+      util_dynarray_fini(&targets);
+      return false;
+   }
+
+   util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {
+      nir_intrinsic_instr *intr = *intr_ptr;
+      nir_function_impl *impl =
+         nir_cf_node_get_function(&intr->instr.block->cf_node);
+      nir_builder b = nir_builder_create(impl);
+      lower_global_atomic64_intr(&b, intr, lock_table_root_offset);
+   }
+   util_dynarray_fini(&targets);
+
+   shader->info.writes_memory = true;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_progress(true, impl, nir_metadata_none);
+   }
+
+   return true;
+}

@@ -1341,10 +1341,18 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics ||
+       dev->vk.enabled_features.shaderBufferInt64Atomics ||
+       dev->vk.enabled_features.shaderImageInt64Atomics ||
+       dev->vk.enabled_features.shaderBufferFloat64Atomics ||
+       dev->vk.enabled_features.shaderBufferFloat64AtomicAdd ||
+       dev->vk.enabled_features.shaderBufferFloat64AtomicMinMax ||
+       dev->vk.enabled_features.shaderSharedFloat64Atomics ||
+       dev->vk.enabled_features.shaderSharedFloat64AtomicAdd ||
+       dev->vk.enabled_features.shaderSharedFloat64AtomicMinMax) {
       dev->shared_atomic64_locks =
          agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
-                       "Shared atomic64 overflow locks");
+                       "Atomic64 spinlocks");
       if (!dev->shared_atomic64_locks ||
           !agx_bo_map(dev->shared_atomic64_locks)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
