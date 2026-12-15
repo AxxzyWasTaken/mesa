@@ -137,6 +137,9 @@ hk_queue_host_seq_init(struct hk_device *dev, struct hk_queue *queue)
       __atomic_store_n(&slot->signalled_value,
                        p_atomic_read(&queue->drm.signalled_value),
                        __ATOMIC_RELAXED);
+      uint64_t next_drm_gen =
+         (__atomic_load_n(&slot->drm_gen, __ATOMIC_RELAXED) + 2u) & ~UINT64_C(1);
+      __atomic_store_n(&slot->drm_gen, next_drm_gen, __ATOMIC_RELAXED);
       __atomic_store_n(&slot->drm_id, p_atomic_read(&queue->drm.id),
                        __ATOMIC_RELAXED);
       __atomic_store_n(&slot->sib_used, p_atomic_read(&queue->sib.used),
@@ -159,11 +162,35 @@ hk_queue_host_seq_finish(struct hk_device *dev, struct hk_queue *queue)
    simple_mtx_lock(&dev->host_seq.lock);
    uint32_t next_gen = ((slot->generation + 1u) & ~1u) & HK_HOST_SEQ_GEN_MASK;
    __atomic_store_n(&slot->generation, next_gen, __ATOMIC_RELEASE);
+   uint64_t next_drm_gen =
+      (__atomic_load_n(&slot->drm_gen, __ATOMIC_RELAXED) + 2u) & ~UINT64_C(1);
+   __atomic_store_n(&slot->drm_gen, next_drm_gen, __ATOMIC_RELEASE);
    __atomic_store_n(&slot->drm_id, UINT32_MAX, __ATOMIC_RELEASE);
    __atomic_store_n(&slot->signalled_value, 0, __ATOMIC_RELEASE);
    __atomic_store_n(&slot->sib_used, false, __ATOMIC_RELEASE);
    queue->host_seq_slot = NULL;
    queue->host_seq_src = NULL;
+   simple_mtx_unlock(&dev->host_seq.lock);
+}
+
+void
+hk_queue_set_drm_id(struct hk_queue *queue, uint32_t id)
+{
+   p_atomic_set(&queue->drm.id, id);
+   struct hk_host_seq_slot *slot = queue->host_seq_slot;
+   if (!slot)
+      return;
+
+   struct hk_device *dev = hk_queue_device(queue);
+   simple_mtx_lock(&dev->host_seq.lock);
+   uint64_t gen = __atomic_load_n(&slot->drm_gen, __ATOMIC_RELAXED);
+   /* Odd during transition, next even once published; forces concurrent
+    * hk_queue_host_seq_status() readers that observed an earlier drm_id to
+    * return VK_HOST_SEQ_UNKNOWN instead of attributing a recycled kernel
+    * queue ID's completed_timeline to this slot. */
+   __atomic_store_n(&slot->drm_gen, gen + 1u, __ATOMIC_RELEASE);
+   __atomic_store_n(&slot->drm_id, id, __ATOMIC_RELEASE);
+   __atomic_store_n(&slot->drm_gen, gen + 2u, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->host_seq.lock);
 }
 
@@ -197,15 +224,24 @@ hk_queue_host_seq_status(struct vk_device *vk_dev, const void *src, uint32_t seq
 
    const uint64_t signalled =
       __atomic_load_n(&slot->signalled_value, __ATOMIC_ACQUIRE);
-   const uint32_t qid = __atomic_load_n(&slot->drm_id, __ATOMIC_ACQUIRE);
-   const bool sib_used = __atomic_load_n(&slot->sib_used, __ATOMIC_ACQUIRE);
-
    if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
                 expected_gen))
       return VK_HOST_SEQ_UNKNOWN;
 
    if (signalled != 0 && (int32_t)((uint32_t)signalled - seq) >= 0)
       return VK_HOST_SEQ_PASSED;
+
+   const uint64_t drm_gen = __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE);
+   if (unlikely((drm_gen & 1u) != 0))
+      return VK_HOST_SEQ_UNKNOWN;
+
+   const uint32_t qid = __atomic_load_n(&slot->drm_id, __ATOMIC_ACQUIRE);
+   const bool sib_used = __atomic_load_n(&slot->sib_used, __ATOMIC_ACQUIRE);
+
+   if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
+                   expected_gen ||
+                __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE) != drm_gen))
+      return VK_HOST_SEQ_UNKNOWN;
 
    if (unlikely(qid == UINT32_MAX))
       return VK_HOST_SEQ_UNKNOWN;
@@ -215,15 +251,26 @@ hk_queue_host_seq_status(struct vk_device *vk_dev, const void *src, uint32_t seq
       return VK_HOST_SEQ_UNKNOWN;
 
    if (unlikely(__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) !=
-                expected_gen))
+                   expected_gen ||
+                __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE) != drm_gen))
       return VK_HOST_SEQ_UNKNOWN;
 
    if (done != 0 && (int32_t)((uint32_t)done - seq) >= 0) {
       if (!sib_used && done > signalled) {
          simple_mtx_lock(&dev->host_seq.lock);
-         if (slot->generation == expected_gen && !slot->sib_used &&
-             done > slot->signalled_value)
-            __atomic_store_n(&slot->signalled_value, done, __ATOMIC_RELEASE);
+         if (__atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE) ==
+                expected_gen &&
+             __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE) == drm_gen &&
+             !__atomic_load_n(&slot->sib_used, __ATOMIC_ACQUIRE)) {
+            uint64_t sseen =
+               __atomic_load_n(&slot->signalled_value, __ATOMIC_RELAXED);
+            while (sseen < done) {
+               if (__atomic_compare_exchange_n(&slot->signalled_value, &sseen,
+                                               done, false, __ATOMIC_RELEASE,
+                                               __ATOMIC_RELAXED))
+                  break;
+            }
+         }
          simple_mtx_unlock(&dev->host_seq.lock);
       }
       return VK_HOST_SEQ_PASSED;

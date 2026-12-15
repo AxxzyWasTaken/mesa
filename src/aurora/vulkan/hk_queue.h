@@ -118,6 +118,7 @@ struct hk_host_qcopy_worker {
 
 struct hk_host_seq_slot {
    uint64_t signalled_value;
+   uint64_t drm_gen; /* even = stable, odd = drm_id transition in progress */
    uint32_t drm_id;
    uint32_t generation; /* odd = active, even = retired/free */
    bool sib_used;
@@ -506,13 +507,7 @@ hk_queue_note_signalled_at(struct hk_queue *queue, uint64_t point,
    }
 }
 
-static inline void
-hk_queue_set_drm_id(struct hk_queue *queue, uint32_t id)
-{
-   p_atomic_set(&queue->drm.id, id);
-   if (queue->host_seq_slot != NULL)
-      __atomic_store_n(&queue->host_seq_slot->drm_id, id, __ATOMIC_RELEASE);
-}
+void hk_queue_set_drm_id(struct hk_queue *queue, uint32_t id);
 
 static inline void
 hk_queue_set_sib_used(struct hk_queue *queue, bool used)

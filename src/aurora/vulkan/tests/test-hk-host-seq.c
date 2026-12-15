@@ -251,6 +251,8 @@ fixture_init(struct fixture *f, uint32_t spin_us)
    f->v2.queues[1].progress = &f->prog_b;
 
    simple_mtx_init(&f->dev.host_seq.lock, mtx_plain);
+   f->q_a.vk.base.device = &f->dev.vk;
+   f->q_b.vk.base.device = &f->dev.vk;
    f->q_a.drm.id = 11;
    f->q_b.drm.id = 22;
    hk_queue_host_seq_init(&f->dev, &f->q_a);
@@ -771,6 +773,65 @@ test_queue_teardown_lifetime_safety(void)
    printf("hk_host_seq queue_teardown_lifetime_safety: PASS\n");
 }
 
+static void
+test_drm_id_replacement_drm_gen_and_monotonic_cas(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+
+   struct hk_host_seq_slot *slot = f.q_a.host_seq_slot;
+   CHECK(slot != NULL);
+   const uint64_t g0 = __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE);
+   CHECK((g0 & 1u) == 0);
+
+   /* 1. Mid-transition odd drm_gen forces VK_HOST_SEQ_UNKNOWN and never
+    * poisons slot->signalled_value even when completed_timeline is high. */
+   __atomic_store_n(&f.prog_a.completed_timeline, 500, __ATOMIC_RELEASE);
+   __atomic_store_n(&slot->drm_gen, g0 + 1u, __ATOMIC_RELEASE);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 10) ==
+         VK_HOST_SEQ_UNKNOWN);
+   CHECK(__atomic_load_n(&slot->signalled_value, __ATOMIC_ACQUIRE) < 10);
+   __atomic_store_n(&slot->drm_gen, g0, __ATOMIC_RELEASE);
+
+   /* 2. hk_queue_set_drm_id() advances drm_gen by +2 on each transition. */
+   hk_queue_note_signalled(&f.q_a, 10);
+   hk_queue_set_drm_id(&f.q_a, UINT32_MAX);
+   const uint64_t g1 = __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE);
+   CHECK(g1 == g0 + 2u);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 10) ==
+         VK_HOST_SEQ_PASSED);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 11) ==
+         VK_HOST_SEQ_UNKNOWN);
+
+   /* 3. After installing a fresh kernel queue (drm_id = 22, prog_b = 0),
+    * completed seq 10 still passes via monotonic signalled_value while
+    * in-flight seq 11 stays PENDING, and a smaller done value (8) on the
+    * new queue never clobbers signalled_value backwards from 10 to 8. */
+   __atomic_store_n(&f.prog_b.completed_timeline, 0, __ATOMIC_RELEASE);
+   hk_queue_set_drm_id(&f.q_a, 22);
+   const uint64_t g2 = __atomic_load_n(&slot->drm_gen, __ATOMIC_ACQUIRE);
+   CHECK(g2 == g1 + 2u);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 10) ==
+         VK_HOST_SEQ_PASSED);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 11) ==
+         VK_HOST_SEQ_PENDING);
+
+   __atomic_store_n(&f.prog_b.completed_timeline, 8, __ATOMIC_RELEASE);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 11) ==
+         VK_HOST_SEQ_PENDING);
+   CHECK(__atomic_load_n(&slot->signalled_value, __ATOMIC_ACQUIRE) == 10);
+
+   /* 4. Monotonic advance on new queue (done = 15 >= 11) advances
+    * signalled_value to 15 and passes seq 11. */
+   __atomic_store_n(&f.prog_b.completed_timeline, 15, __ATOMIC_RELEASE);
+   CHECK(hk_queue_host_seq_status(&f.dev.vk, f.q_a.host_seq_src, 11) ==
+         VK_HOST_SEQ_PASSED);
+   CHECK(__atomic_load_n(&slot->signalled_value, __ATOMIC_ACQUIRE) == 15);
+
+   fixture_fini(&f);
+   printf("hk_host_seq drm_id_replacement_drm_gen_and_monotonic_cas: PASS\n");
+}
+
 int
 main(void)
 {
@@ -782,5 +843,6 @@ main(void)
    test_binary_fence_poll_spin_reset_and_fault();
    test_binary_multi_fence_and_wait_elision();
    test_queue_teardown_lifetime_safety();
+   test_drm_id_replacement_drm_gen_and_monotonic_cas();
    return EXIT_SUCCESS;
 }
