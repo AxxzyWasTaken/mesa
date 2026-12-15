@@ -1089,25 +1089,95 @@ agx_aurora_v2_render_distance_exact(uint64_t q_submitted, bool ordinals_valid,
    return barrier <= renders ? (uint64_t)renders - barrier + 1 : 1;
 }
 
-/* Remember only a short suffix. A missing span or longer lookback keeps
- * the original barrier. A distance of two skips one packet. */
-#define RENDER_LOOKBACK 8
+/* Remember a bounded suffix of recent whole-attachment render footprints
+ * within this submission. A missing or incomplete footprint, shader write,
+ * overlapping span, or longer lookback keeps the conservative barrier. A
+ * distance of two skips one packet. */
+#define RENDER_LOOKBACK 32
+
+struct agx_aurora_render_span {
+   uint64_t start;
+   uint64_t end;
+};
+
+struct agx_aurora_render_footprint {
+   uint8_t count;
+   struct agx_aurora_render_span ranges[DRM_AURORA_MAX_ATTACHMENTS];
+};
 
 static bool
-disjoint_render_suffix(const struct drm_asahi_attachment *recent,
-                       const struct drm_asahi_attachment *cur,
+render_footprint_contains_addr(const struct agx_aurora_render_footprint *fp,
+                               uint64_t addr)
+{
+   if (!addr)
+      return true;
+   for (uint8_t i = 0; i < fp->count; ++i) {
+      if (addr >= fp->ranges[i].start && addr < fp->ranges[i].end)
+         return true;
+   }
+   return false;
+}
+
+static void
+render_footprint_from_cmd(struct agx_aurora_render_footprint *out,
+                          const struct agx_aurora_v2_attachments *fatt,
+                          const struct drm_asahi_cmd_render *r)
+{
+   out->count = 0;
+   if (!fatt->hdr.count || fatt->hdr.count > DRM_AURORA_MAX_ATTACHMENTS ||
+       !fatt->data ||
+       !(r->flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) ||
+       (r->flags & DRM_ASAHI_RENDER_SHADER_WRITES))
+      return;
+
+   for (unsigned i = 0; i < fatt->hdr.count; ++i) {
+      struct drm_asahi_attachment att;
+      memcpy(&att, fatt->data + (size_t)i * sizeof(att), sizeof(att));
+      if (!att.size || att.pointer > UINT64_MAX - att.size)
+         return;
+      out->ranges[i].start = att.pointer;
+      out->ranges[i].end = att.pointer + att.size;
+   }
+   out->count = fatt->hdr.count;
+
+   /* Ensure any active ZLS depth/stencil data or compression metadata base
+    * address is covered by the declared attachment spans before allowing this
+    * render to participate in exact-prior narrowing. */
+   if (!render_footprint_contains_addr(out, r->depth.base) ||
+       !render_footprint_contains_addr(out, r->depth.comp_base) ||
+       !render_footprint_contains_addr(out, r->stencil.base) ||
+       !render_footprint_contains_addr(out, r->stencil.comp_base)) {
+      out->count = 0;
+   }
+}
+
+static bool
+render_footprints_overlap(const struct agx_aurora_render_footprint *a,
+                          const struct agx_aurora_render_footprint *b)
+{
+   for (uint8_t i = 0; i < a->count; ++i) {
+      for (uint8_t j = 0; j < b->count; ++j) {
+         if (a->ranges[i].start < b->ranges[j].end &&
+             b->ranges[j].start < a->ranges[i].end)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+disjoint_render_suffix(const struct agx_aurora_render_footprint *recent,
+                       const struct agx_aurora_render_footprint *cur,
                        uint32_t renders, uint64_t back)
 {
    if (back <= 1 || back > renders || back - 1 > RENDER_LOOKBACK ||
-       !cur->size || cur->pointer > UINT64_MAX - cur->size)
+       !cur->count)
       return false;
 
    for (uint32_t i = 1; i < back; ++i) {
-      const struct drm_asahi_attachment *a =
+      const struct agx_aurora_render_footprint *prev =
          &recent[(renders - i) % RENDER_LOOKBACK];
-      if (!a->size || a->pointer > UINT64_MAX - a->size ||
-          (a->pointer < cur->pointer + cur->size &&
-           cur->pointer < a->pointer + a->size))
+      if (!prev->count || render_footprints_overlap(prev, cur))
          return false;
    }
    return true;
@@ -1198,7 +1268,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t renders = 0;
    uint32_t computes = 0;
    const bool narrow_render = agx_aurora_render_prior(dev);
-   struct drm_asahi_attachment recent[RENDER_LOOKBACK];
+   struct agx_aurora_render_footprint recent[RENDER_LOOKBACK];
    bool has_cmds = false;
    bool kick_no_query_access = true;
 
@@ -1426,23 +1496,25 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
           * skipped render in this submit has a known disjoint write. */
          bool render_prior_narrow = false;
          if (narrow_render) {
-            struct drm_asahi_attachment cur = {0};
-            if (fatt.hdr.count == 1 &&
-                (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) &&
-                !(r.flags & DRM_ASAHI_RENDER_SHADER_WRITES))
-               memcpy(&cur, fatt.data, sizeof(cur));
-
+            struct agx_aurora_render_footprint cur;
+            render_footprint_from_cmd(&cur, &fatt, &r);
             render_prior_narrow =
                disjoint_render_suffix(recent, &cur, renders, frag_render_exact);
-            recent[renders % RENDER_LOOKBACK] = cur;
+            struct agx_aurora_render_footprint *dst =
+               &recent[renders % RENDER_LOOKBACK];
+            dst->count = cur.count;
+            if (cur.count) {
+               memcpy(dst->ranges, cur.ranges,
+                      cur.count * sizeof(cur.ranges[0]));
+            }
          }
 
          pkt.body.frag_prior_render =
             render_prior_narrow ? frag_render_exact : (frag_render_exact != 0);
          const bool split_ta =
             (st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) &&
-            ta_render_exact > 1 && frag_render_exact > 0 &&
-            ta_render_exact > frag_render_exact;
+            ta_render_exact > 1 &&
+            (frag_render_exact == 0 || ta_render_exact > frag_render_exact);
          pkt.body.ta_prior_render =
             (split_ta || (render_prior_narrow && ta_render_exact == frag_render_exact))
                ? ta_render_exact
