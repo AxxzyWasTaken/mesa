@@ -482,7 +482,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
     * S8_UINT here, and zink gives its depth/stencil images feedback-loop
     * usage. */
    const bool depth_feedback =
-      agx_chip_native_or_m5(dev->chip) &&
+      agx_chip_agx3_path(dev->chip) &&
       allow_agx3 && hk_g17p_compression_depth_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT)) ||
@@ -745,7 +745,11 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_R32G32_SINT:
    case VK_FORMAT_R32G32B32A32_UINT:
    case VK_FORMAT_R32G32B32A32_SINT: bit = 16384; break;
-   case VK_FORMAT_B10G11R11_UFLOAT_PACK32: bit = 2048; break;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+      if (!agx_rg11b10_tile_is_packed_float(dev->chip))
+         return false;
+      bit = 2048;
+      break;
    default: return false;
    }
    /* A mutable image's views may be FLOAT when the image is not: the list
@@ -1378,7 +1382,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
             .extent = {maxExtent.width, maxExtent.height, 1},
             .mipLevels = 1,
             .arrayLayers =
-               agx_chip_native_or_m5(pdev->dev.chip) &&
+               agx_chip_agx3_path(pdev->dev.chip) &&
                      (pImageFormatInfo->flags &
                       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
                   ? 6
@@ -1537,9 +1541,8 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
     * transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
     * (brl_discard_init_record()). */
 
-   /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and M5 (Gen10) compress
-    * every image hk_g17p_compression.h admits. Other AGX3 chips stay plain
-    * until their packets are recovered. */
+   /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and HAL300 / Gen10 (M5 and
+    * G18G) compress every image hk_g17p_compression.h admits. */
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
    const bool g17p_storage_rt =

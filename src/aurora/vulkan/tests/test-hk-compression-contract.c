@@ -289,7 +289,7 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
    const enum agx_chip chip = pdev->dev.chip;
    const bool nocompress = (pdev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
    const bool gen9 = !nocompress && agx_chip_native_agx3(chip);
-   const bool m5 = !nocompress && agx_chip_g17_m5(chip);
+   const bool m5 = !nocompress && agx_chip_hal300_path(chip);
    const VkImageUsageFlags color_rt =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -945,10 +945,13 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    VkDevice device = hk_device_to_handle(dev);
 
    const bool expect_m5 = hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
+   const bool expect_r11 =
+      expect_m5 && agx_rg11b10_tile_is_packed_float(dev->dev.chip);
 
    /* 512x512 and 128x128 6-face B10G11R11_UFLOAT_PACK32 storage cubemaps
-    * (single-level, page-aligned layers) compress on M5 and stay plain on
-    * HAL200/non-M5 parts. */
+    * (single-level, page-aligned layers) compress on M5 (packed-float R11
+    * tiles) and stay plain on HAL200 and G18G; RGBA16F storage cubemaps
+    * compress across all Gen10 / HAL300 parts (M5 and G18G). */
    const uint32_t cube_sizes[] = { 512, 128 };
    for (unsigned i = 0; i < ARRAY_SIZE(cube_sizes); ++i) {
       VkImageCreateInfo cube = {
@@ -972,8 +975,8 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
       struct hk_image *hk_img = hk_image_from_handle(image);
       const struct ail_layout *layout = &hk_img->planes[0].layout;
-      assert(layout->compressed == expect_m5);
-      if (expect_m5) {
+      assert(layout->compressed == expect_r11);
+      if (expect_r11) {
          assert(layout->page_aligned_layers);
          assert(!layout->writeable_image);
          assert(layout->compression_layer_stride_B > 0);
@@ -992,6 +995,58 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
                             : AGX_TEXTURE_DIMENSION_3D,
             .layout = AGX_LAYOUT_GPU,
             .channels = AGX_CHANNELS_R11G11B10,
+            .type = AGX_TEXTURE_TYPE_FLOAT,
+            .swizzle_r = AGX_CHANNEL_R,
+            .swizzle_g = AGX_CHANNEL_G,
+            .swizzle_b = AGX_CHANNEL_B,
+            .swizzle_a = AGX_CHANNEL_A,
+            .width = layout->width_px,
+            .height = layout->height_px,
+            .layers = 6,
+            .levels = 1,
+            .level = 0,
+            .buffer = UINT64_C(0x4000100000),
+            .page_aligned_layers = layout->page_aligned_layers,
+            .compressed = true,
+            .extended = true,
+            .acceleration_buffer =
+               UINT64_C(0x4000100000) + layout->metadata_offset_B,
+         };
+         struct hk_native_pbe_descriptor packed = {0};
+         assert(hk_pack_native_pbe(agx_chip_descriptor_generation(dev->dev.chip),
+                                   &packed, &pbe));
+      }
+      hk_DestroyImage(device, image, NULL);
+
+      /* RGBA16F single-level 6-face storage cubemap compresses on every
+       * Gen10/HAL300 chip (including G18G), and both single-face 2D EOT PBEs
+       * and 2D-array/3D compressed storage PBEs pack cleanly. */
+      cube.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      assert(hk_CreateImage(device, &cube, NULL, &image) == VK_SUCCESS);
+      hk_img = hk_image_from_handle(image);
+      layout = &hk_img->planes[0].layout;
+      const bool expect_rgba16f =
+         expect_m5 ||
+         (hk_g17p_storage_rt_compress_enabled() &&
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube));
+      assert(layout->compressed == expect_rgba16f);
+      if (expect_m5) {
+         assert(layout->page_aligned_layers);
+         assert(!layout->writeable_image);
+         assert(layout->compression_layer_stride_B > 0);
+         hk_img->planes[0].addr = UINT64_C(0x4000100000);
+         for (unsigned face = 0; face < 6; ++face) {
+            struct hk_native_pbe_descriptor eot = {0};
+            assert(hk_image_pack_eot_pbe(dev, hk_img, 0, face, &eot));
+         }
+         struct AGX_PBE pbe = {
+            AGX_PBE_header,
+            .dimension = (agx_chip_m5_layer_operand(dev->dev.chip) ||
+                          dev->dev.chip == AGX_CHIP_G18G)
+                            ? AGX_TEXTURE_DIMENSION_2D_ARRAY
+                            : AGX_TEXTURE_DIMENSION_3D,
+            .layout = AGX_LAYOUT_GPU,
+            .channels = AGX_CHANNELS_R16G16B16A16,
             .type = AGX_TEXTURE_TYPE_FLOAT,
             .swizzle_r = AGX_CHANNEL_R,
             .swizzle_g = AGX_CHANNEL_G,
@@ -1449,10 +1504,9 @@ main(void)
    pdev->vk.properties.framebufferDepthSampleCounts = 1 | 2 | 4;
    pdev->vk.properties.framebufferStencilSampleCounts = 1 | 2 | 4;
 
-   /* Native AGX3B/Gen9 (G15G/G15S/G15C/G16G/G17P) and every M5 SKU compress
-    * normal 2D colour render targets and drop compression when
-    * ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is present. G18G keeps 2D colour render
-    * targets plain in both queries. */
+   /* Native AGX3B/Gen9 (G15G/G15S/G15C/G16G/G17P) and every HAL300/Gen10 SKU
+    * (M5 G17G/S/C/D and M6 G18G) compress normal 2D colour render targets and
+    * drop compression when ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is present. */
    const struct {
       enum agx_chip chip;
       bool expect_feedback_disables;
@@ -1466,7 +1520,7 @@ main(void)
       { AGX_CHIP_G17S, true },
       { AGX_CHIP_G17C, true },
       { AGX_CHIP_G17D, true },
-      { AGX_CHIP_G18G, false },
+      { AGX_CHIP_G18G, true },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -1495,6 +1549,7 @@ main(void)
       AGX_CHIP_G17P,
       AGX_CHIP_G17S,
       AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(nocompress_chips); ++i) {
       pdev->dev.chip = nocompress_chips[i];
