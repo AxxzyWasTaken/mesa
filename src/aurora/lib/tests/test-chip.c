@@ -770,6 +770,37 @@ main(void)
    test_classification_invariants();
    test_compatible();
 
+   for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_EQ(agx_chip_supports_submit_batching(c), c != AGX_CHIP_G13X);
+      CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
+      CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
+      CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
+      CHECK_EQ(agx_chip_hal300_witness_profile_only(c), c == AGX_CHIP_G17G);
+      CHECK_EQ(agx_chip_qualified_agx2(c),
+               c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G);
+      CHECK_EQ(agx_chip_has_variable_sample_locations(c),
+               agx_chip_is_admitted(c) && c != AGX_CHIP_G18G);
+      CHECK_EQ(agx_chip_zls_full_render_bounds(c), c == AGX_CHIP_G18G);
+      CHECK_EQ(agx_chip_has_fragment_shader_barycentric(c),
+               agx_chip_agx3_path(c) || c == AGX_CHIP_G13X ||
+                  c == AGX_CHIP_G14G);
+      CHECK_EQ(agx_chip_cooperative_matrix_supported(c),
+               (agx_chip_isa_encoding(c) == AGX_ISA_ENCODING_AGX2 &&
+                c != AGX_CHIP_G15P) ||
+                  agx_chip_isa_encoding(c) == AGX_ISA_ENCODING_AGX3B ||
+                  agx_chip_g17_m5(c) || c == AGX_CHIP_G18G);
+   }
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15S, 0, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G16G, 0, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P,
+                                                   AGX_CHIP_ID_M4_PRO, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P,
+                                                   AGX_CHIP_ID_M4_MAX, 2));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P, 0, 2));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15S, 0, 4));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15G, 0, 2));
+
    if (failures) {
       fprintf(stderr, "agx_chip: %u of %u checks failed\n", failures, checks);
       return 1;

@@ -1371,7 +1371,7 @@ static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
 {
    unsigned limit = hk_drm_submit_command_limit(
-      dev->dev.chip != AGX_CHIP_G13X && !HK_PERF(dev, NOBATCH),
+      agx_chip_supports_submit_batching(dev->dev.chip) && !HK_PERF(dev, NOBATCH),
       dev->dev.params.max_commands_per_submission);
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }

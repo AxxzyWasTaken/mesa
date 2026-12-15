@@ -1170,24 +1170,12 @@ hk_sync_set_ta_img_sync_tight_for_test(int val)
 }
 
 static bool
-hk_g17p_vdm_usc_elide_enabled(void)
+hk_vdm_usc_elide_enabled(void)
 {
    static int enabled = -1;
    int v = p_atomic_read_relaxed(&enabled);
    if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_G17P_VDM_USC_ELIDE", true) ? 1 : 0;
-      p_atomic_set(&enabled, v);
-   }
-   return v != 0;
-}
-
-static bool
-hk_g16g_vdm_usc_elide_enabled(void)
-{
-   static int enabled = -1;
-   int v = p_atomic_read_relaxed(&enabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_G16G_VDM_USC_ELIDE", true) ? 1 : 0;
+      v = debug_get_bool_option("HK_VDM_USC_ELIDE", true) ? 1 : 0;
       p_atomic_set(&enabled, v);
    }
    return v != 0;
@@ -3045,7 +3033,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Restricting anchors and elision to plain HK_SYNC_GFX non-BRL renders
     * guarantees identical submit-time TA carry kinds; pure attachment-only
     * XFER/BRL renders keep their own invalidate without disturbing an existing
-    * plain-GFX anchor. HK_G17P_VDM_USC_ELIDE=0 / HK_G16G_VDM_USC_ELIDE=0
+    * plain-GFX anchor. HK_VDM_USC_ELIDE=0
     * disable elision on G17P / G16G for A/B measurement. */
    if (!compute) {
       usc_inval_update_coverage(cs);
@@ -3071,10 +3059,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev &&
          (dev->dev.params.features &
           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-         (dev->dev.chip == AGX_CHIP_G17P        ? hk_g17p_vdm_usc_elide_enabled()
-          : dev->dev.chip == AGX_CHIP_G16G      ? hk_g16g_vdm_usc_elide_enabled()
-          : agx_chip_native_agx3(dev->dev.chip) ? true
-                                                : dev->load_hazard_frag);
+         (agx_chip_native_agx3(dev->dev.chip) ? hk_vdm_usc_elide_enabled()
+                                              : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
          agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
