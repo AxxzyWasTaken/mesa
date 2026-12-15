@@ -11970,3 +11970,121 @@ TEST(AGX3NativeFormRegressions, Agx3bHalfAddLegalizesSaturateNegAndImmediates)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NativeForms, FusedScalarTexturePublicationsOverlapAcrossSlots)
+{
+   /* Four independent 2D samples whose FMUL coordinates fuse into scalar
+    * texture publications must NOT pin every coordinate group to slot 1:
+    * pinning to slot 1 collides with sample 1's in-flight result slot and
+    * serializes all four samples one-by-one. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   agx_index inv_w = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index x_in[4], y_in[4], samp[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      x_in[i] = agx_preload(b, agx_register(2 + 4 * i, AGX_SIZE_32));
+      y_in[i] = agx_preload(b, agx_register(4 + 4 * i, AGX_SIZE_32));
+   }
+
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index u = agx_fmul(b, x_in[i], inv_w);
+      agx_index v = agx_fmul(b, y_in[i], inv_w);
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = u;
+      col->src[1] = v;
+      samp[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(
+         b, samp[i], coord, agx_immediate(0), agx_zero(),
+         agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15, false, false, false,
+         AGX_GATHER_NONE, false);
+   }
+
+   agx_index acc = agx_zero();
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, samp[i]);
+      sp->dest[0] = ch;
+      for (unsigned c = 1; c < 4; ++c)
+         sp->dest[c] = agx_null();
+      acc = i == 0 ? ch : agx_fadd(b, acc, ch);
+   }
+   agx_device_store(b, acc, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   agx_validate(b->shader, "fused overlap scalar pub");
+   agx_dce(b->shader, true);
+   ASSERT_TRUE(agx3_fuse_fma_texture_publications(b->shader));
+   agx_validate(b->shader, "fused overlap fma fuse");
+   agx_dce(b->shader, true);
+
+   unsigned fused_pubs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
+          I->agx3_tex_coords_staged)
+         fused_pubs++;
+   }
+   ASSERT_EQ(fused_pubs, 4u);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin));
+   ASSERT_GT(bin.size, 0u);
+
+   const uint8_t *code = (const uint8_t *)bin.data;
+   size_t off = 0;
+   unsigned staged_muls = 0, smps = 0;
+   uint64_t staged_slots[8] = {}, staged_waits[8] = {}, smp_slots[4] = {};
+   while (off < bin.size) {
+      const int len = agx3b_instr_length(code + off, bin.size - off, NULL);
+      ASSERT_GT(len, 0) << "failed to step AGX3B instruction at " << off;
+      uint64_t f[AGX3_MAX_FIELDS];
+      memset(f, 0xff, sizeof(f));
+      if (agx3_decode(&agx3b_table, code + off, (unsigned)len,
+                      AGX3_MN_f32mul, f) >= 0 && f[9] == 5u) {
+         ASSERT_LT(staged_muls, ARRAY_SIZE(staged_slots));
+         staged_slots[staged_muls] = f[12];
+         uint64_t w = 0;
+         for (unsigned s = 0; s < 6; ++s)
+            if (f[80 + s] != UINT64_MAX && f[80 + s])
+               w |= UINT64_C(1) << s;
+         staged_waits[staged_muls] = w;
+         staged_muls++;
+      } else if (agx3_decode(&agx3b_table, code + off, (unsigned)len,
+                             AGX3_MN_smp, f) >= 0) {
+         ASSERT_LT(smps, ARRAY_SIZE(smp_slots));
+         smp_slots[smps++] = f[12];
+      }
+      off += (size_t)len;
+   }
+
+   ASSERT_EQ(staged_muls, 8u);
+   ASSERT_EQ(smps, 4u);
+   /* Every staged coordinate pair must issue without waiting on any prior
+    * in-flight sample result slot, and sample 2..4 coordinate groups must
+    * allocate slots distinct from sample 1's live result slot. */
+   for (unsigned i = 0; i < 8; ++i)
+      EXPECT_EQ(staged_waits[i], 0u) << "staged fmul " << i << " stalled";
+   EXPECT_NE(staged_slots[2], smp_slots[0]);
+   EXPECT_NE(staged_slots[4], smp_slots[0]);
+   EXPECT_NE(staged_slots[4], smp_slots[1]);
+
+   util_dynarray_fini(&bin);
+   ralloc_free(mem);
+}
