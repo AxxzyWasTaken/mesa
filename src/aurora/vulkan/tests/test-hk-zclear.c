@@ -427,6 +427,8 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(!pass.zclear.start_from_value);
 
    /* Chips without AGX_CAP_ZCLEAR_DEPTH_LOAD stay disabled. */
+   f.dev.dev.chip = AGX_CHIP_G15G;
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G16G;
    assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17P;

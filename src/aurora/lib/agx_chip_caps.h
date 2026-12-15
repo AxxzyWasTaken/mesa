@@ -65,32 +65,33 @@ enum agx_chip_cap {
    /* Consecutive indirect compute dispatches within one CDM stream may batch
     * their 1-thread grid helpers before emitting a single barrier/flush and
     * the mode-2 indirect launches (hk_flush_pending_indirect()). Qualified on
-    * G17P, G16G, and G15S; other chips stay on per-dispatch indirect launches until
-    * verified on hardware. */
+    * G15G, G15S, G15C, G16G, and G17P; other chips stay on per-dispatch
+    * indirect launches until verified on hardware. */
    AGX_CAP_CDM_BATCHED_INDIRECT = 1u << 9,
 
    /* Pure compute-stream SSBO dependencies (no VA aliasing, no prior image
     * writes, no open graphics/transfer/AS work) stay coherent under the weak
     * 0x60000160 CDM ordering record while deferring strong visibility flushes
     * to image, texel-buffer, indirect, transfer, meta, VA-alias, and
-    * stream-end consumers. Enabled on G17P, G16G, G15S, G17G, G17S,
-    * and G17C; other chips emit a strong flush immediately until qualified. */
+    * stream-end consumers. Enabled on G15G, G15S, G15C, G16G, G17P, G17G,
+    * G17S, and G17C; other chips emit a strong flush immediately until
+    * qualified. */
    AGX_CAP_CDM_PURE_SSBO_WEAK = 1u << 10,
 
    /* Clean render passes ordered after an earlier clean render in the same
     * command buffer (with no intervening compute, memory-write, host-source
     * barrier, or event) may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their
-    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G16G,
-    * G17P, G17G, G17S, and G17C; G17D keeps unconditional USC invalidates until
-    * verified on hardware. */
+    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G15G,
+    * G16G, G17P, G17G, G17S, and G17C; G17D keeps unconditional USC
+    * invalidates until verified on hardware. */
    AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
 
    /* Compressed single-sample depth layers holding a tracked uniform clear
     * value may start subsequent full-area depth-only LOAD passes from
     * isp_bgobjdepth with z_load cleared (hk_zclear.c). Requires the draw-write
     * invalidation hook in hk_m5_note_render_resources().
-    * Qualified on G16G, G17S, and G17C; G17G, G17D, G17P, and G18G stay off
-    * until verified on hardware. */
+    * Qualified on G15G, G16G, G17S, and G17C; G17G, G17D, G17P, and G18G stay
+    * off until verified on hardware. */
    AGX_CAP_ZCLEAR_DEPTH_LOAD = 1u << 12,
 
    /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
@@ -140,7 +141,9 @@ enum agx_chip_cap {
    X(G15G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
-        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY,           \
+        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK |            \
+        AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_ZCLEAR_DEPTH_LOAD,               \
      __VA_ARGS__)                                                              \
    X(G15S,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \

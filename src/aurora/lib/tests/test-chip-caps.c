@@ -240,49 +240,52 @@ test_varying_output_128(void)
    }
 }
 
-/* AGX_CAP_CDM_BATCHED_INDIRECT is enabled on G15S, G16G, and G17P where batched
- * indirect compute grid-helper launches have been hardware-qualified; other
- * chips stay off until verified. */
+/* AGX_CAP_CDM_BATCHED_INDIRECT is enabled on G15G, G15S, G15C, G16G, and G17P
+ * where batched indirect compute grid-helper launches have been
+ * hardware-qualified; other chips stay off until verified. */
 static void
 test_cdm_batched_indirect(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_BATCHED_INDIRECT) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
-                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
    }
 }
 
 /* The weak 0x60000160 ordering record for pure compute-stream SSBO
- * dependencies is enabled on G15S, G16G, G17P, G17G, G17S and G17C. */
+ * dependencies is enabled on G15G, G15S, G15C, G16G, G17P, G17G, G17S and
+ * G17C. */
 static void
 test_cdm_pure_ssbo_weak(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_PURE_SSBO_WEAK) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
-                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
-                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
-                     c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
                  c);
    }
 }
 
-/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G16G, G17P, G17G, G17S, and G17C
- * where render-start USC cache invalidate elision across clean ordered renders
- * is qualified; other chips stay unconditionally invalidated until verified. */
+/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G15G, G16G, G17P, G17G, G17S, and
+ * G17C where render-start USC cache invalidate elision across clean ordered
+ * renders is qualified; other chips stay unconditionally invalidated until
+ * verified. */
 static void
 test_vdm_usc_inval_elide(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VDM_USC_INVAL_ELIDE) ==
-                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
-                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
-                     c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
                  c);
    }
 }
@@ -305,17 +308,17 @@ test_shared_int64_atomics(void)
    }
 }
 
-/* AGX_CAP_ZCLEAR_DEPTH_LOAD is enabled on G17C where tracked uniform-clear
- * depth-load elision has been hardware-qualified; other chips stay off until
- * verified. */
+/* AGX_CAP_ZCLEAR_DEPTH_LOAD is enabled on G15G, G16G, G17S, and G17C where
+ * tracked uniform-clear depth-load elision has been hardware-qualified; other
+ * chips stay off until verified. */
 static void
 test_zclear_depth_load(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZCLEAR_DEPTH_LOAD) ==
-                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17S ||
-                     c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
                  c);
    }
 }
