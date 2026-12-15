@@ -12926,6 +12926,19 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
    }
+   /* On AGX3B the packer ends a complete fragment program with the final
+    * pixel release of its last tile operation or depth/stencil transaction
+    * (g17p_final_release in agx3_pack_binary.c). A program with neither has
+    * none, so hk_g17p_mono_part_refusal() refuses it after the compile: a
+    * fragment shader drawn with no colour written and no depth or stencil
+    * exported. The backend adds none of these intrinsics. */
+   if (!uniform_blend && !inline_samples &&
+       shader->g17p_mono_key.dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_store_local_pixel_agx) &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_load_local_pixel_agx) &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_store_zs_agx) &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_zs_transaction_agx))
+      HK_MONO_REFUSE("no tile or depth/stencil access to release");
    bool early_z_candidate = false, early_z_hoisted = false;
    unsigned early_z_slice = 0, early_z_total = 0, early_z_tex = 0;
    const char *early_z_skip_why = NULL;
