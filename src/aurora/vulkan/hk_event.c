@@ -205,9 +205,15 @@ hk_DestroyEvent(VkDevice device, VkEvent _event,
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetEventStatus(VkDevice device, VkEvent _event)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   return p_atomic_read(event->status) ? VK_EVENT_SET : VK_EVENT_RESET;
+   VkResult result =
+      p_atomic_read(event->status) ? VK_EVENT_SET : VK_EVENT_RESET;
+   /* A submission failed by GPU recovery never writes the event; without
+    * this, a host polling for VK_EVENT_SET spins forever. */
+   VkResult status = vk_device_check_status(&dev->vk);
+   return status == VK_SUCCESS ? result : status;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
