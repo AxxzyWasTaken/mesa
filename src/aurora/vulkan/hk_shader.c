@@ -11874,15 +11874,27 @@ static struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
                          VkShaderStageFlags next_stage_mask)
 {
+   const bool position_fetch =
+      dev->vk.enabled_features.rayTracingPositionFetch &&
+      dev->gen1_vertex_directory != NULL;
+   /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
+    * selected per dispatch without sharing per-core SCS[0x600c] across
+    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
+    * layout so mixed render passes never race on SCS[0x600c]. */
+   const bool compact = dev->gen1_rq_instances &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      !debug_get_bool_option("HK_AGX3B_RQ_FORCE_CANDIDATES", false) &&
+      agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
+   const bool candidates = dev->gen1_rq_candidates && !compact;
    return (struct agx_gen1_ray_query_layout){
-      .payload_uniform = dev->gen1_rq_candidates ? 118 : 124,
+      .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
-      .status_uniform = dev->gen1_rq_candidates ? 128 :
+      .status_uniform = candidates ? 128 :
                         dev->gen1_rq_instances ? 130 : 128,
       .instance_traversal = dev->gen1_rq_instances,
-      .candidates = dev->gen1_rq_candidates,
+      .candidates = candidates,
       .as_table_first = dev->gen1_rq_instances ? HK_GEN1_AS_TABLE_AS_SLOTS : 1,
-      .launch_header = dev->gen1_rq_candidates ? 0x210000 : 0x110000,
+      .launch_header = candidates ? 0x210000 : 0x110000,
       .context_uniform = 160,
       .as_table_uniform = 164,
       .fragment_shader = dev->gen1_native_fragment_rq,
@@ -11893,8 +11905,7 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
           (nir->info.stage == MESA_SHADER_TESS_EVAL &&
            !(next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT))),
       .compute_kernel = dev->gen1_native_graphics_rq,
-      .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch &&
-                        dev->gen1_vertex_directory != NULL,
+      .position_fetch = position_fetch,
       .dispatch_group_count_offset = nir->info.stage == MESA_SHADER_COMPUTE
          ? hk_root_descriptor_offset(cs.group_count_addr) : 0,
    };
@@ -16034,6 +16045,24 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             }
          }
       }
+   } else if (sw_stage == MESA_SHADER_COMPUTE && dev->gen1_native_rq) {
+      bool saw_compact = false, saw_candidates = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_intersect_ray_gen1_agx) {
+                  if (nir_intrinsic_base(nir_instr_as_intrinsic(instr)) == 126)
+                     saw_compact = true;
+                  else
+                     saw_candidates = true;
+               }
+            }
+         }
+      }
+      assert(!(saw_compact && saw_candidates));
+      shader->info.agx3b_gen1_rq_compact = saw_compact && !saw_candidates;
    }
 
    /* The last VS/TES variant may pass xfb_info owned by this very NIR.
@@ -17406,6 +17435,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.agx3_push_read_dwords = meta->agx3_push_read_dwords;
    s->info.agx3_root_uniform = meta->agx3_root_uniform;
    s->info.agx3_gen1_fragment_rq = false;
+   s->info.agx3b_gen1_rq_compact = false;
    s->info.agx3_combined_sampler_valid = meta->agx3_combined_sampler_valid;
    s->info.agx3_combined_sampler = meta->agx3_combined_sampler;
    s->info.agx3_txf_texture_valid = meta->agx3_txf_texture_valid;
@@ -23337,6 +23367,12 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
     * application-supplied binary from a ray-tracing device. */
    if ((info.agx3_gen1_fragment_rq || b_info.uses_ray_traversal) &&
        hk_g17p_rt_enabled(&dev->dev) && !dev->gen1_native_rq)
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   /* Compact 88 B/thread Profile 1 ray-query shaders rely on the device's
+    * immutable compact user-state BO; refuse a cached or application-supplied
+    * binary when that state is absent so compilation falls back cleanly. */
+   if (info.agx3b_gen1_rq_compact && !dev->gen1_rq_compact_state)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    /* The same for the M5 intersector, whose state a device also lacks when

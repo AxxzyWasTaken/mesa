@@ -160,6 +160,7 @@ rt_state_absent(const struct hk_device *dev)
           !dev->gen1_rq_instances && !dev->gen1_rq_candidates &&
           !dev->gen1_native_fragment_rq && !dev->gen1_native_graphics_rq &&
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
+          !dev->gen1_rq_compact_state &&
           !dev->gen1_vertex_directory &&
           !dev->gen1_as_lock_ready && !dev->accel_struct_args.has_update;
 }
@@ -169,7 +170,8 @@ static bool
 rt_resources_released(const struct hk_device *dev)
 {
    return !dev->gen1_native_rq && !dev->gen1_rq_code && !dev->gen1_rq_ift &&
-          !dev->gen1_rq_state && !dev->gen1_rq_code_alias &&
+          !dev->gen1_rq_state && !dev->gen1_rq_compact_state &&
+          !dev->gen1_rq_code_alias &&
           !dev->gen1_rq_maps && !dev->gen1_rq_user_image &&
           !dev->gen1_rq_bound_maps &&
           !dev->gen1_vertex_directory && !dev->gen1_as_metadata &&
@@ -323,16 +325,21 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    T(what, dev->g17p_native_as && dev->gen1_native_rq &&
               dev->gen1_rq_instances && dev->gen1_rq_candidates &&
               dev->gen1_native_fragment_rq && dev->gen1_native_graphics_rq);
-   snprintf(what, sizeof(what), "%s: candidate SCS layout", name);
+   snprintf(what, sizeof(what), "%s: candidate and compact SCS layouts", name);
    T(what, hk_gen1_ray_query_scs_layout(dev) ==
-              UINT64_C(0x0130000060010070));
+              UINT64_C(0x0130000060010070) &&
+           hk_gen1_ray_query_scs_layout_for(dev, true) ==
+              UINT64_C(0x0130000060010070) &&
+           hk_gen1_ray_query_scs_layout_for(dev, false) ==
+              UINT64_C(0x0058000060010070));
    snprintf(what, sizeof(what), "%s: ray query image and code binds", name);
    T(what, code_bos == 1 && dev->gen1_rq_code &&
               dev->gen1_rq_code->size == RQ_CODE_BYTES &&
               dev->gen1_rq_bound_maps == RQ_CODE_MAPS &&
               binds >= RQ_CODE_MAPS && alias_attempts == 1);
    snprintf(what, sizeof(what), "%s: user image and AS tables", name);
-   T(what, dev->gen1_rq_ift && dev->gen1_rq_state && dev->gen1_as_lock_ready &&
+   T(what, dev->gen1_rq_ift && dev->gen1_rq_state && dev->gen1_rq_compact_state &&
+              dev->gen1_as_lock_ready &&
               dev->gen1_vertex_directory && dev->gen1_as_metadata &&
               dev->gen1_as_addresses);
    snprintf(what, sizeof(what), "%s: native AS layout", name);

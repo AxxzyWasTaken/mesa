@@ -7606,7 +7606,8 @@ check_ts_aliases:
             assert(!cs->gen1_native_rq || dev->gen1_native_rq);
             if (cs->gen1_native_rq && dev->gen1_native_rq) {
                header.size=sizeof(cmd);
-               cmd.scs_layout=hk_gen1_ray_query_scs_layout(dev);
+               cmd.scs_layout = hk_gen1_ray_query_scs_layout_for(
+                  dev, !cs->gen1_native_rq_compact);
                cmd.intersection_pool=dev->gen1_rq_ift->va->addr;
                cmd.intersection_pool_bytes=0x4000;
                cmd.intersection_first=1;cmd.intersection_count=112;

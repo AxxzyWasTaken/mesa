@@ -1429,6 +1429,20 @@ if with_tests
   )
 
   test(
+    'agx3b_compact_rq',
+    executable(
+      'agx3b_compact_rq_test',
+      files('test/test-agx3b-compact-rq.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3b_subgroup_partitioned',
     executable(
       'agx3b_subgroup_partitioned_test',
