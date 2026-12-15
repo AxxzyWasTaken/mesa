@@ -689,6 +689,147 @@ run_length_loop(void)
    return ok;
 }
 
+/* Simulate identical inputs on all lanes. Give successive global loads
+ * different values, so skipping or duplicating a piece changes the sum.
+ * Each shuffle then reads the same value as its local operand.
+ */
+static bool
+check_partial_sum(nir_builder *b, bool whole, unsigned elements)
+{
+   unsigned loaded = 0, expected = 0, adds = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_fadd) {
+               if (nir_alu_instr_no_reassoc(alu) != whole)
+                  return false;
+               adds++;
+            }
+         }
+         if (!whole || instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_shuffle_xor) {
+            nir_def_replace(&intr->def, intr->src[0].ssa);
+         } else if (intr->intrinsic == nir_intrinsic_load_deref &&
+                    nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_global)) {
+            unsigned n = intr->def.num_components;
+            unsigned value = 1 + loaded;
+            expected += value * n * 32;
+            loaded += n;
+            b->cursor = nir_before_instr(instr);
+            nir_def *v = nir_imm_float16(b, value);
+            nir_def_replace(&intr->def, nir_replicate(b, v, n));
+         }
+      }
+   }
+   if (!adds)
+      return false;
+   if (!whole)
+      return true;
+   if (loaded != 16 * 48 / 32)
+      return false;
+
+   while (nir_opt_constant_folding(b->shader))
+      ;
+   unsigned written = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_deref ||
+             !nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_global))
+            continue;
+         nir_const_value *value = nir_src_as_const_value(intr->src[1]);
+         if (!value || intr->src[1].ssa->bit_size != 16)
+            return false;
+         u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+            if (nir_const_value_as_float(value[i], 16) != expected)
+               return false;
+            written++;
+         }
+      }
+   }
+   return written == elements;
+}
+
+static bool
+check_rectangular_reduction(unsigned rows, unsigned cols, nir_cmat_reduce flags,
+                            bool resize, bool tiled)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "rectangular FP16 sum");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   const struct glsl_type *type =
+      cmat_type(rows, cols, GLSL_TYPE_FLOAT16, SCOPE_SUBGROUP,
+                GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *src = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, type, "src"));
+   unsigned out_cols = resize ? 16 : cols;
+   unsigned out_rows = resize ? 16 : rows;
+   const struct glsl_type *out_type =
+      cmat_type(out_rows, out_cols, GLSL_TYPE_FLOAT16, SCOPE_SUBGROUP,
+                GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *dst = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, out_type, "dst"));
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_cmat_load(&b, &src->def, &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT16)->def,
+                 nir_imm_int(&b, cols),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   const nir_cmat_reduce all = NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN;
+   nir_function *add = make_add_combine_fn(b.shader, GLSL_TYPE_FLOAT16);
+   if (flags != all) {
+      /* A dead whole sum shares the live row/column sum's function. Its
+       * ordering constraint must disappear with the overwritten result.
+       */
+      nir_cmat_call_instr *dead = nir_cmat_call_instr_create(
+         b.shader, nir_cmat_call_op_reduce, add, NULL);
+      dead->params[0] = nir_src_for_ssa(&dst->def);
+      dead->params[1] = nir_src_for_ssa(&src->def);
+      dead->const_index[0] = all;
+      nir_builder_instr_insert(&b, &dead->instr);
+   }
+   nir_cmat_call_instr *red = nir_cmat_call_instr_create(
+      b.shader, nir_cmat_call_op_reduce, add, NULL);
+   red->params[0] = nir_src_for_ssa(&dst->def);
+   red->params[1] = nir_src_for_ssa(&src->def);
+   red->const_index[0] = flags;
+   nir_builder_instr_insert(&b, &red->instr);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 4096, GLSL_TYPE_FLOAT16)->def,
+                  &dst->def, nir_imm_int(&b, out_cols),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   bool pairing;
+   bool ok = agx_nir_lower_cmat_flexible(b.shader, &pairing, !tiled);
+   ok &= agx_nir_lower_cmat_calls(b.shader, tiled);
+   nir_validate_shader(b.shader, "rectangular FP16 sum");
+   NIR_PASS(_, b.shader, nir_opt_deref);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   NIR_PASS(_, b.shader, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+   ok &= agx_nir_lower_cmat(b.shader, true, false, !tiled, false);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_deref);
+      NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+      NIR_PASS(progress, b.shader, nir_opt_cse);
+   } while (progress);
+   ok &= check_partial_sum(&b, flags == all, out_rows * out_cols / 32);
+   nir_validate_shader(b.shader, "folded FP16 sum");
+   if (!ok)
+      fprintf(stderr, "%ux%u -> %ux%u reduction=%u tiled=%d failed\n",
+              rows, cols, out_rows, out_cols, flags, tiled);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -710,6 +851,15 @@ main(void)
    pass &= run_cmat2_reduce_2x2(32, 16, "cmat2 32x32->16x16 reduce_2x2");
    pass &= run_cmat2_per_elem_and_row_reduce();
    pass &= run_cmat2_workgroup_muladd();
+   const nir_cmat_reduce all = NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN;
+   for (unsigned t = 0; t < 2; ++t) {
+      for (unsigned resize = 0; resize < 2; ++resize) {
+         pass &= check_rectangular_reduction(16, 48, all, resize, t);
+         pass &= check_rectangular_reduction(48, 16, all, resize, t);
+      }
+      pass &= check_rectangular_reduction(16, 48, NIR_CMAT_REDUCE_ROW, false, t);
+      pass &= check_rectangular_reduction(48, 16, NIR_CMAT_REDUCE_COLUMN, false, t);
+   }
    pass &= run_length_loop();
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
