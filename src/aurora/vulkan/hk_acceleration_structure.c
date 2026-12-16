@@ -62,6 +62,14 @@ static const uint32_t soft_copy_spv[] = {
 #include "bvh/hk_bvh_soft_copy.spv.h"
 };
 
+static const uint32_t soft_refit_tri_spv[] = {
+#include "bvh/hk_bvh_soft_refit_tri.spv.h"
+};
+
+static const uint32_t soft_refit_ir_spv[] = {
+#include "bvh/hk_bvh_soft_refit_ir.spv.h"
+};
+
 
 static const uint32_t vertex_table_spv[] = {
 #include "bvh/hk_vertex_table.spv.h"
@@ -1452,8 +1460,17 @@ hk_leaf_node_sizes(VkGeometryTypeKHR geometry_type, uint32_t *ir_size,
    }
 }
 
+static bool
+hk_soft_as_updateable(const struct vk_acceleration_structure_build_state *state)
+{
+   return state->build_info->type ==
+             VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+          (state->build_info->flags &
+           VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+}
+
 static VkDeviceSize
-hk_as_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count)
+hk_as_base_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count)
 {
    /* The common builder always produces MAX2(leaves, 2) - 1 internal nodes,
     * so a one-primitive structure still has a root to point at. */
@@ -1462,14 +1479,37 @@ hk_as_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count)
    uint32_t ir_size, out_size;
    hk_leaf_node_sizes(geometry_type, &ir_size, &out_size);
 
-   uint32_t nodes_size = internal_node_count * sizeof(struct hk_bvh_box_node) +
-                         leaf_node_count * out_size;
+   uint64_t nodes_size =
+      (uint64_t)internal_node_count * sizeof(struct hk_bvh_box_node) +
+      (uint64_t)leaf_node_count * out_size;
 
    /* Pad so the traversal's unconditional whole-node prefetch of the last
     * node cannot read past the allocation. */
    nodes_size = util_align_npot(nodes_size, HK_BVH_NODE_PREFETCH_SIZE);
 
    return sizeof(struct hk_bvh_header) + nodes_size;
+}
+
+static uint32_t
+hk_as_parent_table_offset(VkGeometryTypeKHR geometry_type,
+                          uint32_t leaf_node_count, bool allow_update)
+{
+   if (!allow_update)
+      return 0;
+   return (uint32_t)ALIGN_POT(hk_as_base_size(geometry_type, leaf_node_count), 4);
+}
+
+static VkDeviceSize
+hk_as_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count,
+           bool allow_update)
+{
+   VkDeviceSize base = hk_as_base_size(geometry_type, leaf_node_count);
+   if (!allow_update)
+      return base;
+   uint32_t internal_node_count = MAX2(leaf_node_count, 2) - 1;
+   uint64_t parent_off = ALIGN_POT(base, 4);
+   return parent_off +
+          (uint64_t)(internal_node_count + leaf_node_count) * sizeof(uint32_t);
 }
 
 static VkDeviceSize
@@ -1551,7 +1591,7 @@ hk_get_as_size(VkDevice _device,
       return hk_get_native_as_size(state);
    }
    return hk_as_size(vk_get_as_geometry_type(state->build_info),
-                     state->leaf_node_count);
+                     state->leaf_node_count, hk_soft_as_updateable(state));
 }
 
 static VkDeviceSize
@@ -1600,6 +1640,7 @@ hk_encode_as(VkCommandBuffer commandBuffer,
 
    VkDeviceAddress scratch = state->build_info->scratchData.deviceAddress;
    uint32_t internal_bound = MAX2(state->leaf_node_count, 2) - 1;
+   bool allow_update = hk_soft_as_updateable(state);
 
    const struct hk_encode_args args = {
       .intermediate_bvh = scratch + state->scratch.ir_offset,
@@ -1610,7 +1651,10 @@ hk_encode_as(VkCommandBuffer commandBuffer,
       .internal_node_bound = internal_bound,
       .leaf_node_bound = state->leaf_node_count,
       .geometry_type = geometry_type,
-      .as_size = hk_as_size(geometry_type, state->leaf_node_count),
+      .as_size =
+         (uint32_t)hk_as_size(geometry_type, state->leaf_node_count, allow_update),
+      .parent_table_offset =
+         hk_as_parent_table_offset(geometry_type, state->leaf_node_count, allow_update),
    };
    vk_common_CmdPushConstants(commandBuffer, layout,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args),
@@ -1625,6 +1669,287 @@ hk_encode_as(VkCommandBuffer commandBuffer,
 
 static void hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
                                void *data, uint32_t size);
+static void hk_soft_as_dispatch(VkCommandBuffer commandBuffer,
+                                const struct hk_soft_copy_args *args,
+                                uint32_t threads);
+
+static bool
+hk_soft_refit_skips_leaves(const struct vk_acceleration_structure_build_state *state)
+{
+   return vk_get_as_geometry_type(state->build_info) ==
+             VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+          !state->indirect_addr;
+}
+
+static uint64_t
+hk_soft_refit_counters_addr(const struct vk_acceleration_structure_build_state *state)
+{
+   const uint64_t scratch = state->build_info->scratchData.deviceAddress;
+   /* Direct triangle refit skips IR leaf generation, so arrival counters live
+    * at offset 0 of the scratch buffer. IR-based refit (AABBs and indirect
+    * updates) writes header/sort/leaves up to internal_node_offset, leaving
+    * the 64 B/node internal-node region free for the 4 B/node counters. */
+   if (hk_soft_refit_skips_leaves(state))
+      return scratch;
+   return scratch + state->scratch.internal_node_offset;
+}
+
+static VkDeviceSize
+hk_soft_update_scratch_size(VkDevice device,
+                            const struct vk_acceleration_structure_build_state *state)
+{
+   /* Update builds initialize common scratch with internal_type == UPDATE
+    * (lbvh_node_space = 12 B/node) while GetBuildSizes may have used H-PLOC
+    * (4 B/node) or PLOC. Add 16 B/node so UPDATE's scratch.size (which also
+    * covers the internal_node_offset counter region) always fits inside
+    * updateScratchSize. */
+   uint64_t pad = ALIGN_POT((uint64_t)state->internal_node_count * 16, 16);
+   return (VkDeviceSize)ALIGN_POT((uint64_t)state->scratch.size + pad, 16);
+}
+
+static bool
+hk_soft_init_update_scratch(VkCommandBuffer commandBuffer,
+                            const struct vk_acceleration_structure_build_state *states,
+                            uint32_t count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct vk_device *device = cmd->vk.base.device;
+   struct vk_ir_header header = {
+      .min_bounds = {0x7fffffff, 0x7fffffff, 0x7fffffff},
+      .max_bounds = {0x80000000, 0x80000000, 0x80000000},
+      .dispatch_size_y = 1,
+      .dispatch_size_z = 1,
+   };
+   bool initialized = false;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE &&
+          !hk_soft_refit_skips_leaves(&states[i])) {
+         device->write_buffer_cp(commandBuffer,
+                                 states[i].build_info->scratchData.deviceAddress +
+                                    states[i].scratch.header_offset,
+                                 &header, sizeof(header));
+         initialized = true;
+      }
+   }
+   return initialized;
+}
+
+static VkResult
+hk_cmd_refit_soft(VkCommandBuffer commandBuffer, struct vk_device *device,
+                  struct vk_meta_device *meta,
+                  const struct vk_acceleration_structure_build_args *args,
+                  struct vk_acceleration_structure_build_state *states,
+                  uint32_t build_count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   bool any_copy = false;
+   bool any_ir = false;
+   bool any_tri = false;
+   bool any_counters = false;
+
+   for (uint32_t i = 0; i < build_count; ++i) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+         continue;
+
+      VK_FROM_HANDLE(vk_acceleration_structure, src,
+                     state->build_info->srcAccelerationStructure);
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     state->build_info->dstAccelerationStructure);
+
+      if (src != dst) {
+         const VkDeviceSize size = hk_as_size(
+            vk_get_as_geometry_type(state->build_info), state->leaf_node_count,
+            hk_soft_as_updateable(state));
+         const struct hk_soft_copy_args copy_args = {
+            .src = vk_acceleration_structure_get_va(src),
+            .dst = vk_acceleration_structure_get_va(dst),
+            .mode = HK_SOFT_COPY_CLONE,
+         };
+         hk_soft_as_dispatch(commandBuffer, &copy_args,
+                             MIN2(DIV_ROUND_UP(size, 16), 64 * 1024));
+         any_copy = true;
+      }
+
+      if (state->leaf_node_count == 0)
+         continue;
+
+      if (hk_soft_refit_skips_leaves(state)) {
+         any_tri = true;
+      } else {
+         VkResult result =
+            vk_cmd_build_as_leaves(commandBuffer, device, meta, args, state);
+         if (result != VK_SUCCESS)
+            return result;
+         any_ir = true;
+      }
+
+      const uint64_t counters_addr = hk_soft_refit_counters_addr(state);
+      const uint64_t counters_bytes =
+         ALIGN_POT((uint64_t)state->internal_node_count * sizeof(uint32_t), 16);
+      device->cmd_fill_buffer_addr(commandBuffer, counters_addr, counters_bytes, 0);
+      any_counters = true;
+   }
+
+   if (!any_tri && !any_ir) {
+      if (any_copy)
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      return VK_SUCCESS;
+   }
+
+   if (any_counters || any_copy || any_ir) {
+      const VkMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT |
+                         VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                          VK_ACCESS_2_SHADER_WRITE_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &barrier,
+      };
+      device->dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep);
+   }
+
+   if (any_tri) {
+      VkPipeline pipeline;
+      VkPipelineLayout layout;
+      VkResult result = get_pipeline_spv(
+         dev, "hk-bvh-soft-refit-tri", soft_refit_tri_spv,
+         sizeof(soft_refit_tri_spv), sizeof(struct hk_soft_refit_tri_args),
+         &pipeline, &layout);
+      if (result != VK_SUCCESS)
+         return result;
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                pipeline);
+      for (uint32_t i = 0; i < build_count; ++i) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
+             state->leaf_node_count == 0 || !hk_soft_refit_skips_leaves(state))
+            continue;
+         VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                        state->build_info->dstAccelerationStructure);
+         const VkAccelerationStructureBuildGeometryInfoKHR *info =
+            state->build_info;
+         const uint64_t counters_addr = hk_soft_refit_counters_addr(state);
+         uint32_t first_id = 0;
+         for (uint32_t j = 0; j < info->geometryCount; ++j) {
+            const VkAccelerationStructureBuildRangeInfoKHR *range =
+               &state->build_range_infos[j];
+            if (!range->primitiveCount)
+               continue;
+            const VkAccelerationStructureGeometryKHR *geom =
+               info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
+            const struct hk_soft_refit_tri_args refit_args = {
+               .output_bvh = vk_acceleration_structure_get_va(dst),
+               .counters = counters_addr,
+               .geometry = vk_fill_geometry_data(info->type, first_id, j, geom,
+                                                 range),
+               .primitive_count = range->primitiveCount,
+            };
+            vk_common_CmdPushConstants(commandBuffer, layout,
+                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(refit_args), &refit_args);
+            hk_cmd_dispatch_unaligned(commandBuffer, range->primitiveCount, 1, 1);
+            first_id += range->primitiveCount;
+         }
+      }
+   }
+
+   if (any_ir) {
+      VkPipeline pipeline;
+      VkPipelineLayout layout;
+      VkResult result = get_pipeline_spv(
+         dev, "hk-bvh-soft-refit-ir", soft_refit_ir_spv,
+         sizeof(soft_refit_ir_spv), sizeof(struct hk_soft_refit_ir_args),
+         &pipeline, &layout);
+      if (result != VK_SUCCESS)
+         return result;
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                pipeline);
+      for (uint32_t i = 0; i < build_count; ++i) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
+             state->leaf_node_count == 0 || hk_soft_refit_skips_leaves(state))
+            continue;
+         VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                        state->build_info->dstAccelerationStructure);
+         const VkDeviceAddress scratch =
+            state->build_info->scratchData.deviceAddress;
+         const struct hk_soft_refit_ir_args refit_args = {
+            .intermediate_bvh = scratch + state->scratch.ir_offset,
+            .output_bvh = vk_acceleration_structure_get_va(dst),
+            .counters = hk_soft_refit_counters_addr(state),
+            .header = scratch + state->scratch.header_offset,
+            .geometry_type = vk_get_as_geometry_type(state->build_info),
+            .leaf_node_bound = state->leaf_node_count,
+         };
+         vk_common_CmdPushConstants(commandBuffer, layout,
+                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(refit_args), &refit_args);
+         hk_cmd_dispatch_unaligned(commandBuffer, state->leaf_node_count, 1, 1);
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+static void
+hk_encode_soft_batch(VkCommandBuffer commandBuffer, struct vk_device *device,
+                     struct vk_meta_device *meta,
+                     const struct vk_acceleration_structure_build_args *args,
+                     struct vk_acceleration_structure_build_state *states,
+                     uint32_t build_count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   bool any_build = false;
+   bool any_update = false;
+   for (uint32_t i = 0; i < build_count; ++i) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+         any_update = true;
+      else
+         any_build = true;
+   }
+
+   if (any_build) {
+      VkPipeline pipeline;
+      VkPipelineLayout layout;
+      VkResult result =
+         get_pipeline_spv(dev, "hk-bvh-encode", encode_spv, sizeof(encode_spv),
+                          sizeof(struct hk_encode_args), &pipeline, &layout);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+
+      /* The common builder hands encoding the completed intermediate tree. */
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                pipeline);
+      for (uint32_t i = 0; i < build_count; i++) {
+         if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+            hk_encode_as(commandBuffer, &states[i], layout);
+      }
+   }
+
+   if (any_update) {
+      VkResult result =
+         hk_cmd_refit_soft(commandBuffer, device, meta, args, states, build_count);
+      if (result != VK_SUCCESS)
+         vk_command_buffer_set_error(&cmd->vk, result);
+   }
+}
 static void hk_agx3_dispatch_batched_groups(VkCommandBuffer, struct vk_device *,
                                             VkPipeline, VkPipelineLayout, uint64_t,
                                             uint64_t, uint32_t, uint32_t, uint32_t);
@@ -2015,22 +2340,9 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
       }
       return;
    }
-   VkPipeline pipeline;
-   VkPipelineLayout layout;
-   VkResult result =
-      get_pipeline_spv(dev, "hk-bvh-encode", encode_spv, sizeof(encode_spv),
-                       sizeof(struct hk_encode_args), &pipeline, &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-
-   /* The common builder hands encoding the completed intermediate tree. */
-   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
-   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                             pipeline);
-   for (uint32_t i = 0; i < build_count; i++)
-      hk_encode_as(commandBuffer, &states[i], layout);
+   if (flushed_compute_after_init_update_scratch)
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+   hk_encode_soft_batch(commandBuffer, device, meta, build_args, states, build_count);
 }
 
 /* A triangle update runs its own leaf pass (agx3_refit_leaf.comp) instead of
@@ -3446,14 +3758,31 @@ static void
 hk_soft_build_config(VkDevice device,
                      struct vk_acceleration_structure_build_state *state)
 {
+   const VkBuildAccelerationStructureFlagsKHR flags = state->build_info->flags;
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   /* Updateable bottom-level structures keep their initial binary topology
+    * across every subsequent refit frame. Unless PREFER_FAST_BUILD is set,
+    * build that initial binary IR with H-PLOC instead of LBVH so refitted
+    * trees retain SAH quality during ray traversal. */
+   if (state->build_info->type ==
+          VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+       state->leaf_node_count > 4 &&
+       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
+       !(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   if (state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR &&
+       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
+   state->config.updateable = hk_soft_as_updateable(state);
 }
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_build_config = hk_soft_build_config,
    .get_as_size = hk_get_as_size,
    .get_encode_scratch_size = hk_get_encode_scratch_size,
+   .get_update_scratch_size = hk_soft_update_scratch_size,
+   .init_update_scratch = hk_soft_init_update_scratch,
    .encode = hk_encode,
 };
 
@@ -3894,7 +4223,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       .morton_sort_workgroup_size = 512,
       .morton_sort_kvs_per_thread = 2,
       .propagate_cull_flags = false,
-      .has_update = dev->g17p_native_as,
+      .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later
        * workgroups wait on earlier ones' counts, and Apple GPUs do not
        * guarantee a waiting workgroup lets an earlier one run: from about

@@ -162,7 +162,7 @@ rt_state_absent(const struct hk_device *dev)
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
           !dev->gen1_rq_compact_state &&
           !dev->gen1_vertex_directory &&
-          !dev->gen1_as_lock_ready && !dev->accel_struct_args.has_update;
+          !dev->gen1_as_lock_ready;
 }
 
 /* What hk_gen1_rq_finish() releases; the profile flags stay as they were. */
@@ -277,6 +277,7 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
     * every device (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
+              dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch);
    hk_gen1_rq_finish(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
