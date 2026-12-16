@@ -279,7 +279,9 @@ hk_mip_level_through_pbe(enum agx_chip chip, uint32_t width, uint32_t height)
 static inline bool
 hk_g17p_block_mip_supported(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) ||
+          (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 &&
+           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
 }
 
 /* Whether a compressed mip blit level should fall back to a render pass

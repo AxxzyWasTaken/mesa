@@ -3246,7 +3246,8 @@ struct hk_g17p_block_upload_key {
    VkFormat view_format;
    uint8_t vec4;
    uint8_t exact_tile;
-   uint16_t pad;
+   uint8_t raw_tile_word;
+   uint8_t pad;
 };
 
 struct hk_g17p_block_upload_push {
@@ -3270,9 +3271,17 @@ static_assert(sizeof(struct hk_g17p_block_upload_push) == 32,
 static void
 hk_g17p_emit_block_upload_store(nir_builder *b, VkFormat view_format,
                                 enum pipe_format isa_format, nir_def *word,
-                                nir_def *coord)
+                                nir_def *coord, bool raw_tile_word)
 {
-   if (view_format == VK_FORMAT_R8G8B8A8_UINT) {
+   if (raw_tile_word) {
+      /* On AGX2, storing one raw 32-bit tile word writes the exact 4 bytes of
+       * either R8G8B8A8_UINT or R32_UINT into the imageblock slot with zero
+       * byte-unpack ALU before the compressed PBE block store. */
+      nir_store_local_pixel_agx(b, word, nir_imm_intN_t(b, 1, 16), coord,
+                                .base = 0, .write_mask = 0x1,
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_I32,
+                                .explicit_coord = true);
+   } else if (view_format == VK_FORMAT_R8G8B8A8_UINT) {
       /* Unpacking the four bytes of one 32-bit word is folded back into the
        * word's two 16-bit halves by agx_pack_integer_8_word_agx3(), emitting
        * zero conversion ALU before st_tile.i8. */
@@ -3347,7 +3356,8 @@ build_g17p_block_upload_shader(const struct hk_g17p_block_upload_key *key)
       for (unsigned i = 0; i < 4; ++i) {
          nir_def *coord = nir_vec2(b, nir_ior_imm(b, lx0, i), lid16_y);
          hk_g17p_emit_block_upload_store(b, key->view_format, isa_format,
-                                         nir_channel(b, v, i), coord);
+                                         nir_channel(b, v, i), coord,
+                                         key->raw_tile_word);
       }
    } else {
       const unsigned rows = HK_G17P_BLOCK_UPLOAD_ROWS;
@@ -3381,7 +3391,7 @@ build_g17p_block_upload_shader(const struct hk_g17p_block_upload_key *key)
          nir_def *coord =
             nir_vec2(b, lid16_x, nir_iadd_imm(b, lid16_y, r * wg_h));
          hk_g17p_emit_block_upload_store(b, key->view_format, isa_format,
-                                         words[r], coord);
+                                         words[r], coord, key->raw_tile_word);
       }
    }
 
@@ -3587,6 +3597,8 @@ hk_g17p_block_upload(struct hk_cmd_buffer *cmd, struct hk_buffer *buffer,
             .view_format = view_format,
             .vec4 = vec4,
             .exact_tile = exact_tile,
+            .raw_tile_word =
+               agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2,
          };
 
          VkPipeline pipeline;
@@ -5111,7 +5123,8 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       (const struct hk_physical_device *)dev->vk.physical;
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
+   if (!hk_native_pbe_hardware_supported(
+          agx_chip_descriptor_generation(dev->dev.chip)) ||
        buffer->va ||
        size < min_size || ((address | offset | size) & 15) ||
        !address || size > UINT64_MAX - address ||
@@ -5397,6 +5410,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    }
 
    VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
    for (unsigned i = 0; i < info->regionCount; ) {
       VkBufferCopy2 region = info->pRegions[i++];
       if (!region.size)
@@ -5414,6 +5428,21 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       uint64_t src = hk_buffer_address_ro(src_buffer, region.srcOffset);
       uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
                                             region.dstOffset, region.size);
+      struct hk_native_pbe_descriptor pbe;
+      if (hk_pbe_queued_buffer_copy(dev) && !src_buffer->va &&
+          !src_buffer->sparse_map && src && (src & 15) == 0 &&
+          region.size <= UINT64_MAX - src &&
+          hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, region.dstOffset,
+                                       region.size, HK_G17P_COPY_PBE_MIN_SIZE,
+                                       &pbe) &&
+          (dst + region.size <= src || src + region.size <= dst)) {
+         struct hk_meta_save save;
+         hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         hk_g17p_copy_buffer_pbe(cmd, src, info->dstBuffer, dst,
+                                 region.dstOffset, region.size, &pbe);
+         hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         continue;
+      }
       hk_cmd_copy(cmd, dst, src, region.size);
    }
 }
@@ -8473,6 +8502,22 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
       return;
    }
 
+   /* Upload compressed 2D colour levels through the compute imageblock and
+    * compressed PBE on AGX2 and native AGX3B (4-texel/thread 128-bit coalesced
+    * loads into a 32x32 tile instead of 1024-thread scalar meta copy or a
+    * graphics render pass). */
+   if (hk_g17p_block_upload_supported(dev, src_buffer, dst_image,
+                                      pCopyBufferToImageInfo)) {
+      struct hk_meta_save save;
+      const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      cmd->state.xfer_upload_recording = true;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_g17p_block_upload(cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_upload_recording = was_xfer_upload;
+      return;
+   }
+
    bool gfx = hk_copy_requires_gfx(dst_image);
    if (agx_chip_agx3_path(dev->dev.chip)) {
       uint8_t plane;
@@ -8508,20 +8553,6 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
                 cmd, dst_image, pCopyBufferToImageInfo))
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
-         hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-         cmd->state.xfer_upload_recording = was_xfer_upload;
-         return;
-      }
-      /* Upload compressed HAL200/AGX3B 2D levels through the compute
-       * imageblock and compressed PBE instead of a graphics render pass. */
-      if (hk_g17p_block_upload_supported(dev, src_buffer, dst_image,
-                                         pCopyBufferToImageInfo)) {
-         struct hk_meta_save save;
-         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
-         cmd->state.xfer_upload_recording = true;
-         hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-         hk_g17p_block_upload(cmd, src_buffer, dst_image,
-                              pCopyBufferToImageInfo);
          hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
          cmd->state.xfer_upload_recording = was_xfer_upload;
          return;
@@ -9824,6 +9855,22 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
    uint64_t addr =
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
+
+   struct hk_native_pbe_descriptor pbe;
+   const VkDeviceSize pbe_size = range & ~(VkDeviceSize)3;
+   if (hk_g17p_buffer_pbe_supported(dev, buffer, addr, dstOffset, pbe_size,
+                                    HK_G17P_FILL_PBE_MIN_SIZE, &pbe)) {
+      struct hk_meta_save save;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_meta_reserve_compute_attachment(cmd, addr, pbe_size);
+      hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset, pbe_size, data, &pbe);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      if (cmd->current_cs.cs) {
+         hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                   addr, pbe_size);
+      }
+      return;
+   }
 
    if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
       uint64_t remaining = range / 16;
