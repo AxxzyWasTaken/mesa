@@ -601,6 +601,25 @@ agx_device_key_set_target(struct agx_device_key *dev, enum agx_chip chip)
 }
 
 /*
+ * AGX3B (G15, G16, G17P) and AGX3C (G17G, G17S, G17C, G17D) narrow f32 to f16
+ * toward zero in one instruction: the f32add of exact -0.0 into a 16-bit
+ * destination, with field 15 set. Measured with this encoder on AGX3B
+ * hardware (G15S and G16G): field 15 = 1 rounds toward zero, field 15 = 0
+ * rounds to nearest even, and toggling field 15 alone flips the stored
+ * RGBA16Float values of suite3d formats_rgba16float_float_*_rtz between the
+ * two. AGX3C takes the same field in its 12-byte f32add form, the only form
+ * that leaves it free there as on AGX3B (10 bytes). G18G
+ * (emit_agx3d) is not measured, so it keeps the software lowering.
+ */
+static inline bool
+agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
+{
+   return (dev->encoding == AGX_ISA_ENCODING_AGX3B ||
+           dev->encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !dev->emit_agx3d;
+}
+
+/*
  * Is this a compile for the M6 GPU (G18G)? G18G compiles with the G17G key
  * (AGX_ISA_ENCODING_AGX3C, the G17G-family encoding shared by G17G, G17S and
  * G18P) and re-encodes as agx3d, so a gate on the encoding alone also fires

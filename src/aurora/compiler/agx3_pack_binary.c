@@ -701,6 +701,9 @@ agx3_try_uniform_float(struct util_dynarray *emission,
    const bool half = I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
                      I->op == AGX_OPCODE_HFMA;
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   /* The uniform forms narrow to nearest even only. */
+   if (I->round_toward_zero)
+      return 0;
    if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (m5 && half) ||
        (!half && I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
         I->op != AGX_OPCODE_FFMA))
@@ -769,7 +772,8 @@ agx3_try_float_modifier(struct util_dynarray *emission,
    const bool is_add = I->op == AGX_OPCODE_FADD;
    const bool is_mul = I->op == AGX_OPCODE_FMUL;
    const bool is_fma = I->op == AGX_OPCODE_FFMA;
-   if (!is_add && !is_mul && !is_fma)
+   /* The modifier forms narrow to nearest even only. */
+   if ((!is_add && !is_mul && !is_fma) || I->round_toward_zero)
       return 0;
 
    bool has_mod = I->saturate;
@@ -16823,7 +16827,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_persp_mul_encode(enc, &desc, bytes, &len))
                   AGX3_REFUSE(I);
             } else if (I->op == AGX_OPCODE_FADD) {
-               if (I->nr_srcs != 2)
+               if (I->nr_srcs != 2 || I->round_toward_zero)
                   AGX3_REFUSE(I);
                const bool flip = I->src[0].type == AGX_INDEX_IMMEDIATE ||
                                  I->src[0].type == AGX_INDEX_UNIFORM;
@@ -23312,8 +23316,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (I->saturate)
                value = CLAMP(value, 0.0f, 1.0f);
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            if (!agx3_alu_mov16(enc, I->dest[0].value,
-                                _mesa_float_to_half(value), 0, bytes, &len) ||
+            const uint16_t half = I->round_toward_zero
+                                     ? _mesa_float_to_float16_rtz(value)
+                                     : _mesa_float_to_half(value);
+            if (!agx3_alu_mov16(enc, I->dest[0].value, half, 0, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
@@ -23329,7 +23335,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const agx_index src = I->src[swap ? 1 : 0];
             const agx_index zero = I->src[swap ? 0 : 1];
             if (agx3_src_is_register(src) && !src.memory && !src.abs &&
-                (!src.neg || !I->saturate) &&
+                (!src.neg || (!I->saturate && !I->round_toward_zero)) &&
                 (!src.kill || src.discard) && src.size == AGX_SIZE_32 &&
                 agx_channels(src) == 1 &&
                 zero.type == AGX_INDEX_IMMEDIATE && zero.value == 0x80 &&
@@ -23339,19 +23345,30 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   .dest_cache = I->dest[0].cache, .wait_mask = wait,
                };
                uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len;
-               /* -x is exactly -0.0 - x. */
+               /* -x is exactly -0.0 - x. f2f16_rtz sets field 15, which
+                * only the longest form leaves free. */
                const bool encoded =
-                  src.neg ? agx3_falu_narrow_imm_sub_f32(
-                               enc, I->dest[0].value, 0x80, src.value,
-                               &runtime, bytes, &len)
-                          : agx3_falu_narrow_f32(enc, I->dest[0].value,
-                                                 src.value, I->saturate,
-                                                 &runtime, bytes, &len);
+                  I->round_toward_zero
+                     ? !ctx->key->dev.emit_agx3d &&
+                          agx3_falu_narrow_f32_rtz(enc, I->dest[0].value,
+                                                   src.value, I->saturate,
+                                                   &runtime, bytes, &len)
+                  : src.neg ? agx3_falu_narrow_imm_sub_f32(
+                                 enc, I->dest[0].value, 0x80, src.value,
+                                 &runtime, bytes, &len)
+                            : agx3_falu_narrow_f32(enc, I->dest[0].value,
+                                                   src.value, I->saturate,
+                                                   &runtime, bytes, &len);
                if (!encoded || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
                continue;
             }
          }
+
+         /* Every other form of this add narrows to nearest even, so refuse a
+          * toward-zero narrowing the two paths above did not take. */
+         if (I->op == AGX_OPCODE_FADD && I->round_toward_zero)
+            AGX3_REFUSE(I);
 
          if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              (I->op == AGX_OPCODE_F2BF_AGX3 ||

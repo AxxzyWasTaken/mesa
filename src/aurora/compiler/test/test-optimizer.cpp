@@ -242,6 +242,68 @@ TEST_F(Optimizer, G17PPreservesNarrowingAfterAdd)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+/* A toward-zero narrowing (f2f16_rtz) stays its own instruction: an f16
+ * destination on FADD, FMUL or FFMA rounds to nearest even. */
+TEST_F(Optimizer, TowardZeroNarrowingStaysOutOfItsProducer)
+{
+   for (int enc : {-1, (int)AGX_ISA_ENCODING_AGX3B,
+                   (int)AGX_ISA_ENCODING_AGX3C}) {
+      for (bool mul : {false, true}) {
+         SCOPED_TRACE(enc);
+         SCOPED_TRACE(mul);
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         struct agx_shader_key key = {};
+         key.dev.encoding = (enum agx_isa_encoding)enc;
+         for (agx_builder *b : {actual, expected}) {
+            if (enc >= 0)
+               b->shader->key = &key;
+            agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+            if (mul)
+               agx_fmul_to(b, wide, wx, wy);
+            else
+               agx_fadd_to(b, wide, wx, wy);
+            agx_index narrowed = agx_temp(b->shader, AGX_SIZE_16);
+            agx_fmov_to(b, narrowed, wide)->round_toward_zero = true;
+            agx_unit_test(b, narrowed);
+         }
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
+/* The toward-zero narrowing has one form: a plain f32 register source. A
+ * plain copy folds into it; a modifier or a widening stays a separate move. */
+TEST_F(Optimizer, TowardZeroNarrowingTakesOnlyAPlainF32Source)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index source = mode == 1 ? agx_neg(wx)
+                          : mode == 2 ? agx_abs(wx)
+                          : mode == 3 ? hx
+                                      : wx;
+         agx_index narrowed = agx_temp(b->shader, AGX_SIZE_16);
+         if (b == expected && mode == 0) {
+            agx_fmov_to(b, narrowed, wx)->round_toward_zero = true;
+         } else {
+            agx_index copy = agx_temp(b->shader, AGX_SIZE_32);
+            agx_fmov_to(b, copy, source);
+            agx_fmov_to(b, narrowed, copy)->round_toward_zero = true;
+         }
+         agx_unit_test(b, narrowed);
+      }
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 TEST_F(Optimizer, G17PPreservesZeroExtensionsBeforeExtract)
 {
    agx_builder *actual = agx_test_builder(mem_ctx);
