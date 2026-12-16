@@ -1206,6 +1206,11 @@ struct vk_graphics_pipeline {
          struct vk_sample_locations_state _dynamic_sl;
          struct vk_dynamic_graphics_state dynamic;
          uint64_t dynamic_hash;
+         /* Never reused, unlike the address of a destroyed pipeline. */
+         uint64_t dynamic_serial;
+         /* (serial << 1) | equal for the last pipeline compared with this
+          * one by vk_graphics_pipeline_dynamic_equal_memo(). */
+         uint64_t dynamic_equal_memo;
       } linked;
    };
 
@@ -1323,6 +1328,26 @@ vk_graphics_pipeline_dynamic_equal(const struct vk_graphics_pipeline *a,
    return true;
 }
 
+/* Pipelines are immutable, so whether two have the same dynamic state never
+ * changes.  Each pipeline remembers the answer for the last pipeline it was
+ * compared with: an application alternating between pipelines then compares
+ * two serials on each bind instead of the whole dynamic state.  Concurrent
+ * binds on other command buffers can only replace the entry with another
+ * correct one. */
+static bool
+vk_graphics_pipeline_dynamic_equal_memo(const struct vk_graphics_pipeline *prev,
+                                        struct vk_graphics_pipeline *p)
+{
+   const uint64_t key = prev->linked.dynamic_serial << 1;
+   const uint64_t memo = p_atomic_read_relaxed(&p->linked.dynamic_equal_memo);
+   if ((memo & ~UINT64_C(1)) == key)
+      return memo & 1;
+
+   const bool equal = vk_graphics_pipeline_dynamic_equal(prev, p);
+   p_atomic_set(&p->linked.dynamic_equal_memo, key | equal);
+   return equal;
+}
+
 static void
 vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
                               struct vk_pipeline *pipeline)
@@ -1332,6 +1357,13 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
 
    struct vk_graphics_pipeline *gfx_pipeline = NULL;
    struct vk_shader *stage_shader[MESA_SHADER_MESH_STAGES] = { NULL, };
+
+   /* The pipeline the dynamic-state copy below is compared against.  Read it
+    * before cmd_bind_shaders(): a driver may forget the last pipeline while
+    * it binds this one's stages, which says nothing about the dynamic state
+    * that pipeline left behind. */
+   struct vk_pipeline *const prev_pipeline =
+      cmd_buffer->last_graphics_pipeline;
    if (pipeline != NULL) {
       assert(pipeline->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
       assert(!(pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
@@ -1386,11 +1418,11 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
    if (gfx_pipeline != NULL) {
       cmd_buffer->pipeline_shader_stages |= vk_stages;
       bool skip_dyn_copy = false;
-      if (cmd_buffer->last_graphics_pipeline != NULL &&
+      if (prev_pipeline != NULL &&
           ops->cmd_set_dynamic_graphics_state ==
              vk_cmd_set_dynamic_graphics_state) {
          const struct vk_graphics_pipeline *prev = container_of(
-            cmd_buffer->last_graphics_pipeline, struct vk_graphics_pipeline, base);
+            prev_pipeline, struct vk_graphics_pipeline, base);
          if (prev->linked.dynamic_hash == gfx_pipeline->linked.dynamic_hash) {
             bool static_changed = false;
             for (unsigned i = 0;
@@ -1404,7 +1436,7 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
                }
             }
             if (likely(!static_changed) &&
-                vk_graphics_pipeline_dynamic_equal(prev, gfx_pipeline))
+                vk_graphics_pipeline_dynamic_equal_memo(prev, gfx_pipeline))
                skip_dyn_copy = true;
          }
       }
@@ -2486,6 +2518,11 @@ vk_create_graphics_pipeline(struct vk_device *device,
       vk_dynamic_graphics_state_fill(&pipeline->linked.dynamic, &state_tmp);
       pipeline->linked.dynamic_hash =
          vk_graphics_pipeline_dynamic_hash(pipeline);
+      /* Starts at 1, so an empty memo (0) matches no pipeline. */
+      static uint64_t dynamic_serial_next;
+      pipeline->linked.dynamic_serial =
+         p_atomic_inc_return(&dynamic_serial_next);
+      pipeline->linked.dynamic_equal_memo = 0;
    }
 
    if (bin_info != NULL && bin_info->binaryCount > 0) {
