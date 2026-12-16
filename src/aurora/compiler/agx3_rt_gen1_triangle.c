@@ -154,13 +154,21 @@ static void finish_second(struct stream *s){
  * region [1792..8319], shifting the instance pointers from 8960/9152 down to
  * 2432/2624. It also drops the candidate-queue enqueue/full-check blocks so
  * non-opaque triangles under COMMIT_OPAQUE are cleanly ignored without touching
- * the instance mask at 1792. */
+ * the instance mask at 1792.
+ *
+ * Only the queue full check and its if/else frame (ops 609..617 and 626)
+ * are queue handling. Keep ops 618..625: op 606 loads the default leaf
+ * action 0x4000, op 619 selects its replacement and ops 620..625
+ * conditionally update the hit word at query offset 260. Skipping them
+ * left every finished leaf at 0x4000, and traversal measurably ended at
+ * the first leaf it finished. */
 #define AGX3B_GEN1_COMPACT_SCS_DELTA 6528u
 
 static bool
 agx3b_triangle_compact_skip(unsigned j)
 {
-   return j == 335u || (j >= 450u && j <= 588u) || (j >= 609u && j <= 626u);
+   return j == 335u || (j >= 450u && j <= 588u) || (j >= 609u && j <= 617u) ||
+          j == 626u;
 }
 
 static void body(struct stream *s,bool corrected,bool compact){
