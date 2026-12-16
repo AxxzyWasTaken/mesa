@@ -26,6 +26,7 @@
 #include "nvif/cl0080.h"
 #include "nvif/ioctl.h"
 #include "util/anon_file.h"
+#include "util/os_misc.h"
 #include "nouveau_context.h"
 #include "nouveau_fence.h"
 #include "nouveau_screen.h"
@@ -128,7 +129,12 @@ drmCommandWriteRead(int fd, unsigned long drmCommandIndex,
       req->info.handle = g_next_handle++;
       req->info.offset = g_next_map_offset;
       req->info.map_handle = g_next_map_offset;
-      g_next_map_offset += (req->info.size + 0xfffULL) & ~0xfffULL;
+      /* The kernel hands out map offsets in whole pages, and mmap()
+       * refuses an offset that is not a multiple of the page size, which
+       * is 16 KiB on some arm64 kernels. */
+      uint64_t page = 4096;
+      os_get_page_size(&page);
+      g_next_map_offset += (req->info.size + page - 1) & ~(page - 1);
       return 0;
    }
    case DRM_NOUVEAU_GEM_PUSHBUF: {
