@@ -5069,7 +5069,7 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
     * keeps the existing per-sample partial store and reload programs. */
    if (render->view_mask || (msaa && !msaa_enabled) ||
        agx_tilebuffer_spills(&render->tilebuffer) ||
-       render->g17p_direct_color_resolve)
+       render->g17p_direct_color_resolve || render->agx2_resolve_mask)
       return "multiview, multisampling, spilling or direct resolve";
    /* Compressed attachments continue like uncompressed ones: the merged
     * render keeps the first instance's load and the last instance's store,
@@ -5606,6 +5606,20 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
  * empty VDM stream) are consumed by reopening `m->cs` instead of keeping two
  * separate clear/load passes. Returns false, with the candidacy ended and any
  * deferred clears left intact, when the instance begins normally instead. */
+static inline void
+hk_copy_rendering_state(struct hk_rendering_state *dst,
+                        const struct hk_rendering_state *src)
+{
+   static_assert(offsetof(struct hk_rendering_state, color_att) +
+                    sizeof(src->color_att) == sizeof(*src),
+                 "color_att must remain the tail field of hk_rendering_state");
+   const size_t n_att =
+      MIN2(src->color_att_count, ARRAY_SIZE(src->color_att));
+   memcpy(dst, src,
+          offsetof(struct hk_rendering_state, color_att) +
+             n_att * sizeof(src->color_att[0]));
+}
+
 bool
 hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info,
@@ -5816,7 +5830,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
-   *render = *prev;
+   hk_copy_rendering_state(render, prev);
    render->flags = info->flags;
    render->resumed_in_cb = false;
    render->active_color_mask = subset.active_color_mask;
@@ -6170,7 +6184,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
-   *render = *prev;
+   hk_copy_rendering_state(render, prev);
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
    render->resumed_in_cb = true;
 
@@ -7009,12 +7023,22 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
    /* The terminate record hk_cmd_buffer_end_graphics() wrote last, with room
     * for a stream link in the stream's chunk (HK_CS_SPACE_PADDING keeps more
     * than that past every record). */
-   struct agx_vdm_stream_terminate_core terminate;
-   if (agx_vdm_stream_terminate_core_pack(dev->dev.chip, &terminate)) {
-      uint8_t *at = (uint8_t *)tail_cs->current - terminate.length;
-      if ((uint8_t *)tail_cs->end - at >= AGX_VDM_STREAM_LINK_CORE_LENGTH &&
-          !memcmp(at, terminate.bytes, terminate.length))
+   if (agx_chip_is_agx2(dev->dev.chip)) {
+      uint32_t term[AGX_VDM_STREAM_TERMINATE_LENGTH / 4];
+      agx_vdm_terminate(term);
+      uint8_t *at = (uint8_t *)tail_cs->current - sizeof(term);
+      if (at >= (uint8_t *)tail_cs->start &&
+          (uint8_t *)tail_cs->end - at >= sizeof(term) &&
+          !memcmp(at, term, sizeof(term)))
          e->terminate = at;
+   } else {
+      struct agx_vdm_stream_terminate_core terminate;
+      if (agx_vdm_stream_terminate_core_pack(dev->dev.chip, &terminate)) {
+         uint8_t *at = (uint8_t *)tail_cs->current - terminate.length;
+         if ((uint8_t *)tail_cs->end - at >= AGX_VDM_STREAM_LINK_CORE_LENGTH &&
+             !memcmp(at, terminate.bytes, terminate.length))
+            e->terminate = at;
+      }
    }
 
    const char *why = !tail_open ? (e->tail_why ? e->tail_why : "candidate")
@@ -8686,9 +8710,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cs = NULL;
 
    if (continuable || !rpack_refusal)
-      merge->render = *render;
+      hk_copy_rendering_state(&merge->render, render);
    if (suspend_resumable)
-      susp->render = *render;
+      hk_copy_rendering_state(&susp->render, render);
 
    const bool need_resolve = hk_render_needs_meta_resolve(render);
    VkRenderingAttachmentInfo vk_color_att[HK_MAX_RTS], vk_depth_att, vk_stencil_att;
