@@ -1170,24 +1170,12 @@ hk_sync_set_ta_img_sync_tight_for_test(int val)
 }
 
 static bool
-hk_g17p_vdm_usc_elide_enabled(void)
+hk_vdm_usc_elide_enabled(void)
 {
    static int enabled = -1;
    int v = p_atomic_read_relaxed(&enabled);
    if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_G17P_VDM_USC_ELIDE", true) ? 1 : 0;
-      p_atomic_set(&enabled, v);
-   }
-   return v != 0;
-}
-
-static bool
-hk_g16g_vdm_usc_elide_enabled(void)
-{
-   static int enabled = -1;
-   int v = p_atomic_read_relaxed(&enabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_G16G_VDM_USC_ELIDE", true) ? 1 : 0;
+      v = debug_get_bool_option("HK_VDM_USC_ELIDE", true) ? 1 : 0;
       p_atomic_set(&enabled, v);
    }
    return v != 0;
@@ -1322,7 +1310,7 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    if ((src_kinds & render_kinds) &&
        (dst_kinds & (HK_SYNC_GFX | vtx_gate_kinds)) &&
-       agx_chip_native_or_m5(chip)) {
+       agx_chip_agx3bc_path(chip)) {
       struct hk_sync_dep vtx = dep[HK_SYNC_VDM];
       vtx.cut = memory_cut(vtx.cut);
       if (vtx.prior & HK_SYNC_GFX)
@@ -3045,7 +3033,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Restricting anchors and elision to plain HK_SYNC_GFX non-BRL renders
     * guarantees identical submit-time TA carry kinds; pure attachment-only
     * XFER/BRL renders keep their own invalidate without disturbing an existing
-    * plain-GFX anchor. HK_G17P_VDM_USC_ELIDE=0 / HK_G16G_VDM_USC_ELIDE=0
+    * plain-GFX anchor. HK_VDM_USC_ELIDE=0
     * disable elision on G17P / G16G for A/B measurement. */
    if (!compute) {
       usc_inval_update_coverage(cs);
@@ -3071,10 +3059,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev &&
          (dev->dev.params.features &
           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-         (dev->dev.chip == AGX_CHIP_G17P        ? hk_g17p_vdm_usc_elide_enabled()
-          : dev->dev.chip == AGX_CHIP_G16G      ? hk_g16g_vdm_usc_elide_enabled()
-          : agx_chip_native_agx3(dev->dev.chip) ? true
-                                                : dev->load_hazard_frag);
+         (agx_chip_native_agx3(dev->dev.chip) ? hk_vdm_usc_elide_enabled()
+                                              : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
          agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
@@ -3357,7 +3343,7 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
 
-   if (agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+   if (agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
        cmd->sync.pending_start_ts.handle && !cs->timestamp.start.handle &&
        !cs->timestamp.end.handle) {
       cs->timestamp.start = cmd->sync.pending_start_ts;
@@ -3517,7 +3503,7 @@ query_cs(struct hk_cmd_buffer *cmd, uint16_t scope)
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+   if (cs && agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_timestamp_query = true;
    return cs;
 }
@@ -3609,7 +3595,7 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
 {
    struct hk_cs *cs = *slot;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_g18g(dev->dev.chip) || !cs ||
+   if (!agx_chip_uses_indexed_sampler_path(dev->dev.chip) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
@@ -3664,7 +3650,7 @@ hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd)
       return;
 
    const bool g17p_start =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+      agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
       cs->timestamp.start.handle;
    if (cs->timestamp.end.handle || g17p_start) {
       stamp_carrier_launch(cmd);
@@ -4132,7 +4118,7 @@ static inline bool
 cdm_stamp_queue_ordered(const struct hk_device *dev)
 {
    const uint64_t features = dev->dev.params.features;
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return agx_chip_agx3bc_path(dev->dev.chip) &&
           (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
           !(features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
 }
@@ -5014,7 +5000,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          }
          if (carrier && !carrier->stats.cmds && !carrier->stats.flushes &&
              !carrier->imm_writes.size &&
-             agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip)) {
+             agx_chip_uses_indexed_sampler_path(hk_cmd_buffer_device(cmd)->dev.chip)) {
             struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
             if (scratch.gpu) {
                hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.post_gfx,
@@ -5120,7 +5106,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          /* A query reset or earlier dispatch may have left a reusable stream.
           * Consume the start stamp before recording work into it too, rather
           * than resolving it as an end stamp at the next timestamp write. */
-         if (agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+         if (agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip))
             st->cs_check_pending = true;
          return;
       }

@@ -4354,3 +4354,88 @@ TEST_F(Optimizer, FoldsIdenticalArmIcmpselAndConstMovImmPredicate)
    agx_optimize_and_dce(actual->shader);
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
+
+TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)
+{
+   struct Target {
+      const char *name;
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } targets[] = {
+      {"agx3b", AGX_ISA_ENCODING_AGX3B, false},
+      {"g17g", AGX_ISA_ENCODING_AGX3C, false},
+      {"g18g", AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const Target &t : targets) {
+      SCOPED_TRACE(t.name);
+      struct agx_shader_key key = {};
+      key.dev.encoding = t.enc;
+      key.dev.emit_agx3d = t.emit_agx3d;
+
+      /* 1. Modified half source (from f16 or widened f32) must not fold into
+       * SRSQRT because agx3_alu_sqrt_step_half only encodes plain halves. */
+      for (unsigned mod = 1; mod <= 3; ++mod) {
+         for (bool widen : {false, true}) {
+            agx_builder *b = agx_test_builder(mem_ctx);
+            b->shader->key = &key;
+            agx_index h = agx_preload(b, hx);
+            agx_index mod_h = h;
+            mod_h.abs = (mod & 1) != 0;
+            mod_h.neg = (mod & 2) != 0;
+            agx_index tmp = agx_temp(b->shader, widen ? AGX_SIZE_32 : AGX_SIZE_16);
+            agx_fmov_to(b, tmp, mod_h);
+            agx_index step = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *srsqrt = agx_srsqrt_to(b, step, tmp);
+            agx_unit_test(b, step);
+
+            agx_optimize_and_dce(b->shader);
+            EXPECT_FALSE(srsqrt->src[0].size == AGX_SIZE_16 &&
+                         (srsqrt->src[0].abs || srsqrt->src[0].neg));
+         }
+      }
+
+      /* 2. Minifloat immediate must not inline into AGX3 unary float ops. */
+      const enum agx_opcode unary_ops[] = {
+         AGX_OPCODE_SRSQRT, AGX_OPCODE_RSQRT, AGX_OPCODE_RCP,
+         AGX_OPCODE_LOG2,   AGX_OPCODE_EXP2,
+      };
+      for (enum agx_opcode op : unary_ops) {
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+         agx_index c = agx_mov_imm(b, 32, fui(2.0f));
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_alloc_instr(b, op, 1, 1);
+         I->dest[0] = out;
+         I->src[0] = c;
+         agx_builder_insert(&b->cursor, I);
+         agx_unit_test(b, out);
+
+         agx_optimize_and_dce(b->shader);
+         EXPECT_NE(I->src[0].type, AGX_INDEX_IMMEDIATE);
+      }
+
+      /* 3. Saturate and f32->f16 narrowing must not fold into SRSQRT. */
+      for (bool sat : {false, true}) {
+         for (bool narrow : {false, true}) {
+            if (!sat && !narrow)
+               continue;
+            for (bool half_src : {false, true}) {
+               agx_builder *b = agx_test_builder(mem_ctx);
+               b->shader->key = &key;
+               agx_index s = agx_preload(b, half_src ? hx : wx);
+               agx_index step = agx_temp(b->shader, AGX_SIZE_32);
+               agx_instr *srsqrt = agx_srsqrt_to(b, step, s);
+               agx_index out =
+                  agx_temp(b->shader, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
+               agx_fmov_to(b, out, step)->saturate = sat;
+               agx_unit_test(b, out);
+
+               agx_optimize_and_dce(b->shader);
+               EXPECT_FALSE(srsqrt->saturate);
+               EXPECT_EQ(srsqrt->dest[0].size, AGX_SIZE_32);
+            }
+         }
+      }
+   }
+}

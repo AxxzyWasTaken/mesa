@@ -17,7 +17,7 @@
 #include "hk_acceleration_structure.h"
 #include "hk_host_as.h"
 #include "hk_agx3_as_format.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "aurora/compiler/agx3_rt_gen1_default.h"
 #include "aurora/compiler/agx3_rt_gen1_triangle.h"
 #include "aurora/compiler/agx3_rt_gen1_aabb.h"

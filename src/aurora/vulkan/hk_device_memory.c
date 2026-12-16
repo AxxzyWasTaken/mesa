@@ -7,7 +7,7 @@
 #include "hk_device_memory.h"
 
 #include "hk_device.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_queue.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"

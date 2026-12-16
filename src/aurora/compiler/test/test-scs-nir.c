@@ -3,7 +3,7 @@
 #include "agx_debug.h"
 #include "agx3_graphics_program.h"
 #include "agx3_scs_core.h"
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"

@@ -1511,6 +1511,8 @@ bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
                                        const agx_instr *fetch,
                                        bool allow_samples, bool same_op_only);
+const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
+                                           const agx_instr *sample);
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
@@ -1576,6 +1578,7 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
+bool agx3c_private_tex_coords(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
 struct agx_sample_overlap_stats {
    uint32_t nonloop_overlaps;

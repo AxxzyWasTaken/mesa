@@ -6,7 +6,7 @@
 #include "util/format/u_format.h"
 #include "agx_tilebuffer.h"
 #include "agx_bg_eot_key.h"
-#include "agx_g17p_compression.h"
+#include "agx3b_compression.h"
 #include "layout/layout.h"
 
 #include <vector>

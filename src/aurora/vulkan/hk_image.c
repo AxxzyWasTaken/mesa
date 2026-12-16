@@ -7,8 +7,8 @@
 #include "hk_image.h"
 #include "hk_frame_anatomy.h"
 #include "hk_instance.h"
-#include "hk_g17p_compression.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_compression.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "agx_bg_eot_key.h"
 #include "hk_native_descriptor.h"
 #include "aurora/layout/layout.h"
@@ -30,7 +30,7 @@
 #include "util/u_atomic.h"
 #include "util/u_call_once.h"
 #include "hk_entrypoints.h"
-#include "hk_g17p_meta_copy_core.h"
+#include "hk_agx3b_meta_copy_core.h"
 #include "hk_image_layout_core.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
@@ -147,9 +147,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
          if (!util_format_is_pure_integer(padded))
             rgb |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
       }
-      if ((rgb & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-          agx_chip_sampler_generation(pdev->dev.chip) ==
-             AGX_SAMPLER_GENERATION_GEN5)
+      if (rgb & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
          rgb |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
       return rgb;
    }
@@ -192,6 +190,22 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
     * Vertex-buffer use of the same formats is unaffected: it does not come
     * through this function.
     */
+
+   if (p_format == PIPE_FORMAT_R64_UINT || p_format == PIPE_FORMAT_R64_SINT) {
+      /* VK_EXT_shader_image_atomic_int64: 64-bit integer storage images are
+       * backed by 8-byte R32G32_UINT descriptors and lowered in NIR. They are
+       * not directly sampled, blitted, or color-attachment renderable. Image
+       * atomics require optimal tiling, matching R32_*. */
+      features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                  VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                  VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+      if (tiling == VK_IMAGE_TILING_OPTIMAL)
+         features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
+      return features;
+   }
 
    if (ail_pixel_format[p_format].texturable) {
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
@@ -243,8 +257,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
    }
 
-   if ((features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
-       agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5)
+   if (features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
 
    if (features != 0) {
@@ -531,7 +544,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
          enum pipe_format view_format =
             hk_format_to_pipe_format(format_list->pViewFormats[i]);
 
-         if (!ail_formats_compatible(p_format, view_format)) {
+         if (view_format == PIPE_FORMAT_R64_UINT ||
+             view_format == PIPE_FORMAT_R64_SINT ||
+             !ail_formats_compatible(p_format, view_format)) {
             perf_debug_dev(dev, "No compression: incompatible image view");
             return false;
          }
@@ -569,8 +584,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * compress as those of colour attachments do; bit 13 selects BGRA8 UNORM and
  * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
  * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
- * formats, whose image atomics would need 64-bit image atomics that the
- * device does not expose. Use ASAHI_MESA_DEBUG=nocompress to disable
+ * formats, which have no image atomics of their own (mutable R32G32_* images
+ * listing an R64_* view format are excluded from compression by
+ * hk_can_compress()). Use ASAHI_MESA_DEBUG=nocompress to disable
  * compression globally. */
 
 static bool
@@ -828,9 +844,13 @@ hk_g17p_shared_compression_supported(const struct agx_device *dev,
       }
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       for (unsigned i = 0; i < list->viewFormatCount; ++i) {
-         if (list->pViewFormats[i] != VK_FORMAT_UNDEFINED &&
-             !ail_formats_compatible(
-                p_format, hk_format_to_pipe_format(list->pViewFormats[i])))
+         if (list->pViewFormats[i] == VK_FORMAT_UNDEFINED)
+            continue;
+         const enum pipe_format view_format =
+            hk_format_to_pipe_format(list->pViewFormats[i]);
+         if (view_format == PIPE_FORMAT_R64_UINT ||
+             view_format == PIPE_FORMAT_R64_SINT ||
+             !ail_formats_compatible(p_format, view_format))
             return false;
       }
    }
@@ -1561,7 +1581,7 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                                          dev->params.features) ||
       m5_storage || g17p_storage_rt ||
       hk_hal200_compression_eligible(dev->chip, dev->params.chip_id, plane,
-                                     info) ||
+                                     info, dev->params.features) ||
       g17p_shared ||
       hk_m5_color_compression_eligible(dev->chip, plane, info) ||
       hk_m5_depth_compression_eligible(dev->chip, plane, info);

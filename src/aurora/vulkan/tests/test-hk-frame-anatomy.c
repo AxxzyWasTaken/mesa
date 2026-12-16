@@ -17,6 +17,20 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    return current;
 }
 
+void
+hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
+                                const void *from, const void *from_end,
+                                uint8_t *to, size_t skip)
+{
+}
+
+bool
+hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
+                          uint64_t pointer, uint64_t size)
+{
+   return true;
+}
+
 #define CHECK(cond)                                                            \
    do {                                                                        \
       if (!(cond)) {                                                           \

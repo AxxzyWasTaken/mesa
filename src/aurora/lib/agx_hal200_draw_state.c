@@ -146,7 +146,8 @@ agx_hal200_draw_state_pack_bind_group(
                                         &output_size) ||
        !agx_ppp_hal200_output_select_pack(
           chip, state->vertex_output_select, state->nr_bindings != 0,
-          state->fragment_reads_z, &output_select) ||
+          state->fragment_reads_z, state->fragment_reads_barycentrics,
+          &output_select) ||
        !agx_ppp_hal200_viewport_count_pack(chip, 1, &viewport_count_word) ||
        viewport_count == 0 ||
        viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)

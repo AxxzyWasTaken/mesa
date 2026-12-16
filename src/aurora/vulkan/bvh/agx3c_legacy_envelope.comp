@@ -1,0 +1,165 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ * Native explicit-ID, single-geometry triangle AS header and descriptor.
+ * Matches agx_rt_blas_gen3_envelope and the native 2/4/8/64 captures.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
+
+#include "hk_build_interface.h"
+#include "agx3c_legacy_scale.h"
+#include "../../libagx/agx3c_as_metadata.h"
+
+TYPE(libagx_m5_as_metadata, 8);
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform CONSTS
+{
+   hk_m5_envelope_args args;
+};
+
+void
+store32(uint64_t address, uint value)
+{
+   DEREF(REF(uint32_t)(address)) = value;
+}
+
+void
+store64(uint64_t address, uint64_t value)
+{
+   store32(address, uint(value));
+   store32(address + 4ul, uint(value >> 32));
+}
+
+void
+publish_metadata(hk_agx3_envelope_job job, uint64_t image_bytes, uint id)
+{
+   libagx_m5_as_metadata metadata;
+   metadata.retained_offset = args.retained_offset;
+   metadata.retained_bytes = args.retained_bytes;
+   if (uint64_t(args.refits) != 0ul) {
+      hk_m5_refit_args refit = DEREF(INDEX(hk_m5_refit_args, args.refits, id));
+      metadata.retained_offset = refit.retained_offset;
+      metadata.retained_bytes =
+         refit.plan - refit.retained +
+         uint64_t(HK_M5_PLAN_BYTES(refit.node_bound, refit.leaf_bound));
+   }
+   DEREF(REF(libagx_m5_as_metadata)(job.output_bvh + image_bytes)) = metadata;
+}
+
+void
+main()
+{
+   uint id = gl_GlobalInvocationID.x;
+   if (id >= args.job_count)
+      return;
+   hk_agx3_envelope_job job = DEREF(INDEX(hk_agx3_envelope_job, args.jobs, id));
+   if (job.primitive_count == 0 &&
+       job.opaque_build_word == HK_AGX3_PLAN_EMPTY) {
+      if (job.output_bvh == 0 || (job.output_bvh & 1023ul) != 0 ||
+          job.output_bvh > (1ul << 48) - LIBAGX_M5_AS_EMPTY_IMAGE_BYTES -
+                              LIBAGX_M5_AS_METADATA_BYTES) {
+         DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_RANGE;
+         return;
+      }
+      for (uint i = 0; i < 32; ++i)
+         store32(job.output_bvh + 64ul + uint64_t(i) * 4ul,
+                 i >= 4 && i < 10 ? 0x7fc00000u : 0u);
+      publish_metadata(job, LIBAGX_M5_AS_EMPTY_IMAGE_BYTES, id);
+      DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
+      return;
+   }
+   uint64_t tail = uint64_t(job.end_slot) * 64ul;
+   bool instances = job.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   bool aabbs = job.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR;
+   uint64_t transform_offset = tail;
+   uint64_t pointer_offset = tail + 64ul * uint64_t(job.leaf_bound);
+   uint64_t descriptor_offset = instances
+      ? pointer_offset + 16ul * uint64_t(job.leaf_bound) : tail;
+   uint64_t size = descriptor_offset + 184ul;
+   uint status = 0;
+   if (job.end_slot < 3 || job.primitive_count == 0 || job.node_count == 0 ||
+       job.depth == 0)
+      status |= HK_AGX3_LEAF_INVALID_COUNT;
+   if (job.output_bvh == 0 || (job.output_bvh & 63ul) != 0 ||
+       job.output_bvh >= (1ul << 48) ||
+       size + LIBAGX_M5_AS_METADATA_BYTES > (1ul << 48) - job.output_bvh)
+      status |= HK_AGX3_LEAF_RANGE;
+   vec3 lo = DEREF(job.bounds).aabb.min, hi = DEREF(job.bounds).aabb.max;
+   for (uint a = 0; a < 3; ++a) {
+      if (isnan(lo[a]) || isinf(lo[a]) || isnan(hi[a]) || isinf(hi[a]))
+         status |= HK_AGX3_LEAF_NONFINITE;
+      if (lo[a] > hi[a])
+         status |= HK_AGX3_LEAF_RANGE;
+   }
+   uint inverse_bits = m5_envelope_scale(lo, hi);
+   if (inverse_bits == 0x7f800000u)
+      status |= HK_AGX3_LEAF_RANGE;
+   if (status != 0) {
+      DEREF(INDEX(uint32_t, args.status, id)) = status;
+      return;
+   }
+   uint64_t h = job.output_bvh + 64ul;
+   for (uint i = 0; i < 32; ++i)
+      store32(h + uint64_t(i) * 4ul, 0);
+   store64(h, (instances ? 0x080000008000f032ul : 0x080000002000f032ul) |
+               (3ul << 24));
+   store64(h + 8ul, size);
+   for (uint a = 0; a < 3; ++a) {
+      store32(h + 16ul + uint64_t(a) * 4ul, floatBitsToUint(lo[a]));
+      store32(h + 28ul + uint64_t(a) * 4ul, floatBitsToUint(hi[a]));
+   }
+   for (uint i = 40; i <= 88; i += 8) {
+      uint64_t offset = tail;
+      if (instances)
+         offset = (i == 48 || i == 56) ? descriptor_offset :
+                  i == 64 ? pointer_offset : transform_offset;
+      store64(h + uint64_t(i), i == 80 ? job.output_bvh : offset);
+   }
+   store32(h + 96ul, 1);
+   store32(h + 112ul, job.resource_id != 0 ? job.resource_id : 1);
+   store32(h + 120ul, instances ? 0x41d00000u : job.opaque_build_word);
+   store32(h + 124ul, 0x01000000);
+
+   uint descriptor[46] =
+      uint[46](job.primitive_count, job.primitive_count, 0, 0, job.node_count,
+               job.depth, 1, 0, 1, 0, 0, 0, 0, 0x3f800000, 0, 0, 2, 1, 0, 0, 2,
+               10, 0, 0, 0, 0, 0, inverse_bits, 0x01000000, 0x01000000,
+               0x00000101, 0x00010000, 0x00010000, 0x00ff0001, 0x02000000,
+               0x01000005, 0x03000000, 1, 0, 0x3f800000, 0, 0, 0, 0, 0, 0);
+   if (aabbs) {
+      /* Descriptor words 16 and 20 select the native geometry class: 4 = AABB,
+       * 8 = instance, 0/2/10 = triangle. Remaining words keep the triangle
+       * template (not independently verified for AABB descriptors).
+       */
+      descriptor[16] = 4;
+      descriptor[20] = 4;
+   }
+   if (instances) {
+      const uint template_words[46] = uint[46](
+         0,0,0,0,0,0,0,0,1,0,0,0,0,0x3f800000,0,0,
+         8,0,0,0,8,18,0,6,1,1,1,0,0x01000000,0,0x100,0x10000,
+         0x10000,0x00ff0001,0x02000000,5,0x03000002,1,0,0x3f800000,
+         0,0,0,0,0,0);
+      for (uint i = 0; i < 46; ++i)
+         descriptor[i] = template_words[i];
+      descriptor[0] = job.primitive_count;
+      descriptor[3] = job.primitive_count;
+      descriptor[4] = job.node_count;
+      descriptor[5] = job.depth;
+      descriptor[7] = job.primitive_count;
+      descriptor[27] = inverse_bits;
+   }
+   for (uint i = 0; i < 46; ++i)
+      store32(job.output_bvh + descriptor_offset + uint64_t(i) * 4ul, descriptor[i]);
+   publish_metadata(job, size, id);
+   DEREF(INDEX(uint32_t, args.status, id)) = 0;
+}

@@ -4,7 +4,7 @@
 #include "hk_agx3_ioto_program_core.h"
 #include "aurora/compiler/agx3_compute_program.h"
 
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_ioto_core.h"
 #include "aurora/lib/agx_ioto_profile_core.h"
 #include "aurora/lib/agx_ioto_state_core.h"

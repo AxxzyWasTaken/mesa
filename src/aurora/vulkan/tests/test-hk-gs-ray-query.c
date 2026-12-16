@@ -109,7 +109,7 @@ check_split(bool dynamic_count, bool instances)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre_gs, &info, &layout,
                          HK_GS_RAY_QUERY_NONE, POLY_GS_SIDE_EFFECTS_REPLAY,
-                         NULL));
+                         NULL, false));
    CHECK(rast && rast->info.stage == MESA_SHADER_VERTEX);
    CHECK(!!count == dynamic_count);
    CHECK(check_variant(rast, true, true, instances));
@@ -199,7 +199,7 @@ check_atomic_guard(bool native, enum hk_gs_ray_query_mode sw_mode,
    };
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info,
                          native ? &layout : NULL, sw_mode, side_effects,
-                         NULL));
+                         NULL, false));
    CHECK(!count);
    unsigned atomics = 0, queries = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
@@ -387,7 +387,7 @@ check_main_side_effects(bool emit_vertices, bool dynamic_emit)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(rast);
    CHECK(!!count == (emit_vertices && dynamic_emit));
    nir_validate_shader(b.shader, "GS main side effects");
@@ -458,7 +458,7 @@ check_independent_fallback_atomic_reorder(void)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS atomic reorder fallback main");
    nir_validate_shader(rast, "GS atomic reorder fallback rast");
@@ -546,7 +546,7 @@ check_independent_fallback_mutable_read(unsigned kind)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS mutable read fallback main");
    nir_validate_shader(rast, "GS mutable read fallback rast");
@@ -614,7 +614,7 @@ check_main_mode_unused_atomic_with_ssbo_read(void)
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
-                         HK_GS_RAY_QUERY_NONE, POLY_GS_SIDE_EFFECTS_MAIN, NULL));
+                         HK_GS_RAY_QUERY_NONE, POLY_GS_SIDE_EFFECTS_MAIN, NULL, false));
    CHECK(count && rast);
    nir_validate_shader(b.shader, "GS M5 atomic + SSBO read main");
    nir_validate_shader(count, "GS M5 atomic + SSBO read count");
@@ -679,7 +679,7 @@ check_main_side_effects_fence_strip(void)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(rast);
    nir_validate_shader(b.shader, "GS fence strip main");
    nir_validate_shader(rast, "GS fence strip rast");
@@ -733,7 +733,7 @@ check_independent_fallback_subgroup(void)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS subgroup fallback main");
    nir_validate_shader(rast, "GS subgroup fallback rast");
@@ -793,7 +793,7 @@ check_independent_fallback_barrier(void)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(rast);
    nir_validate_shader(b.shader, "GS barrier fallback main");
    nir_validate_shader(rast, "GS barrier fallback rast");
@@ -848,7 +848,7 @@ check_independent_fallback_quad_ballot(void)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS quad_ballot_agx fallback main");
    nir_validate_shader(rast, "GS quad_ballot_agx fallback rast");
@@ -930,7 +930,7 @@ check_independent_fallback_unroll_mismatch(void)
    struct poly_gs_info info;
    CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, NULL,
                          HK_GS_RAY_QUERY_NONE,
-                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL));
+                         POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT, NULL, false));
    CHECK(!count && rast);
    nir_validate_shader(b.shader, "GS unroll mismatch main");
    nir_validate_shader(rast, "GS unroll mismatch rast");

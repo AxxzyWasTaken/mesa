@@ -121,10 +121,18 @@ static unsigned checks;
        "1111 00000 0000 000000 0 0")                                            \
    ROW(agx_chip_hal300_path(c), "0000 00000 0000 001111 1 0")                   \
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
-   ROW(agx_chip_native_or_m5(c), "0000 01110 0100 101111 0 0")                  \
-   ROW(agx_chip_native_or_g18g(c), "0000 01110 0100 100000 1 0")                \
+   ROW(agx_chip_agx3bc_path(c), "0000 01110 0100 101111 0 0")                   \
+   ROW(agx_chip_cdm_caches_pending(c), "0000 00000 0000 010000 0 0")            \
+   ROW(agx_chip_uses_attachment_hints(c), "0000 01110 0100 100000 1 0")         \
+   ROW(agx_chip_uses_indexed_sampler_path(c), "0000 01110 0100 100000 1 0")     \
    ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \
-   ROW(agx_chip_g17p_or_m5(c), "0000 00000 0000 101111 0 0")                    \
+   ROW(agx_chip_always_sparse_map(c), "0000 00000 0000 101111 0 0")             \
+   ROW(agx_chip_sparse_unmapped_alias_measured(c), "0000 01110 0100 101111 0 0") \
+   ROW(agx_chip_sparse_strict_driconf_fallback(c), "1111 01110 0000 100000 0 0") \
+   ROW(agx_chip_has_va_tagged_caches(c), "0000 00000 0100 101111 0 0")          \
+   ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 00000 0100 000000 0 0")     \
+   ROW(agx_chip_view_bounds_robust_images(c), "0000 00000 0000 100000 0 0")     \
+   ROW(agx_chip_relocatable_uvs(c), "0000 00000 0000 100000 0 0")               \
    /* Capabilities and quirks. */                                              \
    ROW(agx_chip_has_native_render_context(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_native_indirect_compute(c), "0000 01110 0100 100000 0 0")       \
@@ -147,23 +155,23 @@ static unsigned checks;
    ROW(agx_chip_native_imageblock(c), "0000 01110 0100 100000 0 0")             \
    ROW(agx_chip_uncovered_tile_ms_defect(c), "0000 01110 0100 100000 0 0")      \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 2),                 \
-       "0000 01010 0000 100000 0 0")                                            \
+       "0000 00000 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8132, 2),                 \
-       "0000 01010 0000 100000 0 0")                                            \
+       "0000 00000 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8132, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 2),                 \
-       "0000 01010 0000 100000 0 0")                                            \
+       "0000 00000 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6040, 2),                 \
-       "0000 01010 0000 000000 0 0")                                            \
+       "0000 00000 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6040, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 2),                 \
-       "0000 01010 0000 000000 0 0")                                            \
+       "0000 00000 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01110 0100 101111 1 0") \
@@ -191,7 +199,7 @@ static unsigned checks;
    ROW(agx_chip_vdm_usc_inval_elide(c), "0000 01110 0100 101110 0 0")           \
    ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 0 0")             \
    ROW(agx_chip_has_fragment_shader_barycentric(c),                             \
-       "0110 01110 0100 101111 1 0")                                            \
+       "1111 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 0 0")                \
    ROW(agx_chip_max_vgt_output_components(c) == 128,                            \
        "0000 01110 0100 101111 1 0")                                            \
@@ -441,14 +449,22 @@ test_chip_sets(void)
       CHECK(agx_chip_hal300_path(c) == (m5 || c == AGX_CHIP_G18G));
       CHECK(agx_chip_uses_shade_model_5(c) == m5);
       CHECK(agx_chip_agx3_path(c) == (native || m5 || c == AGX_CHIP_G18G));
-      CHECK(agx_chip_native_or_m5(c) == (native || m5));
-      CHECK(agx_chip_native_or_g18g(c) == (native || c == AGX_CHIP_G18G));
+      CHECK(agx_chip_agx3bc_path(c) == (native || m5));
+      CHECK(agx_chip_uses_attachment_hints(c) == (native || c == AGX_CHIP_G18G));
+      CHECK(agx_chip_uses_indexed_sampler_path(c) == (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_direct_compute_uniform_dma(c) ==
             (native || c == AGX_CHIP_G18G));
-      CHECK(agx_chip_g17p_or_m5(c) == (c == AGX_CHIP_G17P || m5));
+      CHECK(agx_chip_always_sparse_map(c) == (c == AGX_CHIP_G17P || m5));
+      CHECK(agx_chip_has_va_tagged_caches(c) ==
+            (c == AGX_CHIP_G17P || c == AGX_CHIP_G16G || m5));
+      CHECK(agx_chip_cdm_memory_scope_wide_vis(c) == (c == AGX_CHIP_G16G));
+      CHECK(agx_chip_view_bounds_robust_images(c) == (c == AGX_CHIP_G17P));
+      CHECK(agx_chip_relocatable_uvs(c) == (c == AGX_CHIP_G17P));
       CHECK(agx_chip_sparse_unmapped_alias_measured(c) ==
-            (c == AGX_CHIP_G17P || m5 || c == AGX_CHIP_G16G ||
-             c == AGX_CHIP_G15S));
+            (native || m5));
+      CHECK(agx_chip_sparse_strict_driconf_fallback(c) ==
+            (agx_chip_is_agx2(c) || c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+             c == AGX_CHIP_G15C || c == AGX_CHIP_G17P));
       CHECK(m5 == (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
                    c == AGX_CHIP_G17C || c == AGX_CHIP_G17D));
    }
@@ -755,6 +771,42 @@ main(void)
    test_invalid_identity();
    test_classification_invariants();
    test_compatible();
+
+   for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_EQ(agx_chip_supports_submit_batching(c), c != AGX_CHIP_G13X);
+      CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
+      CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
+      CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
+      CHECK_EQ(agx_chip_hal300_witness_profile_only(c), c == AGX_CHIP_G17G);
+      CHECK_EQ(agx_chip_qualified_agx2(c),
+               c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G);
+      CHECK_EQ(agx_chip_has_variable_sample_locations(c),
+               agx_chip_is_admitted(c) && c != AGX_CHIP_G18G);
+      CHECK_EQ(agx_chip_is_agx3d(c), c == AGX_CHIP_G18G);
+      CHECK_EQ(agx_chip_zls_full_render_bounds(c), c == AGX_CHIP_G18G);
+      CHECK_EQ(agx_chip_has_fragment_shader_barycentric(c),
+               agx_chip_agx3_path(c) || agx_chip_is_agx2(c));
+      CHECK_EQ(agx_chip_cooperative_matrix_supported(c),
+               (agx_chip_isa_encoding(c) == AGX_ISA_ENCODING_AGX2 &&
+                c != AGX_CHIP_G15P) ||
+                  agx_chip_isa_encoding(c) == AGX_ISA_ENCODING_AGX3B ||
+                  agx_chip_g17_m5(c) || c == AGX_CHIP_G18G);
+   }
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15G, 0, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15S, 0, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15C, 0, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G16G, 0, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P,
+                                                   AGX_CHIP_ID_M4_PRO, 2));
+   CHECK(!agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P,
+                                                   AGX_CHIP_ID_M4_MAX, 2));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P, 0, 2));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G17P,
+                                                  AGX_CHIP_ID_A18_PRO, 2));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15G, 0, 4));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15S, 0, 4));
+   CHECK(agx_chip_uncovered_tile_ms_reload_defect(AGX_CHIP_G15C, 0, 4));
 
    if (failures) {
       fprintf(stderr, "agx_chip: %u of %u checks failed\n", failures, checks);

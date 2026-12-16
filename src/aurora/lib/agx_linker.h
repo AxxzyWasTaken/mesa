@@ -213,6 +213,11 @@ struct agx_vs_prolog_key {
    /* Adjacency primitive to emulate */
    enum mesa_prim adjacency;
 
+   /* With a triangle strip with adjacency, whether the first vertex provokes:
+    * the order of odd triangles follows it (poly_map_adj_vertex()).
+    */
+   bool flatshade_first;
+
    /* Robustness settings for the vertex fetch */
    struct agx_robustness robustness;
 };
@@ -578,6 +583,13 @@ agx_fs_epilog_tilebuffer_layout(const struct agx_fs_epilog_key *key)
  * not API state. Keep Gallium and Honeykrisp on the same epilog contract. */
 void agx_fs_epilog_apply_device_policy(enum agx_chip chip,
                                        struct agx_fs_epilog_key *key);
+
+/* Device-aware variant: uses agx_dev_native_graphics_preamble() so G15 parts
+ * running 27.2-era constant-program firmware follow the same blend policy as
+ * G16G and G17P. */
+struct agx_device;
+void agx_fs_epilog_apply_device_policy_dev(const struct agx_device *dev,
+                                           struct agx_fs_epilog_key *key);
 
 /* Depth/stencil exports run tests in the epilog just like alpha-to-coverage
  * can discard there. Forced-early main shaders have already run those tests. */

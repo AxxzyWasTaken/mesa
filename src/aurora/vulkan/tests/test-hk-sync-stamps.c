@@ -370,7 +370,7 @@ static const enum agx_chip chips[] = {
 static bool
 cdm_stamp_queue_ordered(enum agx_chip chip, bool exact)
 {
-   return agx_chip_native_or_m5(chip) && exact;
+   return agx_chip_agx3bc_path(chip) && exact;
 }
 
 /* A timestamp-only command is no producer for application work: a barrier,

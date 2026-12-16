@@ -18,7 +18,7 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_state_update_core.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"

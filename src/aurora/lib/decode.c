@@ -22,7 +22,7 @@
 #include "agx3_cdm_decode_core.h"
 #include "agx3_cdm_direct_launch_semantic_core.h"
 #include "agx_ioto_core.h"
-#include "agx_m5_va.h"
+#include "agx3c_va.h"
 #include "agx_ppp_decode_core.h"
 #include "agx_va_runtime_hole.h"
 #include "agx_vdm_decode_core.h"
@@ -611,7 +611,7 @@ agxdecode_ioto(UNUSED struct agxdecode_ctx *ctx, const uint8_t *map,
                decoder_params *params, UNUSED void *data)
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
-   if (chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(chip)) {
       const char *display = NULL;
       int length = agx3d_instr_length(map, available, &display);
       if (length <= 0) {
@@ -976,7 +976,7 @@ agxdecode_ppp_agx3(struct agxdecode_ctx *ctx, enum agx_chip chip, uint64_t va,
 static uint64_t
 agxdecode_ppp_fetch_address(enum agx_chip chip, uint64_t wire_pointer)
 {
-   if (chip == AGX_CHIP_G18G && wire_pointer < (UINT64_C(1) << 39))
+   if (agx_chip_is_agx3d(chip) && wire_pointer < (UINT64_C(1) << 39))
       return AGX_M5_DRIVER_BASE + wire_pointer;
 
    if (agx_chip_native_agx3(chip) &&
@@ -1375,7 +1375,7 @@ agxdecode_drm_cmd_render(struct agxdecode_ctx *ctx,
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
    decode_cmd graphics_program_decoder =
-      agx_chip_native_or_g18g(chip) ? agxdecode_ioto
+      agx_chip_uses_indexed_sampler_path(chip) ? agxdecode_ioto
                                                           : agxdecode_usc;
 
    DUMP_FIELD(c, "%x", flags);

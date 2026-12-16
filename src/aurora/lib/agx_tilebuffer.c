@@ -1486,7 +1486,7 @@ agx_g17p_rt0_tile_layout_supported(const struct agx_tilebuffer_layout *tib)
  * program for a 2D-ARRAY attachment, differing only in that it also publishes
  * the layer wire, and its per-target selector is still the only
  * format-dependent byte. Those texts are now recorded for two through eight
- * targets in agx3_g17p_array_eot.h, which is the full range this function
+ * targets in agx3b_array_eot.h, which is the full range this function
  * admits. */
 static enum agx_g17p_mrt_layout
 agx_g17p_classify_mixed_mrt(const struct agx_tilebuffer_layout *tib,

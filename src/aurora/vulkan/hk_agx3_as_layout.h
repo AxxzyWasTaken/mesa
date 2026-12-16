@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "hk_agx3_as_format.h"
-#include "libagx/m5_as_metadata.h"
+#include "libagx/agx3c_as_metadata.h"
 
 /* Encoding scratch aliases the common builder's finished sort workspace.
  * All offsets are relative to the first byte after vk_ir_header. */

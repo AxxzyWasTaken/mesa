@@ -138,7 +138,7 @@ hk_chip_clears_spilled_attachments_by_draw(enum agx_chip chip)
 static inline bool
 hk_chip_event_wait_polls(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P;
+   return agx_chip_event_wait_polls(chip);
 }
 
 /* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
@@ -148,7 +148,7 @@ hk_chip_event_wait_polls(enum agx_chip chip)
 static inline bool
 hk_gen1_mesh_exposed(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P ||
+   return agx_chip_gen1_implicit_rt_mesh(dev->chip) ||
           (agx_chip_native_agx3(dev->chip) &&
            (dev->params.features & DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT));
 }
@@ -217,7 +217,7 @@ hk_gen1_as_only_enabled(const struct agx_device *dev)
 static inline bool
 hk_gen1_rt_chip(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G17P ||
+   return agx_chip_gen1_implicit_rt_mesh(dev->chip) ||
           hk_g17p_rt_enabled(dev) || hk_gen1_as_only_enabled(dev);
 }
 
@@ -261,7 +261,7 @@ hk_rt_features_enabled(const struct vk_features *f)
 static inline bool
 hk_dev_has_sample_locations(const struct agx_device *dev)
 {
-   return dev->chip != AGX_CHIP_G18G ||
+   return !agx_chip_is_agx3d(dev->chip) ||
           (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0;
 }
 
@@ -269,7 +269,7 @@ static inline bool
 hk_dev_has_variable_sample_locations(const struct agx_device *dev)
 {
    return agx_chip_has_variable_sample_locations(dev->chip) ||
-          (dev->chip == AGX_CHIP_G18G &&
+          (agx_chip_is_agx3d(dev->chip) &&
            (dev->params.features & DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS) != 0);
 }
 
@@ -281,7 +281,7 @@ hk_dev_has_variable_sample_locations(const struct agx_device *dev)
 static inline bool
 hk_dev_has_g18_layered_msaa_48b(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G18G &&
+   return agx_chip_is_agx3d(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B) != 0;
 }
 
@@ -292,6 +292,6 @@ hk_dev_has_g18_layered_msaa_48b(const struct agx_device *dev)
 static inline bool
 hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G18G &&
+   return agx_chip_is_agx3d(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
 }

@@ -424,9 +424,8 @@ compile_g18g_cmat2(nir_shader *nir, const char *name,
                    enum agx3_mnemonic check_mn, unsigned min_mn_count)
 {
    unsigned wg_sg_m = 1, wg_sg_n = 1;
-   NIR_PASS(_, nir, agx_nir_lower_cmat_workgroup, &wg_sg_m, &wg_sg_n);
    bool split = false, pairing = true;
-   NIR_PASS(split, nir, agx_nir_lower_cmat_flexible, &pairing, false);
+   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing, false);
    if (pairing) {
       fprintf(stderr, "%s: tiled16 flexible lowering must not enable pairing\n",
               name);
@@ -579,42 +578,43 @@ run_cmat2_per_elem_and_row_reduce(void)
 }
 
 static bool
-run_cmat2_workgroup_muladd(void)
+run_cmat2_workgroup_muladd(unsigned threads, unsigned n, unsigned k,
+                           enum glsl_base_type a, enum glsl_base_type b_type,
+                           const char *name)
 {
-   const char *name = "cmat2 32x32x32 workgroup f16 x f16 + f32";
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
    b.shader->info.cs.has_cooperative_matrix = true;
-   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[0] = threads;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
    nir_deref_instr *da = nir_build_deref_var(
       &b, nir_local_variable_create(
-             b.impl, cmat_type(32, 32, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP,
+             b.impl, cmat_type(32, k, a, SCOPE_WORKGROUP,
                                GLSL_CMAT_USE_A),
              "a"));
    nir_deref_instr *db = nir_build_deref_var(
       &b, nir_local_variable_create(
-             b.impl, cmat_type(32, 32, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP,
+             b.impl, cmat_type(k, n, b_type, SCOPE_WORKGROUP,
                                GLSL_CMAT_USE_B),
              "b"));
    nir_deref_instr *dc = nir_build_deref_var(
       &b, nir_local_variable_create(
-             b.impl, cmat_type(32, 32, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP,
+             b.impl, cmat_type(32, n, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP,
                                GLSL_CMAT_USE_ACCUMULATOR),
              "c"));
    nir_deref_instr *dd = nir_build_deref_var(
       &b, nir_local_variable_create(
-             b.impl, cmat_type(32, 32, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP,
+             b.impl, cmat_type(32, n, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP,
                                GLSL_CMAT_USE_ACCUMULATOR),
              "d"));
 
    nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
-   nir_def *stride = nir_imm_int(&b, 32);
-   nir_cmat_load(&b, &da->def, &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT16)->def,
-                 stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-   nir_cmat_load(&b, &db->def, &global_ptr(&b, addr, 4096, GLSL_TYPE_FLOAT16)->def,
+   nir_def *stride = nir_imm_int(&b, n);
+   nir_cmat_load(&b, &da->def, &global_ptr(&b, addr, 0, a)->def,
+                 nir_imm_int(&b, k), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &db->def, &global_ptr(&b, addr, 4096, b_type)->def,
                  stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
    nir_cmat_load(&b, &dc->def, &global_ptr(&b, addr, 8192, GLSL_TYPE_FLOAT)->def,
                  stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
@@ -623,9 +623,9 @@ run_cmat2_workgroup_muladd(void)
                   &dd->def, stride,
                   .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
 
-   /* 32x32x32 split across 2x2 subgroups -> each subgroup computes 16x16x32
-    * = 2 K-steps of 16x16x16 = 16 f32matmad8x8 instructions. */
-   bool ok = compile_g18g_cmat2(b.shader, name, AGX3_MN_f32matmad8x8, 16);
+   /* Each subgroup computes its share of the product in 8x8x8 tiles. */
+   unsigned count = (32 / 8) * (n / 8) * (k / 8) / (threads / 32);
+   bool ok = compile_g18g_cmat2(b.shader, name, AGX3_MN_f32matmad8x8, count);
    ralloc_free(b.shader);
    return ok;
 }
@@ -686,6 +686,163 @@ run_length_loop(void)
    printf("%s length loop (%u loops, %u extracts)\n", ok ? "PASS" : "FAIL", loops,
           extracts);
    ralloc_free(b.shader);
+   return ok;
+}
+
+/* Verify the actual shared allocation, including a full application payload,
+ * and that each exchange has two workgroup barriers per strip.
+ */
+static bool
+check_exchange(unsigned wg, unsigned rows, unsigned cols,
+               enum glsl_base_type input, enum glsl_base_type output,
+               enum glsl_cmat_use use, bool transpose, unsigned expected_bytes,
+               unsigned expected_strips)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "workgroup exchange");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = wg;
+   const struct glsl_type *payload = glsl_array_type(glsl_uint_type(), 6144, 4);
+   if (wg == 256) {
+      struct glsl_struct_field field = {.type = payload, .name = "data", .offset = 0};
+      payload = glsl_interface_type(&field, 1, GLSL_INTERFACE_PACKING_STD430,
+                                    false, "block");
+      b.shader->info.shared_memory_explicit_layout = true;
+   }
+   nir_variable_create(b.shader, nir_var_mem_shared, payload, "payload");
+   const struct glsl_type *src_t = cmat_type(
+      rows, cols, input, SCOPE_WORKGROUP, GLSL_CMAT_USE_ACCUMULATOR);
+   const struct glsl_type *dst_t = cmat_type(
+      transpose ? cols : rows, transpose ? rows : cols,
+      output, SCOPE_WORKGROUP, use);
+   nir_deref_instr *src = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, src_t, "src"));
+   nir_deref_instr *dst = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, dst_t, "dst"));
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_cmat_load(&b, &src->def, &global_ptr(&b, addr, 0, input)->def,
+                 nir_imm_int(&b, cols), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   if (transpose)
+      nir_cmat_transpose(&b, &dst->def, &src->def);
+   else
+      nir_cmat_convert(&b, &dst->def, &src->def);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 262144, output)->def,
+                  &dst->def, nir_imm_int(&b, transpose ? rows : cols),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   unsigned m, n;
+   bool pairing;
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   nir_validate_shader(b.shader, "after splitting workgroup exchange");
+   nir_lower_vars_to_explicit_types(b.shader, nir_var_mem_shared,
+                                    glsl_get_natural_size_align_bytes);
+   unsigned bytes = b.shader->info.shared_size, barriers = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_barrier) {
+            ok &= nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP;
+            barriers++;
+         }
+      }
+   }
+   ok &= m * n == wg / 32 && bytes == 24576 + expected_bytes &&
+         barriers == 2 * expected_strips;
+   if (!ok)
+      fprintf(stderr, "%u threads %ux%u use=%u transpose=%d grid=%ux%u "
+              "scratch=%u total=%u barriers=%u\n",
+              wg, rows, cols, use, transpose, m, n, bytes - 24576, bytes, barriers);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* A 16-row A matrix forces a 2x16 grid at 1024 threads, where a row
+ * reduction of a 256x128 FP32 accumulator needs 16 KiB even in its compact
+ * layout. Reductions are not done in strips, so that shader must be refused
+ * rather than given a truncated scratch. At 256 threads it fits exactly.
+ */
+static bool
+check_reduce_scratch(unsigned wg, unsigned expected_bytes, bool expect_lowered)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "workgroup row reduction");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = wg;
+   nir_function *combine = make_add_combine_fn(b.shader, GLSL_TYPE_FLOAT);
+   const struct glsl_type *acc_t = cmat_type(
+      256, 128, GLSL_TYPE_FLOAT, SCOPE_WORKGROUP, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *a = nir_build_deref_var(
+      &b, nir_local_variable_create(
+             b.impl, cmat_type(16, 16, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP,
+                               GLSL_CMAT_USE_A), "a"));
+   nir_deref_instr *src = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, acc_t, "src"));
+   nir_deref_instr *dst = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, acc_t, "dst"));
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_cmat_load(&b, &a->def, &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT16)->def,
+                 nir_imm_int(&b, 16), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &src->def, &global_ptr(&b, addr, 4096, GLSL_TYPE_FLOAT)->def,
+                 nir_imm_int(&b, 128), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_call_instr *red =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_reduce, combine, NULL);
+   red->params[0] = nir_src_for_ssa(&dst->def);
+   red->params[1] = nir_src_for_ssa(&src->def);
+   red->const_index[0] = NIR_CMAT_REDUCE_ROW;
+   nir_builder_instr_insert(&b, &red->instr);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 262144, GLSL_TYPE_FLOAT)->def,
+                  &dst->def, nir_imm_int(&b, 128),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 524288, GLSL_TYPE_FLOAT16)->def,
+                  &a->def, nir_imm_int(&b, 16),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   unsigned m, n;
+   bool pairing;
+   agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   nir_validate_shader(b.shader, "after lowering workgroup row reduction");
+   nir_lower_vars_to_explicit_types(b.shader, nir_var_mem_shared,
+                                    glsl_get_natural_size_align_bytes);
+   bool workgroup_left = false;
+   nir_foreach_function_temp_variable(var, b.impl) {
+      const struct glsl_type *type = glsl_without_array(var->type);
+      if (glsl_type_is_cmat(type) &&
+          glsl_get_cmat_description(type)->scope == SCOPE_WORKGROUP)
+         workgroup_left = true;
+   }
+   unsigned bytes = b.shader->info.shared_size;
+   bool ok = bytes == expected_bytes && workgroup_left == !expect_lowered;
+   if (!ok)
+      fprintf(stderr, "row reduction at %u threads: grid=%ux%u scratch=%u "
+              "workgroup matrices left=%d\n", wg, m, n, bytes, workgroup_left);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static bool
+check_workgroup_scratch(void)
+{
+   bool ok = true;
+   for (unsigned wg = 128; wg <= 256; wg *= 2) {
+      ok &= check_exchange(wg, 32, 32, GLSL_TYPE_FLOAT, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true, 2048, 1);
+      ok &= check_exchange(wg, 64, 64, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, false, 8192, 1);
+      ok &= check_exchange(wg, 96, 96, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true, 8192, 3);
+      ok &= check_exchange(wg, 96, 64, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, false, 8192, 2);
+      ok &= check_exchange(wg, 128, 64, GLSL_TYPE_FLOAT, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true, 8192, 2);
+      ok &= check_exchange(wg, 256, 256, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, true, 8192, 16);
+   }
+   /* Above the advertised limit every subgroup holds one native tile, so
+    * flexible lowering has nothing to split. The exchange must still be
+    * cut into strips that fit the bounded scratch.
+    */
+   ok &= check_exchange(512, 64, 64, GLSL_TYPE_FLOAT, GLSL_TYPE_FLOAT,
+                        GLSL_CMAT_USE_B, true, 8192, 2);
+   ok &= check_exchange(1024, 128, 64, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16,
+                        GLSL_CMAT_USE_B, true, 8192, 2);
+   ok &= check_reduce_scratch(256, 8192, true);
+   ok &= check_reduce_scratch(1024, 0, false);
    return ok;
 }
 
@@ -830,6 +987,42 @@ check_rectangular_reduction(unsigned rows, unsigned cols, nir_cmat_reduce flags,
    return ok;
 }
 
+static bool
+check_workgroup_grid(unsigned threads, enum glsl_cmat_use use,
+                     unsigned want_m, unsigned want_n)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "workgroup tile distribution");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   const struct glsl_type *type =
+      cmat_type(256, 64, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP, use);
+   nir_variable *v = nir_local_variable_create(b.impl, type, "matrix");
+   /* As in space-to-depth, an unused 32x32 declaration would limit B
+    * to two subgroup columns with 16x16 tiles.
+    */
+   nir_variable_create(b.shader, nir_var_shader_temp,
+                       cmat_type(32, 32, GLSL_TYPE_FLOAT16, SCOPE_WORKGROUP, use),
+                       "unused");
+   unsigned m = 0, n = 0;
+   bool pairing;
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   /* Flexible splitting creates separate tile variables. The original
+    * variable still records the subgroup dimensions before dead-code cleanup.
+    */
+   const struct glsl_cmat_description *d = glsl_get_cmat_description(v->type);
+   ok &= m == want_m && n == want_n && d->scope == SCOPE_SUBGROUP &&
+         d->rows == (use == GLSL_CMAT_USE_B ? 256 : 256 / want_m) &&
+         d->cols == (use == GLSL_CMAT_USE_A ? 64 : 64 / want_n);
+   if (!ok)
+      fprintf(stderr, "use %u, %u threads: got %ux%u grid and %ux%u tile\n",
+              use, threads, m, n, d->rows, d->cols);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -850,7 +1043,21 @@ main(void)
    pass &= run_cmat2_reduce_2x2(16, 8, "cmat2 16x16->8x8 reduce_2x2");
    pass &= run_cmat2_reduce_2x2(32, 16, "cmat2 32x32->16x16 reduce_2x2");
    pass &= run_cmat2_per_elem_and_row_reduce();
-   pass &= run_cmat2_workgroup_muladd();
+   pass &= run_cmat2_workgroup_muladd(128, 32, 32, GLSL_TYPE_FLOAT16,
+                                      GLSL_TYPE_FLOAT16, "cmat2 workgroup f16");
+   /* The minimum workgroup products require 8x8 pieces even for mixed inputs. */
+   for (unsigned wg = 128; wg <= 256; wg *= 2) {
+      unsigned n = wg == 128 ? 16 : 32;
+      pass &= run_cmat2_workgroup_muladd(wg, n, 16, GLSL_TYPE_FLOAT16,
+                                         GLSL_TYPE_BFLOAT16, "cmat2 f16 x bf16");
+      pass &= run_cmat2_workgroup_muladd(wg, n, 16, GLSL_TYPE_BFLOAT16,
+                                         GLSL_TYPE_FLOAT16, "cmat2 bf16 x f16");
+      pass &= run_cmat2_workgroup_muladd(wg, n, 16, GLSL_TYPE_FLOAT_E4M3FN,
+                                         GLSL_TYPE_FLOAT_E5M2, "cmat2 e4m3 x e5m2");
+      pass &= run_cmat2_workgroup_muladd(wg, n, 16, GLSL_TYPE_FLOAT_E5M2,
+                                         GLSL_TYPE_FLOAT_E4M3FN, "cmat2 e5m2 x e4m3");
+   }
+   pass &= check_workgroup_scratch();
    const nir_cmat_reduce all = NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN;
    for (unsigned t = 0; t < 2; ++t) {
       for (unsigned resize = 0; resize < 2; ++resize) {
@@ -860,6 +1067,12 @@ main(void)
       pass &= check_rectangular_reduction(16, 48, NIR_CMAT_REDUCE_ROW, false, t);
       pass &= check_rectangular_reduction(48, 16, NIR_CMAT_REDUCE_COLUMN, false, t);
    }
+   pass &= check_workgroup_grid(128, GLSL_CMAT_USE_A, 4, 1);
+   pass &= check_workgroup_grid(256, GLSL_CMAT_USE_A, 8, 1);
+   pass &= check_workgroup_grid(128, GLSL_CMAT_USE_B, 1, 4);
+   pass &= check_workgroup_grid(256, GLSL_CMAT_USE_B, 2, 4);
+   pass &= check_workgroup_grid(128, GLSL_CMAT_USE_ACCUMULATOR, 2, 2);
+   pass &= check_workgroup_grid(256, GLSL_CMAT_USE_ACCUMULATOR, 4, 2);
    pass &= run_length_loop();
    glsl_type_singleton_decref();
    return pass ? 0 : 1;

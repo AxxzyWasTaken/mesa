@@ -8,7 +8,7 @@
  * (hk_as_native_va()): the reference itself is the structure's buffer
  * address, which may be 256-byte aligned. The IR keeps the reference for
  * serialization, and the encoder resolves it to the image. */
-#include "../../libagx/m5_as_metadata.h"
+#include "../../libagx/agx3c_as_metadata.h"
 #define VK_BVH_AS_ADDRESS(reference) LIBAGX_M5_AS_IMAGE_ADDRESS(reference)
 #endif
 uvec3 batch_global_id;

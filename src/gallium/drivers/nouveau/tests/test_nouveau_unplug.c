@@ -4,6 +4,7 @@
  */
 
 #include <errno.h>
+#include <inttypes.h>
 
 #define CHECK(cond)                                                          \
    do {                                                                      \
@@ -26,6 +27,7 @@
 #include "nvif/cl0080.h"
 #include "nvif/ioctl.h"
 #include "util/anon_file.h"
+#include "util/os_misc.h"
 #include "nouveau_context.h"
 #include "nouveau_fence.h"
 #include "nouveau_screen.h"
@@ -44,6 +46,8 @@ static int g_cpu_prep_calls = 0;
 static uint32_t g_next_handle = 1;
 static uint64_t g_next_map_offset = 0;
 static int g_drm_fd = -1;
+/* Size of the anonymous file behind g_drm_fd; BO maps must fit in it. */
+static uint64_t g_drm_file_size = 0;
 
 drmVersionPtr
 drmGetVersion(int fd)
@@ -125,10 +129,25 @@ drmCommandWriteRead(int fd, unsigned long drmCommandIndex,
    }
    case DRM_NOUVEAU_GEM_NEW: {
       struct drm_nouveau_gem_new *req = data;
+      /* The kernel hands out map offsets in whole pages, and mmap()
+       * refuses an offset that is not a multiple of the page size, which
+       * is 16 KiB on some arm64 kernels. */
+      uint64_t page = 4096;
+      os_get_page_size(&page);
+      uint64_t span = (req->info.size + page - 1) & ~(page - 1);
+      /* A map past the end of the backing file would SIGBUS on first
+       * touch; fail the allocation instead so the fixture's CHECK names
+       * it. */
+      if (g_next_map_offset + span > g_drm_file_size) {
+         fprintf(stderr, "mock GEM_NEW: %" PRIu64 " bytes at %" PRIu64
+                 " do not fit the %" PRIu64 "-byte mock file\n",
+                 span, g_next_map_offset, g_drm_file_size);
+         return -ENOSPC;
+      }
       req->info.handle = g_next_handle++;
       req->info.offset = g_next_map_offset;
       req->info.map_handle = g_next_map_offset;
-      g_next_map_offset += (req->info.size + 0xfffULL) & ~0xfffULL;
+      g_next_map_offset += span;
       return 0;
    }
    case DRM_NOUVEAU_GEM_PUSHBUF: {
@@ -253,7 +272,8 @@ fixture_init(struct test_fixture *f)
    g_acked_seq = 0;
    g_ack_after_reads = 0;
 
-   g_drm_fd = os_create_anonymous_file(4 * 1024 * 1024, "nouveau-unplug-test");
+   g_drm_file_size = 4 * 1024 * 1024;
+   g_drm_fd = os_create_anonymous_file(g_drm_file_size, "nouveau-unplug-test");
    CHECK(g_drm_fd >= 0);
 
    CHECK(nouveau_drm_new(g_drm_fd, &f->drm) == 0);
@@ -600,7 +620,8 @@ nvc0_fixture_init(struct nvc0_test_fixture *f, uint32_t compute_oclass)
    g_acked_seq = 0;
    g_ack_after_reads = 0;
 
-   g_drm_fd = os_create_anonymous_file(8 * 1024 * 1024, "nouveau-nvc0-test");
+   g_drm_file_size = 8 * 1024 * 1024;
+   g_drm_fd = os_create_anonymous_file(g_drm_file_size, "nouveau-nvc0-test");
    CHECK(g_drm_fd >= 0);
 
    CHECK(nouveau_drm_new(g_drm_fd, &f->drm) == 0);

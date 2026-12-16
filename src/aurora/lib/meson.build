@@ -10,7 +10,7 @@ libasahi_lib_files = files(
   'agx3_cdm_direct_launch_semantic_core.h',
   'agx3_compute_program_core.c',
   'agx3_compute_program_core.h',
-  'agx3_g17p_grid_helper_core.h',
+  'agx3b_grid_helper_core.h',
   'agx3_code_container_core.c',
   'agx3_code_container_core.h',
   'agx_ioto_core.c',
@@ -25,7 +25,7 @@ libasahi_lib_files = files(
   'agx_ioto_program_core.h',
   'agx_ioto_state_core.c',
   'agx_ioto_state_core.h',
-  'agx_g17p_draw_state_upload.h',
+  'agx3b_draw_state_upload.h',
   'agx_rt_result.h',
   'agx_scs_layout.c',
   'agx_scs_layout.h',
@@ -313,10 +313,10 @@ if with_tests
     suite : ['asahi'],
   )
   test(
-    'asahi-g18g-graphics-template',
+    'asahi-agx3d-graphics-template',
     executable(
-      'asahi-g18g-graphics-template',
-      files('tests/test-g18g-graphics-template.c'),
+      'asahi-agx3d-graphics-template',
+      files('tests/test-agx3d-graphics-template.c'),
       include_directories : [inc_asahi, inc_include, inc_src],
       dependencies : [idep_agx_pack, idep_mesautil, idep_nir],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
@@ -326,10 +326,10 @@ if with_tests
     suite : ['asahi'],
   )
   test(
-    'asahi-g18g-template-policy',
+    'asahi-agx3d-template-policy',
     executable(
-      'asahi-g18g-template-policy',
-      files('tests/test-g18g-template-policy.c'),
+      'asahi-agx3d-template-policy',
+      files('tests/test-agx3d-template-policy.c'),
       include_directories : [inc_include, inc_src],
       c_args : [c_msvc_compat_args],
       gnu_symbol_visibility : 'hidden',
@@ -337,10 +337,10 @@ if with_tests
     suite : ['asahi'],
   )
   test(
-    'asahi-g18g-reencode-cache',
+    'asahi-agx3d-reencode-cache',
     executable(
-      'asahi-g18g-reencode-cache',
-      files('tests/test-g18g-reencode-cache.c'),
+      'asahi-agx3d-reencode-cache',
+      files('tests/test-agx3d-reencode-cache.c'),
       include_directories : [inc_asahi, inc_include, inc_src],
       dependencies : [idep_agx_pack, idep_mesautil, idep_nir],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
@@ -389,10 +389,10 @@ if with_tests
   )
 
   test(
-    'asahi-agx-g17g-tile-format-gate',
+    'asahi-agx3c-tile-format-gate',
     executable(
-      'asahi-agx-g17g-tile-format-gate',
-      files('tests/test-agx-g17g-tile-format-gate.c'),
+      'asahi-agx3c-tile-format-gate',
+      files('tests/test-agx3c-tile-format-gate.c'),
       include_directories : [
         inc_include, inc_src, inc_asahi, libasahi_lib_includes,
         include_directories('../libagx'),
@@ -419,10 +419,10 @@ if with_tests
   )
 
   test(
-    'asahi-g17p-srgb-epilog',
+    'asahi-agx3b-srgb-epilog',
     executable(
-      'asahi-g17p-srgb-epilog',
-      files('tests/test-agx-g17p-srgb-epilog.c'),
+      'asahi-agx3b-srgb-epilog',
+      files('tests/test-agx3b-srgb-epilog.c'),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
@@ -443,10 +443,10 @@ if with_tests
   )
 
   test(
-    'asahi-g17p-mrt-epilog',
+    'asahi-agx3b-mrt-epilog',
     executable(
-      'asahi-g17p-mrt-epilog',
-      files('tests/test-agx-g17p-mrt-epilog.c'),
+      'asahi-agx3b-mrt-epilog',
+      files('tests/test-agx3b-mrt-epilog.c'),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
@@ -467,10 +467,10 @@ if with_tests
   )
 
   test(
-    'asahi-g17p-mrt-quad',
+    'asahi-agx3b-mrt-quad',
     executable(
-      'asahi-g17p-mrt-quad',
-      files('tests/test-agx-g17p-mrt-quad.c'),
+      'asahi-agx3b-mrt-quad',
+      files('tests/test-agx3b-mrt-quad.c'),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
@@ -479,10 +479,10 @@ if with_tests
   )
 
   test(
-    'asahi-g17p-mrt-mixed',
+    'asahi-agx3b-mrt-mixed',
     executable(
-      'asahi-g17p-mrt-mixed',
-      files('tests/test-agx-g17p-mrt-mixed.c'),
+      'asahi-agx3b-mrt-mixed',
+      files('tests/test-agx3b-mrt-mixed.c'),
       include_directories : [
         inc_include, inc_src, inc_asahi, libasahi_lib_includes,
         include_directories('../libagx'),
@@ -512,10 +512,10 @@ if with_tests
   )
 
   test(
-    'asahi-agx-m5-va',
+    'asahi-agx3c-va',
     executable(
-      'asahi-agx-m5-va',
-      files('tests/test-agx-m5-va.c'),
+      'asahi-agx3c-va',
+      files('tests/test-agx3c-va.c'),
       include_directories : [inc_include, inc_src, inc_asahi],
       c_args : ['-UNDEBUG'],
     ),
@@ -607,9 +607,9 @@ if with_tests
   )
 
   test(
-    'asahi-g18g-capture-vectors',
+    'asahi-agx3d-capture-vectors',
     executable(
-      'asahi-g18g-capture-vectors',
+      'asahi-agx3d-capture-vectors',
       files(
         'agx3_cdm_decode_core.c',
         'agx_pbe_agx3_core.c',
@@ -628,7 +628,7 @@ if with_tests
         'agx_vdm_stream_link_core.c',
         'agx_vdm_stream_terminate_core.c',
         'agx_vdm_tessellate_core.c',
-        'tests/test-g18g-capture-vectors.c',
+        'tests/test-agx3d-capture-vectors.c',
       ),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_agx_pack, idep_mesautil],
@@ -637,9 +637,9 @@ if with_tests
   )
 
   test(
-    'asahi-ppp-hal300-g18g',
+    'asahi-ppp-hal300-agx3d',
     executable(
-      'asahi-ppp-hal300-g18g',
+      'asahi-ppp-hal300-agx3d',
       files(
         'agx3_cdm_decode_core.c',
         'agx_pbe_agx3_core.c',
@@ -659,7 +659,7 @@ if with_tests
         'agx_vdm_stream_link_core.c',
         'agx_vdm_stream_terminate_core.c',
         'agx_vdm_tessellate_core.c',
-        'tests/test-ppp-hal300-g18g.c',
+        'tests/test-ppp-hal300-agx3d.c',
       ),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_agx_pack, idep_mesautil],
@@ -807,8 +807,8 @@ if with_tests
         'tests/test-chip.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
-        'tests/test-g17p-msaa-epilog.cpp',
-        'tests/test-m5-depth-export.cpp',
+        'tests/test-agx3b-msaa-epilog.cpp',
+        'tests/test-agx3c-depth-export.cpp',
         'tests/test-primitive-varyings.cpp',
         '../vulkan/hk_nir_widen_16bit_varyings.c',
         'tests/test-dual-source-epilog.cpp',
@@ -851,7 +851,7 @@ endif
 
 if with_tests
   test('agx3_m5_programs', executable('agx3_m5_programs',
-    '../compiler/test/test-agx3-m5-program.c',
+    '../compiler/test/test-agx3c-program.c',
     include_directories: [inc_include, inc_src, inc_asahi],
     dependencies: [idep_mesautil, idep_nir],
     link_with: [libasahi_compiler, libasahi_lib]), suite: ['asahi'])
@@ -868,14 +868,14 @@ if with_tests
   test('agx_rt_bvh', executable('agx_rt_bvh',
     'tests/test-rt-bvh.c',
     include_directories: include_directories('.')), suite: ['asahi'])
-  test('agx_m5_layout', executable('agx_m5_layout',
-    ['tests/test-agx-m5-layout.c', 'agx3_code_container_core.c'],
+  test('agx3c_layout', executable('agx3c_layout',
+    ['tests/test-agx3c-layout.c', 'agx3_code_container_core.c'],
     include_directories: include_directories('.')), suite: ['asahi'])
 endif
 
 if with_tests
   test('agx3_m5_instructions', executable('agx3_m5_instructions',
-    '../compiler/test/test-agx3-m5-instructions.c',
+    '../compiler/test/test-agx3c-instructions.c',
     include_directories: [
       inc_include, inc_src, inc_asahi, libasahi_lib_includes,
       include_directories('../libagx'),

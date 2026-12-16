@@ -39,7 +39,7 @@
 #include "agx_opcodes.h"
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
 #include "nir.h"
@@ -356,6 +356,7 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
          };
 
          var->nr_cf += 2;
+         var->reads_barycentrics = true;
          continue;
       }
 
@@ -8762,18 +8763,55 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[3] = agx_mov_imm(&b, 32, I->src[3].value);
       }
 
-      /* A half source feeding a 32-bit square-root step is widened exactly
-       * first on AGX3B. Apple's half-input step (agx3_alu_sqrt_step_half) is
-       * grounded only with a cached source and result, so the packer refuses
-       * the other forms. */
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
-          I->dest[0].size == AGX_SIZE_32 &&
-          I->src[0].size == AGX_SIZE_16 &&
-          I->src[0].type != AGX_INDEX_IMMEDIATE) {
-         agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-         agx_fmov_to(&b, wide, I->src[0]);
-         I->src[0] = wide;
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_SRSQRT && I->nr_dests == 1 && I->nr_srcs == 1) {
+         /* AGX3 SRSQRT only encodes a plain 32-bit destination. Keep the step
+          * unsaturated and 32-bit, and apply saturation/narrowing afterwards. */
+         if (I->saturate || I->dest[0].size == AGX_SIZE_16) {
+            agx_index orig_dest = I->dest[0];
+            bool orig_sat = I->saturate;
+            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
+            I->dest[0] = wide;
+            I->saturate = false;
+            agx_builder after = agx_init_builder(ctx, agx_after_instr(I));
+            if (orig_sat && orig_dest.size == AGX_SIZE_16) {
+               agx_index sat = agx_temp(ctx, AGX_SIZE_32);
+               agx_fmov_to(&after, sat, wide)->saturate = true;
+               agx_fmov_to(&after, orig_dest, sat);
+            } else {
+               agx_fmov_to(&after, orig_dest, wide)->saturate = orig_sat;
+            }
+         }
+
+         /* AGX3 SRSQRT takes a register (or AGX3B uniform) source, never a
+          * minifloat immediate. Materialize any immediate to a 32-bit GPR. */
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE) {
+            float value = agx_minifloat_decode(I->src[0].value);
+            if (I->src[0].abs)
+               value = fabsf(value);
+            if (I->src[0].neg)
+               value = -value;
+            I->src[0] = agx_mov_imm(&b, 32, fui(value));
+         } else if (I->src[0].size == AGX_SIZE_16 &&
+                    (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                     I->src[0].abs || I->src[0].neg)) {
+            /* A half source feeding a 32-bit square-root step is widened
+             * exactly first on AGX3B (where agx3_alu_sqrt_step_half is
+             * grounded only with a cached source and result), and on AGX3C
+             * whenever it carries .abs/.neg (agx3_alu_sqrt_step_half encodes
+             * only plain halves, while agx3_alu_sqrt_step_source_modifiers
+             * carries .abs/.neg natively on 32-bit sources). */
+            agx_index plain = I->src[0];
+            const bool src_abs = plain.abs;
+            const bool src_neg = plain.neg;
+            plain.abs = false;
+            plain.neg = false;
+            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmov_to(&b, wide, plain);
+            wide.abs = src_abs;
+            wide.neg = src_neg;
+            I->src[0] = wide;
+         }
       }
 
       /* An AGX3 float add, multiply or fused multiply-add has no form whose
@@ -16874,15 +16912,14 @@ static int64_t agx3_ordered_load_address(const agx_instr *I);
  * adjacent run of non-coherent loads with identical operation and base; SSA
  * keeps their consumers attached to the correct result and no serialization
  * is introduced. */
-/* Native AGX3 chips without a constant program (G15G/S/C, G16G; see
- * agx_chip_native_preamble()): after scheduling, move
- * float arithmetic computed only from uniforms ahead of the first
- * pixel-ordering wait of its block, so it executes outside the ordered colour
- * transaction instead of between WAIT_PIX and the tile store. Only fadd, fmul,
- * ffma and mov_imm move, and only when every source is a uniform, an
- * immediate, or the result of another such instruction. Moved instructions
- * keep their relative order and their exact operations, modifiers and
- * operands, so results are bit-identical.
+/* Native AGX3B fragment shaders compiled without a constant program
+ * (ctx->key->no_preamble): after scheduling, move float arithmetic computed
+ * only from uniforms ahead of the first pixel-ordering wait of its block, so
+ * it executes outside the ordered colour transaction instead of between
+ * WAIT_PIX and the tile store. Only fadd, fmul, ffma and mov_imm move, and
+ * only when every source is a uniform, an immediate, or the result of another
+ * such instruction. Moved instructions keep their relative order and their
+ * exact operations, modifiers and operands, so results are bit-identical.
  *
  * A moved instruction reads its uniforms earlier than scheduled, so it must not
  * cross a write to the uniform file. The scan of a block stops at the first
@@ -16902,10 +16939,10 @@ agx_writes_uniform(const agx_instr *I)
 bool
 agx3_hoist_pixel_independent(agx_context *ctx)
 {
-   /* A chip with a constant program takes the uniform-only work there. The
-    * hoist has been run on G16G hardware only. */
+   /* A shader with a constant program takes the uniform-only work there; run
+    * the post-schedule hoist only when this compile has no preamble. */
    const enum agx_chip chip = ctx->key->dev.chip;
-   if (!agx_chip_native_agx3(chip) || agx_chip_native_preamble(chip) ||
+   if (!agx_chip_native_agx3(chip) || !ctx->key->no_preamble ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
       return false;
 
@@ -19515,14 +19552,15 @@ agx3_implicit_coord_stage_producer(const agx_instr *I)
            !I->src[0].neg && !I->src[1].abs && !I->src[1].neg);
 }
 
-/* G17G: a texture sample that leaves its coordinate vector live (one varying
- * sampled from two textures) reads wrong coordinates: both samples return the
- * corner texel. Samples that consume their coordinates are correct. Give each
- * sample whose coordinates have another use a private copy it consumes. */
-static bool
+/* AGX3C (G17G/G17S/G17C/G17D, plus G18G compiled via AGX3C): a texture sample
+ * that leaves its coordinate vector live (one varying sampled from two
+ * textures) reads wrong coordinates: both samples return the corner texel.
+ * Samples that consume their coordinates are correct. Give each sample whose
+ * coordinates have another use a private copy it consumes. */
+bool
 agx3c_private_tex_coords(agx_context *ctx)
 {
-   if (ctx->key->dev.chip != AGX_CHIP_G17G)
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return false;
 
    unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
@@ -22885,7 +22923,7 @@ agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_native_or_m5(chip),
+      agx_chip_agx3bc_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, false,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -22895,7 +22933,7 @@ agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, true, true, false, false,
-      agx_chip_native_or_m5(chip),
+      agx_chip_agx3bc_path(chip),
       agx_chip_agx3_shader_quad_control(chip), false, true,
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B);
 }
@@ -22930,10 +22968,10 @@ void
 agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip)
 {
    const bool g17p = agx_chip_native_agx3(chip);
-   const bool g18g = !g17p && chip == AGX_CHIP_G18G;
+   const bool g18g = !g17p && agx_chip_is_agx3d(chip);
    const bool m5 = !g17p && !g18g && agx_chip_g17_m5(chip);
    const bool native_fragment_depth = g17p || m5;
-   const bool signed_zero_select = agx_chip_native_or_m5(chip);
+   const bool signed_zero_select = agx_chip_agx3bc_path(chip);
    const bool preserve_branches =
       agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B;
 
@@ -27920,6 +27958,12 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
       }
 
       NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
+      /* hk_lower_nir_post_tex() lowers 64-bit global atomics before
+       * agx_preprocess_nir() while demote intrinsics are still intact; this
+       * fallback catches any late-emitted is_helper_invocation (e.g. direct
+       * compiler tests or paths bypassing agx_preprocess_nir()). */
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
       /* Late sysval lowering creates large loads. Load lowering creates
@@ -29858,7 +29902,7 @@ agx_preprocess_nir_m5_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_native_or_m5(chip), true, false,
+      agx_chip_agx3bc_path(chip), true, false,
       false, false);
 }
 
@@ -29867,7 +29911,7 @@ agx_preprocess_nir_m5_defer_idiv_chip(nir_shader *nir, enum agx_chip chip)
 {
    agx_preprocess_nir_internal(
       nir, false, true, false, true,
-      agx_chip_native_or_m5(chip), true, false,
+      agx_chip_agx3bc_path(chip), true, false,
       true, false);
 }
 

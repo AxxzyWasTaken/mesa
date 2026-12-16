@@ -57,9 +57,9 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        !fields->fragment_program || fields->cull_mode > 3 ||
        fields->clip_distance_words > 8 || fields->viewport_count > 16 ||
        fields->polygon_mode > 2 ||
-       fields->fragment_pass > (chip == AGX_CHIP_G18G ? 3 : 2) ||
+       fields->fragment_pass > (agx_chip_is_agx3d(chip) ? 3 : 2) ||
        fields->flat_shading_vertex > 2 ||
-       (fields->flat_shading_vertex && chip != AGX_CHIP_G18G))
+       (fields->flat_shading_vertex && !agx_chip_is_agx3d(chip)))
       return false;
 
    if (fields->general_varyings) {
@@ -68,7 +68,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        * planes 0..7, varyings, point size and fragcoord Z. Native597 carries
        * the same G18 records with viewport/layer outputs: viewport is bit 19;
        * layer requires both bits 19 and 20. */
-      if (chip != AGX_CHIP_G18G || fields->cf_binding_count > 0x7f ||
+      if (!agx_chip_is_agx3d(chip) || fields->cf_binding_count > 0x7f ||
           ((fields->varying_counts_32 | fields->varying_counts_16) >> 24) ||
           (fields->output_select & ~UINT32_C(0x003d00ff)) ||
           ((fields->output_select & UINT32_C(0x00180000)) ==
@@ -123,29 +123,29 @@ agx_ppp_hal300_graphics_core_pack_g18g(
    if (fields->object_type > AGX_PPP_HAL300_LINES ||
        (fields->object_type == AGX_PPP_HAL300_POINTS && !psiz &&
         !fields->rasterizer_discard) ||
-       (fields->object_type == AGX_PPP_HAL300_LINES && chip != AGX_CHIP_G18G))
+       (fields->object_type == AGX_PPP_HAL300_LINES && !agx_chip_is_agx3d(chip)))
       return false;
 
    if (fields->line_width_valid &&
-       (chip != AGX_CHIP_G18G ||
+       (!agx_chip_is_agx3d(chip) ||
         fields->object_type != AGX_PPP_HAL300_LINES || fields->line_width > 0xff))
       return false;
 
    /* Rasterizer discard is known on G18G only; G17G has no witness. */
-   if (fields->rasterizer_discard && chip != AGX_CHIP_G18G)
+   if (fields->rasterizer_discard && !agx_chip_is_agx3d(chip))
       return false;
    /* The written-nothing ISP word is witnessed on G18G only. */
-   if (fields->fragment_writes_nothing && chip != AGX_CHIP_G18G)
+   if (fields->fragment_writes_nothing && !agx_chip_is_agx3d(chip))
       return false;
    if (fields->depth_bias_enable &&
-       (chip != AGX_CHIP_G18G || fields->object_type != AGX_PPP_HAL300_TRIANGLES))
+       (!agx_chip_is_agx3d(chip) || fields->object_type != AGX_PPP_HAL300_TRIANGLES))
       return false;
 
    if ((fields->occlusion_query_mode != 0 &&
         fields->occlusion_query_mode != 2 &&
         fields->occlusion_query_mode != 3) ||
        fields->occlusion_query_index >= 32768 ||
-       (chip != AGX_CHIP_G18G &&
+       (!agx_chip_is_agx3d(chip) &&
         (fields->occlusion_query_mode || fields->occlusion_query_index)))
       return false;
 
@@ -174,7 +174,7 @@ agx_ppp_hal300_graphics_core_pack_g18g(
                             (fields->depth_bias_enable ? 0x00020000 : 0) |
                             (depth_inactive ? 0x00040000 : 0) |
                             (fields->stencil_active
-                                ? (chip == AGX_CHIP_G18G ? 0x000c0000
+                                ? (agx_chip_is_agx3d(chip) ? 0x000c0000
                                                         : 0x00080000)
                                 : 0);
    const uint32_t line_width = fields->line_width_valid ? fields->line_width : 0xf;
@@ -290,7 +290,7 @@ agx_ppp_hal300_graphics_core_pack(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
    struct agx_ppp_hal300_graphics_core *out)
 {
-   if (chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(chip))
       return agx_ppp_hal300_graphics_core_pack_g18g(chip, fields, out);
 
    if (!agx_chip_g17_m5(chip) || !fields || !out ||
@@ -509,7 +509,7 @@ agx_ppp_hal300_graphics_core_patch_program(
    enum agx_chip chip, struct agx_ppp_hal300_graphics_core *core,
    uint64_t fragment_program)
 {
-   if ((chip != AGX_CHIP_G18G && !agx_chip_g17_m5(chip)) || !core ||
+   if ((!agx_chip_is_agx3d(chip) && !agx_chip_g17_m5(chip)) || !core ||
        !fragment_program)
       return false;
 
