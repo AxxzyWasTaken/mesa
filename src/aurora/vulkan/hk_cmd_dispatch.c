@@ -3881,7 +3881,6 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       const bool can_overlap =
          s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
-         !s->b.info.uses_ray_traversal &&
          !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
               linked->b.agx3_spectpr_scratch_size) <=
@@ -3996,8 +3995,16 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * strengthened, and let this launch's own tail end the stream instead.
     * Indirect launches (which use a separate grid-helper launch on G17P,
     * unlike M5's single-record hardware indirect launch in
-    * hk_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
-    * per-thread scratch frame keep their barrier. */
+    * hk_dispatch_m5_native()), ray-tracing pipeline launches, and kernels
+    * with a large per-thread scratch frame keep their barrier.
+    *
+    * Ray-query kernels overlap like any other: nothing a Gen1 native query
+    * writes is shared between launches. Its traversal state goes to the SCS
+    * stacks the kernel allocates for the kick, whose slots are addressed by
+    * resident warp/lane, so two resident warps never share one. Its launch
+    * context is in a uniform block each launch uploads for itself
+    * (hk_gen1_upload_rq_uniforms()), and the state image and AS table it
+    * reads are the same for every launch and never written by a query. */
    const bool overlap_meta =
       cmd->state.meta_overlap && linked &&
       MAX3(s->b.info.scratch_size, linked->b.scratch_size,
@@ -4006,7 +4013,6 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
-      !s->b.info.uses_ray_traversal &&
       (overlap_meta ||
        (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
         ((!cmd->in_meta && linked &&
