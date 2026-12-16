@@ -7668,6 +7668,7 @@ struct m5_xy_sample_fields {
    unsigned coord, slot, wait, kill, gather, component, offset, texture, sampler;
    unsigned layer_mode, layer_packs;
    size_t end;
+   unsigned lod_x64, lod_mode, texture_kind;
 };
 
 static std::vector<m5_xy_sample_fields>
@@ -7691,7 +7692,7 @@ decode_m5_samples(const uint8_t *code, size_t size)
             unsigned(f[19]), unsigned(f[26]), wait, unsigned(f[27]),
             unsigned(f[144]), unsigned(f[145]), unsigned(f[43]),
             unsigned(f[97]), unsigned(f[126]), unsigned(f[77]), layer_packs,
-            at + len,
+            at + len, unsigned(f[29]), unsigned(f[139]), unsigned(f[103]),
          });
          layer_packs = 0;
       } else if (agx3_decode(&agx3c_table, code + at, len,
@@ -7776,6 +7777,203 @@ TEST_F(AGX3PackBinary, ScalarShadowPublicationKeepsReference)
    EXPECT_NE(agx_texture_resource(depth), agx_texture_resource(other));
    EXPECT_EQ(agx_channels(depth->src[0]), 3u);
    EXPECT_EQ(agx_channels(colour->src[0]), 2u);
+}
+
+/* A plain explicit-level 3D sample stages X, Y, Z and a register level at
+ * bank + 0/2/4/6 (an immediate level is encoded in SMP). */
+enum m5_3d_level { M5_3D_IMMEDIATE, M5_3D_PACKED, M5_3D_SCALAR16 };
+
+static agx_instr *
+m5_explicit_3d_sample(agx_builder *b, unsigned dest, enum m5_3d_level level,
+                      unsigned level_reg, bool register_texture)
+{
+   agx_index result = agx_register(dest, AGX_SIZE_32);
+   result.channels_m1 = 3;
+   agx_index coords = agx_register(64, AGX_SIZE_32);
+   coords.channels_m1 = 2;
+   agx_index lod = agx_immediate_f(2.0f);
+   if (level == M5_3D_PACKED) {
+      lod = agx_register(level_reg, AGX_SIZE_32);
+   } else if (level == M5_3D_SCALAR16) {
+      lod = agx_register(level_reg, AGX_SIZE_16);
+      lod.discard = true;
+   }
+   agx_instr *I = agx_texture_sample_to(
+      b, result, coords, lod, agx_immediate(0),
+      register_texture ? agx_register(120, AGX_SIZE_64)
+                       : agx_uniform(16, AGX_SIZE_64),
+      agx_uniform(20, AGX_SIZE_64), agx_null(), AGX_DIM_3D,
+      AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE, false);
+   I->memory_is_packed = level == M5_3D_PACKED;
+   return I;
+}
+
+/* Whether CODE contains a staging COPY of SRC into half DEST, at any slot,
+ * single wait and lifetime hint. */
+static bool
+m5_has_stage_copy(const std::vector<uint8_t> &code, uint16_t dest,
+                  uint16_t src, bool typed_level = false)
+{
+   for (unsigned slot = 1; slot <= 8; ++slot) {
+      for (unsigned w = 0; w <= 8; ++w) {
+         for (bool discard : {false, true}) {
+            uint8_t expected[AGX3_TEX_MAX_LENGTH] = {}, len = 0;
+            const uint16_t wait = w ? (uint16_t)(1u << (w - 1)) : 0;
+            const bool ok = typed_level
+               ? agx3_tex_stage_typed_lod_at(AGX_ISA_ENCODING_AGX3C, dest - 6,
+                                             src, slot, wait, !discard,
+                                             discard, AGX3_TEX_LEVEL_FLOAT,
+                                             expected, &len)
+               : agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, dest, src,
+                                           slot, wait, !discard, discard,
+                                           expected, &len);
+            if (!ok || !len)
+               continue;
+            for (size_t i = 0; i + len <= code.size(); ++i) {
+               if (!memcmp(code.data() + i, expected, len))
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+TEST_F(AGX3PackBinary, M5Explicit3DSamplesUseDisjointBanks)
+{
+   for (auto stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+      for (auto level : {M5_3D_IMMEDIATE, M5_3D_PACKED, M5_3D_SCALAR16}) {
+         for (bool register_texture : {false, true}) {
+            for (unsigned count : {2u, 8u}) {
+               SCOPED_TRACE(stage);
+               SCOPED_TRACE(level);
+               SCOPED_TRACE(register_texture);
+               SCOPED_TRACE(count);
+               key.dev.chip = AGX_CHIP_G17S;
+               key.fs.ignore_tib_dependencies = true;
+               agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+               b->shader->stage = stage;
+               for (unsigned i = 0; i < count; ++i)
+                  m5_explicit_3d_sample(b, 128 + 8 * i, level, 100 + 2 * i,
+                                        register_texture);
+               agx_stop(b);
+
+               const auto code = pack(b);
+               ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+               const auto samples = decode_m5_samples(code.data(), code.size());
+               ASSERT_EQ(samples.size(), count);
+               for (unsigned i = 0; i < count; ++i) {
+                  SCOPED_TRACE(i);
+                  EXPECT_EQ(samples[i].coord, 8 * i);
+                  EXPECT_EQ(samples[i].texture_kind,
+                            samples[0].texture_kind);
+                  if (level == M5_3D_IMMEDIATE)
+                     EXPECT_EQ(samples[i].lod_x64, 128u);
+                  else
+                     EXPECT_EQ(samples[i].lod_mode, samples[0].lod_mode);
+                  /* Z at bank + 4; a register level at bank + 6. */
+                  EXPECT_TRUE(m5_has_stage_copy(code, 8 * i + 4, 68));
+                  if (level == M5_3D_PACKED)
+                     EXPECT_TRUE(m5_has_stage_copy(code, 8 * i + 6,
+                                                   100 + 2 * i));
+                  else if (level == M5_3D_SCALAR16)
+                     EXPECT_TRUE(m5_has_stage_copy(code, 8 * i + 6,
+                                                   100 + 2 * i, true));
+               }
+               /* No sample waits for an earlier one to free its bank. */
+               EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+               EXPECT_GE(b->shader->agx3_staging_halfs, 8 * count);
+            }
+         }
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, M5Explicit3DBankPredicate)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   agx_instr *I = m5_explicit_3d_sample(b, 128, M5_3D_PACKED, 100, false);
+   EXPECT_TRUE(agx3_m5_banked_explicit_3d(I));
+   I->src[1] = agx_immediate(0);
+   EXPECT_TRUE(agx3_m5_banked_explicit_3d(I));
+
+   auto rejects = [&](auto &&mutate) {
+      agx_instr copy = *I;
+      mutate(copy);
+      return !agx3_m5_banked_explicit_3d(&copy);
+   };
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.shadow = true; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.offset = true; c.offset_xyz = 1; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.query_lod = true; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.sparse = true; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.gather = AGX_GATHER_R; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.agx3_tex_coords_staged = true; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.dim = AGX_DIM_2D; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.dim = AGX_DIM_CUBE; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.lod_mode = AGX_LOD_MODE_LOD_GRAD; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.lod_mode = AGX_LOD_MODE_LOD_GRAD_MIN; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.lod_mode = AGX_LOD_MODE_AUTO_LOD_BIAS; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) { c.lod_mode = AGX_LOD_MODE_AUTO_LOD_BIAS_MIN; }));
+   EXPECT_TRUE(rejects([](agx_instr &c) {
+      c.src[0].type = AGX_INDEX_RESOURCE;
+      c.src[0].value = 1;
+   }));
+}
+
+/* Forms outside the plain explicit-level group keep bank 0: a sparse
+ * fragment sample, a fragment gradient, an immediate offset, and the same
+ * plain sample on AGX3B. Three such samples use no more staging than one.
+ * G18G samples leave through agx3_emit_texture_sample_g17g() before the
+ * relocation test, and the planner excludes them as well. */
+TEST_F(AGX3PackBinary, M5Explicit3DFixedFormsKeepBankZero)
+{
+   for (unsigned form = 0; form < 4; ++form) {
+      const bool agx3b = form == 3;
+      unsigned halfs[2] = {};
+      for (unsigned count : {1u, 3u}) {
+         SCOPED_TRACE(form);
+         SCOPED_TRACE(count);
+         memset(&key, 0, sizeof(key));
+         key.dev.chip = agx3b ? AGX_CHIP_G17P : AGX_CHIP_G17S;
+         key.fs.ignore_tib_dependencies = true;
+         agx_builder *b = builder(agx3b ? AGX_ISA_ENCODING_AGX3B
+                                        : AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         for (unsigned i = 0; i < count; ++i) {
+            agx_instr *I = m5_explicit_3d_sample(
+               b, 16 + 16 * i,
+               agx3b ? M5_3D_IMMEDIATE : M5_3D_PACKED,
+               100 + 2 * i, false);
+            if (form == 0) {
+               I->sparse = true;
+               I->dest[0].channels_m1 = 7;
+            } else if (form == 1) {
+               I->lod_mode = AGX_LOD_MODE_LOD_GRAD;
+               I->memory_is_packed = false;
+               I->src[1] = agx_register(72, AGX_SIZE_32);
+               I->src[1].channels_m1 = 5;
+            } else if (form == 2) {
+               I->offset = true;
+               I->offset_xyz = 0x121;
+               I->src[5] = agx_immediate(0x121);
+               I->src[5].size = AGX_SIZE_32;
+            }
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         halfs[count == 3] = b->shader->agx3_staging_halfs;
+         if (!agx3b) {
+            const auto samples = decode_m5_samples(code.data(), code.size());
+            ASSERT_EQ(samples.size(), count);
+            for (const auto &s : samples)
+               EXPECT_EQ(s.coord, 0u);
+         }
+      }
+      EXPECT_EQ(halfs[0], halfs[1]) << "form " << form;
+   }
 }
 
 TEST_F(AGX3PackBinary, M5SampleXYRGBGathersKeepIndependentReaders)
@@ -8033,6 +8231,7 @@ decode_m5_tex_ops(const uint8_t *code, size_t size)
             unsigned(f[19]), unsigned(f[26]), wait, unsigned(f[27]),
             unsigned(f[144]), unsigned(f[145]), unsigned(f[43]),
             unsigned(f[97]), unsigned(f[126]), unsigned(f[77]), 0, at + len,
+            unsigned(f[29]), unsigned(f[139]), unsigned(f[103]),
          });
       }
       at += len;

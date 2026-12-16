@@ -336,6 +336,23 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
    }
 }
 
+/* A plain explicit-level 3D sample stages X, Y and Z at bank + 0/2/4, as
+ * the implicit 3D form does, and a register level in the bank + 6 word, as
+ * the relocated 2D level sample does. An immediate level is encoded in SMP.
+ * The four halves therefore move together as one eight-aligned group.
+ * Comparisons, offsets, gradients, minimum clamps, LOD queries, sparse
+ * residency and published resources keep their fixed operand layouts. Keep
+ * planning and emission in agreement; callers gate the stage and encoding.
+ */
+bool
+agx3_m5_banked_explicit_3d(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_3D &&
+          I->lod_mode == AGX_LOD_MODE_LOD_MIN && !I->shadow && !I->offset &&
+          !I->query_lod && !I->sparse && I->gather == AGX_GATHER_NONE &&
+          !agx_texture_resource(I) && !I->agx3_tex_coords_staged;
+}
+
 static bool
 m5_grad_sample(const agx_instr *I)
 {
