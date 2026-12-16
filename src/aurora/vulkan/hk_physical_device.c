@@ -1310,7 +1310,7 @@ hk_cmat_max_workgroup_size(void)
    return max_size;
 }
 
-static void
+void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          const struct vk_features *features,
@@ -2086,8 +2086,12 @@ hk_get_device_properties(const struct agx_device *dev,
    properties->pCopyDstLayouts = (VkImageLayout *)supported_layouts;
    properties->copyDstLayoutCount = ARRAY_SIZE(supported_layouts);
 
-   /* We're a UMR so we can always map every kind of memory */
-   properties->identicalMemoryTypeRequirements = true;
+   /* HOST_TRANSFER_BIT images exclude non-HOST_VISIBLE memory types so they
+    * can always be CPU-mapped; identicalMemoryTypeRequirements only holds when
+    * every advertised memory type is HOST_VISIBLE. */
+   properties->identicalMemoryTypeRequirements =
+      !(dev->aurora_v2 != NULL ||
+        instance->drirc.misc.device_local_only_memory_type);
 
    hk_layout_identity(dev, properties->optimalTilingLayoutUUID);
 }

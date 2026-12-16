@@ -217,6 +217,11 @@ void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 
+void hk_get_device_properties(const struct agx_device *dev,
+                              const struct hk_instance *instance,
+                              const struct vk_features *features,
+                              struct vk_properties *properties);
+
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);
 

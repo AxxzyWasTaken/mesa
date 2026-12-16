@@ -66,6 +66,18 @@ agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
            ((flags & AGX_BO_GPU_CACHED) || (flags & code) == code));
 }
 
+static inline uint32_t
+agx_aurora_bind_cache_flags(const struct agx_device *dev,
+                            const struct agx_bo *bo)
+{
+   if (!dev->aurora_v2 || !bo)
+      return 0;
+
+   return agx_aurora_cache_mapping(dev->aurora_v2, bo->flags)
+             ? AGX_BIND_CACHED
+             : 0;
+}
+
 /* Aurora uses the fragment spans to order overlapping renders on M5.
  * Compute attachments remain a separate firmware facility. */
 static inline bool
