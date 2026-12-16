@@ -1165,3 +1165,68 @@ TEST(G17PMod3RA, LoopingOccupancyRematCapRescuesCliffWithoutSpilling)
    ralloc_free(mem);
    ralloc_free(nb.shader);
 }
+
+TEST(G17PMod3RA, PreferHighBankSkipsG15AndG16G)
+{
+   /* Once a shader has spilled and already uses registers above the 128-half
+    * low bank, unconstrained values prefer the high bank on G17P and M5
+    * (G17G/S/C/D), while G15 and G16G keep lowest-first allocation. */
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool expect_high_bank;
+   } cases[] = {
+      {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G15S, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G15C, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, true},
+      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G17D, AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder nb = make_compute_shader("prefer-high-bank-chip-gate");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = tc.enc;
+      key.dev.chip = tc.chip;
+      b->shader->key = &key;
+      b->shader->nir = nb.shader;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->has_spill_pcopy_reserved = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+      /* Anchor *count[RA_GPR] above G17P_LOW_BANK_HALVES (128) while leaving
+       * low-bank registers free. */
+      agx_index high_anchor = agx_preload(b, agx_register(160, AGX_SIZE_32));
+      agx_index val = agx_mov_imm(b, 32, 0x3f800000u);
+      agx_unit_test(b, val);
+      agx_unit_test(b, high_anchor);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+
+      EXPECT_FALSE(b->shader->ra_failed) << agx_chip_name(tc.chip);
+      bool found = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM) {
+            found = true;
+            ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER)
+               << agx_chip_name(tc.chip);
+            if (tc.expect_high_bank)
+               EXPECT_GE(I->dest[0].value, 128u) << agx_chip_name(tc.chip);
+            else
+               EXPECT_LT(I->dest[0].value, 128u) << agx_chip_name(tc.chip);
+         }
+      }
+      EXPECT_TRUE(found) << agx_chip_name(tc.chip);
+
+      ralloc_free(mem);
+      ralloc_free(nb.shader);
+   }
+}

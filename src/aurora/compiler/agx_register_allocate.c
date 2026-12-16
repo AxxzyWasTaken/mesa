@@ -1377,12 +1377,12 @@ static bool
 prefer_high_bank(const struct ra_ctx *rctx, const agx_instr *I, unsigned d,
                  enum ra_class cls, unsigned minimum, unsigned limit)
 {
-   const enum agx_isa_encoding enc = rctx->shader->key->dev.encoding;
-   if (!agx_isa_is_agx3(enc) ||
+   const struct agx_device_key *dev = &rctx->shader->key->dev;
+   if (!agx_chip_ra_prefer_high_bank(dev->chip) ||
        !rctx->shader->has_spill_pcopy_reserved || cls != RA_GPR ||
        minimum != 0 || limit != rctx->bound[cls] ||
        limit <= G17P_LOW_BANK_HALVES ||
-       (enc == AGX_ISA_ENCODING_AGX3B &&
+       (dev->encoding == AGX_ISA_ENCODING_AGX3B &&
         ssa_has_bank_constraint(rctx, I->dest[d].value)))
       return false;
 
