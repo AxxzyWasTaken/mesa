@@ -12008,15 +12008,14 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    const bool position_fetch =
       dev->vk.enabled_features.rayTracingPositionFetch &&
       dev->gen1_vertex_directory != NULL;
-   /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
-    * selected per dispatch without sharing per-core SCS[0x600c] across
-    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
-    * layout so mixed render passes never race on SCS[0x600c]. */
-   const bool compact = dev->gen1_rq_instances &&
-      nir->info.stage == MESA_SHADER_COMPUTE &&
-      !debug_get_bool_option("HK_AGX3B_RQ_FORCE_CANDIDATES", false) &&
-      agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
-   const bool candidates = dev->gen1_rq_candidates && !compact;
+   /* Every stage uses the 304 B/thread candidate layout. The compact
+    * 88 B/thread Profile 1 layout (agx3b_nir_ray_query_can_use_compact_scs)
+    * stays unselected until it passes on hardware: on J516s (G15S) the ray
+    * tracing pipeline cases that newly qualify for it (TraceRay flags 0,
+    * promoted to Opaque|SkipAABBs with an empty proceed loop), such as
+    * dEQP-VK.ray_tracing_pipeline.acceleration_structures.update.*, fail
+    * with image mismatches and no GPU fault. */
+   const bool candidates = dev->gen1_rq_candidates;
    return (struct agx_gen1_ray_query_layout){
       .payload_uniform = candidates ? 118 : 124,
       .bvh_uniform = 96,
