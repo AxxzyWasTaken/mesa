@@ -2422,6 +2422,69 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
 }
 
 static void
+large_push_constants_correctness(struct fixture *f)
+{
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+   const VkPipelineLayout layout = vk_pipeline_layout_to_handle(&f->layout);
+   struct hk_descriptor_state *desc = &f->cmd.state.gfx.descriptors;
+   const unsigned sizes[] = {12, 20, 32, 48, 64, 128, 252, 256};
+   uint8_t storage[HK_MAX_PUSH_SIZE + 1] = {0};
+   uint8_t *values = storage + 1;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      const unsigned size = sizes[i];
+      reset(f);
+      memset(values, 0, size);
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->push_written_dwords == BITFIELD64_MASK(size / 4));
+      CHECK(!desc->generation && !hk_root_dirty(desc));
+
+      values[0] = 1;
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(0));
+      CHECK(desc->generation == 1);
+      if (size == 64) {
+         /* VS reads the low half of the shared block, FS the high half. */
+         CHECK(hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0,
+                                          BITFIELD64_RANGE(8, 8), desc));
+         CHECK(!hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0,
+                                           BITFIELD64_RANGE(0, 8), desc));
+      }
+
+      hk_root_mark_clean(desc);
+      values[size - 1] = 2;
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(size / 4 - 1));
+      CHECK(memcmp(desc->root.push, values, size) == 0);
+      hk_root_mark_push_launched(desc);
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->generation == 2 && desc->root_change.bypass_launched);
+   }
+
+   /* Overlap the full push, ending the odd-length range at dword 63. */
+   values[4] = 3;
+   values[248] = 4;
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 4, 252,
+                       values + 4);
+   CHECK(desc->root_change.push_dirty_dwords ==
+         (BITFIELD64_BIT(1) | BITFIELD64_RANGE(62, 2)));
+   CHECK(!desc->root_change.bypass_launched);
+   CHECK(memcmp(desc->root.push, values, HK_MAX_PUSH_SIZE) == 0);
+
+   memset(values, 0, HK_MAX_PUSH_SIZE);
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       HK_MAX_PUSH_SIZE, values);
+   const struct hk_descriptor_state *cs = &f->cmd.state.cs.descriptors;
+   CHECK(!cs->generation && !hk_root_dirty(cs));
+   CHECK(cs->push_written_dwords == UINT64_MAX);
+   CHECK(cs->identity_copy4_push_mask == UINT64_MAX);
+}
+
+static void
 direct_draw_fast_path_correctness(struct fixture *f)
 {
    struct hk_cmd_buffer *cmd = &f->cmd;
@@ -5132,6 +5195,7 @@ main(int argc, char **argv)
    xfer_clean_isolation_correctness(f);
    combined_sampler_retention_correctness(f);
    cached_root_snapshot_elision_correctness(f);
+   large_push_constants_correctness(f);
    direct_draw_fast_path_correctness(f);
    g17p_fast_dyn_and_blend_restore_correctness(f);
    g17p_fast_base_instance_correctness(f);

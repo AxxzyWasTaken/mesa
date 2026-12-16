@@ -3712,9 +3712,18 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
     * an identical push changes nothing; keep the root and every preparation
     * keyed to the current descriptor generation. Specialize the common small
     * sizes (4, 8, 16 B) to avoid PLT memcmp/memcpy calls in draw loops. */
+   static_assert(HK_MAX_PUSH_SIZE == 64 * sizeof(uint32_t),
+                 "push dword mask must cover the entire push range");
+   if (unlikely(offset >= HK_MAX_PUSH_SIZE || size > HK_MAX_PUSH_SIZE - offset))
+      return;
+
    uint8_t *dst = desc->root.push + offset;
-   uint32_t changed_dwords = 0;
-   if (size == 16) {
+   uint64_t changed_dwords = 0;
+   if (unlikely((offset | size) & 3)) {
+      if (memcmp(dst, values, size) == 0)
+         return;
+      memcpy(dst, values, size);
+   } else if (size == 16) {
       uint64_t old0, old1, new0, new1;
       memcpy(&old0, dst, 8);
       memcpy(&old1, dst + 8, 8);
@@ -3733,6 +3742,7 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
       memcpy(&new0, values, 4);
       if (old0 == new0)
          return;
+      changed_dwords = 1;
       memcpy(dst, &new0, 4);
    } else if (size == 8) {
       uint64_t old0, new0;
@@ -3746,13 +3756,36 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
    } else {
       if (memcmp(dst, values, size) == 0)
          return;
-      memcpy(dst, values, size);
+      /* Each pair contributes two bits, with the final pair at most at
+       * bit 62. Neither the source nor the destination needs 8B alignment. */
+      const uint8_t *src = values;
+      uint32_t dw = 0;
+      for (; dw + 1 < dw_count; dw += 2) {
+         uint64_t old_pair, new_pair;
+         memcpy(&old_pair, dst + dw * 4, 8);
+         memcpy(&new_pair, src + dw * 4, 8);
+         const uint64_t diff = old_pair ^ new_pair;
+         if (diff) {
+            changed_dwords |= (uint64_t)hk_push_pair_changed_dwords(diff) << dw;
+            memcpy(dst + dw * 4, &new_pair, 8);
+         }
+      }
+      if (size & 4) {
+         uint32_t old_word, new_word;
+         memcpy(&old_word, dst + dw * 4, 4);
+         memcpy(&new_word, src + dw * 4, 4);
+         if (old_word != new_word) {
+            changed_dwords |= UINT64_C(1) << dw;
+            memcpy(dst + dw * 4, &new_word, 4);
+         }
+      }
+      if (!changed_dwords)
+         return;
    }
 
-   /* Adjacent push dwords can be read by different shaders. A small push
-    * that only changes vertex values can leave the fragment root current. */
+   /* Adjacent push dwords can be read by different shaders. */
    if (changed_dwords)
-      hk_root_mark_push_dirty_mask(desc, (uint64_t)changed_dwords << first_dw);
+      hk_root_mark_push_dirty_mask(desc, changed_dwords << first_dw);
    else
       hk_root_mark_push_dirty_range(desc, offset, size);
 
