@@ -80,18 +80,13 @@ static nir_def *
 hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
                            nir_def *origin, nir_def *dir, nir_def *inv_dir)
 {
-   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
-   const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
-
-   nir_variable *distances =
-      nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "distances");
-   nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0xf);
-
-   nir_variable *child_indices =
-      nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "child_indices");
-   nir_store_var(b, child_indices, nir_imm_ivec2(b, 0xffffffffu, 0xffffffffu), 0xf);
-
    inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+
+   nir_def *child_indices[2];
+   nir_def *distances[2];
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *inf = nir_imm_float(b, INFINITY);
+   nir_def *invalid = nir_imm_int(b, HK_BVH_INVALID_NODE);
 
    for (int i = 0; i < 2; i++) {
       const uint32_t child_offset = offsetof(struct hk_bvh_box_node, children[i]);
@@ -139,31 +134,17 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
                            nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
                   nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
 
-      nir_push_if(b,
-                  nir_iand(b, min_x_is_not_nan,
-                           nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
-                                    nir_flt(b, tmin, ray_tmax))));
-      {
-         nir_def *new_child_indices[2] = {child_index, child_index};
-         nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
-
-         nir_def *new_distances[2] = {tmin, tmin};
-         nir_store_var(b, distances, nir_vec(b, new_distances, 2), 1u << i);
-      }
-      nir_pop_if(b, NULL);
+      nir_def *hit =
+         nir_iand(b, min_x_is_not_nan,
+                  nir_iand(b, nir_fge(b, tmax, nir_fmax(b, zero, tmin)),
+                           nir_flt(b, tmin, ray_tmax)));
+      child_indices[i] = nir_bcsel(b, hit, child_index, invalid);
+      distances[i] = nir_bcsel(b, hit, tmin, inf);
    }
 
-   nir_def *ssa_distances = nir_load_var(b, distances);
-   nir_def *ssa_indices = nir_load_var(b, child_indices);
-   nir_push_if(b, nir_flt(b, nir_channel(b, ssa_distances, 1), nir_channel(b, ssa_distances, 0)));
-   {
-      nir_store_var(b, child_indices,
-                    nir_vec2(b, nir_channel(b, ssa_indices, 1), nir_channel(b, ssa_indices, 0)),
-                    0b11);
-   }
-   nir_pop_if(b, NULL);
-
-   return nir_load_var(b, child_indices);
+   nir_def *swap = nir_flt(b, distances[1], distances[0]);
+   return nir_vec2(b, nir_bcsel(b, swap, child_indices[1], child_indices[0]),
+                   nir_bcsel(b, swap, child_indices[0], child_indices[1]));
 }
 
 static nir_def *
@@ -187,9 +168,52 @@ hk_build_intersect_vertex(nir_builder *b, nir_def *v0_x, nir_def *v1_x, nir_def 
    return nir_iand(b, nir_fle_imm(b, edge0, 0.0), nir_fgt_imm(b, edge1, 0.0));
 }
 
+struct hk_ray_shear {
+   nir_def *k; /* ivec3(kx, ky, kz) */
+   nir_def *s; /* vec3(sx, sy, sz) */
+};
+
+static struct hk_ray_shear
+hk_compute_ray_shear(nir_builder *b, nir_def *dir)
+{
+   /* Based on watertight Ray/Triangle intersection from
+    * http://jcgt.org/published/0002/01/05/paper.pdf */
+   nir_def *abs_dir = nir_fabs(b, dir);
+   nir_def *abs_dirs[3] = {
+      nir_channel(b, abs_dir, 0),
+      nir_channel(b, abs_dir, 1),
+      nir_channel(b, abs_dir, 2),
+   };
+   nir_def *kz = nir_bcsel(
+      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
+      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
+      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
+   nir_def *kx = nir_bcsel(b, nir_ieq_imm(b, kz, 2), nir_imm_int(b, 0), nir_iadd_imm(b, kz, 1));
+   nir_def *ky = nir_bcsel(b, nir_ieq_imm(b, kx, 2), nir_imm_int(b, 0), nir_iadd_imm(b, kx, 1));
+   nir_def *k = nir_vec3(b, kx, ky, kz);
+
+   /* Swap kx and ky dimensions to preserve winding order */
+   unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
+   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
+                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
+
+   kx = nir_channel(b, k, 0);
+   ky = nir_channel(b, k, 1);
+   kz = nir_channel(b, k, 2);
+
+   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
+   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
+   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
+
+   return (struct hk_ray_shear){
+      .k = k,
+      .s = nir_vec3(b, sx, sy, sz),
+   };
+}
+
 static nir_def *
 hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
-                           nir_def *origin, nir_def *dir, nir_def *inv_dir)
+                           nir_def *origin, nir_def *dir)
 {
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
 
@@ -220,40 +244,13 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
    nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
    nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
 
-   /* Based on watertight Ray/Triangle intersection from
-    * http://jcgt.org/published/0002/01/05/paper.pdf */
-
-   /* Calculate the dimension where the ray direction is largest */
-   nir_def *abs_dir = nir_fabs(b, dir);
-
-   nir_def *abs_dirs[3] = {
-      nir_channel(b, abs_dir, 0),
-      nir_channel(b, abs_dir, 1),
-      nir_channel(b, abs_dir, 2),
-   };
-   /* Find index of greatest value of abs_dir and put that as kz. */
-   nir_def *kz = nir_bcsel(
-      b, nir_fge(b, abs_dirs[0], abs_dirs[1]),
-      nir_bcsel(b, nir_fge(b, abs_dirs[0], abs_dirs[2]), nir_imm_int(b, 0), nir_imm_int(b, 2)),
-      nir_bcsel(b, nir_fge(b, abs_dirs[1], abs_dirs[2]), nir_imm_int(b, 1), nir_imm_int(b, 2)));
-   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
-   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
-   nir_def *k_indices[3] = {kx, ky, kz};
-   nir_def *k = nir_vec(b, k_indices, 3);
-
-   /* Swap kx and ky dimensions to preserve winding order */
-   unsigned swap_xy_swizzle[4] = {1, 0, 2, 3};
-   k = nir_bcsel(b, nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f),
-                 nir_swizzle(b, k, swap_xy_swizzle, 3), k);
-
-   kx = nir_channel(b, k, 0);
-   ky = nir_channel(b, k, 1);
-   kz = nir_channel(b, k, 2);
-
-   /* Calculate shear constants */
-   nir_def *sz = nir_frcp(b, nir_vector_extract(b, dir, kz));
-   nir_def *sx = nir_fmul(b, nir_vector_extract(b, dir, kx), sz);
-   nir_def *sy = nir_fmul(b, nir_vector_extract(b, dir, ky), sz);
+   struct hk_ray_shear shear = hk_compute_ray_shear(b, dir);
+   nir_def *kx = nir_channel(b, shear.k, 0);
+   nir_def *ky = nir_channel(b, shear.k, 1);
+   nir_def *kz = nir_channel(b, shear.k, 2);
+   nir_def *sx = nir_channel(b, shear.s, 0);
+   nir_def *sy = nir_channel(b, shear.s, 1);
+   nir_def *sz = nir_channel(b, shear.s, 2);
 
    /* Calculate vertices relative to ray origin */
    nir_def *v_a = nir_fsub(b, node_coords[0], origin);
@@ -261,18 +258,15 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
    nir_def *v_c = nir_fsub(b, node_coords[2], origin);
 
    /* Perform shear and scale */
-   nir_def *ax =
-      nir_fsub(b, nir_vector_extract(b, v_a, kx), nir_fmul(b, sx, nir_vector_extract(b, v_a, kz)));
-   nir_def *ay =
-      nir_fsub(b, nir_vector_extract(b, v_a, ky), nir_fmul(b, sy, nir_vector_extract(b, v_a, kz)));
-   nir_def *bx =
-      nir_fsub(b, nir_vector_extract(b, v_b, kx), nir_fmul(b, sx, nir_vector_extract(b, v_b, kz)));
-   nir_def *by =
-      nir_fsub(b, nir_vector_extract(b, v_b, ky), nir_fmul(b, sy, nir_vector_extract(b, v_b, kz)));
-   nir_def *cx =
-      nir_fsub(b, nir_vector_extract(b, v_c, kx), nir_fmul(b, sx, nir_vector_extract(b, v_c, kz)));
-   nir_def *cy =
-      nir_fsub(b, nir_vector_extract(b, v_c, ky), nir_fmul(b, sy, nir_vector_extract(b, v_c, kz)));
+   nir_def *v_az = nir_vector_extract(b, v_a, kz);
+   nir_def *v_bz = nir_vector_extract(b, v_b, kz);
+   nir_def *v_cz = nir_vector_extract(b, v_c, kz);
+   nir_def *ax = nir_fsub(b, nir_vector_extract(b, v_a, kx), nir_fmul(b, sx, v_az));
+   nir_def *ay = nir_fsub(b, nir_vector_extract(b, v_a, ky), nir_fmul(b, sy, v_az));
+   nir_def *bx = nir_fsub(b, nir_vector_extract(b, v_b, kx), nir_fmul(b, sx, v_bz));
+   nir_def *by = nir_fsub(b, nir_vector_extract(b, v_b, ky), nir_fmul(b, sy, v_bz));
+   nir_def *cx = nir_fsub(b, nir_vector_extract(b, v_c, kx), nir_fmul(b, sx, v_cz));
+   nir_def *cy = nir_fsub(b, nir_vector_extract(b, v_c, ky), nir_fmul(b, sy, v_cz));
 
    nir_def *u = nir_fsub(b, nir_fmul(b, cx, by), nir_fmul(b, cy, bx));
    nir_def *v = nir_fsub(b, nir_fmul(b, ax, cy), nir_fmul(b, ay, cx));
@@ -353,9 +347,9 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
    {
       nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
 
-      nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, v_a, kz));
-      nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, v_b, kz));
-      nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, v_c, kz));
+      nir_def *az = nir_fmul(b, sz, v_az);
+      nir_def *bz = nir_fmul(b, sz, v_bz);
+      nir_def *cz = nir_fmul(b, sz, v_cz);
 
       nir_def *t =
          nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
@@ -366,9 +360,10 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tma
 
       nir_push_if(b, det_cond_front);
       {
-         t = nir_fdiv(b, t, det);
-         v = nir_fdiv(b, v, det);
-         w = nir_fdiv(b, w, det);
+         nir_def *inv_det = nir_fdiv(b, nir_imm_float(b, 1.0f), det);
+         t = nir_fmul(b, t, inv_det);
+         v = nir_fmul(b, v, inv_det);
+         w = nir_fmul(b, w, inv_det);
 
          nir_def *indices[4] = {t, det, v, w};
          nir_store_var(b, result, nir_vec(b, indices, 4), 0xf);
@@ -574,9 +569,20 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
 
       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
 
+      static_assert(HK_BVH_NODE_PREFETCH_SIZE == 56, "vectorized prefetch size");
       nir_def *node_data[HK_BVH_NODE_PREFETCH_SIZE / 4];
-      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
-         node_data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
+      for (uint32_t i = 0; i < 3; i++) {
+         nir_def *v = nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, i * 16),
+                                      .align_mul = 4);
+         for (uint32_t c = 0; c < 4; c++)
+            node_data[i * 4 + c] = nir_channel(b, v, c);
+      }
+      {
+         nir_def *v = nir_load_global(b, 2, 32, nir_iadd_imm(b, node_addr, 48),
+                                      .align_mul = 4);
+         node_data[12] = nir_channel(b, v, 0);
+         node_data[13] = nir_channel(b, v, 1);
+      }
 
       nir_def *tmax = nir_load_deref(b, args->vars.tmax);
 
@@ -617,12 +623,12 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                nir_store_deref(b, args->vars.current_node, nir_imm_int(b, HK_BVH_ROOT_NODE), 0x1);
 
                /* Transform the ray into object space */
+               nir_def *obj_dir = hk_mul_vec3_mat(b, args->dir, wto_matrix, false);
                nir_store_deref(b, args->vars.origin,
                                hk_mul_vec3_mat(b, args->origin, wto_matrix, true), 7);
-               nir_store_deref(b, args->vars.dir,
-                               hk_mul_vec3_mat(b, args->dir, wto_matrix, false), 7);
+               nir_store_deref(b, args->vars.dir, obj_dir, 7);
                nir_store_deref(b, args->vars.inv_dir,
-                               nir_fdiv(b, vec3ones, nir_load_deref(b, args->vars.dir)), 7);
+                               nir_fdiv(b, vec3ones, obj_dir), 7);
             }
             nir_pop_if(b, NULL);
          }
@@ -647,7 +653,7 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       {
          nir_def *result = hk_build_intersect_ray_tri(
             b, node_data, tmax, nir_load_deref(b, args->vars.origin),
-            nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));
+            nir_load_deref(b, args->vars.dir));
 
          hk_build_triangle_case(b, args, &ray_flags, result, node_addr, node_data);
       }
