@@ -153,8 +153,11 @@ hk_descriptor_stride_align_for_type(
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       *stride = *alignment = sizeof(struct hk_buffer_address);
+      break;
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      *stride = *alignment = sizeof(struct hk_storage_buffer_address);
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:

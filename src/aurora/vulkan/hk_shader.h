@@ -1615,8 +1615,12 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
                       bool null_descriptor, bool map_metadata,
                       bool shader_64bit_indexing)
 {
-   if (shader_64bit_indexing)
-      return nir_address_format_64bit_global;
+   if (shader_64bit_indexing) {
+      if (null_descriptor ||
+          robustness != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+         return nir_address_format_64bit_bounded_global_64bit_offset;
+      return nir_address_format_64bit_global_64bit_offset;
+   }
 
    /* A null buffer descriptor has a zero range.  Preserve that range through
     * explicit-I/O lowering even when ordinary robustness is disabled so null

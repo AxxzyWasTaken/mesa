@@ -1989,6 +1989,18 @@ vtn_mode_to_address_format(struct vtn_builder *b, enum vtn_variable_mode mode)
       return b->options->ubo_addr_format;
 
    case vtn_variable_mode_ssbo:
+      if (b->shader->info.shader_64bit_indexing) {
+         switch (b->options->ssbo_addr_format) {
+         case nir_address_format_64bit_bounded_global:
+         case nir_address_format_64bit_bounded_global_map:
+            return nir_address_format_64bit_bounded_global_64bit_offset;
+         case nir_address_format_64bit_global_32bit_offset:
+         case nir_address_format_64bit_global_32bit_offset_map:
+            return nir_address_format_64bit_global_64bit_offset;
+         default:
+            break;
+         }
+      }
       return b->options->ssbo_addr_format;
 
    case vtn_variable_mode_phys_ssbo:
@@ -3375,9 +3387,13 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
          }
       };
       struct vtn_pointer *array = vtn_pointer_dereference(b, ptr, &chain);
+      struct vtn_type *res_type = vtn_get_type(b, w[1]);
+      unsigned bit_size = glsl_get_bit_size(res_type->type);
+      vtn_fail_if(bit_size != 32 && bit_size != 64,
+                  "OpArrayLength result type must be 32- or 64-bit integer");
 
       nir_def *array_length =
-         nir_deref_buffer_array_length(&b->nb, 32,
+         nir_deref_buffer_array_length(&b->nb, bit_size,
                                        vtn_pointer_to_ssa(b, array),
                                        .access=ptr->access | struct_type->access);
 

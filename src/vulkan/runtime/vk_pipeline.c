@@ -1449,6 +1449,9 @@ vk_pipeline_to_shader_flags(VkPipelineCreateFlags2KHR pipeline_flags,
       shader_flags |= VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
    }
 
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT)
+      shader_flags |= VK_SHADER_CREATE_64_BIT_INDEXING_BIT_EXT;
+
    /* Independent sets has no impact on compute shaders since there is only
     * ever one shader in the pipeline.
     */

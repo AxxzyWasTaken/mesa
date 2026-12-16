@@ -3527,6 +3527,15 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                         BITFIELD64_BIT(dyn_buffer_start + j);
                      dst_dyn[j].base_addr = new_addr;
                   }
+                  const uint64_t new_size64 = set->dynamic_buffer_sizes
+                                                 ? set->dynamic_buffer_sizes[j]
+                                                 : src_dyn[j].size;
+                  if (desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] !=
+                      new_size64) {
+                     desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] =
+                        new_size64;
+                     non_dynbuf_root_changed = true;
+                  }
                }
             } else {
                for (uint32_t j = 0; j < dyn_count; ++j) {
@@ -3540,6 +3549,15 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                      dynbuf_changed_mask |=
                         BITFIELD64_BIT(dyn_buffer_start + j);
                      dst_dyn[j] = addr;
+                  }
+                  const uint64_t new_size64 = set->dynamic_buffer_sizes
+                                                 ? set->dynamic_buffer_sizes[j]
+                                                 : addr.size;
+                  if (desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] !=
+                      new_size64) {
+                     desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] =
+                        new_size64;
+                     non_dynbuf_root_changed = true;
                   }
                }
                /* Writing dynamic_buffers[] under a new set or layout could
