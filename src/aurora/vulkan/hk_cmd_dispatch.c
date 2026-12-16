@@ -2186,7 +2186,14 @@ hk_g17p_append_indirect_launch(
    return true;
 }
 
-#define HK_G17P_MAX_PENDING_INDIRECT 64u
+/* A batch of indirect launches ends where ordering needs it, or where its
+ * main launches would no longer fit one fresh control-stream chunk:
+ * hk_flush_pending_indirect() reserves them contiguously, so that no stream
+ * link separates two bare launches. Each batch ends in a barrier that waits
+ * for all of its launches, so a smaller limit only adds drains. */
+#define HK_G17P_MAX_PENDING_INDIRECT                                          \
+   ((HK_CS_CHUNK_SIZE - AGX_CDM_STREAM_LINK_LENGTH - HK_CS_SPACE_PADDING) /   \
+    AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE)
 
 void
 hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
@@ -2198,9 +2205,8 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       util_dynarray_num_elements(&cs->pending_indirect,
                                  struct hk_g17p_pending_indirect);
    assert(count <= HK_G17P_MAX_PENDING_INDIRECT);
-   struct hk_g17p_pending_indirect entries[HK_G17P_MAX_PENDING_INDIRECT];
-   memcpy(entries, cs->pending_indirect.data,
-          count * sizeof(struct hk_g17p_pending_indirect));
+   /* Clearing keeps the storage: nothing below appends to the batch. */
+   const struct hk_g17p_pending_indirect *entries = cs->pending_indirect.data;
    util_dynarray_clear(&cs->pending_indirect);
 
    /* On G15, CDM fetch of an indirect geometry block needs a wide visibility

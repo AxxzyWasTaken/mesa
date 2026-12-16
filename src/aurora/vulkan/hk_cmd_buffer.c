@@ -10444,7 +10444,7 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Otherwise, we need to allocate a new command buffer. We use memory owned
     * by the batch to simplify lifetime management for the BO.
     */
-   size_t size = 65536;
+   size_t size = HK_CS_CHUNK_SIZE;
    struct agx_ptr T = hk_pool_alloc(cmd, size, 256);
    if (!T.cpu)
       return;
