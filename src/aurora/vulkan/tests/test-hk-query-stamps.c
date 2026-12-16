@@ -5473,7 +5473,7 @@ main(int argc, char **argv)
     * queried-queue cache: retire 2 overlapping stamps per queue across 40
     * queues via drmSyncobjQuery and verify exactly 1 ioctl per queue. */
    reset_mock_syncobj();
-   struct hk_queue many_queues[40];
+   static struct hk_queue many_queues[40];
    for (unsigned q = 0; q < ARRAY_SIZE(many_queues); ++q) {
       const uint32_t handle = 10u + q;
       init_fake_queue(&many_queues[q], handle, 5);
