@@ -680,6 +680,13 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
+      /* nir_opt_loop peels a loop with an unroll hint one iteration at a
+       * time while its exit condition folds. The peel that takes the exit
+       * leaves the rest of the loop behind an if that folds to the other
+       * side, with its counter already past the exit value. Remove it here,
+       * or the next round peels it again, and so on without end.
+       */
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
       if (agx_nir_has_loop(nir)) {
          nir_foreach_function_impl(impl, nir)
             hk_keep_ray_query_loops(&impl->body);
