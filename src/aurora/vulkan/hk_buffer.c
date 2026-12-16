@@ -981,6 +981,9 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          assert(buffer->vk.device_address == 0);
          buffer->vk.device_address =
             hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
+         buffer->gpu_cached =
+            dev->dev.aurora_v2 != NULL && mem->bo != NULL &&
+            agx_aurora_cache_mapping(dev->dev.aurora_v2, mem->bo->flags);
          if (!(mem->bo->flags &
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
             buffer->storage_backing_handle = mem->bo->handle;

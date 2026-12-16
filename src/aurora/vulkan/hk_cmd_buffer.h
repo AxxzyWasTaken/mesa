@@ -1553,9 +1553,13 @@ enum hk_g17p_range_source {
     * root + offset in full-root mode, or from a narrow 16-byte upload when
     * only blend constants changed. */
    HK_G17P_RANGE_SOURCE_BLEND_CONST = 10,
-   /* Uploaded while collecting the ranges (combined-sampler pointers,
-    * spilled render-target descriptors), or a buffer span the buffer does
-    * not wholly cover: not re-derivable. */
+   /* A split DMA's prefix guards the following constant zero-page tail.
+    * A wholly out-of-bounds span has no prefix to perform that check. */
+   HK_G17P_RANGE_SOURCE_BUFFER_PREFIX,
+   HK_G17P_RANGE_SOURCE_BUFFER_ZERO,
+   HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER,
+   HK_G17P_RANGE_SOURCE_SPILLED_RTS,
+   /* No replay recipe for this upload. */
    HK_G17P_RANGE_SOURCE_UPLOADED,
 };
 
@@ -1611,8 +1615,8 @@ struct hk_g17p_launch {
    bool has_general_root;
    /* Bitmask of hk_root_dirty_bits that invalidate a root-backed range in this
     * launch (0 when every range comes from sets/buffers/constants rather than
-    * gfx->root), bitmask of descriptor sets referenced by SET/BUFFER/sets-only
-    * ROOT ranges, and whether any BUFFER range reads root.dynamic_buffers[]. */
+    * gfx->root), bitmask of descriptor sets referenced by the launch, and
+    * whether any buffer span reads root.dynamic_buffers[]. */
    uint16_t set_mask;
    uint8_t root_dirty_deps;
    /* Non-zero (8 * (1 + set_count)) when the launch's only ROOT range is the
@@ -1625,9 +1629,18 @@ struct hk_g17p_launch {
    /* Fragment launch eligible for narrow 16-byte blend-constant upload bypass. */
    bool blend_const_bypass_ok;
    bool simple_sources;
+   /* These ranges must be checked even when the root is clean. */
+   bool recheck_ranges;
    uint32_t root_src_mask;
    uint16_t push_min_B;
    uint16_t push_size_B;
+   /* Immutable combined-sampler upload in offset[], keyed by set 0 and
+    * the device sampler heap used to construct the pointer pair. */
+   const struct hk_descriptor_set *sampler_set;
+   uint64_t sampler_set_addr;
+   uint64_t sampler_heap_addr;
+   uint32_t sampler_update_seq;
+   uint32_t sampler_count;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Descriptor set of a SET or BUFFER range; HK_G17P_LAUNCH_ROOT_SET for a
     * BUFFER range whose descriptor is in the root. */
@@ -1636,7 +1649,7 @@ struct hk_g17p_launch {
    uint16_t size_halfs[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Byte of a BUFFER range's descriptor in its root or set. */
    uint16_t descriptor_B[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   /* Root/set/buffer offset, or the address of a constant range. */
+   /* Root/set/buffer offset, or the address of an immutable range. */
    uint64_t offset[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 };
 
@@ -2068,6 +2081,10 @@ struct hk_graphics_state {
        * (hk_g17p_texture_state_pointer). */
       uint64_t published[2];
       uint64_t address;
+      /* A misaligned texture is copied, so its bytes can change even when
+       * both GPU addresses stay the same. */
+      const struct hk_descriptor_set *set;
+      uint32_t update_seq;
    } g17p_combined_sampler_pointers[32];
 
    /* Dynamic graphics state snapshot for g17p_bind_tail (kept out of

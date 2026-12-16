@@ -19,6 +19,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_image_view.h"
 #include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_physical_device.h"
 #include "vk_alloc.h"
@@ -2056,7 +2057,87 @@ run(struct fixture *f, const char *name, unsigned change_every, unsigned batches
 }
 
 static void
-graphics_launch_replay_correctness(struct fixture *f)
+measure_relaunch(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                 struct hk_linked_shader *linked, const char *name,
+                 unsigned batches)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   const uint64_t program = hk_upload_usc_words(cmd, fs, linked);
+   CHECK(program);
+   const unsigned programs = cmd->ioto.programs;
+   const unsigned draws = batches * 16;
+   /* Keep the loader, upload caches and admission hot in both runs. Evict
+    * just the recipe to measure the cost of recollecting on each draw. */
+   for (unsigned replay = 0; replay < 2; ++replay) {
+      const uint64_t start = now_ns();
+      for (unsigned d = 0; d < draws; ++d) {
+         if (!replay)
+            hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+         CHECK(hk_upload_usc_words(cmd, fs, linked) == program);
+      }
+      const uint64_t elapsed = now_ns() - start;
+      CHECK(cmd->ioto.programs == programs);
+      printf("relaunch_%s mode=%s draws=%u ns_per_draw=%.2f\n", name,
+             replay ? "warm" : "recollect", draws, (double)elapsed / draws);
+   }
+}
+
+static void
+range_relaunch_bench(struct fixture *f, struct hk_linked_shader *linked,
+                     unsigned batches)
+{
+   struct hk_cmd_buffer *cmd = &f->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader fs = {0};
+   fs.info.stage = fs.b.info.stage = MESA_SHADER_FRAGMENT;
+   fs.info.agx3_root_uniform = 12;
+   struct hk_descriptor_set_layout layout = {.native_sampler_indices = true};
+   uint8_t data[64] = {0};
+   struct hk_descriptor_set set = {
+      .layout = &layout, .mapped_ptr = data, .size = sizeof(data), .addr = 0x300000,
+   };
+   gfx->descriptors.sets[0] = &set;
+   gfx->descriptors.root.sets[0] = set.addr;
+   f->dev.samplers.table.bo = linked->b.bo;
+   f->dev.samplers.table.alloc = 16;
+   fs.info.agx3_combined_sampler_valid = true;
+   fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
+   measure_relaunch(cmd, &fs, linked, "combined_sampler", batches);
+
+   fs.info.agx3_combined_sampler_valid = false;
+   linked->g17p_emrt_heap_base = 8;
+   f->dev.sampled_images.base_va = 0x500000;
+   f->dev.rodata.indexed_heap_pointers = 0x600000;
+   struct hk_image_view view = {0};
+   view.planes[0].emrt_pbe_valid = true;
+   view.planes[0].emrt_read_heap_index = 1;
+   gfx->render.color_att_count = 1;
+   gfx->render.color_att[0].iview = &view;
+   gfx->render.tilebuffer.spilled[0] = true;
+   measure_relaunch(cmd, &fs, linked, "spilled_rt", batches);
+
+   gfx->render.tilebuffer.spilled[0] = false;
+   linked->g17p_emrt_heap_base = 0;
+   fs.b.info.agx3_uniform_dma_count = 1;
+   fs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER, .pointer = fs.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .dest = 32, .halfs = 8,
+   };
+   gfx->descriptors.root.dynamic_buffers[0] =
+      (struct hk_buffer_address){.base_addr = 0x700000, .size = 8};
+   measure_relaunch(cmd, &fs, linked, "partial_buffer", batches);
+   f->dev.samplers.table.bo = NULL;
+   f->dev.samplers.table.alloc = 0;
+   f->dev.sampled_images.base_va = 0;
+   f->dev.rodata.indexed_heap_pointers = 0;
+   hk_g17p_linked_graphics_cache_finish(&f->dev, linked);
+   reset(f);
+}
+
+static void
+graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
 {
    struct hk_cmd_buffer *cmd = &f->cmd;
    const uint64_t shader_base = UINT64_C(0x1000000000);
@@ -2216,6 +2297,12 @@ graphics_launch_replay_correctness(struct fixture *f)
       const uint64_t fs_mesh2 = hk_upload_usc_words(cmd, hw_fs, &linked_fs);
       CHECK(fs_mesh2 == fs_mesh1);
       CHECK(cmd->ioto.programs == progs_after_mesh1);
+
+      if (i == 0) {
+         cmd->state.gfx.shaders[MESA_SHADER_MESH] = NULL;
+         cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = f->vs_api;
+         range_relaunch_bench(f, &linked_fs, batches);
+      }
 
       /* M5 MSAA/MRT layout where g17p_rt0_layout_supported is false: M5 admits,
        * caches admission, and hits launch replay; HAL200 stays refused. */
@@ -5259,7 +5346,7 @@ main(int argc, char **argv)
    dynamic_range_rebind_correctness(f);
    descriptor_rebind_invalidation(f);
    reuse_correctness(f);
-   graphics_launch_replay_correctness(f);
+   graphics_launch_replay_correctness(f, batches);
    vertex_input_elision_correctness(f);
    xfer_clean_isolation_correctness(f);
    combined_sampler_retention_correctness(f);

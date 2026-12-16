@@ -1467,15 +1467,18 @@ if with_tests
       '-Wl,--wrap=drmSyncobjCreate', '-Wl,--wrap=drmSyncobjReset',
       '-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmSyncobjExportSyncFile',
       '-Wl,--wrap=ioctl']), suite : ['asahi'])
-  test('hk_agx3c_lazy_sparse_bda', executable('hk_agx3c_lazy_sparse_bda_test',
+  lazy_sparse_bda_test = executable('hk_agx3c_lazy_sparse_bda_test',
     files('tests/test-hk-agx3c-lazy-sparse-bda.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=hk_device_ensure_geometry_heap']),
-    timeout : 60, suite : ['asahi'])
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach group : ['g17s', 'g17g', 'g17p', 'classic', 'border']
+    test('hk_agx3c_lazy_sparse_bda_' + group, lazy_sparse_bda_test,
+      args : [group], suite : ['asahi'])
+  endforeach
   test('hk_late_desc_lazy_twin_patch', executable('hk_late_desc_lazy_twin_patch_test',
     files('tests/test-hk-late-desc-lazy-twin-patch.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
