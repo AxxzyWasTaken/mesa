@@ -6683,3 +6683,250 @@ TEST(AGX3VisionOpts, HoistRuntimeUnrollGuardBound)
       ralloc_free(b.shader);
    }
 }
+
+/* Cross-block word pairs: the predecessor loads one word of a two-word record
+ * and branches on its bounds selection, and the block it falls into loads the
+ * other word with its own selection. */
+struct xb_word_case {
+   int k_off = 4;
+   int l_off = 0;
+   unsigned k_comps = 1;
+   bool l_spec = true;
+   bool l_reorder = true;
+   bool store_after_k = false;
+   bool pop_exec_end = false;
+   bool extra_pred = false;
+   bool alu_before_l = false;
+   bool other_index = false;
+   bool latch = false;
+};
+
+struct xb_word_result {
+   bool progress;
+   unsigned pred_loads, block_loads;
+   agx_instr *merged;
+   agx_index k_dest, l_dest;
+   unsigned selections;
+};
+
+static xb_word_result
+run_xb_word_case(void *mem, const xb_word_case &c)
+{
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key *key = rzalloc(mem, agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   b->shader->key = key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_block *pred = agx_start_block(b->shader);
+   util_dynarray_init(&pred->predecessors, pred);
+   agx_block *blk = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index bound = agx_uniform(8, AGX_SIZE_32);
+   agx_index idx = agx_mov_imm(b, 32, 3);
+   agx_index idx2 = agx_mov_imm(b, 32, 5);
+
+   agx_index k_dest = c.k_comps == 1
+                         ? agx_temp(b->shader, AGX_SIZE_32)
+                         : agx_vec_temp(b->shader, AGX_SIZE_32, c.k_comps);
+   agx_instr *K = agx_device_load_to(b, k_dest, base, idx, AGX_FORMAT_I32,
+                                     BITFIELD_MASK(c.k_comps), 2, false);
+   K->memory_byte_offset = c.k_off;
+   K->memory_can_reorder = true;
+   K->memory_can_speculate = true;
+   agx_index k_word = k_dest;
+   if (c.k_comps > 1) {
+      agx_instr *split = agx_split(b, c.k_comps, k_dest);
+      agx_foreach_dest(split, d)
+         split->dest[d] = agx_temp(b->shader, AGX_SIZE_32);
+      k_word = split->dest[0];
+   }
+   agx_index k_sel =
+      agx_icmpsel(b, idx, bound, k_word, agx_zero(), AGX_ICOND_ULT);
+   if (c.store_after_k)
+      agx_device_store(b, k_sel, base, agx_immediate(64), AGX_FORMAT_I32, 1,
+                       0, false);
+   if (c.pop_exec_end)
+      agx_pop_exec(b, 1);
+   else
+      agx_if_icmp(b, k_sel, agx_zero(), 1, AGX_ICOND_UEQ, true, NULL);
+
+   agx_block_add_successor(pred, blk);
+   if (c.latch) {
+      pred->loop_header = true;
+      agx_block_add_successor(pred, pred);
+   } else {
+      agx_block_add_successor(pred, join);
+   }
+
+   b->cursor = agx_after_block(blk);
+   if (c.alu_before_l)
+      agx_unit_test(b, agx_fadd(b, bound, bound));
+   agx_index l_dest = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *L = agx_device_load_to(b, l_dest, base,
+                                     c.other_index ? idx2 : idx,
+                                     AGX_FORMAT_I32, 1, 2, false);
+   L->memory_byte_offset = c.l_off;
+   L->memory_can_reorder = c.l_reorder;
+   L->memory_can_speculate = c.l_spec;
+   agx_unit_test(b, agx_icmpsel(b, idx, bound, l_dest, agx_zero(),
+                                AGX_ICOND_ULT));
+   agx_block_add_successor(blk, join);
+   if (c.extra_pred)
+      agx_block_add_successor(join, blk);
+
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, k_sel);
+
+   xb_word_result r = {};
+   r.k_dest = k_dest;
+   r.l_dest = l_dest;
+   r.progress = agx3_merge_m5_word_loads(b->shader);
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_ICMPSEL)
+            r.selections++;
+         if (I->op != AGX_OPCODE_DEVICE_LOAD)
+            continue;
+         if (block == pred) {
+            r.pred_loads++;
+            if (I->mask == 0x3)
+               r.merged = I;
+         } else if (block == blk) {
+            r.block_loads++;
+         }
+      }
+   }
+   return r;
+}
+
+TEST(AGX3CrossBlockWordPair, MergesTopOfBlockWordIntoPredecessor)
+{
+   void *mem = ralloc_context(NULL);
+   xb_word_result r = run_xb_word_case(mem, {});
+   EXPECT_TRUE(r.progress);
+   EXPECT_EQ(r.pred_loads, 1u);
+   EXPECT_EQ(r.block_loads, 0u);
+   ASSERT_NE(r.merged, nullptr);
+   EXPECT_EQ(r.merged->memory_byte_offset, 0);
+   EXPECT_TRUE(r.merged->memory_can_reorder);
+   EXPECT_TRUE(r.merged->memory_can_speculate);
+   EXPECT_FALSE(r.merged->coherent);
+   EXPECT_EQ(r.merged->shift, 2u);
+
+   /* The lower word (+0) is the block's, the upper (+4) the predecessor's. */
+   agx_instr *split = agx_next_op(r.merged);
+   ASSERT_EQ(split->op, AGX_OPCODE_SPLIT);
+   EXPECT_TRUE(agx_is_equiv(split->dest[0], r.l_dest));
+   EXPECT_TRUE(agx_is_equiv(split->dest[1], r.k_dest));
+
+   /* Both bounds selections stay. */
+   EXPECT_EQ(r.selections, 2u);
+   ralloc_free(mem);
+}
+
+TEST(AGX3CrossBlockWordPair, MergesEitherWordOrder)
+{
+   void *mem = ralloc_context(NULL);
+   xb_word_case c;
+   c.k_off = 8;
+   c.l_off = 12;
+   xb_word_result r = run_xb_word_case(mem, c);
+   EXPECT_TRUE(r.progress);
+   EXPECT_EQ(r.block_loads, 0u);
+   ASSERT_NE(r.merged, nullptr);
+   EXPECT_EQ(r.merged->memory_byte_offset, 8);
+   agx_instr *split = agx_next_op(r.merged);
+   ASSERT_EQ(split->op, AGX_OPCODE_SPLIT);
+   EXPECT_TRUE(agx_is_equiv(split->dest[0], r.k_dest));
+   EXPECT_TRUE(agx_is_equiv(split->dest[1], r.l_dest));
+   ralloc_free(mem);
+}
+
+/* Each case breaks one condition and leaves both loads where they are. */
+TEST(AGX3CrossBlockWordPair, KeepsLoadsThatMayNotMove)
+{
+   struct {
+      const char *name;
+      xb_word_case c;
+   } cases[] = {
+      {"not speculatable", {}},
+      {"not reorderable", {}},
+      {"store after predecessor load", {}},
+      {"predecessor restores lanes", {}},
+      {"block has two predecessors", {}},
+      {"other work first in block", {}},
+      {"different index", {}},
+      {"words not adjacent", {}},
+      {"loop exit", {}},
+      {"overlaps vector", {}},
+      {"next to vector", {}},
+   };
+   cases[0].c.l_spec = false;
+   cases[1].c.l_reorder = false;
+   cases[2].c.store_after_k = true;
+   cases[3].c.pop_exec_end = true;
+   cases[4].c.extra_pred = true;
+   cases[5].c.alu_before_l = true;
+   cases[6].c.other_index = true;
+   cases[7].c.k_off = 8;
+   cases[8].c.latch = true;
+   cases[9].c.k_comps = 4;
+   cases[9].c.k_off = 96;
+   cases[9].c.l_off = 100;
+   cases[10].c.k_comps = 3;
+   cases[10].c.k_off = 0;
+   cases[10].c.l_off = 12;
+
+   for (const auto &t : cases) {
+      SCOPED_TRACE(t.name);
+      void *mem = ralloc_context(NULL);
+      xb_word_result r = run_xb_word_case(mem, t.c);
+      EXPECT_FALSE(r.progress);
+      EXPECT_EQ(r.pred_loads, 1u);
+      EXPECT_EQ(r.block_loads, 1u);
+      EXPECT_EQ(r.merged, nullptr);
+      ralloc_free(mem);
+   }
+}
+
+/* A merged in-block load may only be speculated if every word it reads may. */
+TEST(AGX3CrossBlockWordPair, InBlockMergeKeepsSpeculation)
+{
+   for (bool second_spec : {true, false}) {
+      SCOPED_TRACE(second_spec);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      agx_index d[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         d[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_device_load_to(b, d[i], base, idx, AGX_FORMAT_I32,
+                                           1, 2, false);
+         I->memory_byte_offset = 4 * i;
+         I->memory_can_reorder = true;
+         I->memory_can_speculate = i == 0 || second_spec;
+      }
+      agx_unit_test(b, agx_iadd(b, d[0], d[1], 0));
+
+      EXPECT_TRUE(agx3_merge_m5_word_loads(b->shader));
+      unsigned loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            loads++;
+            EXPECT_EQ(I->mask, 0x3u);
+            EXPECT_EQ(I->memory_can_speculate, second_spec);
+         }
+      }
+      EXPECT_EQ(loads, 1u);
+      ralloc_free(mem);
+   }
+}
