@@ -18,7 +18,13 @@
  * 4. compares both colour targets, depth, the storage image and the atomic
  *    counter of the two draws with each other and with a CPU reference.
  *
- * Usage: brl-vulkan-inline-blend-mrt-effects   Exit status 0 = pass, 77 = skip.
+ * With "discard", the fragment shader instead demotes twice after its loop and
+ * writes neither depth nor memory, the shape of an alpha-tested vkd3d-proton
+ * pixel shader: both kills and the final coverage update precede the merged
+ * program's colour transaction. Demoted pixels keep the clear values.
+ *
+ * Usage: brl-vulkan-inline-blend-mrt-effects [discard]
+ * Exit status 0 = pass, 77 = skip.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -277,7 +283,8 @@ static uint8_t unorm8(float x) {
 
 static unsigned absdiff(unsigned a, unsigned b) { return a > b ? a - b : b - a; }
 
-int main(void) {
+int main(int argc, char **argv) {
+  const bool discard = argc > 1 && !strcmp(argv[1], "discard");
   /* Every run must compile: a cached program would skip what is tested. */
   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
   /* Reports each inline-blend program as compiled or refused. */
@@ -298,12 +305,17 @@ int main(void) {
   }
   VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+  VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &eds3};
   VkPhysicalDeviceFeatures2 features = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &eds3};
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &vk13};
   vkGetPhysicalDeviceFeatures2(pdev, &features);
   if (!eds3.extendedDynamicState3RasterizationSamples ||
-      !features.features.fragmentStoresAndAtomics) {
-    printf("SKIP: no dynamic rasterization samples or fragment stores\n");
+      !features.features.fragmentStoresAndAtomics ||
+      (discard && !vk13.shaderDemoteToHelperInvocation)) {
+    printf("SKIP: no dynamic rasterization samples, fragment stores or "
+           "demote\n");
     return 77;
   }
   CHECK(vkCreateDevice(pdev, &(VkDeviceCreateInfo){
@@ -311,6 +323,7 @@ int main(void) {
       .pNext = &(VkPhysicalDeviceVulkan13Features){
           .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
           .dynamicRendering = VK_TRUE,
+          .shaderDemoteToHelperInvocation = discard,
           .pNext = &(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT){
               .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
               .extendedDynamicState3RasterizationSamples = VK_TRUE}},
@@ -387,7 +400,9 @@ int main(void) {
           VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4}}, NULL, &layout));
 
   VkShaderModule vs = module(mrt_effects_vert, sizeof(mrt_effects_vert));
-  VkShaderModule fs = module(mrt_effects_frag, sizeof(mrt_effects_frag));
+  VkShaderModule fs =
+      discard ? module(mrt_discard_frag, sizeof(mrt_discard_frag))
+              : module(mrt_effects_frag, sizeof(mrt_effects_frag));
   const VkPipelineColorBlendAttachmentState blend = {
       .blendEnable = VK_TRUE,
       .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
@@ -463,6 +478,7 @@ int main(void) {
     background += compile_count_end_find(&bg, outcome, seen, 2);
   }
   const unsigned compiled = seen[0], refused = seen[1];
+  const unsigned expected_hits = discard ? 0 : W * H / 2;
 
   /* 3. The merged program. */
   const unsigned second = draw(pool, p, &result[1], NULL);
@@ -471,12 +487,15 @@ int main(void) {
   /* 4. Compare. Colour c0 = (x, y, acc / 4, 1/2) / 2 and
    * c1 = (acc / 8, y, x, 1/4) / 4 at p = pixel centre / 2, blended ONE,
    * ONE_MINUS_SRC_ALPHA over the clear colours; depth x / 2 + 1/4; marks
-   * y * 64 + x + 1 in even columns. */
+   * y * 64 + x + 1 in even columns. The discard shader leaves rows with
+   * y % 4 == 1 and columns with x % 8 == 2 at the clear values, has depth 0
+   * elsewhere and writes no marks. */
   unsigned colour_ab = 0, colour_ref = 0, depth_ab = 0, depth_ref = 0;
   unsigned marks_ab = 0, marks_ref = 0;
   for (unsigned y = 0; y < H; y++) {
     for (unsigned x = 0; x < W; x++) {
       const unsigned i = y * W + x;
+      const bool killed = discard && ((y & 3) == 1 || (x & 7) == 2);
       const float px = (x + 0.5f) / W * 0.5f, py = (y + 0.5f) / H * 0.5f;
       const float acc = 0.0625f * (ITERATIONS + (x & 3));
       const float src[2][4] = {
@@ -487,19 +506,20 @@ int main(void) {
           const uint8_t a = ((uint8_t *)result[0].colour[t].map)[i * 4 + c];
           const uint8_t b = ((uint8_t *)result[1].colour[t].map)[i * 4 + c];
           const uint8_t ref =
-              unorm8(src[t][c] + clear[t][c] * (1.0f - src[t][3]));
+              killed ? unorm8(clear[t][c])
+                     : unorm8(src[t][c] + clear[t][c] * (1.0f - src[t][3]));
           colour_ab += absdiff(a, b) > 0;
           colour_ref += absdiff(a, ref) > 1 || absdiff(b, ref) > 1;
         }
       }
       const float za = ((float *)result[0].depth.map)[i];
       const float zb = ((float *)result[1].depth.map)[i];
-      const float zref = px * 0.5f + 0.25f;
+      const float zref = killed ? 1.0f : discard ? 0.0f : px * 0.5f + 0.25f;
       depth_ab += za != zb;
       depth_ref += fabsf(za - zref) > 1e-5f || fabsf(zb - zref) > 1e-5f;
       const uint32_t ma = ((uint32_t *)result[0].marks.map)[i];
       const uint32_t mb = ((uint32_t *)result[1].marks.map)[i];
-      const uint32_t mref = (x & 1) ? 0 : y * 64 + x + 1;
+      const uint32_t mref = (discard || (x & 1)) ? 0 : y * 64 + x + 1;
       marks_ab += ma != mb;
       marks_ref += ma != mref || mb != mref;
     }
@@ -514,7 +534,7 @@ int main(void) {
   printf("values off the reference: colour %u, depth %u, storage image %u\n",
          colour_ref, depth_ref, marks_ref);
   printf("atomic counter: split %u, merged %u, expected %u\n", hits[0],
-         hits[1], W * H / 2);
+         hits[1], expected_hits);
 
   vkDestroyCommandPool(dev, pool, NULL);
   vkDestroyPipeline(dev, p, NULL);
@@ -550,7 +570,7 @@ int main(void) {
     fprintf(stderr, "FAIL: the split and the merged draw differ\n");
     ok = false;
   }
-  if (colour_ref || depth_ref || marks_ref || hits[0] != W * H / 2) {
+  if (colour_ref || depth_ref || marks_ref || hits[0] != expected_hits) {
     fprintf(stderr, "FAIL: a draw is off the reference\n");
     ok = false;
   }
