@@ -5137,30 +5137,39 @@ struct g16_scaled_term {
    bool is_amul;
 };
 
+/* Decompose a 32-bit byte offset into scaled variable terms plus a constant.
+ * Constant contributions accumulate modulo 2^32 (exact for iadd/amul/imul/ishl
+ * and disjoint ior); *const_wrapped records any 32-bit wrap so callers reject
+ * wrapping whenever *saw_uadd_sat is set. */
 static bool
 g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
                       nir_scalar s, uint32_t scale, unsigned depth,
                       struct g16_scaled_term *terms, unsigned *count,
-                      uint64_t *const_sum)
+                      uint64_t *const_sum, bool *saw_uadd_sat,
+                      bool *const_wrapped)
 {
    if (nir_scalar_is_const(s)) {
-      uint64_t v = nir_scalar_as_uint(s);
+      uint64_t v = (uint32_t)nir_scalar_as_uint(s);
       if (v > UINT32_MAX / scale)
-         return false;
+         *const_wrapped = true;
       uint64_t sv = v * scale;
       if (*const_sum > UINT32_MAX - sv)
-         return false;
-      *const_sum += sv;
+         *const_wrapped = true;
+      *const_sum = (uint32_t)(*const_sum + sv);
       return true;
    }
    if (depth && (is_op(s, nir_op_iadd) ||
                  (scale == 1 && is_op(s, nir_op_uadd_sat)))) {
+      if (is_op(s, nir_op_uadd_sat))
+         *saw_uadd_sat = true;
       return g16_collect_add_terms(shader, ranges,
                                    nir_scalar_chase_alu_src(s, 0), scale,
-                                   depth - 1, terms, count, const_sum) &&
+                                   depth - 1, terms, count, const_sum,
+                                   saw_uadd_sat, const_wrapped) &&
              g16_collect_add_terms(shader, ranges,
                                    nir_scalar_chase_alu_src(s, 1), scale,
-                                   depth - 1, terms, count, const_sum);
+                                   depth - 1, terms, count, const_sum,
+                                   saw_uadd_sat, const_wrapped);
    }
    if (depth && is_op(s, nir_op_ior) && s.def->bit_size == 32) {
       nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
@@ -5177,10 +5186,12 @@ g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
                       (UINT64_C(1) << bits)) {
                   return g16_collect_add_terms(shader, ranges, sh, scale,
                                                depth - 1, terms, count,
-                                               const_sum) &&
+                                               const_sum, saw_uadd_sat,
+                                               const_wrapped) &&
                          g16_collect_add_terms(shader, ranges, other, scale,
                                                depth - 1, terms, count,
-                                               const_sum);
+                                               const_sum, saw_uadd_sat,
+                                               const_wrapped);
                }
             }
          }
@@ -5222,11 +5233,16 @@ g16_collect_add_terms(nir_shader *shader, struct hash_table *ranges,
              is_op(base, nir_op_amul)) {
             unsigned saved_count = *count;
             uint64_t saved_const = *const_sum;
+            bool saved_sat = *saw_uadd_sat;
+            bool saved_wrap = *const_wrapped;
             if (g16_collect_add_terms(shader, ranges, base, new_scale,
-                                      depth - 1, terms, count, const_sum))
+                                      depth - 1, terms, count, const_sum,
+                                      saw_uadd_sat, const_wrapped))
                return true;
             *count = saved_count;
             *const_sum = saved_const;
+            *saw_uadd_sat = saved_sat;
+            *const_wrapped = saved_wrap;
          }
          if (*count >= 6)
             return false;
@@ -5293,9 +5309,12 @@ g16_extract_struct_load(nir_shader *shader, struct hash_table *ranges,
    struct g16_scaled_term terms[6];
    unsigned count = 0;
    uint64_t const_sum = 0;
+   bool saw_uadd_sat = false;
+   bool const_wrapped = false;
    if (!g16_collect_add_terms(shader, ranges, nir_scalar_resolved(offset, 0), 1,
-                              6, terms, &count, &const_sum) ||
-       count == 0)
+                              6, terms, &count, &const_sum, &saw_uadd_sat,
+                              &const_wrapped) ||
+       count == 0 || (saw_uadd_sat && const_wrapped))
       return false;
 
    int best = -1;
