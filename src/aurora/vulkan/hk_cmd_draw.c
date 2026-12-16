@@ -4192,11 +4192,12 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    const bool hal300 = agx_chip_hal300_path(dev->dev.chip);
-   const bool direct_resolve = !hal300 && render->g17p_direct_color_resolve;
+   const bool direct_resolve =
+      !hal300 && (render->g17p_direct_color_resolve || render->agx2_resolve_mask);
    /* The rebuilt programs may drop every colour store; HAL300 (M5, G18G) has
     * an empty end-of-tile program only for single-layer, non-spilling colour
     * tiles (hk_build_m5_empty_bg_eot()), multisampled ones included. */
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
+   if (!(agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) ||
        cs != render->zls_first_cs || cmd->in_meta || render->color_read ||
        render->view_mask || render->layer_count > 1 ||
        (hal300 ? !hk_m5_color_imageblock_supported(&render->tilebuffer)
@@ -4290,7 +4291,7 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
    assert(!(render->resumed_in_cb && !hal300 &&
-            render->g17p_direct_color_resolve));
+            (render->g17p_direct_color_resolve || render->agx2_resolve_mask)));
 
    cs->render_pack_full_bg_main = cs->cr.bg.main;
    cs->render_pack_full_eot_main = cs->cr.eot.main;
@@ -4330,7 +4331,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    render->first_draw_seen = true;
    render->color_covered = 0;
    render->depth_covered = false;
-   if (!agx_chip_agx3_path(dev->dev.chip) ||
+   if (!(agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) ||
        cmd->in_meta ||
        cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
