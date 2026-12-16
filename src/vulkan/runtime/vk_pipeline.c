@@ -284,7 +284,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
    _mesa_blake3_init(&ctx);
 
    /* Hash pipeline flags that might affect compilation */
-   pipeline_flags &= VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
+   pipeline_flags &= (VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR |
+                      VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT);
    _mesa_blake3_update(&ctx, &pipeline_flags, sizeof(pipeline_flags));
 
    _mesa_blake3_update(&ctx, &info->flags, sizeof(info->flags));
@@ -943,6 +944,8 @@ vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
    struct vk_pipeline_robustness_state rs;
    vk_pipeline_robustness_state_fill(&device->robustness_state, &rs,
                                      pipeline_info_pNext, info->pNext);
+   rs.shader_64bit_indexing =
+      (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT) != 0;
 
    vk_pipeline_hash_shader_stage(pipeline_flags, info,
                                  &rs, stage->precomp_key);
@@ -962,6 +965,8 @@ vk_pipeline_shader_stage_to_precomp_nir(struct vk_device *device,
 
    vk_pipeline_robustness_state_fill(&device->robustness_state, rs_out,
                                      pipeline_info_pNext, info->pNext);
+   rs_out->shader_64bit_indexing =
+      (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT) != 0;
 
    const struct nir_shader_compiler_options *nir_options =
       ops->get_nir_options(device->physical, stage, rs_out);
@@ -1443,6 +1448,9 @@ vk_pipeline_to_shader_flags(VkPipelineCreateFlags2KHR pipeline_flags,
    if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
       shader_flags |= VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
    }
+
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT)
+      shader_flags |= VK_SHADER_CREATE_64_BIT_INDEXING_BIT_EXT;
 
    /* Independent sets has no impact on compute shaders since there is only
     * ever one shader in the pipeline.

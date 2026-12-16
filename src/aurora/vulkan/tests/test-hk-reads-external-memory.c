@@ -305,7 +305,8 @@ build_ssbo_vs(enum agx_chip chip)
    b.shader->info.internal = false;
 
    const nir_address_format ssbo_fmt = hk_buffer_addr_format(
-      vk_robustness_disabled.storage_buffers, false, hk_ssbo_addr_has_map(chip));
+      vk_robustness_disabled.storage_buffers, false, hk_ssbo_addr_has_map(chip),
+      false);
    const unsigned comps = nir_address_format_num_components(ssbo_fmt);
    const unsigned bits = nir_address_format_bit_size(ssbo_fmt);
    nir_def *idx = nir_vulkan_resource_index(

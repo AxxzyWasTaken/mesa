@@ -307,10 +307,10 @@ test_copy_strided_buffer_array(enum agx_chip chip, bool m5_native_as)
       create_layout(e, 0, &mutable_binding, 1, &mutable_info);
    const uint32_t packed_stride = packed_layout->binding[0].stride;
    const uint32_t strided_stride = strided_layout->binding[0].stride;
-   assert(packed_stride == sizeof(struct hk_buffer_address));
+   assert(packed_stride == sizeof(struct hk_storage_buffer_address));
    assert(strided_stride > packed_stride);
 
-   uint8_t packed[4 * sizeof(struct hk_buffer_address)];
+   uint8_t packed[4 * sizeof(struct hk_storage_buffer_address)];
    uint8_t strided[3 * HK_MAX_DESCRIPTOR_SIZE];
    assert(packed_layout->binding[1].offset == 3 * packed_stride);
    assert(strided_layout->binding[0].offset == 0);
@@ -1234,14 +1234,24 @@ test_base_encoder_parity_vs_8e288e5db(enum agx_chip chip, bool m5_native_as)
             ref_8e288e5db_write_bview_one(
                layout, b, bview_handles[j],
                type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, ref_dst, rem);
-         } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                    type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+         } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
             const struct hk_buffer_address ba = {
                .base_addr = e->buffers[j].vk.device_address + buf_infos[j].offset,
                .size = buf_infos[j].range,
                .sparse_map_page = 0,
             };
             memcpy(ref_dst, &ba, sizeof(ba));
+         } else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            const struct hk_storage_buffer_address sba = {
+               .base = {
+                  .base_addr = e->buffers[j].vk.device_address + buf_infos[j].offset,
+                  .size = buf_infos[j].range,
+                  .sparse_map_page = 0,
+               },
+               .size64 = buf_infos[j].range,
+               ._pad = 0,
+            };
+            memcpy(ref_dst, &sba, sizeof(sba));
          } else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
             uint64_t addr = e->accels[j].addr;
             if (m5_native_as)
@@ -1570,14 +1580,10 @@ test_get_descriptor_ext_parity_and_tail_zeroing(enum agx_chip chip,
                                             ref, data_size);
             assert(memcmp(got, ref, data_size) == 0);
          }
-      } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                 type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+      } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
          for (unsigned v = 0; v < 2; ++v) {
             const VkDescriptorAddressInfoEXT *cur = v == 0 ? &addr_info : &null_addr;
-            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-               info.data.pUniformBuffer = cur;
-            else
-               info.data.pStorageBuffer = cur;
+            info.data.pUniformBuffer = cur;
             memset(got, 0xaa, sizeof(got));
             memset(ref, 0, sizeof(ref));
             hk_GetDescriptorEXT(dev, &info, data_size, got);
@@ -1587,6 +1593,25 @@ test_get_descriptor_ext_parity_and_tail_zeroing(enum agx_chip chip,
                .sparse_map_page = 0,
             };
             memcpy(ref, &ba, sizeof(ba));
+            assert(memcmp(got, ref, data_size) == 0);
+         }
+      } else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+         for (unsigned v = 0; v < 2; ++v) {
+            const VkDescriptorAddressInfoEXT *cur = v == 0 ? &addr_info : &null_addr;
+            info.data.pStorageBuffer = cur;
+            memset(got, 0xaa, sizeof(got));
+            memset(ref, 0, sizeof(ref));
+            hk_GetDescriptorEXT(dev, &info, data_size, got);
+            struct hk_storage_buffer_address sba = {
+               .base = {
+                  .base_addr = v == 0 ? cur->address : AGX_ZERO_PAGE_ADDRESS,
+                  .size = v == 0 ? cur->range : 0,
+                  .sparse_map_page = 0,
+               },
+               .size64 = v == 0 ? cur->range : 0,
+               ._pad = 0,
+            };
+            memcpy(ref, &sba, sizeof(sba));
             assert(memcmp(got, ref, data_size) == 0);
          }
       } else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
@@ -1996,8 +2021,8 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
       uint32_t expected_db;
    } cases[] = {
       {as_only, ARRAY_SIZE(as_only), 8, 8, 8},
-      {buf_types, ARRAY_SIZE(buf_types), 16, 16, 16},
-      {buf_as_types, ARRAY_SIZE(buf_as_types), 16, 16, 16},
+      {buf_types, ARRAY_SIZE(buf_types), 32, 32, 32},
+      {buf_as_types, ARRAY_SIZE(buf_as_types), 32, 32, 32},
       {sampled_only, ARRAY_SIZE(sampled_only), sampled_stride,
        agx2 ? sampled_stride : 8, sampled_db_stride},
       /* On AGX3, sampled_stride is 72 (align 8) and UBO is 16 (align 16), so
@@ -2490,10 +2515,11 @@ test_desc_set_buffer_range_and_accel_guards(void)
       .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
       .data.pStorageBuffer = &huge_buf,
    };
-   struct hk_buffer_address got = {0};
+   struct hk_storage_buffer_address got = {0};
    hk_GetDescriptorEXT(dev, &get_huge, sizeof(got), &got);
-   assert(got.base_addr == UINT64_C(0x40000000));
-   assert(got.size == UINT32_MAX);
+   assert(got.base.base_addr == UINT64_C(0x40000000));
+   assert(got.base.size == UINT32_MAX);
+   assert(got.size64 == UINT64_MAX);
 
    /* Negative control: hk_UpdateDescriptorSets with offset > buffer->size,
     * >4 GiB buffer + VK_WHOLE_SIZE, 64-bit offset+range wraparound, and
@@ -2536,15 +2562,18 @@ test_desc_set_buffer_range_and_accel_guards(void)
       .pBufferInfo = binfos,
    };
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   const struct hk_buffer_address *slots =
-      (const struct hk_buffer_address *)(buf + layout->binding[0].offset);
-   assert(slots[0].base_addr == AGX_ZERO_PAGE_ADDRESS && slots[0].size == 0);
-   assert(slots[1].base_addr == large_buf.vk.device_address &&
-          slots[1].size == UINT32_MAX);
-   assert(slots[2].base_addr == small_buf.vk.device_address + 64 &&
-          slots[2].size == 4096 - 64);
-   assert(slots[3].base_addr == small_buf.vk.device_address + 2048 &&
-          slots[3].size == 2048);
+   const struct hk_storage_buffer_address *slots =
+      (const struct hk_storage_buffer_address *)(buf + layout->binding[0].offset);
+   assert(slots[0].base.base_addr == AGX_ZERO_PAGE_ADDRESS &&
+          slots[0].base.size == 0 && slots[0].size64 == 0);
+   assert(slots[1].base.base_addr == large_buf.vk.device_address &&
+          slots[1].base.size == UINT32_MAX &&
+          slots[1].size64 == (UINT64_C(1) << 33));
+   assert(slots[2].base.base_addr == small_buf.vk.device_address + 64 &&
+          slots[2].base.size == 4096 - 64 &&
+          slots[2].size64 == 4096 - 64);
+   assert(slots[3].base.base_addr == small_buf.vk.device_address + 2048 &&
+          slots[3].base.size == 2048 && slots[3].size64 == 2048);
 
    /* Zero-page / OOB storage buffer write must not record non-zero backing. */
    const VkDescriptorSetLayoutBinding b1 = {
@@ -3226,6 +3255,86 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    destroy_env(e);
 }
 
+static void
+test_copy_dynamic_storage_buffer_sizes(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17S, true);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      .descriptorCount = 2,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, &binding, 1, NULL);
+
+   const size_t set_bytes =
+      sizeof(struct hk_descriptor_set) +
+      layout->vk.dynamic_descriptor_count *
+         (sizeof(struct hk_buffer_address) + sizeof(uint64_t));
+   struct hk_descriptor_set *src = calloc(1, set_bytes);
+   struct hk_descriptor_set *dst = calloc(1, set_bytes);
+   assert(src && dst);
+
+   uint8_t dummy_buf[64] = {0};
+   init_set(src, layout, dummy_buf, sizeof(dummy_buf), true);
+   init_set(dst, layout, dummy_buf, sizeof(dummy_buf), true);
+   src->dynamic_buffer_sizes =
+      (uint64_t *)&src->dynamic_buffers[layout->vk.dynamic_descriptor_count];
+   dst->dynamic_buffer_sizes =
+      (uint64_t *)&dst->dynamic_buffers[layout->vk.dynamic_descriptor_count];
+
+   struct hk_buffer huge = e->buffers[0];
+   const uint64_t five_gib = UINT64_C(5) * 1024 * 1024 * 1024;
+   huge.vk.size = five_gib + 4096;
+
+   const VkDescriptorBufferInfo buf_infos[2] = {
+      {.buffer = hk_buffer_to_handle(&huge), .offset = 64, .range = five_gib},
+      {.buffer = hk_buffer_to_handle(&e->buffers[1]),
+       .offset = 128,
+       .range = 2048},
+   };
+   const VkWriteDescriptorSet w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(src),
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 2,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      .pBufferInfo = buf_infos,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+   assert(src->dynamic_buffer_sizes[0] == five_gib);
+   assert(src->dynamic_buffer_sizes[1] == 2048);
+
+   const VkCopyDescriptorSet copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(src),
+      .srcBinding = 0,
+      .srcArrayElement = 0,
+      .dstSet = hk_descriptor_set_to_handle(dst),
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 2,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+
+   assert(dst->dynamic_buffers[0].base_addr == huge.vk.device_address + 64);
+   assert(dst->dynamic_buffers[0].size == UINT32_MAX);
+   assert(dst->dynamic_buffer_sizes[0] == five_gib);
+   assert(dst->dynamic_buffers[1].base_addr ==
+          e->buffers[1].vk.device_address + 128);
+   assert(dst->dynamic_buffers[1].size == 2048);
+   assert(dst->dynamic_buffer_sizes[1] == 2048);
+
+   free(dst);
+   free(src);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3313,6 +3422,7 @@ main(int argc, char **argv)
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G15G);
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17P);
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17S);
+   test_copy_dynamic_storage_buffer_sizes();
    printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

@@ -165,6 +165,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .SampleMaskPostDepthCoverage = true,
    .SampleRateShading = true,
    .Shader = true,
+   .Shader64BitIndexingEXT = true,
    .ShaderClockKHR = true,
    .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
@@ -5556,6 +5557,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
 
    case SpvExecutionModeMaximallyReconvergesKHR:
       b->shader->info.maximally_reconverges = true;
+      break;
+
+   case SpvExecutionModeShader64BitIndexingEXT:
+      b->shader->info.shader_64bit_indexing = true;
       break;
 
    case SpvExecutionModeLocalSizeId:

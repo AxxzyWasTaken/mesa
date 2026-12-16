@@ -1264,7 +1264,8 @@ main(void)
       layout_non_uab.base.binding_count = 1;
       layout_non_uab.base.binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       layout_non_uab.base.binding[0].array_size = 1;
-      layout_non_uab.base.binding[0].stride = sizeof(struct hk_buffer_address);
+      layout_non_uab.base.binding[0].stride =
+         sizeof(struct hk_storage_buffer_address);
       layout_uab = layout_non_uab;
       layout_uab.base.has_update_after_bind = true;
 

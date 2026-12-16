@@ -311,7 +311,7 @@ check_desc_offset_wraparound(enum agx_chip chip)
    struct hk_descriptor_set_layout *layout =
       create_layout(dev, bindings, ARRAY_SIZE(bindings));
    const uint32_t stride = layout->binding[0].stride;
-   assert(stride == sizeof(struct hk_buffer_address));
+   assert(stride == sizeof(struct hk_storage_buffer_address));
    assert((UINT64_C(1) << 32) % stride == 0);
 
    struct hk_buffer buf0 = {0}, buf_oob = {0};
@@ -340,7 +340,7 @@ check_desc_offset_wraparound(enum agx_chip chip)
       .pBufferInfo = &info0,
    };
    assert(hk_push_descriptor_set_update(&push->set, layout, 1, &w0));
-   uint8_t saved[sizeof(struct hk_buffer_address)];
+   uint8_t saved[sizeof(struct hk_storage_buffer_address)];
    memcpy(saved, push->set.data + layout->binding[0].offset, sizeof(saved));
 
    /* An element index whose 32-bit product with stride wraps to 0 must be
@@ -403,7 +403,7 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
     * allocation and return VK_ERROR_OUT_OF_DEVICE_MEMORY rather than
     * succeeding with bo_size == 0. */
    const uint32_t ssbo_wrap_count =
-      (uint32_t)((UINT64_C(1) << 32) / sizeof(struct hk_buffer_address));
+      (uint32_t)((UINT64_C(1) << 32) / sizeof(struct hk_storage_buffer_address));
    const VkDescriptorPoolSize pool_size_wrap = {
       .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
       .descriptorCount = ssbo_wrap_count,
@@ -1006,8 +1006,8 @@ check_storage_backing_cross_binding_invalidation(enum agx_chip chip)
    struct hk_descriptor_set_layout *layout =
       hk_descriptor_set_layout_from_handle(layout_h);
    assert(layout->binding[0].offset == 0);
-   assert(layout->binding[0].stride == sizeof(struct hk_buffer_address));
-   assert(layout->binding[1].offset == sizeof(struct hk_buffer_address));
+   assert(layout->binding[0].stride == sizeof(struct hk_storage_buffer_address));
+   assert(layout->binding[1].offset == sizeof(struct hk_storage_buffer_address));
 
    uint8_t set_mem[64] = {0};
    struct hk_descriptor_set set = {0};

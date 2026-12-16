@@ -405,6 +405,11 @@ struct hk_root_descriptor_table {
     * global atomics and 32 KiB overflow 64-bit shared atomics. */
    uint64_t shared_atomic64_locks;
 
+   /* Full 64-bit byte ranges matching dynamic_buffers[] for
+    * VK_EXT_shader_64bit_indexing (kept in the root tail to avoid moving
+    * push/dynamic_buffers offsets). */
+   uint64_t dynamic_buffer_sizes[HK_MAX_DYNAMIC_BUFFERS];
+
    /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
     * published to uniform halves [0, 2 * n_out). Must stay the last field
     * (asserted below), so no earlier offset depends on it. */
@@ -427,8 +432,8 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
  * buffers, printf address and the rest of the shared tail keep the offsets
  * they have without it, on every chip; only the size of the table grows. */
 static_assert(hk_root_descriptor_offset(g16_host_unif) ==
-                 hk_root_descriptor_offset(shared_atomic64_locks) +
-                    sizeof(((struct hk_root_descriptor_table *)0)->shared_atomic64_locks),
+                 hk_root_descriptor_offset(dynamic_buffer_sizes) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->dynamic_buffer_sizes),
               "g16_host_unif must directly follow the last shared root field");
 static_assert(sizeof(struct hk_root_descriptor_table) <
                  hk_root_descriptor_offset(g16_host_unif) +
@@ -491,7 +496,8 @@ enum hk_root_reads {
      HK_ROOT_READS_VERTEX_INPUT)                                               \
    X(draw.attrib_base, push, HK_ROOT_READS_VERTEX_INPUT)                       \
    X(push, dynamic_buffers, HK_ROOT_READS_PUSH)                                \
-   X(dynamic_buffers, set_dynamic_buffer_start, HK_ROOT_READS_DYNAMIC_BUFFERS)
+   X(dynamic_buffers, set_dynamic_buffer_start, HK_ROOT_READS_DYNAMIC_BUFFERS) \
+   X(dynamic_buffer_sizes, g16_host_unif, HK_ROOT_READS_DYNAMIC_BUFFERS)
 
 /* The HK_ROOT_READS_* classes a read of root bytes [start_B, end_B) falls
  * in. */

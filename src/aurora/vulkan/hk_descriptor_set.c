@@ -1213,15 +1213,22 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
    }
 }
 
-static struct hk_buffer_address
-get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
+static struct hk_storage_buffer_address
+get_storage_buffer_address(const VkDescriptorBufferInfo *const info,
+                           bool read_only)
 {
-   if (!info)
-      return (struct hk_buffer_address){.base_addr = AGX_ZERO_PAGE_ADDRESS};
+   if (!info) {
+      return (struct hk_storage_buffer_address){
+         .base.base_addr = AGX_ZERO_PAGE_ADDRESS,
+      };
+   }
 
    VK_FROM_HANDLE(hk_buffer, buffer, info->buffer);
-   if (!buffer || info->range == 0 || info->offset >= buffer->vk.size)
-      return (struct hk_buffer_address){.base_addr = AGX_ZERO_PAGE_ADDRESS};
+   if (!buffer || info->range == 0 || info->offset >= buffer->vk.size) {
+      return (struct hk_storage_buffer_address){
+         .base.base_addr = AGX_ZERO_PAGE_ADDRESS,
+      };
+   }
 
    const uint64_t avail = buffer->vk.size - info->offset;
    const uint64_t range =
@@ -1243,10 +1250,13 @@ get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
          sparse_map_page = (uint32_t)(map_addr / AIL_PAGESIZE);
    }
 
-   return (struct hk_buffer_address){
-      .base_addr = addr_range.addr,
-      .size = clamped_size,
-      .sparse_map_page = sparse_map_page,
+   return (struct hk_storage_buffer_address){
+      .base = {
+         .base_addr = addr_range.addr,
+         .size = clamped_size,
+         .sparse_map_page = sparse_map_page,
+      },
+      .size64 = addr_range.range,
    };
 }
 
@@ -1259,7 +1269,8 @@ ordinary_storage_binding(const struct hk_descriptor_set *set, uint32_t binding)
 
    const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[binding];
    return b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !b->flags &&
-          b->array_size == 1 && b->stride == sizeof(struct hk_buffer_address);
+          b->array_size == 1 &&
+          b->stride == sizeof(struct hk_storage_buffer_address);
 }
 
 bool
@@ -1290,39 +1301,47 @@ write_buffer_desc(struct hk_descriptor_set *set,
       VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
       hk_descriptor_set_note_alias_fd_buffer(set, buf);
    }
-   const struct hk_buffer_address desc = get_buffer_address(info, read_only);
+   const struct hk_storage_buffer_address desc =
+      get_storage_buffer_address(info, read_only);
    if (elem >= binding_layout->array_size) {
       hk_invalidate_storage_backings(set);
    } else if (ordinary_storage_binding(set, binding) && elem == 0) {
       VK_FROM_HANDLE(hk_buffer, buffer, info->buffer);
       struct hk_storage_backing *backing = &set->storage_backings[binding];
       *backing = (struct hk_storage_backing){0};
-      if (!read_only && buffer && desc.size > 0 &&
+      if (!read_only && buffer && desc.base.size > 0 &&
           buffer->storage_backing_handle &&
           info->offset <= UINT64_MAX - buffer->storage_backing_offset) {
          *backing = (struct hk_storage_backing){
-            .address = desc.base_addr,
+            .address = desc.base.base_addr,
             .offset = buffer->storage_backing_offset + info->offset,
-            .size = desc.size,
+            .size = desc.base.size,
             .handle = buffer->storage_backing_handle,
          };
       }
    }
 
+   const uint32_t stride = binding_layout->stride;
+   const void *desc_ptr = &desc.base;
+   size_t desc_size = sizeof(desc.base);
+   if (!read_only && stride >= sizeof(desc)) {
+      desc_ptr = &desc;
+      desc_size = sizeof(desc);
+   }
+
    /* A null descriptor in a mutable slot reads as null through any type, so it
     * must not keep the previous descriptor's heap index past the buffer
     * record. All zero is the null of every type on AGX3. */
-   const uint32_t stride = binding_layout->stride;
-   if (info->buffer == VK_NULL_HANDLE && stride > sizeof(desc) &&
+   if (info->buffer == VK_NULL_HANDLE && stride > desc_size &&
        hk_descriptor_generation_is_agx3(set->layout->descriptor_generation)) {
       uint8_t packed[HK_MAX_DESCRIPTOR_SIZE] = {0};
-      memcpy(packed, &desc, sizeof(desc));
+      memcpy(packed, desc_ptr, desc_size);
       write_desc(set, binding, elem, packed, MIN2(stride, sizeof(packed)),
                  batch);
       return;
    }
 
-   write_desc(set, binding, elem, &desc, sizeof(desc), batch);
+   write_desc(set, binding, elem, desc_ptr, desc_size, batch);
 }
 
 /* Publish consecutive buffer records with one cache-clean operation. Mutable
@@ -1346,9 +1365,13 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
 
    hk_invalidate_storage_backings(set);
    const uint32_t stride = set->layout->binding[binding].stride;
+   const size_t entry_size =
+      (!read_only && stride >= sizeof(struct hk_storage_buffer_address))
+         ? sizeof(struct hk_storage_buffer_address)
+         : sizeof(struct hk_buffer_address);
    if (stride == 0)
       return;
-   if (stride != sizeof(struct hk_buffer_address)) {
+   if (stride != entry_size) {
       for (uint32_t i = 0; i < count; ++i) {
          if (i > UINT32_MAX - first_elem)
             break;
@@ -1362,8 +1385,7 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
 
    uint32_t available;
    uint8_t *dst = desc_ubo_data(set, binding, first_elem, &available);
-   const uint32_t write_count =
-      MIN2(count, available / sizeof(struct hk_buffer_address));
+   const uint32_t write_count = MIN2(count, available / (uint32_t)entry_size);
    if (write_count == 0)
       return;
 
@@ -1374,13 +1396,15 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
          VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
       }
-      const struct hk_buffer_address desc = get_buffer_address(info, read_only);
-      memcpy(dst + (size_t)i * sizeof(desc), &desc, sizeof(desc));
+      const struct hk_storage_buffer_address desc =
+         get_storage_buffer_address(info, read_only);
+      const void *src_ptr =
+         entry_size == sizeof(desc) ? (const void *)&desc : (const void *)&desc.base;
+      memcpy(dst + (size_t)i * entry_size, src_ptr, entry_size);
    }
    if (batch)
-      hk_desc_publish_batch_add(
-         batch, set, dst,
-         (size_t)write_count * sizeof(struct hk_buffer_address));
+      hk_desc_publish_batch_add(batch, set, dst,
+                                (size_t)write_count * entry_size);
 }
 
 static void
@@ -1415,7 +1439,11 @@ write_dynamic_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
          VK_FROM_HANDLE(hk_buffer, buf, info->buffer);
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
       }
-      dst[i] = get_buffer_address(info, read_only);
+      const struct hk_storage_buffer_address desc =
+         get_storage_buffer_address(info, read_only);
+      dst[i] = desc.base;
+      if (set->dynamic_buffer_sizes)
+         set->dynamic_buffer_sizes[dyn_start + i] = desc.size64;
    }
 }
 
@@ -1741,6 +1769,17 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                memmove(&dst->dynamic_buffers[dst_dyn_start],
                        &src->dynamic_buffers[src_dyn_start],
                        (size_t)copy_count * sizeof(dst->dynamic_buffers[0]));
+               if (dst->dynamic_buffer_sizes && src->dynamic_buffer_sizes) {
+                  memmove(&dst->dynamic_buffer_sizes[dst_dyn_start],
+                          &src->dynamic_buffer_sizes[src_dyn_start],
+                          (size_t)copy_count *
+                             sizeof(dst->dynamic_buffer_sizes[0]));
+               } else if (dst->dynamic_buffer_sizes) {
+                  for (uint32_t j = 0; j < copy_count; j++) {
+                     dst->dynamic_buffer_sizes[dst_dyn_start + j] =
+                        dst->dynamic_buffers[dst_dyn_start + j].size;
+                  }
+               }
                updated = true;
             }
          }
@@ -2416,18 +2455,27 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    } else {
       size_t dyn_bytes = 0;
+      size_t size64_bytes = 0;
+      size_t total_dyn_bytes = 0;
       size_t mem_size = 0;
       if (__builtin_mul_overflow((size_t)layout->vk.dynamic_descriptor_count,
                                  sizeof(struct hk_buffer_address),
                                  &dyn_bytes) ||
-          __builtin_add_overflow(sizeof(struct hk_descriptor_set), dyn_bytes,
-                                 &mem_size))
+          __builtin_mul_overflow((size_t)layout->vk.dynamic_descriptor_count,
+                                 sizeof(uint64_t), &size64_bytes) ||
+          __builtin_add_overflow(dyn_bytes, size64_bytes, &total_dyn_bytes) ||
+          __builtin_add_overflow(sizeof(struct hk_descriptor_set),
+                                 total_dyn_bytes, &mem_size))
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
       set = vk_object_zalloc(&dev->vk, NULL, mem_size,
                              VK_OBJECT_TYPE_DESCRIPTOR_SET);
       if (!set)
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      set->dynamic_buffer_sizes =
+         layout->vk.dynamic_descriptor_count > 0
+            ? (uint64_t *)&set->dynamic_buffers[layout->vk.dynamic_descriptor_count]
+            : NULL;
    }
 
    uint64_t set_size = layout->non_variable_descriptor_buffer_size;
@@ -2859,12 +2907,9 @@ hk_GetDescriptorEXT(VkDevice _device,
    const VkDescriptorType type = pDescriptorInfo->type;
 
    switch (type) {
-   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
       const VkDescriptorAddressInfoEXT *info =
-         type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-            ? pDescriptorInfo->data.pUniformBuffer
-            : pDescriptorInfo->data.pStorageBuffer;
+         pDescriptorInfo->data.pUniformBuffer;
       /* A null buffer is based at the zero page (hk_buffer_addr_range()). */
       struct hk_buffer_address desc = {
          .base_addr = AGX_ZERO_PAGE_ADDRESS,
@@ -2873,9 +2918,32 @@ hk_GetDescriptorEXT(VkDevice _device,
          desc = (struct hk_buffer_address){
             .base_addr = info->address,
             .size = (uint32_t)MIN2(info->range, (uint64_t)UINT32_MAX),
-            .sparse_map_page = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                                  ? hk_sparse_map_page_at(dev, info->address)
-                                  : 0,
+         };
+      }
+      if (likely(sizeof(desc) <= dataSize)) {
+         memcpy(pDescriptor, &desc, sizeof(desc));
+         hk_get_descriptor_zero_tail(pDescriptor, sizeof(desc), dataSize);
+      } else {
+         memset(pDescriptor, 0, dataSize);
+      }
+      return;
+   }
+
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+      const VkDescriptorAddressInfoEXT *info =
+         pDescriptorInfo->data.pStorageBuffer;
+      /* A null buffer is based at the zero page (hk_buffer_addr_range()). */
+      struct hk_storage_buffer_address desc = {
+         .base.base_addr = AGX_ZERO_PAGE_ADDRESS,
+      };
+      if (info != NULL && info->address != 0 && info->range != 0) {
+         desc = (struct hk_storage_buffer_address){
+            .base = {
+               .base_addr = info->address,
+               .size = (uint32_t)MIN2(info->range, (uint64_t)UINT32_MAX),
+               .sparse_map_page = hk_sparse_map_page_at(dev, info->address),
+            },
+            .size64 = info->range,
          };
       }
       if (likely(sizeof(desc) <= dataSize)) {
