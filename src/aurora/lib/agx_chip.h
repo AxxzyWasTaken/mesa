@@ -297,6 +297,10 @@ enum agx_chip_quirk {
    AGX_QUIRK_RELOAD_2X_DESKTOP_ID = 1 << 28,
    /* Restrict HAL300 native VDM vertex decode to witnessed UVS profiles. */
    AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY = 1 << 29,
+   /* Prefer high-bank GPRs (above halves 0..127) for unconstrained values once
+    * a shader spills. G15/G16G keep lowest-first (high-bank placement inflates
+    * GPUBench compute.uber loops by 16-26% on G16G). */
+   AGX_QUIRK_RA_PREFER_HIGH_BANK = 1u << 30,
 };
 
 #define AGX_QUIRKS_AGX2                                                        \
@@ -318,12 +322,14 @@ enum agx_chip_quirk {
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
     AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
     AGX_QUIRK_RELOCATABLE_UVS | AGX_QUIRK_EVENT_WAIT_POLLS |                   \
-    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID)
+    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID |         \
+    AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
 /* Shared HAL300/AGX3C (M5) firmware & cache quirks. */
 #define AGX_QUIRKS_M5                                                          \
    (AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
-    AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_VA_TAGGED_CACHES)
+    AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_VA_TAGGED_CACHES |                 \
+    AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
 /*
  * The chip table: one row per chip, and the only place that says what a chip
@@ -1244,6 +1250,12 @@ static inline bool
 agx_chip_hal300_witness_profile_only(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY;
+}
+
+static inline bool
+agx_chip_ra_prefer_high_bank(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_RA_PREFER_HIGH_BANK;
 }
 
 /* Whether compute/fragment submissions carry explicit attachment span hints

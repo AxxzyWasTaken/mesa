@@ -205,6 +205,7 @@ static unsigned checks;
        "0000 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_max_uvs_user_words(c) == 125, "0000 01110 0100 101111 1 0")     \
    ROW(agx_chip_max_uvs_words(c) == 139, "0000 01110 0100 101111 1 0")          \
+   ROW(agx_chip_ra_prefer_high_bank(c), "0000 00000 0000 101111 0 0")           \
    /* Per-record allowlists: VDM. */                                           \
    ROW(agx_vdm_state_vertex_pipeline_pair_supported(c),                        \
        "0000 01111 0111 101111 1 0")                                            \
@@ -779,6 +780,8 @@ main(void)
       CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_hal300_witness_profile_only(c), c == AGX_CHIP_G17G);
+      CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
+               c == AGX_CHIP_G17P || agx_chip_g17_m5(c));
       CHECK_EQ(agx_chip_qualified_agx2(c),
                c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G);
       CHECK_EQ(agx_chip_has_variable_sample_locations(c),
