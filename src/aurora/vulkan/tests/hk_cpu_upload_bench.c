@@ -221,6 +221,64 @@ correctness(struct fixture *f)
 }
 
 static void
+dynamic_range_rebind_correctness(struct fixture *f)
+{
+   reset(f);
+   struct hk_descriptor_state *desc = &f->cmd.state.gfx.descriptors;
+   const struct hk_buffer_address saved = f->set->dynamic_buffers[0];
+   uint64_t range = UINT64_C(5) << 30;
+   f->set->dynamic_buffer_sizes = &range;
+   f->set->dynamic_buffers[0].size = UINT32_MAX;
+   f->set->dynamic_buffers[0].sparse_map_page = 17;
+   f->vs_api->variants[HK_VS_VARIANT_HW].info.agx3_combined_sampler_valid = true;
+   f->fs_api->variants[0].info.agx3_combined_sampler_valid = true;
+
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->dynbuf_valid_mask == BITFIELD_BIT(0));
+   CHECK(desc->root.dynamic_buffer_sizes[0] == range);
+   CHECK(desc->root.dynamic_buffers[0].sparse_map_page == 17);
+   hk_root_mark_clean(desc);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == saved.base_addr + 32);
+   CHECK(desc->root.dynamic_buffers[0].size == UINT32_MAX);
+   CHECK(desc->root.dynamic_buffers[0].sparse_map_page == 17);
+   CHECK(desc->root.dynamic_buffer_sizes[0] == range);
+
+   /* Only the wide range changed. The 32-bit descriptor still matches. */
+   range += UINT64_C(1) << 32;
+   p_atomic_inc(&f->set->update_seq);
+   hk_root_mark_clean(desc);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->root.dynamic_buffer_sizes[0] == range);
+
+   f->layout.dynamic_descriptor_offset[0] = 1;
+   hk_root_mark_clean(desc);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->root.dynamic_buffers[1].sparse_map_page == 17);
+   CHECK(desc->root.dynamic_buffer_sizes[1] == range);
+   f->set->dynamic_buffers[0].sparse_map_page = 23;
+   p_atomic_inc(&f->set->update_seq);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root.dynamic_buffers[1].sparse_map_page == 23);
+   hk_root_mark_clean(desc);
+   bind(f, 48, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root_change.dynbuf_dirty_mask == BITFIELD64_BIT(1));
+   CHECK(desc->root.dynamic_buffers[1].sparse_map_page == 23);
+   CHECK(desc->root.dynamic_buffer_sizes[1] == range);
+
+   f->vs_api->variants[HK_VS_VARIANT_HW].info.agx3_combined_sampler_valid = false;
+   f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
+   f->layout.dynamic_descriptor_offset[0] = 0;
+   f->set->dynamic_buffers[0] = saved;
+   f->set->dynamic_buffer_sizes = NULL;
+   reset(f);
+}
+
+static void
 descriptor_rebind_invalidation(struct fixture *f)
 {
    struct hk_cmd_buffer *cmd = &f->cmd;
@@ -801,6 +859,16 @@ push_descriptor_and_msaa_correctness(struct fixture *f)
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
       CHECK(push->last_gpu_addr == 0 && push->last_cpu_ptr == NULL &&
             push->last_size == 0);
+
+      /* An inactive push set can still get an upload when meta restores
+       * its bytes. The next ordinary bind must invalidate it too. */
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(desc->push_dirty == BITFIELD_BIT(0) && !desc->push_active);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(push->last_gpu_addr && !desc->push_dirty && !desc->buffer_active);
+      bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+      CHECK(!push->last_gpu_addr && !push->last_cpu_ptr && push->data_dirty);
 
       /* Secondary command-buffer state invalidation resets gfx and cs snapshots. */
       hk_CmdPushDescriptorSet2KHR(hk_cmd_buffer_to_handle(cmd), &push_info);
@@ -5125,6 +5193,7 @@ main(int argc, char **argv)
    CHECK(batches && batches <= 1000000);
    struct fixture *f = fixture();
    correctness(f);
+   dynamic_range_rebind_correctness(f);
    descriptor_rebind_invalidation(f);
    reuse_correctness(f);
    graphics_launch_replay_correctness(f);
