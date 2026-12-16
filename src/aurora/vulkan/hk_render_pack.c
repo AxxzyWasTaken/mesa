@@ -1804,6 +1804,25 @@ hk_render_pack_write_tail(enum agx_chip chip, struct hk_render_pack_edges *e,
    if (!e || !e->terminate || e->linked == target)
       return false;
 
+   if (agx_chip_is_agx2(chip)) {
+      static_assert(AGX_VDM_STREAM_LINK_LENGTH <=
+                       AGX_VDM_STREAM_TERMINATE_LENGTH,
+                    "AGX2 stream link fits inside the terminate record");
+      if (target) {
+         if (target >= (UINT64_C(1) << 40))
+            return false;
+         uint32_t link[AGX_VDM_STREAM_LINK_LENGTH / 4];
+         agx_vdm_jump(link, target);
+         memcpy(e->terminate, link, sizeof(link));
+      } else {
+         uint32_t term[AGX_VDM_STREAM_TERMINATE_LENGTH / 4];
+         agx_vdm_terminate(term);
+         memcpy(e->terminate, term, sizeof(term));
+      }
+      e->linked = target;
+      return true;
+   }
+
    if (target) {
       struct agx_vdm_stream_link_core link;
       if (!agx_vdm_stream_link_core_pack(chip, target, &link))

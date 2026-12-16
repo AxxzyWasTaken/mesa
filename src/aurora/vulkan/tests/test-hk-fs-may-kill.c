@@ -505,13 +505,19 @@ check_chip(enum agx_chip chip, unsigned clusters)
       cmd->vk.dynamic_graphics_state = (struct vk_dynamic_graphics_state){0};
    }
 
-   check_vs_prolog_mask(dev);
+   if (agx_chip_agx3_path(chip))
+      check_vs_prolog_mask(dev);
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
 
    struct agx_bo *ioto = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
    cmd->ioto = (struct hk_ioto_arena){
       .bo = ioto, .map = ioto->_map, .base = ioto->va->addr, .capacity = ioto->size,
+   };
+   struct agx_bo *usc = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
+   cmd->uploader.usc = (struct hk_uploader){
+      .map = usc->_map, .base = usc->va->addr, .capacity = usc->size,
+      .cpu_cached = true,
    };
    struct agx_bo *data = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
    cmd->uploader.main = (struct hk_uploader){
@@ -1163,6 +1169,8 @@ main(void)
    glsl_type_singleton_init_or_ref();
    check_agx2_early_reject(AGX_CHIP_G13G);
    check_agx2_early_reject(AGX_CHIP_G14G);
+   check_chip(AGX_CHIP_G13G, 1);
+   check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);
    check_chip(AGX_CHIP_G16G, 1);
    check_chip(AGX_CHIP_G17P, 1);

@@ -227,3 +227,84 @@ TEST(M5Scratch, ScalarByteLoadStore)
    }
    glsl_type_singleton_decref();
 }
+
+/* A local array of 8-bit vectors, read at a dynamic index, lowered by the
+ * preprocessing that AGX3B mesh shaders get (agx_preprocess_nir_for_encoding;
+ * subgroups.ballot_broadcast.mesh.subgroupbroadcast_{i,u}8vec{3,4}_mesh).
+ * AGX3B's stack forms move whole 16-bit or 32-bit components, so its scratch
+ * must reach the backend as words, never as byte vectors. */
+static void
+check_byte_vector_array(agx_chip chip, unsigned comps)
+{
+   SCOPED_TRACE(chip);
+   SCOPED_TRACE(comps);
+   const unsigned n = 128;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "byte vector array");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   nir_variable *var = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT8, comps), n, 0),
+      "ops");
+   nir_deref_instr *array = nir_build_deref_var(&b, var);
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   for (unsigned i = 0; i < n; ++i) {
+      nir_def *c[4];
+      for (unsigned k = 0; k < comps; ++k)
+         c[k] = nir_u2u8(&b, nir_iadd_imm(&b, x, i * 4 + k));
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, array, i),
+                      nir_vec(&b, c, comps), BITFIELD_MASK(comps));
+   }
+   nir_def *v = nir_load_deref(
+      &b, nir_build_deref_array(&b, array, nir_iand_imm(&b, x, n - 1)));
+   nir_def *sum = nir_u2u32(&b, nir_channel(&b, v, 0));
+   for (unsigned k = 1; k < comps; ++k)
+      sum = nir_iadd(&b, sum, nir_u2u32(&b, nir_channel(&b, v, k)));
+   nir_def *addr = nir_iadd(&b, agx_test_load_preamble(&b, 1, 64, 0),
+                            nir_u2u64(&b, nir_ishl_imm(&b, x, 2)));
+   nir_store_global(&b, sum, addr, .align_mul = 4);
+
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, chip);
+   ASSERT_EQ(key.dev.encoding, AGX_ISA_ENCODING_AGX3B);
+   key.has_scratch = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 4;
+   agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+
+   unsigned accesses = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch) {
+            EXPECT_EQ(intr->def.bit_size, 32u);
+            ++accesses;
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+            EXPECT_EQ(nir_src_bit_size(intr->src[0]), 32u);
+            ++accesses;
+         }
+      }
+   }
+   EXPECT_GT(accesses, 0u);
+
+   agx_shader_part part = {};
+   const bool compiled =
+      agx_compile_shader_nir_capture_ex(b.shader, &key, &part, nullptr, nullptr);
+   EXPECT_TRUE(compiled) << agx_last_compile_refusal();
+   if (compiled)
+      EXPECT_GT(part.info.main_size, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3BScratch, ByteVectorArray)
+{
+   glsl_type_singleton_init_or_ref();
+   for (auto chip : {AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      check_byte_vector_array(chip, 3);
+      check_byte_vector_array(chip, 4);
+   }
+   glsl_type_singleton_decref();
+}

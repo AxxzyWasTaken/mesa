@@ -35,6 +35,8 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    struct hk_physical_device pdev = {0};
    struct hk_device dev = {0};
    pdev.vk.instance = &instance.vk;
+   pdev.dev.chip = AGX_CHIP_G13G;
+   strcpy(pdev.dev.name, "test");
    dev.vk.physical = &pdev.vk;
    vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
 
@@ -59,6 +61,41 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
    for (unsigned i = 0; i < pdev.mem_type_count; i++)
       assert(pdev.mem_types[i].heapIndex == 0);
+
+   struct vk_features features = {0};
+   struct vk_properties dev_props = {0};
+   hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+   assert(dev_props.identicalMemoryTypeRequirements == !expect_dev_local);
+
+   if (expect_dev_local) {
+      VkImageStencilUsageCreateInfo stencil_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+         .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+      };
+      VkImageCreateInfo ds_ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &stencil_usage,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkDeviceImageMemoryRequirements req_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+         .pCreateInfo = &ds_ici,
+      };
+      VkMemoryRequirements2 req = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+      };
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x3u);
+   }
 
    VkMemoryFdPropertiesKHR props = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
@@ -108,6 +145,8 @@ main(void)
       struct hk_device dev = {0};
       struct agx_aurora_v2_state v2 = {0};
       pdev.vk.instance = &instance.vk;
+      pdev.dev.chip = AGX_CHIP_G17G;
+      strcpy(pdev.dev.name, "test");
       pdev.dev.aurora_v2 = &v2;
       dev.vk.physical = &pdev.vk;
       dev.dev.aurora_v2 = &v2;
@@ -130,6 +169,11 @@ main(void)
       assert(pdev.mem_types[1].propertyFlags == uma);
       assert(pdev.mem_types[2].propertyFlags ==
              (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+
+      struct vk_features features = {0};
+      struct vk_properties dev_props = {0};
+      hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+      assert(!dev_props.identicalMemoryTypeRequirements);
 
       VkMemoryFdPropertiesKHR props = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
@@ -167,6 +211,37 @@ main(void)
       ici.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
       hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
                                           &req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x6u);
+
+      /* Separate stencil HOST_TRANSFER_BIT must also exclude non-HOST_VISIBLE
+       * memory types even when depth usage lacks HOST_TRANSFER_BIT. */
+      VkImageStencilUsageCreateInfo stencil_usage = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+         .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkImageCreateInfo ds_ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &stencil_usage,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = {64, 64, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      };
+      VkDeviceImageMemoryRequirements ds_req_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+         .pCreateInfo = &ds_ici,
+      };
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &ds_req_info, &req);
+      assert(req.memoryRequirements.memoryTypeBits == 0x7u);
+
+      stencil_usage.stencilUsage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+      hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                          &ds_req_info, &req);
       assert(req.memoryRequirements.memoryTypeBits == 0x6u);
 
       ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;

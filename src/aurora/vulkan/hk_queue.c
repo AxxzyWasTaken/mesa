@@ -1362,10 +1362,8 @@ asahi_append_fragment_attachments(struct hk_device *dev,
    }
 }
 
-/* Native AGX3 benefits from submitting ordered control streams together.
- * G13X already serializes both engines, and separate ioctls let the kernel
- * start a render while the following compute submission is prepared. This
- * matters for post-graphics query availability and its CPU round trip.
+/* Batch ordered control streams into a single kernel SUBMIT ioctl across
+ * AGX2 and AGX3 unless disabled via HK_PERF=nobatch or submit_batch_size.
  */
 static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
@@ -1897,9 +1895,9 @@ hk_flush_bind(struct hk_bind_builder *b)
          .range = b->size,
       };
    } else {
-      uint32_t bind_flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
-      if (b->dev->dev.aurora_v2 && (b->mem->bo->flags & AGX_BO_GPU_CACHED))
-         bind_flags |= AGX_BIND_CACHED;
+      const uint32_t bind_flags =
+         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+         agx_aurora_bind_cache_flags(&b->dev->dev, b->mem->bo);
       op = (struct drm_asahi_gem_bind_op){
          .handle = b->mem->bo->uapi_handle,
          .flags = bind_flags,
@@ -13748,6 +13746,9 @@ hk_render_pack_link_target(struct hk_device *dev, struct hk_cmd_buffer *cmd,
       return 0;
    }
 
+   if (agx_chip_is_agx2(dev->dev.chip))
+      return target && target < (UINT64_C(1) << 40) ? target : 0;
+
    struct agx_vdm_stream_link_core link;
    return target && agx_vdm_stream_link_core_pack(dev->dev.chip, target, &link)
              ? target
@@ -14901,8 +14902,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
           !hk_render_pack_write_tail(dev->dev.chip, e, target))
          continue;
       if (cached)
-         util_flush_range_no_fence(e->terminate,
-                                   AGX_VDM_STREAM_LINK_CORE_LENGTH);
+         util_flush_range_no_fence(
+            e->terminate,
+            agx_chip_is_agx2(dev->dev.chip)
+               ? (target ? AGX_VDM_STREAM_LINK_LENGTH
+                         : AGX_VDM_STREAM_TERMINATE_LENGTH)
+               : AGX_VDM_STREAM_LINK_CORE_LENGTH);
       written = true;
    }
    if (written) {

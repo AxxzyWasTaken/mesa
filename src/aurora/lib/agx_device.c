@@ -525,7 +525,8 @@ agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo)
          alias = util_vma_heap_alloc(&dev->g17p_vdm_alias_heap, bo->size,
                                      AIL_PAGESIZE);
          if (alias) {
-            const uint32_t flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+            const uint32_t flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                                   agx_aurora_bind_cache_flags(dev, bo);
             if (!agx_g17p_vdm_alias_range_valid(alias, bo->size) ||
                 agx_bo_bind(dev, bo, alias, bo->size, 0, flags)) {
                util_vma_heap_free(&dev->g17p_vdm_alias_heap, alias, bo->size);

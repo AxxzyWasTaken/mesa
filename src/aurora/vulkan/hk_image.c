@@ -1730,6 +1730,13 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* Choose both plane layouts from the application's usage. Adding SAMPLED
+    * for internal MSAA resolves below can otherwise qualify only stencil for
+    * transfer compression, which M5 cannot submit alongside plain depth.
+    */
+   const VkImageUsageFlags stencil_usage = image->vk.stencil_usage;
+
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
@@ -1883,7 +1890,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       VkImageCreateInfo plane_info = *pCreateInfo;
       if ((plane == 1 && hk_split_depth_stencil(image->vk.format)) ||
           image->vk.format == VK_FORMAT_S8_UINT)
-         plane_info.usage = image->vk.stencil_usage;
+         plane_info.usage = stencil_usage;
 
       bool compressed =
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
@@ -2282,7 +2289,8 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
    /* Host image copies map the image memory on the CPU, and external/WSI
     * scanout images must remain uncached. Exclude non-HOST_VISIBLE
     * (GPU-cached) memory types for both. */
-   if ((image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+   if (((image->vk.usage | image->vk.stencil_usage) &
+        VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
        (pdev->dev.aurora_v2 && image->vk.external_handle_types != 0)) {
       memory_types = 0;
       for (unsigned i = 0; i < pdev->mem_type_count; i++) {

@@ -960,13 +960,13 @@ hk_agx3_refit_spirv(enum agx_chip chip, size_t *size_B)
              : hk_gen1_agx3_refit_spirv(size_B);
 }
 
+static_assert(sizeof(struct hk_bvh_header) == 64, "header format");
 static_assert(sizeof(struct hk_bvh_triangle_node) == 48, "node format");
 static_assert(sizeof(struct hk_bvh_aabb_node) == 32, "node format");
 static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
-static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
+static_assert(sizeof(struct hk_bvh_box_node) == 64, "node format");
 static_assert(sizeof(struct hk_bvh_box_node) == HK_BVH_NODE_PREFETCH_SIZE,
-              "the traversal prefetches a whole box node before it knows the "
-              "node type, so no node may be larger than one");
+              "box nodes are 64-byte cache-line aligned");
 
 static VkResult
 get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,

@@ -382,7 +382,8 @@ hk_m5_upload_as_table_count(struct hk_cmd_buffer *cmd, unsigned *table_count)
 static_assert(sizeof(struct hk_bvh_triangle_node) == 48, "node format");
 static_assert(sizeof(struct hk_bvh_aabb_node) == 32, "node format");
 static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
-static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
+static_assert(sizeof(struct hk_bvh_header) == 64, "header format");
+static_assert(sizeof(struct hk_bvh_box_node) == 64, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
 /* The M5 node encoder uses counts to bound its last workgroup. */
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
@@ -553,7 +554,9 @@ struct hk_m5_build_item {
 };
 
 static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
-              "agx3_m5_legacy_plan.comp tests build_flags bit 0 for allow_update");
+              "agx3c_legacy_plan.comp tests build_flags bit 0 for allow_update");
+static_assert(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR == 8u,
+              "agx3c_legacy_plan.comp tests build_flags bit 3 for prefer_fast_build");
 
 /* Plans and encodes a batch of non-update M5 structures phase by phase so
  * independent builds share each CDM barrier. Small unpaired builds
@@ -608,14 +611,20 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    uint32_t needed_mask = 1u << STAGE_ENVELOPE;
    unsigned rounds = 0;
    for (uint32_t i = 0; i < count; ++i) {
-      const bool fused = !items[i].pairs &&
-                         items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+      const bool fused = hk_m5_plan_is_fused(
+         items[i].plan.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, items[i].pairs);
       const unsigned plan_stage = items[i].pairs ? STAGE_PLAN_PAIRS :
                                   (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
-      assert(!items[i].pairs || (!fused && !items[i].save));
+      const bool use_binary_collapse =
+         hk_m5_plan_use_binary_collapse(items[i].plan.build_flags);
+      assert(!items[i].save ||
+             (items[i].plan.build_flags &
+              VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR));
+      assert(!items[i].pairs ||
+             (!fused && !items[i].save && !use_binary_collapse));
       items[i].schedule = hk_m5_schedule_plan(items[i].plan.leaf_bound, fused,
-                                              items[i].save != NULL);
+                                              use_binary_collapse);
       rounds = MAX2(rounds, items[i].schedule.count);
       needed_mask |= (1u << plan_stage) | (1u << node_stage);
    }
@@ -1824,14 +1833,13 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          const VkGeometryTypeKHR geometry_type =
             vk_get_as_geometry_type(state->build_info);
          const bool updatable = flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-         /* Pair static fast builds only when they already require the
-          * multi-dispatch planner. Refit must keep one record per triangle:
-          * shared coordinates at build time can diverge on update. */
-         const bool pairs = state->leaf_node_count >= 16u &&
-            geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-            !updatable &&
-            (!(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) ||
-             layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
+         /* Small static builds stay on the single-workgroup fused planner;
+          * fast builds and updatable structures use binary collapse without
+          * pairing. Refit must keep one record per triangle because shared
+          * coordinates at build time can diverge on update. */
+         const bool pairs = hk_m5_plan_use_pairs(
+            geometry_type, layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES,
+            flags);
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = scratch + state->scratch.header_offset +
                                  sizeof(struct vk_ir_header);

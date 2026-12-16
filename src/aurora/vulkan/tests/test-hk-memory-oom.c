@@ -139,11 +139,20 @@ mock_bo_mmap_fail(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
    bo->_map_size = 0;
 }
 
+static uint32_t bind_log_flags[8];
+static uint64_t bind_log_addrs[8];
+static unsigned bind_log_count;
+
 int
 __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
                    size_t size, uint64_t offset, uint32_t flags)
 {
    ++bind_calls;
+   if (bind_log_count < ARRAY_SIZE(bind_log_flags)) {
+      bind_log_flags[bind_log_count] = flags;
+      bind_log_addrs[bind_log_count] = address;
+      bind_log_count++;
+   }
    return bind_fails ? -1 : 0;
 }
 
@@ -1457,6 +1466,66 @@ main(void)
       assert(bo_calls == calls_before_reuse);
       assert((hk_device_memory_from_handle(priv_mem)->bo->flags &
               AGX_BO_GPU_CACHED) != 0);
+
+      /* Capture/replay BDA buffer binds must propagate AGX_BIND_CACHED to both
+       * RW and RO mappings for AGX_BO_GPU_CACHED memory and omit it otherwise. */
+      {
+         const uint64_t saved_ro_offset = dev->dev.sparse_ro_offset;
+         dev->dev.sparse_ro_offset = UINT64_C(0x8000000000);
+         struct agx_va fake_va = {
+            .addr = UINT64_C(0x1000000000),
+            .size_B = 2 * AIL_PAGESIZE,
+         };
+         struct hk_buffer bda_buf = {0};
+         vk_object_base_init(&dev->vk, &bda_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+         bda_buf.va = &fake_va;
+         bda_buf.vk.device_address = fake_va.addr;
+         bda_buf.vk.size = AIL_PAGESIZE;
+         const VkBindBufferMemoryInfo bda_bind = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&bda_buf),
+            .memory = priv_mem,
+         };
+         bind_log_count = 0;
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bda_bind) ==
+                VK_SUCCESS);
+         assert(bind_log_count == 2);
+         assert(bind_log_addrs[0] == fake_va.addr);
+         assert(bind_log_flags[0] ==
+                (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED));
+         assert(bind_log_addrs[1] == fake_va.addr + dev->dev.sparse_ro_offset);
+         assert(bind_log_flags[1] == (DRM_ASAHI_BIND_READ | AGX_BIND_CACHED));
+
+         /* With private_cached disabled (AURORA_GPU_CACHED=0), omit AGX_BIND_CACHED. */
+         v2.private_cached = false;
+         bind_log_count = 0;
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bda_bind) ==
+                VK_SUCCESS);
+         assert(bind_log_count == 2);
+         assert(bind_log_flags[0] ==
+                (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+         assert(bind_log_flags[1] == DRM_ASAHI_BIND_READ);
+         v2.private_cached = true;
+
+         /* Uncached HOST_VISIBLE memory must also omit AGX_BIND_CACHED. */
+         assert(alloc_type(dev, MIB, 1, &vis_mem) == VK_SUCCESS);
+         const VkBindBufferMemoryInfo vis_bind = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&bda_buf),
+            .memory = vis_mem,
+         };
+         bind_log_count = 0;
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &vis_bind) ==
+                VK_SUCCESS);
+         assert(bind_log_count == 2);
+         assert(bind_log_flags[0] ==
+                (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+         assert(bind_log_flags[1] == DRM_ASAHI_BIND_READ);
+         hk_FreeMemory(hk_device_to_handle(dev), vis_mem, &allocator);
+         vk_object_base_finish(&bda_buf.vk.base);
+         dev->dev.sparse_ro_offset = saved_ro_offset;
+      }
+
       hk_FreeMemory(hk_device_to_handle(dev), priv_mem, &allocator);
 
       /* Exportable and WSI allocations on type 0 must NOT set AGX_BO_GPU_CACHED. */

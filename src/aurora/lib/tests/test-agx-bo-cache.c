@@ -2109,6 +2109,100 @@ test_stock_asahi_bo_free_no_bo_range_unbind(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = { .private_cached = true };
+   dev.aurora_v2 = &v2;
+   dev.chip = AGX_CHIP_G17P;
+   dev.sparse_ro_offset = UINT64_C(0x8000000000);
+   mock.alloc_va = true;
+   agx_g17p_vdm_alias_heap_init(&dev.g17p_vdm_alias_heap);
+
+   /* Publishing a GPU-cached BO under trace debug must never CPU-map it. */
+   dev.debug = AGX_DBG_TRACE;
+   struct agx_bo *cached = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "gpu-cached");
+   assert(cached && cached->va);
+   assert(mock.mmap_calls == 0);
+   assert(cached->_map == NULL);
+   dev.debug = 0;
+
+   /* RO shadow bind must propagate AGX_BIND_CACHED for GPU-cached BOs. */
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, cached) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == (DRM_ASAHI_BIND_READ | AGX_BIND_CACHED));
+
+   /* Compact G17P VDM alias must propagate AGX_BIND_CACHED for GPU-cached BOs. */
+   mock.bind_batches = mock.bind_calls = 0;
+   const uint64_t cached_alias = agx_bo_get_g17p_vdm_alias(&dev, cached);
+   assert(cached_alias != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED));
+
+   agx_bo_unreference(&dev, cached);
+
+   /* Uncached private BOs must not set AGX_BIND_CACHED on RO shadow or VDM alias. */
+   struct agx_bo *uncached = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE, AGX_BO_NO_CACHE, "uncached");
+   assert(uncached && uncached->va);
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, uncached) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_get_g17p_vdm_alias(&dev, uncached) != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+   agx_bo_unreference(&dev, uncached);
+
+   /* Disabling private_cached (AURORA_GPU_CACHED=0) must suppress AGX_BIND_CACHED. */
+   v2.private_cached = false;
+   struct agx_bo *disabled = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "disabled");
+   assert(disabled && disabled->va);
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, disabled) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_get_g17p_vdm_alias(&dev, disabled) != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+   agx_bo_unreference(&dev, disabled);
+
+   /* Stock drm/asahi (aurora_v2 == NULL) must never emit AGX_BIND_CACHED. */
+   dev.aurora_v2 = NULL;
+   struct agx_bo *legacy = agx_bo_create(
+      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "legacy");
+   assert(legacy && legacy->va);
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_ensure_ro_shadow(&dev, legacy) == 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
+
+   mock.bind_batches = mock.bind_calls = 0;
+   assert(agx_bo_get_g17p_vdm_alias(&dev, legacy) != 0);
+   assert(mock.bind_calls == 1);
+   assert(mock.last_binds[0].flags ==
+          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
+   agx_bo_unreference(&dev, legacy);
+
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   finish_mock_device(&dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2179,6 +2273,7 @@ main(int argc, char **argv)
    test_aurora_v2_bo_cache_hot_path_zero_unbinds();
    test_aurora_v2_bo_free_list_batching_and_fallback();
    test_stock_asahi_bo_free_no_bo_range_unbind();
+   test_aurora_v2_gpu_cached_alias_binds_and_publish();
 
    printf("agx bo cache: ok\n");
    return 0;

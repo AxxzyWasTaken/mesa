@@ -961,6 +961,30 @@ test_tails(void)
    struct hk_render_pack_edges none = {0};
    T("no terminate, nothing written",
      !hk_render_pack_write_tail(chip, &none, to1));
+
+   /* AGX2 (G13/G14): 32-byte VDM_STREAM_TERMINATE <-> 8-byte VDM_STREAM_LINK. */
+   for (unsigned i = 0; i < 2; ++i) {
+      const enum agx_chip agx2 = i == 0 ? AGX_CHIP_G13G : AGX_CHIP_G14G;
+      uint32_t expected_term[AGX_VDM_STREAM_TERMINATE_LENGTH / 4];
+      uint32_t expected_link[AGX_VDM_STREAM_LINK_LENGTH / 4];
+      agx_vdm_terminate(expected_term);
+      agx_vdm_jump(expected_link, to1);
+
+      uint8_t buf[AGX_VDM_STREAM_TERMINATE_LENGTH];
+      memcpy(buf, expected_term, sizeof(buf));
+      struct hk_render_pack_edges e = {.terminate = buf};
+      T("AGX2 rejects target >= 2^40",
+        !hk_render_pack_write_tail(agx2, &e, UINT64_C(1) << 40));
+      T("AGX2 writes VDM stream link",
+        hk_render_pack_write_tail(agx2, &e, to1) &&
+           !memcmp(buf, expected_link, sizeof(expected_link)) &&
+           e.linked == to1);
+      T("AGX2 replay with same target is a no-op",
+        !hk_render_pack_write_tail(agx2, &e, to1));
+      T("AGX2 restores full 32-byte VDM stream terminate",
+        hk_render_pack_write_tail(agx2, &e, 0) &&
+           !memcmp(buf, expected_term, sizeof(expected_term)) && !e.linked);
+   }
 }
 
 /* An ordered dependency anywhere in a run needs the memory-equivalence proof

@@ -12,6 +12,7 @@
 #include "agx_bo.h"
 #include "agx_chip.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "agx_va_runtime_hole.h"
 #include "hk_device.h"
 #include "hk_queue.h"
@@ -956,10 +957,14 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
           * BDA buffer occupies the last suballocation (Firefox/Zink). */
          size_t size = align64(buffer->vk.size, 16384);
 
+         const uint32_t cache_flags =
+            agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
+
          /* Lower mapping: read-write */
          int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
                                size, pBindInfos[i].memoryOffset,
-                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                                  cache_flags);
          if (ret)
             return VK_ERROR_UNKNOWN;
 
@@ -967,7 +972,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          ret =
             agx_bo_bind(&dev->dev, mem->bo,
                         buffer->vk.device_address + dev->dev.sparse_ro_offset,
-                        size, pBindInfos[i].memoryOffset, DRM_ASAHI_BIND_READ);
+                        size, pBindInfos[i].memoryOffset,
+                        DRM_ASAHI_BIND_READ | cache_flags);
          if (ret)
             return VK_ERROR_UNKNOWN;
       } else {

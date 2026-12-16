@@ -221,6 +221,64 @@ correctness(struct fixture *f)
 }
 
 static void
+dynamic_range_rebind_correctness(struct fixture *f)
+{
+   reset(f);
+   struct hk_descriptor_state *desc = &f->cmd.state.gfx.descriptors;
+   const struct hk_buffer_address saved = f->set->dynamic_buffers[0];
+   uint64_t range = UINT64_C(5) << 30;
+   f->set->dynamic_buffer_sizes = &range;
+   f->set->dynamic_buffers[0].size = UINT32_MAX;
+   f->set->dynamic_buffers[0].sparse_map_page = 17;
+   f->vs_api->variants[HK_VS_VARIANT_HW].info.agx3_combined_sampler_valid = true;
+   f->fs_api->variants[0].info.agx3_combined_sampler_valid = true;
+
+   bind(f, 16, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->dynbuf_valid_mask == BITFIELD_BIT(0));
+   CHECK(desc->root.dynamic_buffer_sizes[0] == range);
+   CHECK(desc->root.dynamic_buffers[0].sparse_map_page == 17);
+   hk_root_mark_clean(desc);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == saved.base_addr + 32);
+   CHECK(desc->root.dynamic_buffers[0].size == UINT32_MAX);
+   CHECK(desc->root.dynamic_buffers[0].sparse_map_page == 17);
+   CHECK(desc->root.dynamic_buffer_sizes[0] == range);
+
+   /* Only the wide range changed. The 32-bit descriptor still matches. */
+   range += UINT64_C(1) << 32;
+   p_atomic_inc(&f->set->update_seq);
+   hk_root_mark_clean(desc);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->root.dynamic_buffer_sizes[0] == range);
+
+   f->layout.dynamic_descriptor_offset[0] = 1;
+   hk_root_mark_clean(desc);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->root.dynamic_buffers[1].sparse_map_page == 17);
+   CHECK(desc->root.dynamic_buffer_sizes[1] == range);
+   f->set->dynamic_buffers[0].sparse_map_page = 23;
+   p_atomic_inc(&f->set->update_seq);
+   bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root.dynamic_buffers[1].sparse_map_page == 23);
+   hk_root_mark_clean(desc);
+   bind(f, 48, VK_SHADER_STAGE_ALL_GRAPHICS);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root_change.dynbuf_dirty_mask == BITFIELD64_BIT(1));
+   CHECK(desc->root.dynamic_buffers[1].sparse_map_page == 23);
+   CHECK(desc->root.dynamic_buffer_sizes[1] == range);
+
+   f->vs_api->variants[HK_VS_VARIANT_HW].info.agx3_combined_sampler_valid = false;
+   f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
+   f->layout.dynamic_descriptor_offset[0] = 0;
+   f->set->dynamic_buffers[0] = saved;
+   f->set->dynamic_buffer_sizes = NULL;
+   reset(f);
+}
+
+static void
 descriptor_rebind_invalidation(struct fixture *f)
 {
    struct hk_cmd_buffer *cmd = &f->cmd;
@@ -801,6 +859,16 @@ push_descriptor_and_msaa_correctness(struct fixture *f)
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
       CHECK(push->last_gpu_addr == 0 && push->last_cpu_ptr == NULL &&
             push->last_size == 0);
+
+      /* An inactive push set can still get an upload when meta restores
+       * its bytes. The next ordinary bind must invalidate it too. */
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(desc->push_dirty == BITFIELD_BIT(0) && !desc->push_active);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(push->last_gpu_addr && !desc->push_dirty && !desc->buffer_active);
+      bind(f, 32, VK_SHADER_STAGE_ALL_GRAPHICS);
+      CHECK(!push->last_gpu_addr && !push->last_cpu_ptr && push->data_dirty);
 
       /* Secondary command-buffer state invalidation resets gfx and cs snapshots. */
       hk_CmdPushDescriptorSet2KHR(hk_cmd_buffer_to_handle(cmd), &push_info);
@@ -2419,6 +2487,69 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
    CHECK(words[0] == (fast->draw_header_word | 1) && words[1] == 0x23400004);
    CHECK(words[2] == 6 && words[3] == 1 && (int32_t)words[4] == -3);
    CHECK(words[5] == 14 && words[6] == 0);
+}
+
+static void
+large_push_constants_correctness(struct fixture *f)
+{
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+   const VkPipelineLayout layout = vk_pipeline_layout_to_handle(&f->layout);
+   struct hk_descriptor_state *desc = &f->cmd.state.gfx.descriptors;
+   const unsigned sizes[] = {12, 20, 32, 48, 64, 128, 252, 256};
+   uint8_t storage[HK_MAX_PUSH_SIZE + 1] = {0};
+   uint8_t *values = storage + 1;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      const unsigned size = sizes[i];
+      reset(f);
+      memset(values, 0, size);
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->push_written_dwords == BITFIELD64_MASK(size / 4));
+      CHECK(!desc->generation && !hk_root_dirty(desc));
+
+      values[0] = 1;
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(0));
+      CHECK(desc->generation == 1);
+      if (size == 64) {
+         /* VS reads the low half of the shared block, FS the high half. */
+         CHECK(hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0,
+                                          BITFIELD64_RANGE(8, 8), desc));
+         CHECK(!hk_root_reads_ignore_dirty(HK_ROOT_READS_PUSH, 0,
+                                           BITFIELD64_RANGE(0, 8), desc));
+      }
+
+      hk_root_mark_clean(desc);
+      values[size - 1] = 2;
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(size / 4 - 1));
+      CHECK(memcmp(desc->root.push, values, size) == 0);
+      hk_root_mark_push_launched(desc);
+      hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, size,
+                          values);
+      CHECK(desc->generation == 2 && desc->root_change.bypass_launched);
+   }
+
+   /* Overlap the full push, ending the odd-length range at dword 63. */
+   values[4] = 3;
+   values[248] = 4;
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 4, 252,
+                       values + 4);
+   CHECK(desc->root_change.push_dirty_dwords ==
+         (BITFIELD64_BIT(1) | BITFIELD64_RANGE(62, 2)));
+   CHECK(!desc->root_change.bypass_launched);
+   CHECK(memcmp(desc->root.push, values, HK_MAX_PUSH_SIZE) == 0);
+
+   memset(values, 0, HK_MAX_PUSH_SIZE);
+   hk_CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       HK_MAX_PUSH_SIZE, values);
+   const struct hk_descriptor_state *cs = &f->cmd.state.cs.descriptors;
+   CHECK(!cs->generation && !hk_root_dirty(cs));
+   CHECK(cs->push_written_dwords == UINT64_MAX);
+   CHECK(cs->identity_copy4_push_mask == UINT64_MAX);
 }
 
 static void
@@ -5125,6 +5256,7 @@ main(int argc, char **argv)
    CHECK(batches && batches <= 1000000);
    struct fixture *f = fixture();
    correctness(f);
+   dynamic_range_rebind_correctness(f);
    descriptor_rebind_invalidation(f);
    reuse_correctness(f);
    graphics_launch_replay_correctness(f);
@@ -5132,6 +5264,7 @@ main(int argc, char **argv)
    xfer_clean_isolation_correctness(f);
    combined_sampler_retention_correctness(f);
    cached_root_snapshot_elision_correctness(f);
+   large_push_constants_correctness(f);
    direct_draw_fast_path_correctness(f);
    g17p_fast_dyn_and_blend_restore_correctness(f);
    g17p_fast_base_instance_correctness(f);
