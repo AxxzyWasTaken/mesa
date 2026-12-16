@@ -442,6 +442,15 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
 
       const agx_index folded = agx_compose_float_src(src, def->src[0]);
 
+      /* AGX3 half-input SRSQRT (agx3_alu_sqrt_step_half) only encodes a plain
+       * 16-bit source: the packer refuses .abs/.neg on a half SRSQRT source.
+       * Keep the move separate when folding would leave a modified 16-bit
+       * source. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          ins->op == AGX_OPCODE_SRSQRT && folded.size == AGX_SIZE_16 &&
+          (folded.abs || folded.neg))
+         continue;
+
       /* AGX3B (and non-G18G AGX3C) native half widening (agx3_alu_widen_half)
        * encodes abs(h16) or neg(h16), but refuses combined -abs(h16). */
       if (ctx->key &&
@@ -935,6 +944,17 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->op == AGX_OPCODE_FFMA_BF16_AGX3)
          continue;
 
+      /* AGX3 unary float ops read register (or AGX3B uniform) sources only and
+       * have no minifloat-immediate encoding; keep constants in registers. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          (I->op == AGX_OPCODE_SRSQRT || I->op == AGX_OPCODE_RSQRT ||
+           I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_LOG2 ||
+           I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_FLOOR ||
+           I->op == AGX_OPCODE_CEIL || I->op == AGX_OPCODE_TRUNC ||
+           I->op == AGX_OPCODE_ROUNDEVEN || I->op == AGX_OPCODE_SINC_AGX3 ||
+           I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -1297,7 +1317,8 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * separate saturating move there. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        use->saturate &&
-       (I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_RSQRT))
+       (I->op == AGX_OPCODE_RCP || I->op == AGX_OPCODE_RSQRT ||
+        I->op == AGX_OPCODE_SRSQRT))
       return false;
 
    /* AGX3's projective reciprocal and multiply are the native f32rcp and
@@ -1371,12 +1392,13 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * width. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
-       I->src[0].size == AGX_SIZE_32 &&
-       (I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_LOG2 ||
-        I->op == AGX_OPCODE_FLOOR || I->op == AGX_OPCODE_CEIL ||
-        I->op == AGX_OPCODE_TRUNC || I->op == AGX_OPCODE_ROUNDEVEN ||
-        I->op == AGX_OPCODE_RSQRT || I->op == AGX_OPCODE_DFDX ||
-        I->op == AGX_OPCODE_DFDY))
+       (I->op == AGX_OPCODE_SRSQRT ||
+        (I->src[0].size == AGX_SIZE_32 &&
+         (I->op == AGX_OPCODE_EXP2 || I->op == AGX_OPCODE_LOG2 ||
+          I->op == AGX_OPCODE_FLOOR || I->op == AGX_OPCODE_CEIL ||
+          I->op == AGX_OPCODE_TRUNC || I->op == AGX_OPCODE_ROUNDEVEN ||
+          I->op == AGX_OPCODE_RSQRT || I->op == AGX_OPCODE_DFDX ||
+          I->op == AGX_OPCODE_DFDY))))
       return false;
 
    /* saturate(saturate(x)) = saturate(x) */

@@ -8763,18 +8763,55 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[3] = agx_mov_imm(&b, 32, I->src[3].value);
       }
 
-      /* A half source feeding a 32-bit square-root step is widened exactly
-       * first on AGX3B. Apple's half-input step (agx3_alu_sqrt_step_half) is
-       * grounded only with a cached source and result, so the packer refuses
-       * the other forms. */
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
-          I->dest[0].size == AGX_SIZE_32 &&
-          I->src[0].size == AGX_SIZE_16 &&
-          I->src[0].type != AGX_INDEX_IMMEDIATE) {
-         agx_index wide = agx_temp(ctx, AGX_SIZE_32);
-         agx_fmov_to(&b, wide, I->src[0]);
-         I->src[0] = wide;
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_SRSQRT && I->nr_dests == 1 && I->nr_srcs == 1) {
+         /* AGX3 SRSQRT only encodes a plain 32-bit destination. Keep the step
+          * unsaturated and 32-bit, and apply saturation/narrowing afterwards. */
+         if (I->saturate || I->dest[0].size == AGX_SIZE_16) {
+            agx_index orig_dest = I->dest[0];
+            bool orig_sat = I->saturate;
+            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
+            I->dest[0] = wide;
+            I->saturate = false;
+            agx_builder after = agx_init_builder(ctx, agx_after_instr(I));
+            if (orig_sat && orig_dest.size == AGX_SIZE_16) {
+               agx_index sat = agx_temp(ctx, AGX_SIZE_32);
+               agx_fmov_to(&after, sat, wide)->saturate = true;
+               agx_fmov_to(&after, orig_dest, sat);
+            } else {
+               agx_fmov_to(&after, orig_dest, wide)->saturate = orig_sat;
+            }
+         }
+
+         /* AGX3 SRSQRT takes a register (or AGX3B uniform) source, never a
+          * minifloat immediate. Materialize any immediate to a 32-bit GPR. */
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE) {
+            float value = agx_minifloat_decode(I->src[0].value);
+            if (I->src[0].abs)
+               value = fabsf(value);
+            if (I->src[0].neg)
+               value = -value;
+            I->src[0] = agx_mov_imm(&b, 32, fui(value));
+         } else if (I->src[0].size == AGX_SIZE_16 &&
+                    (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                     I->src[0].abs || I->src[0].neg)) {
+            /* A half source feeding a 32-bit square-root step is widened
+             * exactly first on AGX3B (where agx3_alu_sqrt_step_half is
+             * grounded only with a cached source and result), and on AGX3C
+             * whenever it carries .abs/.neg (agx3_alu_sqrt_step_half encodes
+             * only plain halves, while agx3_alu_sqrt_step_source_modifiers
+             * carries .abs/.neg natively on 32-bit sources). */
+            agx_index plain = I->src[0];
+            const bool src_abs = plain.abs;
+            const bool src_neg = plain.neg;
+            plain.abs = false;
+            plain.neg = false;
+            agx_index wide = agx_temp(ctx, AGX_SIZE_32);
+            agx_fmov_to(&b, wide, plain);
+            wide.abs = src_abs;
+            wide.neg = src_neg;
+            I->src[0] = wide;
+         }
       }
 
       /* An AGX3 float add, multiply or fused multiply-add has no form whose
