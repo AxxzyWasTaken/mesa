@@ -346,11 +346,15 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
             } else if (rmw) {
                const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
                nir_def *rhs = intr->src[1].ssa;
-               nir_def *next =
-                  (aop == nir_atomic_op_xchg)
-                     ? rhs
-                     : nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
-                                      rhs);
+               nir_def *next;
+               if (aop == nir_atomic_op_xchg) {
+                  emit_shared_fence(
+                     b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE, payload);
+                  next = rhs;
+               } else {
+                  next = nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
+                                        rhs);
+               }
                store_value(b, payload, next, addr, addr_hi);
             }
          }

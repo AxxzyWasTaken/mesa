@@ -12,7 +12,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/layout/layout.h"
 #include "aurora/genxml/agx3_cmdstream.h"
-#include "aurora/lib/agx_g17p_compression.h"
+#include "aurora/lib/agx3b_compression.h"
 #include "aurora/lib/agx_zls_pixels.h"
 #include "aurora/lib/decode.h"
 #include "drm-uapi/asahi_drm.h"
@@ -38,6 +38,7 @@
 #include "util/simple_mtx.h"
 #include "util/timespec.h"
 #include "util/u_cpu_detect.h"
+#include "util/u_debug.h"
 #include "util/u_drm.h"
 #include "util/u_gen_mipmap.h"
 #include "util/u_helpers.h"
@@ -159,7 +160,7 @@ agx_resource_setup(struct agx_device *dev, struct agx_resource *nresource)
       .levels = templ->last_level + 1,
       .writeable_image = templ->bind & PIPE_BIND_SHADER_IMAGE,
       /* G18G keeps sample-dependent metadata tiles and compact Z/S layers. */
-      .g18g = dev->chip == AGX_CHIP_G18G,
+      .g18g = agx_chip_is_agx3d(dev->chip),
 
       /* Ostensibly this should be based on the bind, but Gallium bind flags are
        * notoriously unreliable. The only cost of setting this excessively is a
@@ -228,6 +229,20 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
         templat->depth0 != 1 || templat->array_size > 1 ||
         templat->nr_samples > 1 || templat->width0 < 16 ||
         templat->height0 < 16)) {
+      FREE(rsc);
+      return NULL;
+   }
+
+   /* On legacy G15 kernels, a compressed shared Z/S import cannot be
+    * decompressed in place, and the kernel refuses compressed stencil and
+    * layered or multisampled compressed depth (EOPNOTSUPP/ENOTSUPP). Reject
+    * those layouts when bound for depth/stencil rendering. Single-sample,
+    * single-layer depth-only imports and sample-only imports stay. */
+   if (agx_dev_g15_legacy_zls_compression_restricted(dev) &&
+       rsc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
+       (templat->bind & PIPE_BIND_DEPTH_STENCIL) &&
+       (util_format_has_stencil(util_format_description(templat->format)) ||
+        templat->nr_samples > 1 || templat->array_size > 1)) {
       FREE(rsc);
       return NULL;
    }
@@ -492,7 +507,11 @@ agx_twiddled_allowed(const struct agx_resource *pres)
  * including the separated Z32_FLOAT plane of Z32F_S8 and Z24S8. Single-layer
  * 1x/2x/4x 2D targets and single-sample 2D arrays are admitted across chips
  * with AGX_CAP_GEN9_2D_COMPRESSION (where layered ZLS, Gen9 compressed 2D
- * textures, and per-layer compressed 2D PBE paths are qualified).
+ * textures, and per-layer compressed 2D PBE paths are qualified), except on
+ * legacy G15 kernels (without DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH),
+ * which reject compressed depth whenever layers != 1 or samples != 1
+ * (EOPNOTSUPP / ENOTSUPP) and therefore keep multisampled and multi-layer
+ * depth plain.
  *
  * The width0/height0 >= 16 check is intentionally in pixels (stricter than
  * ail_can_compress(), which measures in samples at 2x/4x) so sub-16px
@@ -503,14 +522,17 @@ static bool
 agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
                                            const struct pipe_resource *templ)
 {
+   const bool legacy_g15_zls =
+      agx_dev_g15_legacy_zls_compression_restricted(dev);
    const bool target_ok =
       (templ->target == PIPE_TEXTURE_2D && templ->array_size <= 1 &&
-       (templ->nr_samples <= 1 || templ->nr_samples == 2 ||
-        templ->nr_samples == 4)) ||
-      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
-       templ->nr_samples <= 1);
+       (templ->nr_samples <= 1 ||
+        (!legacy_g15_zls &&
+         (templ->nr_samples == 2 || templ->nr_samples == 4)))) ||
+      (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->nr_samples <= 1 &&
+       (legacy_g15_zls ? templ->array_size == 1 : templ->array_size >= 1));
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
+   return agx_chip_gen9_depth_compression(dev->chip) &&
           target_ok && templ->depth0 == 1 && templ->last_level == 0 &&
           (templ->format == PIPE_FORMAT_Z32_FLOAT ||
            templ->format == PIPE_FORMAT_Z16_UNORM) &&
@@ -585,85 +607,165 @@ agx_g17p_private_compression_allowed(const struct agx_device *dev,
 }
 
 /* The colour formats the Gen10 compressed 2x/4x multisample PBE encodes
- * (agx_pbe_agx3_2d_multisample_pack()): RGBA8/BGRA8 UNORM and sRGB, RGBA16
- * FLOAT and UINT, and R32 UINT.
+ * (agx_pbe_agx3_2d_multisample_pack(), matching hk_m5_msaa_color_compression_format()):
+ * 4-byte (R32 UINT/FLOAT, RG16 FLOAT, RGB10A2 UNORM, RGBA8/BGRA8 UNORM/SNORM/sRGB)
+ * and 8-byte RGBA16 (UNORM/SNORM/UINT/FLOAT).
  */
 static bool
 agx_gen10_msaa_compression_color_format(enum pipe_format format)
 {
    switch (format) {
    case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_SNORM:
    case PIPE_FORMAT_R8G8B8X8_SRGB:
    case PIPE_FORMAT_B8G8R8X8_UNORM:
    case PIPE_FORMAT_B8G8R8X8_SRGB:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10X2_UNORM:
+   case PIPE_FORMAT_B10G10R10X2_UNORM:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
-   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R16G16B16X16_FLOAT:
+   case PIPE_FORMAT_R16G16B16X16_UINT:
       return true;
    default:
       return false;
    }
 }
 
-/* AGX_CAP_GEN10_2D_COMPRESSION colour: a private, single-level,
- * single-layer 2D image, at 1x of agx_g17p_compression_color_format() and at
- * 2x/4x of agx_gen10_msaa_compression_color_format(). It is written by the
- * compressed Gen10 2D or 2x/4x multisample PBE (end-of-tile stores, blits,
- * staging uploads) and read by the compressed texture descriptor. As on
- * Gen9, nothing decompresses it in place: a spilling MRT framebuffer,
- * feedback loop or shader-image binding reallocates it uncompressed through
+/* Gen10 (AGX3C) private colour compression matching the hardware-verified Gen10
+ * compressed PBE, texture, and AIL Gen10 shapes (AGX3D stays plain):
+ *   - 1x single-layer 2D (single-level or mipmapped, up to 16 levels):
+ *     <= 8-byte formats (including R11G11B10_FLOAT) and 16-byte RGBA32 formats;
+ *   - 2x/4x multisample single-level, single-layer 2D:
+ *     agx_gen10_msaa_compression_color_format();
+ *   - 1x 2D arrays, cubemaps, and cube arrays (single-level or mipmapped, up
+ *     to 16 levels): <= 8-byte formats;
+ *   - 1x single-level 3D volumes: <= 8-byte formats excluding R11G11B10_FLOAT.
+ *
+ * As on Gen9, nothing decompresses these in place: a spilling MRT framebuffer,
+ * feedback loop, or shader-image binding reallocates uncompressed through
  * agx_decompress().
  */
 static bool
 agx_gen10_private_compression_allowed(const struct agx_device *dev,
                                       const struct pipe_resource *templ)
 {
-   const bool msaa = templ->nr_samples > 1;
+   if (!agx_chip_g17_m5(dev->chip) ||
+       templ->width0 < 16 || templ->height0 < 16 ||
+       (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)))
+      return false;
 
-   return agx_chip_g17_m5(dev->chip) &&
-          templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
-          templ->array_size <= 1 && templ->last_level == 0 &&
-          (!msaa || templ->nr_samples == 2 || templ->nr_samples == 4) &&
-          templ->width0 >= 16 && templ->height0 >= 16 &&
-          !(templ->bind &
-            ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) &&
-          (msaa ? agx_gen10_msaa_compression_color_format(templ->format)
-                : agx_g17p_compression_color_format(templ->format));
+   const bool color_le8b = agx_g17p_compression_color_format(templ->format);
+   const bool color_16b = agx_g17p_compression_color_format_16b(templ->format);
+   const bool single_sample = templ->nr_samples <= 1;
+
+   if (templ->target == PIPE_TEXTURE_2D) {
+      if (templ->depth0 != 1 || templ->array_size > 1)
+         return false;
+
+      if (single_sample) {
+         /* Keep Gen10/AGX3C 2D mip chains of the filtered-mipmap compute formats plain
+          * until agx_sampled_mip_supported() writes Gen10 compression metadata,
+          * so glGenerateMipmap stays in a single compute batch instead of
+          * falling back to per-level render passes. */
+         if (templ->last_level > 0 &&
+             (templ->format == PIPE_FORMAT_R11G11B10_FLOAT ||
+              templ->format == PIPE_FORMAT_R16_FLOAT ||
+              templ->format == PIPE_FORMAT_R16G16_FLOAT ||
+              templ->format == PIPE_FORMAT_R16G16B16A16_FLOAT ||
+              templ->format == PIPE_FORMAT_R8G8B8A8_SNORM))
+            return false;
+
+         return (color_le8b || color_16b) && templ->last_level < 16;
+      }
+
+      return templ->last_level == 0 &&
+             (templ->nr_samples == 2 || templ->nr_samples == 4) &&
+             agx_gen10_msaa_compression_color_format(templ->format);
+   }
+
+   if (!single_sample || !color_le8b)
+      return false;
+
+   if (templ->target == PIPE_TEXTURE_2D_ARRAY)
+      return templ->depth0 == 1 && templ->array_size >= 1 &&
+             templ->last_level < 16;
+
+   if (templ->target == PIPE_TEXTURE_CUBE ||
+       templ->target == PIPE_TEXTURE_CUBE_ARRAY)
+      return templ->depth0 == 1 && templ->width0 == templ->height0 &&
+             templ->array_size >= 6 && (templ->array_size % 6) == 0 &&
+             templ->last_level < 16;
+
+   if (templ->target == PIPE_TEXTURE_3D)
+      return templ->array_size <= 1 && templ->depth0 >= 1 &&
+             templ->last_level == 0 &&
+             templ->format != PIPE_FORMAT_R11G11B10_FLOAT;
+
+   return false;
 }
 
-/* AGX_CAP_GEN10_2D_COMPRESSION depth: a private, single-level, single-layer
- * 2D depth buffer (including the separated Z32_FLOAT plane of Z32F_S8 and
- * Z24S8), Z32_FLOAT or Z16_UNORM at 1x and Z32_FLOAT at 2x/4x.
+/* Gen10 (AGX3C) private depth and stencil compression (AGX3D stays plain):
+ *   - 1x single-level 2D, 2D arrays, cubemaps, and cube arrays: Z32_FLOAT,
+ *     Z16_UNORM, and S8_UINT (including both separated planes of Z32F_S8 and
+ *     Z24S8);
+ *   - 2x/4x single-level, single-layer 2D: Z32_FLOAT when the kernel reports
+ *     DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION, plus S8_UINT when it also
+ *     reports DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION.
  *
- * The M5 kernel validates every render's ZLS form. It admits compressed
- * depth on a single-layer 2x/4x render only when it reports
- * DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION, and refuses the submission
- * with EOPNOTSUPP otherwise, so without that bit a multisample depth buffer
- * stays plain. Borealis checks the same bit
- * (hk_m5_depth_msaa_compression_eligible()).
+ * Borealis enforces the same gates in hk_m5_depth_compression_eligible() and
+ * hk_m5_depth_msaa_compression_eligible().
  */
 static bool
 agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
                                             const struct pipe_resource *templ)
 {
-   const bool format_ok =
-      templ->nr_samples <= 1
-         ? templ->format == PIPE_FORMAT_Z32_FLOAT ||
-              templ->format == PIPE_FORMAT_Z16_UNORM
-         : (templ->nr_samples == 2 || templ->nr_samples == 4) &&
-              templ->format == PIPE_FORMAT_Z32_FLOAT &&
-              (dev->params.features &
-               DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION);
+   if (!agx_chip_g17_m5(dev->chip) || templ->depth0 != 1 ||
+       templ->last_level != 0 || templ->width0 < 16 || templ->height0 < 16 ||
+       (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL)))
+      return false;
 
-   return agx_chip_g17_m5(dev->chip) &&
-          templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
-          templ->array_size <= 1 && templ->last_level == 0 && format_ok &&
-          templ->width0 >= 16 && templ->height0 >= 16 &&
-          !(templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL));
+   if (templ->nr_samples <= 1) {
+      const bool format_ok = templ->format == PIPE_FORMAT_Z32_FLOAT ||
+                             templ->format == PIPE_FORMAT_Z16_UNORM ||
+                             templ->format == PIPE_FORMAT_S8_UINT;
+      if (!format_ok)
+         return false;
+
+      if (templ->target == PIPE_TEXTURE_2D)
+         return templ->array_size <= 1;
+      if (templ->target == PIPE_TEXTURE_2D_ARRAY)
+         return templ->array_size >= 1;
+      if (templ->target == PIPE_TEXTURE_CUBE ||
+          templ->target == PIPE_TEXTURE_CUBE_ARRAY)
+         return templ->width0 == templ->height0 &&
+                templ->array_size >= 6 && (templ->array_size % 6) == 0;
+      return false;
+   }
+
+   if (templ->target != PIPE_TEXTURE_2D || templ->array_size > 1 ||
+       (templ->nr_samples != 2 && templ->nr_samples != 4) ||
+       !(dev->params.features & DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION))
+      return false;
+
+   if (templ->format == PIPE_FORMAT_Z32_FLOAT)
+      return true;
+
+   return templ->format == PIPE_FORMAT_S8_UINT &&
+          (dev->params.features &
+           DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION);
 }
 
 static bool
@@ -2001,7 +2103,7 @@ static uint32_t
 agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
                      bool single_layer)
 {
-   if (dev->chip == AGX_CHIP_G18G && layout->policy == AIL_LAYOUT_POLICY_M5) {
+   if (agx_chip_is_agx3d(dev->chip) && layout->policy == AIL_LAYOUT_POLICY_M5) {
       if (single_layer)
          return 0;
 
@@ -2023,11 +2125,68 @@ agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
     * the AGX3/G18G kernel ZLS validation rejects 0xffffc001, so return 0
     * (matching Borealis). AGX2 keeps the existing underflowed word so G13/G14
     * command streams stay unchanged. */
-   if (agx_chip_native_or_g18g(dev->chip) && single_layer && pages == 0) {
+   if (agx_chip_uses_indexed_sampler_path(dev->chip) && single_layer && pages == 0) {
       assert(layout->depth_px == 1);
       return 0;
    }
    return ((pages - 1) << 14) | 1;
+}
+
+DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
+                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
+
+static bool
+agx_render_has_color_attachments(const struct pipe_framebuffer_state *fb,
+                                 const struct agx_tilebuffer_layout *tib)
+{
+   if (tib->sample_size_B != 0)
+      return true;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(tib->logical_format); ++i) {
+      if (tib->logical_format[i] != PIPE_FORMAT_NONE)
+         return true;
+   }
+
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture)
+         return true;
+   }
+
+   return false;
+}
+
+static void
+agx_apply_zls_depth_only(const struct agx_device *dev,
+                         const struct agx_batch *batch,
+                         const struct pipe_framebuffer_state *fb,
+                         const struct agx_tilebuffer_layout *tib,
+                         struct drm_asahi_cmd_render *c)
+{
+   /* Match Borealis hk_apply_zls_depth_only(): set ZLS_CONTROL bit 0 on
+    * single-sample depth-only passes with no colour or stencil attachments
+    * (tib=0B) and no graphics shader memory writes. */
+   if (!agx_chip_zls_depth_only(dev->chip) ||
+       tib->nr_samples != 1 || !c->depth.base || c->stencil.base ||
+       batch->m5_shader_writes || agx_render_has_color_attachments(fb, tib))
+      return;
+
+   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
+    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
+   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
+       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
+      return;
+
+   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B. */
+   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
+      return;
+
+   agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
+   if (zls.z_load || zls.z_store) {
+      zls.unknown_0 = true;
+      agx_pack(&c->zls_ctrl, ZLS_CONTROL, cfg) {
+         cfg = zls;
+      }
+   }
 }
 
 static void
@@ -2157,13 +2316,14 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    agx_pack_zls_control((struct agx_zls_control_packed *)&c->zls_ctrl,
                         zres ? &zres->layout : NULL,
                         sres ? &sres->layout : NULL, &zls);
+   agx_apply_zls_depth_only(dev, batch, framebuffer, tib, c);
 
    /* G17P treats an absent ZLS allocation as an inactive depth surface.  Its
     * native render command keeps the clear register at 1.0 in that state;
     * zero is only a real clear value when depth or stencil storage exists.
     * Honeykrisp submits M5 renders on the G17 runtime the same way
     * (hk_drm_g17p_depth_clear). */
-   if ((agx_chip_native_or_g18g(dev->chip) ||
+   if ((agx_chip_uses_indexed_sampler_path(dev->chip) ||
         agx_m5_render_resources(dev)) && !zres &&
        !sres)
       c->isp_bgobjdepth = fui(1.0f);
@@ -2183,7 +2343,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    if ((dev->debug & AGX_DBG_NOCLUSTER) && !agx_chip_native_hal200(dev->chip))
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
 
-   if (agx_chip_native_or_m5(dev->chip) &&
+   if (agx_chip_agx3bc_path(dev->chip) &&
        (dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
        !batch->prims_unknown && batch->known_prims <= 4)
       c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
@@ -3503,7 +3663,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
     * binds more than max_texture_samplers.
     */
    caps->combined_texture_units_all_stages =
-      agx_device(pscreen)->chip == AGX_CHIP_G18G;
+      agx_chip_is_agx3d(agx_device(pscreen)->chip);
 
    caps->max_render_targets = caps->fbfetch = 8;
    caps->fbfetch_coherent = true;
@@ -3781,7 +3941,9 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 
       struct ail_pixel_format_entry ent = ail_pixel_format[tex_format];
 
-      if (!ail_is_valid_pixel_format(tex_format))
+      if (!ail_is_valid_pixel_format(tex_format) ||
+          tex_format == PIPE_FORMAT_R64_UINT ||
+          tex_format == PIPE_FORMAT_R64_SINT)
          return false;
 
       /* RGB32, luminance/alpha/intensity emulated for texture buffers only */
@@ -4081,7 +4243,7 @@ agx_screen_create(int fd, struct renderonly *ro,
     * mediump lowering produces (half FSEL/ADD/FMA with immediates or abs
     * sources), and one refused instruction drops the whole shader. mediump
     * is a precision floor: evaluate it at full precision on G18G. */
-   if (agx_screen->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(agx_screen->dev.chip))
       agx_screen->dev.debug |= AGX_DBG_NO16;
 
    int ret =

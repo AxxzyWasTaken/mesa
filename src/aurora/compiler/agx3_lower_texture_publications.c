@@ -220,6 +220,65 @@ agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
    }
 }
 
+/* An ordinary implicit-LOD array sample stages XY and the layer at
+ * bank_base + 6. Reuse the entire bank or none of it.
+ */
+static bool
+m5_plain_array_sample(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->dim != AGX_DIM_2D_ARRAY ||
+       I->nr_srcs != (I->agx3_split_coords ? 8 : 6) ||
+       I->lod_mode != AGX_LOD_MODE_AUTO_LOD || I->shadow || I->offset ||
+       I->sparse || I->query_lod || I->gather != AGX_GATHER_NONE ||
+       I->agx3_tex_coords_staged || agx_texture_resource(I) ||
+       I->src[3].type == AGX_INDEX_REGISTER ||
+       I->src[4].type == AGX_INDEX_REGISTER ||
+       agx_channels(I->src[0]) != (I->agx3_split_coords ? 1 : 3))
+      return false;
+
+   for (unsigned c = 0; c < 3; ++c) {
+      agx_index x = agx3_tex_coord(I, c);
+      if (x.type != AGX_INDEX_REGISTER || x.size != AGX_SIZE_32 ||
+          x.memory || x.abs || x.neg || agx_channels(x) != 1)
+         return false;
+   }
+
+   return true;
+}
+
+const agx_instr *
+agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample)
+{
+   if (!m5_plain_array_sample(sample))
+      return NULL;
+
+   /* Include the producer's result. Even a 16-bit write to any of the
+    * three registers invalidates the staged coordinates. */
+   const agx_instr *I = sample;
+   while (I->link.next != &block->instructions) {
+      agx_foreach_dest(I, d) {
+         for (unsigned c = 0; c < 3; ++c) {
+            if (dest_overlaps_register(I, d, agx3_tex_coord(sample, c)))
+               return NULL;
+         }
+      }
+
+      I = list_entry(I->link.next, agx_instr, link);
+      if (m5_plain_array_sample(I)) {
+         for (unsigned c = 0; c < 3; ++c) {
+            if (!same_register_value(agx3_tex_coord(I, c),
+                                     agx3_tex_coord(sample, c)))
+               return NULL;
+         }
+         return I;
+      }
+
+      if (!m5_preserves_staging(I))
+         return NULL;
+   }
+   return NULL;
+}
+
 const agx_instr *
 agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
                        bool allow_interleaved, bool allow_packed_level)

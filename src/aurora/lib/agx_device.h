@@ -26,7 +26,6 @@
 
 #include "agx_bo.h"
 #include "agx_chip.h"
-#include "agx_chip_caps.h"
 #include "agx_drm_names.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -183,6 +182,11 @@ void agx_drm_bo_close(struct agx_device *dev, uint32_t handle);
                    ##__VA_ARGS__);                                             \
    } while (0)
 
+/* Private flags between Borealis and the Aurora packet adapter. Only
+ * generated on a placement-capable adapter. Never sent to the legacy ABI. */
+#define AGX_PLACEMENT_LIGHT (1u << 29)
+#define AGX_PLACEMENT_HEAVY (1u << 30)
+
 struct agx_device {
    /* Optional allocator for linked executables: returns a referenced BO with
     * the allocation at *offset. Without it, each program gets its own BO. */
@@ -213,6 +217,7 @@ struct agx_device {
    struct vdrm_device *vdrm;
    /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
    struct agx_aurora_v2_state *aurora_v2;
+   bool compute_placement;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
@@ -606,6 +611,29 @@ agx_va_needs_zero_guard(const struct agx_device *dev, const struct agx_va *va)
           va->size_B > dev->guard_size;
 }
 
+/* Whether unbound pages of the writable sparse alias are left unmapped, so
+ * soft faults read them as zero and drop stores (strict residency). This
+ * needs soft faults and a measured chip. Before drm/aurora only G17P and M5
+ * take it: the legacy g16 runtime reports soft faults too, but its submit
+ * span check refuses commands that touch an unmapped alias. */
+static inline bool
+agx_sparse_unmapped_alias(const struct agx_device *dev)
+{
+   return agx_chip_sparse_unmapped_alias_measured(dev->chip) &&
+          agx_has_soft_fault(dev) &&
+          (agx_chip_always_sparse_map(dev->chip) || dev->aurora_v2 != NULL);
+}
+
+/* Whether storage buffers carry the sparse-map word and the queue flushes
+ * the SSTT after binds. G17P and M5 always do (with the scratch-page fallback
+ * on a kernel without soft faults); other chips only with the unmapped alias.
+ */
+static inline bool
+agx_sparse_map_scheme(const struct agx_device *dev)
+{
+   return agx_chip_always_sparse_map(dev->chip) || agx_sparse_unmapped_alias(dev);
+}
+
 /* The kernel refuses render commands on this device (for example G14 on GPU
  * firmware 27.2). It must not be offered for graphics, only for compute.
  */
@@ -769,6 +797,20 @@ agx_dev_g15_spill_launch(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH);
 }
 
+/* Legacy G15 kernels (g15 on M3 Pro/Max and m3 on M3 base, running RTKit
+ * 2419 / 14.x firmware — native G15 without
+ * DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) reject compressed stencil
+ * (stencil.comp_base/comp_stride != 0) and reject compressed depth whenever
+ * layers != 1 or samples != 1 (EOPNOTSUPP / ENOTSUPP), admitting only
+ * single-sample, single-layer compressed depth. G15 on 27.2 firmware (the g16
+ * runtime, which reports COMPUTE_TI_SPILL_LAUNCH) and all other native AGX3B
+ * chips (G16G, G17P) accept all Gen9 ZLS compression layouts. */
+static inline bool
+agx_dev_g15_legacy_zls_compression_restricted(const struct agx_device *dev)
+{
+   return agx_chip_native_g15(dev->chip) && !agx_dev_g15_spill_launch(dev);
+}
+
 /* Whether this device may form native preambles/constant programs for
  * COMPUTE work: the chips qualified in the chip table, plus G15 whose
  * firmware takes the spill-carrying compute launch. */
@@ -924,8 +966,8 @@ agx_g18_graphics_scratch(const struct agx_device *dev)
 static inline bool
 agx_has_descriptor_buffer(const struct agx_device *dev)
 {
-   return agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER) &&
-          (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
+   return agx_chip_has_descriptor_buffer(dev->chip) &&
+          (!agx_chip_is_agx3d(dev->chip) || agx_g18_graphics_scratch(dev));
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

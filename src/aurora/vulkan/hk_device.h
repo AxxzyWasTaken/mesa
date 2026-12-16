@@ -27,11 +27,11 @@
 #include "hk_descriptor_table.h"
 #include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_sparse_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
-#include "hk_m5_rt.h"
+#include "hk_agx3c_rt.h"
 #include "vk_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -284,6 +284,7 @@ struct hk_device {
    /* Escape hatch HK_LATE_DESC_LAZY_TWINS=0: keep eager border/minLod
     * emulation on layouts with late-updated sampled descriptors. */
    bool disable_late_desc_lazy_twins;
+   bool disable_lazy_lod_bias;
    /* Serializes submit-time lazy-twin patching of recorded command buffers
     * without holding host_alias.patch_lock during shader compilation. */
    simple_mtx_t lazy_twin_patch_lock;
@@ -319,8 +320,8 @@ struct hk_device {
     * here and later reads of unbound pages see it; guard stores with the
     * residency map if that ever matters. */
    struct agx_bo *sparse_fill;
-   /* Zero-initialized 4 KiB+ lock page for 64-bit shared atomics when
-    * user shared memory leaves < 4 B below the 32 KiB hardware limit. */
+   /* Zero-initialized 16 KiB (AIL_PAGESIZE, 4096 32-bit slots) spinlock page
+    * for 64-bit global atomics and 32 KiB overflow 64-bit shared atomics. */
    struct agx_bo *shared_atomic64_locks;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
@@ -374,8 +375,10 @@ struct hk_device {
    struct util_dynarray gen1_as_windows; /* struct hk_gen1_as_window */
    uint32_t gen1_as_window_hint;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
-   /* Immutable generated user image, shared by all query launches. */
+   /* Immutable generated user images, shared by candidate (304 B/thread) and
+    * compact (88 B/thread) query launches. */
    struct agx_bo *gen1_rq_state;
+   struct agx_bo *gen1_rq_compact_state;
    struct agx_va *gen1_rq_code_alias;
    struct agx_bo *gen1_vertex_directory;
    uint64_t *gen1_rq_maps;
@@ -541,6 +544,15 @@ struct hk_device {
       struct list_head queues;
       int32_t pending_count;
    } async_fences;
+
+   /* Device-owned queue completion slots referenced by vk_drm_syncobj host_seq
+    * handles (encoding slot + generation).  Keeping these slots on hk_device
+    * guarantees zero use-after-free even if a queue is destroyed while a
+    * VkFence or VkSemaphore still references its sequence. */
+   struct {
+      simple_mtx_t lock;
+      struct hk_host_seq_slot slots[HK_HOST_SEQ_MAX_SLOTS];
+   } host_seq;
 
    /* In-flight kernel host writes to bound timestamp buffers (timestamp
     * queries and stamped occlusion availability slots), used to emit
@@ -711,8 +723,7 @@ enum hk_perftest {
 static inline bool
 hk_va_tagged_caches(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G17P || chip == AGX_CHIP_G16G ||
-          agx_chip_g17_m5(chip);
+   return agx_chip_has_va_tagged_caches(chip);
 }
 
 /* With VA-tagged caches, when memory may be mapped at more than one GPU VA an
@@ -757,7 +768,7 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
                               AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) ||
-          dev->dev.chip == AGX_CHIP_G16G;
+          agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip);
 }
 
 /* Whether host-availability dependencies require a memory-scoped CDM flush
@@ -828,7 +839,7 @@ hk_cdm_visible_completion(const struct hk_device *dev)
 static inline bool
 hk_cdm_caches_pending(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17A;
+   return agx_chip_cdm_caches_pending(dev->dev.chip);
 }
 
 /* Writes the patch sites of every executable command buffer that has

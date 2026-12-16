@@ -317,13 +317,13 @@ KERNEL(64)
 libagx_write_adj_indices(global uint *out, uint64_t index_buffer,
                          uint index_buffer_range_el, uint count,
                          uint index_size_B, uint first_vertex,
-                         enum mesa_prim prim)
+                         enum mesa_prim prim, uint flatshade_first)
 {
    uint i = cl_global_id.x;
    if (i >= count)
       return;
 
-   uint src = poly_map_adj_vertex(i, prim);
+   uint src = poly_map_adj_vertex(i, prim, flatshade_first);
 
    out[i] = first_vertex + (index_size_B
                                ? poly_load_index(index_buffer,
@@ -343,7 +343,8 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
                                   constant uint *in_draw,
                                   global uint *out_draw, uint64_t index_buffer,
                                   uint index_buffer_range_el,
-                                  uint index_size_B, enum mesa_prim prim)
+                                  uint index_size_B, enum mesa_prim prim,
+                                  uint flatshade_first)
 {
    uint tid = cl_local_id.x;
 
@@ -382,7 +383,7 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
    global uint *out = (global uint *)(heap->base + offs_sh);
 
    for (uint i = tid; i < count; i += 1024) {
-      uint src = poly_map_adj_vertex(i, prim);
+      uint src = poly_map_adj_vertex(i, prim, flatshade_first);
 
       out[i] =
          index_size_B
@@ -677,12 +678,19 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
  * be copied to for the kernels to read, or zero when the record already holds
  * them.  `handles` lists each kernel's raygen handle index.
  */
-/* Same non-wrapping round-up as hk_rt_launch_group_count: 8x4 tiles for 2D/3D
- * launches (height > 1) with 32-lane workgroups, 32x1 strips for 1D launches. */
+/* Same non-wrapping round-up as hk_rt_launch_group_count_for_wg: 8x8 tiles for
+ * 2D/3D launches (height > 1) with 64-lane workgroups, 8x4 tiles for 32-lane
+ * workgroups, and flat strips for 1D launches. */
 static inline uint2
 libagx_trace_rays_group_count(uint32_t width, uint32_t height,
                               uint32_t local_size_x_log2)
 {
+   if (local_size_x_log2 == 6u && height > 1u) {
+      return (uint2)(
+         (width >> 3u) + ((width & 7u) ? 1u : 0u),
+         (height >> 3u) + ((height & 7u) ? 1u : 0u)
+      );
+   }
    if (local_size_x_log2 == 5u && height > 1u) {
       return (uint2)(
          (width >> 3u) + ((width & 7u) ? 1u : 0u),

@@ -21,9 +21,6 @@ def declare_options():
         B("hk_disable_border_emulation", False,
           "Disable custom border colour emulation",
           c_name="disable_border_emulation"),
-        B("hk_fake_minmax", False,
-          "Fake support for min/max filtering",
-          c_name="fake_minmax"),
         B("hk_sparse_strict_residency", False,
           "Report sparseResidencyNonResidentStrict on G13, G14 and G17P, "
           "where a write to an unbound page can still be read back",

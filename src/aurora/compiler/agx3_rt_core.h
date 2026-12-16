@@ -6,7 +6,7 @@
  * that brackets the G17P traversal loop (6 bytes on both AGX3b and AGX3c).
  *
  * The intersect_ray and continue_ray instructions the compiler emits are
- * encoded by agx3_rt_gen1_traversal.c and agx3_rt_m5_core.c, not here.
+ * encoded by agx3_rt_gen1_traversal.c and agx3c_rt_core.c, not here.
  */
 
 #pragma once

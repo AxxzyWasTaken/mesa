@@ -16,6 +16,10 @@
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
 
+/* Matches DRM_ASAHI_BIND_CACHED (1 << 5) in kernel UAPI; only emitted on
+ * drm/aurora v2 (dev->aurora_v2 != NULL) for AGX_BO_GPU_CACHED BOs. */
+#define AGX_BIND_CACHED (1u << 5)
+
 struct agx_aurora_v2_queue {
    bool active;
    bool ordinals_desynced;
@@ -35,7 +39,7 @@ struct agx_aurora_v2_state {
    size_t vm_status_size;
    uint32_t vm_status_vm_id;
    bool gpu_cached;
-   bool code_cached;
+   bool private_cached;
    simple_mtx_t queues_lock;
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
    /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
@@ -43,9 +47,12 @@ struct agx_aurora_v2_state {
    void *ioctl_user;
 };
 
-/* Only code chunks and dedicated shader allocations use this flag. Their
- * original USC VA is retained for the lifetime of the BO, including reuse.
- * Explicit application VM binds continue to use the ordinary policy. */
+/* GPU-private allocations (pure DEVICE_LOCAL Vulkan memory tagged with
+ * AGX_BO_GPU_CACHED, and private USC shader code heaps) are mapped with
+ * DRM_AURORA_VM_PROT_CACHED by default for full GPU L2 + SLC write-back
+ * caching. Shared, shareable, and host-pointer BOs always stay uncached.
+ * AURORA_GPU_CACHED=0 or AURORA_GPU_UNCACHED=1 disables default caching;
+ * AURORA_GPU_CACHED=1 forces caching on all private BOs. */
 static inline bool
 agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
                          enum agx_bo_flags flags)
@@ -54,7 +61,9 @@ agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
       return false;
 
    const unsigned code = AGX_BO_SHADER_HEAP | AGX_BO_EXEC | AGX_BO_LOW_VA;
-   return st->gpu_cached || (st->code_cached && (flags & code) == code);
+   return st->gpu_cached ||
+          (st->private_cached &&
+           ((flags & AGX_BO_GPU_CACHED) || (flags & code) == code));
 }
 
 /* Aurora uses the fragment spans to order overlapping renders on M5.
@@ -62,7 +71,7 @@ agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
 static inline bool
 agx_uses_fragment_attachments(const struct agx_device *dev)
 {
-   return agx_chip_native_or_g18g(dev->chip) ||
+   return agx_chip_uses_attachment_hints(dev->chip) ||
           (dev->aurora_v2 &&
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }

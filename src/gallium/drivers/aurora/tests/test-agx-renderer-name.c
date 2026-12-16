@@ -80,6 +80,37 @@ check_renderer_for_exec(const char *exec_name, bool expect_browser)
    driDestroyOptionInfo(&info);
 }
 
+static void
+check_driconf_for_driver(const char *driver_name, const char *exec_name,
+                         bool expect_browser)
+{
+   driInjectExecName(exec_name);
+
+   static const driOptionDescription options[] = {
+      DRI_CONF_SECTION_DEBUG
+         DRI_CONF_FORCE_GL_RENDERER()
+      DRI_CONF_SECTION_END
+#include "driinfo_asahi.h"
+   };
+   driOptionCache info, cache;
+   driParseOptionInfo(&info, options, ARRAY_SIZE(options));
+   const driConfigFileParseParams params = {
+      .driverName = driver_name,
+   };
+   driParseConfigFiles(&cache, &info, &params);
+
+   if (expect_browser) {
+      CHECK(driQueryOptionb(&cache, "asahi_hide_apple_renderer"));
+      CHECK(driQueryOptionb(&cache, "asahi_no_fp16"));
+   } else {
+      CHECK(!driQueryOptionb(&cache, "asahi_hide_apple_renderer"));
+      CHECK(!driQueryOptionb(&cache, "asahi_no_fp16"));
+   }
+
+   driDestroyOptionCache(&cache);
+   driDestroyOptionInfo(&info);
+}
+
 int
 main(void)
 {
@@ -87,6 +118,15 @@ main(void)
    check_renderer_for_exec("chrome", true);
    check_renderer_for_exec("chromium-browser", true);
    check_renderer_for_exec("firefox", true);
+
+   static const char *const drivers[] = { "aurora", "aurora-agx" };
+   for (unsigned i = 0; i < ARRAY_SIZE(drivers); i++) {
+      check_driconf_for_driver(drivers[i], "glxgears", false);
+      check_driconf_for_driver(drivers[i], "firefox", true);
+      check_driconf_for_driver(drivers[i], "chrome", true);
+      check_driconf_for_driver(drivers[i], "chromium-browser", true);
+      check_driconf_for_driver(drivers[i], "zen", true);
+   }
 
    return 0;
 }

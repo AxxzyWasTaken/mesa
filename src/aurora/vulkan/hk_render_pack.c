@@ -2884,7 +2884,7 @@ static bool
 rpack_pre_cs_chip_boundary(const struct hk_device *dev,
                            bool *visible_completion_out)
 {
-   if (!dev || !agx_chip_native_or_m5(dev->dev.chip))
+   if (!dev || !agx_chip_agx3bc_path(dev->dev.chip))
       return false;
 
    if (agx_chip_g17_m5(dev->dev.chip)) {
@@ -3204,6 +3204,7 @@ hk_render_pack_pre_cs_coalesce(
             merged.sync.kind |= s->sync.kind;
             merged.sync.depth_only_pre_gfx &= s->sync.depth_only_pre_gfx;
             merged.sync.robust_index_pre_gfx &= s->sync.robust_index_pre_gfx;
+            merged.sync.indirect_vdm_pre_gfx &= s->sync.indirect_vdm_pre_gfx;
             merged.sync.vtx_images |= s->sync.vtx_images;
             merged.sync.xfer_img_bloom |= s->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {

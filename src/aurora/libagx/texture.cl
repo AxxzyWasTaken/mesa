@@ -709,3 +709,93 @@ libagx_lower_txf_robustness_gen9(constant struct agx_texture_gen9_packed *ptr,
     */
    return valid ? x : 0xFFF0;
 }
+
+/* Unsigned integer texels of a buffer view too long for a 2D descriptor. */
+uint4
+libagx_buffer_raw_load(uint64_t base, uint index, uint kind)
+{
+   global uchar *b = (global uchar *)base;
+   global ushort *h = (global ushort *)base;
+   global uint *w = (global uint *)base;
+   const ulong i = index;
+
+   switch (kind) {
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8:
+      return (uint4)(b[i], 0, 0, 1);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8:
+      return (uint4)(b[i * 2], b[i * 2 + 1], 0, 1);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8:
+      return (uint4)(b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16:
+      return (uint4)(h[i], 0, 0, 1);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16:
+      return (uint4)(h[i * 2], h[i * 2 + 1], 0, 1);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16:
+      return (uint4)(h[i * 4], h[i * 4 + 1], h[i * 4 + 2], h[i * 4 + 3]);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32:
+      return (uint4)(w[i], 0, 0, 1);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32:
+      return (uint4)(w[i * 2], w[i * 2 + 1], 0, 1);
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32:
+      return (uint4)(w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]);
+   default: {
+      const uint t = w[i];
+      return (uint4)(t & 0x3ff, (t >> 10) & 0x3ff, (t >> 20) & 0x3ff, t >> 30);
+   }
+   }
+}
+
+void
+libagx_buffer_raw_store(uint64_t base, uint index, uint kind, uint4 v)
+{
+   global uchar *b = (global uchar *)base;
+   global ushort *h = (global ushort *)base;
+   global uint *w = (global uint *)base;
+   const ulong i = index;
+
+   switch (kind) {
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8:
+      b[i] = v.x;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8:
+      b[i * 2] = v.x;
+      b[i * 2 + 1] = v.y;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8:
+      b[i * 4] = v.x;
+      b[i * 4 + 1] = v.y;
+      b[i * 4 + 2] = v.z;
+      b[i * 4 + 3] = v.w;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16:
+      h[i] = v.x;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16:
+      h[i * 2] = v.x;
+      h[i * 2 + 1] = v.y;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16:
+      h[i * 4] = v.x;
+      h[i * 4 + 1] = v.y;
+      h[i * 4 + 2] = v.z;
+      h[i * 4 + 3] = v.w;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32:
+      w[i] = v.x;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32:
+      w[i * 2] = v.x;
+      w[i * 2 + 1] = v.y;
+      break;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32:
+      w[i * 4] = v.x;
+      w[i * 4 + 1] = v.y;
+      w[i * 4 + 2] = v.z;
+      w[i * 4 + 3] = v.w;
+      break;
+   default:
+      w[i] = (v.x & 0x3ff) | ((v.y & 0x3ff) << 10) | ((v.z & 0x3ff) << 20) |
+             (v.w << 30);
+      break;
+   }
+}

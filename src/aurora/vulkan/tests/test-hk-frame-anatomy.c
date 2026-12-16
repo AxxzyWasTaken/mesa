@@ -17,6 +17,20 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    return current;
 }
 
+void
+hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
+                                const void *from, const void *from_end,
+                                uint8_t *to, size_t skip)
+{
+}
+
+bool
+hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
+                          uint64_t pointer, uint64_t size)
+{
+   return true;
+}
+
 #define CHECK(cond)                                                            \
    do {                                                                        \
       if (!(cond)) {                                                           \
@@ -105,7 +119,12 @@ main(void)
    b.anatomy_m5_as_build = 1;
    b.anatomy_m5_as_update = 5;
 
+   a.placement_ops = 128;
+   a.pack_dispatches = 1;
+   b.sib_indirect = true;
    hk_cs_merge_cdm_until(&a, &b, b.current);
+   CHECK(a.pack_dispatches == 1);
+   CHECK(a.placement_ops == 0);
    CHECK(a.m5_native_rq);
    CHECK(a.anatomy_m5_rt_trace_rays == 3);
    CHECK(a.anatomy_m5_rt_inline_rq == 5);

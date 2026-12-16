@@ -5,7 +5,7 @@
 
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/libagx/libagx_dgc.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "agx_pack.h"
 
 #include <stdio.h>
@@ -769,6 +769,11 @@ test_agx3_live_vdm_draw(void)
    CHECK_EQ(
       agx_vdm_draw_supported(AGX_CHIP_G16P, rejected, (enum agx_primitive)6),
       false);
+   CHECK_EQ(agx_vdm_draw_size(AGX_CHIP_G16P, rejected), 0u);
+   CHECK_EQ(agx_vdm_draw_size(AGX_CHIP_G17A, rejected), 0u);
+   CHECK_EQ(agx_vdm_draw_size(AGX_CHIP_G18G, rejected), 0u);
+   CHECK_EQ(agx_vdm_draw_size(AGX_CHIP_UNKNOWN, rejected), 0u);
+   CHECK_EQ(agx_vdm_draw_size(AGX_CHIP_G13G, rejected) > 0u, true);
    rejected.b = agx_grid_indirect(UINT64_C(0x1002));
    CHECK_EQ(
       agx_vdm_draw_supported(AGX_CHIP_G17S, rejected, (enum agx_primitive)6),

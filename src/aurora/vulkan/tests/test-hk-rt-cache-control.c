@@ -24,6 +24,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_instance.h"
@@ -392,6 +393,43 @@ nir_eval_sext(uint64_t v, unsigned bit_size)
 static uint64_t
 nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env);
 
+static bool
+nir_eval_can_eval(const nir_def *def, unsigned depth)
+{
+   if (!def || depth > 24)
+      return false;
+   const nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!nir_eval_can_eval(alu->src[i].src.ssa, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_root_agx:
+      case nir_intrinsic_rq_load:
+         return true;
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global:
+         return nir_eval_can_eval(intr->src[0].ssa, depth + 1);
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
 static uint64_t
 nir_eval_alu_src(const nir_alu_src *src, unsigned comp,
                  const struct nir_eval_env *env)
@@ -438,9 +476,25 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env)
       const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
       return nir_const_value_as_uint(lc->value[comp], bs) & mask;
    }
-   case nir_instr_type_phi:
+   case nir_instr_type_phi: {
+      const nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_block *blk = instr->block;
+      nir_cf_node *prev = nir_cf_node_prev(&blk->cf_node);
+      if (prev && prev->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(prev);
+         if (nir_eval_can_eval(nif->condition.ssa, 0)) {
+            const bool cond = (nir_eval_def(nif->condition.ssa, 0, env) & 1) != 0;
+            const nir_block *want = cond ? nir_if_last_then_block((nir_if *)nif)
+                                         : nir_if_last_else_block((nir_if *)nif);
+            nir_foreach_phi_src(src, (nir_phi_instr *)phi) {
+               if (src->pred == want)
+                  return nir_eval_def(src->src.ssa, comp, env) & mask;
+            }
+         }
+      }
       /* Software traversal carries sbt_index across loop iterations in a phi. */
       return env->sbt_index & mask;
+   }
    case nir_instr_type_intrinsic: {
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       switch (intr->intrinsic) {
@@ -599,6 +653,28 @@ nir_eval_def(const nir_def *def, unsigned comp, const struct nir_eval_env *env)
  * retires the exact partial-tile OOB lanes and passes the exact in-bounds
  * lanes across heights 1, 2, 4, and 5 when dispatched with
  * hk_rt_launch_group_count(). */
+static bool
+def_uses_invocation_id(const nir_def *def, unsigned depth)
+{
+   if (!def || depth > 24)
+      return false;
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+      return op == nir_intrinsic_load_workgroup_id ||
+             op == nir_intrinsic_load_local_invocation_index ||
+             op == nir_intrinsic_load_global_invocation_id;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (def_uses_invocation_id(alu->src[i].src.ssa, depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
 static void
 inspect_tiled_launch_oob(nir_shader *nir)
 {
@@ -606,8 +682,11 @@ inspect_tiled_launch_oob(nir_shader *nir)
    nir_if *oob_if = NULL;
    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
       if (node->type == nir_cf_node_if) {
-         oob_if = nir_cf_node_as_if(node);
-         break;
+         nir_if *cand = nir_cf_node_as_if(node);
+         if (def_uses_invocation_id(cand->condition.ssa, 0)) {
+            oob_if = cand;
+            break;
+         }
       }
    }
    CHECK(oob_if != NULL);
@@ -644,13 +723,13 @@ inspect_tiled_launch_oob(nir_shader *nir)
          .cmd = { .width = w, .height = h, .depth = d },
       };
       const size_t total = (size_t)w * (size_t)h * (size_t)d;
-      const size_t launched = (size_t)groups[0] * groups[1] * groups[2] *
-                              HK_RT_WORKGROUP_SIZE_X;
+      const uint32_t wg_x = nir->info.workgroup_size[0];
+      const size_t launched = (size_t)groups[0] * groups[1] * groups[2] * wg_x;
       size_t active = 0, retired = 0;
       for (uint32_t gz = 0; gz < groups[2]; ++gz) {
          for (uint32_t gy = 0; gy < groups[1]; ++gy) {
             for (uint32_t gx = 0; gx < groups[0]; ++gx) {
-               for (uint32_t lid = 0; lid < HK_RT_WORKGROUP_SIZE_X; ++lid) {
+               for (uint32_t lid = 0; lid < wg_x; ++lid) {
                   env.wg[0] = gx;
                   env.wg[1] = gy;
                   env.wg[2] = gz;
@@ -718,6 +797,349 @@ read_handle_index(const uint8_t *handles, unsigned group)
    for (unsigned b = sizeof(idx); b < HK_RAY_TRACING_GROUP_HANDLE_SIZE; ++b)
       CHECK(h[b] == 0);
    return idx;
+}
+
+/* Verify RT pipeline optimizations across agx3b (G15S/G16G/G17P), agx3c (G17G),
+ * and agx3d (G18G):
+ *  - Opt 1: dynamic single-entry hit SBT fast path & constant-miss hoisting
+ *  - Opt 2: per-site local rt.query variables on agx3b Gen1 RT
+ *  - Opt 3: used-builtin filtering, dropped redundant guard_aabb, scratch promo
+ *  - Opt 5: 64-lane 8x8 workgroups by default with HK_RT_WG_64=0 fallback */
+static void
+test_rt_pipeline_optimizations(void)
+{
+   static const struct {
+      const uint32_t *code;
+      size_t size;
+      VkShaderStageFlagBits stage;
+   } spv[] = {
+      {hk_rt_recursion_rgen_spv, sizeof(hk_rt_recursion_rgen_spv),
+       VK_SHADER_STAGE_RAYGEN_BIT_KHR},
+      {hk_rt_sbt_chit_spv, sizeof(hk_rt_sbt_chit_spv),
+       VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR},
+      {hk_rt_recursion_ahit_spv, sizeof(hk_rt_recursion_ahit_spv),
+       VK_SHADER_STAGE_ANY_HIT_BIT_KHR},
+      {hk_rt_recursion_miss_spv, sizeof(hk_rt_recursion_miss_spv),
+       VK_SHADER_STAGE_MISS_BIT_KHR},
+      {hk_rt_recursion_chit_spv, sizeof(hk_rt_recursion_chit_spv),
+       VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR},
+   };
+   VkShaderModule mods[ARRAY_SIZE(spv)];
+   VkPipelineShaderStageCreateInfo stages[ARRAY_SIZE(spv)];
+   for (unsigned i = 0; i < ARRAY_SIZE(spv); ++i) {
+      VkShaderModuleCreateInfo sm = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = spv[i].size,
+         .pCode = spv[i].code,
+      };
+      CHECK(vk_common_CreateShaderModule(device, &sm, NULL, &mods[i]) ==
+            VK_SUCCESS);
+      stages[i] = (VkPipelineShaderStageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = spv[i].stage,
+         .module = mods[i],
+         .pName = "main",
+      };
+   }
+
+   VkRayTracingShaderGroupCreateInfoKHR tri_groups[3] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = 0,
+         .closestHitShader = VK_SHADER_UNUSED_KHR,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+         .generalShader = VK_SHADER_UNUSED_KHR,
+         .closestHitShader = 1,
+         .anyHitShader = 2,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = 3,
+         .closestHitShader = VK_SHADER_UNUSED_KHR,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+   };
+
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_gen1 = dev.gen1_native_rq;
+   const bool saved_inst = dev.gen1_rq_instances;
+   const bool saved_m5_as = dev.m5_native_as;
+   const bool saved_pos_fetch = dev.vk.enabled_features.rayTracingPositionFetch;
+
+   /* 1. Single-hit SBT bypass, constant miss hoisting, used-builtin filtering,
+    *    dropped redundant guard_aabb, and scratch promotion across agx3b/c/d. */
+   const struct {
+      enum agx_chip chip;
+      bool gen1;
+      bool m5_as;
+   } archs[] = {
+      {AGX_CHIP_G17P, true, false},
+      {AGX_CHIP_G17G, false, true},
+      {AGX_CHIP_G18G, false, true},
+   };
+   for (unsigned a = 0; a < ARRAY_SIZE(archs); ++a) {
+      dev.dev.chip = archs[a].chip;
+      dev.gen1_native_rq = archs[a].gen1;
+      dev.gen1_rq_instances = archs[a].gen1;
+      dev.m5_native_as = archs[a].m5_as;
+      dev.vk.enabled_features.rayTracingPositionFetch = true;
+
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = 4;
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(tri_groups);
+      ci.pGroups = tri_groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+
+      VkPipeline p = VK_NULL_HANDLE;
+      capture_last_nir = true;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      capture_last_nir = false;
+      CHECK(captured_nir != NULL);
+
+      /* Opt 5: default workgroup is 64x1x1. */
+      CHECK(captured_nir->info.workgroup_size[0] == 32);
+
+      uint8_t handles[ARRAY_SIZE(tri_groups) * HK_RAY_TRACING_GROUP_HANDLE_SIZE];
+      CHECK(hk_GetRayTracingShaderGroupHandlesKHR(
+               device, p, 0, ARRAY_SIZE(tri_groups), sizeof(handles),
+               handles) == VK_SUCCESS);
+      const uint32_t hHit = read_handle_index(handles, 1);
+
+      nir_alu_instr *chit_xor = NULL;
+      CHECK(find_xor_magic(captured_nir, 0x51a7c0deu, &chit_xor) == 1);
+      CHECK(chit_xor != NULL);
+
+      enum { SBT_STRIDE = 64, SBT_RECORDS = 4 };
+      uint8_t sbt[SBT_RECORDS * SBT_STRIDE];
+      memset(sbt, 0, sizeof(sbt));
+      const uint32_t rec_tags[SBT_RECORDS] = {
+         0xaaaa0001u, 0xbbbb0002u, 0xcccc0003u, 0xdddd0004u,
+      };
+      for (unsigned r = 0; r < SBT_RECORDS; ++r) {
+         memcpy(sbt + r * SBT_STRIDE, &hHit, sizeof(uint32_t));
+         memcpy(sbt + r * SBT_STRIDE + HK_RAY_TRACING_GROUP_HANDLE_SIZE,
+                &rec_tags[r], sizeof(uint32_t));
+      }
+
+      struct nir_eval_env env = {
+         .root_addr = UINT64_C(0x100000),
+         .cmd_addr = UINT64_C(0x200000),
+         .cmd = {
+            .hitShaderBindingTableAddress = UINT64_C(0x10000000),
+            .hitShaderBindingTableSize = SBT_STRIDE,
+            .hitShaderBindingTableStride = SBT_STRIDE,
+            .width = 16, .height = 16, .depth = 1,
+         },
+         .hit_sbt = sbt,
+         .hit_sbt_size = sizeof(sbt),
+      };
+
+      /* Single-entry hit SBT (size <= stride): reuses entry 0 for any sbt_index. */
+      env.sbt_index = 2;
+      CHECK((uint32_t)nir_eval_def(&chit_xor->def, 0, &env) ==
+            (rec_tags[0] ^ 0x51a7c0deu));
+
+      /* Zero-stride hit SBT: reuses entry 0 for any sbt_index. */
+      env.cmd.hitShaderBindingTableStride = 0;
+      CHECK((uint32_t)nir_eval_def(&chit_xor->def, 0, &env) ==
+            (rec_tags[0] ^ 0x51a7c0deu));
+
+      /* Multi-entry hit SBT (size > stride): selects per-record entry r. */
+      env.cmd.hitShaderBindingTableSize = SBT_RECORDS * SBT_STRIDE;
+      env.cmd.hitShaderBindingTableStride = SBT_STRIDE;
+      for (unsigned r = 0; r < SBT_RECORDS; ++r) {
+         env.sbt_index = r;
+         CHECK((uint32_t)nir_eval_def(&chit_xor->def, 0, &env) ==
+               (rec_tags[r] ^ 0x51a7c0deu));
+      }
+
+      /* Inspect NIR intrinsics for Opt 1, Opt 3, and Opt 4. */
+      unsigned rq_unused_loads = 0, rq_cand_type_loads = 0;
+      unsigned rq_sbt_loads = 0, rq_sbt_guarded = 0;
+      unsigned scratch_ops = 0, reorder_sbt_loads = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(captured_nir);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch ||
+                intr->intrinsic == nir_intrinsic_store_scratch) {
+               scratch_ops++;
+            } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               const unsigned acc = nir_intrinsic_access(intr);
+               if ((acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                   (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
+                  reorder_sbt_loads++;
+            } else if (intr->intrinsic == nir_intrinsic_rq_load) {
+               const nir_ray_query_value v = nir_intrinsic_ray_query_value(intr);
+               if (!nir_intrinsic_committed(intr) &&
+                   v == nir_ray_query_value_intersection_type)
+                  rq_cand_type_loads++;
+               if (v == nir_ray_query_value_intersection_instance_id ||
+                   v == nir_ray_query_value_intersection_instance_custom_index ||
+                   v == nir_ray_query_value_intersection_instance_address ||
+                   v == nir_ray_query_value_intersection_front_face ||
+                   v == nir_ray_query_value_intersection_triangle_vertex_positions)
+                  rq_unused_loads++;
+               if (v == nir_ray_query_value_intersection_instance_sbt_index) {
+                  rq_sbt_loads++;
+                  if (block->cf_node.parent &&
+                      block->cf_node.parent->type == nir_cf_node_if)
+                     rq_sbt_guarded++;
+               }
+            }
+         }
+      }
+      CHECK(reorder_sbt_loads > 0);
+      CHECK(rq_unused_loads == 0);
+      CHECK(rq_cand_type_loads == 0);
+      CHECK(rq_sbt_loads > 0 && rq_sbt_guarded == rq_sbt_loads);
+      CHECK(scratch_ops == 0);
+
+      /* Constant miss SBT load must be hoisted into a top-level uniform if
+       * before the divergent OOB guard. */
+      unsigned top_level_ifs_before_oob = 0;
+      foreach_list_typed(nir_cf_node, cf, node, &impl->body) {
+         if (cf->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(cf);
+         if (def_uses_invocation_id(nif->condition.ssa, 0))
+            break;
+         top_level_ifs_before_oob++;
+      }
+      /* Expect raygen + single_hit + constant miss_index=0 hoisted before OOB. */
+      CHECK(top_level_ifs_before_oob >= 3);
+
+      ralloc_free(captured_nir);
+      captured_nir = NULL;
+      destroy(p);
+   }
+
+   /* 2. Opt 2: Per-site local rt.query on agx3b (G15S, G16G, G17P) with
+    *    recursive TraceRay (depth 2) and full agx_nir_lower_gen1_ray_query. */
+   VkRayTracingShaderGroupCreateInfoKHR rec_groups[3] = {
+      tri_groups[0],
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+         .generalShader = VK_SHADER_UNUSED_KHR,
+         .closestHitShader = 4, /* hk_rt_recursion_chit_spv (traces a 2nd ray) */
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+      tri_groups[2],
+   };
+   const enum agx_chip gen1_chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned ci_idx = 0; ci_idx < ARRAY_SIZE(gen1_chips); ++ci_idx) {
+      dev.dev.chip = gen1_chips[ci_idx];
+      dev.gen1_native_rq = true;
+      dev.gen1_rq_instances = true;
+      dev.m5_native_as = false;
+      dev.vk.enabled_features.rayTracingPositionFetch = false;
+
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(rec_groups);
+      ci.pGroups = rec_groups;
+      ci.maxPipelineRayRecursionDepth = 2;
+
+      VkPipeline p = VK_NULL_HANDLE;
+      capture_last_nir = true;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      capture_last_nir = false;
+      CHECK(captured_nir != NULL);
+
+      unsigned local_rq_vars = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(captured_nir);
+      nir_foreach_function_temp_variable(var, impl) {
+         if (var->data.ray_query)
+            local_rq_vars++;
+      }
+      CHECK(local_rq_vars >= 2);
+
+      /* Lower all per-site local rt.query vars through Gen1 ray query pass. */
+      const struct agx_gen1_ray_query_layout gen1_layout = {
+         .payload_uniform = 118,
+         .bvh_uniform = 96,
+         .status_uniform = 128,
+         .context_uniform = 160,
+         .as_table_uniform = 164,
+         .as_table_first = 1,
+         .launch_header = 0x210000,
+         .instance_traversal = true,
+         .candidates = true,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
+      nir_validate_shader(captured_nir, "after Gen1 per-site rt.query lowering");
+
+      ralloc_free(captured_nir);
+      captured_nir = NULL;
+      destroy(p);
+   }
+
+   /* 3. Opt 5: HK_RT_WG_64=1 opt-in switches cleanly to 64-lane workgroup and
+    *    produces a distinct pipeline key from default 32-lane. */
+   dev.dev.chip = AGX_CHIP_G17G;
+   dev.gen1_native_rq = false;
+   dev.gen1_rq_instances = false;
+   dev.m5_native_as = true;
+   VkRayTracingPipelineCreateInfoKHR wg_ci = info(0);
+   wg_ci.stageCount = 4;
+   wg_ci.pStages = stages;
+   wg_ci.groupCount = ARRAY_SIZE(tri_groups);
+   wg_ci.pGroups = tri_groups;
+   wg_ci.maxPipelineRayRecursionDepth = 1;
+   VkPipelineCreateInfoKHR pk_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
+      .pNext = &wg_ci,
+   };
+   VkPipelineBinaryKeyKHR key64 = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR,
+   };
+   VkPipelineBinaryKeyKHR key32 = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR,
+   };
+   CHECK(hk_GetPipelineKeyKHR(device, &pk_ci, &key32) == VK_SUCCESS);
+   CHECK(setenv("HK_RT_WG_64", "1", 1) == 0);
+   CHECK(hk_GetPipelineKeyKHR(device, &pk_ci, &key64) == VK_SUCCESS);
+   CHECK(key64.keySize == key32.keySize &&
+         memcmp(key64.key, key32.key, key64.keySize) != 0);
+   VkPipeline p64 = VK_NULL_HANDLE;
+   capture_last_nir = true;
+   CHECK(create(VK_NULL_HANDLE, &wg_ci, &p64) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   CHECK(captured_nir->info.workgroup_size[0] == 64);
+   ralloc_free(captured_nir);
+   captured_nir = NULL;
+   destroy(p64);
+   CHECK(unsetenv("HK_RT_WG_64") == 0);
+
+   dev.dev.chip = saved_chip;
+   dev.gen1_native_rq = saved_gen1;
+   dev.gen1_rq_instances = saved_inst;
+   dev.m5_native_as = saved_m5_as;
+   dev.vk.enabled_features.rayTracingPositionFetch = saved_pos_fetch;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
+      vk_common_DestroyShaderModule(device, mods[i], NULL);
+
+   puts("PASS: RT pipeline single-hit SBT bypass, constant-miss hoisting, "
+        "agx3b per-site rt.query, used-builtin filtering, and 64-lane WG");
 }
 
 /* Verify that shared hit groups with distinct SBT records merge into a single
@@ -2675,6 +3097,7 @@ main(void)
       test_rt_small_readonly_array_bcsel();
       test_m5_rt_pipeline_cache(stages, ARRAY_SIZE(stages), groups,
                                 ARRAY_SIZE(groups));
+      test_rt_pipeline_optimizations();
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);

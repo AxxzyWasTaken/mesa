@@ -13,9 +13,9 @@
 #include "hk_ppp_state.h"
 #include "hk_sampler_index.h"
 #include "aurora/compiler/agx3_graphics_program.h"
-#include "hk_g17p_compression.h"
-#include "hk_g17p_patch.h"
-#include "hk_g17p_varyings.h"
+#include "hk_agx3b_compression.h"
+#include "hk_agx3b_patch.h"
+#include "hk_agx3b_varyings.h"
 
 #include "agx_abi.h"
 #include "agx_bo.h"
@@ -33,7 +33,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "hk_agx3_vdm_decode.h"
 #include "aurora/lib/agx_ioto_load_core.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "hk_buffer.h"
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_pool.h"
@@ -73,7 +73,7 @@
 #include "aurora/lib/agx_ppp_w_clamp_cull2_core.h"
 #include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "libagx_dgc.h"
@@ -718,6 +718,10 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
    hk_lazy_twin_ref_ref(dst->ref);
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
+   if (dst->needs_minmax)
+      cmd->lazy_twin_needs_minmax = true;
+   if (dst->needs_lod_bias)
+      cmd->lazy_twin_needs_lod_bias = true;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
    if (dst->cs &&
        (dst->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
@@ -737,8 +741,12 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
       agx_bo_unreference(&dev->dev, *bo);
    util_dynarray_clear(&cmd->lazy_twin_bos);
    cmd->lazy_twin_needs_border = false;
+   cmd->lazy_twin_needs_minmax = false;
+   cmd->lazy_twin_needs_lod_bias = false;
    cmd->lazy_twin_min_lod_mask = 0;
    p_atomic_set(&cmd->lazy_twin_patched_border, 0);
+   p_atomic_set(&cmd->lazy_twin_patched_minmax, 0);
+   p_atomic_set(&cmd->lazy_twin_patched_lod_bias, 0);
    p_atomic_set(&cmd->lazy_twin_patched_min_lod_mask, 0);
 }
 
@@ -746,6 +754,8 @@ static bool
 hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
                                     const struct hk_cmd_buffer *cmd,
                                     bool force_full, bool *need_border_out,
+                                    bool *need_minmax_out,
+                                    bool *need_lod_bias_out,
                                     uint32_t *target_min_lod_out)
 {
    if (!cmd->lazy_twin_sites.size)
@@ -757,6 +767,16 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
    const bool need_border =
       cmd->lazy_twin_needs_border && border_active &&
       !p_atomic_read(&cmd->lazy_twin_patched_border);
+   const bool minmax_active =
+      force_full || p_atomic_read(&pdev->minmax_emulation) != 0;
+   const bool need_minmax =
+      cmd->lazy_twin_needs_minmax && minmax_active &&
+      !p_atomic_read(&cmd->lazy_twin_patched_minmax);
+   const bool lod_bias_active =
+      force_full || p_atomic_read(&pdev->lod_bias_emulation) != 0;
+   const bool need_lod_bias =
+      cmd->lazy_twin_needs_lod_bias && lod_bias_active &&
+      !p_atomic_read(&cmd->lazy_twin_patched_lod_bias);
    const uint32_t target_min_lod =
       (force_full ? cmd->lazy_twin_min_lod_mask
                   : (hk_physical_device_min_lod_mask(pdev) &
@@ -766,9 +786,13 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
    const bool need_min_lod = (target_min_lod & ~patched_min_lod) != 0;
    if (need_border_out)
       *need_border_out = need_border;
+   if (need_minmax_out)
+      *need_minmax_out = need_minmax;
+   if (need_lod_bias_out)
+      *need_lod_bias_out = need_lod_bias;
    if (target_min_lod_out)
       *target_min_lod_out = target_min_lod;
-   return need_border || need_min_lod;
+   return need_border || need_minmax || need_lod_bias || need_min_lod;
 }
 
 static void
@@ -790,14 +814,18 @@ VkResult
 hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL, NULL))
+   if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL, NULL,
+                                            NULL, NULL))
       return VK_SUCCESS;
 
    simple_mtx_lock(&dev->lazy_twin_patch_lock);
 
    bool need_border = false;
+   bool need_minmax = false;
+   bool need_lod_bias = false;
    uint32_t target_min_lod = 0;
    if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, &need_border,
+                                            &need_minmax, &need_lod_bias,
                                             &target_min_lod)) {
       simple_mtx_unlock(&dev->lazy_twin_patch_lock);
       return VK_SUCCESS;
@@ -805,11 +833,21 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 
    const uint32_t prev_patched_border =
       p_atomic_read(&cmd->lazy_twin_patched_border);
+   const uint32_t prev_patched_minmax =
+      p_atomic_read(&cmd->lazy_twin_patched_minmax);
+   const uint32_t prev_patched_lod_bias =
+      p_atomic_read(&cmd->lazy_twin_patched_lod_bias);
    const uint32_t prev_patched_min_lod =
       p_atomic_read(&cmd->lazy_twin_patched_min_lod_mask);
    const bool border_active =
       force_full ||
       p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
+   const bool minmax_active =
+      force_full ||
+      p_atomic_read(&hk_device_physical(dev)->minmax_emulation) != 0;
+   const bool lod_bias_active =
+      force_full ||
+      p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation) != 0;
 
    const unsigned site_count =
       util_dynarray_num_elements(&cmd->lazy_twin_sites,
@@ -833,11 +871,16 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
       const bool site_need_border =
          site->needs_border && border_active && !prev_patched_border;
+      const bool site_need_minmax =
+         site->needs_minmax && minmax_active && !prev_patched_minmax;
+      const bool site_need_lod_bias =
+         site->needs_lod_bias && lod_bias_active && !prev_patched_lod_bias;
       const uint32_t site_target_min_lod =
          target_min_lod & site->min_lod_unemulated_mask;
       const bool site_need_min_lod =
          (site_target_min_lod & ~prev_patched_min_lod) != 0;
-      if (!site_need_border && !site_need_min_lod)
+      if (!site_need_border && !site_need_minmax && !site_need_lod_bias &&
+          !site_need_min_lod)
          continue;
 
       simple_mtx_lock(&site->ref->lock);
@@ -940,6 +983,10 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    if (res == VK_SUCCESS) {
       if (need_border || (cmd->lazy_twin_needs_border && border_active))
          __atomic_store_n(&cmd->lazy_twin_patched_border, 1u, __ATOMIC_RELEASE);
+      if (need_minmax || (cmd->lazy_twin_needs_minmax && minmax_active))
+         __atomic_store_n(&cmd->lazy_twin_patched_minmax, 1u, __ATOMIC_RELEASE);
+      if (need_lod_bias || (cmd->lazy_twin_needs_lod_bias && lod_bias_active))
+         __atomic_store_n(&cmd->lazy_twin_patched_lod_bias, 1u, __ATOMIC_RELEASE);
       if (target_min_lod) {
          __atomic_store_n(&cmd->lazy_twin_patched_min_lod_mask,
                           prev_patched_min_lod | target_min_lod,
@@ -960,7 +1007,7 @@ hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
       if (!hk_cmd_buffer_needs_lazy_twin_patch(dev, cmd, force_full, NULL,
-                                               NULL))
+                                               NULL, NULL, NULL))
          continue;
       VkResult res = hk_cmd_buffer_patch_lazy_twin_sites(cmd, force_full);
       if (res != VK_SUCCESS)
@@ -1964,7 +2011,7 @@ void
 hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    const uint32_t att_limit = hk_compute_attachment_limit(dev);
    struct hk_cs *last = NULL;
@@ -1986,16 +2033,20 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           !last->cdm_barrier_split &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
+          !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
+          !last->rt_stack_replay && !cs->rt_stack_replay &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==
               hk_cs_has_only_host_qcopies(cs)) &&
           (!dev->host_qreset_enabled ||
            hk_cs_is_pure_ts_qreset(last) == hk_cs_is_pure_ts_qreset(cs)) &&
-          !last->timestamp.end.handle &&
+          !last->timestamp.end.handle && !last->timestamp.end.event &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&
           !(last->sync.heap_slot && cs->sync.heap_slot &&
             last->sync.heap_slot != cs->sync.heap_slot) &&
+          !(last->gen1_native_rq && cs->gen1_native_rq &&
+            last->gen1_native_rq_compact != cs->gen1_native_rq_compact) &&
           hk_m5_rt_window_holds(m5_window,
                                 last->m5_native_rq || cs->m5_native_rq,
                                 MAX2(last->m5_max_workgroup_threads,
@@ -2006,6 +2057,35 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
                                          cs->compute_attachments.count,
                                          att_limit)) &&
           !hk_sync_merge_delays(cmd, last, cs)) {
+
+         /* When `cs` (e.g. a pre-graphics indirect-VDM build stream) depends
+          * on `last` (e.g. a compute culling stream), fusing them removes the
+          * inter-stream kernel CDM barrier. Ensure an in-stream strong CDM
+          * visibility barrier separates `last` and `cs` so writes in `last`
+          * are visible to reads in `cs` across all agx3b/agx3c/agx3d chips
+          * (agx3d launches already end in an inline flags=5 strong flush). */
+         const bool dep_on_last =
+            cs->sync.dep[HK_SYNC_CDM].cut == last ||
+            cs->sync.dep_ta[HK_SYNC_CDM].cut == last;
+         if (!g18 && dep_on_last && last->stats.cmds > 0 &&
+             cs->stats.cmds > 0) {
+            const bool alias_scope = hk_cmd_alias_scope(cmd);
+            if (hk_cdm_visibility_flush_needed(dev, last, alias_scope)) {
+               const size_t barrier_len =
+                  agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2
+                     ? AGX_CDM_BARRIER_LENGTH
+                     : AGX3_CDM_BARRIER_SIZE;
+               if ((size_t)((uint8_t *)last->end - (uint8_t *)last->current) <=
+                   AGX_CDM_BARRIER_LENGTH)
+                  hk_ensure_cs_has_space(cmd, last, barrier_len);
+               if (!vk_command_buffer_has_error(&cmd->vk)) {
+                  hk_cdm_visibility_flush(dev, last, alias_scope);
+                  if (!alias_scope)
+                     hk_cdm_note_alias_site(cmd, last);
+               }
+            }
+         }
 
          hk_sync_merge(cmd, last, cs);
          if (!hk_cs_merge_cdm(last, cs))
@@ -2891,10 +2971,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
 
    /* M5 records its barriers with the native dependency tracker. */
-   if (!agx_chip_native_or_m5(dev->dev.chip)) {
+   if (!agx_chip_agx3bc_path(dev->dev.chip)) {
       if (unlikely(cmd->pass_merge.valid))
          hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
-      if (dev->dev.chip == AGX_CHIP_G18G &&
+      if (agx_chip_is_agx3d(dev->dev.chip) &&
           (cmd->render_pack.head_open || cmd->render_pack.tail_open))
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
@@ -2910,7 +2990,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * keep local attachment and non-splitting barriers inside the active
        * physical render pass, and split only when hk_classify_pass_barrier()
        * reports a real split reason. */
-      if (dev->dev.chip == AGX_CHIP_G18G && cmd->sync.in_pass) {
+      if (agx_chip_is_agx3d(dev->dev.chip) && cmd->sync.in_pass) {
          bool used_local_read = false;
          const uint32_t reasons =
             hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
@@ -2986,7 +3066,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       if (unlikely(cmd->pass_merge.valid))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
-      if (dev->dev.chip == AGX_CHIP_G18G)
+      if (agx_chip_is_agx3d(dev->dev.chip))
          hk_render_pack_barrier_done(cmd);
       return;
    }
@@ -3104,7 +3184,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
    }
    const bool pure_ssbo_weak =
-      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
+      agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
@@ -4516,7 +4596,12 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
                                  b->slot <= VARYING_SLOT_VAR31) ||
                                 b->slot == VARYING_SLOT_LAYER ||
                                 b->slot == VARYING_SLOT_VIEWPORT || clip_slot ||
-                                cull_slot;
+                                cull_slot ||
+                                /* PerVertexKHR vertex indices (flat) and
+                                 * barycentric weights */
+                                b->slot == POLY_VERTEX_INDEX_SLOT ||
+                                b->slot == POLY_BARYCENTRIC_SLOT ||
+                                b->slot == POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT;
          if (!user_slot || (cull_slot && (b->perspective || !b->smooth)) ||
              (b->perspective && !has_rhw))
             return false;
@@ -4678,7 +4763,7 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
        * composer constraint there. */
       const struct hk_device *dev = hk_cmd_buffer_device(cmd);
       const bool layout =
-         dev->dev.chip == AGX_CHIP_G18G ||
+         agx_chip_is_agx3d(dev->dev.chip) ||
          hk_g17p_basic_fragment_layout(dev, cmd);
 
       if (!smooth || !layout) {
@@ -5883,7 +5968,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    uint16_t push_min_B = HK_MAX_PUSH_SIZE;
    uint16_t push_max_B = 0;
    bool all_inline_push =
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3bc_path(dev->dev.chip) &&
       s->info.stage == MESA_SHADER_VERTEX && !s->b.info.has_preamble &&
       !s->info.agx3_gen1_fragment_rq && !gfx->g17p_hoisted_preamble_va &&
       count > 0;
@@ -7058,7 +7143,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->vs_push_read_dwords = 0;
 
    s = hk_linked_shader_source(s, linked);
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
@@ -7797,7 +7882,7 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
        !hk_g17p_graphics_program_desc_init(cmd, s, linked, ranges,
                                            range_count, &desc) ||
        !hk_agx3_g17g_graphics_program_bound(
-          dev->dev.chip == AGX_CHIP_G18G ? AGX_CHIP_G17G : dev->dev.chip,
+          agx_chip_is_agx3d(dev->dev.chip) ? AGX_CHIP_G17G : dev->dev.chip,
           ranges, range_count, &capacity)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
@@ -7806,7 +7891,7 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
    /* Room for the agx3d re-encoding: twice the G17G bound covers every
     * witness (agx_ioto_capacity). Callers refuse a longer program. */
    const size_t reserve_capacity =
-      dev->dev.chip == AGX_CHIP_G18G ? 2 * capacity : capacity;
+      agx_chip_is_agx3d(dev->dev.chip) ? 2 * capacity : capacity;
    hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
    if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
       hk_cmd_buffer_retain_bo(cmd, s->bo);
@@ -7822,7 +7907,7 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
       return 0;
    }
 
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       if (desc.scratch_size) {
          desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
          const struct agx_tilebuffer_layout *tib =
@@ -8275,7 +8360,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
                                      hw_vs))) {
       const bool use_fs_root =
          stage && (launch->root_dirty_deps || launch->root_sets_only) &&
-         agx_chip_native_or_m5(dev->dev.chip);
+         agx_chip_agx3bc_path(dev->dev.chip);
       const uint64_t root =
          use_fs_root ? hk_agx3_fragment_root(cmd, s) : agfx->root;
       const uint64_t published =
@@ -8294,7 +8379,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
 
    const bool use_fs_root =
       stage && !s->info.agx3_gen1_fragment_rq &&
-      agx_chip_native_or_m5(dev->dev.chip);
+      agx_chip_agx3bc_path(dev->dev.chip);
    const uint64_t root =
       use_fs_root ? hk_agx3_fragment_root(cmd, s) : agfx->root;
    if (stage) {
@@ -8358,11 +8443,13 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
             : NULL;
       const bool vs_late_lazy =
          vs_api && vs_api->late_desc_lazy_twin &&
-         (vs_api->border_source || vs_api->min_lod_source);
+         (vs_api->border_source || vs_api->minmax_source ||
+          vs_api->min_lod_source || vs_api->lod_bias_source);
       const struct hk_api_shader *fs_api = hk_bound_fs_obj(gfx);
       const bool fs_late_lazy =
          !cmd->in_meta && fs_api && fs_api->late_desc_lazy_twin &&
-         (fs_api->border_source || fs_api->min_lod_source);
+         (fs_api->border_source || fs_api->minmax_source ||
+          fs_api->min_lod_source || fs_api->lod_bias_source);
       need_root_upload = !fast->root_growth_ok || other_non_sets ||
                          vs_needs_root || fs_needs_root ||
                          ((vs_late_lazy || fs_late_lazy) && hk_root_dirty(desc));
@@ -8503,10 +8590,10 @@ hk_upload_usc_words_internal(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (likely(agx_chip_native_or_m5(dev->dev.chip)))
+   if (likely(agx_chip_agx3bc_path(dev->dev.chip)))
       return hk_agx3_upload_graphics_program(cmd, dev, s, linked);
 
-   if (dev->dev.chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->dev.chip))
       return hk_g18g_upload_graphics_program(cmd, dev, s, linked);
 
    return hk_agx2_upload_usc_words(cmd, dev, s, linked);
@@ -8521,7 +8608,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_descriptor_state *desc = &gfx->descriptors;
 
    s = hk_linked_shader_source(s, linked);
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || gfx->g17p_hoisted_preamble_va ||
        !hk_root_bypass_dirty(desc))
@@ -8556,7 +8643,8 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
       !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH] &&
       vs_api && vs_api->late_desc_lazy_twin &&
-      (vs_api->border_source || vs_api->min_lod_source);
+      (vs_api->border_source || vs_api->minmax_source ||
+       vs_api->min_lod_source || vs_api->lod_bias_source);
    if (vs_late_lazy &&
        (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_VB_BASE |
                        HK_ROOT_DIRTY_VB_CLAMP)))
@@ -8719,7 +8807,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    s = hk_linked_shader_source(s, linked);
    if (s->info.agx3_combined_sampler_valid)
       return 0;
-   if (!agx_chip_native_agx3(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
        !hk_root_blend_const_only_dirty(desc))
@@ -9580,14 +9668,14 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->bg_eot, idx);
    if (!prog) {
-      if (dev->dev.chip == AGX_CHIP_G18G)
+      if (agx_chip_is_agx3d(dev->dev.chip))
          mesa_loge("missing precompiled helper %u on %s (barrier=%u)",
                    idx, agx_chip_name(dev->dev.chip), barrier);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
 
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       struct hk_cs **target =
          (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
          : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
@@ -10017,7 +10105,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
-      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+      if (agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
           (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
            AGX_VDM_BARRIER_CORE_USC_INVAL))
          cs->agx3_vdm_barrier_ptr = (uint32_t *)map;
@@ -10386,8 +10474,7 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) || cmd->in_meta ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        render->view_mask || render->layer_count != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -10579,8 +10666,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* An empty final stream of a pass with earlier draws is not an empty
     * render. Replacing it with the load-op clears would erase those draws. */
    const bool continuation = cmd->sync.pass_vdm != cs;
-   if (continuation && !agx_chip_native_or_m5(dev->dev.chip) &&
-       dev->dev.chip != AGX_CHIP_G18G)
+   if (continuation && !agx_chip_agx3_path(dev->dev.chip))
       return false;
 
    /* Two reasons to keep the graphics representation on AGX3 rather than
@@ -10624,8 +10710,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Native AGX3 / HAL300: a multisample clear-only pass stays a render. As
     * compute it is a separate job that every later render's vertex half must
     * wait for; as a render that writes only its attachments it is not. */
-   const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
-                             agx_chip_native_or_m5(dev->dev.chip)) &&
+   const bool m5_ms_clear = agx_chip_agx3_path(dev->dev.chip) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
    const bool continued_empty =
       cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
@@ -10813,8 +10898,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
       allow_subresource ? (aspects != 0 && (aspects & ~valid_aspects) == 0)
                         : (aspects == valid_aspects);
 
-   return (agx_chip_native_or_m5(dev->dev.chip) ||
-           dev->dev.chip == AGX_CHIP_G18G) && !cmd->in_meta &&
+   return agx_chip_agx3_path(dev->dev.chip) && !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&

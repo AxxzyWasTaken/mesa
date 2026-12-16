@@ -10,9 +10,9 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "hk_device.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
 #include <assert.h>
@@ -487,6 +487,140 @@ check_m5_updateable_hploc_config(void)
    }
 }
 
+static struct vk_build_config agx3b_build_config_probe;
+
+static VkDeviceSize
+probe_agx3b_as_size(VkDevice _device,
+                    const struct vk_acceleration_structure_build_state *state)
+{
+   agx3b_build_config_probe = state->config;
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
+   return layout.as_bytes;
+}
+
+static VkDeviceSize
+probe_agx3b_encode_scratch_size(VkDevice _device,
+                                const struct vk_acceleration_structure_build_state *state)
+{
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
+   return layout.encode_bytes;
+}
+
+static VkDeviceSize
+probe_agx3b_update_scratch_size(VkDevice _device,
+                                const struct vk_acceleration_structure_build_state *state)
+{
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(state->leaf_node_count, &layout));
+   return (VkDeviceSize)state->scratch.size + (uint64_t)layout.node_bound * 16;
+}
+
+static const struct vk_acceleration_structure_build_ops probe_agx3b_build_ops = {
+   .get_build_config = hk_agx3b_native_build_config,
+   .get_as_size = probe_agx3b_as_size,
+   .get_encode_scratch_size = probe_agx3b_encode_scratch_size,
+   .get_update_scratch_size = probe_agx3b_update_scratch_size,
+};
+
+static void
+check_agx3b_updateable_hploc_config(void)
+{
+   struct hk_device dev = {
+      .vk.base.type = VK_OBJECT_TYPE_DEVICE,
+      .vk.as_build_ops = &probe_agx3b_build_ops,
+      .dev.chip = AGX_CHIP_G17P,
+      .g17p_native_as = true,
+      .accel_struct_args = {
+         .subgroup_size = 32,
+         .bvh_bounds_offset = 0x50,
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 2,
+         .morton_phase_dispatch = true,
+         .hploc_shuffle_max_leaves = 4096,
+         .has_update = true,
+      },
+   };
+
+   const VkBuildAccelerationStructureFlagsKHR upd =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR cmp =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_build =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+   const VkBuildAccelerationStructureFlagsKHR fast_trace =
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+
+   static const struct {
+      VkAccelerationStructureTypeKHR type;
+      VkBuildAccelerationStructureModeKHR mode;
+      VkBuildAccelerationStructureFlagsKHR flags;
+      uint32_t leaves;
+      enum vk_internal_build_type expect_type;
+      bool expect_updateable;
+   } cases[] = {
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 5, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | cmp | fast_trace, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd | fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_UPDATE, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const VkAccelerationStructureGeometryKHR geom = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+                            ? VK_GEOMETRY_TYPE_INSTANCES_KHR
+                            : VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      };
+      const VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+         .type = cases[i].type,
+         .flags = cases[i].flags,
+         .mode = cases[i].mode,
+         .geometryCount = 1,
+         .pGeometries = &geom,
+      };
+      VkAccelerationStructureBuildSizesInfoKHR sizes = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+      };
+      memset(&agx3b_build_config_probe, 0, sizeof(agx3b_build_config_probe));
+      vk_get_as_build_sizes(hk_device_to_handle(&dev),
+                            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                            &info, &cases[i].leaves, &sizes,
+                            &dev.accel_struct_args);
+      assert(agx3b_build_config_probe.internal_type == cases[i].expect_type);
+      assert(agx3b_build_config_probe.updateable == cases[i].expect_updateable);
+      assert(sizes.accelerationStructureSize > 0);
+   }
+}
+
 static void
 check_m5_retained_arrivals(void)
 {
@@ -849,8 +983,11 @@ main(void)
    check_m5_qtb_layout();
    check_m5_root_bounds_words();
    check_m5_quantization_scale();
-   for (uint32_t generation = 10; generation < 20; ++generation)
-      assert(hk_agx3_gen1_records_first(generation) == (generation == 15));
+   for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
+      const bool expect_g15 =
+         agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_G15;
+      assert(hk_agx3_gen1_records_first(chip) == expect_g15);
+   }
    const struct hk_gen1_leaf_programs *blocks_first = hk_gen1_leaf_programs(false);
    const struct hk_gen1_leaf_programs *records_first = hk_gen1_leaf_programs(true);
    size_t own_B;
@@ -873,6 +1010,7 @@ main(void)
    check_program(&blocks_first->refit_encode_direct_batched,
                  &records_first->refit_encode_direct_batched);
    check_m5_updateable_hploc_config();
+   check_agx3b_updateable_hploc_config();
 
    return 0;
 }

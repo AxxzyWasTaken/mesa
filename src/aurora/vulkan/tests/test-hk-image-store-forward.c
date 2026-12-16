@@ -582,6 +582,204 @@ check_store_block_agx(void)
    return ok;
 }
 
+/* 64-bit integer storage images (R64_UINT, R64_SINT, and formatless 64-bit)
+ * must forward (val.x, 0, 0, 1) on G17P while leaving ACCESS_ATOMIC and
+ * mismatched-type accesses untouched. */
+static bool
+check_r64_forward(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   bool ok = true;
+
+   /* 1. R64_UINT vec4 store -> vec4 load forwards (val.x, 0, 0, 1). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "r64-uint-forward");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT64);
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 2, 3, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      const uint64_t expected = UINT64_C(0x0123456789abcdef);
+      nir_def *store_val = nir_vec4(&b, nir_imm_int64(&b, expected),
+                                    nir_imm_int64(&b, 7), nir_imm_int64(&b, 8),
+                                    nir_imm_int64(&b, 9));
+      nir_image_deref_store(&b, d, coord, zero, store_val, zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R64_UINT,
+                            .src_type = nir_type_uint64);
+      nir_def *val = nir_image_deref_load(&b, 4, 64, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R64_UINT,
+                                          .dest_type = nir_type_uint64);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 8, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before r64-uint-forward");
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after r64-uint-forward");
+      bool case_ok = progress && nir_src_is_const(out->src[0]) &&
+                     nir_src_comp_as_uint(out->src[0], 0) == expected &&
+                     nir_src_comp_as_uint(out->src[0], 1) == 0 &&
+                     nir_src_comp_as_uint(out->src[0], 2) == 0 &&
+                     nir_src_comp_as_uint(out->src[0], 3) == 1;
+      printf("%s r64_uint_forward progress=%u\n", case_ok ? "PASS" : "FAIL", progress);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. R64_SINT vec4 store -> scalar 64-bit load forwards signed value. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "r64-sint-scalar-forward");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT64);
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 1, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      const int64_t expected = -INT64_C(0x123456789abcdef);
+      nir_def *store_val = nir_vec4(&b, nir_imm_int64(&b, expected),
+                                    nir_imm_int64(&b, 2), nir_imm_int64(&b, 3),
+                                    nir_imm_int64(&b, 4));
+      nir_image_deref_store(&b, d, coord, zero, store_val, zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R64_SINT,
+                            .src_type = nir_type_int64);
+      nir_def *val = nir_image_deref_load(&b, 1, 64, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R64_SINT,
+                                          .dest_type = nir_type_int64);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 8, .write_mask = 0x1);
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after r64-sint-scalar-forward");
+      bool case_ok = progress && nir_src_is_const(out->src[0]) &&
+                     nir_src_comp_as_int(out->src[0], 0) == expected;
+      printf("%s r64_sint_scalar_forward progress=%u\n",
+             case_ok ? "PASS" : "FAIL", progress);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Formatless 64-bit uint store -> load forwards (val.x, 0, 0, 1) and
+    *    respects robust OOB store rejection. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "r64-formatless-robust");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT64);
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *oob = nir_imm_ivec4(&b, 9, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      const uint64_t good = UINT64_C(0xfedcba9876543210);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_vec4(&b, nir_imm_int64(&b, good),
+                                     nir_imm_int64(&b, 0), nir_imm_int64(&b, 0),
+                                     nir_imm_int64(&b, 0)),
+                            zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_NONE,
+                            .src_type = nir_type_uint64);
+      nir_image_deref_store(&b, d, oob, zero,
+                            nir_vec4(&b, nir_imm_int64(&b, 99),
+                                     nir_imm_int64(&b, 0), nir_imm_int64(&b, 0),
+                                     nir_imm_int64(&b, 0)),
+                            zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_NONE,
+                            .src_type = nir_type_uint64);
+      nir_def *val = nir_image_deref_load(&b, 4, 64, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_NONE,
+                                          .dest_type = nir_type_uint64);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 8, .write_mask = 0xf);
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      const int dims[4] = {4, 4, 1, 1};
+      replace_image_sizes(b.shader, 2, dims);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after r64-formatless-robust");
+      bool case_ok = progress && nir_src_is_const(out->src[0]) &&
+                     nir_src_comp_as_uint(out->src[0], 0) == good &&
+                     nir_src_comp_as_uint(out->src[0], 1) == 0 &&
+                     nir_src_comp_as_uint(out->src[0], 2) == 0 &&
+                     nir_src_comp_as_uint(out->src[0], 3) == 1;
+      printf("%s r64_formatless_robust progress=%u\n",
+             case_ok ? "PASS" : "FAIL", progress);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 4. ACCESS_ATOMIC 64-bit store or load must NOT be forwarded. */
+   for (unsigned atomic_store = 0; atomic_store < 2; ++atomic_store) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "r64-atomic-no-forward");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT64);
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 0, 0, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_vec4(&b, nir_imm_int64(&b, 1234),
+                                     nir_imm_int64(&b, 0), nir_imm_int64(&b, 0),
+                                     nir_imm_int64(&b, 0)),
+                            zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R64_UINT,
+                            .src_type = nir_type_uint64,
+                            .access = atomic_store ? ACCESS_ATOMIC : 0);
+      nir_def *val = nir_image_deref_load(&b, 4, 64, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R64_UINT,
+                                          .dest_type = nir_type_uint64,
+                                          .access = atomic_store ? 0 : ACCESS_ATOMIC);
+      nir_store_ssbo(&b, val, zero, zero, .align_mul = 8, .write_mask = 0xf);
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      nir_validate_shader(b.shader, "after r64-atomic-no-forward");
+      bool case_ok = !progress;
+      printf("%s r64_atomic_no_forward(%u) progress=%u\n",
+             case_ok ? "PASS" : "FAIL", atomic_store, progress);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Type/format mismatch (R64_UINT with int64) must fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "r64-type-mismatch");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT64);
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 0, 0, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_vec4(&b, nir_imm_int64(&b, 55),
+                                     nir_imm_int64(&b, 0), nir_imm_int64(&b, 0),
+                                     nir_imm_int64(&b, 0)),
+                            zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R64_UINT,
+                            .src_type = nir_type_int64);
+      nir_def *val = nir_image_deref_load(&b, 4, 64, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R64_UINT,
+                                          .dest_type = nir_type_int64);
+      nir_store_ssbo(&b, val, zero, zero, .align_mul = 8, .write_mask = 0xf);
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      nir_validate_shader(b.shader, "after r64-type-mismatch");
+      bool case_ok = !progress;
+      printf("%s r64_type_mismatch progress=%u\n",
+             case_ok ? "PASS" : "FAIL", progress);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -603,6 +801,8 @@ main(int argc, char **argv)
          failed += !check_format_type_mismatch();
       else if (!strcmp(argv[1], "--check-store-block-agx"))
          failed += !check_store_block_agx();
+      else if (!strcmp(argv[1], "--check-r64-forward"))
+         failed += !check_r64_forward();
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          failed = 1;
@@ -630,6 +830,7 @@ main(int argc, char **argv)
    failed += !check_lod_mismatch();
    failed += !check_format_type_mismatch();
    failed += !check_store_block_agx();
+   failed += !check_r64_forward();
    glsl_type_singleton_decref();
    printf("image-store forwarding: %u failures\n", failed);
    return failed != 0;

@@ -21,9 +21,9 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
-#include "hk_g17p_compression.h"
-#include "hk_g17p_decompress.h"
-#include "hk_g17p_meta_copy_core.h"
+#include "hk_agx3b_compression.h"
+#include "hk_agx3b_decompress.h"
+#include "hk_agx3b_meta_copy_core.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
@@ -56,7 +56,7 @@ hk_meta_copy_block_based(struct vk_command_buffer *vk_cmd,
    struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   return dev->dev.chip != AGX_CHIP_G18G &&
+   return !agx_chip_is_agx3d(dev->dev.chip) &&
           image->image_type != VK_IMAGE_TYPE_1D && image->samples == 1;
 }
 
@@ -448,7 +448,7 @@ hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_g18g(dev->dev.chip) || !target || !address ||
+   if (!agx_chip_uses_indexed_sampler_path(dev->dev.chip) || !target || !address ||
        ((address | size) & 3)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -672,7 +672,7 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
                            uint64_t dst_addr, VkDeviceSize size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   assert(agx_chip_native_or_m5(dev->dev.chip) && src_buffer->sparse_map);
+   assert(agx_chip_agx3bc_path(dev->dev.chip) && src_buffer->sparse_map);
 
    /* Resident writes use the primary VA while nonresident reads must use the
     * zero-page shadow. Read the live map in the copy shader so a sparse bind
@@ -1470,8 +1470,7 @@ get_image_copy_descriptor_set_layout(struct vk_device *device,
           * declaring a texel buffer made image-source copies fetch through a
           * garbage heap index (correct only for a 64-texel-wide image). */
          .descriptorType =
-            container_of(device, struct hk_device, vk)->dev.chip ==
-                     AGX_CHIP_G18G &&
+            agx_chip_is_agx3d(container_of(device, struct hk_device, vk)->dev.chip) &&
                   type != BUF2IMG
                ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
@@ -1549,8 +1548,7 @@ get_image_copy_pipeline(struct vk_device *device, struct vk_meta_device *meta,
        * Meta pipelines are cached per device, so no extra key is needed. */
       .nir = build_image_copy_shader(key,
          !agx_chip_agx3_path(container_of(device, struct hk_device, vk)->dev.chip),
-         container_of(device, struct hk_device, vk)->dev.chip ==
-            AGX_CHIP_G18G),
+         agx_chip_is_agx3d(container_of(device, struct hk_device, vk)->dev.chip)),
    };
    const VkPipelineShaderStageCreateInfo cs_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1811,8 +1809,8 @@ hk_meta_dispatch_to_image(struct vk_command_buffer *cmd,
    push->grid_el[2] = per_layer ? 1 : layers;
 
    if (!block_based &&
-       hk_cmd_buffer_device(container_of(cmd, struct hk_cmd_buffer, vk))
-             ->dev.chip == AGX_CHIP_G18G) {
+       agx_chip_is_agx3d(hk_cmd_buffer_device(
+          container_of(cmd, struct hk_cmd_buffer, vk))->dev.chip)) {
       /* Plain image stores index the destination by global invocation id plus
        * dst_offset_el in the kernel: no tile expansion, just cover the grid. */
       disp->CmdPushConstants(vk_command_buffer_to_handle(cmd), pipeline_layout,
@@ -2310,7 +2308,8 @@ hk_meta_copy_get_image_properties(struct hk_image *img, struct hk_device *dev,
    const bool aspect_views =
       g17p && hk_split_depth_stencil(img->vk.format) &&
       (img->vk.samples == VK_SAMPLE_COUNT_1_BIT ||
-       msaa_depth_stencil_aspect_views || img->planes[0].layout.compressed);
+       msaa_depth_stencil_aspect_views || img->planes[0].layout.compressed ||
+       agx_dev_g15_legacy_zls_compression_restricted(&dev->dev));
    /* Keep the existing multisample render-target formats: G17P's native
     * multisample tile path does not support these integer aliases yet. */
    g17p &= img->vk.samples == VK_SAMPLE_COUNT_1_BIT;
@@ -5172,7 +5171,7 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 static bool
 hk_pbe_queued_buffer_copy(const struct hk_device *dev)
 {
-   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+   return agx_chip_pbe_queued_buffer_copy(dev->dev.chip) &&
           agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
 }
 
@@ -8435,10 +8434,10 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Keep compressed M5 B10G11R11 uploads bit-exact (including non-canonical
+   /* Keep compressed Gen9/Gen10 (AGX3B/AGX3C) B10G11R11 uploads bit-exact (including non-canonical
     * NaN payloads) by resetting/decompressing touched metadata tiles and
     * writing raw 32-bit words directly into the GPU-tiled body. */
-   if (agx_chip_hal300_path(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        hk_m5_copy_compressed_r11_buffer_to_image(
           cmd, src_buffer, dst_image, pCopyBufferToImageInfo))
       return;
@@ -8697,7 +8696,7 @@ hk_xfer_copyimagetobuffer2(VkCommandBuffer commandBuffer,
       if (!hk_g17p_copy_compressed_image_to_buffer(
              cmd, src_image, pCopyImageToBufferInfo))
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   } else if (agx_chip_hal300_path(dev->dev.chip) &&
+   } else if (agx_chip_agx3_path(dev->dev.chip) &&
               hk_m5_copy_compressed_r11_image_to_buffer(
                  cmd, src_image, pCopyImageToBufferInfo)) {
       /* Handled read-only and bit-exact via hybrid metadata/raw-body copy. */
@@ -8812,7 +8811,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_g17_m5(dev->dev.chip) ||
+      agx_chip_hal300_path(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
@@ -9540,7 +9539,7 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
    if (hk_agx3_copy_identical_image(cmd, src_image, dst_image, pCopyImageInfo))
       return;
 
-   if (agx_chip_hal300_path(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        (hk_m5_copy_compressed_r11_image(cmd, src_image, dst_image,
                                         pCopyImageInfo) ||
         hk_m5_copy_compressed_r11_image_staged(cmd, src_image, dst_image,

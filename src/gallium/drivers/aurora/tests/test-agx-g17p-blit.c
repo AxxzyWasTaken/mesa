@@ -54,12 +54,12 @@
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx3_cdm_decode_core.h"
 #include "aurora/lib/agx_tile_mip.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_xfb_info.h"
 #include "compiler/glsl_types.h"
 
-#include "aurora/vulkan/hk_g17p_meta_copy_core.h"
+#include "aurora/vulkan/hk_agx3b_meta_copy_core.h"
 #include "agx_native_descriptor.h"
 #include "agx_public.h"
 #include "agx_state.h"
@@ -555,7 +555,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
    bool ok = true;
 
    const bool want_ix =
-      agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE);
+      agx_chip_gen9_interchange(dev->chip);
    bool ext_only = true;
    const bool ix_bgra = screen->is_dmabuf_modifier_supported(
       screen, DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -4046,10 +4046,13 @@ main(void)
    }
 
    /* Verify private Gen9 2D depth compression follows AGX_CAP_GEN9_2D_COMPRESSION
-    * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B. */
+    * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B,
+    * keeping 2x/4x MSAA and 2D-array depth plain on legacy G15 kernels. */
    if (agx_chip_native_agx3(dev->chip)) {
       const bool want_depth_comp =
-         agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION);
+         agx_chip_gen9_depth_compression(dev->chip);
+      const bool legacy_g15_zls =
+         agx_dev_g15_legacy_zls_compression_restricted(dev);
       const struct {
          enum pipe_texture_target target;
          enum pipe_format format;
@@ -4084,11 +4087,17 @@ main(void)
             status = 1;
             continue;
          }
-         if (agx_resource(dr)->layout.compressed != want_depth_comp) {
+         const bool want_case_comp =
+            want_depth_comp &&
+            (!legacy_g15_zls ||
+             ((depth_cases[i].target == PIPE_TEXTURE_2D ||
+               depth_cases[i].target == PIPE_TEXTURE_2D_ARRAY) &&
+              depth_cases[i].samples <= 1 && depth_cases[i].layers <= 1));
+         if (agx_resource(dr)->layout.compressed != want_case_comp) {
             fprintf(stderr,
                     "depth case %u compressed=%d on %s (want %d)\n", i,
                     agx_resource(dr)->layout.compressed,
-                    agx_chip_name(dev->chip), want_depth_comp);
+                    agx_chip_name(dev->chip), want_case_comp);
             status = 1;
          }
          pipe_resource_reference(&dr, NULL);

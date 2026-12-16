@@ -33,7 +33,8 @@
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device.h"
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx_device_aurora.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
 #include "util/hash_table.h"
@@ -862,7 +863,7 @@ hk_g17p_grid_helper_resident(nir_builder *b, nir_def *root, nir_def *grid_addr)
  * the command stream can turn a runtime VkDispatchIndirectCommand into a
  * launch geometry except a program that reads it and writes the block.
  *
- * The contract this implements is agx3_g17p_grid_helper_core.h's, which was
+ * The contract this implements is agx3b_grid_helper_core.h's, which was
  * grounded byte-exactly against Apple's own compiler: geometry[0..2] are
  * GLOBAL THREAD counts (threadgroups * local size), geometry[3..5] are the
  * local size.  The kernel is written in NIR rather than reusing Apple's
@@ -1145,6 +1146,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    u_rwlock_init(&dev->host_alias.patch_lock);
    dev->disable_late_desc_lazy_twins =
       !debug_get_bool_option("HK_LATE_DESC_LAZY_TWINS", true);
+   dev->disable_lazy_lod_bias =
+      debug_get_bool_option("HK_NO_LAZY_LOD_BIAS", false);
    simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
    hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
@@ -1159,8 +1162,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
          .flags = 0x5,
-         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
-                            pdev->dev.chip == AGX_CHIP_G16G,
+         .wide_visibility =
+            agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
+            agx_chip_cdm_memory_scope_wide_vis(pdev->dev.chip),
          .flush_memory = agx_chip_has_record(
             pdev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
       };
@@ -1283,6 +1287,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->empty_cdm_coalesce_enabled =
       debug_get_bool_option("HK_EMPTY_CDM_COALESCE", true);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
+   simple_mtx_init(&dev->host_seq.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
@@ -1294,6 +1299,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_init_vm_status_mirror(dev);
    if (dev->dev.async_errors)
       dev->async_errors_base = p_atomic_read(dev->dev.async_errors);
+   if (!dev->dev.is_virtio &&
+       agx_aurora_v2_has_progress_timeline(&dev->dev) &&
+       debug_get_bool_option("HK_HOST_SEQ", true)) {
+      dev->vk.host_seq_passed = hk_queue_host_seq_passed;
+      dev->vk.host_seq_status = hk_queue_host_seq_status;
+      dev->vk.host_seq_spin_us =
+         (uint32_t)debug_get_num_option("HK_HOST_SEQ_SPIN_US", 200);
+   }
 
    /* This holds for current platforms. We do not currently implement
     * timestamp scaling, this would require changes in the query copy kernel
@@ -1341,17 +1354,35 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
    }
 
-   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics ||
+       dev->vk.enabled_features.shaderBufferInt64Atomics ||
+       dev->vk.enabled_features.shaderImageInt64Atomics ||
+       dev->vk.enabled_features.sparseImageInt64Atomics ||
+       dev->vk.enabled_features.shaderBufferFloat64Atomics ||
+       dev->vk.enabled_features.shaderBufferFloat64AtomicAdd ||
+       dev->vk.enabled_features.shaderBufferFloat64AtomicMinMax ||
+       dev->vk.enabled_features.shaderSharedFloat64Atomics ||
+       dev->vk.enabled_features.shaderSharedFloat64AtomicAdd ||
+       dev->vk.enabled_features.shaderSharedFloat64AtomicMinMax) {
+      const size_t lock_table_size =
+         AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t);
+      static_assert(
+         (AGX_GLOBAL_ATOMIC64_LOCKS * sizeof(uint32_t)) % AIL_PAGESIZE == 0,
+         "Atomic64 spinlock table must be a whole number of pages");
+      static_assert(
+         AGX_GLOBAL_ATOMIC64_LOCKS >= 1024u,
+         "Atomic64 spinlock table must fit 1024-slot shared overflow locks");
       dev->shared_atomic64_locks =
-         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
-                       "Shared atomic64 overflow locks");
+         agx_bo_create(&dev->dev, lock_table_size, 0, 0,
+                       "Atomic64 spinlocks");
       if (!dev->shared_atomic64_locks ||
           !agx_bo_map(dev->shared_atomic64_locks)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto fail_dev;
       }
-      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
-      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, lock_table_size);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0,
+                                 lock_table_size)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
@@ -1562,6 +1593,7 @@ fail_dev:
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
 fail_fd:
@@ -1631,6 +1663,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
 
    /* All submit workers/queues are gone. No command bytes can be handed to

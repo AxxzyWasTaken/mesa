@@ -7,6 +7,7 @@
 /* HK-only flags, disjoint from the shared AGX texture flags. */
 #define HK_TEXTURE_FLAG_COMBINED_BIAS  (1u << 3)
 #define HK_TEXTURE_FLAG_CLAMP_TO_1_ALT (1u << 6)
+#define HK_TEXTURE_FLAG_NO_MINMAX      (1u << 7)
 
 /* A sample's sampler, when the shader's pipeline layout fixes it (an
  * immutable sampler). */

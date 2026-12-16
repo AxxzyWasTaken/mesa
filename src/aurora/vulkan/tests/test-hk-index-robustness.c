@@ -87,7 +87,7 @@ main(void)
    /* Every other generation keeps the software rewrite for robust indirect
     * draws. */
    static const enum agx_chip rewrite_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G17D,
+      AGX_CHIP_G13G, AGX_CHIP_G14X,
    };
    for (unsigned i = 0; i < sizeof(rewrite_chips) / sizeof(rewrite_chips[0]);
         ++i) {

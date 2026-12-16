@@ -16,8 +16,8 @@
 
 #include "asahi_g15s_stream_gate.h"
 #include "aurora_noop.h"
-#include "asahi_m5_submit_gate.h"
-#include "asahi_g17p_stream_validator.h"
+#include "asahi_agx3c_submit_gate.h"
+#include "asahi_agx3b_stream_validator.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "drm-shim/drm_shim.h"
@@ -435,7 +435,7 @@ static const struct drm_asahi_params_global params_g17d = {
  * status (ASAHI_SHIM_VM_STATUS adds it) and independent queue features are
  * left out because this shim does not emulate their ioctls by default.
  * Select with ASAHI_SHIM_CHIP=g17s-kernel; submissions then pass the M5
- * submission gate (asahi_m5_submit_gate.c), which refuses what that kernel
+ * submission gate (asahi_agx3c_submit_gate.c), which refuses what that kernel
  * refuses. */
 static const struct drm_asahi_params_global params_g17s_kernel = {
    .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
@@ -1630,9 +1630,13 @@ shim_features(void)
       features &= ~(uint64_t)(DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
                               DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION);
    /* The g16 runtime's M3 on the 27.2 firmware: the spill-carrying direct
-    * compute launch (native constant programs on G15). */
-   if (shim_params() == &params_g15g &&
-       shim_env_on("ASAHI_SHIM_G15G_TI_SPILL_LAUNCH"))
+    * compute launch (native constant programs and full Gen9 ZLS compression
+    * on G15). */
+   if ((shim_params() == &params_g15g &&
+        shim_env_on("ASAHI_SHIM_G15G_TI_SPILL_LAUNCH")) ||
+       ((shim_params() == &params_g15g || shim_params() == &params_g15s ||
+         shim_params() == &params_g15c) &&
+        shim_env_on("ASAHI_SHIM_G15_TI_SPILL_LAUNCH")))
       features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    /* The M6 (G18G) features (bits 31 and 32); only the G18G identity
     * reports them. */
@@ -2024,7 +2028,7 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
    fclose(log);
 }
 
-/* 0 (default) silent, 1 report, 2 reject. See asahi_g17p_stream_validator.h. */
+/* 0 (default) silent, 1 report, 2 reject. See asahi_agx3b_stream_validator.h. */
 static unsigned
 g17p_strict_descriptors(void)
 {
@@ -2101,14 +2105,18 @@ g15s_submit_gate(int fd, const struct drm_asahi_submit *submit)
    size_t cursor = 0;
 
    while (cursor < submit->cmdbuf_size) {
-      if (submit->cmdbuf_size - cursor < sizeof(struct drm_asahi_cmd_header))
-         return -EINVAL;
+      if (submit->cmdbuf_size - cursor < sizeof(struct drm_asahi_cmd_header)) {
+         errno = EINVAL;
+         return -1;
+      }
 
       const struct drm_asahi_cmd_header *header =
          (const void *)(cmdbuf + cursor);
       const size_t command_size = sizeof(*header) + header->size;
-      if (command_size > submit->cmdbuf_size - cursor)
-         return -EINVAL;
+      if (command_size > submit->cmdbuf_size - cursor) {
+         errno = EINVAL;
+         return -1;
+      }
 
       bool ok = true;
       if (header->cmd_type == DRM_ASAHI_CMD_RENDER) {
@@ -2116,6 +2124,11 @@ g15s_submit_gate(int fd, const struct drm_asahi_submit *submit)
          memcpy(&render, header + 1, MIN2(sizeof(render), header->size));
          commands++;
          g15s_stats.renders++;
+         if (!asahi_g15_render_zls_validate(&render, features)) {
+            g15s_rejected++;
+            errno = EOPNOTSUPP;
+            return -1;
+         }
          ok = asahi_g15s_render_packet_validate(&render, header + 1,
                                                 header->size,
                                                 features) &&
@@ -2125,24 +2138,65 @@ g15s_submit_gate(int fd, const struct drm_asahi_submit *submit)
          memcpy(&compute, header + 1, MIN2(sizeof(compute), header->size));
          commands++;
          g15s_stats.computes++;
+         /* On 27.2 G15S/C (COMPUTE_TI_SPILL_LAUNCH), Gallium emits HAL200
+          * compute launches rather than the legacy G15S CDM encoding. */
          ok = asahi_g15s_compute_packet_validate(&compute, header + 1,
                                                  header->size,
                                                  features) &&
-              asahi_g15s_cdm_gate(&memory, shim_usc_exec_base,
-                                  compute.cdm_ctrl_stream_base, &g15s_stats);
+              ((features & DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH) ||
+               asahi_g15s_cdm_gate(&memory, shim_usc_exec_base,
+                                   compute.cdm_ctrl_stream_base, &g15s_stats));
       }
 
       if (!ok) {
          g15s_rejected++;
-         return -EINVAL;
+         errno = EINVAL;
+         return -1;
       }
 
       cursor += command_size;
    }
 
-   if (commands > shim_params()->max_commands_per_submission)
-      return -EINVAL;
+   if (commands > shim_params()->max_commands_per_submission) {
+      errno = EINVAL;
+      return -1;
+   }
 
+   return 0;
+}
+
+/* Legacy base M3 (G15G, m3/m3_submit.rs:565-571) rejects compressed stencil
+ * and multisampled/layered compressed depth with Linux kernel ENOTSUPP (524)
+ * when DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH is not advertised. */
+static int
+g15g_zls_submit_gate(const struct drm_asahi_submit *submit)
+{
+   const uint8_t *cmdbuf = (const void *)(uintptr_t)submit->cmdbuf;
+   const uint64_t features = shim_features();
+   size_t cursor = 0;
+
+   while (cursor < submit->cmdbuf_size) {
+      if (submit->cmdbuf_size - cursor < sizeof(struct drm_asahi_cmd_header)) {
+         errno = EINVAL;
+         return -1;
+      }
+      const struct drm_asahi_cmd_header *header =
+         (const void *)(cmdbuf + cursor);
+      const size_t command_size = sizeof(*header) + header->size;
+      if (command_size > submit->cmdbuf_size - cursor) {
+         errno = EINVAL;
+         return -1;
+      }
+      if (header->cmd_type == DRM_ASAHI_CMD_RENDER) {
+         struct drm_asahi_cmd_render render = {0};
+         memcpy(&render, header + 1, MIN2(sizeof(render), header->size));
+         if (!asahi_g15_render_zls_validate(&render, features)) {
+            errno = 524; /* Linux kernel ENOTSUPP */
+            return -1;
+         }
+      }
+      cursor += command_size;
+   }
    return 0;
 }
 
@@ -2247,6 +2301,12 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
 
    if (shim_g15_kernel())
       return g15s_submit_gate(fd, submit);
+
+   if (shim_params() == &params_g15g) {
+      const int ret = g15g_zls_submit_gate(submit);
+      if (ret)
+         return ret;
+   }
 
    if (shim_params()->gpu_hal_generation == DRM_ASAHI_GPU_HAL_300 &&
        shim_m5_gate()) {

@@ -26,7 +26,7 @@ main(void)
       const enum agx_chip chip = (enum agx_chip)c;
       const bool supported = hk_pass_merge_supported(chip);
 
-      CHECK(supported == (agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G));
+      CHECK(supported == (agx_chip_agx3bc_path(chip) || chip == AGX_CHIP_G18G));
       CHECK(hk_pass_merge_layout_proof_supported(chip) == supported);
 
       for (unsigned si = 0; si < sizeof(sample_counts) / sizeof(sample_counts[0]);
@@ -89,12 +89,14 @@ main(void)
       CHECK(!hk_msaa_pass_merge_supported(m5_chips[i], 0, 8, 8));
    }
 
-   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x; G15S wide merges at 2x,
-    * while G15S 4x and G15G/G15C wide stay off. */
+   /* G15 (M3) AGX3B: 1-8 B/sample merges at 2x/4x; wide merges at 2x across
+    * G15G/G15S/G15C, while 4x wide stays off. */
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 8));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0, 4, 8));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 16));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 2, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15G, 0, 4, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 2, 16));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15C, 0, 4, 16));
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 2, 16));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 4, 16));
 

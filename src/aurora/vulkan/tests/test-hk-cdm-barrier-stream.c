@@ -21,7 +21,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "hk_pack.h"
 #include "hk_shader.h"
 #include "nir_builder.h"
@@ -927,7 +927,7 @@ test_agx3_war_and_layout_barrier_flushes(void)
        * patch site; other chips, image-stream, as_build, fullcdmbarrier, and
        * active-alias cases still emit a strong flush. */
       const bool weak_ssbo_chip =
-         agx_chip_has_cap(chips[ci].chip, AGX_CAP_CDM_PURE_SSBO_WEAK);
+         agx_chip_cdm_pure_ssbo_weak(chips[ci].chip);
       agx3_reset_cs_with_weak_barrier(&f);
       util_dynarray_clear(&f.cmd.alias_sites);
       f.cs.alias_sites = 0;
@@ -1187,7 +1187,7 @@ test_m5_indirect_refit_visibility(void)
       hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
                              hk_m5_update_barrier_info());
 
-      if (agx_chip_has_cap(chips[i].chip, AGX_CAP_CDM_PURE_SSBO_WEAK)) {
+      if (agx_chip_cdm_pure_ssbo_weak(chips[i].chip)) {
          /* On M5 chips with AGX_CAP_CDM_PURE_SSBO_WEAK, the pure compute
           * barrier defers the visibility flush until the indirect refit
           * dispatch calls hk_agx3_prepare_cdm_dispatch_ex(...,
@@ -1444,7 +1444,7 @@ test_g15s_flush_pending_indirect(void)
    assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G16G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G13G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G14X));
-   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15G));
+   assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15G));
    assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15C));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G17G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G18G));

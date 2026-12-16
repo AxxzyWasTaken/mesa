@@ -12,7 +12,7 @@
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/libagx/libagx_dgc.h"
-#include "aurora/vulkan/hk_g17p_patch.h"
+#include "aurora/vulkan/hk_agx3b_patch.h"
 
 #include <stdint.h>
 #include <stdio.h>

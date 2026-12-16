@@ -21,7 +21,7 @@
 #include "hk_query_oq.h"
 #include "hk_queue.h"
 
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_vdm_barrier_core.h"
 #include "libagx_dgc.h"
 
@@ -1170,24 +1170,12 @@ hk_sync_set_ta_img_sync_tight_for_test(int val)
 }
 
 static bool
-hk_g17p_vdm_usc_elide_enabled(void)
+hk_vdm_usc_elide_enabled(void)
 {
    static int enabled = -1;
    int v = p_atomic_read_relaxed(&enabled);
    if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_G17P_VDM_USC_ELIDE", true) ? 1 : 0;
-      p_atomic_set(&enabled, v);
-   }
-   return v != 0;
-}
-
-static bool
-hk_g16g_vdm_usc_elide_enabled(void)
-{
-   static int enabled = -1;
-   int v = p_atomic_read_relaxed(&enabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_G16G_VDM_USC_ELIDE", true) ? 1 : 0;
+      v = debug_get_bool_option("HK_VDM_USC_ELIDE", true) ? 1 : 0;
       p_atomic_set(&enabled, v);
    }
    return v != 0;
@@ -1322,7 +1310,7 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    if ((src_kinds & render_kinds) &&
        (dst_kinds & (HK_SYNC_GFX | vtx_gate_kinds)) &&
-       agx_chip_native_or_m5(chip)) {
+       agx_chip_agx3bc_path(chip)) {
       struct hk_sync_dep vtx = dep[HK_SYNC_VDM];
       vtx.cut = memory_cut(vtx.cut);
       if (vtx.prior & HK_SYNC_GFX)
@@ -2379,7 +2367,8 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool upgrade_pre =
       pre && hk_sync_before(pre, cs) &&
-      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
+      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
+       pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre)
       return;
@@ -2403,6 +2392,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
       pre->sync.depth_only_pre_gfx = false;
+      pre->sync.indirect_vdm_pre_gfx = false;
       hk_sync_stream_wait(pre, pdep);
    }
    usc_inval_update_coverage(cs);
@@ -2485,6 +2475,7 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
       return;
    pre_gfx->sync.depth_only_pre_gfx = false;
    pre_gfx->sync.robust_index_pre_gfx = false;
+   pre_gfx->sync.indirect_vdm_pre_gfx = false;
    pre_gfx->sync.pre_gfx_no_img_sync = false;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, HK_SYNC_ALL, dep);
@@ -2625,9 +2616,11 @@ void
 hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs)
 {
-   if (!cs || !cs->sync.robust_index_pre_gfx)
+   if (!cs ||
+       (!cs->sync.robust_index_pre_gfx && !cs->sync.indirect_vdm_pre_gfx))
       return;
    cs->sync.robust_index_pre_gfx = false;
+   cs->sync.indirect_vdm_pre_gfx = false;
    uint16_t mask = HK_SYNC_GFX_IMG;
    if (!cs->sync.depth_only_pre_gfx)
       mask |= HK_SYNC_GFX_FRAG;
@@ -2766,10 +2759,15 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_robust_idx_batch_enabled() &&
             cmd->state.robust_index_recording &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
-         /* A depth-only pass or a pure robust-index repair stream has no color
-          * attachment work in pre_gfx. Keep fragment-only dependencies on the
-          * render itself so draw preparation can run while the preceding fragment
-          * work finishes. */
+         cs->sync.indirect_vdm_pre_gfx =
+            cmd->state.indirect_vdm_recording &&
+            st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
+            !agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
+         /* A depth-only pass, a pure robust-index repair stream, or a pure GPU
+          * indirect-VDM build stream has no color attachment work in pre_gfx.
+          * Keep fragment-only dependencies on the render itself so draw
+          * preparation can run while the preceding fragment work finishes and
+          * fuse with an adjacent preceding compute stream. */
          uint16_t classes = stream_carry(cs);
          if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
              !non_vs_needs_img &&
@@ -2777,7 +2775,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.pre_gfx_no_img_sync = tight;
             classes &= ~HK_SYNC_GFX_IMG;
          }
-         if (cs->sync.robust_index_pre_gfx)
+         if (cs->sync.robust_index_pre_gfx || cs->sync.indirect_vdm_pre_gfx)
             classes &= ~HK_SYNC_GFX_IMG;
          req_for_kinds_ta(cmd, cs->sync.kind, dep);
          u_foreach_bit(k, classes) {
@@ -2988,8 +2986,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
-   /* Render-start USC cache invalidate elision on chips advertising
-    * AGX_CAP_VDM_USC_INVAL_ELIDE (G16G, G17P, G17G, G17S, G17C):
+   /* Render-start USC cache invalidate elision on single-die AGX3B/AGX3C chips
+    * admitted by agx_chip_vdm_usc_inval_elide() (G15G, G15S, G15C, G16G, G17P,
+    * G17G, G17S, G17C):
     *
     * When an earlier plain-graphics clean render in this same command buffer
     * already ran a render-start USC cache invalidate (st->usc_inval_vdm), no
@@ -2999,11 +2998,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * stale data from recycled or externally modified memory and bit 3 of the
     * initial VDM barrier word can be cleared in place.
     *
-    * TA-order and OOM partial-render soundness on G16G/G17P without
-    * load_hazard_frag (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS /
-    * fragment_busy == false, e.g. G16G / T6041 26B123 / T6040 25G83):
-    * 1. TA ordering: G16/G17 kernels advertising
-    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on G16G/G17P always preserve
+    * TA-order and OOM partial-render soundness on AGX3B (G15G/S/C, G16G, G17P)
+    * without load_hazard_frag (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS /
+    * fragment_busy == false, e.g. G15G/S/C / G16G / T6041 26B123 / T6040 25G83):
+    * 1. TA ordering: G15/G16/G17 kernels advertising
+    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on AGX3B always preserve
     *    tiling-prefix order across physical render pairs via
     *    tiling_prefix(wait_through[0]) (and refuse direct staged renders when
     *    a sibling pair holds prefix work), independently of fragment_busy.
@@ -3034,7 +3033,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Restricting anchors and elision to plain HK_SYNC_GFX non-BRL renders
     * guarantees identical submit-time TA carry kinds; pure attachment-only
     * XFER/BRL renders keep their own invalidate without disturbing an existing
-    * plain-GFX anchor. HK_G17P_VDM_USC_ELIDE=0 / HK_G16G_VDM_USC_ELIDE=0
+    * plain-GFX anchor. HK_VDM_USC_ELIDE=0
     * disable elision on G17P / G16G for A/B measurement. */
    if (!compute) {
       usc_inval_update_coverage(cs);
@@ -3060,12 +3059,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev &&
          (dev->dev.params.features &
           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-         (dev->dev.chip == AGX_CHIP_G17P   ? hk_g17p_vdm_usc_elide_enabled()
-          : dev->dev.chip == AGX_CHIP_G16G ? hk_g16g_vdm_usc_elide_enabled()
-                                           : dev->load_hazard_frag);
+         (agx_chip_native_agx3(dev->dev.chip) ? hk_vdm_usc_elide_enabled()
+                                              : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
-         agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+         agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
          kernel_ta_ordered &&
          st->usc_inval_vdm && cs->sync.dep[HK_SYNC_VDM].cut &&
          cs->sync.dep[HK_SYNC_VDM].cut->sync.seq >=
@@ -3280,9 +3278,16 @@ hk_sync_merge_delays(struct hk_cmd_buffer *cmd, const struct hk_cs *into,
                      const struct hk_cs *from)
 {
    const bool from_waits_on_into = from->sync.dep[HK_SYNC_CDM].cut == into;
+   /* A pre-graphics stream belongs to the render that follows it (which
+    * already waits on `from`). Even when `from` stripped a fragment/image
+    * dependency on `into`, skip only the pending-req tail check in
+    * cdm_waited_by_render() so `into` + `from` can fuse; any render stream in
+    * this command buffer waiting on `into` without waiting on `from` is still
+    * caught by the VDM loops. */
+   const bool from_is_pre_gfx = from->sync.pre_seq != 0;
    if (cdm_raise_delays_work(cmd, into, &from->sync.dep[HK_SYNC_VDM],
                              from_waits_on_into) ||
-       cdm_waited_by_render(cmd, into, from_waits_on_into))
+       cdm_waited_by_render(cmd, into, from_waits_on_into || from_is_pre_gfx))
       return true;
 
    /* If a later render waits on `into` (and not on `from`, which follows it),
@@ -3338,7 +3343,7 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
 
-   if (agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+   if (agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
        cmd->sync.pending_start_ts.handle && !cs->timestamp.start.handle &&
        !cs->timestamp.end.handle) {
       cs->timestamp.start = cmd->sync.pending_start_ts;
@@ -3498,7 +3503,7 @@ query_cs(struct hk_cmd_buffer *cmd, uint16_t scope)
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+   if (cs && agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_timestamp_query = true;
    return cs;
 }
@@ -3590,7 +3595,7 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
 {
    struct hk_cs *cs = *slot;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_g18g(dev->dev.chip) || !cs ||
+   if (!agx_chip_uses_indexed_sampler_path(dev->dev.chip) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
@@ -3645,7 +3650,7 @@ hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd)
       return;
 
    const bool g17p_start =
-      agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+      agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
       cs->timestamp.start.handle;
    if (cs->timestamp.end.handle || g17p_start) {
       stamp_carrier_launch(cmd);
@@ -4013,6 +4018,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    into->sync.robust_index_pre_gfx &= from->sync.robust_index_pre_gfx;
+   into->sync.indirect_vdm_pre_gfx &= from->sync.indirect_vdm_pre_gfx;
    into->robust_index_only &= from->robust_index_only;
    into->sync.pre_gfx_no_img_sync &= from->sync.pre_gfx_no_img_sync;
    if (from->sync.heap_slot) {
@@ -4112,7 +4118,7 @@ static inline bool
 cdm_stamp_queue_ordered(const struct hk_device *dev)
 {
    const uint64_t features = dev->dev.params.features;
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return agx_chip_agx3bc_path(dev->dev.chip) &&
           (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
           !(features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
 }
@@ -4994,7 +5000,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          }
          if (carrier && !carrier->stats.cmds && !carrier->stats.flushes &&
              !carrier->imm_writes.size &&
-             agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip)) {
+             agx_chip_uses_indexed_sampler_path(hk_cmd_buffer_device(cmd)->dev.chip)) {
             struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
             if (scratch.gpu) {
                hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.post_gfx,
@@ -5100,7 +5106,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          /* A query reset or earlier dispatch may have left a reusable stream.
           * Consume the start stamp before recording work into it too, rather
           * than resolving it as an end stamp at the next timestamp write. */
-         if (agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+         if (agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip))
             st->cs_check_pending = true;
          return;
       }

@@ -84,7 +84,7 @@ agx3_g17p_compute_program_generate(
 
    /* G18G composes its compute preamble into the loader (preshader); the
     * other chips keep the trusted no-preamble layouts and never take one. */
-   const bool g18g = chip == AGX_CHIP_G18G;
+   const bool g18g = agx_chip_is_agx3d(chip);
    if (!g18g && desc->preshader)
       return false;
 

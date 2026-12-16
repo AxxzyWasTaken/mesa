@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
 #include "agx_compile.h"
-#include "agx_nir_m5_mesh.h"
+#include "agx_nir_agx3c_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/u_math.h"
@@ -36,6 +36,9 @@ struct mesh_layout {
 /* The per-primitive storage address reaches the fragment stage in two flat
  * words of AGX_MESH_PRIMITIVE_PAGE_SLOT: its low and high halves. */
 #define PAGE_CARRIER_WORDS 2
+/* Largest G17P per-primitive storage (records and PerVertexKHR vertex area)
+ * a mesh shader may take: below 0x2000 words, see agx_gen1_mesh_gather_varyings. */
+#define AGX_G17P_MESH_STORAGE_MAX_B (4u * 0x1fffu)
 
 static unsigned
 prim_vertices(const nir_shader *s)
@@ -349,12 +352,24 @@ agx_gen1_mesh_record_layout(struct agx_m5_mesh_varyings *varyings)
       record += varyings->primitive_comps[slot];
    }
    varyings->primitive_components = varyings->primitive_comps[VARYING_SLOT_VAR0];
+
+   unsigned words = 0;
+   for (unsigned slot = 0; slot < 64; ++slot) {
+      varyings->vertex_first[slot] = words;
+      words += varyings->vertex_comps[slot];
+   }
+   varyings->vertex_words = words;
+   if (words)
+      varyings->corner_word = record++;
    varyings->primitive_stride_B = 4 * record;
+   varyings->vertex_area_B =
+      words ? varyings->primitive_stride_B * varyings->max_primitives : 0;
 }
 
 bool
 agx_gen1_mesh_gather_varyings(const nir_shader *s,
-                            struct agx_m5_mesh_varyings *varyings)
+                            struct agx_m5_mesh_varyings *varyings,
+                            uint64_t per_vertex_slots)
 {
    memset(varyings, 0, sizeof(*varyings));
    nir_foreach_function_impl(impl, s) {
@@ -416,9 +431,26 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
    
 
 
+   /* A fragment shader reading PerVertexKHR inputs reads the values of its
+    * primitive's vertices from the vertex area, as the mesh shader wrote
+    * them: the clipper can replace a vertex, and with it the values the
+    * rasterizer hands over. Only the slots it reads take room. */
+   for (unsigned slot = VARYING_SLOT_VAR0; slot < 64; ++slot) {
+      if (per_vertex_slots & BITFIELD64_BIT(slot))
+         varyings->vertex_comps[slot] = varyings->components[slot];
+   }
+   varyings->max_primitives = s->info.mesh.max_primitives_out;
    agx_gen1_mesh_record_layout(varyings);
-   if ((uint64_t)varyings->primitive_stride_B * s->info.mesh.max_primitives_out >
-       UINT64_C(0x10000))
+   /* The draw gives the hardware the storage size in 32-bit words
+    * (hk_cmd_draw.c), and outputs past the API's 32 KiB, which a mesh shader
+    * whose arena spills can have, reach it. On the M4 Pro (G17P) one
+    * workgroup draws correctly up to 0x2100 words, but with many workgroups
+    * 0x2000 words draws wrong without a fault and 0x2080 words faults: the
+    * hardware keeps the size in 13 bits, so the workgroups' storage areas
+    * overlap from 0x2000 words on. 8064 words drew correctly either way. */
+   if ((uint64_t)varyings->primitive_stride_B * s->info.mesh.max_primitives_out +
+       varyings->vertex_words * 4 * s->info.mesh.max_vertices_out >
+       AGX_G17P_MESH_STORAGE_MAX_B)
       M5_REFUSE();
 
    /* Cull distances follow the clip distances in the CLIP_DIST slots. They
@@ -996,6 +1028,72 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
                   .memory_modes=nir_var_mem_shared|(cull ? nir_var_mem_global : 0));
    
    nir_push_if(&b,nir_ieq_imm(&b,nir_load_subgroup_id(&b),0));
+   if (varyings->vertex_words) {
+      /* For PerVertexKHR fragment inputs: each vertex's user words in the
+       * vertex area, and each primitive's corner indices in its record.
+       * Before culling moves the records along with the primitives, and
+       * before unweld renumbers the vertices the corners name. */
+      nir_def *storage =
+         nir_pack_64_2x32(&b, nir_load_mesh_primitive_storage_agx(&b));
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      const unsigned corners = layout.prim_vertices;
+      nir_def *prims = nir_umin(&b, nir_u2u32(&b, nir_load_shared(&b, 1, 16,
+         nir_imm_int(&b, layout.primitive_count), .align_mul = 2)),
+         nir_imm_int(&b, max_primitives));
+      for (unsigned prim = 0; prim < max_primitives; prim += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, prim);
+         nir_push_if(&b, nir_ult(&b, index, prims));
+         /* A line has no third vertex and a point no second: repeat the last,
+          * as Vulkan reads them. */
+         nir_def *word = nir_imm_int(&b, 0);
+         for (unsigned k = 0; k < 3; ++k) {
+            nir_def *vertex = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+               nir_iadd_imm(&b, nir_imul_imm(&b, index, corners),
+                            layout.output_base + MIN2(k, corners - 1)),
+               .align_mul = 1));
+            word = nir_ior(&b, word, nir_ishl_imm(&b, vertex, 8 * k));
+         }
+         nir_store_global(&b, word, nir_iadd(&b, storage, nir_u2u64(&b,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, varyings->primitive_stride_B),
+                         4 * varyings->corner_word))),
+            .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      nir_def *verts = nir_umin(&b, nir_u2u32(&b, nir_load_shared(&b, 1, 16,
+         nir_imm_int(&b, layout.vertex_count), .align_mul = 2)),
+         nir_imm_int(&b, s->info.mesh.max_vertices_out));
+      for (unsigned vertex = 0; vertex < s->info.mesh.max_vertices_out; vertex += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, vertex);
+         nir_push_if(&b, nir_ult(&b, index, verts));
+         nir_def *area = nir_iadd(&b, storage, nir_u2u64(&b, nir_iadd_imm(&b,
+            nir_imul_imm(&b, index, 4 * varyings->vertex_words),
+            varyings->vertex_area_B)));
+         for (unsigned slot = 0; slot < 64; ++slot) {
+            for (unsigned c = 0; c < varyings->vertex_comps[slot]; ++c) {
+               /* A plane the split arena left in the slot is read there. */
+               const unsigned plane = varyings->first[slot] + c;
+               const bool in_slot = plane >= layout.split_first &&
+                                    plane < layout.split_first + layout.split_count;
+               nir_def *word = nir_imul_imm(&b, index, 4);
+               nir_def *value = in_slot
+                  ? nir_load_global(&b, 1, 32, nir_iadd(&b, spill_slot.base,
+                       nir_u2u64(&b, nir_iadd_imm(&b, word, layout.position +
+                          layout.plane_stride * plane))),
+                       .align_mul = 4, .access = ACCESS_COHERENT)
+                  : nir_load_shared(&b, 1, 32,
+                       nir_iadd_imm(&b, word, arena_offset(&layout, plane)),
+                       .align_mul = 4);
+               nir_store_global(&b, value, nir_iadd_imm(&b, area,
+                  4 * (varyings->vertex_first[slot] + c)),
+                  .write_mask = 1, .align_mul = 4);
+            }
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_global);
+   }
    if (cull) {
       /* Drop culled primitives before the export, as on M5: one lane moves
        * the index bytes and per-primitive records of every kept primitive
@@ -1333,7 +1431,9 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    nir_def *selector[4 + 128] = {NULL};
    if (varyings->dynamic) {
       for (unsigned slot = 0; slot < 64; ++slot) {
-         if (!varyings->components[slot])
+         /* Point size has a fixed word after the user words; only the user
+          * words move with the fragment shader's layout. */
+         if (!varyings->components[slot] || slot == VARYING_SLOT_PSIZ)
             continue;
          nir_def *base = nir_u2u32(&b, nir_load_uvs_index_agx(&b,
             .io_semantics = {.location = slot, .num_slots = 1}));
@@ -1475,21 +1575,10 @@ agx_nir_lower_gen1_task_payload_probe(nir_shader *s)
    return true;
 }
 
-static bool
-lower_primitive_input(nir_builder *b, nir_intrinsic_instr *i, void *data)
+/* The exact address of the primitive's storage, and its record. */
+static void
+load_primitive_record(nir_builder *b, nir_def **base, nir_def **record)
 {
-   if (i->intrinsic != nir_intrinsic_load_per_primitive_input)
-      M5_REFUSE();
-   b->cursor = nir_before_instr(&i->instr);
-   const struct agx_m5_mesh_varyings *mesh = data;
-   const unsigned location = nir_intrinsic_io_semantics(i).location;
-   if (location >= 64 || !mesh->primitive_comps[location]) {
-      nir_def_rewrite_uses(&i->def, nir_imm_zero(b, i->def.num_components,
-                                                 i->def.bit_size));
-      nir_instr_remove(&i->instr);
-      return true;
-   }
-   const unsigned record_first = mesh->primitive_first[location];
    nir_def *primitive_cf = nir_load_coefficients_agx(b, nir_imm_int(b, 0),
       .component = 0, .interp_mode = INTERP_MODE_FLAT,
       .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID, .num_slots = 1});
@@ -1502,14 +1591,82 @@ lower_primitive_input(nir_builder *b, nir_intrinsic_instr *i, void *data)
    nir_def *low = nir_channel(b, primitive_cf, 2);
    nir_def *base_low = nir_channel(b, base_low_cf, 2);
    nir_def *base_high = nir_channel(b, base_high_cf, 2);
-   nir_def *base = nir_pack_64_2x32(b, nir_vec2(b, base_low, base_high));
+   *base = nir_pack_64_2x32(b, nir_vec2(b, base_low, base_high));
    /* With PPP cull2 0x2000 the primitive coefficient holds the record's word
     * offset in its 64 KiB storage page, as Apple's G16S/G17P fragment code
     * reads it (shift by 2, add the page). Read as a byte offset, a 64-workgroup
     * per-primitive draw hung the M4 Pro (G17P). */
-   nir_def *address =
-      nir_ior(b, nir_iand_imm(b, base, ~UINT64_C(0xffff)),
+   *record =
+      nir_ior(b, nir_iand_imm(b, *base, ~UINT64_C(0xffff)),
               nir_u2u64(b, nir_iand_imm(b, nir_ishl_imm(b, low, 2), 0xffff)));
+}
+
+/* A PerVertexKHR input: the value the mesh shader wrote for the vertex the
+ * primitive's record names (agx_nir_lower_gen1_mesh), however the clipper
+ * cut the primitive. */
+static bool
+lower_vertex_input(nir_builder *b, nir_intrinsic_instr *i,
+                   const struct agx_m5_mesh_varyings *mesh)
+{
+   b->cursor = nir_before_instr(&i->instr);
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(i);
+   nir_def *value = nir_imm_zero(b, i->def.num_components, 32);
+
+   if (mesh->vertex_words) {
+      nir_def *base, *record;
+      load_primitive_record(b, &base, &record);
+      nir_def *corners = nir_load_global(b, 1, 32,
+         nir_iadd_imm(b, record, 4 * mesh->corner_word), .align_mul = 4);
+      nir_def *vertex = nir_iand_imm(b, nir_ushr(b, corners,
+         nir_imul_imm(b, nir_umin(b, i->src[0].ssa, nir_imm_int(b, 2)), 8)), 0xff);
+
+      /* The first word of the slot in the vertex's area; an indirect array
+       * element picks among the slots the input spans. */
+      nir_def *word = nir_imm_int(b, 0);
+      nir_def *offset = i->src[1].ssa;
+      for (unsigned s = 0; s < sem.num_slots; ++s) {
+         const unsigned slot = sem.location + s;
+         const unsigned first = slot < 64 ? mesh->vertex_first[slot] : 0;
+         word = s == 0 ? nir_imm_int(b, first)
+                       : nir_bcsel(b, nir_ieq_imm(b, offset, s),
+                                   nir_imm_int(b, first), word);
+      }
+      word = nir_iadd(b, word, nir_iadd_imm(b,
+         nir_imul_imm(b, vertex, mesh->vertex_words), nir_intrinsic_component(i)));
+      value = nir_load_global(b, i->def.num_components, 32,
+         nir_iadd(b, nir_iadd_imm(b, base, mesh->vertex_area_B),
+                  nir_u2u64(b, nir_imul_imm(b, word, 4))),
+         .align_mul = 4);
+   }
+
+   if (i->def.bit_size != 32)
+      value = nir_convert_to_bit_size(b, value,
+         nir_alu_type_get_base_type(nir_intrinsic_dest_type(i)), i->def.bit_size);
+   nir_def_replace(&i->def, value);
+   return true;
+}
+
+static bool
+lower_primitive_input(nir_builder *b, nir_intrinsic_instr *i, void *data)
+{
+   const struct agx_m5_mesh_varyings *mesh = data;
+   /* A fragment shader drawn without a mesh shader (max_primitives 0) reads
+    * PerVertexKHR inputs elsewhere. */
+   if (i->intrinsic == nir_intrinsic_load_input_vertex)
+      return mesh->max_primitives ? lower_vertex_input(b, i, mesh) : false;
+   if (i->intrinsic != nir_intrinsic_load_per_primitive_input)
+      M5_REFUSE();
+   b->cursor = nir_before_instr(&i->instr);
+   const unsigned location = nir_intrinsic_io_semantics(i).location;
+   if (location >= 64 || !mesh->primitive_comps[location]) {
+      nir_def_rewrite_uses(&i->def, nir_imm_zero(b, i->def.num_components,
+                                                 i->def.bit_size));
+      nir_instr_remove(&i->instr);
+      return true;
+   }
+   const unsigned record_first = mesh->primitive_first[location];
+   nir_def *base, *address;
+   load_primitive_record(b, &base, &address);
    address = nir_iadd_imm(b, address,
                           4 * (record_first + nir_intrinsic_component(i)));
    nir_def *value = nir_load_global(b, i->def.num_components, 32, address,

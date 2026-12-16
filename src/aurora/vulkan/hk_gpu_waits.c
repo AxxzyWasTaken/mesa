@@ -88,6 +88,7 @@ gw_timeline_create_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
       .gpu_only_perm_tainted = shared,
       .gpu_only_value = shared ? 0 : initial_value,
       .gpu_only_ext_value = 0,
+      .gpu_max_value = 0,
    };
 }
 
@@ -121,6 +122,7 @@ gw_timeline_disqualify_locked(struct hk_gpu_waits *gw,
    tl->gpu_only_perm_tainted = true;
    tl->gpu_only_value = 0;
    tl->gpu_only_ext_value = 0;
+   tl->gpu_max_value = 0;
 }
 
 /* Lock held. The sync is destroyed, or initialized anew at this address. */
@@ -1027,8 +1029,14 @@ hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count,
       const struct vk_sync *sync = signals[i].sync;
       /* A binary signal also drops the reservation of an earlier signal of
        * the payload it replaces. */
-      if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+      if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)) {
          gw_forget_locked(gw, sync);
+      } else {
+         struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+         if (tl && !tl->gpu_only_perm_tainted &&
+             signals[i].signal_value > tl->gpu_max_value)
+            tl->gpu_max_value = signals[i].signal_value;
+      }
       gw_reserve_locked(gw, token, sync);
    }
    simple_mtx_unlock(&gw->lock);
@@ -1228,6 +1236,33 @@ hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
    struct hk_sync_done_tag *dtag = gw_done_find(gw, sync);
    if (dtag && !dtag->is_timeline && dtag->binary_gpu_only)
       ok = true;
+   simple_mtx_unlock(&gw->lock);
+   return ok;
+}
+
+bool
+hk_gpu_waits_timeline_gpu_max(struct hk_device *dev,
+                              const struct vk_sync *sync,
+                              uint64_t *gpu_max_out)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (dev->dev.is_virtio || (!gw->enabled && !gw->done_enabled) ||
+       !sync || sync->type->signal != gw_signal)
+      return false;
+
+   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
+   if (!(flags & VK_SYNC_IS_TIMELINE) ||
+       (flags & (VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE)))
+      return false;
+
+   bool ok = false;
+   simple_mtx_lock(&gw->lock);
+   struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+   if (tl && !tl->gpu_only_perm_tainted) {
+      tl->lru = ++gw->timeline_clock;
+      *gpu_max_out = tl->gpu_max_value;
+      ok = true;
+   }
    simple_mtx_unlock(&gw->lock);
    return ok;
 }

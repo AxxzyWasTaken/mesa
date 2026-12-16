@@ -37,6 +37,12 @@ extern "C" {
 struct vk_device;
 struct vk_sync;
 
+enum vk_host_seq_status {
+   VK_HOST_SEQ_UNKNOWN = 0,
+   VK_HOST_SEQ_PENDING,
+   VK_HOST_SEQ_PASSED,
+};
+
 enum vk_sync_features {
    /** Set if a sync type supports the binary mode of operation
     *

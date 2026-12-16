@@ -66,15 +66,25 @@ void
 hk_cmd_buffer_retain_bo(struct hk_cmd_buffer *cmd, struct agx_bo *bo)
 {
    assert(bo == hk_cmd_buffer_device(cmd)->gen1_rq_state ||
+          bo == hk_cmd_buffer_device(cmd)->gen1_rq_compact_state ||
           bo == hk_cmd_buffer_device(cmd)->gen1_rq_code ||
           bo == hk_cmd_buffer_device(cmd)->gen1_rq_ift);
    retained_count++;
 }
 
 uint64_t
+hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates)
+{
+   if (!candidates && packed == UINT64_C(0x0130000060010070) &&
+       dev->gen1_rq_instances)
+      return UINT64_C(0x0058000060010070);
+   return packed;
+}
+
+uint64_t
 hk_gen1_ray_query_scs_layout(const struct hk_device *dev)
 {
-   return packed;
+   return hk_gen1_ray_query_scs_layout_for(dev, dev->gen1_rq_candidates);
 }
 
 uint64_t
@@ -567,6 +577,46 @@ main(int argc, char **argv)
    }
    assert(cs->gen1_native_fragment_rq && cs->gen1_native_vertex_rq);
    reset_allocations();
+
+   /* Per-shader compact (88 B/thread, 0x0058) vs candidate (304 B/thread, 0x0130)
+    * compute uniform upload selects the matching state BO, stride, and constants. */
+   struct agx_va compact_va = {.addr = UINT64_C(0x4678000000)};
+   struct agx_bo compact_bo = {.va = &compact_va};
+   dev->gen1_rq_compact_state = &compact_bo;
+   {
+      uint32_t context[28] = {0};
+      assert(hk_gen1_upload_rq_uniforms_ex(cmd, context, ARRAY_SIZE(context),
+                                           false, false, &range));
+      assert(allocation_count == 1 && retained_count == 3);
+      const uint8_t *u = allocations[0];
+      const uint32_t *uw = (const uint32_t *)u;
+      assert(range.start_halfs == 0 && range.size_halfs == 168);
+      assert(read64(u + 144) == compact_va.addr + 0x4000);
+      assert(uw[106 / 2] == 88);
+      assert(uw[104 / 2] != 304);
+      assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0058000060010070));
+      assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0058000060010070) >> 32));
+      assert(uw[122 / 2] == 0x6000 && uw[124 / 2] == 0x8000 &&
+             uw[126 / 2] == 0x0fe00001 && uw[130 / 2] == 0x100);
+      assert(context[2] == (uint32_t)UINT64_C(0x0058000060010070));
+      assert(context[3] == (uint32_t)(UINT64_C(0x0058000060010070) >> 32));
+      reset_allocations();
+
+      memset(context, 0, sizeof(context));
+      assert(hk_gen1_upload_rq_uniforms_ex(cmd, context, ARRAY_SIZE(context),
+                                           false, true, &range));
+      assert(allocation_count == 1 && retained_count == 3);
+      u = allocations[0];
+      uw = (const uint32_t *)u;
+      assert(read64(u + 144) == va.addr + 0x4000);
+      assert(uw[104 / 2] == 304);
+      assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0130000060010070));
+      assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
+      assert(context[2] == (uint32_t)UINT64_C(0x0130000060010070));
+      assert(context[3] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
+      reset_allocations();
+   }
+   dev->gen1_rq_compact_state = NULL;
 
    fail_alloc = true;
    assert(!hk_gen1_upload_fragment_query_state(cmd, false, &range));

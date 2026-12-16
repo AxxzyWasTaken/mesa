@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "compiler/libcl/libcl.h"
-#include "m5_as_metadata.h"
+#include "agx3c_as_metadata.h"
 
 KERNEL(32)
 libagx_fill(global uint32_t *address, uint32_t value)

@@ -7,7 +7,7 @@
 #include "hk_device_memory.h"
 
 #include "hk_device.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_queue.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -215,6 +215,10 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
+      if (pdev->dev.aurora_v2 &&
+          !(pdev->mem_types[t].propertyFlags &
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -624,6 +628,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_NO_CACHE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
+      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations on drm/aurora
+       * are never CPU-mapped and use GPU L2 + SLC write-back caching. External
+       * and WSI scanout allocations always stay uncached. */
+      if (dev->dev.aurora_v2 && !handle_types && !wsi_alloc &&
+          (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         flags |= AGX_BO_GPU_CACHED;
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
@@ -820,6 +831,10 @@ fail_alloc:
 void *
 hk_device_memory_copy_map(struct hk_device_memory *mem)
 {
+   /* GPU-cached (PTE_ATTR_CACHED) memory is non-coherent with CPU access. */
+   if (mem->bo && (mem->bo->flags & AGX_BO_GPU_CACHED))
+      return NULL;
+
    void *map = p_atomic_read(&mem->copy_map);
    if (map)
       return map;
@@ -960,6 +975,17 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    if (mem->map != NULL) {
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
                        "Memory object already mapped.");
+   }
+
+   /* Non-HOST_VISIBLE and GPU-cached private memory cannot be host-mapped. */
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   if ((mem->bo->flags & AGX_BO_GPU_CACHED) ||
+       (pdev && mem->vk.memory_type_index < pdev->mem_type_count &&
+        !(pdev->mem_types[mem->vk.memory_type_index].propertyFlags &
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) {
+      *ppData = NULL;
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "non-host-visible memory cannot be mapped");
    }
 
    /* Host memory the kernel could only pin read-only has no mapping the

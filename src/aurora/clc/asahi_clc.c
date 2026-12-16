@@ -7,7 +7,7 @@
 #include "asahi_clc.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_abi.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "aurora/compiler/agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
@@ -101,11 +101,12 @@ target_is_agx3(const char *target)
 
 /* Whether a target decompresses spilled compressed colour attachments in place
  * (libagx_agx3_decompress, and libagx_reset_compression_metadata for the
- * attachments a pass discards): native AGX3B/Gen9, and M5 (Gen10). */
+ * attachments a pass discards): all AGX3 path targets (native AGX3B/Gen9, M5,
+ * and G18G). */
 static bool
 target_has_spill_decompress(const char *target)
 {
-   return agx_chip_native_or_m5(target_chip(target));
+   return agx_chip_agx3_path(target_chip(target));
 }
 
 static const struct spirv_to_nir_options spirv_options = {
@@ -368,8 +369,8 @@ target_supports_program(const char *target, const nir_function *func)
     * compressed render-pass clears dispatch this program for metadata/body.
     *
     * G18G launches these through the G17G-family compute profile; it takes
-    * the qualified list below, without fast clear and with the hardware
-    * tessellator.
+    * the qualified list below, including fast clear and spill decompression,
+    * with the hardware tessellator.
     *
     * Tessellation runs as libagx_tess_isoline/tri/quad (libagx_tessellate is
     * only the tessellator.h macro choosing one), qualified below for every
@@ -393,8 +394,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_gen1_as_deserialize") ||
           !strcmp(func->name, "libagx_gen1_as_deserialize_references") ||
           !strcmp(func->name, "libagx_gen1_as_empty") ||
-          (strcmp(target, "g18g") &&
-           !strcmp(func->name, "libagx_fast_clear")) ||
+          !strcmp(func->name, "libagx_fast_clear") ||
           (target_has_spill_decompress(target) &&
            !strcmp(func->name, "libagx_reset_compression_metadata")) ||
           !strcmp(func->name, "libagx_copy_image") ||
@@ -491,7 +491,7 @@ target_supports_program(const char *target, const nir_function *func)
            * global store -- no atomics, barriers, printf or scratch, and the
            * same poly_load_index() the already-qualified
            * libagx_draw_without_adj uses.  Its ARITHMETIC has a host oracle:
-           * test-poly-adj-map checks poly_map_adj_vertex() against the
+           * poly-adj-map checks poly_map_adj_vertex() against the
            * per-topology sequences for all four adjacency primitives. */
           !strcmp(func->name, "libagx_write_adj_indices") ||
           /* Its indirect form.  Same mapping and the same index load, plus a
