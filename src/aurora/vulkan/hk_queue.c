@@ -13748,6 +13748,9 @@ hk_render_pack_link_target(struct hk_device *dev, struct hk_cmd_buffer *cmd,
       return 0;
    }
 
+   if (agx_chip_is_agx2(dev->dev.chip))
+      return target && target < (UINT64_C(1) << 40) ? target : 0;
+
    struct agx_vdm_stream_link_core link;
    return target && agx_vdm_stream_link_core_pack(dev->dev.chip, target, &link)
              ? target
@@ -14901,8 +14904,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
           !hk_render_pack_write_tail(dev->dev.chip, e, target))
          continue;
       if (cached)
-         util_flush_range_no_fence(e->terminate,
-                                   AGX_VDM_STREAM_LINK_CORE_LENGTH);
+         util_flush_range_no_fence(
+            e->terminate,
+            agx_chip_is_agx2(dev->dev.chip)
+               ? (target ? AGX_VDM_STREAM_LINK_LENGTH
+                         : AGX_VDM_STREAM_TERMINATE_LENGTH)
+               : AGX_VDM_STREAM_LINK_CORE_LENGTH);
       written = true;
    }
    if (written) {
