@@ -390,6 +390,132 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    hk_cmd_buffer_dirty_all(cmd);
 }
 
+/* Whether no descriptor can name this subresource of img while the pass
+ * renders (struct hk_sync_att_list). Layout alone proves that for an image
+ * only it can alias. A compatible VK_IMAGE_CREATE_ALIAS_BIT alias reads the
+ * same data, but while the pass writes the attachment (a store or a clear)
+ * Vulkan allows no other access to that memory during the render. */
+static bool
+hk_sync_att_excludes_descriptors(const struct hk_image *img,
+                                 VkImageLayout layout, uint8_t aspect,
+                                 VkAttachmentLoadOp load_op,
+                                 VkAttachmentStoreOp store_op)
+{
+   if (!img || img->swapchain_memory || img->ax03 ||
+       img->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       img->vk.image_type == VK_IMAGE_TYPE_3D ||
+       img->vk.external_handle_types != 0 ||
+       (img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+   if ((img->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       store_op != VK_ATTACHMENT_STORE_OP_STORE &&
+       load_op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+      return false;
+   switch (aspect) {
+   case HK_SYNC_ATT_COLOR:
+      return hk_pass_merge_layout_excludes_descriptors(layout);
+   case HK_SYNC_ATT_DEPTH:
+      return hk_pass_merge_depth_excludes_descriptors(layout);
+   case HK_SYNC_ATT_STENCIL:
+      return hk_pass_merge_stencil_excludes_descriptors(layout);
+   default:
+      return false;
+   }
+}
+
+static void
+hk_sync_att_note(struct hk_sync_att_list *written,
+                 struct hk_sync_att_list *excl, bool *exact,
+                 const struct hk_image_view *view, uint32_t layers,
+                 uint8_t aspect, bool attachment, VkImageLayout layout,
+                 VkAttachmentLoadOp load_op, VkAttachmentStoreOp store_op)
+{
+   const struct hk_image *img = container_of(view->vk.image, struct hk_image, vk);
+   const uint32_t level = view->vk.base_mip_level;
+   const uint32_t layer0 = view->vk.base_array_layer;
+   const uint32_t layer1 = layer0 + MAX2(layers, 1u);
+   /* A depth/stencil image whose aspects share a plane is written whole. */
+   uint8_t written_aspects = aspect;
+   if (aspect != HK_SYNC_ATT_COLOR && !hk_split_depth_stencil(img->vk.format)) {
+      const VkImageAspectFlags aspects = vk_format_aspects(img->vk.format);
+      written_aspects =
+         ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? HK_SYNC_ATT_DEPTH : 0) |
+         ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? HK_SYNC_ATT_STENCIL : 0);
+   }
+   if (!hk_sync_att_list_add(written, img, level, layer0, layer1,
+                             written_aspects))
+      *exact = false;
+   if (attachment &&
+       hk_sync_att_excludes_descriptors(img, layout, aspect, load_op, store_op))
+      hk_sync_att_list_add(excl, img, level, layer0, layer1, aspect);
+}
+
+/* The subresources a pass instance described by info can write (attachments
+ * and resolve targets over its layers) and those it binds in
+ * attachment-only layouts. */
+static void
+hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
+                       struct hk_sync_att_list *written,
+                       struct hk_sync_att_list *excl, bool *exact)
+{
+   written->count = 0;
+   excl->count = 0;
+   *exact = true;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+      if (!view)
+         continue;
+      hk_sync_att_note(written, excl, exact, view, layers, HK_SYNC_ATT_COLOR,
+                       true, att->imageLayout, att->loadOp, att->storeOp);
+      VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
+      if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
+         hk_sync_att_note(written, excl, exact, res, layers, HK_SYNC_ATT_COLOR,
+                          false, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0);
+   }
+   const VkRenderingAttachmentInfo *zs[2] = {info->pDepthAttachment,
+                                             info->pStencilAttachment};
+   const uint8_t zs_aspect[2] = {HK_SYNC_ATT_DEPTH, HK_SYNC_ATT_STENCIL};
+   for (unsigned a = 0; a < 2; ++a) {
+      const VkRenderingAttachmentInfo *att = zs[a];
+      if (!att)
+         continue;
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+      if (view)
+         hk_sync_att_note(written, excl, exact, view, layers, zs_aspect[a],
+                          true, att->imageLayout, att->loadOp, att->storeOp);
+      VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
+      if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
+         hk_sync_att_note(written, excl, exact, res, layers, zs_aspect[a],
+                          false, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0);
+   }
+}
+
+/* Sets the render's attachment lists (struct hk_sync_att_list) for a pass
+ * begun with info. A continuation (pass merge, resume) keeps writing the
+ * earlier instance's attachments and is read by the earlier instance's
+ * draws: its lists join the previous ones. */
+static void
+hk_render_sync_atts(struct hk_rendering_state *render,
+                    const VkRenderingInfo *info, uint32_t layers,
+                    bool continuation)
+{
+   struct hk_sync_att_list written, excl;
+   bool exact;
+   hk_sync_atts_from_info(info, layers, &written, &excl, &exact);
+   if (!continuation) {
+      render->sync_atts_exact = exact;
+      render->sync_written_atts = written;
+      render->sync_excl_atts = excl;
+      return;
+   }
+   if (!exact || !hk_sync_att_list_union(&render->sync_written_atts, &written))
+      render->sync_atts_exact = false;
+   hk_sync_att_list_intersect(&render->sync_excl_atts, &excl);
+}
+
 static void
 hk_attachment_init(struct hk_attachment *att,
                    const VkRenderingAttachmentInfo *info)
@@ -5896,6 +6022,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = info->flags;
    render->resumed_in_cb = false;
    render->active_color_mask = subset.active_color_mask;
@@ -6250,6 +6377,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
    render->resumed_in_cb = true;
 
@@ -7914,6 +8042,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          }
       }
    }
+   hk_render_sync_atts(render, pRenderingInfo, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
    if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {

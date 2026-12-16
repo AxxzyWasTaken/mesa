@@ -2746,6 +2746,414 @@ test_vertex_image_bloom(void)
      lr->sync.resolved.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
 }
 
+/* Dropped ring entries are told apart by subqueue: a dropped whole-tile
+ * render footprint keeps a whole-tile loading pass fragment-only under
+ * load_hazard_frag, like a live one; dropped partial-tile render footprints
+ * and dropped compute footprints keep both halves. */
+static void
+test_evicted_footprint_subqueues(void)
+{
+   static_assert(HK_SYNC_RECENT_FOOTPRINTS == 512, "ring size");
+   const VkRect2D full = {{0, 0}, {64, 64}}, part = {{0, 0}, {40, 40}};
+   const void *image = (void *)0x7272, *other = (void *)0x7373;
+   for (unsigned frag = 0; frag < 2; ++frag) {
+      for (unsigned partial = 0; partial < 2; ++partial) {
+#define N(s) (frag ? (partial ? s " (frag, partial evicted)" : s " (frag, whole evicted)") \
+                   : (partial ? s " (both, partial evicted)" : s " (both, whole evicted)"))
+         struct hk_queue *h = new_queue(true);
+         h->sync.load_hazard_frag = frag;
+         struct hk_cmd_buffer *w = new_cmd(), *o = new_cmd();
+         load_pass(w, image, true, partial ? part : full);
+         load_pass(o, other, true, full);
+         bool ok = true;
+         uint64_t t = 0;
+         for (unsigned i = 0; i < 8; ++i) {
+            h->drm.timeline_value = ++t;
+            ok &= submit(h, w);
+         }
+         /* Push every footprint of image out of the ring. */
+         for (unsigned i = 0; i < HK_SYNC_RECENT_FOOTPRINTS; ++i) {
+            h->drm.timeline_value = ++t;
+            ok &= submit(h, o);
+         }
+         T(N("eviction fill resolves"), ok);
+         T(N("dropped render footprints tracked per subqueue"),
+           h->sync.evicted_vdm == h->sync.evicted && h->sync.evicted_cdm == 0 &&
+              (h->sync.evicted_vdm_partial != 0) == (partial != 0));
+         struct hk_cmd_buffer *later = new_cmd();
+         struct hk_cs *lb = load_pass(later, image, true, full);
+         const uint64_t start = h->sync.submitted[HK_SYNC_VDM];
+         h->drm.timeline_value = ++t;
+         T(N("loading pass after eviction resolves"), submit(h, later));
+         T(N("whole render waits on the possibly running history"),
+           lb->sync.resolved.prior[HK_SYNC_VDM] == start);
+         T(N("tiling waits only for dropped partial tiles or without the "
+             "kernel guarantee"),
+           lb->sync.resolved.prior_ta[HK_SYNC_VDM] ==
+              ((frag && !partial) ? 0 : start));
+         struct hk_cmd_buffer *later_part = new_cmd();
+         struct hk_cs *lp = load_pass(later_part, image, true, part);
+         const uint64_t start_p = h->sync.submitted[HK_SYNC_VDM];
+         h->drm.timeline_value = ++t;
+         T(N("partly covered pass after eviction resolves"),
+           submit(h, later_part));
+         T(N("a partly covered pass keeps both halves on dropped entries"),
+           lp->sync.resolved.prior[HK_SYNC_VDM] == start_p &&
+              lp->sync.resolved.prior_ta[HK_SYNC_VDM] == start_p);
+#undef N
+      }
+   }
+
+   /* recent_conflict() on hand-built eviction state, fast path against the
+    * reference scan. The one live entry names another image, so the probe
+    * also takes the early bloom rejection. */
+   struct hk_sync_queue *q = test_alloc(sizeof(*q));
+   q->recent[0] = (struct hk_sync_recent){
+      .fp = {.image = other, .preserve = true, .layer1 = 1},
+      .point = 30,
+      .sq = HK_SYNC_VDM,
+   };
+   q->recent_count = 1;
+   q->recent_next = 1;
+   q->recent_max = 30;
+   q->recent_last_point = 30;
+   struct hk_sync_footprint whole = {.image = image, .preserve = true,
+                                     .layer1 = 1, .cx1 = 1, .cy1 = 1};
+   struct hk_sync_footprint partly = whole;
+   partly.partial = true;
+   const uint8_t vdm = BITFIELD_BIT(HK_SYNC_VDM), cdm = BITFIELD_BIT(HK_SYNC_CDM);
+   uint8_t eng, fo;
+
+   q->load_hazard_frag = true;
+   q->evicted = q->evicted_vdm = 25;
+   T("dropped whole render footprint: fragment-only",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == vdm && fo == vdm);
+   T("dropped render footprint: partly covered probe keeps both halves",
+     hk_sync_test_recent_conflict_parity(q, &partly, 20, &eng, &fo) &&
+        eng == vdm && fo == 0);
+   T("dropped render footprint retired: no conflict",
+     hk_sync_test_recent_conflict_parity(q, &whole, 25, &eng, &fo) &&
+        eng == 0 && fo == 0);
+   q->evicted_vdm_partial = 22;
+   T("dropped partial render footprint keeps both halves",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == vdm && fo == 0);
+   T("retired partial drop leaves the later whole drop fragment-only",
+     hk_sync_test_recent_conflict_parity(q, &whole, 22, &eng, &fo) &&
+        eng == vdm && fo == vdm);
+   q->evicted_vdm_partial = 0;
+   q->load_hazard_frag = false;
+   T("without the kernel guarantee a dropped render keeps both halves",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == vdm && fo == 0);
+   q->load_hazard_frag = true;
+   q->evicted_vdm = 0;
+   q->evicted_cdm = 25;
+   T("dropped compute footprint orders both halves on compute only",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == cdm && fo == 0);
+   q->evicted_vdm = 25;
+   T("dropped footprints on both subqueues",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == (vdm | cdm) && fo == vdm);
+   q->evicted_vdm = q->evicted_cdm = 0;
+   T("evicted without a subqueue fails closed",
+     hk_sync_test_recent_conflict_parity(q, &whole, 20, &eng, &fo) &&
+        eng == BITFIELD_MASK(HK_SYNC_NUM_SQ) && fo == 0);
+}
+
+/* Identities of the images of test_vertex_image_excl(), never dereferenced. */
+static const char excl_img_a, excl_img_b;
+
+/* The pass instance's attachment lists: writes w0/w1 (layers [0, w_layers)),
+ * binds x0/x1 in attachment-only layouts (layers [0, 1)). */
+static void
+set_render_atts(struct hk_cmd_buffer *cmd, bool exact, const void *w0,
+                const void *w1, uint32_t w_layers, uint8_t w_aspects,
+                const void *x0, const void *x1, uint8_t x_aspects)
+{
+   struct hk_rendering_state *r = &cmd->state.gfx.render;
+   r->sync_atts_exact = exact;
+   r->sync_written_atts.count = 0;
+   r->sync_excl_atts.count = 0;
+   if (w0)
+      hk_sync_att_list_add(&r->sync_written_atts, w0, 0, 0, w_layers,
+                           w_aspects);
+   if (w1)
+      hk_sync_att_list_add(&r->sync_written_atts, w1, 0, 0, w_layers,
+                           w_aspects);
+   if (x0)
+      hk_sync_att_list_add(&r->sync_excl_atts, x0, 0, 0, 1, x_aspects);
+   if (x1)
+      hk_sync_att_list_add(&r->sync_excl_atts, x1, 0, 0, 1, x_aspects);
+}
+
+static struct hk_cs *
+att_render(struct hk_cmd_buffer *cmd, const void *w0, uint32_t w_layers,
+           uint8_t w_aspects)
+{
+   hk_sync_begin_rendering(cmd, false);
+   set_render_atts(cmd, true, w0, NULL, w_layers, w_aspects, NULL, NULL, 0);
+   struct hk_cs *cs = add(cmd, false);
+   hk_sync_end_rendering(cmd, false);
+   return cs;
+}
+
+/* A render whose vertex shader reads images through descriptors the driver
+ * cannot enumerate, and that binds x0/x1 in attachment-only layouts. */
+static struct hk_cs *
+excl_reader(struct hk_cmd_buffer *cmd, const void *x0, const void *x1,
+            uint8_t x_aspects)
+{
+   hk_sync_begin_rendering(cmd, false);
+   set_render_atts(cmd, true, x0, x1, 1, x_aspects, x0, x1, x_aspects);
+   struct hk_cs *cs = add(cmd, false);
+   hk_sync_vertex_images_readonly(cmd, cs);
+   hk_sync_end_rendering(cmd, false);
+   return cs;
+}
+
+static void
+test_vertex_image_excl(void)
+{
+   const void *a = &excl_img_a, *b = &excl_img_b;
+   const uint8_t C = HK_SYNC_ATT_COLOR;
+
+   /* List helpers. */
+   {
+      struct hk_sync_att_list w = {0}, x = {0};
+      hk_sync_att_list_add(&w, a, 0, 0, 2, HK_SYNC_ATT_DEPTH | HK_SYNC_ATT_STENCIL);
+      hk_sync_att_list_add(&x, a, 0, 0, 4, HK_SYNC_ATT_DEPTH);
+      T("excl: a written aspect outside the exclusion is not covered",
+        !hk_sync_atts_covered_by(&w, &x));
+      hk_sync_att_list_add(&x, a, 0, 0, 4, HK_SYNC_ATT_STENCIL);
+      T("excl: aspects of one range accumulate", x.count == 1 &&
+        hk_sync_atts_covered_by(&w, &x));
+      struct hk_sync_att_list y = {0};
+      hk_sync_att_list_add(&y, a, 0, 1, 4, HK_SYNC_ATT_DEPTH | HK_SYNC_ATT_STENCIL);
+      T("excl: a written layer outside the exclusion is not covered",
+        !hk_sync_atts_covered_by(&w, &y));
+      struct hk_sync_att_list z = {0};
+      hk_sync_att_list_add(&z, a, 1, 0, 4, HK_SYNC_ATT_DEPTH | HK_SYNC_ATT_STENCIL);
+      T("excl: another level is not covered", !hk_sync_atts_covered_by(&w, &z));
+      struct hk_sync_att_list empty = {0};
+      T("excl: an empty exclusion covers nothing",
+        !hk_sync_atts_covered_by(&empty, &empty));
+      T("excl: a render writing nothing is covered by any exclusion",
+        hk_sync_atts_covered_by(&empty, &x));
+      struct hk_sync_att_list i = x;
+      T("excl: intersection with a superset keeps the list",
+        !hk_sync_att_list_intersect(&i, &x) && i.count == 1);
+      T("excl: intersection with a partial cover drops the entry",
+        hk_sync_att_list_intersect(&i, &y) && i.count == 0);
+      struct hk_sync_att_list full = {0};
+      bool fits = true;
+      for (uintptr_t k = 1; k <= HK_SYNC_MAX_ATT_REFS; ++k)
+         fits &= hk_sync_att_list_add(&full, (void *)(k << 4), 0, 0, 1, C);
+      T("excl: an overflowing list says so",
+        fits && !hk_sync_att_list_add(&full, (void *)0x9990, 0, 0, 1, C));
+   }
+
+   /* In-CB: P1 writes A, P2 writes B. */
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *p1 = att_render(cmd, a, 1, C);
+   struct hk_cs *p2 = att_render(cmd, b, 1, C);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+
+   struct hk_cs *r_ab = excl_reader(cmd, a, b, C);
+   T("excl in-CB: renders writing only excluded attachments skip the tiling wait",
+     r_ab->sync.vtx_img_unsafe && !r_ab->sync.vtx_img_full &&
+        !r_ab->sync.dep_ta[HK_SYNC_VDM].cut &&
+        r_ab->sync.dep[HK_SYNC_VDM].cut == p2);
+   struct hk_cs *r_a = excl_reader(cmd, a, NULL, C);
+   T("excl in-CB: a render writing a non-excluded image keeps the wait",
+     r_a->sync.dep_ta[HK_SYNC_VDM].cut == p2 &&
+        r_a->sync.dep[HK_SYNC_VDM].cut == p2);
+   struct hk_cs *r_b = excl_reader(cmd, b, NULL, C);
+   T("excl in-CB: waits on the latest render it may read, not the latest",
+     r_b->sync.dep_ta[HK_SYNC_VDM].cut == p1 &&
+        r_b->sync.dep[HK_SYNC_VDM].cut == p2);
+   hk_sync_vertex_images_bloom(cmd, r_b, 1u);
+   T("excl in-CB: an enumerated read keeps the narrowed wait",
+     r_b->sync.dep_ta[HK_SYNC_VDM].cut == p1 && !r_b->sync.vtx_img_full);
+   hk_sync_vertex_images(cmd, r_b);
+   T("excl in-CB: a full wait in the same epoch replaces the narrowed one",
+     r_b->sync.vtx_img_full && r_b->sync.dep_ta[HK_SYNC_VDM].cut == p2);
+   hk_sync_vertex_images_readonly(cmd, r_b);
+   T("excl in-CB: a full wait stays full",
+     r_b->sync.vtx_img_full && r_b->sync.dep_ta[HK_SYNC_VDM].cut == p2);
+
+   struct hk_cs *r_none = excl_reader(cmd, NULL, NULL, C);
+   T("excl in-CB: no excluded attachment falls back to the full wait",
+     r_none->sync.vtx_img_full && r_none->sync.dep_ta[HK_SYNC_VDM].cut == p2);
+
+   hk_sync_set_ta_img_excl_atts_for_test(0);
+   struct hk_cs *r_off = excl_reader(cmd, a, b, C);
+   T("excl in-CB: HK_TA_IMG_EXCL_ATTS=0 takes the full wait",
+     r_off->sync.vtx_img_full && r_off->sync.dep_ta[HK_SYNC_VDM].cut == p2);
+   hk_sync_set_ta_img_excl_atts_for_test(1);
+
+   /* Producers whose writes are not known by image keep the wait. */
+   cmd = new_cmd();
+   att_render(cmd, a, 1, C);
+   hk_sync_begin_rendering(cmd, false);
+   set_render_atts(cmd, true, a, NULL, 1, C, NULL, NULL, 0);
+   struct hk_cs *pmem = add(cmd, false);
+   hk_sync_note_memory_write(cmd, pmem);
+   hk_sync_end_rendering(cmd, false);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   struct hk_cs *r_mem = excl_reader(cmd, a, b, C);
+   T("excl in-CB: a memory-writing render keeps the wait",
+     r_mem->sync.dep_ta[HK_SYNC_VDM].cut == pmem);
+
+   cmd = new_cmd();
+   hk_sync_begin_rendering(cmd, false);
+   set_render_atts(cmd, false, a, NULL, 1, C, NULL, NULL, 0);
+   struct hk_cs *pinexact = add(cmd, false);
+   hk_sync_end_rendering(cmd, false);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   struct hk_cs *r_inexact = excl_reader(cmd, a, b, C);
+   T("excl in-CB: a render with an incomplete written list keeps the wait",
+     r_inexact->sync.dep_ta[HK_SYNC_VDM].cut == pinexact);
+
+   cmd = new_cmd();
+   struct hk_cs *player = att_render(cmd, a, 2, C);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   struct hk_cs *r_layer = excl_reader(cmd, a, NULL, C);
+   T("excl in-CB: a written layer outside the exclusion keeps the wait",
+     r_layer->sync.dep_ta[HK_SYNC_VDM].cut == player);
+
+   cmd = new_cmd();
+   hk_sync_begin_rendering(cmd, false);
+   set_render_atts(cmd, true, NULL, NULL, 1, C, NULL, NULL, 0);
+   struct hk_cs *pout = add(cmd, false);
+   pout->sync.atts_exact = false;
+   hk_sync_end_rendering(cmd, false);
+   struct hk_cs *pnone = add(cmd, false); /* out of pass: unknown writes */
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   struct hk_cs *r_out = excl_reader(cmd, a, b, C);
+   T("excl in-CB: an out-of-pass render keeps the wait",
+     !pnone->sync.atts_exact && r_out->sync.dep_ta[HK_SYNC_VDM].cut == pnone);
+
+   /* Compute producers keep the tiling wait: the images read are unknown. */
+   cmd = new_cmd();
+   struct hk_cs *cp = add(cmd, true);
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   struct hk_cs *r_cdm = excl_reader(cmd, a, b, C);
+   T("excl in-CB: a compute producer keeps the tiling wait",
+     r_cdm->sync.dep_ta[HK_SYNC_CDM].cut == cp &&
+        r_cdm->sync.dep[HK_SYNC_CDM].cut == cp);
+
+   /* A continuation narrows the exclusion list and re-derives the wait. */
+   cmd = new_cmd();
+   att_render(cmd, a, 1, C);
+   struct hk_cs *mp2 = att_render(cmd, b, 1, C);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   hk_sync_begin_rendering(cmd, false);
+   set_render_atts(cmd, true, a, b, 1, C, a, b, C);
+   struct hk_cs *merged = add(cmd, false);
+   hk_sync_vertex_images_readonly(cmd, merged);
+   hk_sync_end_rendering(cmd, false);
+   T("excl merge: the first instance skips both renders",
+     !merged->sync.dep_ta[HK_SYNC_VDM].cut);
+   /* The continuation instance (hk_m5_pass_merge_begin()). */
+   set_render_atts(cmd, true, a, NULL, 1, C, a, NULL, C);
+   hk_sync_merge_rendering(cmd, merged);
+   hk_sync_end_rendering(cmd, false);
+   T("excl merge: the continuation's exclusions intersect",
+     merged->sync.excl_atts.count == 1 &&
+        merged->sync.excl_atts.refs[0].image == a &&
+        merged->sync.written_atts.count == 2 && merged->sync.atts_exact);
+   T("excl merge: the continuation re-derives the tiling wait",
+     merged->sync.dep_ta[HK_SYNC_VDM].cut == mp2);
+
+   /* Stream merges intersect the lists and keep the narrowed priors only
+    * while the proof holds. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_sync_begin_rendering(m, false);
+      set_render_atts(m, true, a, NULL, 1, C, a, b, C);
+      struct hk_cs *into = add(m, false);
+      set_render_atts(m, true, b, NULL, 1, C, b, NULL, C);
+      struct hk_cs *from = add(m, false);
+      hk_sync_end_rendering(m, false);
+      into->sync.vtx_images = into->sync.vtx_img_unsafe = true;
+      into->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+      hk_sync_merge(m, into, from);
+      list_del(&from->node);
+      T("excl stream merge: lists union and intersect",
+        into->sync.written_atts.count == 2 && into->sync.atts_exact &&
+           into->sync.excl_atts.count == 1 &&
+           into->sync.excl_atts.refs[0].image == b);
+      T("excl stream merge: narrowed prior kept while the proof holds",
+        into->sync.dep_ta_img_prior == HK_SYNC_GFX_IMG);
+   }
+
+   /* Across submissions (exact priors): P1 writes B, P2 writes A. */
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *s1 = new_cmd();
+   att_render(s1, b, 1, C); /* ordinal 1 */
+   att_render(s1, a, 1, C); /* ordinal 2 */
+   hk_sync_barrier(s1, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   T("excl cross-submit: producer", submit(q, s1));
+   T("excl cross-submit: ring keeps exact written lists",
+     q->sync.recent_vdm_att_count == 2 && q->sync.recent_vdm_att[0].atts_exact &&
+        q->sync.recent_vdm_att[0].written_atts.count == 1 &&
+        q->sync.recent_vdm_att[0].written_atts.refs[0].image == b);
+
+   struct hk_cmd_buffer *s2 = new_cmd();
+   struct hk_cs *c_a = excl_reader(s2, a, NULL, C);
+   struct hk_cs *c_ab = excl_reader(s2, a, b, C);
+   struct hk_cs *c_none = excl_reader(s2, NULL, NULL, C);
+   T("excl cross-submit: consumers", submit(q, s2));
+   T("excl cross-submit: waits on the exact ordinal of the non-excluded write",
+     c_a->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        c_a->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+        c_a->sync.resolved.prior[HK_SYNC_VDM] == 2 && c_a->sync.resolved.ta_split);
+   T("excl cross-submit: every earlier write excluded skips the tiling wait",
+     c_ab->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        c_ab->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+        c_ab->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
+        c_ab->sync.resolved.ta_split);
+   T("excl cross-submit: no exclusion keeps the full wait",
+     c_none->sync.resolved.prior_ta[HK_SYNC_VDM] == 2 &&
+        !c_none->sync.resolved.ta_split);
+
+   /* A memory-writing render enters the ring without a written list. */
+   struct hk_queue *qm = new_queue(true);
+   struct hk_cmd_buffer *s3 = new_cmd();
+   hk_sync_begin_rendering(s3, false);
+   set_render_atts(s3, true, a, NULL, 1, C, NULL, NULL, 0);
+   struct hk_cs *pm = add(s3, false);
+   hk_sync_note_memory_write(s3, pm);
+   hk_sync_end_rendering(s3, false);
+   att_render(s3, a, 1, C);
+   hk_sync_barrier(s3, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   T("excl cross-submit: memory writer producer", submit(qm, s3));
+   struct hk_cmd_buffer *s4 = new_cmd();
+   struct hk_cs *c_m = excl_reader(s4, a, b, C);
+   T("excl cross-submit: memory writer consumer", submit(qm, s4));
+   T("excl cross-submit: a memory-writing render keeps the tiling wait",
+     !qm->sync.recent_vdm_att[0].atts_exact &&
+        c_m->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+        c_m->sync.resolved.prior[HK_SYNC_VDM] == 2);
+
+   /* Legacy queue (no exact priors) keeps the conservative wait. */
+   struct hk_queue *ql = new_queue(false);
+   struct hk_cmd_buffer *la = new_cmd(), *lb = new_cmd();
+   att_render(la, a, 1, C);
+   hk_sync_barrier(la, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+   struct hk_cs *lr = excl_reader(lb, a, b, C);
+   struct hk_cmd_buffer *lpair[] = {la, lb};
+   T("excl legacy submit",
+     hk_sync_resolve_submit(ql, lpair, 2, false, false, 0, NULL));
+   T("excl legacy queue keeps the conservative tiling wait",
+     lr->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+           lr->sync.resolved.barrier[HK_SYNC_VDM] &&
+        lr->sync.resolved.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
+}
+
 /* A layout transition the driver performs as work (the metadata clear of a
  * discarded compressed storage image): brl_sync_transition_*(), recorded the
  * way brl_discard_init_prepare()/_record() and hk_CmdWaitEvents2() record it.
@@ -10269,6 +10677,8 @@ main(void)
    }
    test_depth_only_pre_graphics();
    test_vertex_image_bloom();
+   test_vertex_image_excl();
+   test_evicted_footprint_subqueues();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
     * VDM render) drops its pass footprint instead of rebinding it to an
     * earlier unrelated render on the subqueue. */

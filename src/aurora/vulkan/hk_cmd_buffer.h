@@ -1382,6 +1382,12 @@ struct hk_rendering_state {
    bool m5_attachments_reach_memory;
    /* Bloom filter of plane GPU VAs of all pass/resolve attachments. */
    uint64_t att_bloom;
+   /* The subresources this pass instance can write (complete while
+    * sync_atts_exact holds) and those it binds in attachment-only layouts
+    * (struct hk_sync_att_list, hk_render_sync_atts()). */
+   bool sync_atts_exact;
+   struct hk_sync_att_list sync_written_atts;
+   struct hk_sync_att_list sync_excl_atts;
    /* M5: an optimal VK_IMAGE_CREATE_ALIAS_BIT attachment was exempted from
     * m5_attachments_reach_memory because its memory had no buffer binding at
     * record time; checked against hk_device::buffer_alias_mem_gen at submit. */
@@ -7703,8 +7709,12 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!vs_reads_images)
       return;
 
+   /* From here on the only pre-rasterization stage is a hardware vertex
+    * shader that writes no memory: where its image reads cannot be
+    * enumerated, it still cannot read an attachment cs binds in an
+    * attachment-only layout (hk_sync_vertex_images_readonly()). */
    if (desc->buffer_active) {
-      hk_sync_vertex_images(cmd, cs);
+      hk_sync_vertex_images_readonly(cmd, cs);
       return;
    }
 
@@ -7712,7 +7722,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
       if (desc->push_active & BITFIELD_BIT(s)) {
          if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
-            hk_sync_vertex_images(cmd, cs);
+            hk_sync_vertex_images_readonly(cmd, cs);
             return;
          }
          const uint64_t push_state = desc->push[s]->vs_img_alias_state;
@@ -7720,7 +7730,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (push_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
                 (push_state - 1) !=
                    __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE)) {
-               hk_sync_vertex_images(cmd, cs);
+               hk_sync_vertex_images_readonly(cmd, cs);
                return;
             }
             hk_sync_note_alias_att_bloom(cmd, push_state - 1);
@@ -7730,7 +7740,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const struct hk_descriptor_set *set = desc->sets[s];
          if (!set->layout || set->layout->has_uab_vs_images ||
              __atomic_load_n(&set->vs_img_unsafe, __ATOMIC_RELAXED)) {
-            hk_sync_vertex_images(cmd, cs);
+            hk_sync_vertex_images_readonly(cmd, cs);
             return;
          }
          const uint64_t set_state =
@@ -7739,7 +7749,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (set_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
                 (set_state - 1) !=
                    __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE)) {
-               hk_sync_vertex_images(cmd, cs);
+               hk_sync_vertex_images_readonly(cmd, cs);
                return;
             }
             hk_sync_note_alias_att_bloom(cmd, set_state - 1);
