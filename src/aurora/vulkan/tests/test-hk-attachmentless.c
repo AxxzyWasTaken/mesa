@@ -84,6 +84,11 @@ test_vkd3d_multisample_bounded_layer_zero(void)
 
    cs.tib.logical_format[0] = PIPE_FORMAT_R32_FLOAT;
    CHECK(!hk_attachmentless_render(&cs), "4x colour attachment");
+
+   /* At one sample, tilebuffer storage still counts as an attachment. */
+   cs.tib.logical_format[0] = PIPE_FORMAT_NONE;
+   cs.tib.nr_samples = 1;
+   CHECK(!hk_attachmentless_render(&cs), "1x layout with storage");
 }
 
 static void
