@@ -1410,6 +1410,54 @@ main(void)
       assert((priv->bo->flags & AGX_BO_GPU_CACHED) != 0);
       assert(hk_device_memory_copy_map(priv) == NULL);
 
+      /* hk_BindBufferMemory2 marks non-sparse buffers bound to GPU-cached BOs
+       * on drm/aurora, and leaves uncached/overridden/drm-asahi buffers clear. */
+      {
+         struct hk_buffer b_cached = {0};
+         vk_object_base_init(&dev->vk, &b_cached.vk.base, VK_OBJECT_TYPE_BUFFER);
+         b_cached.vk.size = MIB;
+         const VkBindBufferMemoryInfo bi_cached = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&b_cached),
+            .memory = priv_mem,
+         };
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bi_cached) ==
+                VK_SUCCESS);
+         assert(b_cached.gpu_cached);
+
+         /* AURORA_GPU_CACHED=0 / AURORA_GPU_UNCACHED=1 disables caching. */
+         v2.private_cached = false;
+         struct hk_buffer b_override = {0};
+         vk_object_base_init(&dev->vk, &b_override.vk.base,
+                             VK_OBJECT_TYPE_BUFFER);
+         b_override.vk.size = MIB;
+         const VkBindBufferMemoryInfo bi_override = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&b_override),
+            .memory = priv_mem,
+         };
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1,
+                                     &bi_override) == VK_SUCCESS);
+         assert(!b_override.gpu_cached);
+
+         /* drm/asahi (aurora_v2 == NULL) never marks buffers GPU-cached. */
+         dev->dev.aurora_v2 = NULL;
+         struct hk_buffer b_asahi = {0};
+         vk_object_base_init(&dev->vk, &b_asahi.vk.base, VK_OBJECT_TYPE_BUFFER);
+         b_asahi.vk.size = MIB;
+         const VkBindBufferMemoryInfo bi_asahi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&b_asahi),
+            .memory = priv_mem,
+         };
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bi_asahi) ==
+                VK_SUCCESS);
+         assert(!b_asahi.gpu_cached);
+
+         dev->dev.aurora_v2 = &v2;
+         v2.private_cached = true;
+      }
+
       void *mapped = (void *)0x1;
       VkMemoryMapInfoKHR map_info = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
@@ -1430,6 +1478,19 @@ main(void)
       assert(bo_calls == calls_before_vis + 1);
       assert((hk_device_memory_from_handle(vis_mem)->bo->flags &
               AGX_BO_GPU_CACHED) == 0);
+      {
+         struct hk_buffer b_vis = {0};
+         vk_object_base_init(&dev->vk, &b_vis.vk.base, VK_OBJECT_TYPE_BUFFER);
+         b_vis.vk.size = MIB;
+         const VkBindBufferMemoryInfo bi_vis = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&b_vis),
+            .memory = vis_mem,
+         };
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bi_vis) ==
+                VK_SUCCESS);
+         assert(!b_vis.gpu_cached);
+      }
       hk_FreeMemory(hk_device_to_handle(dev), vis_mem, &allocator);
 
       const unsigned calls_before_zero = bo_calls;
@@ -1474,6 +1535,21 @@ main(void)
                                &allocator, &exp_mem) == VK_SUCCESS);
       assert((hk_device_memory_from_handle(exp_mem)->bo->flags &
               AGX_BO_GPU_CACHED) == 0);
+      {
+         v2.gpu_cached = true;
+         struct hk_buffer b_exp = {0};
+         vk_object_base_init(&dev->vk, &b_exp.vk.base, VK_OBJECT_TYPE_BUFFER);
+         b_exp.vk.size = MIB;
+         const VkBindBufferMemoryInfo bi_exp = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = hk_buffer_to_handle(&b_exp),
+            .memory = exp_mem,
+         };
+         assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bi_exp) ==
+                VK_SUCCESS);
+         assert(!b_exp.gpu_cached);
+         v2.gpu_cached = false;
+      }
       hk_FreeMemory(hk_device_to_handle(dev), exp_mem, &allocator);
 
       const struct wsi_memory_allocate_info wsi_info = {

@@ -44,6 +44,11 @@ struct hk_buffer {
 
    /* True when bound to an fd/dma-buf imported VkDeviceMemory (alias_fd_mem). */
    bool alias_fd;
+
+   /* True when bound to a non-sparse backing BO mapped with
+    * DRM_AURORA_VM_PROT_CACHED (GPU L2 + SLC write-back) on drm/aurora. */
+   bool gpu_cached;
+
    struct hk_device_memory *alias_fd_mem;
 
    /** Reserved VA for sparse buffers, NULL otherwise. */

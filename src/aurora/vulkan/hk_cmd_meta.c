@@ -5133,20 +5133,21 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 
    /* Match CreateBufferView's ordinary RGBA32_UINT linear PBE. Let the
     * existing codec prove address, stride and dimension representability. */
-   struct AGX_PBE semantic = {
-      AGX_PBE_header,
-      .dimension = AGX_TEXTURE_DIMENSION_2D,
-      .layout = AGX_LAYOUT_LINEAR,
-      .channels = AGX_CHANNELS_R32G32B32A32,
-      .type = AGX_TEXTURE_TYPE_UINT,
-      .swizzle_r = 0, .swizzle_g = 1, .swizzle_b = 2, .swizzle_a = 3,
-      .buffer = address,
-      .width = AGX_TEXTURE_BUFFER_WIDTH,
-      .height = DIV_ROUND_UP(size / 16, AGX_TEXTURE_BUFFER_WIDTH),
-      .stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4,
-      .layers = 1,
-      .levels = 1,
-   };
+   struct AGX_PBE semantic = {AGX_PBE_header};
+   semantic.dimension = AGX_TEXTURE_DIMENSION_2D;
+   semantic.layout = AGX_LAYOUT_LINEAR;
+   semantic.channels = AGX_CHANNELS_R32G32B32A32;
+   semantic.type = AGX_TEXTURE_TYPE_UINT;
+   semantic.swizzle_r = 0;
+   semantic.swizzle_g = 1;
+   semantic.swizzle_b = 2;
+   semantic.swizzle_a = 3;
+   semantic.buffer = address;
+   semantic.width = AGX_TEXTURE_BUFFER_WIDTH;
+   semantic.height = DIV_ROUND_UP(size / 16, AGX_TEXTURE_BUFFER_WIDTH);
+   semantic.stride = AGX_TEXTURE_BUFFER_WIDTH * 16 - 4;
+   semantic.layers = 1;
+   semantic.levels = 1;
    const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
    if (!hk_pack_native_pbe(generation, pbe, &semantic))
       return false;
@@ -5174,18 +5175,30 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
  * to -0.22% at 64 MiB d=1/4/8 at ~277.7 GB/s R+W DRAM saturation with zero
  * serialization; G17P on a 20-core M4 Pro: +4.9% / +6.5% / +8.0% at
  * d=4/8/16, parity at d=1). The 5-core A18 Pro (also G17P) serializes queued
- * PBE copies (-2.27% / -7.14% at d=4/8), so the copy also needs
- * HK_PBE_QUEUED_COPY_MIN_CORES active GPU cores; every chip measured with at
- * least 8 gains. */
+ * PBE copies on uncached destinations (-2.27% / -7.14% at d=4/8 on drm/asahi),
+ * so uncached copies still require HK_PBE_QUEUED_COPY_MIN_CORES active GPU
+ * cores; every chip measured with at least 8 gains. When the destination is
+ * mapped GPU-cached (DRM_AURORA_VM_PROT_CACHED) on drm/aurora, however,
+ * compute stores trigger GPU L2 + SLC write-allocate/RFO thrashing on
+ * small-SLC single-MCC chips (+25% slower at 64 MiB on 5-core G17P), so
+ * GPU-cached destinations take the PBE write-bypass path even below
+ * HK_PBE_QUEUED_COPY_MIN_CORES. */
 #define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
 #define HK_G17P_COPY_PBE_MIN_SIZE (32u << 20)
 #define HK_PBE_QUEUED_COPY_MIN_CORES 8u
 
 static bool
-hk_pbe_queued_buffer_copy(const struct hk_device *dev)
+hk_pbe_queued_buffer_copy(const struct hk_device *dev,
+                          const struct hk_buffer *dst_buffer)
 {
-   return agx_chip_pbe_queued_buffer_copy(dev->dev.chip) &&
-          agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
+   if (!agx_chip_pbe_queued_buffer_copy(dev->dev.chip))
+      return false;
+
+   if (agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES)
+      return true;
+
+   return dev->dev.aurora_v2 != NULL && dst_buffer != NULL &&
+          dst_buffer->gpu_cached;
 }
 
 /* Large buffer-to-buffer copies whose combined source+destination working set
@@ -5342,7 +5355,7 @@ hk_xfer_copybuffer2_range(struct hk_cmd_buffer *cmd,
    }
 
    struct hk_native_pbe_descriptor pbe;
-   if (hk_pbe_queued_buffer_copy(dev) &&
+   if (hk_pbe_queued_buffer_copy(dev, dst_buffer) &&
        src && (src & 15) == 0 && size <= UINT64_MAX - src &&
        hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, dst_offset,
                                     size, HK_G17P_COPY_PBE_MIN_SIZE, &pbe) &&
@@ -5429,7 +5442,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
                                             region.dstOffset, region.size);
       struct hk_native_pbe_descriptor pbe;
-      if (hk_pbe_queued_buffer_copy(dev) && !src_buffer->va &&
+      if (hk_pbe_queued_buffer_copy(dev, dst_buffer) && !src_buffer->va &&
           !src_buffer->sparse_map && src && (src & 15) == 0 &&
           region.size <= UINT64_MAX - src &&
           hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, region.dstOffset,
