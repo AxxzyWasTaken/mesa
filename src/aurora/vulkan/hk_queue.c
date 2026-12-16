@@ -915,7 +915,7 @@ hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
 bool
 hk_attachmentless_render(const struct hk_cs *cs)
 {
-   if (cs->tib.sample_size_B != 0 || cs->cr.process_empty_tiles ||
+   if (cs->cr.process_empty_tiles ||
        cs->cr.depth.buffer || cs->cr.depth.meta ||
        cs->cr.stencil.buffer || cs->cr.stencil.meta)
       return false;
@@ -923,6 +923,9 @@ hk_attachmentless_render(const struct hk_cs *cs)
    /* The tilebuffer builder normalizes an attachmentless sample count to
     * one. Check attachment formats explicitly; nr_samples is not a tag.
     * This also excludes colour attachments spilled outside the tilebuffer.
+    * Neither is sample_size_B: a multisample layout reserves one empty
+    * sample without any colour attachment, and vkd3d-proton's multisample
+    * passes without render targets must be sized from their draws too.
     */
    for (unsigned i = 0; i < ARRAY_SIZE(cs->tib.logical_format); ++i) {
       if (cs->tib.logical_format[i] != PIPE_FORMAT_NONE)

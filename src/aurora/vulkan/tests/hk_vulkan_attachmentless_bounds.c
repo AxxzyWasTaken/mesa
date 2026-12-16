@@ -11,8 +11,12 @@
  *
  * Cases, one pass each: one vertex draw; four identical vertex draws (the
  * repeats take the AGX3 fast direct draw); one mesh draw (when the device
- * has VK_EXT_mesh_shader). Every fragment adds one to a counter, which must
- * end at 64 * 64 per draw.
+ * has VK_EXT_mesh_shader); one and four 4x multisample vertex draws, as
+ * vkd3d-proton records a D3D12 pipeline with SampleDesc.Count 4 and no
+ * render targets; a 1x then a 4x draw in one pass (when the device has
+ * variableMultisampleRate). Every fragment adds one to a counter, which must
+ * end at 64 * 64 per draw: the triangle covers every sample of the viewport
+ * and the fragment shader runs once per pixel.
  *
  * Exit status 0 pass, 1 fail (wrong count or lost device), 2 setup error.
  */
@@ -74,6 +78,7 @@ main(void)
       .pNext = &mesh_features};
    vkGetPhysicalDeviceFeatures2(pdev, &features);
    const bool mesh = mesh_features.meshShader;
+   const bool variable_rate = features.features.variableMultisampleRate;
    printf("%s: %ux%ux%u framebuffer, mesh shaders %s\n", props.deviceName,
           lim->maxFramebufferWidth, lim->maxFramebufferHeight,
           lim->maxFramebufferLayers, mesh ? "yes" : "no");
@@ -97,7 +102,8 @@ main(void)
          .queueCount = 1, .pQueuePriorities = &prio},
       .enabledExtensionCount = mesh, .ppEnabledExtensionNames = &ext,
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
-         .fragmentStoresAndAtomics = true}},
+         .fragmentStoresAndAtomics = true,
+         .variableMultisampleRate = variable_rate}},
       NULL, &dev));
    VkQueue queue;
    vkGetDeviceQueue(dev, 0, 0, &queue);
@@ -159,15 +165,23 @@ main(void)
       const char *name;
       bool mesh;
       unsigned draws;
+      VkSampleCountFlagBits samples;
+      /* Even draws use a 1x pipeline, odd draws the samples pipeline. */
+      bool mixed;
    } cases[] = {
-      {"vertex", false, 1},
-      {"vertex x4", false, 4},
-      {"mesh", true, 1},
+      {"vertex", false, 1, VK_SAMPLE_COUNT_1_BIT, false},
+      {"vertex x4", false, 4, VK_SAMPLE_COUNT_1_BIT, false},
+      {"mesh", true, 1, VK_SAMPLE_COUNT_1_BIT, false},
+      {"msaa4", false, 1, VK_SAMPLE_COUNT_4_BIT, false},
+      {"msaa4 x4", false, 4, VK_SAMPLE_COUNT_4_BIT, false},
+      {"1x+msaa4", false, 2, VK_SAMPLE_COUNT_4_BIT, true},
    };
    int result = 0;
 
    for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
-      if (cases[c].mesh && !mesh) {
+      if ((cases[c].mesh && !mesh) ||
+          !(lim->framebufferNoAttachmentsSampleCounts & cases[c].samples) ||
+          (cases[c].mixed && !variable_rate)) {
          printf("%-10s skipped\n", cases[c].name);
          continue;
       }
@@ -185,32 +199,36 @@ main(void)
       };
       const VkViewport vp = {0, 0, SIZE, SIZE, 0, 1};
       const VkRect2D sc = {{0, 0}, {SIZE, SIZE}};
-      VkPipeline pipe;
-      CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1,
-         &(VkGraphicsPipelineCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .pNext = &(VkPipelineRenderingCreateInfo){
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO},
-            .stageCount = 2, .pStages = stages,
-            .pVertexInputState = cases[c].mesh ? NULL :
-               &(VkPipelineVertexInputStateCreateInfo){
-                  .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
-            .pInputAssemblyState = cases[c].mesh ? NULL :
-               &(VkPipelineInputAssemblyStateCreateInfo){
-                  .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
-            .pViewportState = &(VkPipelineViewportStateCreateInfo){
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-               .viewportCount = 1, .pViewports = &vp,
-               .scissorCount = 1, .pScissors = &sc},
-            .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-               .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1},
-            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
-               .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT},
-            .layout = layout},
-         NULL, &pipe));
+      VkPipeline pipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+      for (unsigned p = 0; p < (cases[c].mixed ? 2 : 1); ++p) {
+         CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &(VkPipelineRenderingCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO},
+               .stageCount = 2, .pStages = stages,
+               .pVertexInputState = cases[c].mesh ? NULL :
+                  &(VkPipelineVertexInputStateCreateInfo){
+                     .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
+               .pInputAssemblyState = cases[c].mesh ? NULL :
+                  &(VkPipelineInputAssemblyStateCreateInfo){
+                     .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                     .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
+               .pViewportState = &(VkPipelineViewportStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                  .viewportCount = 1, .pViewports = &vp,
+                  .scissorCount = 1, .pScissors = &sc},
+               .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                  .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1},
+               .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                  .rasterizationSamples = cases[c].mixed && p == 0
+                                             ? VK_SAMPLE_COUNT_1_BIT
+                                             : cases[c].samples},
+               .layout = layout},
+            NULL, &pipes[p]));
+      }
 
       *counter = 0;
       CHECK(vkResetCommandBuffer(cmd, 0));
@@ -221,9 +239,11 @@ main(void)
          .renderArea = {{0, 0},
                         {lim->maxFramebufferWidth, lim->maxFramebufferHeight}},
          .layerCount = lim->maxFramebufferLayers});
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
       vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, &addr);
       for (unsigned i = 0; i < cases[c].draws; ++i) {
+         if (i == 0 || cases[c].mixed)
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              pipes[cases[c].mixed ? i % 2 : 0]);
          if (cases[c].mesh)
             draw_mesh(cmd, 1, 1, 1);
          else
@@ -241,7 +261,9 @@ main(void)
       printf("%-10s %u of %u fragments: %s\n", cases[c].name, *counter, expect,
              ok ? "PASS" : "FAIL");
       result |= !ok;
-      vkDestroyPipeline(dev, pipe, NULL);
+      vkDestroyPipeline(dev, pipes[0], NULL);
+      if (pipes[1] != VK_NULL_HANDLE)
+         vkDestroyPipeline(dev, pipes[1], NULL);
       vkDestroyShaderModule(dev, stages[0].module, NULL);
    }
 
