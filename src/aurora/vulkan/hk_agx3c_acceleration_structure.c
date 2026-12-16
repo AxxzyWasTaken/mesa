@@ -382,7 +382,8 @@ hk_m5_upload_as_table_count(struct hk_cmd_buffer *cmd, unsigned *table_count)
 static_assert(sizeof(struct hk_bvh_triangle_node) == 48, "node format");
 static_assert(sizeof(struct hk_bvh_aabb_node) == 32, "node format");
 static_assert(sizeof(struct hk_bvh_instance_node) == 120, "node format");
-static_assert(sizeof(struct hk_bvh_box_node) == 56, "node format");
+static_assert(sizeof(struct hk_bvh_header) == 64, "header format");
+static_assert(sizeof(struct hk_bvh_box_node) == 64, "node format");
 static_assert(sizeof(struct hk_agx3_leaf_job) == 64, "native node job ABI");
 /* The M5 node encoder uses counts to bound its last workgroup. */
 static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");

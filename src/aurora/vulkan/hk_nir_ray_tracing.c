@@ -89,33 +89,33 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
    nir_def *inf = nir_imm_float(b, INFINITY);
    nir_def *invalid = nir_imm_int(b, HK_BVH_INVALID_NODE);
 
-   /* Load and test child 0 first so its 6 bound scalars are released before
-    * loading child 1's bounds and the child indices. */
-   nir_def *b0_lo = nir_load_global(b, 4, 32, node_addr, .align_mul = 4);
-   nir_def *b0_hi =
-      nir_load_global(b, 2, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4);
-   nir_def *b0_min = nir_channels(b, b0_lo, 0x7);
+   /* Every internal box node is 64-byte aligned (one cache line). Load the
+    * first two 16-byte chunks and test child 0 before fetching the remaining
+    * chunks so child 0's bound registers are released early. */
+   nir_def *w0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 16);
+   nir_def *w1 =
+      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 16);
+   nir_def *b0_min = nir_channels(b, w0, 0x7);
    nir_def *b0_max =
-      nir_vec3(b, nir_channel(b, b0_lo, 3), nir_channel(b, b0_hi, 0),
-               nir_channel(b, b0_hi, 1));
+      nir_vec3(b, nir_channel(b, w0, 3), nir_channel(b, w1, 0),
+               nir_channel(b, w1, 1));
 
    nir_def *hits[2];
    nir_def *distances[2];
+   nir_def *children = NULL;
    for (int i = 0; i < 2; i++) {
       nir_def *nmin, *nmax;
       if (i == 0) {
          nmin = b0_min;
          nmax = b0_max;
       } else {
-         nir_def *b1_lo = nir_load_global(
-            b, 4, 32, nir_iadd_imm(b, node_addr, 24), .align_mul = 4);
-         nir_def *b1_hi = nir_load_global(
-            b, 4, 32, nir_iadd_imm(b, node_addr, 40), .align_mul = 4);
-         nmin = nir_channels(b, b1_lo, 0x7);
-         nmax = nir_vec3(b, nir_channel(b, b1_lo, 3), nir_channel(b, b1_hi, 0),
-                         nir_channel(b, b1_hi, 1));
-         /* Reuse the children already loaded in b1_hi.{z,w} below. */
-         b0_lo = b1_hi;
+         nir_def *w2 = nir_load_global(
+            b, 4, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 16);
+         children = nir_load_global(
+            b, 2, 32, nir_iadd_imm(b, node_addr, 48), .align_mul = 16);
+         nmin = nir_vec3(b, nir_channel(b, w1, 2), nir_channel(b, w1, 3),
+                         nir_channel(b, w2, 0));
+         nmax = nir_channels(b, w2, 0xe);
       }
 
       /* If x of the aabb min is NaN, then this is an inactive aabb.
@@ -132,9 +132,10 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
 
       nir_def *tmin =
          nir_fmax(b,
-                  nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
-                           nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
-                  nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+                  nir_fmax(b, zero,
+                           nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0))),
+                  nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1)),
+                           nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2))));
 
       nir_def *tmax =
          nir_fmin(b,
@@ -142,15 +143,17 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
                            nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
                   nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
 
+      /* Use ray_tmax >= tmin so rays starting inside an AABB (clamped
+       * tmin == 0) still visit the box when ray_tmax == 0 while still
+       * rejecting NaN ray_tmax. */
       hits[i] =
          nir_iand(b, min_x_is_not_nan,
-                  nir_iand(b, nir_fge(b, tmax, nir_fmax(b, zero, tmin)),
-                           nir_flt(b, tmin, ray_tmax)));
+                  nir_iand(b, nir_fge(b, tmax, tmin), nir_fge(b, ray_tmax, tmin)));
       distances[i] = nir_bcsel(b, hits[i], tmin, inf);
    }
 
-   nir_def *child0 = nir_bcsel(b, hits[0], nir_channel(b, b0_lo, 2), invalid);
-   nir_def *child1 = nir_bcsel(b, hits[1], nir_channel(b, b0_lo, 3), invalid);
+   nir_def *child0 = nir_bcsel(b, hits[0], nir_channel(b, children, 0), invalid);
+   nir_def *child1 = nir_bcsel(b, hits[1], nir_channel(b, children, 1), invalid);
    nir_def *swap = nir_flt(b, distances[1], distances[0]);
    return nir_vec2(b, nir_bcsel(b, swap, child1, child0),
                    nir_bcsel(b, swap, child0, child1));
@@ -282,92 +285,99 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
 
    nir_def *cond = nir_inot(b, nir_iand(b, cond_back, cond_front));
 
-   /* When an edge is hit, we have to ensure that it is not hit twice in case it is shared.
-    *
-    * Vulkan 1.4.322, Section 40.1.1 Watertightness:
-    *
-    *    Any set of two triangles with two shared vertices that were specified in the same
-    *    winding order in each triangle have a shared edge defined by those vertices.
-    *
-    * This means we can decide which triangle should intersect by comparing the shared edge
-    * to two arbitrary directions because the shared edges are antiparallel. The triangle
-    * vertices are transformed so the ray direction is (0 0 1). Therefore it makes sense to
-    * choose (1 0 0) and (0 1 0) as reference directions.
-    *
-    * Hitting edges is extremely rare so an if should be worth.
-    */
-   nir_def *is_edge_a = nir_feq_imm(b, u, 0.0f);
-   nir_def *is_edge_b = nir_feq_imm(b, v, 0.0f);
-   nir_def *is_edge_c = nir_feq_imm(b, w, 0.0f);
-   nir_def *cond_edge = nir_ior(b, is_edge_a, nir_ior(b, is_edge_b, is_edge_c));
-   nir_def *intersect_edge = cond;
-   nir_push_if(b, cond_edge);
-   {
-      nir_def *intersect_edge_a = nir_iand(b, is_edge_a, hk_build_intersect_edge(b, bx, by, cx, cy));
-      nir_def *intersect_edge_b = nir_iand(b, is_edge_b, hk_build_intersect_edge(b, cx, cy, ax, ay));
-      nir_def *intersect_edge_c = nir_iand(b, is_edge_c, hk_build_intersect_edge(b, ax, ay, bx, by));
-      intersect_edge = nir_iand(b, intersect_edge, nir_ior(b, nir_ior(b, intersect_edge_a, intersect_edge_b), intersect_edge_c));
-
-      /* For vertices, special handling is needed to avoid double hits. The spec defines
-       * shared vertices as follows (Vulkan 1.4.322, Section 40.1.1 Watertightness):
-       *
-       *    Any set of two or more triangles where all triangles have one vertex with an
-       *    identical position value, that vertex is a shared vertex.
-       *
-       * Since the no double hit/miss requirement of a shared vertex is only formulated for
-       * closed fans
-       *
-       *    Implementations should not double-hit or miss when a ray intersects a shared edge,
-       *    or a shared vertex of a closed fan.
-       *
-       * it is possible to choose an arbitrary direction n that defines which triangle in the
-       * closed fan should intersect the shared vertex with the ray.
-       *
-       *    All edges that include the above vertex are shared edges.
-       *
-       * Implies that all triangles have the same winding order. It is therefore sufficiant
-       * to choose the triangle where the other vertices are on both sides of a plane
-       * perpendicular to n (relying on winding order to get one instead of two triangles
-       * that meet said condition).
-       */
-      nir_def *is_vertex_a = nir_iand(b, is_edge_b, is_edge_c);
-      nir_def *is_vertex_b = nir_iand(b, is_edge_a, is_edge_c);
-      nir_def *is_vertex_c = nir_iand(b, is_edge_a, is_edge_b);
-      nir_def *intersect_vertex_a = nir_iand(b, is_vertex_a, hk_build_intersect_vertex(b, ax, bx, cx));
-      nir_def *intersect_vertex_b = nir_iand(b, is_vertex_b, hk_build_intersect_vertex(b, bx, cx, ax));
-      nir_def *intersect_vertex_c = nir_iand(b, is_vertex_c, hk_build_intersect_vertex(b, cx, ax, bx));
-      nir_def *is_vertex = nir_ior(b, nir_ior(b, is_vertex_a, is_vertex_b), is_vertex_c);
-      nir_def *intersect_vertex = nir_ior(b, nir_ior(b, intersect_vertex_a, intersect_vertex_b), intersect_vertex_c);
-      intersect_vertex = nir_ior(b, nir_inot(b, is_vertex), intersect_vertex);
-      intersect_edge = nir_iand(b, intersect_edge, intersect_vertex);
-   }
-   nir_pop_if(b, NULL);
-   cond = nir_if_phi(b, intersect_edge, cond);
-
    nir_push_if(b, cond);
    {
-      nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
-
-      nir_def *az = nir_fmul(b, sz, v_az);
-      nir_def *bz = nir_fmul(b, sz, v_bz);
-      nir_def *cz = nir_fmul(b, sz, v_cz);
-
-      nir_def *t =
-         nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
-
-      nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
-
-      nir_def *det_cond_front = nir_inot(b, nir_flt_imm(b, t_signed, 0.0f));
-
-      nir_push_if(b, det_cond_front);
+      /* When an edge is hit, we have to ensure that it is not hit twice in case it is shared.
+       *
+       * Vulkan 1.4.322, Section 40.1.1 Watertightness:
+       *
+       *    Any set of two triangles with two shared vertices that were specified in the same
+       *    winding order in each triangle have a shared edge defined by those vertices.
+       *
+       * This means we can decide which triangle should intersect by comparing the shared edge
+       * to two arbitrary directions because the shared edges are antiparallel. The triangle
+       * vertices are transformed so the ray direction is (0 0 1). Therefore it makes sense to
+       * choose (1 0 0) and (0 1 0) as reference directions.
+       *
+       * Check edges only after the triangle passes the edge-sign test so misses
+       * skip the zero comparisons and branch entirely.
+       */
+      nir_def *is_edge_a = nir_feq_imm(b, u, 0.0f);
+      nir_def *is_edge_b = nir_feq_imm(b, v, 0.0f);
+      nir_def *is_edge_c = nir_feq_imm(b, w, 0.0f);
+      nir_def *cond_edge = nir_ior(b, is_edge_a, nir_ior(b, is_edge_b, is_edge_c));
+      nir_def *edge_default = nir_imm_true(b);
+      nir_def *edge_hit = NULL;
+      nir_push_if(b, cond_edge);
       {
-         nir_def *inv_det = nir_fdiv(b, nir_imm_float(b, 1.0f), det);
-         t = nir_fmul(b, t, inv_det);
-         v = nir_fmul(b, v, inv_det);
-         w = nir_fmul(b, w, inv_det);
+         nir_def *intersect_edge_a = nir_iand(b, is_edge_a, hk_build_intersect_edge(b, bx, by, cx, cy));
+         nir_def *intersect_edge_b = nir_iand(b, is_edge_b, hk_build_intersect_edge(b, cx, cy, ax, ay));
+         nir_def *intersect_edge_c = nir_iand(b, is_edge_c, hk_build_intersect_edge(b, ax, ay, bx, by));
+         nir_def *intersect_edge =
+            nir_ior(b, nir_ior(b, intersect_edge_a, intersect_edge_b), intersect_edge_c);
 
-         nir_def *indices[4] = {t, det, v, w};
-         nir_store_var(b, result, nir_vec(b, indices, 4), 0xf);
+         /* For vertices, special handling is needed to avoid double hits. The spec defines
+          * shared vertices as follows (Vulkan 1.4.322, Section 40.1.1 Watertightness):
+          *
+          *    Any set of two or more triangles where all triangles have one vertex with an
+          *    identical position value, that vertex is a shared vertex.
+          *
+          * Since the no double hit/miss requirement of a shared vertex is only formulated for
+          * closed fans
+          *
+          *    Implementations should not double-hit or miss when a ray intersects a shared edge,
+          *    or a shared vertex of a closed fan.
+          *
+          * it is possible to choose an arbitrary direction n that defines which triangle in the
+          * closed fan should intersect the shared vertex with the ray.
+          *
+          *    All edges that include the above vertex are shared edges.
+          *
+          * Implies that all triangles have the same winding order. It is therefore sufficiant
+          * to choose the triangle where the other vertices are on both sides of a plane
+          * perpendicular to n (relying on winding order to get one instead of two triangles
+          * that meet said condition).
+          */
+         nir_def *is_vertex_a = nir_iand(b, is_edge_b, is_edge_c);
+         nir_def *is_vertex_b = nir_iand(b, is_edge_a, is_edge_c);
+         nir_def *is_vertex_c = nir_iand(b, is_edge_a, is_edge_b);
+         nir_def *intersect_vertex_a = nir_iand(b, is_vertex_a, hk_build_intersect_vertex(b, ax, bx, cx));
+         nir_def *intersect_vertex_b = nir_iand(b, is_vertex_b, hk_build_intersect_vertex(b, bx, cx, ax));
+         nir_def *intersect_vertex_c = nir_iand(b, is_vertex_c, hk_build_intersect_vertex(b, cx, ax, bx));
+         nir_def *is_vertex = nir_ior(b, nir_ior(b, is_vertex_a, is_vertex_b), is_vertex_c);
+         nir_def *intersect_vertex = nir_ior(b, nir_ior(b, intersect_vertex_a, intersect_vertex_b), intersect_vertex_c);
+         intersect_vertex = nir_ior(b, nir_inot(b, is_vertex), intersect_vertex);
+         edge_hit = nir_iand(b, intersect_edge, intersect_vertex);
+      }
+      nir_pop_if(b, NULL);
+      nir_def *edge_ok = nir_if_phi(b, edge_hit, edge_default);
+
+      nir_push_if(b, edge_ok);
+      {
+         nir_def *det = nir_fadd(b, u, nir_fadd(b, v, w));
+
+         nir_def *az = nir_fmul(b, sz, v_az);
+         nir_def *bz = nir_fmul(b, sz, v_bz);
+         nir_def *cz = nir_fmul(b, sz, v_cz);
+
+         nir_def *t =
+            nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, v, bz)), nir_fmul(b, w, cz));
+
+         nir_def *t_signed = nir_fmul(b, nir_fsign(b, det), t);
+
+         nir_def *det_cond_front = nir_inot(b, nir_flt_imm(b, t_signed, 0.0f));
+
+         nir_push_if(b, det_cond_front);
+         {
+            nir_def *inv_det = nir_fdiv(b, nir_imm_float(b, 1.0f), det);
+            t = nir_fmul(b, t, inv_det);
+            v = nir_fmul(b, v, inv_det);
+            w = nir_fmul(b, w, inv_det);
+
+            nir_def *indices[4] = {t, det, v, w};
+            nir_store_var(b, result, nir_vec(b, indices, 4), 0xf);
+         }
+         nir_pop_if(b, NULL);
       }
       nir_pop_if(b, NULL);
    }
@@ -546,6 +556,8 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
    };
 
+   nir_def *root_inv_dir = hk_safe_inv_dir(b, args->dir);
+
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
@@ -566,7 +578,7 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
             nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
             nir_store_deref(b, args->vars.origin, args->origin, 7);
             nir_store_deref(b, args->vars.dir, args->dir, 7);
-            nir_store_deref(b, args->vars.inv_dir, hk_safe_inv_dir(b, args->dir), 7);
+            nir_store_deref(b, args->vars.inv_dir, root_inv_dir, 7);
          }
          nir_pop_if(b, NULL);
 

@@ -86,19 +86,21 @@ struct hk_bvh_instance_node {
    mat3x4 otw_matrix;
 };
 
-/* 56 bytes */
+/* 64 bytes (one cache line; keeps every internal node 64-byte aligned). */
 struct hk_bvh_box_node {
    vk_aabb bounds[2];
    uint32_t children[2];
+   uint32_t padding[2];
 };
 
 /*
- * The traversal prefetches a whole node unconditionally before it knows the
- * node type, so the allocation is padded to a multiple of this and every node
- * type must be no larger than a box node.
+ * Every node type is padded/sized to fit cleanly within a 64-byte cache line
+ * (aside from 120-byte instance nodes) and allocations align to this granule.
  */
-#define HK_BVH_NODE_PREFETCH_SIZE 56
+#define HK_BVH_NODE_PREFETCH_SIZE 64
 
+/* 64 bytes so HK_BVH_ROOT_NODE_OFFSET and all following box nodes are 64-byte
+ * aligned relative to the 256-byte-aligned AS buffer base. */
 struct hk_bvh_header {
    vk_aabb bounds;
 
@@ -110,6 +112,7 @@ struct hk_bvh_header {
     * built without ALLOW_UPDATE_BIT_KHR. */
    uint32_t parent_table_offset;
    uint32_t internal_node_count;
+   uint32_t padding[4];
 };
 
 /* The root node is the first node after the header. */
