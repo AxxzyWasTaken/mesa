@@ -110,3 +110,27 @@ TEST_F(CompactConstants, Agx3WordAddCompactsConstant)
       }
    }
 }
+
+TEST_F(CompactConstants, Agx3ModifiedSrsqrtKeepsWordConstant)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned mod = 0; mod <= 3; ++mod) {
+         agx_builder *b = agx_test_builder(mem_ctx);
+         agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+         key->dev.encoding = enc;
+         b->shader->key = key;
+
+         agx_index c = agx_mov_imm(b, 32, fui(5.15625f));
+         c.abs = (mod & 1) != 0;
+         c.neg = (mod & 2) != 0;
+         agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *step = agx_srsqrt_to(b, out, c);
+         agx_unit_test(b, out);
+
+         agx_opt_compact_constants(b->shader);
+         EXPECT_EQ(step->src[0].size, mod ? AGX_SIZE_32 : AGX_SIZE_16)
+            << enc << " mod=" << mod;
+      }
+   }
+}

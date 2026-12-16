@@ -12901,3 +12901,224 @@ TEST(NativeForms, Agx3bFcmpselAndFcmpIsaEncodingParity)
          << "G17G failed shape " << k;
    }
 }
+
+TEST(NativeForms, Agx3SrsqrtLegalizationAndG17GComputeCompile)
+{
+   enum srsqrt_case {
+      SRSQRT_HALF_ABS,
+      SRSQRT_HALF_NEG,
+      SRSQRT_HALF_NEGABS,
+      SRSQRT_IMM_PLAIN,
+      SRSQRT_IMM_ABS,
+      SRSQRT_IMM_NEG,
+      SRSQRT_SAT_F32,
+      SRSQRT_NARROW_F32,
+      SRSQRT_NARROW_F16,
+      SRSQRT_SAT_NARROW_HALF_ABS,
+      SRSQRT_CASE_COUNT,
+   };
+
+   static const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+   } targets[] = {
+      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+   };
+
+   for (const auto &target : targets) {
+      for (unsigned k = 0; k < SRSQRT_CASE_COUNT; ++k) {
+         SCOPED_TRACE(agx_chip_name(target.chip));
+         SCOPED_TRACE(k);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = target.enc;
+         key.dev.chip = target.chip;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+         agx_index s;
+         bool dest16 = false;
+         bool sat = false;
+         switch ((enum srsqrt_case)k) {
+         case SRSQRT_HALF_ABS:
+            s = agx_abs(agx_preload(b, agx_register(2, AGX_SIZE_16)));
+            break;
+         case SRSQRT_HALF_NEG:
+            s = agx_neg(agx_preload(b, agx_register(2, AGX_SIZE_16)));
+            break;
+         case SRSQRT_HALF_NEGABS:
+            s = agx_neg(agx_abs(agx_preload(b, agx_register(2, AGX_SIZE_16))));
+            break;
+         case SRSQRT_IMM_PLAIN:
+            s = agx_immediate_f(2.0f);
+            break;
+         case SRSQRT_IMM_ABS:
+            s = agx_abs(agx_immediate_f(-2.0f));
+            break;
+         case SRSQRT_IMM_NEG:
+            s = agx_neg(agx_immediate_f(2.0f));
+            break;
+         case SRSQRT_SAT_F32:
+            s = agx_preload(b, agx_register(2, AGX_SIZE_32));
+            sat = true;
+            break;
+         case SRSQRT_NARROW_F32:
+            s = agx_preload(b, agx_register(2, AGX_SIZE_32));
+            dest16 = true;
+            break;
+         case SRSQRT_NARROW_F16:
+            s = agx_preload(b, agx_register(2, AGX_SIZE_16));
+            dest16 = true;
+            break;
+         case SRSQRT_SAT_NARROW_HALF_ABS:
+            s = agx_abs(agx_preload(b, agx_register(2, AGX_SIZE_16)));
+            dest16 = true;
+            sat = true;
+            break;
+         default:
+            UNREACHABLE("invalid srsqrt_case");
+         }
+
+         agx_index out =
+            agx_temp(b->shader, dest16 ? AGX_SIZE_16 : AGX_SIZE_32);
+         agx_instr *step = agx_srsqrt_to(b, out, s);
+         step->saturate = sat;
+         agx_unit_test(b, out);
+         agx_stop(b);
+
+         agx_materialize_agx3_alu_constants(b->shader);
+         agx_lower_agx3c_unsupported_operands(b->shader);
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+
+         agx_foreach_instr_global_safe(b->shader, I) {
+            if (I->op == AGX_OPCODE_UNIT_TEST)
+               agx_remove_instruction(I);
+         }
+
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         EXPECT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << "agx3_pack_binary refused: " << agx3_last_pack_refusal();
+         EXPECT_GT(bin.size, 4u);
+         util_dynarray_fini(&bin);
+         ralloc_free(mem);
+      }
+   }
+
+   /* End-to-end G17G compute shaders covering the live DX12/vkd3d patterns:
+    * modified fp16 sqrt, widened fp16 sqrt with abs/neg, and exact constant
+    * sqrt (both minifloat and exact-fp16 constants). */
+   for (unsigned mode = 0; mode < 8; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g17g_srsqrt_compute");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *h = _nir_build_load_agx(
+         &b, 1, 16, base, tid,
+         {.access = ACCESS_CAN_REORDER, .base = 1,
+          .format = PIPE_FORMAT_R16_UINT});
+      nir_def *res = NULL;
+      switch (mode) {
+      case 0: /* f16 sqrt(abs(h)) */
+         res = nir_f2f32(&b, nir_fsqrt(&b, nir_fabs(&b, h)));
+         break;
+      case 1: /* f16 sqrt(-h) */
+         res = nir_f2f32(&b, nir_fsqrt(&b, nir_fneg(&b, h)));
+         break;
+      case 2: /* f16 sqrt(-abs(h)) */
+         res = nir_f2f32(&b, nir_fsqrt(&b, nir_fneg(&b, nir_fabs(&b, h))));
+         break;
+      case 3: /* f32 sqrt(abs(f2f32(h))) */
+         res = nir_fsqrt(&b, nir_fabs(&b, nir_f2f32(&b, h)));
+         break;
+      case 4: /* f32 sqrt(f2f32(abs(h))) */
+         res = nir_fsqrt(&b, nir_f2f32(&b, nir_fabs(&b, h)));
+         break;
+      case 5: /* f32 sqrt(-f2f32(h)) */
+         res = nir_fsqrt(&b, nir_fneg(&b, nir_f2f32(&b, h)));
+         break;
+      case 6: { /* exact f32 sqrt(2.0f) (minifloat constant) */
+         b.fp_math_ctrl = nir_fp_exact;
+         res = nir_fsqrt(&b, nir_imm_float(&b, 2.0f));
+         b.fp_math_ctrl = nir_fp_fast_math;
+         break;
+      }
+      case 7: { /* exact f32 sqrt(abs(3.5f)) (exact-fp16 constant) */
+         b.fp_math_ctrl = nir_fp_exact;
+         res = nir_fsqrt(&b, nir_fabs(&b, nir_imm_float(&b, -3.5f)));
+         b.fp_math_ctrl = nir_fp_fast_math;
+         break;
+      }
+      }
+      _nir_build_store_agx(&b, res, base, tid,
+                           {.base = 2, .format = PIPE_FORMAT_R32_UINT});
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17G;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << "G17G compute shader refused mode " << mode << ": "
+         << agx3_last_pack_refusal();
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Verify G17G SRSQRT packs across the full AGX3C register file (low and
+    * high banks >= 192), all lifetime hints, and f32 source modifiers. */
+   const uint16_t regs[] = {0, 2, 126, 128, 190, 192, 250};
+   for (uint16_t dest_r : regs) {
+      for (uint16_t src_r : {0u, 1u, 127u, 128u, 191u, 192u, 250u, 251u}) {
+         for (bool half : {false, true}) {
+            if (!half && (src_r & 1))
+               continue;
+            for (unsigned mod = 0; mod < (half ? 1u : 4u); ++mod) {
+               for (unsigned hint = 0; hint < 3u; ++hint) {
+                  void *mem = ralloc_context(NULL);
+                  agx_builder *b = agx_test_builder(mem);
+                  agx_shader_key key = {};
+                  key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+                  key.dev.chip = AGX_CHIP_G17G;
+                  b->shader->key = &key;
+                  b->shader->stage = MESA_SHADER_COMPUTE;
+                  b->shader->max_reg = 251;
+
+                  agx_index dst = agx_register(dest_r, AGX_SIZE_32);
+                  dst.cache = (hint == 1);
+                  agx_index src = agx_register(
+                     src_r, half ? AGX_SIZE_16 : AGX_SIZE_32);
+                  src.abs = (mod & 1) != 0;
+                  src.neg = (mod & 2) != 0;
+                  src.cache = (hint == 1);
+                  src.discard = (hint == 2);
+                  agx_srsqrt_to(b, dst, src);
+                  agx_stop(b);
+
+                  struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+                  EXPECT_TRUE(agx3_pack_binary(b->shader, &bin))
+                     << "G17G srsqrt refused dest=" << dest_r
+                     << " src=" << src_r << " half=" << half
+                     << " mod=" << mod << " hint=" << hint << ": "
+                     << agx3_last_pack_refusal();
+                  util_dynarray_fini(&bin);
+                  ralloc_free(mem);
+               }
+            }
+         }
+      }
+   }
+}
