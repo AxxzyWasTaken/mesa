@@ -703,7 +703,7 @@ int main(int argc, char **argv)
       assert(!hk_split_workgroup_size_ex(wg32x3, g2d_odd, 80, out) &&
              out[0] == 32 && out[1] == 3 && out[2] == 1);
 
-      /* All AGX3 path chips enable workgroup coalescing; AGX2 and unadmitted
+      /* AGX2 and all AGX3 path chips enable workgroup coalescing; unadmitted
        * chips stay off. */
       for (int chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          const enum agx_chip c = (enum agx_chip)chip;
@@ -712,7 +712,8 @@ int main(int argc, char **argv)
                                       c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
                                       c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
          assert(agx_chip_is_agx3_single_die(c) == expected_single);
-         assert(hk_chip_coalesces_workgroups(c) == agx_chip_agx3_path(c));
+         assert(hk_chip_coalesces_workgroups(c) ==
+                (agx_chip_agx3_path(c) || agx_chip_is_agx2(c)));
       }
    }
 

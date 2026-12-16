@@ -8702,7 +8702,8 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
    /* Check the chip default / option and cheap in-memory queue/kick guards
     * before querying the syncobj for sibling activity so multi-queue or
     * disabled callers never pay a drmSyncobjQuery ioctl. */
-   const bool default_on = agx_chip_agx3_path(dev->dev.chip);
+   const bool default_on =
+      agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip);
    if (!hk_pack_atomics_choice(default_on, opt, 1))
       return false;
    if (queue->kick.watched &&
