@@ -1390,6 +1390,7 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    orig_unsplit->b.info.launch_size[0] = 0;
    orig_unsplit->b.info.launch_size[1] = 0;
    orig_unsplit->b.info.launch_size[2] = 0;
+   orig_unsplit->info.agx3_root_reads &= ~HK_ROOT_PROVEN_WG_COALESCE_SAFE;
 
    f->cmd.state.cs.shader = cs_unsplit;
    hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
