@@ -180,6 +180,22 @@ main(void)
       fprintf(stderr, "G17P framebuffer epilog policy is incomplete\n");
       return 1;
    }
+   const enum agx_chip m5_chips[] = {
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
+      struct agx_fs_epilog_key m5_policy = {0};
+      agx_fs_epilog_apply_device_policy(m5_chips[i], &m5_policy);
+      if (!m5_policy.preserve_zero_mask || !m5_policy.m5_coverage ||
+          !m5_policy.g17p_tile_formats) {
+         fprintf(stderr, "%s framebuffer epilog policy is incomplete\n",
+                 agx_chip_name(m5_chips[i]));
+         return 1;
+      }
+   }
    agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, NULL);
 
    struct agx_fs_epilog_key key = {
