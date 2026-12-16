@@ -26359,6 +26359,16 @@ agx3c_vertex_remat_better(const struct agx_shader_info *base,
  * the first program instead; a refused first compile still retries. */
 #define AGX_MAX_TRIAL_INSTRS 65536
 
+/* A fragment shader that compiles without spilling can only gain registers
+ * from the retries in agx_compile_function(): each one aims for a higher
+ * occupancy tier or a smaller register count. Past this size they cost far
+ * more than they find. A 32,019-instruction RealityKit effect shader ran 23
+ * full compiles of them for each pass form and kept none, while the largest
+ * non-spilling fragment shader a retry still improved in the app shaders we
+ * measured had 13,862 instructions. Spilling shaders keep their retries up to
+ * AGX_MAX_TRIAL_INSTRS. */
+#define AGX_MAX_CLEAN_FS_TRIAL_INSTRS 24576
+
 static bool
 agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      struct agx_shader_key *key, struct util_dynarray *binary,
@@ -26489,6 +26499,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    if (compiled)
       ever_sampled_cap_dense |= out->sampled_cap_dense;
+
+   if (compiled && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       out->stats.instrs > AGX_MAX_CLEAN_FS_TRIAL_INSTRS &&
+       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0)
+      return true;
 
    const unsigned max_threads_hoist =
       agx_occupancy_for_register_count(0).max_threads;
