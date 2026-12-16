@@ -1362,7 +1362,7 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
     * before cmd_bind_shaders(): a driver may forget the last pipeline while
     * it binds this one's stages, which says nothing about the dynamic state
     * that pipeline left behind. */
-   struct vk_pipeline *const prev_pipeline =
+   const struct vk_pipeline *const prev_pipeline =
       cmd_buffer->last_graphics_pipeline;
    if (pipeline != NULL) {
       assert(pipeline->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS);
