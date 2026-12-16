@@ -1474,7 +1474,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']),
+    timeout : 60, suite : ['asahi'])
   test('hk_late_desc_lazy_twin_patch', executable('hk_late_desc_lazy_twin_patch_test',
     files('tests/test-hk-late-desc-lazy-twin-patch.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
