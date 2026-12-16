@@ -299,14 +299,16 @@ enum agx_chip_quirk {
    AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY = 1 << 29,
 };
 
-#define AGX_QUIRKS_AGX2 (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK)
+#define AGX_QUIRKS_AGX2                                                        \
+   (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_AGX2_BARYCENTRICS)
 
 /* What the five native AGX3 chips share. */
 #define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
 
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
-   (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS)
+   (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
+    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
@@ -374,29 +376,28 @@ enum agx_chip_quirk {
  */
 #define AGX_CHIPS(X, ...)                                                      \
    X(G13G, AGX2, AGX2, AGX2, 7, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                  \
    X(G13X, AGX2, AGX2, AGX2, 7, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2 | AGX_QUIRK_NO_SUBMIT_BATCH | AGX_QUIRK_QUALIFIED_AGX2 |  \
-        AGX_QUIRK_AGX2_BARYCENTRICS, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2 | AGX_QUIRK_NO_SUBMIT_BATCH | AGX_QUIRK_QUALIFIED_AGX2,   \
+     __VA_ARGS__)                                                              \
    X(G14G, AGX2, AGX2, AGX2, 8, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2 | AGX_QUIRK_AGX2_BARYCENTRICS, \
-     __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                  \
    X(G14X, AGX2, AGX2, AGX2, 8, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2, __VA_ARGS__)                                             \
    X(G15P, AGX2, AGX2, UNKNOWN, UNKNOWN, UNKNOWN, NONE, UNKNOWN, NONE, 0,      \
-     AGX_QUIRK_NO_COOP_MATRIX, __VA_ARGS__)                                                              \
+     AGX_QUIRK_NO_COOP_MATRIX, __VA_ARGS__)                                    \
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS, __VA_ARGS__)     \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS |                 \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK, __VA_ARGS__)                 \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |             \
-        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_RELOAD_2X_CLEAN,  \
-     __VA_ARGS__)                                   \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK,     \
+     __VA_ARGS__)                                                              \
    X(G15C, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS,         \
-     __VA_ARGS__)                                                              \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS |        \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK, __VA_ARGS__)                 \
    X(G15D, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NONE,                     \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16P, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
@@ -404,8 +405,7 @@ enum agx_chip_quirk {
    X(G16G, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, CLASSIC, NATIVE_AGX3,    \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE |                   \
-        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_VA_TAGGED_CACHES |         \
-        AGX_QUIRK_RELOAD_2X_CLEAN, __VA_ARGS__)       \
+        AGX_QUIRK_VA_TAGGED_CACHES, __VA_ARGS__)                               \
    X(G16S, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16C, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
@@ -1808,7 +1808,7 @@ agx_chip_uncovered_tile_ms_defect(enum agx_chip chip)
 
 /*
  * Whether that defect also reaches a reloaded attachment, which must then
- * spill. On M3 Pro (G15S), M4 (G16G), M4 Pro and M4 Max (chip ids 0x6040,
+ * spill. On M3 (G15G/G15S/G15C), M4 (G16G), M4 Pro and M4 Max (chip ids 0x6040,
  * 0x6041) a 2x reload keeps the whole sample: kept in the tilebuffer, 149 runs
  * of 12- and 16-byte samples passed (64x64 to 3456x2234, 1 to 16 layers,
  * partly drawn tiles, every empty tile processed), where the same runs at 4x
@@ -2252,7 +2252,7 @@ agx_chip_clipped_barycentrics(enum agx_chip chip)
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
  * interpolation and explicit per-vertex flat bindings) is enabled across all
- * AGX3 path chips and hardware-qualified G13X/G14G. */
+ * AGX3 path chips and all admitted AGX2 chips (G13G/G13X/G14G/G14X). */
 static inline bool
 agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 {
