@@ -2091,14 +2091,28 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    free(instance);
 }
 
-int
-main(void)
+static void
+check_g17s_residency(void)
 {
-   glsl_type_singleton_init_or_ref();
    check_chip(AGX_CHIP_G17S);
+}
+
+static void
+check_g17g_residency(void)
+{
    check_chip(AGX_CHIP_G17G);
+}
+
+static void
+check_g17p_residency(void)
+{
    check_g17p_lazy_sparse(true);
    check_g17p_lazy_sparse(false);
+}
+
+static void
+check_classic_sparse_residency(void)
+{
    check_classic_lazy_sparse(AGX_CHIP_G15G, true);
    check_classic_lazy_sparse(AGX_CHIP_G15G, false);
    check_classic_lazy_sparse(AGX_CHIP_G15S, true);
@@ -2108,12 +2122,48 @@ main(void)
    check_classic_lazy_sparse(AGX_CHIP_G16G, true);
    check_classic_lazy_sparse(AGX_CHIP_G16G, false);
    check_classic_lazy_sparse(AGX_CHIP_G18G, false);
+}
+
+static void
+check_border_emulation(void)
+{
    check_g17p_lazy_border();
    check_agx2_lazy_border_min_lod(AGX_CHIP_G13G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G18G);
+}
+
+int
+main(int argc, char **argv)
+{
+   static const struct {
+      const char *name;
+      void (*run)(void);
+   } groups[] = {
+      {"g17s", check_g17s_residency},
+      {"g17g", check_g17g_residency},
+      {"g17p", check_g17p_residency},
+      {"classic", check_classic_sparse_residency},
+      {"border", check_border_emulation},
+   };
+
+   /* Meson schedules the groups separately. A direct run still checks all. */
+   bool ran = false;
+   glsl_type_singleton_init_or_ref();
+   for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i) {
+      if (argc == 1 || (argc == 2 && !strcmp(argv[1], groups[i].name))) {
+         groups[i].run();
+         printf("PASS %s\n", groups[i].name);
+         ran = true;
+      }
+   }
    glsl_type_singleton_decref();
-   printf("PASS hk_m5_lazy_sparse_bda_test\n");
-   return 0;
+
+   if (!ran) {
+      fprintf(stderr, "Usage: %s [g17s|g17g|g17p|classic|border]\n", argv[0]);
+      return EXIT_FAILURE;
+   }
+
+   return EXIT_SUCCESS;
 }
