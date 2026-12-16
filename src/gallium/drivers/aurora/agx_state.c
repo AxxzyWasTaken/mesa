@@ -7595,14 +7595,6 @@ agx_update_fs(struct agx_batch *batch)
        !link_key.epilog.fs.link.sample_shading &&
        !ctx->blend->key.alpha_to_coverage)
       link_key.epilog.fs.preserve_zero_mask = false;
-   /* G17S (and G17C, the same core) share G17P's tile behaviour: a covered
-    * fragment with no tile store still dirties the tile, which then stores
-    * undefined colour at EOT. Measured on the M5 Pro: a draw with every
-    * colour channel masked off left (0,0,0,0) where the clear had been. Keep
-    * the destination with a load/store pair, as G17P does. G17G is left as
-    * its validated line has it. */
-   if (agx_chip_g17_m5(dev->chip) && !agx_chip_m5_paths(dev->chip))
-      link_key.epilog.fs.preserve_zero_mask = true;
 
    if (agx_g18_native_ms_spills(batch)) {
       link_key.epilog.fs.native_spills = true;

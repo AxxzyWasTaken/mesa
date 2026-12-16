@@ -19552,14 +19552,15 @@ agx3_implicit_coord_stage_producer(const agx_instr *I)
            !I->src[0].neg && !I->src[1].abs && !I->src[1].neg);
 }
 
-/* G17G: a texture sample that leaves its coordinate vector live (one varying
- * sampled from two textures) reads wrong coordinates: both samples return the
- * corner texel. Samples that consume their coordinates are correct. Give each
- * sample whose coordinates have another use a private copy it consumes. */
-static bool
+/* AGX3C (G17G/G17S/G17C/G17D, plus G18G compiled via AGX3C): a texture sample
+ * that leaves its coordinate vector live (one varying sampled from two
+ * textures) reads wrong coordinates: both samples return the corner texel.
+ * Samples that consume their coordinates are correct. Give each sample whose
+ * coordinates have another use a private copy it consumes. */
+bool
 agx3c_private_tex_coords(agx_context *ctx)
 {
-   if (ctx->key->dev.chip != AGX_CHIP_G17G)
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return false;
 
    unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
