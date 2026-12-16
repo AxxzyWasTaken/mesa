@@ -16326,7 +16326,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                   NULL);
          nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
       }
-      if (agx_chip_agx3_path(dev->dev.chip))
+      if (agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
    unsigned nr_vbos = 0;
@@ -20023,7 +20023,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * then. */
    const struct hk_vs_cover_info vs_cover =
       vs_covers ? *vs_covers
-      : (agx_chip_agx3_path(dev->dev.chip) &&
+      : ((agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) &&
          info->stage == MESA_SHADER_VERTEX && !info->nir->info.io_lowered)
            ? hk_vs_analyze_coverage(info->nir)
            : (struct hk_vs_cover_info){0};
@@ -23572,7 +23572,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
 
       if (nir->info.stage == MESA_SHADER_VERTEX) {
-         if (agx_chip_agx3_path(dev->dev.chip))
+         if (agx_chip_agx3_path(dev->dev.chip) ||
+             agx_chip_is_agx2(dev->dev.chip))
             vs_covers[i] = hk_vs_analyze_coverage(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);

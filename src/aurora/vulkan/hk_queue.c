@@ -1362,10 +1362,8 @@ asahi_append_fragment_attachments(struct hk_device *dev,
    }
 }
 
-/* Native AGX3 benefits from submitting ordered control streams together.
- * G13X already serializes both engines, and separate ioctls let the kernel
- * start a render while the following compute submission is prepared. This
- * matters for post-graphics query availability and its CPU round trip.
+/* Batch ordered control streams into a single kernel SUBMIT ioctl across
+ * AGX2 and AGX3 unless disabled via HK_PERF=nobatch or submit_batch_size.
  */
 static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
