@@ -66,6 +66,7 @@ hk_files = files(
   'hk_agx3_ioto_program_core.h',
   'hk_agx3_vdm_decode.c',
   'hk_agx3_vdm_decode.h',
+  'hk_agx_import.c',
   'hk_agx_import.h',
   'hk_agx_import_decode.c',
   'hk_ppp_state.h',
@@ -1112,6 +1113,14 @@ libhk = static_library(
 hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
+  # Runs on a device under the no-op DRM shim (src/aurora/meson.build).
+  hk_agx_import_device_test = executable('hk_agx_import_device_test',
+    files('tests/test-hk-agx-import-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections])
+
   test(
     'hk_agx3c_ray_query',
     executable(

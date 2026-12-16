@@ -245,6 +245,31 @@ hk_agx_import_pushed_offset(const struct hk_agx_import_recipe *r, unsigned k)
    return ((4 * n + 7) & ~7u) + 8 * k;
 }
 
+/* A shader's import: its decoded recipe and link, and a copy of its record,
+ * which the recipe's literals point into and which the shader serializes as.
+ * Owned by the shader (hk_shader). */
+struct hk_agx_import_data {
+   struct hk_agx_import_recipe recipe;
+   struct hk_agx_import_link link;
+   uint32_t size;
+   uint8_t record[];
+};
+
+/* Whether bytes begin with an import record rather than a driver binary. */
+static inline bool
+hk_agx_import_is_record(const void *data, size_t size)
+{
+   return size >= 8 && __builtin_memcmp(data, HK_AGX_IMPORT_MAGIC, 8) == 0;
+}
+
+/* Device side (hk_agx_import.c): the deserialize path for import records. */
+struct vk_device;
+struct vk_shader;
+VkResult hk_agx_import_deserialize(struct vk_device *vk_dev, const void *data,
+                                   size_t size, uint32_t binary_version,
+                                   const VkAllocationCallbacks *alloc,
+                                   struct vk_shader **out);
+
 #ifdef __cplusplus
 }
 #endif

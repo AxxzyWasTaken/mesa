@@ -276,6 +276,9 @@ struct hk_shader_info {
    bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
+   /* An AGX import (hk_agx_import.c): complete code, into which no prolog
+    * or epilog is spliced. It serializes as its record. */
+   bool agx_import;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
     * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
    uint64_t agx3_dynbuf_reads;
@@ -443,6 +446,8 @@ struct hk_shader {
 
    const void *code_ptr;
    uint32_t code_size;
+   /* The import's recipe, link and record when info.agx_import. */
+   struct hk_agx_import_data *agx_import;
    bool code_is_bo_mapped;
 
    const void *data_ptr;
@@ -1796,6 +1801,15 @@ struct blob_reader;
 
 void hk_shader_serialize(struct vk_device *vk_dev,
                          const struct hk_shader *shader, struct blob *blob);
+/* Shader creation steps the AGX import shares. */
+extern const struct vk_shader_ops hk_shader_ops;
+struct hk_agx3_g17p_vertex_compile_info;
+VkResult hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage);
+VkResult hk_upload_shader(struct hk_device *dev, struct hk_shader *shader);
+void hk_g17p_vertex_compile_info_init(
+   const struct hk_shader *shader, bool constant_program_allowed,
+   struct hk_agx3_g17p_vertex_compile_info *info);
+
 VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                struct hk_shader *shader, bool absent,
                                bool cache_candidate);

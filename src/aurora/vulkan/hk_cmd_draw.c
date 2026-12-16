@@ -13562,6 +13562,10 @@ static void
 hk_prelink_fast_linked(struct hk_device *dev, struct hk_shader *shader,
                        void *key)
 {
+   /* Imported code (hk_agx_import.c) takes no prolog or epilog. */
+   if (shader->info.agx_import)
+      return;
+
    const size_t key_size = hk_fast_link_key_size(shader->info.stage);
    uint32_t key_hash = 0;
    bool key_hash_valid = false;
@@ -21278,6 +21282,19 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (gfx->shaders[MESA_SHADER_VERTEX] == NULL &&
        gfx->shaders[MESA_SHADER_MESH] == NULL) {
       mesa_loge("draw with no vertex shader bound; dropping it");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return NULL;
+   }
+
+   /* An imported shader (hk_agx_import.c) has only its main variant, and
+    * drawing with one is not supported yet: refuse the draw before anything
+    * links or launches a variant of it. */
+   const struct hk_api_shader *import_vs = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *import_fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (unlikely((import_vs && import_vs->variants[0].info.agx_import) ||
+                (import_fs && import_fs->variants[0].info.agx_import))) {
+      mesa_loge("AGX import: draw refused: drawing with an imported shader "
+                "is not supported");
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return NULL;
    }
