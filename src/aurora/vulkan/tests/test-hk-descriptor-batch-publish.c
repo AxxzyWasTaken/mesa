@@ -3255,6 +3255,86 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    destroy_env(e);
 }
 
+static void
+test_copy_dynamic_storage_buffer_sizes(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17S, true);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      .descriptorCount = 2,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, &binding, 1, NULL);
+
+   const size_t set_bytes =
+      sizeof(struct hk_descriptor_set) +
+      layout->vk.dynamic_descriptor_count *
+         (sizeof(struct hk_buffer_address) + sizeof(uint64_t));
+   struct hk_descriptor_set *src = calloc(1, set_bytes);
+   struct hk_descriptor_set *dst = calloc(1, set_bytes);
+   assert(src && dst);
+
+   uint8_t dummy_buf[64] = {0};
+   init_set(src, layout, dummy_buf, sizeof(dummy_buf), true);
+   init_set(dst, layout, dummy_buf, sizeof(dummy_buf), true);
+   src->dynamic_buffer_sizes =
+      (uint64_t *)&src->dynamic_buffers[layout->vk.dynamic_descriptor_count];
+   dst->dynamic_buffer_sizes =
+      (uint64_t *)&dst->dynamic_buffers[layout->vk.dynamic_descriptor_count];
+
+   struct hk_buffer huge = e->buffers[0];
+   const uint64_t five_gib = UINT64_C(5) * 1024 * 1024 * 1024;
+   huge.vk.size = five_gib + 4096;
+
+   const VkDescriptorBufferInfo buf_infos[2] = {
+      {.buffer = hk_buffer_to_handle(&huge), .offset = 64, .range = five_gib},
+      {.buffer = hk_buffer_to_handle(&e->buffers[1]),
+       .offset = 128,
+       .range = 2048},
+   };
+   const VkWriteDescriptorSet w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(src),
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 2,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      .pBufferInfo = buf_infos,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+   assert(src->dynamic_buffer_sizes[0] == five_gib);
+   assert(src->dynamic_buffer_sizes[1] == 2048);
+
+   const VkCopyDescriptorSet copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(src),
+      .srcBinding = 0,
+      .srcArrayElement = 0,
+      .dstSet = hk_descriptor_set_to_handle(dst),
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 2,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+
+   assert(dst->dynamic_buffers[0].base_addr == huge.vk.device_address + 64);
+   assert(dst->dynamic_buffers[0].size == UINT32_MAX);
+   assert(dst->dynamic_buffer_sizes[0] == five_gib);
+   assert(dst->dynamic_buffers[1].base_addr ==
+          e->buffers[1].vk.device_address + 128);
+   assert(dst->dynamic_buffers[1].size == 2048);
+   assert(dst->dynamic_buffer_sizes[1] == 2048);
+
+   free(dst);
+   free(src);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3342,6 +3422,7 @@ main(int argc, char **argv)
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G15G);
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17P);
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17S);
+   test_copy_dynamic_storage_buffer_sizes();
    printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

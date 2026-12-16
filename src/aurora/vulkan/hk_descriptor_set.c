@@ -1769,6 +1769,17 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                memmove(&dst->dynamic_buffers[dst_dyn_start],
                        &src->dynamic_buffers[src_dyn_start],
                        (size_t)copy_count * sizeof(dst->dynamic_buffers[0]));
+               if (dst->dynamic_buffer_sizes && src->dynamic_buffer_sizes) {
+                  memmove(&dst->dynamic_buffer_sizes[dst_dyn_start],
+                          &src->dynamic_buffer_sizes[src_dyn_start],
+                          (size_t)copy_count *
+                             sizeof(dst->dynamic_buffer_sizes[0]));
+               } else if (dst->dynamic_buffer_sizes) {
+                  for (uint32_t j = 0; j < copy_count; j++) {
+                     dst->dynamic_buffer_sizes[dst_dyn_start + j] =
+                        dst->dynamic_buffers[dst_dyn_start + j].size;
+                  }
+               }
                updated = true;
             }
          }
