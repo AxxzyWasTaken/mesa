@@ -14829,6 +14829,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    struct agx3_slot_result *res =
       rzalloc_array(ctx, struct agx3_slot_result, count ? count : 1);
    agx_instr **ordered = rzalloc_array(ctx, agx_instr *, count ? count : 1);
+   if (ctx->vs_schedule) {
+      ctx->vs_schedule->events = ralloc_array(ctx, struct agx_vs_event, count);
+      ctx->vs_schedule->count = 0;
+   }
    uint8_t *native_coord_slots =
       rzalloc_array(ctx, uint8_t, count ? count : 1);
    uint8_t *native_coord_staged_mask =
@@ -16079,6 +16083,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                .slot = res[instr_index].slot,
             };
             util_dynarray_append(&spans, span);
+         } else if (ctx->vs_schedule && ctx->vs_schedule->events &&
+                    (slot || wait || res[instr_index].war_mask)) {
+            struct agx_vs_schedule *s = ctx->vs_schedule;
+            s->events[s->count++] = (struct agx_vs_event){
+               .pos = emission->size - initial_size,
+               .op = I->op,
+               .slot = slot,
+               .wait = wait | res[instr_index].war_mask,
+            };
          }
 
          /* r0's in-flight producers for agx3_retire_slots_noop(): apply the
