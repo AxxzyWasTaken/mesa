@@ -15403,6 +15403,7 @@ hk_cmd_note_fs_lazy_twin_site(
                ? gfx->g17p_spilled_rt_descs.pointer
                : 0,
          .blend_cpu = gfx->lazy_fs_blend_cpu,
+         .first_fan = gfx->first_fan,
       },
    };
    if (hal200_fields)
@@ -16601,6 +16602,36 @@ hk_provoking_selector(const struct vk_dynamic_graphics_state *dyn,
    if (topology == AGX_PRIMITIVE_TRIANGLE_FAN)
       return 1;
    return 0;
+}
+
+/* Whether the bound fragment shader object, or its feedback-loop twin, has a
+ * first-provoking-fan form. All its sample variants share variant 0's. */
+static bool
+hk_fs_obj_has_first_fan_variant(const struct hk_api_shader *obj)
+{
+   return obj && obj->variants[0].compiled &&
+          obj->variants[0].first_fan_variant;
+}
+
+/* Track whether the coming draw's provoking selector is 1, from the same
+ * rasterized topology hk_flush_dynamic_state_slow() computes it from, before
+ * hk_flush_shaders() picks the fragment shader (hk_bound_fs()). */
+static void
+hk_update_first_fan(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const bool first_fan =
+      !gfx->shaders[MESA_SHADER_MESH] &&
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state,
+                            translate_hw_primitive_topology(
+                               hk_rast_prim(cmd))) == 1;
+   if (first_fan == gfx->first_fan)
+      return;
+
+   gfx->first_fan = first_fan;
+   if (hk_fs_obj_has_first_fan_variant(gfx->shaders[MESA_SHADER_FRAGMENT]) ||
+       hk_fs_obj_has_first_fan_variant(gfx->fbl_fs))
+      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
 }
 
 /*
@@ -19811,6 +19842,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_root_mark_dirty(&gfx->descriptors);
       }
    }
+   /* hk_bound_fs() chose the fragment form for this selector. */
+   assert(gfx->first_fan == (gfx->provoking == 1));
 
    /* Attachmentless sample count initialization and variableMultisampleRate
     * mid-pass transitions are handled early in hk_flush_gfx_state(), before
@@ -21988,6 +22021,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
+
+   if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+                IS_DIRTY(RS_PROVOKING_VERTEX) ||
+                IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE)))
+      hk_update_first_fan(cmd);
 
    if (unlikely(gfx->shaders_dirty ||
                 BITSET_TEST(dyn->dirty,
@@ -29562,6 +29600,9 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    struct hk_shader *twin_fs = hk_fs_variant(twin, site->fs.samples);
    if (!twin_fs || !twin_fs->compiled)
       return false;
+   /* As hk_bound_fs() chose for the draw. */
+   if (site->fs.first_fan && twin_fs->first_fan_variant)
+      twin_fs = twin_fs->first_fan_variant;
 
    struct hk_fast_link_key_fs fs_key = site->fs.link_key;
    struct hk_linked_shader *linked_fs = hk_get_fast_linked_slow(

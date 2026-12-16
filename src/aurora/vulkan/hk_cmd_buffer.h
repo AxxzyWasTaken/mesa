@@ -2024,6 +2024,11 @@ struct hk_graphics_state {
     */
    uint8_t provoking;
 
+   /* The draw's provoking selector is 1 (first-provoking triangle fan): bind
+    * the fragment main's first_fan_variant (hk_bound_fs()). Set before the
+    * shaders are flushed, from the topology that later sets provoking. */
+   bool first_fan;
+
    struct {
       enum agx_visibility_mode mode;
 
@@ -5272,6 +5277,8 @@ struct hk_lazy_twin_site {
          uint64_t spilled_rt_descs_gpu;
          const void *blend_cpu;
          struct agx_ppp_hal200_fragment_fields hal200_fields;
+         /* The site drew the first-provoking-fan form (gfx->first_fan). */
+         bool first_fan;
       } fs;
    };
 };
@@ -6861,6 +6868,10 @@ hk_bound_fs(struct hk_cmd_buffer *cmd)
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct hk_shader *fs =
       hk_fs_variant(hk_bound_fs_obj(&cmd->state.gfx), dyn->ms.rasterization_samples);
+   /* The main folds the coefficient select that only first-provoking
+    * triangle fans need; those draws take the form that keeps it. */
+   if (fs && fs->first_fan_variant && cmd->state.gfx.first_fan)
+      return fs->first_fan_variant;
    if (fs && fs->static_tests_variant && !fs->info.fs.has_input_attachments &&
        hk_fragment_main_tests_for_draw(
           dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
@@ -6920,6 +6931,12 @@ hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
       if (!fs || !fs->compiled)
          return full;
       fs_size = fs->root_descriptor_size;
+      /* Either form may draw from this root (0: the whole table). */
+      const struct hk_shader *fan = fs->first_fan_variant;
+      if (fan && fs_size)
+         fs_size = fan->root_descriptor_size
+                      ? MAX2(fs_size, fan->root_descriptor_size)
+                      : 0;
    }
 
    return hk_gfx_root_size_from_stages(vs->root_descriptor_size, fs_obj != NULL,

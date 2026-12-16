@@ -154,10 +154,16 @@ struct hk_fs_key {
    bool static_tests : 1;
    bool dynamic_tests : 1;
 
-   /** Native AGX3: static pipeline state proves draws cannot be first-provoking
-    * triangle fans, so flat varying loads select coefficient C directly.
+   /** AGX3: static pipeline state proves draws cannot be first-provoking
+    * triangle fans, so no first_fan_variant is needed (hk_fs_lower_first_fan()).
     */
    bool static_non_first_fan : 1;
+
+   /** Internal: compile the first-provoking-fan form, which keeps the
+    * draw-time coefficient B/C select (hk_shader::first_fan_variant). Never
+    * set by hk_populate_fs_key().
+    */
+   bool first_fan_select : 1;
 
    /** G17P: complete pipeline state proves that no colour output can be
     * consumed (no colour attachment, alpha-to-coverage statically off), so
@@ -934,7 +940,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_OP) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
 
-   if (agx_chip_native_agx3(chip) &&
+   if (agx_chip_agx3_path(chip) &&
        ((state->ia != NULL &&
          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
          state->ia->primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ||
@@ -14464,6 +14470,41 @@ hk_g17p_lower_is_first_fan(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Whether a fragment compile with this key folds load_is_first_fan_agx to
+ * false. Only a draw that rasterizes a triangle fan with the first vertex
+ * provoking (hk_provoking_selector() == 1) puts the flat value in coefficient
+ * B, so on AGX3 a fragment main reads C directly and the draw binds
+ * hk_shader::first_fan_variant, compiled with first_fan_select, for those
+ * draws only (hk_bound_fs()). AGX2 keeps the draw-time select. */
+static bool
+hk_fs_folds_first_fan(const struct hk_device *dev, const union hk_key *key)
+{
+   return agx_chip_agx3_path(dev->dev.chip) && key &&
+          !key->fs.first_fan_select;
+}
+
+/* Lower load_is_first_fan_agx, which agx_nir_lower_interpolation() emits for
+ * flat inputs, explicit-vertex inputs and barycentric coordinates: to false
+ * when fold is set, otherwise to the draw-root selector (here on native AGX3,
+ * in hk_lower_uvs_index() elsewhere). Returns whether it folded a select. */
+static bool
+hk_fs_lower_first_fan(const struct hk_device *dev, nir_shader *nir, bool fold)
+{
+   if (!fold) {
+      if (agx_chip_native_agx3(dev->dev.chip)) {
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  hk_g17p_lower_is_first_fan, nir_metadata_control_flow, NULL);
+      }
+      return false;
+   }
+
+   bool folded = false;
+   NIR_PASS(folded, nir, nir_shader_intrinsics_pass,
+            hk_g17p_lower_is_first_fan, nir_metadata_control_flow,
+            (void *)(uintptr_t)1);
+   return folded;
+}
+
 
 static bool
 kill_psiz_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -17185,12 +17226,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       NIR_PASS(_, nir, agx_nir_lower_interpolation,
                agx_chip_agx3_path(dev->dev.chip),
                agx_chip_clipped_barycentrics(dev->dev.chip));
-      if (agx_chip_native_agx3(dev->dev.chip)) {
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                  hk_g17p_lower_is_first_fan,
-                  nir_metadata_control_flow,
-                  (void *)(uintptr_t)(key && key->fs.static_non_first_fan));
-      }
+      /* Fold the first-provoking-fan coefficient select. Unless the pipeline
+       * rules such draws out, hk_compile_nir() then also compiles the select
+       * form for them (hk_shader::first_fan_variant). */
+      const bool folded_first_fan = hk_fs_lower_first_fan(
+         dev, nir, hk_fs_folds_first_fan(dev, key));
+      shader->info.fs.needs_first_fan_variant =
+         folded_first_fan && !key->fs.static_non_first_fan;
    } else if (sw_stage == MESA_SHADER_TESS_EVAL ||
               sw_stage == MESA_SHADER_TESS_CTRL) {
 
@@ -17939,8 +17981,73 @@ hk_static_tests_variant_matches(const struct hk_shader *main,
           hk_shader_root_size(variant) <= hk_shader_root_size(main);
 }
 
+/* Whether `variant` can stand in for `main` at a first-provoking-fan draw:
+ * the same fragment shader, compiled with the coefficient select kept. */
+static bool
+hk_first_fan_variant_matches(const struct hk_shader *main,
+                             const struct hk_shader *variant)
+{
+   return main->compiled && variant->compiled &&
+          main->info.stage == MESA_SHADER_FRAGMENT &&
+          variant->info.stage == MESA_SHADER_FRAGMENT &&
+          main->info.fs.needs_first_fan_variant &&
+          !variant->info.fs.needs_first_fan_variant &&
+          !variant->first_fan_variant && !variant->static_tests_variant &&
+          main->info.fs.g17p_samples == variant->info.fs.g17p_samples &&
+          main->info.fs.uses_sample_shading ==
+             variant->info.fs.uses_sample_shading &&
+          main->info.fs.has_input_attachments ==
+             variant->info.fs.has_input_attachments &&
+          main->info.fs.per_vertex_inputs == variant->info.fs.per_vertex_inputs &&
+          memcmp(&main->info.fs.interp, &variant->info.fs.interp,
+                 sizeof(main->info.fs.interp)) == 0 &&
+          memcmp(&main->info.fs.epilog_key, &variant->info.fs.epilog_key,
+                 sizeof(main->info.fs.epilog_key)) == 0;
+}
+
 static void hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
                                bool owns_payload);
+
+/* Compile the form of fragment main `main` that first-provoking-fan draws
+ * bind (hk_bound_fs()): the same shader with the coefficient B/C select of
+ * load_is_first_fan_agx kept, as every compile had it before the main part
+ * folded it. Consumes `nir`. */
+static VkResult
+hk_compile_first_fan_variant(struct hk_device *dev,
+                             const VkAllocationCallbacks *pAllocator,
+                             nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
+                             const struct vk_pipeline_robustness_state *rs,
+                             const union hk_key *key,
+                             enum hk_feature_key features,
+                             struct hk_shader *main, bool hw,
+                             unsigned set_count, uint8_t static_set_mask,
+                             bool fast_compile)
+{
+   struct hk_shader *variant = calloc(1, sizeof(*variant));
+   if (!variant) {
+      ralloc_free(nir);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   union hk_key fan_key = *key;
+   fan_key.fs.first_fan_select = true;
+   VkResult result =
+      hk_compile_nir_impl(dev, pAllocator, nir, shader_flags, rs, &fan_key,
+                          features, variant, MESA_SHADER_FRAGMENT, hw, NULL,
+                          set_count, static_set_mask, true, fast_compile);
+   if (result == VK_SUCCESS && !hk_first_fan_variant_matches(main, variant))
+      result = vk_errorf(dev, VK_ERROR_UNKNOWN,
+                         "first-provoking-fan fragment form differs from "
+                         "its main part");
+   if (result != VK_SUCCESS) {
+      hk_shader_destroy(dev, variant, true);
+      free(variant);
+      return result;
+   }
+
+   main->first_fan_variant = variant;
+   return VK_SUCCESS;
+}
 
 static VkResult
 hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
@@ -17968,10 +18075,26 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
        !nir->info.outputs_written)
       alternate = nir_shader_clone(NULL, nir);
 
+   /* The main part folds the first-provoking-fan select. Unless the pipeline
+    * rules those draws out, keep the NIR to compile their form if it did. */
+   nir_shader *fan_nir = NULL;
+   if (sw_stage == MESA_SHADER_FRAGMENT && hk_fs_folds_first_fan(dev, key) &&
+       !key->fs.static_non_first_fan)
+      fan_nir = nir_shader_clone(NULL, nir);
+
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
                                         true, fast_compile);
+   if (fan_nir && result == VK_SUCCESS &&
+       shader->info.fs.needs_first_fan_variant) {
+      result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
+                                            shader_flags, rs, key, features,
+                                            shader, hw, set_count,
+                                            static_set_mask, fast_compile);
+      fan_nir = NULL;
+   }
+   ralloc_free(fan_nir);
    if (!alternate)
       return result;
    if (result != VK_SUCCESS || !shader->b.info.writes_sample_mask) {
@@ -17991,6 +18114,9 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
       hk_compile_nir_impl(dev, pAllocator, alternate, shader_flags, rs,
                           &static_key, features, variant, sw_stage, hw,
                           xfb_info, set_count, static_set_mask, false, false);
+   /* Draws bind the main's first-provoking-fan form ahead of this one
+    * (hk_bound_fs()), so its folded select needs no form of its own. */
+   variant->info.fs.needs_first_fan_variant = false;
    if (variant_result == VK_SUCCESS &&
        hk_static_tests_variant_matches(shader, variant)) {
       shader->static_tests_variant = variant;
@@ -18015,6 +18141,19 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                             set_count, static_set_mask, false);
 }
 
+/* Callers set these fragment facts on a compiled main after hk_compile_nir();
+ * its first-provoking-fan form stands in for it and must carry them too. */
+static void
+hk_first_fan_variant_sync(struct hk_shader *main)
+{
+   struct hk_shader *variant = main->first_fan_variant;
+   if (!variant)
+      return;
+
+   variant->info.fs.has_input_attachments = main->info.fs.has_input_attachments;
+   variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
+}
+
 struct hk_shader *
 hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
                              struct agx_shader_part *part)
@@ -18028,6 +18167,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
     * The copy shares the API shader's constant data, owns its code and
     * links nothing itself. */
    *s = *api;
+   s->first_fan_variant = NULL;
    s->b = *part;
    part->binary = NULL;
    s->code_ptr = s->b.binary;
@@ -18207,6 +18347,11 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
    if (s->static_tests_variant) {
       hk_shader_destroy(dev, s->static_tests_variant, true);
       free(s->static_tests_variant);
+   }
+   if (s->first_fan_variant) {
+      hk_shader_destroy(dev, s->first_fan_variant, true);
+      free(s->first_fan_variant);
+      s->first_fan_variant = NULL;
    }
 }
 
@@ -18803,11 +18948,13 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, agx_nir_lower_interpolation, true,
             agx_chip_clipped_barycentrics(dev->dev.chip));
-   if (agx_chip_native_agx3(dev->dev.chip)) {
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_g17p_lower_is_first_fan,
-               nir_metadata_control_flow,
-               (void *)(uintptr_t)(key && key->fs.static_non_first_fan));
-   }
+   /* This program stands in for `shader`, so it may read C directly only
+    * where `shader` itself is never bound for a first-provoking fan: the
+    * pipeline rules those draws out or they bind its first_fan_variant. */
+   hk_fs_lower_first_fan(dev, nir,
+                         hk_fs_folds_first_fan(dev, key) &&
+                            (key->fs.static_non_first_fan ||
+                             shader->first_fan_variant));
 
    unsigned root = AGX_ABI_FUNI_ROOT;
    meta.set_count = set_count;
@@ -19060,6 +19207,7 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
          fs2cs_nir = NULL;
       }
       free(fs2cs_nir);
+      hk_first_fan_variant_sync(&obj->variants[i]);
       if (src->lr_nir) {
          nir_shader *lr_nir =
             hk_deserialize_nested_nir(NULL, src->lr_nir, src->lr_nir_size,
@@ -19562,6 +19710,7 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
       shader->info.fs.has_input_attachments |= reopt->has_input_attachments;
       if (reopt->g17p_collapsed_sample_shading)
          shader->info.fs.uses_sample_shading = true;
+      hk_first_fan_variant_sync(shader);
    }
    if (fs2cs_nir && !shader->info.fs.has_input_attachments &&
        !shader->info.writes_external_memory &&
@@ -22779,6 +22928,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       if (sw_stage == MESA_SHADER_FRAGMENT) {
          shader->info.fs.has_input_attachments |= has_ia;
+         hk_first_fan_variant_sync(shader);
          if (lr_nir) {
             hk_prepare_local_read_nir(dev, lr_nir, &lr_info, info->robustness,
                                       key, features, info->set_layout_count,
@@ -22805,8 +22955,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * hk_shader_info the NIR flag is already cleared.  Publish the API-level
     * intent here, where every variant exists and has been compiled.
     */
-   if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
+   if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading) {
       hk_only_variant(obj)->info.fs.uses_sample_shading = true;
+      hk_first_fan_variant_sync(hk_only_variant(obj));
+   }
 
    hk_foreach_variant(obj, v) {
       if (v->info.writes_external_memory)
@@ -25412,6 +25564,77 @@ hk_deserialized_root_valid(const struct hk_shader_info *info,
 static VkResult
 hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
                          struct hk_shader *shader, bool absent,
+                         bool cache_candidate, bool skip_upload);
+
+static bool
+hk_needs_first_fan_variant(const struct hk_shader_info *info)
+{
+   return info->stage == MESA_SHADER_FRAGMENT &&
+          info->fs.needs_first_fan_variant;
+}
+
+/* Read what hk_shader_serialize() writes for shader->first_fan_variant. A
+ * shell deserialized without upload (skip) is never drawn: skip it. */
+static VkResult
+hk_deserialize_first_fan_variant(struct hk_device *dev,
+                                 struct blob_reader *blob,
+                                 struct hk_shader *shader, bool skip)
+{
+   const uint32_t size = blob_read_uint32(blob);
+   const void *payload = size ? blob_read_bytes(blob, size) : NULL;
+   if (blob->overrun)
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   if (skip)
+      return VK_SUCCESS;
+   if ((size != 0) != (shader->compiled &&
+                       hk_needs_first_fan_variant(&shader->info)))
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   if (!size)
+      return VK_SUCCESS;
+
+   struct hk_shader *variant = calloc(1, sizeof(*variant));
+   if (!variant)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct blob_reader sub;
+   blob_reader_init(&sub, payload, size);
+   VkResult result =
+      hk_deserialize_shader_ex(dev, &sub, variant, false, false, false);
+   const uint32_t mono_size = result == VK_SUCCESS ? blob_read_uint32(&sub) : 0;
+   if (result == VK_SUCCESS && mono_size) {
+      const void *mono_nir = blob_read_bytes(&sub, mono_size);
+      const void *mono_key =
+         blob_read_bytes(&sub, sizeof(variant->g17p_mono_key));
+      const uint8_t mono_preopt = blob_read_uint8(&sub);
+      if (sub.overrun || mono_preopt > 1) {
+         result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      } else if (!(variant->g17p_mono_nir = malloc(mono_size))) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         memcpy(variant->g17p_mono_nir, mono_nir, mono_size);
+         variant->g17p_mono_nir_size = mono_size;
+         memcpy(&variant->g17p_mono_key, mono_key,
+                sizeof(variant->g17p_mono_key));
+         variant->g17p_mono_preoptimized = mono_preopt != 0;
+      }
+   }
+   if (result == VK_SUCCESS &&
+       (sub.overrun || sub.current != sub.end ||
+        !hk_first_fan_variant_matches(shader, variant)))
+      result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   if (result != VK_SUCCESS) {
+      hk_shader_destroy(dev, variant, true);
+      free(variant);
+      return result;
+   }
+
+   shader->first_fan_variant = variant;
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
+                         struct hk_shader *shader, bool absent,
                          bool cache_candidate, bool skip_upload)
 {
    struct hk_shader_info info;
@@ -25420,6 +25643,10 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
     * serializes as its record, never in this form. */
    if (blob->overrun || info.agx_import)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   /* A binary-cache template shares its payload with every clone; a shader
+    * with a first-provoking-fan form owns that form itself. */
+   if (cache_candidate && hk_needs_first_fan_variant(&info))
+      return VK_NOT_READY;
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
    uint8_t mesh_primitive_comps[64] = {0}, mesh_vertex_comps[64] = {0};
    if (agx_chip_gen1_mesh(dev->dev.chip) && info.stage == MESA_SHADER_MESH) {
@@ -25498,7 +25725,7 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
       shader->agx3_vdm_state_update = agx3_vdm_state_update;
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = 0;
-      return VK_SUCCESS;
+      return hk_deserialize_first_fan_variant(dev, blob, shader, false);
    }
 
    if (skip_upload) {
@@ -25516,7 +25743,7 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = code_size;
       shader->compiled = true;
-      return VK_SUCCESS;
+      return hk_deserialize_first_fan_variant(dev, blob, shader, true);
    }
 
    VkResult result = hk_init_link_ht(shader, info.stage);
@@ -25567,7 +25794,7 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
    if (result != VK_SUCCESS)
       return vk_error(dev, result);
    shader->compiled = true;
-   return VK_SUCCESS;
+   return hk_deserialize_first_fan_variant(dev, blob, shader, false);
 }
 
 VkResult
@@ -26943,6 +27170,9 @@ hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
          continue;
       if (shader->bo || shader->only_linked || !shader->linked.ht)
          return false;
+      /* Clones would share the first-provoking-fan form it owns. */
+      if (shader->first_fan_variant)
+         return false;
    }
 
    if (obj->byte_stencil && obj->byte_stencil->shader.compiled) {
@@ -27193,6 +27423,8 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       struct hk_shader *dst = &obj->variants[i];
       const struct hk_shader *src = &src_obj->variants[i];
 
+      /* hk_shader_binary_payload_cacheable() keeps owned forms out. */
+      assert(!src->first_fan_variant);
       *dst = *src;
       memset(&dst->linked, 0, sizeof(dst->linked));
       dst->only_linked = NULL;
@@ -27482,6 +27714,33 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
    blob_write_uint32(blob, shader->data_size);
    blob_write_bytes(blob, shader->code_ptr, shader->code_size);
    blob_write_bytes(blob, shader->data_ptr, shader->data_size);
+
+   /* A fragment main's first-provoking-fan form, size-prefixed (0: none),
+    * with the inline-blend NIR its fast-link rebuilds from, so a shader from
+    * a cache or a binary draws fans exactly like a freshly compiled one. */
+   const struct hk_shader *fan = shader->first_fan_variant;
+   if (!fan) {
+      blob_write_uint32(blob, 0);
+      return;
+   }
+
+   struct blob sub;
+   blob_init(&sub);
+   hk_shader_serialize(vk_dev, fan, &sub);
+   const uint32_t mono_size = fan->g17p_mono_nir ? fan->g17p_mono_nir_size : 0;
+   blob_write_uint32(&sub, mono_size);
+   if (mono_size) {
+      blob_write_bytes(&sub, fan->g17p_mono_nir, mono_size);
+      blob_write_bytes(&sub, &fan->g17p_mono_key, sizeof(fan->g17p_mono_key));
+      blob_write_uint8(&sub, fan->g17p_mono_preoptimized ? 1 : 0);
+   }
+   if (sub.out_of_memory || sub.size > UINT32_MAX) {
+      blob->out_of_memory = true;
+   } else {
+      blob_write_uint32(blob, sub.size);
+      blob_write_bytes(blob, sub.data, sub.size);
+   }
+   blob_finish(&sub);
 }
 
 /* A compute-pair producer follows its pair's info, size-prefixed: size 0 for

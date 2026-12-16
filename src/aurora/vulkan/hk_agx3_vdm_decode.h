@@ -61,17 +61,19 @@ extern "C" {
  * reads_storage_images in hk_shader_info, to 68 / 54 / 49 when hk_shader_info
  * gains fs.per_vertex_inputs and the mesh per-primitive storage size, to
  * 69 / 55 / 50 for Gen4 lazy LOD-bias twin flags and source blobs, and to
- * 70 / 56 / 51 for variant_flags5 lazy sampler minmax state and source blobs. */
-#define HK_AGX3_SHADER_BINARY_VERSION 70u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 56u
+ * 70 / 56 / 51 for variant_flags5 lazy sampler minmax state and source blobs,
+ * and to 71 / 57 / 52 when every shader record ends in its fragment
+ * first-provoking-fan form (fs.needs_first_fan_variant). */
+#define HK_AGX3_SHADER_BINARY_VERSION 71u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 57u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
  * masks, reads_external_memory, reads_texel_buffers, folded passthrough
  * geometry shader markers, reads_ubo, reads_storage_images,
- * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, and variant_flags5
- * lazy sampler minmax state. */
-#define HK_AGX2_SHADER_BINARY_VERSION 51u
+ * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
+ * lazy sampler minmax state, and the first-provoking-fan record. */
+#define HK_AGX2_SHADER_BINARY_VERSION 52u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)
