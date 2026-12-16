@@ -1176,7 +1176,61 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
 }
 
 static void
-check_m5_shared_storage_creation(struct hk_physical_device *pdev)
+check_msaa_stencil_usage(struct hk_device *dev)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
+                               DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION;
+   VkImageCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .extent = {1048, 492, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+
+   /* Internal sampling for resolves must not qualify only the stencil plane
+    * for compression. A separate stencil usage can still opt out of sampling.
+    */
+   const VkImageStencilUsageCreateInfo stencil = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+      .stencilUsage = info.usage,
+   };
+   const struct {
+      VkSampleCountFlagBits samples;
+      bool sampled, separate, depth_compressed, stencil_compressed;
+   } cases[] = {
+      { VK_SAMPLE_COUNT_4_BIT, false, false, false, false },
+      { VK_SAMPLE_COUNT_2_BIT, false, false, false, false },
+      { VK_SAMPLE_COUNT_4_BIT, true,  false, true,  true  },
+      { VK_SAMPLE_COUNT_4_BIT, true,  true,  true,  false },
+      { VK_SAMPLE_COUNT_1_BIT, false, false, true,  true  },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      info.samples = cases[i].samples;
+      info.pNext = cases[i].separate ? &stencil : NULL;
+      info.usage = stencil.stencilUsage |
+                   (cases[i].sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
+
+      VkImage image;
+      assert(hk_CreateImage(device, &info, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 2);
+      assert(img->planes[0].layout.compressed == cases[i].depth_compressed);
+      assert(img->planes[1].layout.compressed == cases[i].stencil_compressed);
+      if (info.samples > 1)
+         assert(img->vk.stencil_usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+      hk_DestroyImage(device, image, NULL);
+   }
+}
+
+static void
+check_m5_image_creation(struct hk_physical_device *pdev)
 {
    struct hk_device *dev = calloc(1, sizeof(*dev));
    struct hk_instance instance = {0};
@@ -1325,6 +1379,9 @@ check_m5_shared_storage_creation(struct hk_physical_device *pdev)
              VK_ERROR_UNKNOWN);
    }
    hk_DestroyImage(device, image, NULL);
+
+   if (agx_chip_hal300_path(dev->dev.chip))
+      check_msaa_stencil_usage(dev);
 
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);
@@ -1579,7 +1636,7 @@ main(void)
       if (hk_chip_shared_compression_supported(pdev->dev.chip)) {
          check_m5_layered_storage_compression(pdev);
          check_m5_r11_mipmapped_layered_storage(pdev);
-         check_m5_shared_storage_creation(pdev);
+         check_m5_image_creation(pdev);
       }
       check_hal200_format_and_modifier_contracts(pdev);
    }

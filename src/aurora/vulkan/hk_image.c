@@ -1730,6 +1730,13 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* Choose both plane layouts from the application's usage. Adding SAMPLED
+    * for internal MSAA resolves below can otherwise qualify only stencil for
+    * transfer compression, which M5 cannot submit alongside plain depth.
+    */
+   const VkImageUsageFlags stencil_usage = image->vk.stencil_usage;
+
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
@@ -1883,7 +1890,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       VkImageCreateInfo plane_info = *pCreateInfo;
       if ((plane == 1 && hk_split_depth_stencil(image->vk.format)) ||
           image->vk.format == VK_FORMAT_S8_UINT)
-         plane_info.usage = image->vk.stencil_usage;
+         plane_info.usage = stencil_usage;
 
       bool compressed =
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
