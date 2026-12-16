@@ -163,10 +163,12 @@ check_mip_split(void)
    EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G16G, 2561, 1440, 1280, 720),
           "G16G odd 1280x720 below classic crossover should use raw compute");
 
-   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2048, 2048, 1024, 1024),
-          "AGX2 1024x1024 without block-mip should keep render pass");
+   EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2048, 2048, 1024, 1024),
+          "AGX2 exact 2x2 1024x1024 should use compute block-mip");
+   EXPECT(hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 2049, 2048, 1024, 1024),
+          "AGX2 odd 1024x1024 should keep render pass");
    EXPECT(!hk_compressed_mip_level_through_pbe(AGX_CHIP_G14G, 1280, 720, 640, 360),
-          "AGX2 640x360 below classic crossover should use raw compute");
+          "AGX2 640x360 should use compute");
 }
 
 /* A layer owns a complete metadata miptree, including 3D Z slots whose

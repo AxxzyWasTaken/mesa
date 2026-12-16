@@ -2184,12 +2184,12 @@ agx_chip_native_mixed_epilog(enum agx_chip chip)
 
 /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
  * write the destination through a linear RGBA32_UINT PBE storage texel buffer
- * on all AGX3 path chips (Borealis also requires >= 8 active GPU cores in
- * hk_pbe_queued_buffer_copy() so 5-core A18 Pro does not serialize). */
+ * on all admitted chips (Borealis also requires >= 8 active GPU cores in
+ * hk_pbe_queued_buffer_copy() so smaller parts do not serialize). */
 static inline bool
 agx_chip_pbe_queued_buffer_copy(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Consecutive indirect compute dispatches within one native AGX3 CDM stream
