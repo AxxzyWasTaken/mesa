@@ -186,10 +186,7 @@ agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
 static void
 agx_bo_cache_free_list(struct agx_device *dev, struct list_head *evicted)
 {
-   list_for_each_entry_safe(struct agx_bo, entry, evicted, bucket_link) {
-      list_del(&entry->bucket_link);
-      agx_bo_free(dev, entry);
-   }
+   agx_bo_free_list(dev, evicted);
 }
 
 struct agx_bo *
