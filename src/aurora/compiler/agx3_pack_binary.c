@@ -14707,7 +14707,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       AGX3_PACK_FAIL();
    /* Exact native RGBA8 alpha pipeline: one class-8 read wait/load followed
     * by one class-4 write wait/store, under the same class-12 entry/release.
-    * Keep MRT, special coordinates, other formats and control flow closed.
+    * Keep MRT, special coordinates and control flow closed, and other formats
+    * outside inline-blend programs.
     */
    bool g17p_blend_protocol =
       (enc == AGX_ISA_ENCODING_AGX3B ||
@@ -14750,13 +14751,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             } else if (P->op == AGX_OPCODE_LD_TILE ||
                        P->op == AGX_OPCODE_ST_TILE) {
                const bool load = P->op == AGX_OPCODE_LD_TILE;
-               const bool m5_inline_format =
-                  enc == AGX_ISA_ENCODING_AGX3C &&
-                  !ctx->key->m5_uniform_blend &&
+               /* The bracket does not depend on the tile format: an
+                * inline-blend program loads and stores any format the tile
+                * instructions encode, on M5 and on AGX3B alike. A separate
+                * epilog keeps the RGBA8 forms below. */
+               const bool inline_format =
+                  ((enc == AGX_ISA_ENCODING_AGX3C &&
+                    !ctx->key->m5_uniform_blend) ||
+                   (enc == AGX_ISA_ENCODING_AGX3B && inline_blend)) &&
                   agx3_tile_format_width(P->format) >= 0 &&
                   P->mask >= 1 && P->mask <= 15;
                if (phase != (load ? 1 : 3) ||
-                   !(m5_inline_format ||
+                   !(inline_format ||
                      (agx3_g17p_8norm_format(P->format) &&
                       (P->mask == 3 || P->mask == 15)) ||
                      (ctx->key->m5_uniform_blend &&
