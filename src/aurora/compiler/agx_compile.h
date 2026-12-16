@@ -867,7 +867,8 @@ void agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir);
 void agx_preprocess_nir_post_lower(nir_shader *nir, enum agx_chip chip);
 
 /* Access private (scratch) memory in whole 32-bit words, the only width the
- * AGX3 stack protocol encodes. agx_preprocess_nir_g17p() runs it. */
+ * AGX3 stack protocol encodes. agx_preprocess_nir_native() and
+ * agx_preprocess_nir_for_encoding(AGX3B) run it. */
 bool agx3_nir_lower_scratch_words(nir_shader *nir);
 /* Single-die M5 (G17G) convenience entry points for unit tests without a
  * device; runtime callers must use the _chip variants below. */

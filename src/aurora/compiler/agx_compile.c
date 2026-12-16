@@ -22912,6 +22912,12 @@ agx_preprocess_nir_for_encoding(nir_shader *nir, enum agx_isa_encoding encoding)
 {
    agx_preprocess_nir_internal(nir, false, false, false, false, false, false, false,
                                false, encoding == AGX_ISA_ENCODING_AGX3B);
+
+   /* AGX3B's stack forms move whole 16-bit or 32-bit components, and the
+    * call above can lower local arrays of any type to scratch (Borealis's
+    * mesh shaders on native AGX3 take this path). */
+   if (nir && encoding == AGX_ISA_ENCODING_AGX3B)
+      agx3_nir_lower_scratch_words(nir);
 }
 
 void
