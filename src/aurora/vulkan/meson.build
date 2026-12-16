@@ -66,6 +66,8 @@ hk_files = files(
   'hk_agx3_ioto_program_core.h',
   'hk_agx3_vdm_decode.c',
   'hk_agx3_vdm_decode.h',
+  'hk_agx_import.h',
+  'hk_agx_import_decode.c',
   'hk_ppp_state.h',
   'hk_ax03.c',
   'hk_image.c',
@@ -207,6 +209,14 @@ if with_tests
         idep_libagx_shaders_h, idep_agx_pack,
         idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       ]),
+    suite : ['asahi'])
+
+  test('hk_agx_import',
+    executable('hk_agx_import_test',
+      files('tests/test-hk-agx-import.c', 'hk_agx_import_decode.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil, idep_vulkan_util,
+                      idep_vulkan_runtime_headers]),
     suite : ['asahi'])
 
   test('hk_agx3b_varyings',
