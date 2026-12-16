@@ -29,6 +29,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_agx3b_patch.h"
+#include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -733,10 +734,208 @@ test_g17p_fast_direct_dispatch(void)
    printf("PASS test_g17p_fast_direct_dispatch\n");
 }
 
+/* An identical program alone does not prove a hit. The slow path can reuse
+ * that program too, but it would have to repopulate the admission memo. */
+static void
+check_fragment_replay(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                      struct hk_linked_shader *linked,
+                      enum hk_g17p_range_source source)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[1];
+   const uint64_t program = hk_upload_usc_words(cmd, fs, linked);
+   assert(program && hk_g17p_launch_slot_valid(gfx, 1, slot));
+   assert(gfx->g17p_launch[1][slot].source[0] == source);
+   const unsigned programs = cmd->ioto.programs;
+   const unsigned offset = cmd->uploader.main.offset;
+   cached->admit.s = NULL;
+   assert(hk_upload_usc_words(cmd, fs, linked) == program);
+   assert(!cached->admit.s && cmd->ioto.programs == programs);
+   assert(cmd->uploader.main.offset == offset);
+}
+
+static void
+test_fragment_range_replay(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[1];
+   const uint64_t base = UINT64_C(0x1000000000);
+   f.dev.dev.shader_base = base;
+   f.dev.dev.params.num_clusters_total = 1;
+   struct agx_va code = {.addr = base + 0x40000, .size_B = 4096};
+   struct agx_va arena = {.addr = base + 0x20000, .size_B = 16384};
+   struct agx_bo shader_bo = {
+      .dev = &f.dev.dev, .va = &code, .size = code.size_B, .refcnt = 1,
+   };
+   struct agx_bo arena_bo = {
+      .dev = &f.dev.dev, .va = &arena, .size = arena.size_B, .refcnt = 1,
+   };
+   util_dynarray_init(&cmd->large_bos, NULL);
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo, .map = calloc(1, arena.size_B),
+      .base = arena.addr, .capacity = arena.size_B,
+   };
+   cmd->uploader.main.map = calloc(1, 16384);
+   cmd->uploader.main.base = 0x100000;
+   cmd->uploader.main.capacity = 16384;
+   gfx->shaders[MESA_SHADER_VERTEX] =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, false));
+   assert(cmd->ioto.map && cmd->uploader.main.map &&
+          gfx->shaders[MESA_SHADER_VERTEX]);
+   gfx->shaders[MESA_SHADER_VERTEX]->vk.stage = MESA_SHADER_VERTEX;
+   gfx->root = 0x800000;
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32, .sample_size_B = 8, .nr_samples = 1,
+   };
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = &shader_bo;
+   linked.b.entry_offset = 0x280;
+   linked.b.size = 256;
+   linked.b.nr_gprs = 16;
+   linked.b.g17p_compiler_d_valid = true;
+   linked.b.g17p_compiler_d = 16;
+   linked.b.g17p_colour_classes = 1;
+   const unsigned slot = hk_g17p_launch_slot_index(&linked, hk_bound_hw_vs(gfx));
+   struct hk_shader fs = {0};
+   fs.info.stage = fs.b.info.stage = MESA_SHADER_FRAGMENT;
+   fs.info.agx3_root_uniform = 12;
+   fs.info.agx3_combined_sampler_valid = true;
+   fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
+   struct hk_descriptor_set_layout layout = {.native_sampler_indices = true};
+   uint8_t data[64] = {0};
+   struct hk_descriptor_set set = {
+      .layout = &layout, .mapped_ptr = data, .addr = 0x300008, .size = sizeof(data),
+   };
+   desc->sets[0] = &set;
+   desc->root.sets[0] = set.addr;
+   f.dev.samplers.table.bo = &shader_bo;
+   f.dev.samplers.table.alloc = 16;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+
+   /* Misaligned texture state is a copy. Same addresses, different bytes. */
+   const uint64_t old = cached->loader_ranges[0].address;
+   data[0] = 42;
+   set.update_seq++;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+   const uint64_t updated = cached->loader_ranges[0].address;
+   assert(updated != old);
+   const uint8_t *map = cmd->uploader.main.map;
+   uint64_t texture;
+   memcpy(&texture, map + (updated - cmd->uploader.main.base), sizeof(texture));
+   assert(map[texture - cmd->uploader.main.base] == 42);
+
+   struct hk_descriptor_set other = set;
+   desc->sets[0] = &other;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+   assert(cached->loader_ranges[0].address != updated);
+   desc->root.sets[0] = other.addr = 0x400000;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+   assert(gfx->g17p_launch[1][slot].sampler_set_addr == other.addr);
+   desc->uab_sets_mask = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+   desc->uab_sets_mask = 0;
+   desc->sets[0] = NULL;
+   struct hk_push_descriptor_set push = {0};
+   desc->push[0] = &push;
+   desc->push_active = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+   desc->push_active = 0;
+   desc->push[0] = NULL;
+
+   /* Preserve the tile layout and spill flag but change attachment data. */
+   fs.info.agx3_combined_sampler_valid = false;
+   linked.g17p_emrt_heap_base = 8;
+   f.dev.sampled_images.base_va = 0x500000;
+   f.dev.rodata.indexed_heap_pointers = 0x600000;
+   struct hk_image_view view = {0};
+   view.planes[0].emrt_pbe_valid = true;
+   view.planes[0].emrt_read_heap_index = 1;
+   gfx->render.color_att_count = 1;
+   gfx->render.color_att[0].iview = &view;
+   gfx->render.tilebuffer.spilled[0] = true;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_SPILLED_RTS);
+   const uint64_t spill = cached->loader_ranges[0].address;
+   view.planes[0].emrt_read_heap_index++;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_SPILLED_RTS);
+   assert(cached->loader_ranges[0].address != spill);
+   assert(cached->loader_ranges[0].address == gfx->g17p_spilled_rt_descs.pointer);
+
+   /* Rounded end at byte 12, then a new dynamic offset, a moved split,
+    * fully out of bounds, and finally a full span. */
+   gfx->render.tilebuffer.spilled[0] = false;
+   linked.g17p_emrt_heap_base = 0;
+   fs.b.info.agx3_uniform_dma_count = 1;
+   fs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER, .pointer = fs.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 4, .dest = 32, .halfs = 8,
+   };
+   struct hk_buffer_address *buf = &desc->root.dynamic_buffers[0];
+   *buf = (struct hk_buffer_address){.base_addr = 0x700000, .size = 9};
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(gfx->g17p_launch[1][slot].reads_dynbuf);
+   assert(cached->loader_ranges[0].size_halfs == 4);
+   assert(cached->loader_ranges[1].start_halfs == 36);
+   assert(cached->loader_ranges[1].address == AGX_ZERO_PAGE_ADDRESS);
+   buf->base_addr += 256;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(cached->loader_ranges[0].address == buf->base_addr + 4);
+   desc->uab_sets_mask = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+   desc->uab_sets_mask = 0;
+   buf->size = 13;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(cached->loader_ranges[0].size_halfs == 6);
+   assert(cached->loader_ranges[1].start_halfs == 38);
+   buf->size = 4;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_ZERO);
+   assert(cached->loader_ranges[0].address == AGX_ZERO_PAGE_ADDRESS);
+   assert(cached->loader_ranges[0].size_halfs == 8);
+   buf->size = 20;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER);
+   assert(cached->loader_ranges[0].address == buf->base_addr + 4);
+
+   /* A static set DMA is re-read on replay, including in-place updates. */
+   hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   fs.b.info.agx3_uniform_dma[0].pointer += 4;
+   fs.b.info.agx3_uniform_dma[0].descriptor_B = 0;
+   desc->sets[0] = &other;
+   buf->size = 8;
+   memcpy(data, buf, sizeof(*buf));
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(gfx->g17p_launch[1][slot].set_mask == 1);
+   buf->base_addr += 256;
+   memcpy(data, buf, sizeof(*buf));
+   other.update_seq++;
+   check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_BUFFER_PREFIX);
+   assert(cached->loader_ranges[0].address == buf->base_addr + 4);
+   desc->uab_sets_mask = 1;
+   assert(hk_upload_usc_words(cmd, &fs, &linked));
+   assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked);
+   util_dynarray_fini(&cmd->large_bos);
+   free(cmd->retained_set);
+   free(gfx->shaders[MESA_SHADER_VERTEX]);
+   free(cmd->ioto.map);
+   free(cmd->uploader.main.map);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
    test_launch_slot_hash_distribution();
+   test_fragment_range_replay();
    test_secondary_cb_invalidation_preservation();
    test_xfer_draw_early_exit();
    test_g17p_fast_direct_dispatch();
