@@ -12,6 +12,7 @@
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "decode.h"
 #include "layout.h"
 
@@ -708,8 +709,8 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
             p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
       }
 
-      if (dev->debug &
-          (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
+      if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+          !(bo->flags & AGX_BO_GPU_CACHED))
          agxdecode_track_free(dev->agxdecode, bo);
 
       if (!agx_bo_cache_put(dev, bo))
@@ -740,9 +741,11 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 
    int ret = 0;
    if (!p_atomic_read(&bo->ro_shadow_bound)) {
+      const uint32_t bind_flags =
+         DRM_ASAHI_BIND_READ | agx_aurora_bind_cache_flags(dev, bo);
       ret = agx_bo_bind_with_guard(dev, bo, bo->va,
                                    agx_rw_addr_to_ro(dev, bo->va->addr),
-                                   bo->size, 0, DRM_ASAHI_BIND_READ, true);
+                                   bo->size, 0, bind_flags, true);
       if (!ret)
          p_atomic_set(&bo->ro_shadow_bound, true);
    }
@@ -766,8 +769,8 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
       p_atomic_add(&dev->live_bo_size_counter->value, bo->size);
    }
 
-   if (dev->debug &
-       (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
+   if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+       !(bo->flags & AGX_BO_GPU_CACHED)) {
       agx_bo_map(bo);
       agxdecode_track_alloc(dev->agxdecode, bo);
    }
