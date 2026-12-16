@@ -1517,6 +1517,7 @@ const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
                                         bool allow_packed_level);
+bool agx3_m5_banked_explicit_3d(const agx_instr *I);
 const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
