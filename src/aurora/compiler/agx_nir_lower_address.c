@@ -1409,6 +1409,69 @@ match_base:
             break;
          }
       }
+
+      /* Algebraic reassociation turns (p + q) + c into (p + c) + q (which
+       * agx_nir_fuse_lea may wrap into ulea_agx/ilea_agx(p + c, idx, s)) when
+       * q/idx does not match a scaled hardware index (such as a masked byte
+       * offset in software BVH traversal or struct array indexing on AGX2).
+       * When c fits in the hardware's inline 16-bit shifted immediate offset,
+       * pull c out of the inner add so CSE merges (p + q) across all fields
+       * of the same object.
+       */
+      if (match.offset.def == NULL && !shift_must_match &&
+          base.def->bit_size == 64 &&
+          (op == nir_op_iadd || op == nir_op_ulea_agx ||
+           op == nir_op_ilea_agx)) {
+         const unsigned n_cand = (op == nir_op_iadd) ? 2 : 1;
+         for (unsigned i = 0; i < n_cand && match.offset.def == NULL; ++i) {
+            nir_scalar inner = nir_scalar_chase_alu_src(base, i);
+            if (!nir_scalar_is_alu(inner) ||
+                nir_scalar_alu_op(inner) != nir_op_iadd)
+               continue;
+
+            for (unsigned j = 0; j < 2; ++j) {
+               nir_scalar const_scalar = nir_scalar_chase_alu_src(inner, j);
+               if (!nir_scalar_is_const(const_scalar))
+                  continue;
+
+               uint64_t raw_scalar = nir_scalar_as_uint(const_scalar);
+               if (raw_scalar == 0)
+                  break;
+
+               uint32_t shift =
+                  MIN2((uint32_t)__builtin_ctzll(raw_scalar), max_shift);
+               uint64_t k = raw_scalar >> shift;
+               if (shift < format_shift || k > UINT16_MAX)
+                  break;
+
+               nir_scalar inner_base = nir_scalar_chase_alu_src(inner, 1 - j);
+               nir_def *base_def =
+                  nir_channel(b, inner_base.def, inner_base.comp);
+               nir_def *sum;
+               if (op == nir_op_iadd) {
+                  nir_scalar other = nir_scalar_chase_alu_src(base, 1 - i);
+                  sum = nir_iadd(b, base_def,
+                                 nir_channel(b, other.def, other.comp));
+               } else {
+                  nir_scalar idx = nir_scalar_chase_alu_src(base, 1);
+                  nir_scalar lea_shift = nir_scalar_chase_alu_src(base, 2);
+                  nir_def *idx_def = nir_channel(b, idx.def, idx.comp);
+                  nir_def *sh_def =
+                     nir_channel(b, lea_shift.def, lea_shift.comp);
+                  sum = (op == nir_op_ulea_agx)
+                           ? nir_ulea_agx(b, base_def, idx_def, sh_def)
+                           : nir_ilea_agx(b, base_def, idx_def, sh_def);
+               }
+               match = (struct match){
+                  .base = nir_get_scalar(sum, 0),
+                  .offset = nir_get_scalar(nir_imm_int(b, k), 0),
+                  .shift = shift - format_shift,
+                  .sign_extend = true,
+               };
+               break;
+            }
+         }
+      }
    }
 
 matched:
