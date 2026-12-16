@@ -7666,8 +7666,9 @@ m5_xy_sample(agx_builder *b, unsigned dest, enum agx_gather gather,
 
 struct m5_xy_sample_fields {
    unsigned coord, slot, wait, kill, gather, component, offset, texture, sampler;
-   unsigned layer_mode, layer_packs, lod_x64, lod_mode, texture_kind;
+   unsigned layer_mode, layer_packs;
    size_t end;
+   unsigned lod_x64, lod_mode, texture_kind;
 };
 
 static std::vector<m5_xy_sample_fields>
@@ -7691,8 +7692,7 @@ decode_m5_samples(const uint8_t *code, size_t size)
             unsigned(f[19]), unsigned(f[26]), wait, unsigned(f[27]),
             unsigned(f[144]), unsigned(f[145]), unsigned(f[43]),
             unsigned(f[97]), unsigned(f[126]), unsigned(f[77]), layer_packs,
-            unsigned(f[29]), unsigned(f[139]), unsigned(f[103]),
-            at + len,
+            at + len, unsigned(f[29]), unsigned(f[139]), unsigned(f[103]),
          });
          layer_packs = 0;
       } else if (agx3_decode(&agx3c_table, code + at, len,
@@ -8231,6 +8231,7 @@ decode_m5_tex_ops(const uint8_t *code, size_t size)
             unsigned(f[19]), unsigned(f[26]), wait, unsigned(f[27]),
             unsigned(f[144]), unsigned(f[145]), unsigned(f[43]),
             unsigned(f[97]), unsigned(f[126]), unsigned(f[77]), 0, at + len,
+            unsigned(f[29]), unsigned(f[139]), unsigned(f[103]),
          });
       }
       at += len;
