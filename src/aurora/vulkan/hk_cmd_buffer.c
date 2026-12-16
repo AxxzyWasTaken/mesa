@@ -3372,10 +3372,9 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
    if (!hw_vs || !hw_vs->compiled)
       return false;
 
-   if ((hw_vs->info.agx3_combined_sampler_valid ||
-        p_atomic_read_relaxed(&vs->any_variant_combined_sampler)) &&
-       !hk_descriptor_sets_unchanged(desc))
-      return false;
+   bool combined_sampler =
+      hw_vs->info.agx3_combined_sampler_valid ||
+      p_atomic_read_relaxed(&vs->any_variant_combined_sampler);
 
    if (fs) {
       const unsigned samples =
@@ -3394,12 +3393,12 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
       if (!hw_fs->compiled)
          return false;
 
-      if (hw_fs->info.agx3_combined_sampler_valid ||
-          p_atomic_read_relaxed(&fs->any_variant_combined_sampler))
-         return hk_descriptor_sets_unchanged(desc);
+      combined_sampler =
+         combined_sampler || hw_fs->info.agx3_combined_sampler_valid ||
+         p_atomic_read_relaxed(&fs->any_variant_combined_sampler);
    }
 
-   return true;
+   return !combined_sampler || hk_descriptor_sets_unchanged(desc);
 }
 
 static void
@@ -3517,6 +3516,9 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                &desc->root.dynamic_buffers[dyn_buffer_start];
             const uint32_t *offs = &dynamic_offsets[next_dyn_offset];
 
+            /* The slow path validated both sizes and the sparse map for
+             * these slots. A new set, update_seq, start or overlapping
+             * layout invalidates that proof. Only offsets can change here. */
             if (likely(set_dynbufs_unchanged)) {
                for (uint32_t j = 0; j < dyn_count; ++j) {
                   uint64_t new_addr = src_dyn[j].base_addr;
@@ -3526,15 +3528,6 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                      dynbuf_changed_mask |=
                         BITFIELD64_BIT(dyn_buffer_start + j);
                      dst_dyn[j].base_addr = new_addr;
-                  }
-                  const uint64_t new_size64 = set->dynamic_buffer_sizes
-                                                 ? set->dynamic_buffer_sizes[j]
-                                                 : src_dyn[j].size;
-                  if (desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] !=
-                      new_size64) {
-                     desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] =
-                        new_size64;
-                     non_dynbuf_root_changed = true;
                   }
                }
             } else {
