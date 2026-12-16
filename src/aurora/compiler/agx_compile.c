@@ -9647,15 +9647,15 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* Plain mixed-width F32 FADD (f32 GPR + f16 GPR) has a native grounded
-       * encoder (agx3_alu_fadd_mixed_half / agx3_falu_add_mod_runtime) on
-       * AGX3B and G18G (AGX3D). Keep explicit widening on non-G18G AGX3C or
-       * when either operand is not a plain scalar GPR (e.g. a uniform). */
+       * encoder (agx3_alu_fadd_mixed_half on AGX3B/AGX3C,
+       * agx3_falu_add_mod_runtime on G18G/AGX3D). Keep explicit widening when
+       * either operand is not a plain scalar GPR (e.g. a uniform). */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32) {
          const bool native_mixed_fadd =
             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-             agx_is_g18g(&ctx->key->dev)) &&
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
             I->nr_dests == 1 && !I->dest[0].memory &&
             agx_channels(I->dest[0]) == 1;
          for (unsigned s = 0; s < 2; ++s) {
