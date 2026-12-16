@@ -118,14 +118,15 @@ struct hk_bvh_header {
 #define HK_BVH_INVALID_NODE     0xFFFFFFFF
 
 /*
- * Traversal stack depth.  A ray query keeps this many uints live in shader
- * temporaries, so the numbers directly set register pressure: G17P has a
- * known scratch/spill gap, and these are the first knob to turn if the
- * traversal spills badly.  They bound how deep the encoder is allowed to make
- * the tree, not just how deep traversal may go.
+ * Traversal stack depth.  At 72 entries (288 bytes > AGX_SCRATCH_ARRAY_THRESHOLD_B),
+ * nir_lower_vars_to_scratch() places the stack in L1-cached per-thread scratch
+ * memory (one indexed load/store per push or pop) rather than keeping 53 live
+ * GPRs behind 53-way binary select trees in the traversal loop.  This matches
+ * the native AGX3C software-fallback traversal stack sizing and also deepens
+ * the stack for unbalanced PLOC/H-PLOC trees.
  */
 #define HK_MAX_TLAS_DEPTH 24
-#define HK_MAX_BLAS_DEPTH 29
+#define HK_MAX_BLAS_DEPTH 48
 
 /*
  * TODO: PLOC builds can exceed HK_MAX_TLAS_DEPTH + HK_MAX_BLAS_DEPTH because
