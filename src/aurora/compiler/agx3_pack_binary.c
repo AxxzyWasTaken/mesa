@@ -3620,11 +3620,14 @@ agx3_g17g_staged_block(const agx_instr *I, bool g18g)
              I->src[1].type != AGX_INDEX_IMMEDIATE)));
 }
 
-/* Whether the staged block carries a per-lane level or bias word. */
+/* Whether the staged block carries a per-lane level or bias word. lod_mode
+ * shares a union with imm, and src[1] is the level operand only of a sample,
+ * so check for one before reading it. */
 static bool
 agx3_g17g_register_lod(const agx_instr *I)
 {
-   return (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs > 1 &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
            I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
           I->src[1].type != AGX_INDEX_IMMEDIATE;
 }
