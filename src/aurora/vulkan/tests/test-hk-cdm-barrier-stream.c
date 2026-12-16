@@ -21,7 +21,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "hk_pack.h"
 #include "hk_shader.h"
 #include "nir_builder.h"

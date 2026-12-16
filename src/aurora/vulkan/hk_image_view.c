@@ -19,7 +19,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
@@ -282,6 +282,8 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
    unsigned layer = view->vk.base_array_layer;
 
    enum pipe_format p_format = format_for_plane(view, view_plane);
+   if (p_format == PIPE_FORMAT_R64_UINT || p_format == PIPE_FORMAT_R64_SINT)
+      p_format = PIPE_FORMAT_R32G32_UINT;
    const unsigned packed_ycbcr = agx_chip_has_packed_ycbcr(dev->dev.chip)
       ? hk_packed_ycbcr_bits(view->vk.format) : 0;
    if (packed_ycbcr)
@@ -396,6 +398,12 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       cfg.dimension = translate_image_view_type(
          view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage,
          cubes_to_2d);
+      /* agx_nir_lower_g17p_2d_to_array() samples every 2D view as a 2D
+       * array, so the descriptor's dimension matches whichever one D3D
+       * declares. */
+      if (sampled_like && cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
+          agx_chip_agx3bc_path(dev->dev.chip))
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
       cfg.type = ail_pixel_format[p_format].type;
@@ -492,7 +500,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
       const bool compressed_tex =
          layout->compressed &&
-         !(agx_chip_native_or_g18g(dev->dev.chip) &&
+         !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
          !g17p_storage_uncompressed;
       if (compressed_tex) {
@@ -503,7 +511,8 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       }
 
       if (layout->tiling == AIL_TILING_LINEAR &&
-          (hk_image_view_type_is_array(view->vk.view_type))) {
+          (hk_image_view_type_is_array(view->vk.view_type) ||
+           cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY)) {
 
          cfg.depth_linear = layers;
          cfg.layer_stride_linear = layout->layer_stride_B - 0x80;
@@ -583,6 +592,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    unsigned layer = view->vk.base_array_layer;
 
    enum pipe_format p_format = format_for_plane(view, view_plane);
+   if (p_format == PIPE_FORMAT_R64_UINT || p_format == PIPE_FORMAT_R64_SINT)
+      p_format = PIPE_FORMAT_R32G32_UINT;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       p_format = hk_padded_image_format(p_format);
       enum pipe_format integer = hk_scaled_texture_format(p_format);

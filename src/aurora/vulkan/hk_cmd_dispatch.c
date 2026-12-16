@@ -23,10 +23,10 @@
 #include "hk_nir_root_size.h"
 #include "hk_nir_wgid.h"
 #include "hk_pack.h"
-#include "hk_g17p_storage_image.h"
+#include "hk_agx3b_storage_image.h"
 #include "hk_frame_anatomy.h"
 #include "hk_sampler_index.h"
-#include "hk_g17p_patch.h"
+#include "hk_agx3b_patch.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
@@ -43,7 +43,7 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 #include "aurora/genxml/agx3_cmdstream.h"
-#include "aurora/lib/agx3_g17p_grid_helper_core.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include "aurora/lib/agx_rt_compute_gen1.h"
@@ -702,9 +702,31 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       }
    }
 
+   if (shader && unlikely(shader->lod_bias_source) &&
+       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
+      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    if (shader && unlikely(shader->min_lod_source) &&
        hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), shader)) {
       struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader && unlikely(shader->minmax_source) &&
+       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
+      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
       if (twin) {
          cmd->state.cs.shader = twin;
          shader = twin;
@@ -756,7 +778,8 @@ hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
       .chip = dev->dev.chip,
       .flags = 0x5,
       .wide_visibility = agx_chip_cdm_wide_visibility(dev->dev.chip) ||
-                         (memory_scope && dev->dev.chip == AGX_CHIP_G16G),
+                         (memory_scope &&
+                          agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip)),
       .flush_memory = memory_scope &&
                       agx_chip_has_record(dev->dev.chip,
                                           AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
@@ -2824,7 +2847,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = preamble_cs ? preamble_cs->only_linked : NULL;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        !preamble_cs || !linked || !linked->b.bo || !linked->b.bo->va ||
        !linked->b.size || !linked->b.nr_gprs || !preamble_cs->b.info.agx3_staging_known ||
        preamble_cs->b.info.has_preamble ||
@@ -3270,7 +3293,9 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (unlikely(!internal && !cmd->in_meta && cmd->state.cs.shader &&
                 cmd->state.cs.shader->late_desc_lazy_twin &&
                 (cmd->state.cs.shader->border_source ||
-                 cmd->state.cs.shader->min_lod_source) &&
+                 cmd->state.cs.shader->minmax_source ||
+                 cmd->state.cs.shader->min_lod_source ||
+                 cmd->state.cs.shader->lod_bias_source) &&
                 s == hk_only_variant(cmd->state.cs.shader))) {
       struct hk_api_shader *api = cmd->state.cs.shader;
       struct hk_lazy_twin_site site = {
@@ -3280,6 +3305,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .cs = cs,
          .record = sink.data,
          .needs_border = api->border_source != NULL,
+         .needs_minmax = api->minmax_source != NULL,
+         .needs_lod_bias = api->lod_bias_source != NULL,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = root,
@@ -3792,7 +3819,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !internal_graphics && !cmd->in_meta && cmd->state.cs.shader &&
       cmd->state.cs.shader->late_desc_lazy_twin &&
       (cmd->state.cs.shader->border_source ||
-       cmd->state.cs.shader->min_lod_source) &&
+       cmd->state.cs.shader->minmax_source ||
+       cmd->state.cs.shader->min_lod_source ||
+       cmd->state.cs.shader->lod_bias_source) &&
       s == hk_only_variant(cmd->state.cs.shader);
    const bool batch_indirect =
       indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
@@ -3897,6 +3926,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .record =
                sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
             .needs_border = api->border_source != NULL,
+            .needs_minmax = api->minmax_source != NULL,
+            .needs_lod_bias = api->lod_bias_source != NULL,
             .min_lod_unemulated_mask =
                api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
             .root_gpu = root_ptr,
@@ -4014,6 +4045,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .cs = cs,
          .record = sink.data,
          .needs_border = api->border_source != NULL,
+         .needs_minmax = api->minmax_source != NULL,
+         .needs_lod_bias = api->lod_bias_source != NULL,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = root_ptr,
@@ -4173,7 +4206,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (s && !linked && s->info.stage == MESA_SHADER_VERTEX)
       linked = cmd->state.gfx.linked[MESA_SHADER_VERTEX];
-   const bool g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    const bool internal = s && s->info.stage != MESA_SHADER_COMPUTE;
    const uint32_t scratch_bytes =
       (s && linked)
@@ -4186,7 +4219,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool sparse_indirect =
       g18_indirect && !internal &&
       cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr != 0;
-   if ((!g18 && dev->dev.chip != AGX_CHIP_G17G) || cs->type != HK_CS_CDM ||
+   if (!agx_chip_m5_paths(dev->dev.chip) || cs->type != HK_CS_CDM ||
        (g18 && cs->g18_dispatch_sealed) ||
        !hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill) ||
        (!g18 && (internal || s->b.info.local_size)) ||
@@ -5318,7 +5351,7 @@ hk_fused_compute_shader_eligible_ranges(
 {
    if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return false;
-   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool is_g18 = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_linked_shader *linked = s->only_linked;
    const bool is_m5 = agx_chip_g17_m5(dev->dev.chip);
    const unsigned max_spill_B =
@@ -5541,7 +5574,7 @@ hk_fused_compute_ioto_bound(const struct hk_device *dev, struct hk_shader *s,
       return ALIGN_POT(hk_fused_compute_agx2_usc_size(s->only_linked), 64u);
    if (!dev || !s || !p || !agx_chip_agx3_path(dev->dev.chip))
       return fallback;
-   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool is_g18 = agx_chip_is_agx3d(dev->dev.chip);
 
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t range_count = 0;
@@ -5620,7 +5653,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
    };
    size_t ioto_used = 0;
 
-   const bool is_g18 = dev->dev.chip == AGX_CHIP_G18G;
+   const bool is_g18 = agx_chip_is_agx3d(dev->dev.chip);
    if (is_g18) {
       if ((ioto_va & 63u) ||
           linked->b.size > AGX_USC_WINDOW_SIZE - (shader_va - dev->dev.shader_base))
@@ -6094,7 +6127,7 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
       return false;
    if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2)
       return s->only_linked != NULL;
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       struct hk_linked_shader *linked = s->only_linked;
       if (!linked ||
           !hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16))
@@ -6111,7 +6144,7 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
              !s->info.agx3_sampled_storage_valid &&
              !s->info.agx3_indexed_storage_valid;
    }
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return agx_chip_agx3bc_path(dev->dev.chip) &&
           hk_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
                                            1u << 16);
 }
@@ -7333,7 +7366,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_api_shader *api = cmd->state.cs.shader;
    const bool late_lazy =
       !cmd->in_meta && api && api->late_desc_lazy_twin &&
-      (api->border_source || api->min_lod_source) && s == hk_only_variant(api);
+      (api->border_source || api->minmax_source || api->min_lod_source ||
+       api->lod_bias_source) &&
+      s == hk_only_variant(api);
    const uint32_t orig_groups[3] = {grid.count[0], grid.count[1], grid.count[2]};
 
    struct agx_workgroup local_size =
@@ -7552,6 +7587,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          .cs = cs,
          .record = cs->last_agx2_cdm_launch,
          .needs_border = api->border_source != NULL,
+         .needs_minmax = api->minmax_source != NULL,
+         .needs_lod_bias = api->lod_bias_source != NULL,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = desc->uploaded_root.gpu,
@@ -7733,7 +7770,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0;
          fast->has_twin_sources = api->sparse_bda_source != NULL ||
                                   api->min_lod_source != NULL ||
-                                  api->border_source != NULL;
+                                  api->minmax_source != NULL ||
+                                  api->border_source != NULL ||
+                                  api->lod_bias_source != NULL;
          fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
          fast->instrs = s->b.info.stats.instrs;
          fast->has_loops = s->b.info.has_loops;
@@ -8659,7 +8698,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          hk_device_physical(hk_cmd_buffer_device(cmd));
       const struct hk_api_shader *api = fast->api_shader;
       if ((api->sparse_bda_source && p_atomic_read(&pdev->sparse_bda_residency)) ||
+          (api->lod_bias_source && p_atomic_read(&pdev->lod_bias_emulation)) ||
           hk_api_shader_needs_min_lod_twin(pdev, api) ||
+          (api->minmax_source && p_atomic_read(&pdev->minmax_emulation)) ||
           (api->border_source && p_atomic_read(&pdev->border_emulation)))
          return false;
    }
@@ -8827,7 +8868,9 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
    memcpy(out, rec, sizeof(rec));
    if (unlikely(fast->api_shader->late_desc_lazy_twin &&
                 (fast->api_shader->border_source ||
-                 fast->api_shader->min_lod_source))) {
+                 fast->api_shader->minmax_source ||
+                 fast->api_shader->min_lod_source ||
+                 fast->api_shader->lod_bias_source))) {
       const struct hk_api_shader *api = fast->api_shader;
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       struct hk_lazy_twin_site site = {
@@ -8836,6 +8879,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          .cs = cs,
          .record = out,
          .needs_border = api->border_source != NULL,
+         .needs_minmax = api->minmax_source != NULL,
+         .needs_lod_bias = api->lod_bias_source != NULL,
          .min_lod_unemulated_mask =
             api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
          .root_gpu = fast->last_root_ptr,
@@ -8947,7 +8992,9 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    if (!cmd->in_meta && cmd->state.cs.shader &&
        !(cmd->state.cs.shader->late_desc_lazy_twin &&
          (cmd->state.cs.shader->border_source ||
-          cmd->state.cs.shader->min_lod_source)) &&
+          cmd->state.cs.shader->minmax_source ||
+          cmd->state.cs.shader->min_lod_source ||
+          cmd->state.cs.shader->lod_bias_source)) &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||
         cmd->state.cs.shader->compute_opt) &&
@@ -9016,8 +9063,10 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    const bool skip_group_count =
       (baseGroupX | baseGroupY | baseGroupZ) == 0 && s != NULL &&
       (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
-      !api->sparse_bda_source && !hk_api_shader_needs_min_lod_twin(pdev, api) &&
+      !api->sparse_bda_source && !api->lod_bias_source &&
+      !hk_api_shader_needs_min_lod_twin(pdev, api) &&
       !api->border_source &&
+      !api->minmax_source &&
       !api->compute_pair && !api->identity_copy4 && !api->tensor_op_primary &&
       !api->depthwise_vec4 && !api->gemm_cmat16 && !api->gemm_cmat32 &&
       !api->gemm_cmat64 && !api->byte_stencil && !api->stencil_2d &&

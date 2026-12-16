@@ -128,19 +128,20 @@ poly_vertex_id_for_tri_adj_class(enum mesa_prim mode, uint prim, uint vert,
 uint
 poly_map_to_line_adj(uint id)
 {
-   return poly_map_adj_vertex(id, MESA_PRIM_LINES_ADJACENCY);
+   return poly_map_adj_vertex(id, MESA_PRIM_LINES_ADJACENCY, true);
 }
 
 uint
 poly_map_to_line_strip_adj(uint id)
 {
-   return poly_map_adj_vertex(id, MESA_PRIM_LINE_STRIP_ADJACENCY);
+   return poly_map_adj_vertex(id, MESA_PRIM_LINE_STRIP_ADJACENCY, true);
 }
 
 uint
-poly_map_to_tri_strip_adj(uint id)
+poly_map_to_tri_strip_adj(uint id, uint flatshade_first)
 {
-   return poly_map_adj_vertex(id, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+   return poly_map_adj_vertex(id, MESA_PRIM_TRIANGLE_STRIP_ADJACENCY,
+                              flatshade_first);
 }
 
 uint

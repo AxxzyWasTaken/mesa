@@ -315,7 +315,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
          unif->custom_border_sampler_handle[s] = -1;
          memset(unif->custom_border[s], 0, sizeof(unif->custom_border[s]));
          unif->custom_border_compare_func[s] = 0;
-         if (dev->chip == AGX_CHIP_G18G)
+         if (agx_chip_is_agx3d(dev->chip))
             unif->custom_border_compare[s] = 0;
       }
    }
@@ -351,7 +351,7 @@ agx_set_sampler_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
             }
          }
 
-         if (dev->chip == AGX_CHIP_G18G) {
+         if (agx_chip_is_agx3d(dev->chip)) {
             const struct pipe_sampler_state *state = &st->samplers[s]->base;
             const unsigned cmp = state->compare_func & 0x7u;
             const bool fixed_depth =

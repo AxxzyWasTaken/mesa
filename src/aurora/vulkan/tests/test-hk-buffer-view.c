@@ -542,6 +542,35 @@ check_agx3_g17p_unchanged(void)
       assert(meta_s.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
    }
 
+   /* G17P hk_CreateBufferView: a raw (long) view holds up to the 32-bit
+    * metadata element count; one texel more is rejected, not truncated. */
+   {
+      struct hk_buffer big;
+      init_buffer(&big, &f.dev, base_addr, (UINT64_C(1) << 32) + 16);
+      const VkDeviceSize ranges[] = {UINT32_MAX, UINT64_C(1) << 32};
+      for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
+         const VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&big),
+            .format = VK_FORMAT_R8_UINT,
+            .range = ranges[i],
+         };
+         VkBufferView bv_handle = VK_NULL_HANDLE;
+         const VkResult res = hk_CreateBufferView(hk_device_to_handle(&f.dev),
+                                                  &ci, NULL, &bv_handle);
+         if (ranges[i] > UINT32_MAX) {
+            assert(res == VK_ERROR_FORMAT_NOT_SUPPORTED);
+            continue;
+         }
+         assert(res == VK_SUCCESS);
+         VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
+         assert(view->buffer_metadata.elements == UINT32_MAX);
+         assert(view->buffer_metadata.rgb32 ==
+                AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8);
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), bv_handle, NULL);
+      }
+   }
+
    fixture_finish(&f);
 }
 
@@ -669,11 +698,15 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
          uint64_t address;
          uint64_t range;
       } overflow_cases[] = {
-         {VK_FORMAT_R8_UINT, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
-         {VK_FORMAT_R8_UINT, extra_addr + 15,
+         /* UNORM and SFLOAT: the UINT formats of these sizes are read as
+          * memory past 2^28 texels (hk_buffer_raw_kind) and skip this path. */
+         {VK_FORMAT_R8_UNORM, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
+         {VK_FORMAT_R8_UNORM, extra_addr + 15,
           (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE - 14},
-         {VK_FORMAT_R32_UINT, extra_addr + 4,
+         {VK_FORMAT_R32_SFLOAT, extra_addr + 4,
           (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE * 4},
+         /* A raw view past the 32-bit metadata element count */
+         {VK_FORMAT_R32_UINT, extra_addr + 4, UINT64_MAX & ~UINT64_C(0xf)},
       };
       for (unsigned i = 0; i < ARRAY_SIZE(overflow_cases); ++i) {
          uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
@@ -1201,7 +1234,7 @@ check_buffer_view_unsupported_formats(void)
       const VkFormat bad_formats[] = {
          VK_FORMAT_UNDEFINED,
          VK_FORMAT_R4G4_UNORM_PACK8,
-         VK_FORMAT_R64_UINT,
+         VK_FORMAT_R64_SFLOAT,
          VK_FORMAT_D24_UNORM_S8_UINT,
          VK_FORMAT_D32_SFLOAT,
          VK_FORMAT_S8_UINT,
@@ -1268,6 +1301,73 @@ check_buffer_view_unsupported_formats(void)
                  "FAIL: unsupported texel descriptors leaked heap slots (%u -> %u)\n",
                  heap_next_before, f.dev.sampled_images.next_desc);
          exit(1);
+      }
+
+      /* Positive control: VK_FORMAT_R64_UINT and VK_FORMAT_R64_SINT are
+       * supported as storage texel buffers with 64-bit atomics (backed by
+       * 8-byte R32G32_UINT descriptors), and NOT as uniform texel buffers. */
+      const VkFormat r64_formats[] = {
+         VK_FORMAT_R64_UINT,
+         VK_FORMAT_R64_SINT,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(r64_formats); ++i) {
+         const VkFormatFeatureFlags2 feat =
+            hk_get_buffer_format_features(&f.pdev, r64_formats[i]);
+         if (feat & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d advertised UNIFORM_TEXEL_BUFFER_BIT\n",
+                    (int)chip, (int)r64_formats[i]);
+            exit(1);
+         }
+         const VkFormatFeatureFlags2 required =
+            VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+         if ((feat & required) != required) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d missing storage texel features (0x%llx)\n",
+                    (int)chip, (int)r64_formats[i], (unsigned long long)feat);
+            exit(1);
+         }
+
+         VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = r64_formats[i],
+            .offset = 0,
+            .range = 64,
+         };
+         VkBufferView r64_view = VK_NULL_HANDLE;
+         VkResult res = hk_CreateBufferView(hk_device_to_handle(&f.dev),
+                                            &ci, NULL, &r64_view);
+         if (res != VK_SUCCESS || r64_view == VK_NULL_HANDLE) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d CreateBufferView returned %d\n",
+                    (int)chip, (int)r64_formats[i], (int)res);
+            exit(1);
+         }
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), r64_view, NULL);
+
+         /* Uniform descriptor buffer packing for R64_* stays null. */
+         uint8_t udesc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(udesc, 0xaa, sizeof(udesc));
+         VkDescriptorAddressInfoEXT uinfo = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = UINT64_C(0x10010000),
+            .range = 64,
+            .format = r64_formats[i],
+         };
+         hk_texel_buffer_descriptor(&f.dev, &uinfo, false, udesc);
+         if (memcmp(udesc + layout.texture, &null_tex,
+                    hk_texture_descriptor_size(gen)) != 0 ||
+             memcmp(udesc + layout.pbe, &null_pbe,
+                    hk_pbe_descriptor_size(gen)) != 0) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d uniform texel descriptor was non-null\n",
+                    (int)chip, (int)r64_formats[i]);
+            exit(1);
+         }
       }
 
       fixture_finish(&f);

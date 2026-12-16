@@ -311,7 +311,7 @@ agx_g17p_vertex_program_info(
     * preamble there must be no preamble resources at all. */
    const bool preamble_ok =
       in.has_preamble
-         ? agx_chip_native_or_m5(chip) && in.constant_program_allowed &&
+         ? agx_chip_agx3bc_path(chip) && in.constant_program_allowed &&
               in.preamble_staging_known && in.nr_preamble_gprs != 0 &&
               in.nr_preamble_gprs <= 256
          : in.nr_preamble_gprs == 0 && in.preamble_scratch_size == 0 &&

@@ -22,12 +22,20 @@ should_lower_robust_image(const nir_intrinsic_instr *intr, const void *data)
     * driver. */
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
+      /* 64-bit atomic image loads lower to raw global memory like image
+       * atomics and always need an explicit bounds predicate. */
+      if ((nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+          intr->def.bit_size == 64)
+         return true;
       /* A formatless load's out-of-bounds value depends on the bound view's
        * format, which the common lowering cannot see. The texture lowering
        * predicates it with the view's descriptor instead. */
       return options->lower_loads_and_stores &&
              nir_intrinsic_format(intr) != PIPE_FORMAT_NONE;
    case nir_intrinsic_image_deref_store:
+      if ((nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+          nir_src_bit_size(intr->src[3]) == 64)
+         return true;
       return options->lower_loads_and_stores;
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:

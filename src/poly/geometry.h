@@ -397,9 +397,21 @@ struct poly_geometry_params {
     * layout() declared input class.
     */
    uint32_t input_topology;
+
+   /* For PerVertexKHR fragment inputs: bytes of per_vertex_buffer each input
+    * primitive takes (0: none), set by the CPU. The rasterization variant
+    * stores the per_vertex_outputs of each vertex it shades there, laid out
+    * as the vertex output buffer (poly_tcs_in_offs_el()) with output vertex
+    * (unrolled primitive * vertices_out + output vertex). Allocated by the
+    * CPU for a direct draw, by the GS indirect setup kernel for an indirect
+    * one. per_vertex_buffer and per_vertex_outputs follow each other as
+    * poly_vertex_params::output_buffer and outputs do. */
+   uint32_t per_vertex_stride_B;
+   uint64_t per_vertex_buffer;
+   uint64_t per_vertex_outputs;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 87 * 4,
-              "struct poly_geometry_params must be 87 words");
+static_assert(sizeof(struct poly_geometry_params) == 92 * 4,
+              "struct poly_geometry_params must be 92 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,
@@ -593,7 +605,7 @@ poly_decomposed_prims_for_vertices_with_tess(enum mesa_prim prim, int vertices,
  * SR 0xdd and therefore never observes a remap the prolog performed.
  */
 static inline unsigned
-poly_map_adj_vertex(unsigned id, enum mesa_prim prim)
+poly_map_adj_vertex(unsigned id, enum mesa_prim prim, bool flatshade_first)
 {
    if (prim == MESA_PRIM_LINES_ADJACENCY) {
       /* Sequence (1, 2), (5, 6), (9, 10), ... */
@@ -604,15 +616,17 @@ poly_map_adj_vertex(unsigned id, enum mesa_prim prim)
    } else if (prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
       /* Sequence (0, 2, 4), (2, 6, 4), (4, 6, 8), (6, 10, 8). Dividing through
        * by two this is a plain triangle strip, with odd triangles' winding
-       * order flipped. */
+       * order flipped. Vulkan orders odd triangle t as (t, t + 2, t + 1) with
+       * the first vertex provoking and (t + 1, t, t + 2) with the last, so the
+       * list's provoking vertex and the PerVertexKHR order follow the mode. */
       unsigned strip_prim = id / 3;
       unsigned vtx = id % 3;
 
       if ((strip_prim % 2) == 1) {
-         if (vtx == 1)
-            vtx = 2;
-         else if (vtx == 2)
-            vtx = 1;
+         if (flatshade_first)
+            vtx = vtx == 0 ? 0 : 3 - vtx;
+         else
+            vtx = vtx == 2 ? 2 : 1 - vtx;
       }
 
       return 2 * (strip_prim + vtx);
@@ -771,7 +785,7 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
     * be precompiled for AGX3; see poly_heap_try_alloc_offs(). An exhausted
     * heap draws nothing: the counts are zeroed and each buffer is left at the
     * heap base, in bounds and unread. */
-   uint count_offs = 0, vertex_offs = 0, index_offs = 0;
+   uint count_offs = 0, vertex_offs = 0, index_offs = 0, per_vertex_offs = 0;
    bool allocated = true;
 
    if (is_prefix_summing) {
@@ -788,8 +802,14 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
          heap, min(indices, (uint64_t)UINT32_MAX + 1) * 4, &index_offs);
    }
 
+   if (p->per_vertex_stride_B) {
+      uint64_t size_B = (uint64_t)p->input_primitives * p->per_vertex_stride_B;
+      allocated &= size_B <= UINT32_MAX &&
+                   poly_heap_try_alloc_offs(heap, size_B, &per_vertex_offs);
+   }
+
    if (!allocated) {
-      count_offs = vertex_offs = index_offs = 0;
+      count_offs = vertex_offs = index_offs = per_vertex_offs = 0;
       p->draw.index_count = 0;
       poly_vertex_params_set_draw(vp, 0, 0);
       poly_geometry_params_set_draw(p, prim, shape, max_indices, 0, 0);
@@ -806,6 +826,9 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
       p->draw.first_index = index_offs / 4;
       p->output_index_buffer = (global uint *)(heap->base + index_offs);
    }
+
+   if (p->per_vertex_stride_B)
+      p->per_vertex_buffer = (uintptr_t)(heap->base + per_vertex_offs);
 }
 
 

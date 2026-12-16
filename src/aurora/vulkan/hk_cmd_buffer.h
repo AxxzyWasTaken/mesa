@@ -42,7 +42,7 @@
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
 #include "hk_fragment_main_tests.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_shader.h"
 #include "hk_compute_pair.h"
 #include "hk_sync.h"
@@ -54,7 +54,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_drm_render_core.h"
 #include "hk_attachment_footprint.h"
-#include "hk_g17p_patch.h"
+#include "hk_agx3b_patch.h"
 #include "hk_ioto_arena_core.h"
 #include "hk_nir_root_size.h"
 #include "hk_pipeline_statistics_core.h"
@@ -401,8 +401,8 @@ struct hk_root_descriptor_table {
     * (hk_mesh_info::spill_B): the command buffer's slot pool. */
    struct agx_mesh_spill_root mesh_spill;
 
-   /* Device-private overflow spinlock table for 64-bit shared atomics when
-    * user shared memory leaves < 4 B below the 32 KiB threadgroup limit. */
+   /* Device-private 256 KiB (65536 32-bit slots) spinlock table for 64-bit
+    * global atomics and 32 KiB overflow 64-bit shared atomics. */
    uint64_t shared_atomic64_locks;
 
    /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
@@ -1730,9 +1730,11 @@ struct hk_agx3_direct_draw_fast {
    uint64_t root;
    uint32_t sync_epoch;
    uint32_t border_free_stages;
+   uint32_t minmax_free_stages;
    uint32_t min_lod_free_stages;
    uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
+   uint32_t lod_bias_free_stages;
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
@@ -1919,6 +1921,7 @@ struct hk_graphics_state {
    /* Stages bound to a shader compiled without custom-border emulation that
     * has an emulating twin to switch to once the device needs it. */
    uint32_t border_free_stages;
+   uint32_t minmax_free_stages;
 
    /* Stages bound to a shader with un-emulated image-view minLod candidate
     * classes that has an emulating twin to switch to once a matching view
@@ -1930,10 +1933,19 @@ struct hk_graphics_state {
     * that has a guarded twin to switch to once a sparse buffer exists. */
    uint32_t sparse_bda_free_stages;
 
+   /* Stages bound to a Gen4-sampler shader compiled without software LOD-bias
+    * lowering that has a biased twin to switch to once a non-zero mipLodBias
+    * sampler exists. */
+   uint32_t lod_bias_free_stages;
+
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
     * NULL to draw with the bound fragment shader itself. */
    struct hk_api_shader *mesh_fs;
+
+   /* The bound mesh and geometry shaders as bound, while their per-vertex
+    * twins may stand in for them (hk_select_per_vertex()). */
+   struct hk_api_shader *mesh_base, *gs_base;
 
    /* The zs_self_dep twin of the bound fragment shader while a dynamic
     * depth/stencil feedback loop is enabled (hk_fbl_twin()), or NULL. */
@@ -4926,8 +4938,12 @@ struct hk_cmd_buffer {
    struct util_dynarray lazy_twin_sites;
    struct util_dynarray lazy_twin_bos;
    bool lazy_twin_needs_border;
+   bool lazy_twin_needs_minmax;
+   bool lazy_twin_needs_lod_bias;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
+   uint32_t lazy_twin_patched_minmax;
+   uint32_t lazy_twin_patched_lod_bias;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
 
@@ -5061,6 +5077,8 @@ struct hk_lazy_twin_site {
    void *record;
 
    bool needs_border;
+   bool needs_minmax;
+   bool needs_lod_bias;
    uint32_t min_lod_unemulated_mask;
 
    uint64_t root_gpu;
@@ -6246,8 +6264,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
     * rather than appending a helper after later dependent streams. */
    if (compute && *ptr && cmd->state.imm_write_recording &&
        (*ptr)->stats.cmds > 0 &&
-       agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip) &&
-       !agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip)) {
+       agx_chip_isa_encoding(hk_cmd_buffer_device(cmd)->dev.chip) ==
+          AGX_ISA_ENCODING_AGX3D) {
       hk_cmd_buffer_end_compute_internal(cmd, ptr);
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
@@ -6980,7 +6998,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
 static inline uint32_t
 hk_compute_attachment_limit(const struct hk_device *dev)
 {
-   if (!agx_chip_native_or_g18g(dev->dev.chip) ||
+   if (!agx_chip_uses_attachment_hints(dev->dev.chip) ||
        !dev->dev.params.max_attachments)
       return 0;
 
@@ -7480,7 +7498,7 @@ static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3bc_path(chip);
 }
 
 /* Check whether any bound pre-rasterization stage reads images or writes
@@ -7899,7 +7917,7 @@ hk_compute_launch_takes_scratch(const struct agx_device *dev)
 {
    if (agx_chip_g17_m5(dev->chip))
       return dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
-   if (dev->chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(dev->chip))
       return agx_g18_compute_resources(dev);
    return true;
 }
@@ -7926,7 +7944,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (dev->dev.chip == AGX_CHIP_G18G) {
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
       hk_dispatch_g17g_native(cmd, cs, s, grid, local_size);
       return;
    }

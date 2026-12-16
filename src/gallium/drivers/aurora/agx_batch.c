@@ -105,7 +105,7 @@ agx_append_split_compute(struct util_dynarray *cmdbuf,
 /* The J873 BO-ownership trace; other chips keep agx3c's batch log. */
 #define g18_batch_debug(batch, fmt, ...)                                       \
    do {                                                                        \
-      if (agx_device(batch->ctx->base.screen)->chip == AGX_CHIP_G18G)          \
+      if (agx_chip_is_agx3d(agx_device(batch->ctx->base.screen)->chip))          \
          batch_debug(batch, fmt, ##__VA_ARGS__);                               \
    } while (0)
 
@@ -1701,7 +1701,7 @@ agx_append_render_command(struct agx_device *dev, struct agx_batch *batch,
 
    /* G18 uses the same tail for its graphics resources. V2 places the
     * prefixes after the ray-query state, V1 immediately after the priors. */
-   if ((split_vdm || split_cdm) && agx_chip_native_or_m5(dev->chip)) {
+   if ((split_vdm || split_cdm) && agx_chip_agx3bc_path(dev->chip)) {
       if (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) {
          struct drm_asahi_cmd_render_staged staged = {
             .render.legacy.legacy = *render,
@@ -1750,7 +1750,7 @@ agx_append_render_command(struct agx_device *dev, struct agx_batch *batch,
       cmd.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
    header.size =
-      dev->chip == AGX_CHIP_G18G ? sizeof(cmd) : agx_render_command_size(dev);
+      agx_chip_is_agx3d(dev->chip) ? sizeof(cmd) : agx_render_command_size(dev);
    util_dynarray_append(cmdbuf, header);
    util_dynarray_append_array(cmdbuf, uint8_t, &cmd, header.size);
 }
@@ -2479,7 +2479,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * recorded dispatch carries no work -- the dispatch that opened the CDM
     * stream was refused -- and a stream without a launch is what M5 firmware
     * linked and never retired, so do not send it; the render still goes. */
-   if (compute && !batch->native_rejected && dev->chip == AGX_CHIP_G18G &&
+   if (compute && !batch->native_rejected && agx_chip_is_agx3d(dev->chip) &&
        !cdm_dispatch_count) {
       compute = NULL;
       batch->compute_dropped = true;
@@ -2488,6 +2488,27 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
                    "no work");
          batch->native_rejected = true;
       }
+   }
+
+   /* Legacy G15 kernels reject compressed stencil and reject compressed depth
+    * whenever layers != 1 or samples != 1. Private attachments are
+    * pre-decompressed in agx_set_framebuffer_state() and unsupported
+    * compressed Z/S imports are rejected at import; fail closed here if an
+    * un-decompressable resource still reaches render submission (e.g. a
+    * single-layer depth import bound into a layered framebuffer). */
+   if (render && !batch->native_rejected &&
+       agx_dev_g15_legacy_zls_compression_restricted(dev) &&
+       (render->stencil.comp_base || render->stencil.comp_stride ||
+        (render->depth.comp_base &&
+         (render->layers != 1 || render->samples != 1)))) {
+      mesa_loge("aurora: dropping render batch %u with unsupported legacy G15 "
+                "compressed ZLS (layers=%u samples=%u depth_comp=%#llx "
+                "stencil_comp=%#llx/%#x)",
+                agx_batch_idx(batch), render->layers, render->samples,
+                (unsigned long long)render->depth.comp_base,
+                (unsigned long long)render->stencil.comp_base,
+                render->stencil.comp_stride);
+      batch->native_rejected = true;
    }
 
    if (batch->native_rejected) {
@@ -3163,7 +3184,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          /* G18G only: a dispatch that bound texture or image state asks the
           * kernel for the native texture compute mode. M5's kernel refuses
           * the bit, and no other chip takes this split. */
-         const bool g18g = dev->chip == AGX_CHIP_G18G;
+         const bool g18g = agx_chip_is_agx3d(dev->chip);
          const bool g18_compute_res = agx_g18_compute_resources(dev);
          /* Pre-layout G18 kernels (without DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES)
           * admitted texture mode under bit 1 and reject bit 18

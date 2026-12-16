@@ -130,7 +130,7 @@ agx_shader_equal(agx_context *A, agx_context *B)
 
 #ifdef __cplusplus
 /* The helpers below use C++ default arguments; C tests (for example
- * test-agx3-m5-instructions.c) only need the builder helpers above. */
+ * test-agx3c-instructions.c) only need the builder helpers above. */
 
 /* nir_builder's named-argument macros expand to an initializer that mixes a
  * positional element with designators, which C++ rejects as a C99 extension.

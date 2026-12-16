@@ -249,7 +249,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    const bool keep_binary = uncompiled->type == MESA_SHADER_VERTEX ||
                             uncompiled->type == MESA_SHADER_TESS_EVAL ||
                             uncompiled->type == MESA_SHADER_FRAGMENT ||
-                            agx_chip_native_or_m5(screen->dev.chip);
+                            agx_chip_agx3bc_path(screen->dev.chip);
 
    if (size) {
       binary->b.binary = malloc(size);
@@ -436,7 +436,7 @@ agx_disk_cache_init(struct agx_screen *screen)
     * (agx_get_fs_structure_flags()) selects code paths that must never share
     * persistent shader entries. */
    if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS) ||
-       screen->dev.chip == AGX_CHIP_G18G)
+       agx_chip_is_agx3d(screen->dev.chip))
       return;
 
    const char *renderer = screen->pscreen.get_name(&screen->pscreen);

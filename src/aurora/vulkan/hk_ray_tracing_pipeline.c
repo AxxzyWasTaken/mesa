@@ -49,7 +49,7 @@
 #include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
-#include "hk_nir_m5_rt_packet.h"
+#include "hk_nir_agx3c_rt_packet.h"
 #include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -4570,7 +4570,7 @@ hk_compile_rt_kernel(
       compiler.callable_dispatch = false;
    }
 
-   if (dev->dev.chip == AGX_CHIP_G18G &&
+   if (agx_chip_is_agx3d(dev->dev.chip) &&
        hk_rt_estimate_stack_size(&compiler, pipeline,
                                  create_info->maxPipelineRayRecursionDepth) >
           HK_G18G_RT_TPS_STACK_LIMIT) {
@@ -4997,7 +4997,7 @@ hk_compile_rt_kernel(
 static bool
 hk_rt_per_raygen_kernels(const struct hk_device *dev)
 {
-   return agx_chip_native_or_m5(dev->dev.chip);
+   return agx_chip_agx3bc_path(dev->dev.chip);
 }
 
 /*

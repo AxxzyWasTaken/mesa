@@ -56,7 +56,7 @@
 #include "hk_pipeline_statistics_core.h"
 #include "util/libsync.h"
 #include "util/cache_ops.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "util/list.h"
 #include "util/log.h"
@@ -1110,7 +1110,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * render pass whose known primitive count is at most four, and never for
     * a continued pass or one with uncounted (indirect, mesh) work. This
     * stream's bound counts every draw of the whole pass, so it proves that. */
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3bc_path(dev->dev.chip) &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
        cs->g17p_pass_begins && cs->g17p_pass_ends &&
        cs->g17p_primitive_bound <= 4) {
@@ -1269,7 +1269,7 @@ asahi_append_compute_attachments(struct hk_device *dev,
    /* Attachment spans are hints for the native AGX3 firmware interface.
     * AGX2 has never sent them, so G13 and G14 keep that submission. G18G
     * (M6) sends them as well. */
-   if (!agx_chip_native_or_g18g(dev->dev.chip))
+   if (!agx_chip_uses_attachment_hints(dev->dev.chip))
       return;
 
    /* The kernel takes only mapped spans, and an unbound page of a sparse
@@ -1371,7 +1371,7 @@ static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
 {
    unsigned limit = hk_drm_submit_command_limit(
-      dev->dev.chip != AGX_CHIP_G13X && !HK_PERF(dev, NOBATCH),
+      agx_chip_supports_submit_batching(dev->dev.chip) && !HK_PERF(dev, NOBATCH),
       dev->dev.params.max_commands_per_submission);
    return dev->submit_batch_size ? MIN2(limit, dev->submit_batch_size) : limit;
 }
@@ -6073,7 +6073,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
-   const bool native_attachments = agx_chip_native_or_g18g(dev->dev.chip);
+   const bool native_attachments = agx_chip_uses_attachment_hints(dev->dev.chip);
    const bool fragment_attachments = agx_uses_fragment_attachments(&dev->dev);
    const bool has_compute_res = hk_queue_compute_resources(dev);
    const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
@@ -6971,7 +6971,7 @@ check_ts_aliases:
    const bool cumulative_signals = hk_queue_uses_cumulative_signals(&dev->dev);
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3bc_path(dev->dev.chip) &&
       post_strip_command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines,
@@ -8072,7 +8072,7 @@ check_ts_aliases:
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
             const bool g18_render_scratch =
-               dev->dev.chip == AGX_CHIP_G18G &&
+               agx_chip_is_agx3d(dev->dev.chip) &&
                (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
                 cs->g18_render_resources.fragment_scratch_bytes != 0u);
             if (g18_render_scratch) {
@@ -8694,7 +8694,9 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
    if (as && as != queue && !vk_queue_is_emulated(&as->vk))
       return false;
 
-   if (dev->dev.chip == AGX_CHIP_G16G)
+   if (agx_chip_native_agx3(dev->dev.chip) &&
+       agx_chip_submission_model(dev->dev.chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL))
       return hk_pack_atomics_choice(true, opt, queue->sib.count);
 
    /* Check the chip default / option and cheap in-memory queue/kick guards
@@ -13775,7 +13777,7 @@ hk_render_pack_note_boundary(struct hk_device *dev,
 bool
 hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
 {
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return agx_chip_agx3bc_path(dev->dev.chip) &&
           hk_ts_carrier_supported(dev->dev.chip) &&
           !dev->dev.is_virtio &&
           (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
@@ -14958,7 +14960,7 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
        !dev->lead_ts_detach_enabled || submit->buffer_bind_count ||
        submit->image_bind_count || submit->image_opaque_bind_count ||
        queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
-       !agx_chip_native_or_m5(dev->dev.chip) ||
+       !agx_chip_agx3bc_path(dev->dev.chip) ||
        !hk_ts_carrier_supported(dev->dev.chip) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return false;
@@ -16049,7 +16051,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
-                p_atomic_read(&pdev->min_lod_emulation_mask))) {
+                p_atomic_read(&pdev->minmax_emulation) ||
+                p_atomic_read(&pdev->min_lod_emulation_mask) ||
+                p_atomic_read(&pdev->lod_bias_emulation))) {
       VkResult twin_res = hk_submit_patch_lazy_twin_sites(
          dev, submit->command_buffers, submit->command_buffer_count,
          force_full_lazy_twins);
@@ -16352,7 +16356,7 @@ hk_queue_resolve_drm_priority(enum agx_chip chip,
     * relative priorities stay a hint, as the spec allows. An explicit global
     * class takes precedence. No scheduling work is needed during submission.
     */
-   if (agx_chip_native_or_m5(chip) && !priority_info &&
+   if (agx_chip_agx3bc_path(chip) && !priority_info &&
        pCreateInfo->pQueuePriorities &&
        pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
       drm_priority = DRM_ASAHI_PRIORITY_LOW;

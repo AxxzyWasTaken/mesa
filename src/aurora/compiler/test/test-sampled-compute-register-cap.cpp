@@ -6,7 +6,7 @@
 #include "agx_test.h"
 extern "C" {
 #include "compiler/nir/nir_builder.h"
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
 }

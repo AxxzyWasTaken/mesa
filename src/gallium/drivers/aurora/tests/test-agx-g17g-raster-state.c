@@ -21,7 +21,7 @@
 #include "util/u_simple_shaders.h"
 #include "util/u_math.h"
 #include "util/xmlconfig.h"
-#include "aurora/lib/agx_m5_va.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_ppp_hal300_depth_bias_scissor_core.h"
 #include "aurora/lib/agx_ppp_viewport_payload_core.h"
 #include "aurora/lib/agx_vdm_ppp_state_core.h"

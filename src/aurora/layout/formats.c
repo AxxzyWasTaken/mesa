@@ -117,6 +117,13 @@ const struct ail_pixel_format_entry ail_pixel_format[PIPE_FORMAT_COUNT] = {
    AIL_FMT(R32G32B32X32_SINT,       R32G32B32A32,          SINT,  I32),
    AIL_FMT(R32G32B32A32_SINT,       R32G32B32A32,          SINT,  I32),
 
+   /* 64-bit integer storage images and texel buffers
+    * (VK_EXT_shader_image_atomic_int64): backed by 8-byte R32G32 descriptors
+    * and lowered in NIR. Not renderable, not directly sampled, and never
+    * losslessly compressed. */
+   AIL_FMT(R64_UINT,                R32G32,                UINT,  _),
+   AIL_FMT(R64_SINT,                R32G32,                SINT,  _),
+
    AIL_FMT(Z16_UNORM,               R16,                   UNORM, _),
    AIL_FMT(Z32_FLOAT,               R32,                   FLOAT, _),
    AIL_FMT(Z32_FLOAT_S8X24_UINT,    R32,                   FLOAT, _),

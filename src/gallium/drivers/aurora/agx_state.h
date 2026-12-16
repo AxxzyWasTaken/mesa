@@ -2070,7 +2070,7 @@ agx_shadow_gather_custom_border(enum agx_chip chip)
 static inline size_t
 agx_stage_uniforms_size(enum agx_chip chip)
 {
-   if (chip == AGX_CHIP_G18G)
+   if (agx_chip_is_agx3d(chip))
       return sizeof(struct agx_stage_uniforms);
 
    /* One word past lod_bias gives a lone lod_bias[31] the padding half that
