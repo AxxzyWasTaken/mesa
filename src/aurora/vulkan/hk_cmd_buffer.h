@@ -2081,10 +2081,11 @@ struct hk_graphics_state {
        * (hk_g17p_texture_state_pointer). */
       uint64_t published[2];
       uint64_t address;
-      /* A misaligned texture is copied, so its bytes can change even when
-       * both GPU addresses stay the same. */
-      const struct hk_descriptor_set *set;
-      uint32_t update_seq;
+      /* A misaligned texture is copied (hk_g17p_texture_state_copy_B() bytes
+       * of the record), so its bytes can change even when both GPU addresses
+       * stay the same. The bytes the copy was made from; 0 if not copied. */
+      uint32_t source_B;
+      uint8_t source[sizeof(struct hk_sampled_image_descriptor)];
    } g17p_combined_sampler_pointers[32];
 
    /* Dynamic graphics state snapshot for g17p_bind_tail (kept out of
@@ -5832,6 +5833,15 @@ uint64_t hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
  * holds when the commands execute.
  */
 #define HK_G17P_TEXTURE_STATE_ALIGN 32
+
+/* Bytes of the record hk_g17p_texture_state_pointer() copies when its
+ * available_B bytes start at a misaligned texture word. */
+static inline uint32_t
+hk_g17p_texture_state_copy_B(uint32_t available_B)
+{
+   return MIN2(available_B,
+               (uint32_t)sizeof(struct hk_sampled_image_descriptor));
+}
 
 uint64_t hk_g17p_texture_state_pointer(struct hk_cmd_buffer *cmd,
                                        uint64_t texture_va,

@@ -734,6 +734,18 @@ test_g17p_fast_direct_dispatch(void)
    printf("PASS test_g17p_fast_direct_dispatch\n");
 }
 
+/* The texture state a published combined-sampler pointer pair points at. */
+static const uint8_t *
+published_texture(struct hk_cmd_buffer *cmd, uint64_t pointers_va)
+{
+   const uint8_t *map = cmd->uploader.main.map;
+   const uint64_t base = cmd->uploader.main.base;
+   uint64_t texture;
+   memcpy(&texture, map + (pointers_va - base), sizeof(texture));
+   assert(!(texture & (HK_G17P_TEXTURE_STATE_ALIGN - 1)));
+   return map + (texture - base);
+}
+
 /* An identical program alone does not prove a hit. The slow path can reuse
  * that program too, but it would have to repopulate the admission memo. */
 static void
@@ -830,10 +842,13 @@ test_fragment_range_replay(void)
    memcpy(&texture, map + (updated - cmd->uploader.main.base), sizeof(texture));
    assert(map[texture - cmd->uploader.main.base] == 42);
 
+   /* Another set at the same address re-records the launch, but its bytes
+    * are the ones copied, so the copy is reused. */
    struct hk_descriptor_set other = set;
    desc->sets[0] = &other;
    check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
-   assert(cached->loader_ranges[0].address != updated);
+   assert(gfx->g17p_launch[1][slot].sampler_set == &other);
+   assert(cached->loader_ranges[0].address == updated);
    desc->root.sets[0] = other.addr = 0x400000;
    check_fragment_replay(cmd, &fs, &linked, HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
    assert(gfx->g17p_launch[1][slot].sampler_set_addr == other.addr);
@@ -849,6 +864,97 @@ test_fragment_range_replay(void)
    assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
    desc->push_active = 0;
    desc->push[0] = NULL;
+
+   /* Two sampled descriptors; the shader samples the second, whose texture
+    * word at byte 72 is misaligned. Its copy is reused while the 72 bytes it
+    * was made from are unchanged: after a write to the first descriptor,
+    * and from collection to collection with set 0 pushed. A changed texture
+    * word or software field makes a new copy. */
+   {
+      const unsigned tex_B = sizeof(struct hk_sampled_image_descriptor);
+      const uint16_t sampler_index = 1;
+      uint8_t pair[2 * sizeof(struct hk_sampled_image_descriptor)];
+      for (unsigned i = 0; i < sizeof(pair); ++i)
+         pair[i] = i;
+      memcpy(pair + tex_B + 40, &sampler_index, sizeof(sampler_index));
+      struct hk_descriptor_set two = {
+         .layout = &layout, .mapped_ptr = pair, .addr = 0x380000,
+         .size = sizeof(pair),
+      };
+      desc->sets[0] = &two;
+      desc->root.sets[0] = two.addr;
+      fs.info.agx3_combined_sampler.texture_offset_B = tex_B;
+      fs.info.agx3_combined_sampler.sampler_index_offset_B = tex_B + 40;
+
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      const uint64_t first = cached->loader_ranges[0].address;
+      assert(!memcmp(published_texture(cmd, first), pair + tex_B, tex_B));
+
+      unsigned programs = cmd->ioto.programs;
+      unsigned offset = cmd->uploader.main.offset;
+      pair[4] ^= 0xff;
+      two.update_seq++;
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      assert(gfx->g17p_launch[1][slot].sampler_update_seq == two.update_seq);
+      assert(cached->loader_ranges[0].address == first);
+      assert(cmd->ioto.programs == programs);
+      assert(cmd->uploader.main.offset == offset);
+
+      /* A software field past the texture word, read by descriptor crawls. */
+      pair[tex_B + 60] ^= 0xff;
+      two.update_seq++;
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      const uint64_t field = cached->loader_ranges[0].address;
+      assert(field != first);
+      assert(!memcmp(published_texture(cmd, field), pair + tex_B, tex_B));
+
+      pair[tex_B + 4] ^= 0xff;
+      two.update_seq++;
+      check_fragment_replay(cmd, &fs, &linked,
+                            HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER);
+      const uint64_t word = cached->loader_ranges[0].address;
+      assert(word != field && word != first);
+      assert(!memcmp(published_texture(cmd, word), pair + tex_B, tex_B));
+
+      struct hk_push_descriptor_set *pushed = calloc(1, sizeof(*pushed));
+      assert(pushed && sizeof(pushed->data) >= sizeof(pair));
+      memcpy(pushed->data, pair, sizeof(pair));
+      desc->sets[0] = NULL;
+      desc->push[0] = pushed;
+      desc->push_active = 1;
+      desc->root.sets[0] = 0x390000;
+      assert(hk_upload_usc_words(cmd, &fs, &linked));
+      assert(!hk_g17p_launch_slot_valid(gfx, 1, slot));
+      const uint64_t push_first = cached->loader_ranges[0].address;
+      assert(!memcmp(published_texture(cmd, push_first), pair + tex_B, tex_B));
+      programs = cmd->ioto.programs;
+      offset = cmd->uploader.main.offset;
+      for (unsigned i = 0; i < 4; ++i) {
+         pushed->data[i] ^= 0xff;
+         assert(hk_upload_usc_words(cmd, &fs, &linked));
+         assert(cached->loader_ranges[0].address == push_first);
+      }
+      assert(cmd->ioto.programs == programs);
+      assert(cmd->uploader.main.offset == offset);
+      pushed->data[tex_B + 60] ^= 0xff;
+      assert(hk_upload_usc_words(cmd, &fs, &linked));
+      const uint64_t push_field = cached->loader_ranges[0].address;
+      assert(push_field != push_first);
+      assert(!memcmp(published_texture(cmd, push_field),
+                     pushed->data + tex_B, tex_B));
+
+      desc->push_active = 0;
+      desc->push[0] = NULL;
+      free(pushed);
+      desc->sets[0] = NULL;
+      desc->root.sets[0] = other.addr;
+      fs.info.agx3_combined_sampler.texture_offset_B = 0;
+      fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
+      hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   }
 
    /* Preserve the tile layout and spill flag but change attachment data. */
    fs.info.agx3_combined_sampler_valid = false;

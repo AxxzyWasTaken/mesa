@@ -2083,6 +2083,139 @@ measure_relaunch(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
    }
 }
 
+/* This thread's CPU time: a recording thread's cost, without the time a
+ * loaded host spends running other work. */
+static uint64_t
+thread_cpu_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* A combined-sampler fragment shader sampling one of two 72-byte sampled
+ * descriptors in set 0: the first (texture word at byte 0, aligned) or the
+ * second (byte 72, misaligned, so the driver publishes a 32-byte-aligned
+ * copy of its record). Recollect the fragment ranges on every draw, either
+ * with a write to the other descriptor of a static set 0 (its update_seq
+ * moves) or with set 0 pushed. Each draw should reuse one copy, one pointer
+ * pair and one Ioto program. The control mode changes a software field of
+ * the copied record on every draw, which must make a new copy each time.
+ * The arena and the pool are rewound every 64 draws so that a driver
+ * copying on every draw can be timed too; programs and pool bytes are
+ * counted over the first 64 draws. Time is the thread's CPU time. All modes
+ * are printed before anything is checked. */
+static void
+misaligned_relaunch_bench(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                          struct hk_linked_shader *linked,
+                          struct hk_descriptor_set_layout *layout,
+                          unsigned batches)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   const unsigned tex_B = sizeof(struct hk_sampled_image_descriptor);
+   const uint16_t sampler_index = 1;
+   uint8_t data[2 * sizeof(struct hk_sampled_image_descriptor)];
+   for (unsigned i = 0; i < sizeof(data); ++i)
+      data[i] = i;
+   memcpy(data + 40, &sampler_index, sizeof(sampler_index));
+   memcpy(data + tex_B + 40, &sampler_index, sizeof(sampler_index));
+   struct hk_descriptor_set set = {
+      .layout = layout, .mapped_ptr = data, .addr = 0x380000,
+      .size = sizeof(data),
+   };
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   CHECK(push && sizeof(push->data) >= sizeof(data));
+   memcpy(push->data, data, sizeof(data));
+   struct hk_descriptor_set *const saved_set = desc->sets[0];
+   const uint64_t saved_root_set = desc->root.sets[0];
+   const struct agx_g17p_combined_sampler_binding saved_binding =
+      fs->info.agx3_combined_sampler;
+
+   enum { SET_WRITE, PUSH_SET, PUSH_FIELD_WRITE };
+   static const struct {
+      const char *name;
+      bool misaligned;
+      unsigned kind;
+   } modes[] = {
+      {"aligned_set_write", false, SET_WRITE},
+      {"aligned_push_set", false, PUSH_SET},
+      {"misaligned_set_write", true, SET_WRITE},
+      {"misaligned_push_set", true, PUSH_SET},
+      {"misaligned_push_field_write", true, PUSH_FIELD_WRITE},
+   };
+   unsigned programs_64[ARRAY_SIZE(modes)], bytes_64[ARRAY_SIZE(modes)];
+   const unsigned draws = batches * 16;
+   for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+      const unsigned bound_B = modes[m].misaligned ? tex_B : 0;
+      /* A byte of the descriptor the shader does not sample, or a software
+       * field (past the texture word) of the one it does. */
+      const unsigned write_B = modes[m].kind == PUSH_FIELD_WRITE
+                                  ? bound_B + 60
+                                  : (bound_B ? 4 : tex_B + 4);
+      fs->info.agx3_combined_sampler.texture_offset_B = bound_B;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = bound_B + 40;
+      if (modes[m].kind == SET_WRITE) {
+         desc->sets[0] = &set;
+         desc->root.sets[0] = set.addr;
+      } else {
+         desc->sets[0] = NULL;
+         desc->push[0] = push;
+         desc->push_active = 1;
+         desc->root.sets[0] = 0x390000;
+      }
+      uint8_t *const written =
+         modes[m].kind == SET_WRITE ? data : push->data;
+      hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+      CHECK(hk_upload_usc_words(cmd, fs, linked));
+      const uint32_t cursor = cmd->ioto.cursor;
+      const uint32_t offset = cmd->uploader.main.offset;
+      const uint32_t programs = cmd->ioto.programs;
+      programs_64[m] = bytes_64[m] = 0;
+      const uint64_t start = thread_cpu_ns();
+      for (unsigned d = 0; d < draws; ++d) {
+         if (d && d % 64 == 0) {
+            cmd->ioto.cursor = cursor;
+            cmd->uploader.main.offset = offset;
+         }
+         if (modes[m].kind != PUSH_SET) {
+            written[write_B]++;
+            set.update_seq++;
+         }
+         hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+         CHECK(hk_upload_usc_words(cmd, fs, linked));
+         if (d == MIN2(draws, 64) - 1) {
+            programs_64[m] = cmd->ioto.programs - programs;
+            bytes_64[m] = cmd->uploader.main.offset - offset;
+         }
+      }
+      const uint64_t elapsed = thread_cpu_ns() - start;
+      cmd->ioto.cursor = cursor;
+      cmd->uploader.main.offset = offset;
+      printf("relaunch_%s draws=%u cpu_ns_per_draw=%.2f "
+             "draws_per_cpu_s=%.0f programs_per_64=%u "
+             "pool_bytes_per_64=%u\n",
+             modes[m].name, draws, (double)elapsed / draws,
+             draws * 1e9 / (double)elapsed, programs_64[m], bytes_64[m]);
+      desc->push_active = 0;
+      desc->push[0] = NULL;
+   }
+
+   desc->sets[0] = saved_set;
+   desc->root.sets[0] = saved_root_set;
+   fs->info.agx3_combined_sampler = saved_binding;
+   free(push);
+   hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+      if (modes[m].kind == PUSH_FIELD_WRITE) {
+         CHECK(programs_64[m] == MIN2(draws, 64) && bytes_64[m]);
+      } else {
+         CHECK(programs_64[m] == 0 && bytes_64[m] == 0);
+      }
+   }
+}
+
 static void
 range_relaunch_bench(struct fixture *f, struct hk_linked_shader *linked,
                      unsigned batches)
@@ -2104,6 +2237,7 @@ range_relaunch_bench(struct fixture *f, struct hk_linked_shader *linked,
    fs.info.agx3_combined_sampler_valid = true;
    fs.info.agx3_combined_sampler.sampler_index_offset_B = 32;
    measure_relaunch(cmd, &fs, linked, "combined_sampler", batches);
+   misaligned_relaunch_bench(cmd, &fs, linked, &layout, batches);
 
    fs.info.agx3_combined_sampler_valid = false;
    linked->g17p_emrt_heap_base = 8;
