@@ -1039,10 +1039,130 @@ check_chip(enum agx_chip chip, unsigned clusters)
    free(instance);
 }
 
+static void
+check_agx2_early_reject(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   agx_bg_eot_init(&dev->bg_eot, &dev->dev);
+
+   const struct vk_multisample_state ms = {
+      .rasterization_samples = 1,
+      .sample_mask = 1,
+   };
+
+   /* 1. Read-only depth test (depth_write = false): must NOT fold static_tests,
+    * and must allow read-only early reject in the prolog. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2 discard readonly depth");
+      b.shader->info.internal = false;
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+      b.shader->info.io_lowered = true;
+      hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      const struct vk_depth_stencil_state ds = {
+         .depth = {
+            .test_enable = true,
+            .write_enable = false,
+            .compare_op = VK_COMPARE_OP_LESS,
+         },
+      };
+      struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct hk_api_shader *fs = NULL;
+      CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &fs) == VK_SUCCESS);
+      struct hk_shader *main = hk_fs_variant(fs, 1);
+      CHECK(main && main->b.info.writes_sample_mask);
+      CHECK(!main->info.fs.static_tests);
+      CHECK(hk_g17p_fs_may_read_only_early_reject(dev, main));
+
+      struct vk_dynamic_graphics_state dyn = {
+         .ms = {.rasterization_samples = 1, .sample_mask = 1},
+         .ds = ds,
+      };
+      struct hk_fs_link_inputs in = {
+         .dyn = &dyn,
+         .depth_attachment = true,
+      };
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 4, false));
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, true));
+      hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
+   }
+
+   /* 2. Depth-writing static pipeline: folds static_tests and disables
+    * read-only early reject. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2 discard depth write");
+      b.shader->info.internal = false;
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+      b.shader->info.io_lowered = true;
+      hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+      nir_shader_gather_info(b.shader, b.impl);
+
+      const struct vk_depth_stencil_state ds = {
+         .depth = {
+            .test_enable = true,
+            .write_enable = true,
+            .compare_op = VK_COMPARE_OP_LESS,
+         },
+      };
+      struct vk_graphics_pipeline_state state = {.ms = &ms, .ds = &ds};
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = b.shader,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct hk_api_shader *fs = NULL;
+      CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &fs) == VK_SUCCESS);
+      struct hk_shader *main = hk_fs_variant(fs, 1);
+      CHECK(main && main->b.info.writes_sample_mask);
+      CHECK(main->info.fs.static_tests);
+      CHECK(!hk_g17p_fs_may_read_only_early_reject(dev, main));
+      hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
+   }
+
+   agx_bg_eot_cleanup(&dev->bg_eot);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   check_agx2_early_reject(AGX_CHIP_G13G);
+   check_agx2_early_reject(AGX_CHIP_G14G);
    check_chip(AGX_CHIP_G15S, 2);
    check_chip(AGX_CHIP_G16G, 1);
    check_chip(AGX_CHIP_G17P, 1);
