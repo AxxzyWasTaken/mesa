@@ -1876,6 +1876,52 @@ static agx_cursor agx_before_instr_logical(const agx_context *ctx,
                                            agx_block *block, agx_instr *I);
 
 /*
+ * Tiers order eviction ahead of next-use distance: a value that can be
+ * reloaded by repeating its arithmetic or load (tier 1) goes before every
+ * ordinary value (tier 0). That is the wrong order for an ordinary value that
+ * is already in S and is not read again for a long time. Evicting it is clean:
+ * no store now, one fill before a use far below, and its register is free for
+ * the whole distance. Evicting the tier-1 value stores it at once (the store
+ * only dies if every reload repeats), and its repeat still falls back to that
+ * store and a fill when its operands are gone at the reload point.
+ *
+ * Outside loops, let such a clean value compete with tier 1 by distance when
+ * its next use is more than AGX_SPILL_FAR_CLEAN_FACTOR times as far as that of
+ * every tier-1 candidate. A value read inside a loop keeps tier 0, so its fill
+ * cannot move into the loop.
+ */
+#define AGX_SPILL_FAR_CLEAN_FACTOR 3u
+
+static void
+promote_far_clean_evictions(struct spill_ctx *ctx,
+                            struct candidate *candidates, unsigned n)
+{
+   if (ctx->remat_only || spill_block(ctx, ctx->block)->in_loop)
+      return;
+
+   dist_t farthest_repeat = 0;
+   bool any_repeat = false;
+   for (unsigned i = 0; i < n; ++i) {
+      if (candidates[i].tier == 1) {
+         any_repeat = true;
+         farthest_repeat = MAX2(farthest_repeat, candidates[i].dist);
+      }
+   }
+   if (!any_repeat)
+      return;
+
+   const uint64_t far =
+      (uint64_t)farthest_repeat * AGX_SPILL_FAR_CLEAN_FACTOR;
+   for (unsigned i = 0; i < n; ++i) {
+      struct candidate *c = &candidates[i];
+      if (c->tier == 0 && c->dist > far && c->dist < DIST_INFINITY &&
+          BITSET_TEST(ctx->S, c->node) &&
+          !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, c->node)))
+         c->tier = 1;
+   }
+}
+
+/*
  * Limit the register file W to maximum size m by evicting registers.
  */
 static ATTRIBUTE_NOINLINE void
@@ -1926,6 +1972,8 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
          .tier = tier,
       };
    }
+
+   promote_far_clean_evictions(ctx, candidates, j);
 
    /* Sort by next-use distance */
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);

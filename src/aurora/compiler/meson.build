@@ -932,6 +932,7 @@ if with_tests
          'test/test-lower-divmod64.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
+         'test/test-spill-far-clean-evict.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-phi-sources.cpp',
          'test/test-agx-register-cache.cpp',
