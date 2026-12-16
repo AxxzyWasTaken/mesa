@@ -13739,6 +13739,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries_ex, m5_hw_ptr,
                   g18g_gfx_short_stack);
       } else {
+         NIR_PASS(_, nir, nir_opt_ray_queries);
+         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
 

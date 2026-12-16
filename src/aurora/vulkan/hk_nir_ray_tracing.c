@@ -39,15 +39,6 @@ hk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translatio
    return nir_vec(b, result_components, 3);
 }
 
-static nir_def *
-hk_load_node_data(nir_builder *b, nir_def *addr, nir_def **node_data, uint32_t offset)
-{
-   if (offset < HK_BVH_NODE_PREFETCH_SIZE && node_data)
-      return node_data[offset / 4];
-
-   return nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, offset));
-}
-
 void
 hk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data, nir_def **out)
 {
@@ -76,51 +67,68 @@ hk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index)
    return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, index * 3 * sizeof(float)));
 }
 
-static nir_def *
-hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
-                           nir_def *origin, nir_def *dir, nir_def *inv_dir)
+nir_def *
+hk_safe_inv_dir(nir_builder *b, nir_def *dir)
 {
-   inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+   return nir_bcsel(b, nir_feq_imm(b, dir, 0.0f), nir_imm_float(b, FLT_MAX),
+                    nir_frcp(b, dir));
+}
 
-   nir_def *child_indices[2];
-   nir_def *distances[2];
+static nir_def *
+hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax,
+                           nir_def *origin, nir_def *inv_dir)
+{
+   static_assert(offsetof(struct hk_bvh_box_node, bounds[0]) == 0,
+                 "bounds[0] offset");
+   static_assert(offsetof(struct hk_bvh_box_node, bounds[1]) == 24,
+                 "bounds[1] offset");
+   static_assert(offsetof(struct hk_bvh_box_node, children[0]) == 48,
+                 "children[0] offset");
+
    nir_def *zero = nir_imm_float(b, 0.0f);
    nir_def *inf = nir_imm_float(b, INFINITY);
    nir_def *invalid = nir_imm_int(b, HK_BVH_INVALID_NODE);
 
+   /* Load and test child 0 first so its 6 bound scalars are released before
+    * loading child 1's bounds and the child indices. */
+   nir_def *b0_lo = nir_load_global(b, 4, 32, node_addr, .align_mul = 4);
+   nir_def *b0_hi =
+      nir_load_global(b, 2, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4);
+   nir_def *b0_min = nir_channels(b, b0_lo, 0x7);
+   nir_def *b0_max =
+      nir_vec3(b, nir_channel(b, b0_lo, 3), nir_channel(b, b0_hi, 0),
+               nir_channel(b, b0_hi, 1));
+
+   nir_def *hits[2];
+   nir_def *distances[2];
    for (int i = 0; i < 2; i++) {
-      const uint32_t child_offset = offsetof(struct hk_bvh_box_node, children[i]);
-      const uint32_t coord_offsets[2] = {
-         offsetof(struct hk_bvh_box_node, bounds[i].min.x),
-         offsetof(struct hk_bvh_box_node, bounds[i].max.x),
-      };
-
-      nir_def *child_index = hk_load_node_data(b, NULL, node_data, child_offset);
-
-      nir_def *node_coords[2] = {
-         nir_vec3(b,
-            hk_load_node_data(b, NULL, node_data, coord_offsets[0] + 0),
-            hk_load_node_data(b, NULL, node_data, coord_offsets[0] + 4),
-            hk_load_node_data(b, NULL, node_data, coord_offsets[0] + 8)
-         ),
-         nir_vec3(b,
-            hk_load_node_data(b, NULL, node_data, coord_offsets[1] + 0),
-            hk_load_node_data(b, NULL, node_data, coord_offsets[1] + 4),
-            hk_load_node_data(b, NULL, node_data, coord_offsets[1] + 8)
-         ),
-      };
+      nir_def *nmin, *nmax;
+      if (i == 0) {
+         nmin = b0_min;
+         nmax = b0_max;
+      } else {
+         nir_def *b1_lo = nir_load_global(
+            b, 4, 32, nir_iadd_imm(b, node_addr, 24), .align_mul = 4);
+         nir_def *b1_hi = nir_load_global(
+            b, 4, 32, nir_iadd_imm(b, node_addr, 40), .align_mul = 4);
+         nmin = nir_channels(b, b1_lo, 0x7);
+         nmax = nir_vec3(b, nir_channel(b, b1_lo, 3), nir_channel(b, b1_hi, 0),
+                         nir_channel(b, b1_hi, 1));
+         /* Reuse the children already loaded in b1_hi.{z,w} below. */
+         b0_lo = b1_hi;
+      }
 
       /* If x of the aabb min is NaN, then this is an inactive aabb.
        * We don't need to care about any other components being NaN as that is UB.
        * https://docs.vulkan.org/spec/latest/chapters/accelstructures.html#acceleration-structure-inactive-prims
        */
-      nir_def *min_x = nir_channel(b, node_coords[0], 0);
+      nir_def *min_x = nir_channel(b, nmin, 0);
       /* Use nir_fisnan() (which sets nir_fp_preserve_nan) so
        * nir_opt_algebraic does not fold fneu(min_x, min_x) to false. */
       nir_def *min_x_is_not_nan = nir_inot(b, nir_fisnan(b, min_x));
 
-      nir_def *bound0 = nir_fmul(b, nir_fsub(b, node_coords[0], origin), inv_dir);
-      nir_def *bound1 = nir_fmul(b, nir_fsub(b, node_coords[1], origin), inv_dir);
+      nir_def *bound0 = nir_fmul(b, nir_fsub(b, nmin, origin), inv_dir);
+      nir_def *bound1 = nir_fmul(b, nir_fsub(b, nmax, origin), inv_dir);
 
       nir_def *tmin =
          nir_fmax(b,
@@ -134,17 +142,18 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
                            nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
                   nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
 
-      nir_def *hit =
+      hits[i] =
          nir_iand(b, min_x_is_not_nan,
                   nir_iand(b, nir_fge(b, tmax, nir_fmax(b, zero, tmin)),
                            nir_flt(b, tmin, ray_tmax)));
-      child_indices[i] = nir_bcsel(b, hit, child_index, invalid);
-      distances[i] = nir_bcsel(b, hit, tmin, inf);
+      distances[i] = nir_bcsel(b, hits[i], tmin, inf);
    }
 
+   nir_def *child0 = nir_bcsel(b, hits[0], nir_channel(b, b0_lo, 2), invalid);
+   nir_def *child1 = nir_bcsel(b, hits[1], nir_channel(b, b0_lo, 3), invalid);
    nir_def *swap = nir_flt(b, distances[1], distances[0]);
-   return nir_vec2(b, nir_bcsel(b, swap, child_indices[1], child_indices[0]),
-                   nir_bcsel(b, swap, child_indices[0], child_indices[1]));
+   return nir_vec2(b, nir_bcsel(b, swap, child1, child0),
+                   nir_bcsel(b, swap, child0, child1));
 }
 
 static nir_def *
@@ -212,33 +221,25 @@ hk_compute_ray_shear(nir_builder *b, nir_def *dir)
 }
 
 static nir_def *
-hk_build_intersect_ray_tri(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
+hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax,
                            nir_def *origin, nir_def *dir)
 {
+   static_assert(offsetof(struct hk_bvh_triangle_node, coords) == 0,
+                 "triangle coords offset");
+
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
 
-   const uint32_t coord_offsets[3] = {
-      offsetof(struct hk_bvh_triangle_node, coords[0]),
-      offsetof(struct hk_bvh_triangle_node, coords[1]),
-      offsetof(struct hk_bvh_triangle_node, coords[2]),
-   };
+   nir_def *c0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 4);
+   nir_def *c1 =
+      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4);
+   nir_def *c2 =
+      nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 4);
 
    nir_def *node_coords[3] = {
-      nir_vec3(b,
-         hk_load_node_data(b, NULL, node_data, coord_offsets[0] + 0),
-         hk_load_node_data(b, NULL, node_data, coord_offsets[0] + 4),
-         hk_load_node_data(b, NULL, node_data, coord_offsets[0] + 8)
-      ),
-      nir_vec3(b,
-         hk_load_node_data(b, NULL, node_data, coord_offsets[1] + 0),
-         hk_load_node_data(b, NULL, node_data, coord_offsets[1] + 4),
-         hk_load_node_data(b, NULL, node_data, coord_offsets[1] + 8)
-      ),
-      nir_vec3(b,
-         hk_load_node_data(b, NULL, node_data, coord_offsets[2] + 0),
-         hk_load_node_data(b, NULL, node_data, coord_offsets[2] + 4),
-         hk_load_node_data(b, NULL, node_data, coord_offsets[2] + 8)
-      ),
+      nir_channels(b, c0, 0x7),
+      nir_vec3(b, nir_channel(b, c0, 3), nir_channel(b, c1, 0),
+               nir_channel(b, c1, 1)),
+      nir_vec3(b, nir_channel(b, c1, 2), nir_channel(b, c1, 3), c2),
    };
 
    nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
@@ -389,8 +390,11 @@ hk_build_hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags,
 static void
 hk_build_triangle_case(nir_builder *b, const struct hk_ray_traversal_args *args,
                        const struct hk_ray_flags *ray_flags, nir_def *result,
-                       nir_def *node_addr, nir_def **node_data)
+                       nir_def *node_addr)
 {
+   static_assert(offsetof(struct hk_bvh_triangle_node, primitive_id) + 4 ==
+                    offsetof(struct hk_bvh_triangle_node, geometry_id_and_flags),
+                 "triangle metadata layout");
    if (!args->triangle_cb)
       return;
 
@@ -417,11 +421,14 @@ hk_build_triangle_case(nir_builder *b, const struct hk_ray_traversal_args *args,
 
       nir_push_if(b, nir_iand(b, nir_flt(b, args->tmin, intersection.t), not_cull));
       {
+         nir_def *meta = nir_load_global(
+            b, 2, 32,
+            nir_iadd_imm(b, node_addr,
+                         offsetof(struct hk_bvh_triangle_node, primitive_id)),
+            .align_mul = 4);
          intersection.base.node_addr = node_addr;
-         intersection.base.primitive_id =
-            hk_load_node_data(b, node_addr, node_data, offsetof(struct hk_bvh_triangle_node, primitive_id));
-         intersection.base.geometry_id_and_flags =
-            hk_load_node_data(b, node_addr, node_data, offsetof(struct hk_bvh_triangle_node, geometry_id_and_flags));
+         intersection.base.primitive_id = nir_channel(b, meta, 0);
+         intersection.base.geometry_id_and_flags = nir_channel(b, meta, 1);
          intersection.base.opaque =
             hk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
                                    intersection.base.geometry_id_and_flags);
@@ -441,18 +448,23 @@ hk_build_triangle_case(nir_builder *b, const struct hk_ray_traversal_args *args,
 
 static void
 hk_build_aabb_case(nir_builder *b, const struct hk_ray_traversal_args *args,
-                          const struct hk_ray_flags *ray_flags, nir_def *node_addr,
-                          nir_def **node_data)
+                   const struct hk_ray_flags *ray_flags, nir_def *node_addr)
 {
+   static_assert(offsetof(struct hk_bvh_aabb_node, primitive_id) + 4 ==
+                    offsetof(struct hk_bvh_aabb_node, geometry_id_and_flags),
+                 "aabb metadata layout");
    if (!args->aabb_cb)
       return;
 
+   nir_def *meta = nir_load_global(
+      b, 2, 32,
+      nir_iadd_imm(b, node_addr,
+                   offsetof(struct hk_bvh_aabb_node, primitive_id)),
+      .align_mul = 4);
    struct hk_leaf_intersection intersection;
    intersection.node_addr = node_addr;
-   intersection.primitive_id =
-      hk_load_node_data(b, node_addr, node_data, offsetof(struct hk_bvh_aabb_node, primitive_id));
-   intersection.geometry_id_and_flags =
-      hk_load_node_data(b, node_addr, node_data, offsetof(struct hk_bvh_aabb_node, geometry_id_and_flags));
+   intersection.primitive_id = nir_channel(b, meta, 0);
+   intersection.geometry_id_and_flags = nir_channel(b, meta, 1);
    intersection.opaque = hk_build_hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags),
                                                 ray_flags, intersection.geometry_id_and_flags);
 
@@ -516,8 +528,6 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
    nir_variable *incomplete = nir_local_variable_create(b->impl, glsl_bool_type(), "incomplete");
    nir_store_var(b, incomplete, nir_imm_true(b), 0x1);
 
-   nir_def *vec3ones = nir_imm_vec3(b, 1.0, 1.0, 1.0);
-
    struct hk_ray_flags ray_flags = {
       .force_opaque = nir_test_mask(b, args->flags, SpvRayFlagsOpaqueKHRMask),
       .force_not_opaque = nir_test_mask(b, args->flags, SpvRayFlagsNoOpaqueKHRMask),
@@ -556,7 +566,7 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
             nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
             nir_store_deref(b, args->vars.origin, args->origin, 7);
             nir_store_deref(b, args->vars.dir, args->dir, 7);
-            nir_store_deref(b, args->vars.inv_dir, nir_fdiv(b, vec3ones, args->dir), 7);
+            nir_store_deref(b, args->vars.inv_dir, hk_safe_inv_dir(b, args->dir), 7);
          }
          nir_pop_if(b, NULL);
 
@@ -568,22 +578,6 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       nir_store_deref(b, args->vars.current_node, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
 
       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
-
-      static_assert(HK_BVH_NODE_PREFETCH_SIZE == 56, "vectorized prefetch size");
-      nir_def *node_data[HK_BVH_NODE_PREFETCH_SIZE / 4];
-      for (uint32_t i = 0; i < 3; i++) {
-         nir_def *v = nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, i * 16),
-                                      .align_mul = 4);
-         for (uint32_t c = 0; c < 4; c++)
-            node_data[i * 4 + c] = nir_channel(b, v, c);
-      }
-      {
-         nir_def *v = nir_load_global(b, 2, 32, nir_iadd_imm(b, node_addr, 48),
-                                      .align_mul = 4);
-         node_data[12] = nir_channel(b, v, 0);
-         node_data[13] = nir_channel(b, v, 1);
-      }
-
       nir_def *tmax = nir_load_deref(b, args->vars.tmax);
 
       nir_def *node_type = nir_iand_imm(b, bvh_node, 3);
@@ -593,20 +587,14 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          {
             nir_push_if(b, nir_ieq_imm(b, node_type, hk_bvh_node_aabb));
             {
-               hk_build_aabb_case(b, args, &ray_flags, node_addr, node_data);
+               hk_build_aabb_case(b, args, &ray_flags, node_addr);
             }
             nir_push_else(b, NULL);
             {
                /* instance */
-               nir_store_deref(b, args->vars.instance_addr, node_addr, 1);
-
-               nir_def *wto_matrix[3];
-               hk_load_wto_matrix(b, node_addr, node_data, wto_matrix);
-
-               nir_store_deref(b, args->vars.sbt_offset_and_flags, node_data[3],
-                               1);
-
-               nir_def *instance_and_mask = node_data[2];
+               nir_def *inst_hdr =
+                  nir_load_global(b, 4, 32, node_addr, .align_mul = 4);
+               nir_def *instance_and_mask = nir_channel(b, inst_hdr, 2);
                nir_push_if(b, nir_ult(b, nir_iand(b, instance_and_mask, args->cull_mask),
                                       nir_imm_int(b, 1 << 24)));
                {
@@ -614,8 +602,18 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                }
                nir_pop_if(b, NULL);
 
-               nir_store_deref(b, args->vars.bvh_base,
-                               nir_pack_64_2x32_split(b, node_data[0], node_data[1]), 1);
+               nir_store_deref(b, args->vars.instance_addr, node_addr, 1);
+               nir_store_deref(b, args->vars.sbt_offset_and_flags,
+                               nir_channel(b, inst_hdr, 3), 1);
+
+               nir_def *wto_matrix[3];
+               hk_load_wto_matrix(b, node_addr, NULL, wto_matrix);
+
+               nir_store_deref(
+                  b, args->vars.bvh_base,
+                  nir_pack_64_2x32_split(b, nir_channel(b, inst_hdr, 0),
+                                         nir_channel(b, inst_hdr, 1)),
+                  1);
 
                nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
 
@@ -628,15 +626,15 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                                hk_mul_vec3_mat(b, args->origin, wto_matrix, true), 7);
                nir_store_deref(b, args->vars.dir, obj_dir, 7);
                nir_store_deref(b, args->vars.inv_dir,
-                               nir_fdiv(b, vec3ones, obj_dir), 7);
+                               hk_safe_inv_dir(b, obj_dir), 7);
             }
             nir_pop_if(b, NULL);
          }
          nir_push_else(b, NULL);
          {
             nir_def *result = hk_build_intersect_ray_box(
-               b, node_data, tmax,
-               nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
+               b, node_addr, tmax,
+               nir_load_deref(b, args->vars.origin),
                nir_load_deref(b, args->vars.inv_dir));
 
             nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
@@ -652,10 +650,10 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       nir_push_else(b, NULL);
       {
          nir_def *result = hk_build_intersect_ray_tri(
-            b, node_data, tmax, nir_load_deref(b, args->vars.origin),
+            b, node_addr, tmax, nir_load_deref(b, args->vars.origin),
             nir_load_deref(b, args->vars.dir));
 
-         hk_build_triangle_case(b, args, &ray_flags, result, node_addr, node_data);
+         hk_build_triangle_case(b, args, &ray_flags, result, node_addr);
       }
       nir_pop_if(b, NULL);
    }

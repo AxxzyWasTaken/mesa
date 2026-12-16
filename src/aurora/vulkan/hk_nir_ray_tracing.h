@@ -107,6 +107,8 @@ struct hk_ray_traversal_args {
  * rayQueryProceedEXT. Traversal will only be considered incomplete, if one of the specified
  * callbacks breaks out of the traversal loop.
  */
+nir_def *hk_safe_inv_dir(nir_builder *b, nir_def *dir);
+
 nir_def *hk_build_ray_traversal(nir_builder *b,
                                 const struct hk_ray_traversal_args *args);
 

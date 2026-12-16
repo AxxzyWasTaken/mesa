@@ -48,6 +48,7 @@ hk_nir_lower_gs(nir_shader *gs, nir_shader **count, nir_shader **rast,
             nir_opt_ray_query_ranges(nir);
             hk_nir_lower_m5_ray_queries(nir, NULL);
          } else {
+            nir_opt_ray_query_ranges(nir);
             hk_nir_lower_ray_queries(nir);
          }
          nir->info.ray_queries = 0;

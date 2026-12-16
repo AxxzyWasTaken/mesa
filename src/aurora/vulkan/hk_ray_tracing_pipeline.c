@@ -1902,7 +1902,7 @@ hk_rt_emit_traversal(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
    nir_store_var(b, state->traversal.origin, origin, 0x7);
    nir_store_var(b, state->traversal.dir, dir, 0x7);
-   nir_store_var(b, state->traversal.inv_dir, nir_frcp(b, dir), 0x7);
+   nir_store_var(b, state->traversal.inv_dir, hk_safe_inv_dir(b, dir), 0x7);
    nir_store_var(b, state->traversal.current_node,
                  nir_imm_int(b, HK_BVH_ROOT_NODE), 0x1);
    nir_store_var(b, state->traversal.stack_base, nir_imm_int(b, -1), 0x1);
@@ -2293,7 +2293,7 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
    nir_store_var(b, state->traversal.origin, origin, 0x7);
    nir_store_var(b, state->traversal.dir, dir, 0x7);
-   nir_store_var(b, state->traversal.inv_dir, nir_frcp(b, dir), 0x7);
+   nir_store_var(b, state->traversal.inv_dir, hk_safe_inv_dir(b, dir), 0x7);
    nir_store_var(b, state->traversal.current_node,
                  nir_imm_int(b, HK_BVH_ROOT_NODE), 0x1);
    nir_store_var(b, state->traversal.stack_base, nir_imm_int(b, -1), 0x1);

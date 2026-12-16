@@ -307,6 +307,31 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    rq_store_var(b, index, vars->closest.intersection_type, nir_imm_int(b, intersection_type_none),
                 0x1);
 
+   /* Kill uninitialized hit fields at rayQueryInitializeEXT so enclosing loops
+    * do not carry dead values from earlier iterations across back-edges. */
+   nir_def *undef1 = nir_undef(b, 1, 1);
+   nir_def *undef32 = nir_undef(b, 1, 32);
+   nir_def *undef64 = nir_undef(b, 1, 64);
+   nir_def *undef_vec2 = nir_undef(b, 2, 32);
+   rq_store_var(b, index, vars->closest.primitive_addr, undef64, 0x1);
+   rq_store_var(b, index, vars->closest.primitive_id, undef32, 0x1);
+   rq_store_var(b, index, vars->closest.geometry_id_and_flags, undef32, 0x1);
+   rq_store_var(b, index, vars->closest.instance_addr, undef64, 0x1);
+   rq_store_var(b, index, vars->closest.opaque, undef1, 0x1);
+   rq_store_var(b, index, vars->closest.frontface, undef1, 0x1);
+   rq_store_var(b, index, vars->closest.sbt_offset_and_flags, undef32, 0x1);
+   rq_store_var(b, index, vars->closest.barycentrics, undef_vec2, 0x3);
+   rq_store_var(b, index, vars->candidate.primitive_addr, undef64, 0x1);
+   rq_store_var(b, index, vars->candidate.primitive_id, undef32, 0x1);
+   rq_store_var(b, index, vars->candidate.geometry_id_and_flags, undef32, 0x1);
+   rq_store_var(b, index, vars->candidate.instance_addr, undef64, 0x1);
+   rq_store_var(b, index, vars->candidate.intersection_type, undef32, 0x1);
+   rq_store_var(b, index, vars->candidate.opaque, undef1, 0x1);
+   rq_store_var(b, index, vars->candidate.frontface, undef1, 0x1);
+   rq_store_var(b, index, vars->candidate.sbt_offset_and_flags, undef32, 0x1);
+   rq_store_var(b, index, vars->candidate.barycentrics, undef_vec2, 0x3);
+   rq_store_var(b, index, vars->candidate.t, undef32, 0x1);
+
    nir_def *accel_struct = instr->src[1].ssa;
 
    rq_store_var(b, index, vars->root_bvh_base, accel_struct, 0x1);
@@ -485,7 +510,8 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
    nir_variable *inv_dir =
       nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
-   nir_store_var(b, inv_dir, nir_frcp(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
+   nir_store_var(b, inv_dir,
+                 hk_safe_inv_dir(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
 
    struct hk_ray_traversal_vars trav_vars = {
       .tmax = rq_deref_var(b, index, vars->closest.t),
