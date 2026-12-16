@@ -703,6 +703,26 @@ typedef struct agx_block {
    uint8_t pass_flags;
 } agx_block;
 
+/* Transient scoreboard trace for comparing straight-line vertex programs.
+ * Positions are byte offsets at emission, then native instruction indices.
+ */
+struct agx_vs_event {
+   unsigned pos;
+   uint16_t op;
+   uint8_t slot, wait;
+};
+
+struct agx_vs_schedule {
+   struct agx_vs_event *events;
+   unsigned count;
+};
+
+bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
+                            const struct agx_vs_schedule *trial);
+unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
+bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
+                               const struct agx_shader_info *trial);
+
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {
    /* Join a break's state into its loop's pop where that gains something
@@ -846,6 +866,7 @@ typedef struct {
    unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
+   struct agx_vs_schedule *vs_schedule;
 
    /* Opt-in live-width load scheduling budget in register halves (e.g. 16, 24,
     * or 32) for pure, non-coherent load blocks (0 disables live-width trials),
@@ -1671,6 +1692,10 @@ static inline bool
 agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
+           (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
+            ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
+            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d &&
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;

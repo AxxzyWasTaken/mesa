@@ -1317,6 +1317,133 @@ TEST_F(HoistLoads, Agx3BLoopingFragmentCliffRescueAndNoRegression)
    EXPECT_TRUE(saw_max_occupancy);
 }
 
+TEST_F(HoistLoads, Agx3cVertexTrialReusesKilledSplitOnly)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_VERTEX;
+   agx_index pair = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+   agx_device_load_to(b, pair, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 0x3, 0, false);
+   agx_instr *split = agx_split(b, 2, pair);
+   for (unsigned i = 0; i < 2; ++i) {
+      split->dest[i] = agx_temp(ctx, AGX_SIZE_32);
+      agx_unit_test(b, split->dest[i]);
+   }
+   agx_compute_liveness(ctx);
+   ASSERT_TRUE(split->src[0].kill);
+   const unsigned normal = agx_calc_register_demand(ctx, false);
+   ctx->occupancy_remat_cap = 104;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+   ctx->occupancy_remat_cap = 0;
+   ctx->compute_split_remat = true;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+   ctx->occupancy_remat_cap = 104;
+   EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
+   EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+
+   split->src[0].kill = false;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+   split->src[0].kill = true;
+   ctx->is_preamble = true;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+   ctx->is_preamble = false;
+   key.is_helper = true;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+   key.is_helper = false;
+   key.dev.emit_agx3d = true;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+   key.dev.emit_agx3d = false;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
+}
+
+TEST_F(HoistLoads, Agx3cVertexTrialRequiresCleanOccupancyLift)
+{
+   agx_shader_info base = {};
+   base.stats.instrs = base.stats.native = 100;
+   base.device_loads = 4;
+   base.nr_gprs = 104;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 0u);
+   base.nr_gprs = 128;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 0u);
+   base.nr_gprs = 144;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 136u);
+   base.nr_gprs = 112;
+   EXPECT_EQ(agx3c_vertex_remat_target(&base), 104u);
+   agx_shader_info win = base;
+   win.nr_gprs = 104;
+   win.stats.instrs = win.stats.native = 103;
+   EXPECT_TRUE(agx3c_vertex_remat_better(&base, &win));
+   EXPECT_FALSE(agx3c_vertex_remat_better(&base, &base));
+
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.stats.spills++; },
+           [](agx_shader_info &i) { i.stats.fills++; },
+           [](agx_shader_info &i) { i.ra_spill_ops++; },
+           [](agx_shader_info &i) { i.ra_spill_bytes++; },
+           [](agx_shader_info &i) { i.scratch_size = 16; },
+           [](agx_shader_info &i) { i.stats.texture_operations++; },
+           [](agx_shader_info &i) { i.stats.carriers++; },
+           [](agx_shader_info &i) { i.stats.cf_drains++; },
+           [](agx_shader_info &i) { i.stats.loop_cf_drains++; },
+        }) {
+      agx_shader_info dirty = base;
+      change(dirty);
+      EXPECT_EQ(agx3c_vertex_remat_target(&dirty), 0u);
+      dirty.nr_gprs = win.nr_gprs;
+      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &dirty));
+   }
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.device_loads++; },
+           [](agx_shader_info &i) { i.device_loads--; },
+           [](agx_shader_info &i) { i.shared_loads++; },
+           [](agx_shader_info &i) { i.stats.staging_copies++; },
+           [](agx_shader_info &i) { i.stats.instrs++; },
+           [](agx_shader_info &i) { i.stats.native++; },
+        }) {
+      agx_shader_info trial = win;
+      change(trial);
+      EXPECT_FALSE(agx3c_vertex_remat_better(&base, &trial));
+   }
+}
+
+TEST_F(HoistLoads, Agx3cVertexTrialPreservesEveryOutstandingLoad)
+{
+   agx_vs_event events[] = {
+      {1, AGX_OPCODE_DEVICE_LOAD, 1, 0},
+      {4, AGX_OPCODE_DEVICE_LOAD, 1, 0},
+      {5, AGX_OPCODE_DEVICE_LOAD, 2, 0},
+      {9, AGX_OPCODE_FADD, 0, 3},
+   };
+   agx_vs_schedule base = {events, ARRAY_SIZE(events)};
+   std::vector<agx_vs_event> copy(std::begin(events), std::end(events));
+   agx_vs_schedule trial = {copy.data(), base.count};
+   EXPECT_TRUE(agx_vs_preserves_loads(&base, &trial));
+   copy[3].pos = 8;
+   EXPECT_FALSE(agx_vs_preserves_loads(&base, &trial));
+   /* A later wait still loses overlap if the first of two loads sharing
+    * the same slot moved by more than the wait did.
+    */
+   copy[3].pos = 10;
+   copy[0].pos = 3;
+   EXPECT_FALSE(agx_vs_preserves_loads(&base, &trial));
+   copy[0].pos = 2;
+   EXPECT_TRUE(agx_vs_preserves_loads(&base, &trial));
+   copy[2].wait = 1;
+   EXPECT_FALSE(agx_vs_preserves_loads(&base, &trial));
+   copy[2].wait = 0;
+   copy[2].slot = 1;
+   EXPECT_FALSE(agx_vs_preserves_loads(&base, &trial));
+   copy[2].slot = 2;
+   EXPECT_TRUE(agx_vs_preserves_loads(&base, &trial));
+   trial.count--;
+   EXPECT_FALSE(agx_vs_preserves_loads(&base, &trial));
+}
+
 TEST_F(HoistLoads, Agx3BGfxSplitRematEligibilityAndAcceptance)
 {
    /* Null or zero-GPR info is ineligible. */
