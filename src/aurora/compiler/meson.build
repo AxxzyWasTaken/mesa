@@ -1445,6 +1445,22 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Each compact gen1 intersector body against the full body it is cut
+  # from, instruction by instruction (mesa#2924).
+  test(
+    'agx3b_compact_bodies',
+    executable(
+      'agx3b_compact_bodies_test',
+      files('test/test-agx3b-compact-bodies.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
   test(
     'agx3b_subgroup_partitioned',
     executable(
