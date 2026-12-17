@@ -19,6 +19,7 @@
 #include "agx_device.h"
 #include "agx_device_aurora.h"
 #include "agx_va_runtime_hole.h"
+#include "agx3c_va.h"
 #include "pool.h"
 #include "agx_scratch.h"
 
@@ -968,6 +969,79 @@ test_extra_user_heap_spill_and_sparse_isolation(void)
 
    /* Free one main_heap VA: sparse-alias allocation succeeds in main_heap and
     * carries a valid lower-half address (!agx_addr_is_ro). */
+   agx_va_free(&dev, vas[0], false);
+   vas[0] = NULL;
+   struct agx_va *sparse = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_SPARSE_ALIAS, 0);
+   assert(sparse != NULL);
+   assert(!(sparse->flags & AGX_VA_EXTRA));
+   assert(!agx_addr_is_ro(&dev, sparse->addr));
+   agx_va_free(&dev, sparse, false);
+
+   for (unsigned i = 1; i < ARRAY_SIZE(vas); ++i)
+      agx_va_free(&dev, vas[i], false);
+   assert(dev.main_heap.free_size == main_size);
+   assert(dev.extra_heap.free_size == dev.extra_heap_size);
+
+   util_vma_heap_finish(&dev.extra_heap);
+   dev.extra_heap_initialized = false;
+   finish_mock_device(&dev);
+}
+
+static void
+test_m5_extra_user_heap_spill_and_sparse_isolation(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_finish(&dev.main_heap);
+
+   struct agx_m5_va_layout layout;
+   assert(agx_m5_va_layout(0x4000, UINT64_C(0x3ffffff8000), 0x20000000,
+                           AGX_M5_SHADER_BASE, &layout));
+   const uint64_t main_start = layout.data_start; /* 0x40_0000_0000 */
+   const uint64_t main_size = UINT64_C(0x2000000000); /* 128 GiB */
+
+   dev.chip = AGX_CHIP_G17D;
+   dev.main_heap_base = main_start;
+   dev.main_heap_size = main_size;
+   dev.sparse_ro_offset = main_size;
+   util_vma_heap_init(&dev.main_heap, main_start, main_size);
+   dev.extra_heap_initialized = agx_extra_user_heap_init(
+      AGX_CHIP_G17D, &dev.extra_heap, layout.driver_end, layout.data_end,
+      main_start, main_size);
+   assert(dev.extra_heap_initialized);
+   dev.extra_heap_size = dev.extra_heap.free_size;
+   assert(dev.extra_heap_size == (UINT64_C(160) << 30));
+
+   /* Allocate 160 x 1 GiB non-sparse VAs (past the 128 GiB main_heap cap):
+    * first 128 fill main_heap, next 32 spill into extra_heap inside
+    * [driver_end, data_start) without touching [driver_start, driver_end) or
+    * [data_start + main_size, data_end). */
+   const uint64_t chunk = (UINT64_C(1) << 30) - dev.guard_size;
+   struct agx_va *vas[160];
+   unsigned in_main = 0, in_extra = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(vas); ++i) {
+      vas[i] = agx_va_alloc(&dev, chunk, AIL_PAGESIZE, 0, 0);
+      assert(vas[i] != NULL);
+      uint64_t compact = 0;
+      assert(agx_m5_vdm_compact(vas[i]->addr, &compact));
+      if (vas[i]->flags & AGX_VA_EXTRA) {
+         assert(vas[i]->addr >= layout.driver_end &&
+                vas[i]->addr + vas[i]->size_B <= layout.data_start);
+         in_extra++;
+      } else {
+         assert(vas[i]->addr >= main_start &&
+                vas[i]->addr + vas[i]->size_B <= main_start + main_size);
+         in_main++;
+      }
+   }
+   assert(in_main == 128 && in_extra == 32);
+
+   /* With main_heap full, sparse-alias allocation must fail instead of spilling
+    * into extra_heap where +sparse_ro_offset would land inside [0x38.., 0x60..). */
+   assert(agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_SPARSE_ALIAS,
+                       0) == NULL);
+
    agx_va_free(&dev, vas[0], false);
    vas[0] = NULL;
    struct agx_va *sparse = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
@@ -2262,6 +2336,7 @@ main(int argc, char **argv)
    test_willneed_runs_outside_bo_cache_lock();
    test_usc_vma_lock_independent_of_main_vma_lock();
    test_extra_user_heap_spill_and_sparse_isolation();
+   test_m5_extra_user_heap_spill_and_sparse_isolation();
    test_va_size_overflow_and_zero();
    test_va_align_and_fixed_guards();
    test_va_uninitialized_heap_and_flags();

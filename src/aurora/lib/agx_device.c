@@ -1818,7 +1818,13 @@ agx_open_device(void *memctx, struct agx_device *dev)
       }
       vm_create.kernel_start = layout.driver_start;
       vm_create.kernel_end = layout.driver_end;
-      raw_user_start = layout.data_start;
+      /* Keep main_heap and its sparse RO shadow in [data_start, data_end),
+       * while exposing [driver_end, data_start) (160 GiB at the default
+       * 32 GiB driver reservation) to extra_heap for ordinary non-sparse BOs.
+       * Every address in [driver_end, data_start) stays inside the M5 compact
+       * VDM aperture and below 1 << 39, and clears sparse_ro_offset outside
+       * main_heap. */
+      raw_user_start = layout.driver_end;
       user_start = layout.data_start;
    }
    const uint64_t user_limit =
