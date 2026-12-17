@@ -5020,6 +5020,135 @@ g16_parse_invariant_bound(nir_def *bound, const struct set *loop_blocks,
    return true;
 }
 
+static bool
+g16_cond_implies_nonzero(nir_scalar cond, bool cond_true, nir_scalar target)
+{
+   cond = nir_scalar_chase_movs(cond);
+   while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      cond_true = !cond_true;
+   }
+   if (!nir_scalar_is_alu(cond))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(cond);
+   bool want_ne;
+   if (op == nir_op_ine)
+      want_ne = true;
+   else if (op == nir_op_ieq)
+      want_ne = false;
+   else
+      return false;
+
+   if (want_ne != cond_true)
+      return false;
+
+   nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   if (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0 &&
+       nir_scalar_equal(b, target))
+      return true;
+   if (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0 &&
+       nir_scalar_equal(a, target))
+      return true;
+   return false;
+}
+
+static bool
+g16_cf_list_always_jumps(struct exec_list *list)
+{
+   if (exec_list_is_empty(list))
+      return false;
+   nir_cf_node *last =
+      exec_node_data(nir_cf_node, exec_list_get_tail(list), node);
+   if (last->type != nir_cf_node_block)
+      return false;
+   return nir_block_ends_in_jump(nir_cf_node_as_block(last));
+}
+
+static bool
+g16_scalar_known_nonzero_at(nir_scalar s, nir_block *at_block, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) != 0;
+   if (!depth || !at_block)
+      return false;
+
+   /* x & -x is nonzero iff x is nonzero. */
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iand) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_alu(b) && nir_scalar_alu_op(b) == nir_op_ineg &&
+          nir_scalar_equal(a, nir_scalar_chase_movs(
+                                 nir_scalar_chase_alu_src(b, 0))))
+         return g16_scalar_known_nonzero_at(a, at_block, depth - 1);
+      if (nir_scalar_is_alu(a) && nir_scalar_alu_op(a) == nir_op_ineg &&
+          nir_scalar_equal(b, nir_scalar_chase_movs(
+                                 nir_scalar_chase_alu_src(a, 0))))
+         return g16_scalar_known_nonzero_at(b, at_block, depth - 1);
+   }
+
+   /* Walk enclosing CF nodes and preceding sibling if-exits. */
+   nir_cf_node *cur = &at_block->cf_node;
+   while (cur && cur->parent) {
+      for (nir_cf_node *prev = nir_cf_node_prev(cur); prev;
+           prev = nir_cf_node_prev(prev)) {
+         if (prev->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(prev);
+         nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+         if (g16_cf_list_always_jumps(&nif->then_list) &&
+             !g16_cf_list_always_jumps(&nif->else_list) &&
+             g16_cond_implies_nonzero(cond, false, s))
+            return true;
+         if (g16_cf_list_always_jumps(&nif->else_list) &&
+             !g16_cf_list_always_jumps(&nif->then_list) &&
+             g16_cond_implies_nonzero(cond, true, s))
+            return true;
+      }
+
+      nir_cf_node *parent = cur->parent;
+      if (parent->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(parent);
+         nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+         bool in_then = false;
+         foreach_list_typed(nir_cf_node, n, node, &nif->then_list) {
+            if (n == cur) {
+               in_then = true;
+               break;
+            }
+         }
+         if (g16_cond_implies_nonzero(cond, in_then, s))
+            return true;
+      }
+      cur = parent;
+   }
+
+   /* Loop-header phi whose every incoming edge proves the value nonzero. */
+   nir_instr *def_instr = nir_def_instr(s.def);
+   if (def_instr->type == nir_instr_type_phi &&
+       def_instr->block->cf_node.parent &&
+       def_instr->block->cf_node.parent->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(def_instr->block->cf_node.parent);
+      if (def_instr->block == nir_loop_first_block(loop)) {
+         nir_phi_instr *phi = nir_instr_as_phi(def_instr);
+         bool all_nz = !exec_list_is_empty(&phi->srcs);
+         nir_foreach_phi_src(psrc, phi) {
+            nir_scalar pval = nir_scalar_resolved(psrc->src.ssa, s.comp);
+            if (!g16_scalar_known_nonzero_at(pval, psrc->pred, depth - 1)) {
+               all_nz = false;
+               break;
+            }
+         }
+         if (all_nz)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static uint64_t
 g16_u32_upper_bound(nir_shader *shader, struct hash_table *ranges,
                     nir_scalar s, unsigned depth)
@@ -5111,6 +5240,16 @@ g16_u32_upper_bound(nir_shader *shader, struct hash_table *ranges,
             return UINT32_MAX;
          unsigned w = nir_scalar_as_uint(bits);
          return w >= 32 ? UINT32_MAX : (w ? ((UINT64_C(1) << w) - 1) : 0);
+      }
+      case nir_op_ufind_msb:
+      case nir_op_find_lsb: {
+         if (s.def->bit_size != 32)
+            break;
+         nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+         if (src.def->bit_size == 32 &&
+             g16_scalar_known_nonzero_at(src, nir_def_instr(s.def)->block, 3))
+            return 31;
+         return UINT32_MAX;
       }
       case nir_op_bcsel: {
          uint64_t x = g16_u32_upper_bound(
@@ -6467,6 +6606,16 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
          }
          break;
       }
+      case nir_op_ufind_msb:
+      case nir_op_find_lsb: {
+         if (s.def->bit_size == 32) {
+            nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+            if (src.def->bit_size == 32 &&
+                g16_scalar_known_nonzero_at(src, nir_def_instr(s.def)->block, 3))
+               res = nir_imm_int64(b, 31);
+         }
+         break;
+      }
       case nir_op_bcsel: {
          nir_def *a = g16_build_ub64(b, nir_scalar_chase_alu_src(s, 1), ctx,
                                      depth + 1);
@@ -7516,7 +7665,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
       nir_builder lb = nir_builder_at(nir_before_instr(&cintr->instr));
 
       enum gl_access_qualifier access =
-         nir_intrinsic_access(cintr) | ACCESS_IN_BOUNDS;
+         (nir_intrinsic_access(cintr) & ~ACCESS_CAN_SPECULATE) |
+         ACCESS_IN_BOUNDS;
       const bool is_const =
          cintr->intrinsic == nir_intrinsic_load_global_constant_bounded;
       if (is_const)
