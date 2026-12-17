@@ -22819,6 +22819,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->last_base_vertex = draw.indexed ? draw.index_bias : draw.start;
    fast->last_base_instance = draw.start_instance;
    desc->fast_sets_dirty = 0;
+   fast->arm_state = HK_AGX3_ARM_UNUSED;
    fast->valid = true;
 }
 
@@ -24087,6 +24088,7 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    cs->stats.calls++;
    cs->stats.cmds++;
+   cmd->state.gfx.direct_draw_fast.arm_state = HK_AGX3_ARM_USED;
    if (unlikely(hk_attachmentless_render(cs)))
       hk_note_attachmentless_draws(cmd, cs, 1);
    hk_upload_stat(cmd, draws, 1);
@@ -24739,7 +24741,9 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (draw_id == 0 && !agx_is_indirect(draw.b) &&
           cmd->state.gfx.linked[MESA_SHADER_VERTEX] !=
-             cmd->state.gfx.direct_draw_fast.unsupported_linked_vs)
+             cmd->state.gfx.direct_draw_fast.unsupported_linked_vs &&
+          hk_agx3_direct_draw_fast_should_arm(
+             &cmd->state.gfx.direct_draw_fast))
          hk_agx3_arm_direct_draw_fast(cmd, cs, draw_id, draw, needs_idx_robust,
                                       geom, tess, adj);
    }

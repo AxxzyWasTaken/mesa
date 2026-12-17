@@ -1814,6 +1814,12 @@ struct hk_agx3_direct_draw_fast {
    uint8_t vb_clamp_range;
    uint8_t vb_slot_count;
    uint8_t topology;
+
+   /* Arming feedback (hk_agx3_direct_draw_fast_should_arm()): what became of
+    * the last arm, and how many arms in a row served no fast draw. */
+   uint8_t arm_state;
+   uint8_t wasted_arms;
+   uint8_t arm_backoff;
    bool valid;
    bool indexed;
    bool restart_enable;
@@ -6433,6 +6439,41 @@ static inline void
 hk_agx3_direct_draw_fast_drop(struct hk_graphics_state *gfx)
 {
    gfx->direct_draw_fast.valid = false;
+}
+
+enum hk_agx3_direct_draw_arm_state {
+   HK_AGX3_ARM_NONE = 0, /* not armed: declined or skipped */
+   HK_AGX3_ARM_UNUSED,   /* armed, no fast draw yet */
+   HK_AGX3_ARM_USED,     /* armed and served at least one fast draw */
+};
+
+/* Arming costs a slow-path draw about as much as a fast draw saves, so a
+ * stream that changes state the cached draw keys on between every pair of
+ * draws (a pipeline per draw) pays for an arm on every draw and never uses
+ * one. After HK_AGX3_ARM_WASTE_LIMIT arms in a row that served no fast draw,
+ * arm only every HK_AGX3_ARM_BACKOFF-th slow-path draw until an arm is used
+ * again. Skipping an arm only routes the next draw through the general path,
+ * which is always correct. */
+#define HK_AGX3_ARM_WASTE_LIMIT 4
+#define HK_AGX3_ARM_BACKOFF 8
+
+static inline bool
+hk_agx3_direct_draw_fast_should_arm(struct hk_agx3_direct_draw_fast *fast)
+{
+   if (fast->arm_state == HK_AGX3_ARM_UNUSED) {
+      if (fast->wasted_arms < UINT8_MAX)
+         fast->wasted_arms++;
+   } else if (fast->arm_state == HK_AGX3_ARM_USED) {
+      fast->wasted_arms = 0;
+   }
+   fast->arm_state = HK_AGX3_ARM_NONE;
+
+   if (likely(fast->wasted_arms < HK_AGX3_ARM_WASTE_LIMIT))
+      return true;
+   if (++fast->arm_backoff < HK_AGX3_ARM_BACKOFF)
+      return false;
+   fast->arm_backoff = 0;
+   return true;
 }
 
 static inline uint32_t
