@@ -27404,20 +27404,31 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * threads). On AGX3B, non-spilling SSBO-heavy compute shaders within 16
        * halves of the next occupancy tier also try remat_cap, accepted only
        * when higher occupancy is reached with zero scratch and zero extra
-       * device/shared memory loads. Ray traversal and texture-sampling compute
-       * shaders on AGX3B keep the 24-half step window. */
+       * device/shared memory loads. On AGX3C (non-G18G), spill-free sampled
+       * compute shaders with optional_spills (both dense and non-dense, as
+       * well as dense shaders whose step-0 retry cleared sampled_cap_dense)
+       * use the 24-half step window with no new pressure-first trial, gated on
+       * strict non-regression of loads, texture ops, pure-load stream overlaps,
+       * and scoreboard waits; G18G stays excluded pending hardware measurement.
+       * Ray traversal and texture-sampling compute shaders on AGX3B keep the
+       * 24-half step window. */
       const bool agx3b_ssbo_remat =
          m5_compute && agx3b_main && !out->uses_ray_traversal &&
          out->stats.texture_operations == 0 && !agx_effective_scratch_B(out);
       const bool m5_dense_tex_remat =
          m5_compute && !agx3b_main && !out->uses_ray_traversal &&
          out->sampled_cap_dense;
+      const bool m5_loose_tex_remat =
+         m5_compute && !agx3b_main && !g18g_main && key->optional_spills &&
+         !out->uses_ray_traversal && !out->sampled_cap_dense && !spilling &&
+         !agx_effective_scratch_B(out) && out->stats.texture_operations > 0;
       unsigned remat_cap = 0;
       if (threads < max_threads &&
           (m5_compute ? (agx3b_main
                             ? (out->uses_ray_traversal ||
                                !agx_effective_scratch_B(out))
-                            : (out->uses_ray_traversal || m5_dense_tex_remat))
+                            : (out->uses_ray_traversal || m5_dense_tex_remat ||
+                               m5_loose_tex_remat))
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          /* Match agx_remat_high_pressure_chains()'s 24-half step window so
@@ -27445,6 +27456,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          !spilling && agx3b_should_try_gfx_split_remat(out);
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
+         !m5_loose_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
       const bool agx3b_compute_cliff_pf =
@@ -27630,12 +27642,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      out->stats.texture_operations) &&
                  info.stats.carriers <= out->stats.carriers + carrier_slack &&
                  (!split_remat || info.stats.cf_drains <= out->stats.cf_drains);
+         const bool m5_strict_tex_remat =
+            (m5_dense_tex_remat || m5_loose_tex_remat) && target != 0;
          const bool ssbo_loads_ok =
-            (!agx3b_ssbo_remat && !(m5_dense_tex_remat && target != 0)) ||
+            (!agx3b_ssbo_remat && !m5_strict_tex_remat) ||
             (info.device_loads <= out->device_loads &&
              info.shared_loads <= out->shared_loads &&
-             (!m5_dense_tex_remat ||
-              (info.stats.carriers <= out->stats.carriers &&
+             (!m5_strict_tex_remat ||
+              (info.stats.texture_operations <= out->stats.texture_operations &&
+               (!out->has_pure_load_block ||
+                info.pure_load_stream_overlaps >=
+                   out->pure_load_stream_overlaps) &&
+               info.stats.carriers <= out->stats.carriers &&
                info.stats.cf_drains <= out->stats.cf_drains &&
                info.stats.loop_cf_drains <= out->stats.loop_cf_drains)) &&
              agx_occupancy_for_register_count(info.nr_gprs).max_threads >
