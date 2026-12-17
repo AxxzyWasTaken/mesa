@@ -21548,9 +21548,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     * No machine-code or scheduling change is made by this analysis. */
    if (agx3_cprog_certify_static_spill(ctx, imports_only_before_ra))
       out->agx3_preamble_static_spill_version =
-         ctx->stage == MESA_SHADER_FRAGMENT
-            ? AGX3_CPROG_FS_STATIC_SPILL_VERSION
-            : AGX3_CPROG_STATIC_SPILL_VERSION;
+         agx3_cprog_static_spill_version(ctx->stage);
 
    unsigned nr_gprs = ctx->max_reg + 1;
 
@@ -24721,12 +24719,13 @@ bool
 agx3_nir_lower_uniform_dma(nir_shader *nir, const struct agx_shader_key *key,
                            struct agx_shader_info *info)
 {
-   /* A vertex or compute constant program that computes keeps its loads:
+   /* A vertex, compute, or mesh constant program that computes keeps its loads:
     * copying its raw inputs into uniform DMA inflates declared uniforms and
-    * preamble TPS imports (which can push compute constant programs over their
-    * no-spill TPS limit and bloat per-dispatch Ioto programs). */
+    * preamble TPS imports (which can push constant programs over their
+    * no-spill TPS limit and bloat per-launch Ioto programs). */
    if ((nir->info.stage == MESA_SHADER_VERTEX ||
-        nir->info.stage == MESA_SHADER_COMPUTE) &&
+        nir->info.stage == MESA_SHADER_COMPUTE ||
+        nir->info.stage == MESA_SHADER_MESH) &&
        !agx3_vertex_preamble_only_forwards(nir, key))
       return false;
 

@@ -15213,6 +15213,92 @@ hk_g17p_compile_fs_cprog(nir_shader **nir, struct agx_shader_key *key,
    return false;
 }
 
+/*
+ * Compile a native G17P mesh shader with a constant program (preamble) on a
+ * clone, keeping it only when it satisfies the bounded native CProg and VDM
+ * mesh TI template contract. Otherwise clear `shader->b`, leave `*nir`
+ * untouched, and let the caller fall back to compiling without a preamble
+ * (with uniform DMA still active).
+ */
+static bool
+hk_g17p_compile_mesh_cprog(nir_shader **nir, const struct agx_shader_key *key,
+                           struct hk_shader *shader)
+{
+   nir_shader *attempt = nir_shader_clone(NULL, *nir);
+   if (!attempt)
+      return false;
+
+   struct agx_shader_key cprog_key = *key;
+   cprog_key.no_preamble = false;
+   cprog_key.agx3_native_cprog = true;
+   cprog_key.g17p_native_uniforms = true;
+   cprog_key.agx3_cprog_require_qualified = true;
+   cprog_key.agx3_cprog_max_spill_B = AGX3_CPROG_MESH_STATIC_SPILL_MAX_B;
+   cprog_key.agx3_cprog_max_local_B = 32768;
+   cprog_key.agx3_cprog_reject_tex_state = true;
+
+   const char *declined = "compile";
+   if (agx_compile_shader_nir(attempt, &cprog_key, &shader->b)) {
+      const struct agx_shader_info *info = &shader->b.info;
+      uint32_t raw_mesh_template = 0;
+
+      if (!info->has_preamble)
+         declined = NULL;
+      else if (!hk_g17p_native_cprog_qualified(info))
+         declined = "cprog-shape";
+      else if (info->texture_state_count != 0 || info->uses_sampler_heap ||
+               (info->sampler_state_count != 0 &&
+                !(shader->info.agx3_indexed_sampler_valid &&
+                  info->sampler_state_count == 1)))
+         declined = "texture-state";
+      else if (info->uses_resource_info_query)
+         declined = "resource-info";
+      else if (info->local_size > 32768)
+         declined = "local-size";
+      else if (!hk_g17p_mesh_cprog_template(info, &raw_mesh_template))
+         declined = "vdm-template";
+      else
+         declined = NULL;
+
+      if (agx_get_compiler_debug() & AGX_DBG_SHADERDB) {
+         fprintf(stderr,
+                 "HK G17P MS CProg: %s%s preamble=%uB inputs=%u tps=%uB "
+                 "gprs=%u staging=%u uniforms=%u main=%uB tmpl=0x%x\n",
+                 declined ? "declined:"
+                 : info->has_preamble ? "admitted" : "none",
+                 declined ? declined : "",
+                 info->preamble_size, info->agx3_preamble_inputs.count,
+                 info->preamble_scratch_size, info->nr_preamble_gprs,
+                 info->agx3_preamble_staging_halfs, info->push_count,
+                 info->main_size, raw_mesh_template);
+      }
+
+      if (!declined) {
+         ralloc_free(*nir);
+         *nir = attempt;
+         return true;
+      }
+
+      mesa_logw("G17P mesh constant program not launchable (%s): "
+                "preamble=%uB tps=%uB inputs=%uB gprs=%u staging_known=%u "
+                "textures=%u samplers=%u; compiling without it",
+                declined, info->preamble_size, info->preamble_scratch_size,
+                info->agx3_preamble_inputs.storage_bytes,
+                info->nr_preamble_gprs, info->agx3_preamble_staging_known,
+                info->texture_state_count, info->sampler_state_count);
+      free(shader->b.binary);
+   } else {
+      if (agx_get_compiler_debug() & AGX_DBG_SHADERDB)
+         fprintf(stderr, "HK G17P MS CProg: declined:%s\n", declined);
+      mesa_logw("G17P mesh constant program failed to compile (%s); "
+                "compiling without it", agx_last_compile_refusal());
+   }
+
+   memset(&shader->b, 0, sizeof(shader->b));
+   ralloc_free(attempt);
+   return false;
+}
+
 /* This deliberately accepts only direct constant-offset push loads. The root
  * access set is unchanged when their arithmetic moves into a constant program. */
 static bool
@@ -17381,6 +17467,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       compiled = hk_g17p_compile_fs_cprog(
          &nir, &backend_key, shader,
          capture_g17p_preopt_mono ? &mono_blob : NULL);
+   if (!compiled && agx_chip_gen1_mesh(dev->dev.chip) &&
+       agx_dev_native_graphics_preamble(&dev->dev) &&
+       hw && sw_stage == MESA_SHADER_MESH &&
+       nir->info.stage == MESA_SHADER_MESH &&
+       !shader->info.agx3_gen1_fragment_rq) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (!nir->info.uses_resource_info_query)
+         compiled = hk_g17p_compile_mesh_cprog(&nir, &backend_key, shader);
+   }
    /* An M5 compute constant program can need a form the AGX3 packer does not
     * encode, such as a 16-bit uniform write beside a used uniform half.
     * Compile such a kernel without its constant program, as M5 runs the

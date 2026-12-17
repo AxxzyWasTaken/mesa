@@ -674,6 +674,115 @@ test_mesh_skip_decision_logic(void)
    printf("PASS test_mesh_skip_decision_logic\n");
 }
 
+static void
+test_mesh_cprog_loader_caching(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+
+   /* Populate a realistic external G17P mesh CProg in mesh_s with TPS inputs,
+    * threadgroup memory, and NO rodata (verifying s->bo retention for CProg). */
+   static uint8_t fake_binary[512];
+   memset(fake_binary, 0x0e, sizeof(fake_binary));
+   f.mesh_s.code_ptr = fake_binary;
+   f.mesh_s.code_size = sizeof(fake_binary);
+   f.mesh_s.b.info.binary_size = sizeof(fake_binary);
+   f.mesh_s.b.info.rodata.size_16 = 0;
+   f.mesh_s.b.info.has_preamble = true;
+   f.mesh_s.b.info.preamble_offset = 0;
+   f.mesh_s.b.info.preamble_size = 128;
+   f.mesh_s.b.info.nr_preamble_gprs = 16;
+   f.mesh_s.b.info.agx3_preamble_staging_known = true;
+   f.mesh_s.b.info.agx3_preamble_uniform_inputs = true;
+   f.mesh_s.b.info.agx3_preamble_tps_inputs = true;
+   const uint64_t input_halves[AGX3_CPROG_INPUT_WORDS] = {
+      /* Root pointer at uniform halves 4..7 (two dwords). */
+      UINT64_C(0xf) << 4,
+   };
+   CHECK(agx3_cprog_inputs_init(input_halves,
+                                &f.mesh_s.b.info.agx3_preamble_inputs));
+   f.mesh_s.b.info.preamble_scratch_size =
+      f.mesh_s.b.info.agx3_preamble_inputs.storage_bytes;
+   CHECK(hk_g17p_native_cprog_qualified(&f.mesh_s.b.info));
+
+   const uint64_t root0 = UINT64_C(0x60000000);
+   cmd->state.gfx.root = root0;
+   const uint64_t va0 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(va0 != 0);
+   CHECK(cmd->ioto.programs == 1);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   const uint32_t len0 = cmd->ioto.cursor - (uint32_t)(va0 - f.arena_va.addr);
+
+   struct agx3_ioto_uniform_range ranges[2] = {
+      {.start_halfs = 0, .size_halfs = 2,
+       .address = f.dev.rodata.mesh_launch_indices},
+      {.start_halfs = 4, .size_halfs = 12, .address = root0},
+   };
+   struct agx_ioto_constant_program cprog = {0};
+   CHECK(hk_agx3_g17p_constant_program_from_binary(
+      f.mesh_s.code_ptr, f.mesh_s.code_size, f.mesh_s.b.info.preamble_offset,
+      f.mesh_s.b.info.preamble_size, hk_shader_code_va(&f.mesh_s),
+      f.mesh_s.b.info.binary_size, &cprog));
+   cprog.request_prelude = true;
+
+   const struct agx3_g17p_graphics_program_desc ref_desc = {
+      .usc_clusters = f.dev.dev.params.num_clusters_total,
+      .program_va = va0,
+      .shader_va = f.mesh_linked.b.bo->va->addr + f.mesh_linked.b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = 2,
+      .shader_binary_size = f.mesh_linked.b.size,
+      .scratch_size = MAX3(f.mesh_linked.b.scratch_size,
+                           f.mesh_s.b.info.scratch_size,
+                           f.mesh_linked.b.agx3_spectpr_scratch_size),
+      .nr_gprs = f.mesh_linked.b.nr_gprs,
+      .compiler_d_valid = f.mesh_linked.b.g17p_compiler_d_valid,
+      .compiler_d = f.mesh_linked.b.g17p_compiler_d,
+      .threadgroup_memory_size_B = f.mesh_s.b.info.local_size,
+      .constant_program = cprog,
+      .cprog_inputs = &f.mesh_s.b.info.agx3_preamble_inputs,
+   };
+   struct agx3_g17p_graphics_program fresh;
+   CHECK(agx3_g17p_graphics_program_generate(f.dev.dev.chip, &ref_desc, &fresh));
+   CHECK(fresh.length == len0);
+   CHECK(memcmp(f.ioto_map + (va0 - f.arena_va.addr), fresh.bytes, fresh.length) == 0);
+
+   /* Exact per-CB reuse on unchanged root. */
+   const uint32_t cursor0 = cmd->ioto.cursor;
+   CHECK(hk_upload_native_mesh_program(
+            cmd, &f.mesh_s, &f.mesh_linked, false, false) == va0);
+   CHECK(cmd->ioto.cursor == cursor0);
+
+   /* Moved root patches the cached CProg loader in place with exact parity. */
+   const uint64_t root1 = root0 + 0x100;
+   cmd->state.gfx.root = root1;
+   const uint64_t va1 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(va1 != 0 && va1 != va0);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   ranges[1].address = root1;
+   struct agx3_g17p_graphics_program_desc ref_desc1 = ref_desc;
+   ref_desc1.program_va = va1;
+   struct agx3_g17p_graphics_program fresh1;
+   CHECK(agx3_g17p_graphics_program_generate(f.dev.dev.chip, &ref_desc1, &fresh1));
+   const uint32_t len1 = cmd->ioto.cursor - (uint32_t)(va1 - f.arena_va.addr);
+   CHECK(fresh1.length == len1);
+   CHECK(memcmp(f.ioto_map + (va1 - f.arena_va.addr), fresh1.bytes, fresh1.length) == 0);
+
+   /* Verify mesh_s.bo (the CProg code BO) was retained in cmd->large_bos. */
+   bool retained_cprog_bo = false;
+   util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bo) {
+      if (*bo == &f.mesh_code_bo)
+         retained_cprog_bo = true;
+   }
+   CHECK(retained_cprog_bo);
+
+   fixture_fini(&f);
+   printf("PASS test_mesh_cprog_loader_caching\n");
+}
+
 int
 main(void)
 {
@@ -682,5 +791,6 @@ main(void)
    test_vdm_mesh_state_elision();
    test_mesh_skip_marks_stream_linked_and_patch_bo();
    test_mesh_skip_decision_logic();
+   test_mesh_cprog_loader_caching();
    return 0;
 }

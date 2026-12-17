@@ -19645,7 +19645,11 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               !hw_vs->info.mesh.max_primitives ||
               hw_vs->info.mesh.max_primitives > 256 ||
               hw_vs->b.info.local_size > 32768 ||
-              hw_vs->b.info.has_preamble || object->b.info.has_preamble)) {
+              (hw_vs->b.info.has_preamble &&
+               !hk_g17p_native_cprog_qualified(&hw_vs->b.info)) ||
+              (hw_vs->b.info.preamble_scratch_size != 0 &&
+               !hw_vs->b.info.has_preamble) ||
+              object->b.info.has_preamble)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
@@ -24837,6 +24841,14 @@ hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
    if (!agx_vdm_mesh_threadgroup_pack(mesh_dimensions, &mesh_threadgroup))
       return false;
 
+   uint32_t raw_mesh_template = 0;
+   if (hw_vs->b.info.has_preamble) {
+      if (!hk_g17p_native_cprog_qualified(&hw_vs->b.info))
+         return false;
+      if (!hk_g17p_mesh_cprog_template(&hw_vs->b.info, &raw_mesh_template))
+         return false;
+   }
+
    *state = (struct agx_vdm_mesh_state_info){
       .raw_prefix = {
          hw_vs->info.uvs.size | ((hw_vs->info.uvs.size + 1) << 8),
@@ -24846,7 +24858,7 @@ hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
       .object_pipeline = object_program,
       .mesh_pipeline = mesh_program,
       .raw_object_template = 0,
-      .raw_mesh_template = 0x40,
+      .raw_mesh_template = raw_mesh_template,
       .raw_tail = {
          0,
          ((hw_vs->info.mesh.max_primitives - 1) & 0x1ff) |
