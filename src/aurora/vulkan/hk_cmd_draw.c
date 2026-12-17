@@ -4082,7 +4082,8 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * are absent, via hk_drm_m5_zls_pixels()) satisfies validate_m5_reference_depth
  * and leaves all three partial-render programs without that plane. Not
  * eligible: CLEAR load ops (the clear itself changes the attachment),
- * resolves, suspended/resumed passes and passes recorded in secondaries.
+ * resolves and passes recorded in secondaries. Suspended/resumed passes are
+ * judged per command buffer (hk_g17p_zls_portion_loads()).
  * Depth/stencil input-attachment reads always read from memory rather than
  * on-chip tile storage (hk_barrier_classify_ex() splits on depth/stencil
  * barriers and hk_local_read_descriptors_match() admits only color views), so an untouched elidable attachment leaves memory
@@ -4125,6 +4126,24 @@ hk_g17p_zls_attachment_none(const VkRenderingAttachmentInfo *att)
           (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
            att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
            att->resolveMode == VK_RESOLVE_MODE_NONE);
+}
+
+/* A suspended or resumed pass continues in another command buffer, whose use
+ * of the attachment this one cannot see. Its own portion still leaves memory
+ * as it was when it loads the aspect from memory (LOAD, or the forced reload of
+ * a resumed pass) and then neither changes it nor resolves it: drop the store,
+ * and the plane too if no draw used it. Memory then holds what the portion
+ * loaded, which is what the next portion reloads. A portion that does not load
+ * the aspect keeps everything: a clear must reach memory, and render packing
+ * can only restore a dropped plane whose full ZLS word loads it
+ * (zls_control_compatible()); it ORs the members' stores
+ * (hk_render_pack_add()). */
+static bool
+hk_g17p_zls_portion_loads(const VkRenderingAttachmentInfo *att, bool resuming)
+{
+   return att && att->imageView &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE &&
+          (resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
 }
 
 static inline void
@@ -4176,6 +4195,13 @@ hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
    cmd->state.gfx.render.g17p_zls_written |= aspects;
 }
 
+/* The first stream of the pass this command buffer recorded. */
+static const void *
+hk_zls_portion_cs(const struct hk_rendering_state *render)
+{
+   return render->zls_first_cs ? render->zls_first_cs : render->zls_resume_cs;
+}
+
 /* Drop each untouched plane independently. Using stencil must not let an
  * intermediate stream store uninitialized depth from a NONE/NONE attachment,
  * and using depth must not do the same to an untouched stencil attachment.
@@ -4184,11 +4210,12 @@ static void
 hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   if (!aspects || !render->zls_first_cs)
+   const void *first = hk_zls_portion_cs(render);
+   if (!aspects || !first)
       return;
    bool found = false;
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs == render->zls_first_cs)
+      if (cs == first)
          found = true;
       if (!found || cs->type != HK_CS_VDM)
          continue;
@@ -4232,11 +4259,12 @@ static void
 hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   if (!aspects || !render->zls_first_cs)
+   const void *first = hk_zls_portion_cs(render);
+   if (!aspects || !first)
       return;
    bool found = false;
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs == render->zls_first_cs)
+      if (cs == first)
          found = true;
       if (!found || cs->type != HK_CS_VDM)
          continue;
@@ -7942,7 +7970,18 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_render_sync_atts(render, pRenderingInfo, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
-   if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
+   const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
+   if (ds_precise && (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                       VK_RENDERING_RESUMING_BIT))) {
+      if (z_layout && hk_g17p_zls_portion_loads(attach_z, resuming)) {
+         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (s_layout && hk_g17p_zls_portion_loads(attach_s, resuming)) {
+         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+   } else if (ds_precise) {
       if (z_layout) {
          if (hk_g17p_zls_attachment_elidable(attach_z)) {
             render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -8598,13 +8637,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    void *const resume_current = cs ? cs->current : NULL;
    void *const end_before = cs ? cs->end : NULL;
 
-   /* Apply after the final control word, including already closed streams. A
-    * suspended pass may still resume and touch/write depth or stencil in a
-    * later command buffer, so keep its planes intact until the pass ends. */
+   /* Apply after the final control word, including already closed streams.
+    * A suspending pass only has portion-eligible aspects in its masks
+    * (hk_g17p_zls_portion_loads()). */
    const bool suspending_pass =
       (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
    const VkImageAspectFlags zls_elided =
-      suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
+      render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
    if (!cs && !suspending_pass && render->agx2_resolve_mask &&
        render->zls_first_cs && !vk_command_buffer_has_error(&cmd->vk)) {
@@ -8658,9 +8697,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    /* Apply after the final control word, including already closed streams. */
    const VkImageAspectFlags zls_elided_store =
-      suspending_pass ? 0
-                      : render->g17p_zls_elide_store_mask &
-                           render->g17p_zls_touched & ~render->g17p_zls_written;
+      render->g17p_zls_elide_store_mask & render->g17p_zls_touched &
+      ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
 

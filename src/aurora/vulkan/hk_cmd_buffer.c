@@ -10223,6 +10223,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
+   if ((render->flags & VK_RENDERING_RESUMING_BIT) && !render->zls_resume_cs)
+      render->zls_resume_cs = cs;
 
    /* Conservative default for continuation/split streams where bg.main is
     * bg.partial: every bound colour attachment has live BG contents and cannot
