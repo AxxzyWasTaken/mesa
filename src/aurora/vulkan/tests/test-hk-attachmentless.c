@@ -63,6 +63,35 @@ test_vkd3d_bounded_layer_zero(void)
 }
 
 static void
+test_vkd3d_multisample_bounded_layer_zero(void)
+{
+   /* A 4x layout without colour attachments still reserves one empty
+    * 8-byte sample; it must not count as an attachment. */
+   struct hk_cs cs = make_attachmentless_cs(16384, 16384, 2048);
+   cs.tib.nr_samples = 4;
+   cs.tib.sample_size_B = 8;
+   cs.stats.cmds = 2;
+   cs.layer_zero_draws = 2;
+   cs.attachmentless_bounded_draws = 2;
+   cs.attachmentless_max_x = 4;
+   cs.attachmentless_max_y = 4;
+   CHECK(hk_attachmentless_render(&cs), "4x pass without attachments");
+
+   uint32_t w = 0, h = 0, layers = 0;
+   hk_attachmentless_vdm_bounds(&cs, &w, &h, &layers);
+   CHECK(w == 4 && h == 4 && layers == 1,
+         "4x vkd3d attachmentless bounds to 4x4x1, got %ux%ux%u", w, h, layers);
+
+   cs.tib.logical_format[0] = PIPE_FORMAT_R32_FLOAT;
+   CHECK(!hk_attachmentless_render(&cs), "4x colour attachment");
+
+   /* At one sample, tilebuffer storage still counts as an attachment. */
+   cs.tib.logical_format[0] = PIPE_FORMAT_NONE;
+   cs.tib.nr_samples = 1;
+   CHECK(!hk_attachmentless_render(&cs), "1x layout with storage");
+}
+
+static void
 test_rasterizer_discard_clamps_to_1x1(void)
 {
    struct hk_cs cs = make_attachmentless_cs(16384, 16384, 2048);
@@ -160,6 +189,7 @@ main(void)
 {
    test_empty_attachmentless();
    test_vkd3d_bounded_layer_zero();
+   test_vkd3d_multisample_bounded_layer_zero();
    test_rasterizer_discard_clamps_to_1x1();
    test_multiview_keeps_layers_but_bounds_xy();
    test_untracked_emitter_disqualifies_both();

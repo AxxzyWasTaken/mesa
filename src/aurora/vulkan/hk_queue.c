@@ -915,7 +915,14 @@ hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
 bool
 hk_attachmentless_render(const struct hk_cs *cs)
 {
-   if (cs->tib.sample_size_B != 0 || cs->cr.process_empty_tiles ||
+   /* A multisample layout reserves one empty sample without any colour
+    * attachment (agx_build_tilebuffer_layout_with_limits()), so its
+    * sample_size_B is no attachment: vkd3d-proton's multisample passes
+    * without render targets must be sized from their draws too. A
+    * single-sample layout with storage keeps counting as one.
+    */
+   if ((cs->tib.sample_size_B != 0 && cs->tib.nr_samples <= 1) ||
+       cs->cr.process_empty_tiles ||
        cs->cr.depth.buffer || cs->cr.depth.meta ||
        cs->cr.stencil.buffer || cs->cr.stencil.meta)
       return false;
