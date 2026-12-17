@@ -392,7 +392,10 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
 
 /* Whether no descriptor can name this subresource of img while the pass
  * renders (struct hk_sync_att_list). Layout alone proves that for an image
- * only it can alias. A compatible VK_IMAGE_CREATE_ALIAS_BIT alias reads the
+ * only it can alias. Multi-planar color images are rejected because
+ * HK_SYNC_ATT_COLOR does not distinguish plane aspects, and LOAD_OP_NONE +
+ * STORE_OP_NONE attachments may stay in a shader-read layout when no draw
+ * accesses them. A compatible VK_IMAGE_CREATE_ALIAS_BIT alias reads the
  * same data, but while the pass writes the attachment (a store or a clear)
  * Vulkan allows no other access to that memory during the render. */
 static bool
@@ -405,9 +408,13 @@ hk_sync_att_excludes_descriptors(const struct hk_image *img,
        img->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        img->vk.image_type == VK_IMAGE_TYPE_3D ||
        img->vk.external_handle_types != 0 ||
+       (aspect == HK_SYNC_ATT_COLOR && img->plane_count > 1) ||
        (img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                                 VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+   if (load_op == VK_ATTACHMENT_LOAD_OP_NONE &&
+       store_op == VK_ATTACHMENT_STORE_OP_NONE)
       return false;
    if ((img->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
        store_op != VK_ATTACHMENT_STORE_OP_STORE &&
@@ -463,13 +470,19 @@ hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
    written->count = 0;
    excl->count = 0;
    *exact = true;
+   /* A sparse multiview viewMask leaves unset lower layers unrendered; keep
+    * written conservative across [layer0, layer0 + layers) and omit excl so
+    * unrendered layers are not treated as descriptor-excluded. */
+   const bool allow_excl =
+      !info->viewMask || (layers > 0 && layers <= 32 &&
+                          info->viewMask == BITFIELD64_MASK(layers));
    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
       VK_FROM_HANDLE(hk_image_view, view, att->imageView);
       if (!view)
          continue;
       hk_sync_att_note(written, excl, exact, view, layers, HK_SYNC_ATT_COLOR,
-                       true, att->imageLayout, att->loadOp, att->storeOp);
+                       allow_excl, att->imageLayout, att->loadOp, att->storeOp);
       VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
       if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
          hk_sync_att_note(written, excl, exact, res, layers, HK_SYNC_ATT_COLOR,
@@ -485,7 +498,7 @@ hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
       VK_FROM_HANDLE(hk_image_view, view, att->imageView);
       if (view)
          hk_sync_att_note(written, excl, exact, view, layers, zs_aspect[a],
-                          true, att->imageLayout, att->loadOp, att->storeOp);
+                          allow_excl, att->imageLayout, att->loadOp, att->storeOp);
       VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
       if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
          hk_sync_att_note(written, excl, exact, res, layers, zs_aspect[a],
