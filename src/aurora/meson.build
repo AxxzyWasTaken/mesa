@@ -113,6 +113,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
+  # Creating a compute pipeline returns for an Unroll-hinted loop whose body
+  # ends in its only exit: nir_opt_loop peels it once per round, and the dead
+  # loop left behind the exit must not be peeled again forever.
+  test(
+    'hk-g15s-unroll-peel',
+    prog_python,
+    args : [
+      files('../gallium/drivers/aurora/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_unroll_peel,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g15s',
+      'MESA_SHADER_CACHE_DISABLE=true',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_aurora],
+    suite : ['asahi'],
+  )
+
   # A Wayland surface is supported exactly when it has a format to list: the
   # compositor setups of KWin compositing in software, on the M3 Pro identity
   # where vkcube crashed on one.
