@@ -5,8 +5,9 @@
  * AGX import on a device (run under the no-op DRM shim, one run per chip):
  * hk_agx_import_deserialize() builds the stages the records describe, an
  * imported shader serializes as its record, also through
- * vkGetShaderBinaryDataEXT and vkCreateShadersEXT, and records the device
- * cannot run are refused, including fetch less robust than the device's.
+ * vkGetShaderBinaryDataEXT and vkCreateShadersEXT, records the device
+ * cannot run are refused, including fetch less robust than the device's,
+ * and a draw with an imported stage fails its command buffer.
  */
 #include "util/blob.h"
 #include "vulkan/runtime/vk_shader.h"
@@ -20,6 +21,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
 static struct hk_device *dev;
+static VkDevice device;
+static PFN_vkGetDeviceProcAddr gdpa;
+
+#define PROC(name) ((PFN_vk##name)gdpa(device, "vk" #name))
 
 static VkResult
 import(const struct buf *rec, uint32_t version, struct vk_shader **out)
@@ -188,11 +193,11 @@ check_refusals(const char *chip)
    /* More coefficient registers than a draw has (127), in 128 UVS words that
     * every device has: the same varyings, read after Z, the point
     * coordinate and the primitive ID. */
-   static const uint8_t generated[] = {
+   static const uint8_t rasterizer[] = {
       HK_AGX_IMPORT_LINK_Z, 0, HK_AGX_IMPORT_LINK_COORD, 1,
       HK_AGX_IMPORT_LINK_PRIMITIVE, 4,
    };
-   n = user_link(link, 0, 0, generated, 3, 31, 4);
+   n = user_link(link, 0, 0, rasterizer, 3, 31, 4);
    const struct buf deep =
       record_with_link(SEED_RENDER, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x1, link, n);
    CHECK(link[2] == 128 && link[3] == 129);
@@ -200,55 +205,157 @@ check_refusals(const char *chip)
    return 0;
 }
 
-/* Fetch less robust than the device's is refused: SEED_RENDER reads buffer
- * 0 with no bound, SEED_INPUTS bounds its fetch at D3D level. */
+/* Fetch less robust than the device's is refused: on a robustBufferAccess
+ * device (GL level), SEED_RENDER reads buffer 0 with no bound and is
+ * refused, and SEED_INPUTS_GL and SEED_INPUTS (D3D level) import; with
+ * robustBufferAccess2 (D3D level), SEED_INPUTS_GL is refused too. */
 static int
-check_robustness(const char *chip)
+check_robustness(const char *chip, bool d3d)
 {
+   const VkResult refused = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    struct vk_shader *s;
    const struct buf unbounded = record(SEED_RENDER, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x1);
-   CHECK(import_record(&unbounded, &s) == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT && !s);
+   CHECK(import_record(&unbounded, &s) == refused && !s);
+   const struct buf gl = record(SEED_INPUTS_GL, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x1);
+   const VkResult got = import_record(&gl, &s);
+   destroy(s);
+   CHECK(got == (d3d ? refused : VK_SUCCESS));
    const struct buf bounded = record(SEED_INPUTS, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x1);
    CHECK(import_record(&bounded, &s) == VK_SUCCESS);
    destroy(s);
    return 0;
 }
 
+static uint8_t data[sizeof(((struct buf *)0)->b) + 256];
+
+/* A record's shader binary data (vkGetShaderBinaryDataEXT), in data. */
+static size_t
+binary_data(const struct buf *rec)
+{
+   struct vk_shader *s;
+   if (import_record(rec, &s) != VK_SUCCESS)
+      return 0;
+   size_t size = sizeof(data);
+   const VkResult got = PROC(GetShaderBinaryDataEXT)(device, vk_shader_to_handle(s), &size, data);
+   destroy(s);
+   return got == VK_SUCCESS ? size : 0;
+}
+
+static VkShaderEXT
+shader_object(VkShaderStageFlagBits stage, VkShaderCodeTypeEXT type, const void *code,
+              size_t size)
+{
+   const VkShaderCreateInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+      .stage = stage,
+      .nextStage = stage == VK_SHADER_STAGE_VERTEX_BIT ? VK_SHADER_STAGE_FRAGMENT_BIT : 0,
+      .codeType = type, .codeSize = size, .pCode = code, .pName = "main",
+   };
+   VkShaderEXT handle;
+   return PROC(CreateShadersEXT)(device, 1, &info, NULL, &handle) == VK_SUCCESS
+             ? handle : VK_NULL_HANDLE;
+}
+
 /* Through the API: an import's shader binary data creates the shader again,
  * which serializes as the same record. */
 static int
-check_api(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, const char *chip)
+check_api(const char *chip)
 {
-   PFN_vkGetShaderBinaryDataEXT get_binary =
-      (PFN_vkGetShaderBinaryDataEXT)gdpa(device, "vkGetShaderBinaryDataEXT");
-   PFN_vkCreateShadersEXT create_shaders =
-      (PFN_vkCreateShadersEXT)gdpa(device, "vkCreateShadersEXT");
-   PFN_vkDestroyShaderEXT destroy_shader =
-      (PFN_vkDestroyShaderEXT)gdpa(device, "vkDestroyShaderEXT");
-   CHECK(get_binary && create_shaders && destroy_shader);
-
    const struct buf rec = record(SEED_RENDER, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x10);
-   struct vk_shader *s;
-   CHECK(import_record(&rec, &s) == VK_SUCCESS);
-   static uint8_t data[sizeof(rec.b) + 256];
-   size_t size = sizeof(data);
-   const VkResult got = get_binary(device, vk_shader_to_handle(s), &size, data);
-   destroy(s);
-   CHECK(got == VK_SUCCESS && size > rec.n &&
-         !memcmp(data + size - rec.n, rec.b, rec.n));
-
-   const VkShaderCreateInfoEXT info = {
-      .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
-      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-      .codeType = VK_SHADER_CODE_TYPE_BINARY_EXT,
-      .codeSize = size, .pCode = data, .pName = "main",
-   };
-   VkShaderEXT handle;
-   CHECK(create_shaders(device, 1, &info, NULL, &handle) == VK_SUCCESS);
+   const size_t size = binary_data(&rec);
+   CHECK(size > rec.n && !memcmp(data + size - rec.n, rec.b, rec.n));
+   const VkShaderEXT handle =
+      shader_object(VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_CODE_TYPE_BINARY_EXT, data, size);
+   CHECK(handle);
    struct vk_shader *again = vk_shader_from_handle(handle);
    const bool same = variant(again)->info.agx_import && round_trips(again, &rec);
-   destroy_shader(device, handle, NULL);
+   PROC(DestroyShaderEXT)(device, handle, NULL);
    CHECK(same);
+   return 0;
+}
+
+/* A vertex stage that does nothing, in SPIR-V. */
+static const uint32_t empty_vs[] = {
+   0x07230203, 0x00010000, 0, 5, 0,
+   0x00020011, 1,                   /* OpCapability Shader */
+   0x0003000e, 0, 1,                /* OpMemoryModel Logical GLSL450 */
+   0x0005000f, 0, 1, 0x6e69616d, 0, /* OpEntryPoint Vertex %1 "main" */
+   0x00020013, 2,                   /* %2 = OpTypeVoid */
+   0x00030021, 3, 2,                /* %3 = OpTypeFunction %2 */
+   0x00050036, 2, 1, 0, 3,          /* %1 = OpFunction %2 None %3 */
+   0x000200f8, 4,                   /* OpLabel */
+   0x000100fd, 0x00010038,          /* OpReturn, OpFunctionEnd */
+};
+
+/* One triangle with vs and fs bound, in a 64x64 pass with no attachments;
+ * returns how its command buffer ends. */
+static VkResult
+draw(VkShaderEXT vs, VkShaderEXT fs)
+{
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   };
+   VkCommandPool pool;
+   VkCommandBuffer cmd;
+   if (PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) != VK_SUCCESS)
+      return VK_ERROR_UNKNOWN;
+   const VkCommandBufferAllocateInfo cmd_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+   };
+   VkResult result = PROC(AllocateCommandBuffers)(device, &cmd_info, &cmd);
+   const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   if (result == VK_SUCCESS && PROC(BeginCommandBuffer)(cmd, &begin) == VK_SUCCESS) {
+      const VkRect2D area = {{0, 0}, {64, 64}};
+      const VkRenderingInfo rendering = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = area, .layerCount = 1,
+      };
+      PROC(CmdBeginRendering)(cmd, &rendering);
+      const VkShaderStageFlagBits stages[] = {VK_SHADER_STAGE_VERTEX_BIT,
+                                              VK_SHADER_STAGE_FRAGMENT_BIT};
+      PROC(CmdBindShadersEXT)(cmd, 2, stages, (VkShaderEXT[]){vs, fs});
+      PROC(CmdSetViewportWithCount)(cmd, 1, &(VkViewport){0, 0, 64, 64, 0, 1});
+      PROC(CmdSetScissorWithCount)(cmd, 1, &area);
+      PROC(CmdSetPrimitiveTopology)(cmd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+      PROC(CmdSetVertexInputEXT)(cmd, 0, NULL, 0, NULL);
+      PROC(CmdSetRasterizationSamplesEXT)(cmd, VK_SAMPLE_COUNT_1_BIT);
+      PROC(CmdSetSampleMaskEXT)(cmd, VK_SAMPLE_COUNT_1_BIT, &(VkSampleMask){1});
+      PROC(CmdSetPolygonModeEXT)(cmd, VK_POLYGON_MODE_FILL);
+      PROC(CmdDraw)(cmd, 3, 1, 0, 0);
+      PROC(CmdEndRendering)(cmd);
+      result = PROC(EndCommandBuffer)(cmd);
+   }
+   PROC(DestroyCommandPool)(device, pool, NULL);
+   return result;
+}
+
+/* A draw with an imported vertex or fragment stage fails its command buffer
+ * (drawing with one is not supported yet); the same draw with a SPIR-V
+ * vertex stage and no fragment stage records. */
+static int
+check_draw(const char *chip)
+{
+   const struct buf vs_rec = record(SEED_INPUTS, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x1);
+   const struct buf fs_rec = record(SEED_RENDER, chip, HK_AGX_IMPORT_RECORD_VERSION, 0x10);
+   const VkShaderEXT spirv = shader_object(VK_SHADER_STAGE_VERTEX_BIT,
+                                           VK_SHADER_CODE_TYPE_SPIRV_EXT, empty_vs,
+                                           sizeof(empty_vs));
+   const VkShaderEXT vs = shader_object(VK_SHADER_STAGE_VERTEX_BIT,
+                                        VK_SHADER_CODE_TYPE_BINARY_EXT, data,
+                                        binary_data(&vs_rec));
+   const VkShaderEXT fs = shader_object(VK_SHADER_STAGE_FRAGMENT_BIT,
+                                        VK_SHADER_CODE_TYPE_BINARY_EXT, data,
+                                        binary_data(&fs_rec));
+   const bool made = spirv && vs && fs;
+   const VkResult plain = made ? draw(spirv, VK_NULL_HANDLE) : VK_ERROR_UNKNOWN;
+   const VkResult imported_vs = made ? draw(vs, VK_NULL_HANDLE) : VK_ERROR_UNKNOWN;
+   const VkResult imported_fs = made ? draw(spirv, fs) : VK_ERROR_UNKNOWN;
+   const VkShaderEXT shaders[] = {spirv, vs, fs};
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); i++)
+      PROC(DestroyShaderEXT)(device, shaders[i], NULL);
+   CHECK(made && plain == VK_SUCCESS);
+   CHECK(imported_vs == VK_ERROR_FEATURE_NOT_PRESENT &&
+         imported_fs == VK_ERROR_FEATURE_NOT_PRESENT);
    return 0;
 }
 
@@ -280,23 +387,33 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueCount = 1, .pQueuePriorities = &priority,
    };
+   VkPhysicalDeviceRobustness2FeaturesEXT robustness2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+   };
+   VkPhysicalDeviceDynamicRenderingFeatures dynamic_rendering = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .pNext = &robustness2, .dynamicRendering = VK_TRUE,
+   };
    VkPhysicalDeviceShaderObjectFeaturesEXT shader_object = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-      .shaderObject = VK_TRUE,
+      .pNext = &dynamic_rendering, .shaderObject = VK_TRUE,
    };
-   const char *extension = VK_EXT_SHADER_OBJECT_EXTENSION_NAME;
+   const char *extensions[] = {
+      VK_EXT_SHADER_OBJECT_EXTENSION_NAME, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+   };
    VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &shader_object,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
-      .enabledExtensionCount = 1, .ppEnabledExtensionNames = &extension,
+      .enabledExtensionCount = 2, .ppEnabledExtensionNames = extensions,
    };
-   VkDevice device, robust;
+   VkDevice robust, robust2;
    CHECK(create_device(pdev, &device_info, NULL, &device) == VK_SUCCESS);
-   /* A second device with robust buffer access. */
+   /* Devices with robust buffer access, then with robustBufferAccess2. */
    device_info.pEnabledFeatures = &(VkPhysicalDeviceFeatures){.robustBufferAccess = VK_TRUE};
    CHECK(create_device(pdev, &device_info, NULL, &robust) == VK_SUCCESS);
-   PFN_vkGetDeviceProcAddr gdpa =
-      (PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
+   robustness2.robustBufferAccess2 = VK_TRUE;
+   CHECK(create_device(pdev, &device_info, NULL, &robust2) == VK_SUCCESS);
+   gdpa = (PFN_vkGetDeviceProcAddr)gipa(instance, "vkGetDeviceProcAddr");
    dev = hk_device_from_handle(device);
 
    static const char *const names[] = {
@@ -306,14 +423,17 @@ main(void)
    const char *chip = dev->dev.chip < ARRAY_SIZE(names) ? names[dev->dev.chip] : NULL;
    CHECK(chip);
    int failed = check_render(chip) || check_inputs(chip) || check_refusals(chip) ||
-                check_api(device, gdpa, chip);
+                check_api(chip) || check_draw(chip);
    dev = hk_device_from_handle(robust);
-   failed = failed || check_robustness(chip);
+   failed = failed || check_robustness(chip, false);
+   dev = hk_device_from_handle(robust2);
+   failed = failed || check_robustness(chip, true);
+   destroy_device(robust2, NULL);
    destroy_device(robust, NULL);
    destroy_device(device, NULL);
    destroy_instance(instance, NULL);
    if (!failed)
-      printf("agx import on %s: render, inputs, refusals, API and robustness pass\n",
-             chip);
+      printf("agx import on %s: render, inputs, refusals, API, draw and robustness "
+             "pass\n", chip);
    return failed;
 }

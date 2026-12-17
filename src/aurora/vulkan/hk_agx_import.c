@@ -260,7 +260,8 @@ hk_agx_import_deserialize(struct vk_device *vk_dev, const void *data,
    const bool parsed = hk_agx_import_parse_record(d->record, size, &rec);
    const bool fs = rec.stage == VK_SHADER_STAGE_FRAGMENT_BIT;
    /* The code bounds its vertex fetch at the level it declares, which has to
-    * cover the device's. Per-pipeline levels are checked when linking. */
+    * cover the device's. Drawing with an import is refused for now, so
+    * per-pipeline levels are left to the change that adds it. */
    const enum agx_robustness_level robustness = hk_vertex_robustness_level(
       dev, NULL, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
    if (!parsed ||
