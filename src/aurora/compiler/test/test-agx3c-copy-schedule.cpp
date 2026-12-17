@@ -4570,8 +4570,8 @@ TEST(M5DenseSampleSchedule, BoundedBatchingInPressureFirstNonLoopBlock)
    EXPECT_GT(cand_dist, base_dist);
 }
 
-/* Negative tests: bounded dense-sample scheduling must skip loop blocks and
- * non-dense compute shaders, and RA-capped hoisting under m5_dense_sample_cap
+/* Negative tests: bounded multi-sample scheduling must skip loop blocks and
+ * < 4-sample compute shaders, and RA-capped hoisting under m5_dense_sample_cap
  * must leave loop blocks untouched. */
 TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
 {
@@ -4620,21 +4620,21 @@ TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
       ralloc_free(s.mem);
    }
 
-   /* Case 2: non-dense shader (optional_spills = false) stays untouched. */
+   /* Case 2: AGX3C compute shader with < 4 samples (3 taps) stays untouched. */
    {
       copy_shader s;
       copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
       s.key.has_scratch = true;
-      s.key.optional_spills = false;
+      s.key.optional_spills = true;
       agx_builder *b = s.b;
       b->shader->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-      b->shader->m5_dense_sample_cap = 124;
+      b->shader->m5_dense_sample_cap = 156;
       b->cursor = agx_after_block(s.body);
 
       agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
       agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
       agx_index acc = agx_mov_imm(b, 32, 0);
-      for (unsigned i = 0; i < 6; ++i) {
+      for (unsigned i = 0; i < 3; ++i) {
          agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
          agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
          agx_instr *col = agx_collect_to(b, coords, 2);
@@ -4649,6 +4649,97 @@ TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
          agx_instr *sp = agx_split(b, 1, tex);
          sp->dest[0] = c0;
          acc = agx_fadd(b, acc, c0);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      EXPECT_EQ(ov.nonloop_overlaps, 0u);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 3: AGX3C multi-sample compute qualifies above the old 132-half cap
+    * (e.g. m5_dense_sample_cap = 156) even when optional_spills = false. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.has_scratch = true;
+      s.key.optional_spills = false;
+      agx_builder *b = s.b;
+      b->shader->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      b->shader->m5_dense_sample_cap = 156;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x7,
+                             false, false);
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 3, tex);
+         sp->dest[0] = c0;
+         sp->dest[1] = c1;
+         sp->dest[2] = c2;
+         acc = agx_fadd(b, acc, agx_fadd(b, c0, agx_fadd(b, c1, c2)));
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "agx3c multi-sample dense schedule");
+      EXPECT_TRUE(s.body->no_hoist_loads);
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      EXPECT_GT(ov.nonloop_overlaps, 0u);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 4: G18G (emit_agx3d = true) stays excluded. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.emit_agx3d = true;
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      agx_builder *b = s.b;
+      b->shader->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      b->shader->m5_dense_sample_cap = 156;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x7,
+                             false, false);
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 3, tex);
+         sp->dest[0] = c0;
+         sp->dest[1] = c1;
+         sp->dest[2] = c2;
+         acc = agx_fadd(b, acc, agx_fadd(b, c0, agx_fadd(b, c1, c2)));
       }
       agx_unit_test(b, acc);
 

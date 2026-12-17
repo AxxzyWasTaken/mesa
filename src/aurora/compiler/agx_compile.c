@@ -26604,7 +26604,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    unsigned selected_remat_cap = 0;
    bool selected_split_remat = false;
    unsigned selected_sampled_cap = AGX_SAMPLED_CAP_DENSE;
-   bool ever_sampled_cap_dense = false;
    unsigned hoist_window = m5_hoist ? AGX_HOIST_WINDOW : 0;
    unsigned selected_hoist_ra_cap = 0;
    unsigned hoist_max_dist = 0;
@@ -26663,9 +26662,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
       }
    }
-
-   if (compiled)
-      ever_sampled_cap_dense |= out->sampled_cap_dense;
 
    if (compiled && nir->info.stage == MESA_SHADER_FRAGMENT &&
        out->stats.instrs > AGX_MAX_CLEAN_FS_TRIAL_INSTRS &&
@@ -27033,7 +27029,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          selected_hoist_ra_cap = 0;
          hoist_max_dist = 0;
          compiled = true;
-         ever_sampled_cap_dense |= out->sampled_cap_dense;
       } else {
          util_dynarray_fini(&trial);
          char *buf = agx_refusal_buffer(false);
@@ -27677,7 +27672,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_split_remat = split_remat;
             selected_sampled_cap =
                target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
-            ever_sampled_cap_dense |= out->sampled_cap_dense;
             if (trials[i].unhoist || !trial_hoist_window) {
                hoist_window = 0;
                selected_hoist_ra_cap = 0;
@@ -28051,27 +28045,28 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* Trial-selected bounded texture sample schedule for spill-free dense
-    * sampled compute shaders with non-loop multi-sample blocks on M5 and AGX3B:
+   /* Trial-selected bounded texture sample schedule for spill-free multi-sample
+    * compute shaders with non-loop multi-sample blocks on M5 and AGX3B:
     * batch independent texture samples under the strict modeled RA ceiling of
-    * the shader's current occupancy tier minus 4 halves (clamped <= 132 on M5,
-    * never crossing into a lower tier or spilling). AGX3B keeps
-    * agx_sampled_compute_register_cap == 0 and qualifies directly via
-    * texture_operations >= 4. Keep baseline on ties. */
+    * the shader's current occupancy tier minus 4 halves (up to the target's
+    * register file budget, never crossing into a lower tier or spilling).
+    * Qualify spill-free multi-sample compute directly via texture_operations >= 4.
+    * Keep baseline on ties. */
    const bool agx3b_dense_eligible =
       m5_compute && agx3b_main && out->stats.texture_operations >= 4u &&
       out->nr_gprs <= AGX3B_NUM_REGS;
    const bool m5_dense_eligible =
       m5_compute && !agx3b_main && !g18g_main &&
-      (out->sampled_cap_dense || ever_sampled_cap_dense) &&
-      out->nr_gprs <= 136u;
+      out->stats.texture_operations >= 4u &&
+      out->nr_gprs <= AGX3C_NUM_REGS;
    if ((agx3b_dense_eligible || m5_dense_eligible) &&
        !out->uses_ray_traversal && out->has_dense_sample_block &&
        out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0) {
       const struct agx_occupancy cur_occ =
          agx_occupancy_for_register_count(out->nr_gprs);
-      const unsigned max_dense_regs = agx3b_main ? AGX3B_NUM_REGS : 136u;
+      const unsigned max_dense_regs =
+         agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
       const unsigned tier_limit = MIN2(cur_occ.max_registers, max_dense_regs);
       if (tier_limit > 4u) {
          const unsigned dense_cap = tier_limit - 4u;
