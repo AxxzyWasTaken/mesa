@@ -2373,3 +2373,67 @@ TEST_F(HoistLoads, Agx3BVertexAndFragmentHoistCapRecoverOccupancy)
                 1024u);
    }
 }
+
+TEST_F(HoistLoads, AgxFsOccTrialBetterGuards)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 159;
+   base.device_loads = 16;
+   base.shared_loads = 2;
+   base.stats.texture_operations = 12;
+   base.stats.carriers = 9;
+   base.stats.cf_drains = 1;
+   base.stats.loop_cf_drains = 0;
+   base.stats.instrs = 640;
+   base.stats.native = 640;
+   base.stats.staging_copies = 32;
+
+   /* Strict tier lift (640 -> 832) passes on both AGX3B and M5. */
+   agx_shader_info lifted = base;
+   lifted.nr_gprs = 127;
+   EXPECT_TRUE(agx_fs_occ_trial_better(&base, &lifted, false));
+   EXPECT_TRUE(agx_fs_occ_trial_better(&base, &lifted, true));
+
+   /* Extra device or shared loads are rejected on M5 but permitted on AGX3B
+    * (where remat-only may re-issue loads for an occupancy lift). */
+   agx_shader_info extra_dev = lifted;
+   extra_dev.device_loads = base.device_loads + 1;
+   EXPECT_TRUE(agx_fs_occ_trial_better(&base, &extra_dev, false));
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &extra_dev, true));
+
+   agx_shader_info extra_shared = lifted;
+   extra_shared.shared_loads = base.shared_loads + 1;
+   EXPECT_TRUE(agx_fs_occ_trial_better(&base, &extra_shared, false));
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &extra_shared, true));
+
+   /* Reject same-tier GPR reduction without occupancy lift. */
+   agx_shader_info same_tier = base;
+   same_tier.nr_gprs = 152;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &same_tier, true));
+
+   /* Reject carriers, cf_drains, loop_cf_drains, texture_operations, spills,
+    * and scratch regressions. */
+   agx_shader_info bad = lifted;
+   bad.stats.carriers = base.stats.carriers + 1;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
+
+   bad = lifted;
+   bad.stats.cf_drains = base.stats.cf_drains + 1;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
+
+   bad = lifted;
+   bad.stats.loop_cf_drains = base.stats.loop_cf_drains + 1;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
+
+   bad = lifted;
+   bad.stats.texture_operations = base.stats.texture_operations + 1;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
+
+   bad = lifted;
+   bad.stats.spills = 1;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
+
+   bad = lifted;
+   bad.scratch_size = 4;
+   EXPECT_FALSE(agx_fs_occ_trial_better(&base, &bad, true));
+}

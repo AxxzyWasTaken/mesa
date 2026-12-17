@@ -26256,6 +26256,22 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
 }
 
 bool
+agx_fs_occ_trial_better(const struct agx_shader_info *base,
+                        const struct agx_shader_info *cand,
+                        bool require_no_extra_loads)
+{
+   if (!base || !cand)
+      return false;
+
+   if (require_no_extra_loads &&
+       (cand->device_loads > base->device_loads ||
+        cand->shared_loads > base->shared_loads))
+      return false;
+
+   return agx_m5_fragment_remat_better(base, cand);
+}
+
+bool
 agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand)
 {
@@ -27709,15 +27725,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          break;
    }
 
-   /* On non-spilling AGX3B fragment shaders still below max occupancy after
-    * rematerialization, try per-block RA-demand-capped load hoisting and a
-    * narrower hoist-window ladder under default ILP scheduling (first without
-    * remat, then targeting the next occupancy tier if still within 24 halves).
-    * Accept only strict occupancy tier lifts that keep zero spills, zero
-    * scratch, identical texture operations, and non-increasing wait carriers
-    * and control-flow drains. */
+   /* On non-spilling AGX3B and AGX3C (M5) fragment shaders still below max
+    * occupancy after rematerialization, try per-block RA-demand-capped load
+    * hoisting and a narrower hoist-window ladder under default ILP scheduling
+    * (first without remat, then targeting the next occupancy tier if still
+    * within 24 halves). Accept only strict occupancy tier lifts that keep zero
+    * spills, zero scratch, identical texture operations, non-increasing wait
+    * carriers and control-flow drains, and (on M5) non-increasing device and
+    * shared loads. Note: no downstream fragment trial reads selected_remat_cap
+    * or selected_sampled_cap after this loop. */
    if (hoist_window == AGX_HOIST_WINDOW && hoist_max_dist > 0 &&
-       agx3b_main && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (agx3b_main || m5_main) && nir->info.stage == MESA_SHADER_FRAGMENT &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
        agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads) {
@@ -27786,7 +27804,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_budget, opt_select_shifted_half, &shifted, trial_remat_cap,
             false, AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0, &trial_max_dist,
             NULL);
-         if (ok && agx_m5_fragment_remat_better(out, &info)) {
+         if (ok && agx_fs_occ_trial_better(out, &info, m5_main)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
