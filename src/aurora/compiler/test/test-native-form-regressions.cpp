@@ -3264,6 +3264,60 @@ TEST(NativeForms, AGX3BComputeScalarTexturePublicationSharing)
    }
 }
 
+/* lod_mode shares a union with imm, so a texture fence barrier reads as a
+ * biased sample (scope 5 = AUTO_LOD_BIAS) and a texture fence wait as an
+ * explicit-level sample (scope 6 = LOD_MIN). The barrier has no sources:
+ * the scalar publication pass must not read its src[1] as a level operand.
+ * A null source array turns such a read into a fault, sanitizer or not. */
+TEST(NativeForms, AGX3BScalarTexturePublicationsSkipSourcelessBarriers)
+{
+   const mesa_shader_stage stages[] = {MESA_SHADER_COMPUTE,
+                                       MESA_SHADER_FRAGMENT};
+   const enum agx3_barrier_scope scopes[] = {
+      AGX3_BARRIER_SCOPE_TEXTURE_FENCE, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT};
+   for (mesa_shader_stage stage : stages) {
+      for (enum agx3_barrier_scope scope : scopes) {
+         SCOPED_TRACE(testing::Message() << "stage " << stage << " scope "
+                                         << scope);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = AGX_CHIP_G17P;
+         b->shader->key = &key;
+         b->shader->stage = stage;
+         b->shader->nir = rzalloc(mem, nir_shader);
+         b->shader->nir->info.stage = stage;
+
+         agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *collect = agx_collect_to(b, coord, 2);
+         collect->src[0] = u;
+         collect->src[1] = v;
+
+         agx_instr *barrier = agx_scoped_barrier_agx3(b, scope);
+         ASSERT_EQ(barrier->nr_srcs, 0u);
+         EXPECT_TRUE(barrier->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+                     barrier->lod_mode == AGX_LOD_MODE_LOD_MIN);
+         barrier->src = NULL;
+
+         agx_index out = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *sample = agx_texture_sample_to(
+            b, out, coord, agx_immediate(0), agx_zero(),
+            agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15, false, false,
+            false, AGX_GATHER_NONE, false);
+         agx_unit_test(b, out);
+
+         /* The sample after the barrier still publishes its coordinates. */
+         EXPECT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+         EXPECT_EQ(sample->src[0].type, AGX_INDEX_RESOURCE);
+         ralloc_free(mem);
+      }
+   }
+}
+
 TEST(NativeForms, AGX3BComputeFusedFmaAndFaddIntoStaging)
 {
    void *mem = ralloc_context(NULL);

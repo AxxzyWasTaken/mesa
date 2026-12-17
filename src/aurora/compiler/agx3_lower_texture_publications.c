@@ -918,6 +918,25 @@ ssa_preserves_publications(const agx_instr *I)
    }
 }
 
+/* The level operand a scalar publication can keep: an implicit level, or an
+ * immediate bias or level, in a fragment shader; an immediate level 0 in a
+ * compute shader. lod_mode shares a union with imm, and src[1] is the level
+ * operand only of a sample, so call this only for a TEXTURE_SAMPLE with its
+ * six sources. */
+static bool
+scalar_publication_lod_ok(const agx_instr *I, bool compute)
+{
+   assert(I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs == 6);
+   if (compute)
+      return I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+             I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
+
+   return I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+          ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+            I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
+           I->src[1].type == AGX_INDEX_IMMEDIATE);
+}
+
 bool
 agx3_lower_scalar_texture_publications(agx_context *ctx)
 {
@@ -954,15 +973,6 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
       struct scalar_publication available[AGX3_STAGING_HALFS / 4];
       unsigned count = 0, reserved = 0;
       agx_foreach_instr_in_block_safe(block, I) {
-         const bool lod_ok =
-            compute
-               ? (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-                  I->src[1].type == AGX_INDEX_IMMEDIATE &&
-                  I->src[1].value == 0)
-               : (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
-                  ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
-                    I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
-                   I->src[1].type == AGX_INDEX_IMMEDIATE));
          bool eligible =
             I->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(I) &&
             !I->agx3_tex_coords_staged && I->dim == (m5 ? AGX_DIM_3D : AGX_DIM_2D) && !I->query_lod &&
@@ -979,7 +989,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                      !I->shadow && !I->offset && !I->sparse &&
                      I->gather == AGX_GATHER_NONE &&
                      I->lod_mode == AGX_LOD_MODE_AUTO_LOD)) &&
-            lod_ok;
+            scalar_publication_lod_ok(I, compute);
          agx_instr *collect = eligible ? defs[I->src[0].value] : NULL;
          eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
                      collect->nr_srcs == (m5 ? 3 : 2) &&
