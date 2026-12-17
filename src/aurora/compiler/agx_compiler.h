@@ -526,6 +526,9 @@ typedef struct {
     * ACCESS_CAN_REORDER and ACCESS_RESTRICT, not coherent): the M5 copy
     * schedule may move it across memory stores. */
    bool memory_can_reorder : 1;
+   /* Device load that may execute where the program would not have reached
+    * it (NIR ACCESS_CAN_SPECULATE, not coherent). */
+   bool memory_can_speculate : 1;
    /* AGX3 memory index scale excludes the access-format size. */
    bool memory_index_is_bytes : 1;
    /* Raw subword memory elements use packed payloads (device loads use

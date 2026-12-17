@@ -2727,6 +2727,9 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
     * insertion may keep it in flight across a threadgroup barrier. */
    load->memory_can_reorder =
       nir_intrinsic_can_reorder(instr) && !nir_is_coherent(instr);
+   load->memory_can_speculate =
+      (nir_intrinsic_access(instr) & ACCESS_CAN_SPECULATE) &&
+      !nir_is_coherent(instr);
    agx_emit_cached_split(b, dest, instr->def.num_components);
 }
 
@@ -17452,6 +17455,7 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
             load->memory_index_is_bytes = I->memory_index_is_bytes;
             load->memory_byte_offset = base;
             load->memory_can_reorder = true;
+            load->memory_can_speculate = true;
             load->scoreboard = I->scoreboard;
 
             agx_instr *split = agx_split(&b, total_words, vec);
@@ -17462,6 +17466,7 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
                agx_instr *word = group[run[r]].load;
                const unsigned comps = agx_channels(word->dest[0]);
                load->memory_can_reorder &= word->memory_can_reorder;
+               load->memory_can_speculate &= word->memory_can_speculate;
                if (comps == 1) {
                   split->dest[ch++] = word->dest[0];
                } else {
@@ -17506,6 +17511,136 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
          if (!merged)
             BITSET_SET(used, a);
       }
+   }
+
+   return progress;
+}
+
+/* A scalar word load at the top of a block can pair with a load of the
+ * adjacent word in the block's only predecessor: the predecessor checks one
+ * word of a two-word record and branches, and the block reads the other word
+ * of the same record. Hoist the block's load into the predecessor's as one
+ * two-word load when it may be speculated, reads memory no store changes,
+ * and has the same base, index, scale and scoreboard; each word keeps its
+ * own bounds selection. The block must follow its predecessor directly in
+ * the same loop, and nothing but word loads and their selections may come
+ * before the load in the block, so the merge cannot move it past other work.
+ * Only scalar pairs merge: a scalar next to a vector, or overlapping words,
+ * stay where they are.
+ */
+static bool
+agx3_merge_cross_block_word_pair(agx_context *ctx, agx_block *block,
+                                 const BITSET_WORD *phi_source,
+                                 unsigned occ_max_demand)
+{
+   if (agx_num_predecessors(block) != 1)
+      return false;
+
+   agx_block *pred =
+      *util_dynarray_element(&block->predecessors, agx_block *, 0);
+   if (pred == block || agx_prev_block(block) != pred || block->loop_header)
+      return false;
+
+   /* The block directly follows its predecessor, so the edge leaves a loop
+    * only when the predecessor branches back to that loop's header. */
+   agx_foreach_successor(pred, succ) {
+      if (succ->loop_header && succ->index <= pred->index)
+         return false;
+   }
+
+   /* Scalar word loads the predecessor issues after its last memory write,
+    * barrier, coverage change or other control flow. Lanes that run the block
+    * then all ran the load: the predecessor may only end in an if, which
+    * narrows the active lanes, or fall through. */
+   agx_instr *tail[16];
+   unsigned n_tail = 0;
+   agx_foreach_instr_in_block(pred, I) {
+      const enum agx_schedule_class cls =
+         agx_opcodes_info[I->op].schedule_class;
+      const bool narrowing_if = I->op == AGX_OPCODE_IF_ICMP ||
+                                I->op == AGX_OPCODE_IF_FCMP ||
+                                I->op == AGX_OPCODE_BEGIN_CF;
+      if (!narrowing_if &&
+          (cls == AGX_SCHEDULE_CLASS_STORE ||
+           cls == AGX_SCHEDULE_CLASS_ATOMIC ||
+           cls == AGX_SCHEDULE_CLASS_BARRIER ||
+           cls == AGX_SCHEDULE_CLASS_COVERAGE ||
+           cls == AGX_SCHEDULE_CLASS_INVALID ||
+           I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP ||
+           instr_after_logical_end(I))) {
+         n_tail = 0;
+         continue;
+      }
+      if (agx3_m5_word_load(I) && agx_channels(I->dest[0]) == 1 &&
+          I->memory_can_reorder && n_tail < ARRAY_SIZE(tail))
+         tail[n_tail++] = I;
+   }
+   if (!n_tail)
+      return false;
+
+   bool progress = false;
+   agx_foreach_instr_in_block_safe(block, L) {
+      if (agx3_m5_word_distance_ignore(L))
+         continue;
+      if (!agx3_m5_word_load(L))
+         break;
+      if (agx_channels(L->dest[0]) != 1 || !L->memory_can_reorder ||
+          !L->memory_can_speculate ||
+          BITSET_TEST(phi_source, L->dest[0].value))
+         continue;
+
+      agx_instr *K = NULL;
+      unsigned k_idx = 0;
+      for (unsigned t = 0; t < n_tail; ++t) {
+         if (!tail[t] || !agx3_m5_same_word_address(tail[t], L))
+            continue;
+         const int d = (int)tail[t]->memory_byte_offset -
+                       (int)L->memory_byte_offset;
+         if (d != 4 && d != -4)
+            continue;
+         if (K) {
+            K = NULL;
+            break;
+         }
+         K = tail[t];
+         k_idx = t;
+      }
+      if (!K)
+         continue;
+
+      const bool k_low = K->memory_byte_offset < L->memory_byte_offset;
+      struct list_head *k_prev = K->link.prev;
+      struct list_head *l_prev = L->link.prev;
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(K));
+      agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *load = agx_device_load_to(&b, vec, K->src[0], K->src[1],
+                                           K->format, BITFIELD_MASK(2),
+                                           K->shift, K->coherent);
+      load->memory_index_is_bytes = K->memory_index_is_bytes;
+      load->memory_byte_offset =
+         MIN2(K->memory_byte_offset, L->memory_byte_offset);
+      load->memory_can_reorder = true;
+      load->memory_can_speculate =
+         K->memory_can_speculate && L->memory_can_speculate;
+      load->scoreboard = K->scoreboard;
+
+      agx_instr *split = agx_split(&b, 2, vec);
+      split->dest[k_low ? 0 : 1] = K->dest[0];
+      split->dest[k_low ? 1 : 0] = L->dest[0];
+      agx_remove_instruction(K);
+      agx_remove_instruction(L);
+
+      agx_compute_liveness(ctx);
+      if (agx_calc_register_demand(ctx, false) > occ_max_demand) {
+         agx_remove_instruction(load);
+         agx_remove_instruction(split);
+         list_add(&K->link, k_prev);
+         list_add(&L->link, l_prev);
+         continue;
+      }
+
+      tail[k_idx] = NULL;
+      progress = true;
    }
 
    return progress;
@@ -17603,6 +17738,34 @@ agx3_merge_m5_word_loads(agx_context *ctx)
 
       progress |= agx3_merge_word_window(ctx, window, position, n, check_occ,
                                          occ_max_demand);
+   }
+
+   /* Pulling a word up into the predecessor lengthens its live range across
+    * the branch, so cross-block pairs are always held under the occupancy
+    * step the program already reaches, fragment shaders included.
+    */
+   bool cross_block = true;
+   unsigned xb_max_demand = occ_max_demand;
+   if (!check_occ) {
+      agx_compute_liveness(ctx);
+      const unsigned file_budget = agx3_register_budget(ctx);
+      const unsigned base_demand = agx_calc_register_demand(ctx, false);
+      if (base_demand >= file_budget) {
+         cross_block = false;
+      } else {
+         const struct agx_occupancy occ =
+            agx_occupancy_for_register_count(base_demand);
+         const unsigned step_bound = MIN2(occ.max_registers, file_budget);
+         const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
+         xb_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+      }
+   }
+
+   if (cross_block) {
+      agx_foreach_block(ctx, block) {
+         progress |= agx3_merge_cross_block_word_pair(ctx, block, phi_source,
+                                                      xb_max_demand);
+      }
    }
 
    free(phi_source);
