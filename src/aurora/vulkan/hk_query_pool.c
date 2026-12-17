@@ -1760,6 +1760,7 @@ hk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    hk_copy_pending_drain(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "query");
    hk_flush_deferred_clears(cmd);
+   hk_sync_note_pass_query(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, flags, false);
@@ -1773,6 +1774,7 @@ hk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    hk_copy_pending_drain(cmd);
    hk_m5_pass_merge_end_ordered(cmd, "query");
    hk_flush_deferred_clears(cmd);
+   hk_sync_note_pass_query(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, 0, true);
@@ -2904,7 +2906,7 @@ hk_cmd_is_pure_ts_qreset(const struct hk_cmd_buffer *cmd)
        cmd->state.uses_events || cmd->uses_heap ||
        cmd->sync.pending_start_ts.handle || cmd->sync.lead_ts.handle ||
        cmd->sync.has_unordered_start_ts || cmd->sync.stamp_copy_count ||
-       cmd->sync.host_flush_kinds ||
+       cmd->sync.host_flush_kinds || cmd->sync.att_barrier_vdm ||
        cmd->state.deferred_clear_count || cmd->sync_pass_records.size != 0 ||
        cmd->oq_ends.size != 0 || cmd->render_pack.empty_resume ||
        cmd->render_pack.empty_suspend ||

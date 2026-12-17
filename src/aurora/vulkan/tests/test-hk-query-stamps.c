@@ -1128,6 +1128,9 @@ check_host_qreset_elision(void)
 
    /* Mixed CBs (attached timestamp, barrier tail, events, user dispatch). */
    init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &ts_pool, 0, 1);
+   cmd0->sync.att_barrier_vdm = &oq_cs;
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+   cmd0->sync.att_barrier_vdm = NULL;
    oq_cs.timestamp.end.handle = 42;
    assert(!hk_cmd_is_pure_ts_qreset(cmd0));
    oq_cs.timestamp.end.handle = 0;

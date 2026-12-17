@@ -7653,6 +7653,44 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pre_raster_complex =
       !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
       non_vs_pre_raster;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* Record the bloom of images read by any graphics stage of this render so
+    * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order
+    * when a later render writes one of those images as an attachment. Texel
+    * buffer descriptors mark their set gfx_img_unsafe. */
+   const struct hk_shader *fs = hk_bound_fs(cmd);
+   if (hk_sync_load_hazard_frag(dev) &&
+       cs->sync.read_img_bloom != UINT64_MAX &&
+       (pre_raster_complex || hw_vs->info.reads_images ||
+        hw_vs->info.reads_texel_buffers ||
+        (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))) {
+      if (pre_raster_complex || desc->buffer_active) {
+         cs->sync.read_img_bloom = UINT64_MAX;
+      } else {
+         uint64_t gfx_bloom = 0;
+         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |= desc->push[s]->gfx_img_bloom;
+            } else if (desc->sets[s]) {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |=
+                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->sync.read_img_bloom |= gfx_bloom;
+      }
+   }
 
    if (hk_ta_gfx_mem_gate_enabled()) {
       if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
@@ -7706,14 +7744,12 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!vs_reads_images)
       return;
 
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
    if (desc->buffer_active) {
       hk_sync_vertex_images(cmd, cs);
       return;
    }
 
    uint64_t draw_bloom = 0;
-   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
       if (desc->push_active & BITFIELD_BIT(s)) {
          if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {

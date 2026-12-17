@@ -2497,6 +2497,143 @@ test_other_pair_render_prior(void)
    }
 }
 
+/* Verify 2-span compressed disjointness, metadata-overlap rejection, 6-mip
+ * burst exact frag_prior_render, and cross-submit common predecessor. */
+static void
+test_other_pair_render_prior_multispan(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   /* 1. 6-mip disjoint burst after render 0: frag_prior_render = 1..6. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 300;
+   dev.aurora_v2->info.feat_compat |=
+      DRM_AURORA_FEAT_RENDER_ATTACHMENTS | DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+   cs.size = 0;
+   stream_render(&cs, 0);
+   for (unsigned mip = 0; mip < 6; ++mip) {
+      struct drm_asahi_attachment att = {
+         .pointer = 0x100000 + mip * 0x10000ull,
+         .size = 0x8000,
+      };
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att, sizeof(att));
+      struct drm_asahi_cmd_render r = {
+         .vdm_ctrl_stream_base = 0x20000ull + mip * 0x100ull,
+         .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         .flags = DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS |
+                  DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+      };
+      size_t off = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, cs.buf + off, sizeof(hdr));
+      hdr.vdm_barrier = 1; /* All 6 mips wait only on render 0 (index 1). */
+      memcpy(cs.buf + off, &hdr, sizeof(hdr));
+   }
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 7);
+   uint32_t off = 0;
+   for (unsigned n = 0; n < 7; ++n) {
+      struct drm_aurora_pkt_hdr hdr;
+      struct drm_aurora_pkt_render r;
+      memcpy(&hdr, ring_buf + off, sizeof(hdr));
+      memcpy(&r, ring_buf + off + sizeof(hdr), sizeof(r));
+      if (n > 0) {
+         assert(r.ta_prior_render == 0);
+         assert(r.frag_prior_render == n);
+      }
+      off += hdr.size_bytes;
+   }
+   teardown_device_and_queue(&dev);
+
+   /* 2. 2-span compressed renders: disjoint data+meta narrows; overlapping
+    * metadata (compressed mip 0 vs uncompressed mip tail) clamps to 1. */
+   for (unsigned meta_overlap = 0; meta_overlap < 2; ++meta_overlap) {
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.hal_generation = 300;
+      dev.aurora_v2->info.feat_compat |=
+         DRM_AURORA_FEAT_RENDER_ATTACHMENTS | DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+      cs.size = 0;
+      stream_render(&cs, 0);
+      struct drm_asahi_attachment s1[2] = {
+         { .pointer = 0x100000, .size = 0x80000 },
+         { .pointer = 0x300000, .size = 0x10000 },
+      };
+      struct drm_asahi_attachment s2[2] = {
+         { .pointer = 0x180000, .size = 0x20000 },
+         { .pointer = meta_overlap ? 0x300000 : 0x310000, .size = 0x10000 },
+      };
+      for (unsigned k = 0; k < 2; ++k) {
+         stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+                     k == 0 ? s1 : s2, sizeof(s1));
+         struct drm_asahi_cmd_render r = {
+            .vdm_ctrl_stream_base = 0x20000ull + k * 0x100ull,
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+            .flags = DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS |
+                     DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+         };
+         size_t roff = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+         struct drm_asahi_cmd_header hdr;
+         memcpy(&hdr, cs.buf + roff, sizeof(hdr));
+         hdr.vdm_barrier = 1;
+         memcpy(cs.buf + roff, &hdr, sizeof(hdr));
+      }
+      assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 3);
+      off = 0;
+      for (unsigned n = 0; n < 3; ++n) {
+         struct drm_aurora_pkt_hdr hdr;
+         struct drm_aurora_pkt_render r;
+         memcpy(&hdr, ring_buf + off, sizeof(hdr));
+         memcpy(&r, ring_buf + off + sizeof(hdr), sizeof(r));
+         if (n == 2)
+            assert(r.frag_prior_render == (meta_overlap ? 1u : 2u));
+         off += hdr.size_bytes;
+      }
+      teardown_device_and_queue(&dev);
+   }
+
+   /* 3. Cross-submit common predecessor: submit starts with two disjoint
+    * renders both naming barrier=0 (previous submit); second gets distance 2. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 300;
+   dev.aurora_v2->info.feat_compat |=
+      DRM_AURORA_FEAT_RENDER_ATTACHMENTS | DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+   cs.size = 0;
+   for (unsigned k = 0; k < 2; ++k) {
+      struct drm_asahi_attachment att = {
+         .pointer = 0x100000 + k * 0x20000ull, .size = 0x10000,
+      };
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att, sizeof(att));
+      struct drm_asahi_cmd_render r = {
+         .vdm_ctrl_stream_base = 0x20000ull + k * 0x100ull,
+         .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         .flags = DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS |
+                  DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+      };
+      size_t roff = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, cs.buf + roff, sizeof(hdr));
+      hdr.vdm_barrier = 0;
+      memcpy(cs.buf + roff, &hdr, sizeof(hdr));
+   }
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 2);
+   off = 0;
+   for (unsigned n = 0; n < 2; ++n) {
+      struct drm_aurora_pkt_hdr hdr;
+      struct drm_aurora_pkt_render r;
+      memcpy(&hdr, ring_buf + off, sizeof(hdr));
+      memcpy(&r, ring_buf + off + sizeof(hdr), sizeof(r));
+      assert(r.frag_prior_render == (n == 0 ? 1u : 2u));
+      off += hdr.size_bytes;
+   }
+   teardown_device_and_queue(&dev);
+}
+
 static void
 test_split_ta_render_prior(void)
 {
@@ -3124,6 +3261,7 @@ main(void)
    test_render_prior();
    test_bind_cached_default();
    test_other_pair_render_prior();
+   test_other_pair_render_prior_multispan();
    test_split_ta_render_prior();
    test_split_ta_zero_frag_render_prior();
    test_mrt_and_zls_disjoint_render_prior();
