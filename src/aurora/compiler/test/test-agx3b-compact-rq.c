@@ -17,8 +17,8 @@
 #include "agx_nir_gen1_ray_query.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "agx_test_check.h"
 
-#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -142,9 +142,9 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
 {
    nir_shader *nir = build_rq_shader(RQ_EMPTY_LOOP, flags, false,
                                      load_instance_and_uv, load_positions);
-   assert(agx3b_nir_ray_query_can_use_compact_scs(nir, load_positions));
+   CHECK(agx3b_nir_ray_query_can_use_compact_scs(nir, load_positions));
    if (load_positions)
-      assert(!agx3b_nir_ray_query_can_use_compact_scs(nir, false));
+      CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, false));
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 124,
@@ -158,7 +158,7 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
       .as_table_uniform = 164,
       .position_fetch = load_positions,
    };
-   assert(agx_nir_lower_gen1_ray_query(nir, &layout));
+   CHECK(agx_nir_lower_gen1_ray_query(nir, &layout));
    nir_validate_shader(nir, "compact_lowered");
 
    unsigned intersects = 0;
@@ -176,7 +176,7 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
-               assert(nir_intrinsic_base(intr) == 126);
+               CHECK(nir_intrinsic_base(intr) == 126);
                intersects++;
             } else if (intr->intrinsic == nir_intrinsic_continue_ray_gen1_agx) {
                if (nir_intrinsic_base(intr) == 1)
@@ -211,13 +211,13 @@ check_compact_lowering(uint32_t flags, uint32_t expected_control,
       }
    }
 
-   assert(intersects == 1);
-   assert(refill_continues == 0);
-   assert(saw_mask_1792);
-   assert(saw_control);
-   assert(!saw_candidate_offset);
-   assert(sweep_touches == 12);
-   assert(saw_inst_2432 == (load_instance_and_uv || load_positions));
+   CHECK(intersects == 1);
+   CHECK(refill_continues == 0);
+   CHECK(saw_mask_1792);
+   CHECK(saw_control);
+   CHECK(!saw_candidate_offset);
+   CHECK(sweep_touches == 12);
+   CHECK(saw_inst_2432 == (load_instance_and_uv || load_positions));
    ralloc_free(nir);
 }
 
@@ -226,7 +226,7 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
                          bool dynamic_flags)
 {
    nir_shader *nir = build_rq_shader(kind, flags, dynamic_flags, true, false);
-   assert(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
+   CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
 
    const struct agx_gen1_ray_query_layout layout = {
       .payload_uniform = 118,
@@ -239,7 +239,7 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
       .context_uniform = 160,
       .as_table_uniform = 164,
    };
-   assert(agx_nir_lower_gen1_ray_query(nir, &layout));
+   CHECK(agx_nir_lower_gen1_ray_query(nir, &layout));
    nir_validate_shader(nir, "candidate_lowered");
 
    unsigned intersects = 0;
@@ -249,13 +249,13 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
             if (instr->type == nir_instr_type_intrinsic &&
                 nir_instr_as_intrinsic(instr)->intrinsic ==
                    nir_intrinsic_intersect_ray_gen1_agx) {
-               assert(nir_intrinsic_base(nir_instr_as_intrinsic(instr)) == 123);
+               CHECK(nir_intrinsic_base(nir_instr_as_intrinsic(instr)) == 123);
                intersects++;
             }
          }
       }
    }
-   assert(intersects >= 1);
+   CHECK(intersects >= 1);
    ralloc_free(nir);
 }
 
@@ -265,33 +265,33 @@ check_compact_runtime_bodies(void)
    uint8_t compact[0x4000], cand[0x4000];
    size_t compact_len = 0, cand_len = 0;
 
-   assert(agx3b_rt_gen1_compact_triangle_body_generate(compact, sizeof(compact), &compact_len));
-   assert(agx3_rt_gen1_triangle_body_generate(cand, sizeof(cand), &cand_len));
-   assert(compact_len > 64 && compact_len < cand_len);
+   CHECK(agx3b_rt_gen1_compact_triangle_body_generate(compact, sizeof(compact), &compact_len));
+   CHECK(agx3_rt_gen1_triangle_body_generate(cand, sizeof(cand), &cand_len));
+   CHECK(compact_len > 64 && compact_len < cand_len);
 
-   assert(agx3b_rt_gen1_compact_aabb_body_generate(compact, sizeof(compact), &compact_len));
-   assert(agx3_rt_gen1_aabb_body_generate(cand, sizeof(cand), &cand_len));
-   assert(compact_len > 64 && compact_len < cand_len);
+   CHECK(agx3b_rt_gen1_compact_aabb_body_generate(compact, sizeof(compact), &compact_len));
+   CHECK(agx3_rt_gen1_aabb_body_generate(cand, sizeof(cand), &cand_len));
+   CHECK(compact_len > 64 && compact_len < cand_len);
 
-   assert(agx3b_rt_gen1_compact_instance_push_body_generate(compact, sizeof(compact), &compact_len));
-   assert(agx3_rt_gen1_instance_push_body_generate(cand, sizeof(cand), &cand_len));
-   assert(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
+   CHECK(agx3b_rt_gen1_compact_instance_push_body_generate(compact, sizeof(compact), &compact_len));
+   CHECK(agx3_rt_gen1_instance_push_body_generate(cand, sizeof(cand), &cand_len));
+   CHECK(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
 
    unsigned clique_count = 0;
    for (unsigned i = 0, slot, source_slot;
         agx3b_rt_gen1_compact_clique_slot(i, &slot, &source_slot); ++i) {
-      assert(agx3b_rt_gen1_compact_clique_body_generate(slot, compact, sizeof(compact), &compact_len));
-      assert(agx3_rt_gen1_clique_body_generate(source_slot, cand, sizeof(cand), &cand_len));
-      assert(compact_len > 64);
+      CHECK(agx3b_rt_gen1_compact_clique_body_generate(slot, compact, sizeof(compact), &compact_len));
+      CHECK(agx3_rt_gen1_clique_body_generate(source_slot, cand, sizeof(cand), &cand_len));
+      CHECK(compact_len > 64);
       if (slot == 140u)
-         assert(compact_len < cand_len);
+         CHECK(compact_len < cand_len);
       else if (slot == 147u)
-         assert(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
+         CHECK(compact_len == cand_len && memcmp(compact, cand, compact_len) != 0);
       else
-         assert(compact_len == cand_len && memcmp(compact, cand, compact_len) == 0);
+         CHECK(compact_len == cand_len && memcmp(compact, cand, compact_len) == 0);
       clique_count++;
    }
-   assert(clique_count == 6);
+   CHECK(clique_count == 6);
 }
 
 int

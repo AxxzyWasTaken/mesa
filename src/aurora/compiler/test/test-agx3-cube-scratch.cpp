@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include "agx_builder.h"
 #include "agx_test.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "agx3_transcode.h"
 #include "util/u_dynarray.h"
@@ -185,7 +186,7 @@ build_agx3b_cube_pressure_shader(void *mem, agx_shader_key *key,
 
    agx_index base = agx_uniform(0, AGX_SIZE_64);
    agx_index live[160];
-   assert(nr_live_words <= ARRAY_SIZE(live));
+   CHECK(nr_live_words <= ARRAY_SIZE(live));
    for (unsigned i = 0; i < nr_live_words; ++i) {
       live[i] = agx_temp(b->shader, AGX_SIZE_32);
       agx_device_load_to(b, live[i], base, agx_immediate(i), AGX_FORMAT_I32,

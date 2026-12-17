@@ -4,6 +4,7 @@
  */
 
 #include "agx_test.h"
+#include "agx_test_check.h"
 
 #include <gtest/gtest.h>
 
@@ -64,7 +65,7 @@ emit_serialized_loads(frag_schedule_shader *s, unsigned n,
    cc->src[1] = cy;
 
    agx_index live[48];
-   assert(extra_live_scalars <= ARRAY_SIZE(live));
+   CHECK(extra_live_scalars <= ARRAY_SIZE(live));
    for (unsigned i = 0; i < extra_live_scalars; ++i)
       live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
 

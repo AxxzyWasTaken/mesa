@@ -5,6 +5,7 @@
 #include <cstring>
 #include <gtest/gtest.h>
 #include "compiler/nir/nir_builder.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "aurora/isa/disasm.h"
 #include "agx_compiler.h"
@@ -742,7 +743,7 @@ emit_readonly_pressure_chain(nir_builder *b, nir_def *base_ptr, nir_def *idx,
                              unsigned count)
 {
    nir_def *vals[64];
-   assert(count <= ARRAY_SIZE(vals));
+   CHECK(count <= ARRAY_SIZE(vals));
    for (unsigned i = 0; i < count; ++i) {
       nir_def *off = nir_iadd_imm(b, idx, i * 4);
       vals[i] = nir_load_agx(b, 1, 32, base_ptr, off,

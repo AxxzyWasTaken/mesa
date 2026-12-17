@@ -4,6 +4,7 @@
  */
 
 #include "agx_test.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "agx_debug.h"
 }
@@ -94,7 +95,7 @@ emit_copies(copy_shader *s, unsigned n, bool reorderable)
    agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
    agx_index x[16];
-   assert(n <= 16);
+   CHECK(n <= 16);
    for (unsigned i = 0; i < n; ++i)
       x[i] = agx_mov_imm(b, 32, i);
 
@@ -316,7 +317,7 @@ emit_wide_load_uses(copy_shader *s, unsigned n, unsigned channels,
    b->cursor = agx_after_block(s->body);
    agx_index address = agx_preload(b, agx_register(2, AGX_SIZE_64));
    agx_index held[64];
-   assert(live <= 64);
+   CHECK(live <= 64);
    for (unsigned i = 0; i < live; ++i)
       held[i] = agx_mov_imm(b, 32, 1000 + i);
    agx_index sum = agx_mov_imm(b, 32, 0);
@@ -681,7 +682,7 @@ emit_frag_samples_and_count(enum agx_isa_encoding enc, enum agx_chip chip,
        * block so the program's occupancy/budget ceiling directly controls
        * whether the light block's 5 vec4 samples may hoist. */
       agx_index held[96];
-      assert(prefix_live_32 <= 96);
+      CHECK(prefix_live_32 <= 96);
       for (unsigned i = 0; i < prefix_live_32; ++i)
          held[i] = agx_mov_imm(b, 32, 1000 + i);
       agx_index psum = agx_mov_imm(b, 32, 0);
