@@ -190,7 +190,7 @@ static unsigned checks;
    ROW(agx_chip_has_sparse_residency_3d(c), "1111 01110 0100 101111 1 0")       \
    ROW(agx_chip_has_descriptor_buffer(c), "1111 01110 0100 101111 1 0")         \
    ROW(agx_chip_gen9_depth_compression(c), "0000 01110 0100 100000 0 0")        \
-   ROW(agx_chip_gen9_interchange(c), "0000 01110 0100 100000 0 0")              \
+   ROW(agx_chip_gen9_interchange(c), "0000 01110 0100 101111 0 0")              \
    ROW(agx_chip_zls_full_render_bounds(c), "0000 00000 0000 000000 1 0")        \
    ROW(agx_chip_native_mixed_epilog(c), "0000 00000 0000 000000 1 0")           \
    ROW(agx_chip_pbe_queued_buffer_copy(c), "1111 01110 0100 101111 1 0")        \
