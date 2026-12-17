@@ -6,7 +6,8 @@
  * hk_agx_import_decode.c reads them. SEED_RENDER has colour, tile offsets
  * and sampling; SEED_INPUTS has a robust vertex layout, a constant program,
  * a pushed buffer and a depth write; SEED_UNBOUNDED is SEED_RENDER claiming
- * robust fetch without the layout and count it takes.
+ * robust fetch without the layout and count it takes; SEED_INPUTS_GL is
+ * SEED_INPUTS bounding its fetch at GL level.
  */
 #pragma once
 
@@ -27,7 +28,7 @@
       }                                                                        \
    } while (0)
 
-enum seed { SEED_RENDER, SEED_INPUTS, SEED_UNBOUNDED };
+enum seed { SEED_RENDER, SEED_INPUTS, SEED_UNBOUNDED, SEED_INPUTS_GL };
 
 struct buf {
    uint8_t b[2048];
@@ -143,33 +144,61 @@ recipe_render(struct buf *o, bool unbounded)
       record_entry(o, HK_AGX_IMPORT_TAG_VERTEX, (uint8_t[]){2, 0}, 2);
 }
 
-/* SEED_INPUTS: one vertex binding and one pushed buffer. The vertex stage
- * has a constant program reading half 64, which a literal binds; it reads
- * binding 0 and pushed buffer 0 through its pointer table and loads the
- * vertex count of binding 0's layout, so its fetch is robust (D3D level).
- * The fragment writes depth only. */
+/* SEED_INPUTS's VERTEX: D3D level (3); binding 0 at its bound stride, per
+ * vertex, with one attribute 12 bytes long. */
+static const uint8_t inputs_vertex[] = {
+   3, 1, 0, 0xff, 0xff, 0xff, 0xff, VK_VERTEX_INPUT_RATE_VERTEX, 1, 0, 0, 0,
+   1, 12, 0,
+};
+
+/* What the fragment of a SEED_INPUTS variation reads of vertex binding 0:
+ * nothing, two halves loaded from it, or its pointer. */
+enum fs_reads { FS_NONE, FS_LOAD, FS_POINTER };
+
+/* A SEED_INPUTS variation: its VERTEX bytes, vertex buffer count, vertex
+ * count load (count_halves, or none), fragment reads, and no fragment. */
+struct inputs {
+   const uint8_t *vertex;
+   uint16_t vertex_size, count_halves;
+   uint8_t buffers;
+   enum fs_reads fs;
+   bool vertex_only;
+};
+
+/* SEED_INPUTS: vertex buffers and one pushed buffer. The vertex stage has a
+ * constant program reading half 64, which a literal binds; it reads binding
+ * 0 and pushed buffer 0 through its pointer table and loads the vertex
+ * counts of the VERTEX record at half 68, so its fetch is robust. The
+ * fragment writes depth only. */
 static void
-recipe_inputs(struct buf *o)
+recipe_inputs(struct buf *o, const struct inputs *in)
 {
    struct buf core = {0};
-   put(&core, (uint8_t[]){1, 1}, 2); /* 1 buffer, a fragment */
-   stage(&core, vs_code, sizeof(vs_code), 16, 72, 0, 2, 2);
+   put(&core, (uint8_t[]){in->buffers, !in->vertex_only}, 2);
+   stage(&core, vs_code, sizeof(vs_code), 16, 136, 0, 2, in->count_halves ? 2 : 1);
    u8(&core, HK_AGX_IMPORT_SRC_BUFFER);
    u8(&core, HK_AGX_IMPORT_SRC_PUSHED);
    load(&core, 64, 2, HK_AGX_IMPORT_SRC_LITERAL);
    u32(&core, 7);
-   load(&core, 68, 2, HK_AGX_IMPORT_SRC_VERTEX_COUNT);
-   stage(&core, fs_code, sizeof(fs_code), 0, 0, 0, 0, 0);
+   if (in->count_halves)
+      load(&core, 68, in->count_halves, HK_AGX_IMPORT_SRC_VERTEX_COUNT);
+   if (!in->vertex_only) {
+      stage(&core, fs_code, sizeof(fs_code), 0, 4 * (in->fs != FS_NONE), 0,
+            in->fs == FS_POINTER, in->fs == FS_LOAD);
+      if (in->fs == FS_POINTER)
+         u8(&core, HK_AGX_IMPORT_SRC_BUFFER);
+      else if (in->fs == FS_LOAD)
+         load(&core, 0, 2, HK_AGX_IMPORT_SRC_BUFFER);
+   }
 
-   u8(o, 5);
+   u8(o, in->vertex_only ? 4 : 5);
    record_entry(o, HK_AGX_IMPORT_TAG_CORE, core.b, core.n);
    record_entry(o, HK_AGX_IMPORT_TAG_BUFFERS, (uint8_t[]){1}, 1); /* one pushed */
    /* PIXEL: 1 sample, no colour, keeping the coverage class, writing depth. */
-   record_entry(o, HK_AGX_IMPORT_TAG_PIXEL,
-                (uint8_t[]){1, 0, 0x8, HK_AGX_IMPORT_WRITES_DEPTH, 0, 0, 0}, 7);
-   /* VERTEX: D3D level (3); binding 0 at its bound stride. */
-   record_entry(o, HK_AGX_IMPORT_TAG_VERTEX,
-                (uint8_t[]){3, 1, 0, 0xff, 0xff, 0xff, 0xff}, 7);
+   if (!in->vertex_only)
+      record_entry(o, HK_AGX_IMPORT_TAG_PIXEL,
+                   (uint8_t[]){1, 0, 0x8, HK_AGX_IMPORT_WRITES_DEPTH, 0, 0, 0}, 7);
+   record_entry(o, HK_AGX_IMPORT_TAG_VERTEX, in->vertex, in->vertex_size);
    /* PREAMBLE: vertex half 64 (word 1, bit 0) is a constant program input. */
    uint8_t preamble[2 * 8 * (HK_AGX_IMPORT_LIVE_WORDS - 1)] = {0};
    preamble[0] = 1;
@@ -201,9 +230,12 @@ record_with_link(enum seed seed, const char *chip, uint32_t version,
    struct buf code = {0}, blob = {0}, rec = {0}, r = {0};
    const bool fs = stage_bit == 0x10;
    put(&code, fs ? fs_code : vs_code, fs ? sizeof(fs_code) : sizeof(vs_code));
-   if (seed == SEED_INPUTS)
-      recipe_inputs(&r);
-   else
+   if (seed == SEED_INPUTS || seed == SEED_INPUTS_GL) {
+      uint8_t vertex[sizeof(inputs_vertex)];
+      memcpy(vertex, inputs_vertex, sizeof(vertex));
+      vertex[0] = seed == SEED_INPUTS ? 3 : 2;
+      recipe_inputs(&r, &(struct inputs){vertex, sizeof(vertex), 2, 1});
+   } else
       recipe_render(&r, seed == SEED_UNBOUNDED);
    put(&blob, chip, 4);
    u32(&blob, r.n);

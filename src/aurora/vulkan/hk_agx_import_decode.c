@@ -144,7 +144,7 @@ static bool
 word_bytes(struct reader *r, struct hk_agx_import_load *op, unsigned buffers)
 {
    const unsigned n = op->count / 2;
-   if (op->offset || (op->count & 1) || !(op->data = take(r, n)))
+   if (op->offset || !(op->data = take(r, n)))
       return false;
    for (unsigned k = 0; k < n; k++) {
       if (op->data[k] > buffers)
@@ -163,6 +163,8 @@ decode_load(struct reader *r, struct hk_agx_import_load *op, unsigned buffers,
    case HK_AGX_IMPORT_SRC_ATTRIBUTE_STRIDE:
       return vertex && word_bytes(r, op, buffers);
    case HK_AGX_IMPORT_SRC_VERTEX_COUNT:
+      /* One word per VERTEX attribute (validate_vertex()). */
+      return vertex && !op->offset;
    case HK_AGX_IMPORT_SRC_DRAW_PARAMS:
       return vertex && !op->offset && op->count == 2;
    case HK_AGX_IMPORT_SRC_BLEND_CONSTANT:
@@ -311,8 +313,20 @@ decode_buffers(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
    return true;
 }
 
-/* TARGETS: u8 count, then per slot u32 VkFormat (0: none), u8 mask, u16
- * tile offset, u8 tile size. */
+/* A format a pass can render colour to: not depth or stencil, compressed,
+ * subsampled, YUV, multi-planar or scaled. */
+static bool
+colour_format(enum pipe_format f)
+{
+   return f != PIPE_FORMAT_NONE && !util_format_is_depth_or_stencil(f) &&
+          !util_format_is_compressed(f) && !util_format_is_subsampled_422(f) &&
+          !util_format_is_yuv(f) && util_format_get_num_planes(f) == 1 &&
+          !util_format_is_scaled(f);
+}
+
+/* TARGETS, which a fragment stage needs to write colour: u8 count, then per
+ * slot u32 VkFormat (0: none, with no mask or tile slot), u8 mask, u16 tile
+ * offset, u8 tile size. */
 static bool
 decode_targets(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
 {
@@ -323,8 +337,7 @@ decode_targets(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
       const uint8_t *e = p + 1 + 8 * i;
       const VkFormat vk = u32(e);
       const enum pipe_format f = vk_format_to_pipe_format(vk);
-      if (e[4] > 15 || (vk ? f == PIPE_FORMAT_NONE || util_format_is_depth_or_stencil(f)
-                           : e[4] || e[7]))
+      if (e[4] > 15 || (vk ? !colour_format(f) : e[4] || u16(e + 5) || e[7]))
          return false;
       out->formats[i] = f;
       out->masks[i] = e[4];
@@ -369,52 +382,83 @@ decode_sampling(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
 }
 
 /* VERTEX: u8 robustness (enum agx_robustness_level), u8 count, then per
- * layout u8 binding, u32 stride (not 0); at most one layout per binding. */
+ * layout u8 binding, u32 stride (not 0), u8 VkVertexInputRate, u32 divisor
+ * (1 per vertex), u8 attribute count (not 0) and a u16 extent (not 0) per
+ * attribute; at most one layout per binding. */
 static bool
 decode_vertex(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
 {
    struct hk_agx_import_vertex *v = &out->vertex;
+   struct reader r = {p, n};
+   const uint8_t *h = take(&r, 2);
    uint32_t seen = 0;
-   if (n < 2 || p[0] > HK_AGX_IMPORT_MAX_ROBUSTNESS || p[1] > out->buffers ||
-       n != 2u + 5u * p[1])
+   if (!h || h[0] > HK_AGX_IMPORT_MAX_ROBUSTNESS || h[1] > out->buffers)
       return false;
-   v->robustness = p[0];
-   v->count = p[1];
-   for (unsigned i = 0; i < v->count; i++) {
-      v->bindings[i] = p[2 + 5 * i];
-      v->strides[i] = u32(p + 3 + 5 * i);
-      if (v->bindings[i] >= out->buffers || !v->strides[i] ||
-          (seen & BITFIELD_BIT(v->bindings[i])))
+   v->robustness = h[0];
+   v->count = h[1];
+   for (unsigned k = 0; k < v->count; k++) {
+      const uint8_t *l = take(&r, 11);
+      if (!l)
          return false;
-      seen |= BITFIELD_BIT(v->bindings[i]);
+      v->bindings[k] = l[0];
+      v->strides[k] = u32(l + 1);
+      v->rates[k] = l[5];
+      v->divisors[k] = u32(l + 6);
+      v->first[k] = v->attribs;
+      const uint8_t *e = l[10] <= HK_AGX_IMPORT_MAX_ATTRIBS - v->attribs
+                            ? take(&r, 2 * l[10]) : NULL;
+      if (!e || !l[10] || v->bindings[k] >= out->buffers || !v->strides[k] ||
+          v->rates[k] > VK_VERTEX_INPUT_RATE_INSTANCE ||
+          (v->rates[k] == VK_VERTEX_INPUT_RATE_VERTEX && v->divisors[k] != 1) ||
+          (seen & BITFIELD_BIT(v->bindings[k])))
+         return false;
+      seen |= BITFIELD_BIT(v->bindings[k]);
+      for (unsigned a = 0; a < l[10]; a++) {
+         if (!(v->extents[v->attribs++] = u16(e + 2 * a)))
+            return false;
+      }
+      v->ends[k] = v->attribs;
    }
-   return true;
+   return !r.left;
 }
 
-/* A vertex count load counts the elements of the VERTEX layouts. Above
+/* The vertex binding a pointer or load source names, as a mask. */
+static uint32_t
+binding_bit(const struct hk_agx_import_recipe *r, unsigned source)
+{
+   const unsigned b = source - HK_AGX_IMPORT_SRC_BUFFER;
+   return b < r->buffers ? BITFIELD_BIT(b) : 0;
+}
+
+/* A vertex count load holds one word per VERTEX attribute. Above
  * AGX_ROBUSTNESS_DISABLED, every binding the vertex stage's pointer table
- * names has a layout, a vertex count load bounds them, and the fragment's
- * names none: it has no count to bound its reads by. */
+ * names has a layout and a vertex count load bounds them, and the fragment
+ * stage neither names nor loads a vertex binding: it has no count to bound
+ * its reads by. The draw bounds the vertex stage's loads from a binding to
+ * its range. */
 static bool
 validate_vertex(const struct hk_agx_import_recipe *r)
 {
-   const struct hk_agx_import_stage *vs = &r->stages[0];
    bool count = false;
-   uint32_t named[2] = {0}, laid = 0;
-   for (unsigned i = 0; i < vs->load_count; i++)
-      count |= vs->loads[i].source == HK_AGX_IMPORT_SRC_VERTEX_COUNT;
-   for (unsigned i = 0; i < r->vertex.count; i++)
-      laid |= BITFIELD_BIT(r->vertex.bindings[i]);
+   uint32_t named[2] = {0}, loaded = 0, laid = 0;
    for (unsigned s = 0; s < 2; s++) {
-      for (unsigned i = 0; i < r->stages[s].ptr_count; i++) {
-         const unsigned b = r->stages[s].pointers[i] - HK_AGX_IMPORT_SRC_BUFFER;
-         named[s] |= b < r->buffers ? BITFIELD_BIT(b) : 0;
+      const struct hk_agx_import_stage *st = &r->stages[s];
+      for (unsigned i = 0; i < st->ptr_count; i++)
+         named[s] |= binding_bit(r, st->pointers[i]);
+      for (unsigned i = 0; i < st->load_count; i++) {
+         const struct hk_agx_import_load *op = &st->loads[i];
+         if (op->source == HK_AGX_IMPORT_SRC_VERTEX_COUNT) {
+            if (op->count != 2u * r->vertex.attribs)
+               return false;
+            count = true;
+         }
+         loaded |= s ? binding_bit(r, op->source) : 0;
       }
    }
-   if (count && !r->vertex.count)
-      return false;
+   for (unsigned k = 0; k < r->vertex.count; k++)
+      laid |= BITFIELD_BIT(r->vertex.bindings[k]);
    return !r->vertex.robustness ||
-          (!named[1] && !(named[0] & ~laid) && (!named[0] || count));
+          (!named[1] && !loaded && !(named[0] & ~laid) && (!named[0] || count));
 }
 
 static bool
@@ -444,7 +488,7 @@ validate_recipe(const struct hk_agx_import_recipe *r)
        (r->keeps & ~(HK_AGX_IMPORT_KEEP_PARTITIONS | HK_AGX_IMPORT_KEEP_COVERAGE)) ||
        !validate_vertex(r) || (flags & ~HK_AGX_IMPORT_FLAGS) ||
        (r->fragment && (!util_is_power_of_two_nonzero(r->samples) || r->samples > 8)) ||
-       (!r->fragment && r->tiles) ||
+       (!r->fragment && (r->tiles || r->rt_count)) ||
        ((flags & HK_AGX_IMPORT_SAMPLES) && !r->stages[1].textures) ||
        /* Early tests belong to a fragment that stores and keeps its depth. */
        ((flags & HK_AGX_IMPORT_EARLY_TESTS) &&

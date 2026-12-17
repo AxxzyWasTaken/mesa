@@ -83,9 +83,11 @@ enum hk_agx_import_source {
    HK_AGX_IMPORT_SRC_TEXTURES,
    HK_AGX_IMPORT_SRC_SAMPLERS,
    /* Loads. A literal carries its bytes in the record. The vertex count is
-    * the element count every buffer with a VERTEX layout holds. Attribute
-    * strides fill one word per literal byte with the bound stride of
-    * binding byte - 1 (byte 0: zero). Blend constants are the four floats. */
+    * one word per VERTEX attribute, in record order: the elements of its
+    * binding's bound range it can read (hk_agx_import_vertex_count()).
+    * Attribute strides fill one word per literal byte with the bound stride
+    * of binding byte - 1 (byte 0: zero). Blend constants are the four
+    * floats. */
    HK_AGX_IMPORT_SRC_LITERAL,
    HK_AGX_IMPORT_SRC_VERTEX_COUNT,
    HK_AGX_IMPORT_SRC_ATTRIBUTE_STRIDE,
@@ -173,14 +175,44 @@ struct hk_agx_import_stage {
 
 /* Record VERTEX: the robustness the code's vertex fetch provides, an enum
  * agx_robustness_level, and the layouts of the buffers it fetches from, one
- * per binding, which a vertex count load bounds the fetch by. A stride of
- * HK_AGX_IMPORT_BOUND_STRIDE takes the binding's bound stride. */
+ * per binding: the stride, VkVertexInputRate and divisor (1 for per-vertex
+ * data) it is bound with, and the extent of each attribute it reads, the
+ * attribute's offset plus size, which may pass the stride. A vertex count
+ * load holds one word per attribute (hk_agx_import_vertex_count()). A stride
+ * of HK_AGX_IMPORT_BOUND_STRIDE takes the binding's bound stride. */
 #define HK_AGX_IMPORT_BOUND_STRIDE 0xffffffffu
+/* Vertex attributes (AGX_MAX_ATTRIBS). */
+#define HK_AGX_IMPORT_MAX_ATTRIBS 32
 struct hk_agx_import_vertex {
-   uint8_t robustness, count;
-   uint8_t bindings[HK_AGX_IMPORT_MAX_BUFFERS];
-   uint32_t strides[HK_AGX_IMPORT_MAX_BUFFERS];
+   uint8_t robustness, count, attribs;
+   uint8_t bindings[HK_AGX_IMPORT_MAX_BUFFERS], rates[HK_AGX_IMPORT_MAX_BUFFERS];
+   uint32_t strides[HK_AGX_IMPORT_MAX_BUFFERS], divisors[HK_AGX_IMPORT_MAX_BUFFERS];
+   /* Layout k's attributes are extents[first[k]] onwards, ends[k] - first[k]
+    * of them, in record order. */
+   uint8_t first[HK_AGX_IMPORT_MAX_BUFFERS], ends[HK_AGX_IMPORT_MAX_BUFFERS];
+   uint16_t extents[HK_AGX_IMPORT_MAX_ATTRIBS];
 };
+
+/* An attribute's vertex count: the elements i of a bound range of range
+ * bytes whose bytes [i * stride, i * stride + extent) lie inside it, as hk
+ * clamps its own vertex attributes (agx_calculate_vbo_clamp() + 1), at most
+ * UINT32_MAX. None for an unbound or null binding (range 0), or a range
+ * shorter than the extent at any stride; at stride 0, every index reads
+ * element 0. The code fetches element i of an attribute only when the
+ * 32-bit element index, compared unsigned, is below its count (the vertex
+ * index, or for per-instance data the first instance plus the instance
+ * index over the divisor), and reads zero otherwise; it addresses the
+ * element in 64 bits. */
+static inline uint32_t
+hk_agx_import_vertex_count(uint64_t range, uint32_t stride, uint16_t extent)
+{
+   if (range < extent)
+      return 0;
+   if (!stride)
+      return UINT32_MAX;
+   const uint64_t count = (range - extent) / stride + 1;
+   return count < UINT32_MAX ? (uint32_t)count : UINT32_MAX;
+}
 
 struct hk_agx_import_recipe {
    struct hk_agx_import_stage stages[2]; /* vertex, fragment */
