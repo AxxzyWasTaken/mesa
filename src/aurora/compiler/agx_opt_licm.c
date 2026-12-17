@@ -2931,6 +2931,140 @@ out_alloc:
  *      (depth > use_depth), such as outer-loop or cold-branch immediates
  *      defined in block0 and kept live across a hot inner loop.
  */
+static bool
+is_thread_constant_compute_sr(enum agx_sr sr)
+{
+   switch (sr) {
+   case AGX_SR_THREAD_POSITION_IN_GRID_X:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
+   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
+   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_THREADS_PER_THREADGROUP_Z:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_remat_const_operand(agx_index src, bool uniforms_written)
+{
+   return src.type == AGX_INDEX_IMMEDIATE ||
+          (!uniforms_written && src.type == AGX_INDEX_UNIFORM);
+}
+
+static agx_instr *
+remat_sr_def_for_instr(const agx_instr *I, agx_instr *const *sr_defs,
+                       unsigned orig_alloc, bool uniforms_written,
+                       int *sr_src_idx_out)
+{
+   if (sr_src_idx_out)
+      *sr_src_idx_out = -1;
+   if (!I || I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory ||
+       (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32))
+      return NULL;
+
+   if (I->op == AGX_OPCODE_GET_SR && is_thread_constant_compute_sr(I->sr))
+      return (agx_instr *)I;
+
+   if (I->op == AGX_OPCODE_MOV && I->nr_srcs == 1 && !I->saturate &&
+       I->src[0].type == AGX_INDEX_NORMAL && I->src[0].value < orig_alloc &&
+       sr_defs[I->src[0].value] &&
+       I->src[0].size == sr_defs[I->src[0].value]->dest[0].size) {
+      if (sr_src_idx_out)
+         *sr_src_idx_out = 0;
+      return sr_defs[I->src[0].value];
+   }
+
+   if (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && !I->saturate) {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (I->src[s].type == AGX_INDEX_NORMAL &&
+             I->src[s].value < orig_alloc && sr_defs[I->src[s].value] &&
+             I->src[s].size == sr_defs[I->src[s].value]->dest[0].size &&
+             is_remat_const_operand(I->src[1 - s], uniforms_written)) {
+            if (sr_src_idx_out)
+               *sr_src_idx_out = (int)s;
+            return sr_defs[I->src[s].value];
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static agx_index
+emit_remat_clone(agx_context *ctx, agx_builder *b, const agx_instr *def,
+                 const agx_instr *sr_def, int sr_src_idx)
+{
+   agx_index tmp = agx_temp(ctx, def->dest[0].size);
+   if (def->op == AGX_OPCODE_MOV_IMM) {
+      agx_mov_imm_to(b, tmp, def->imm);
+      return tmp;
+   }
+   if (def->op == AGX_OPCODE_GET_SR) {
+      agx_get_sr_to(b, tmp, def->sr);
+      return tmp;
+   }
+
+   assert(sr_def && sr_src_idx >= 0);
+   agx_index sr_tmp = agx_temp(ctx, sr_def->dest[0].size);
+   agx_get_sr_to(b, sr_tmp, sr_def->sr);
+
+   if (def->op == AGX_OPCODE_MOV) {
+      agx_mov_to(b, tmp, agx_replace_index(def->src[0], sr_tmp));
+      return tmp;
+   }
+
+   assert(def->op == AGX_OPCODE_IADD);
+   agx_index s0 = sr_src_idx == 0 ? agx_replace_index(def->src[0], sr_tmp)
+                                  : def->src[0];
+   agx_index s1 = sr_src_idx == 1 ? agx_replace_index(def->src[1], sr_tmp)
+                                  : def->src[1];
+   agx_iadd_to(b, tmp, s0, s1, def->shift);
+   return tmp;
+}
+
+static bool
+instr_changes_exec_mask(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_JMP_EXEC_ANY:
+   case AGX_OPCODE_JMP_EXEC_NONE:
+   case AGX_OPCODE_POP_EXEC:
+   case AGX_OPCODE_BREAK:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+   case AGX_OPCODE_ELSE_ICMP:
+   case AGX_OPCODE_ELSE_FCMP:
+   case AGX_OPCODE_WHILE_ICMP:
+   case AGX_OPCODE_WHILE_FCMP:
+   case AGX_OPCODE_STOP:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_is_remat_if_branch(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP;
+}
+
 bool
 agx_opt_sink_immediates(agx_context *ctx)
 {
@@ -2969,7 +3103,31 @@ agx_opt_sink_immediates(agx_context *ctx)
       }
    }
 
+   const bool allow_sr_remat =
+      !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
+      agx_isa_is_agx3(ctx->key->dev.encoding);
+   bool uniforms_written = false;
+   if (allow_sr_remat) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_UNIFORM_STORE) {
+            uniforms_written = true;
+            break;
+         }
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_UNIFORM) {
+               uniforms_written = true;
+               break;
+            }
+         }
+         if (uniforms_written)
+            break;
+      }
+   }
+
    agx_instr **def_instr = calloc(ctx->alloc, sizeof(*def_instr));
+   agx_instr **sr_defs = calloc(ctx->alloc, sizeof(*sr_defs));
+   agx_instr **remat_sr_def = calloc(ctx->alloc, sizeof(*remat_sr_def));
+   int8_t *remat_sr_idx = calloc(ctx->alloc, sizeof(*remat_sr_idx));
    agx_block **def_block = calloc(ctx->alloc, sizeof(*def_block));
    agx_block **use_block = calloc(ctx->alloc, sizeof(*use_block));
    agx_instr **first_use = calloc(ctx->alloc, sizeof(*first_use));
@@ -2981,6 +3139,16 @@ agx_opt_sink_immediates(agx_context *ctx)
          if (instr_after_logical_end(I))
             past_cf = true;
 
+         if (allow_sr_remat && I->op == AGX_OPCODE_GET_SR && I->nr_dests == 1 &&
+             I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             is_thread_constant_compute_sr(I->sr)) {
+            unsigned v = I->dest[0].value;
+            if (v < ctx->alloc)
+               sr_defs[v] = I;
+         }
+
          if (I->op == AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
              I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
              (I->dest[0].size == AGX_SIZE_16 ||
@@ -2989,6 +3157,19 @@ agx_opt_sink_immediates(agx_context *ctx)
             if (v < ctx->alloc) {
                def_instr[v] = I;
                def_block[v] = block;
+            }
+         } else if (allow_sr_remat) {
+            int sr_idx = -1;
+            agx_instr *sr_def = remat_sr_def_for_instr(
+               I, sr_defs, ctx->alloc, uniforms_written, &sr_idx);
+            if (sr_def) {
+               unsigned v = I->dest[0].value;
+               if (v < ctx->alloc) {
+                  def_instr[v] = I;
+                  def_block[v] = block;
+                  remat_sr_def[v] = sr_def;
+                  remat_sr_idx[v] = (int8_t)sr_idx;
+               }
             }
          }
 
@@ -3018,6 +3199,17 @@ agx_opt_sink_immediates(agx_context *ctx)
          continue;
       if (use_block[v] == MULTI_USE) {
          has_multi_imm = true;
+         continue;
+      }
+      if (def_instr[v]->op != AGX_OPCODE_MOV_IMM) {
+         /* Single-block cross-block SR defs crossing loops can hold GPRs
+          * live through loop bodies; handle them via the pressure-gated
+          * remat path below (skip loop-free shaders where moving a single
+          * use can perturb straight-line scheduling). */
+         if (nr_loops > 0 && use_block[v] != def_block[v]) {
+            use_block[v] = MULTI_USE;
+            has_multi_imm = true;
+         }
          continue;
       }
       if (use_block[v] == def_block[v])
@@ -3053,12 +3245,13 @@ agx_opt_sink_immediates(agx_context *ctx)
    }
 
    /* When cross-block register pressure is high, unpromoted mov_imm values
+    * (and on AGX3, thread-constant compute sysvals like gid/wid = get_sr+u)
     * defined in an outer block (often block0) and consumed across mutually
-    * exclusive branches or PHIs otherwise stay live across hundreds of blocks,
-    * consuming dozens of GPRs and cutting wave occupancy. Rematerialize such
-    * non-loop immediates into each consuming block (and into predecessor
-    * blocks for PHI sources) so they only live locally and only execute on
-    * taken branches. */
+    * exclusive branches or after loops otherwise stay live across hundreds of
+    * blocks, consuming dozens of GPRs and cutting wave occupancy.
+    * Rematerialize such non-loop values into each consuming block (and into
+    * predecessor blocks for PHI sources) so they only live locally and only
+    * execute on taken branches. */
    if (has_multi_imm && !ctx->is_preamble) {
       agx_compute_liveness(ctx);
       have_liveness = true;
@@ -3110,8 +3303,14 @@ agx_opt_sink_immediates(agx_context *ctx)
             if (last_seen_blk) {
                agx_foreach_block(ctx, block) {
                   bool past_cf = false;
+                  bool changed_exec = false;
                   const unsigned blk_d = loop_depth[block->index];
                   agx_foreach_instr_in_block(block, I) {
+                     const bool is_if_br =
+                        !changed_exec && instr_is_remat_if_branch(I);
+                     if (instr_changes_exec_mask(I) ||
+                         instr_is_remat_if_branch(I))
+                        changed_exec = true;
                      if (instr_after_logical_end(I))
                         past_cf = true;
                      if (I->op == AGX_OPCODE_PHI)
@@ -3120,13 +3319,17 @@ agx_opt_sink_immediates(agx_context *ctx)
                         unsigned v = I->src[s].value;
                         if (v >= orig_alloc || !multi_elig[v])
                            continue;
-                        if (past_cf || blk_d > loop_depth[def_block[v]->index]) {
+                        const bool allowed_cf =
+                           !past_cf ||
+                           (is_if_br && def_instr[v]->op != AGX_OPCODE_MOV_IMM);
+                        if (!allowed_cf ||
+                            blk_d > loop_depth[def_block[v]->index]) {
                            multi_elig[v] = false;
                            continue;
                         }
                         if (block == def_block[v]) {
                            used_in_def_block[v] = true;
-                           if (!def_block_first_use[v])
+                           if (!def_block_first_use[v] && !past_cf)
                               def_block_first_use[v] = I;
                         } else if (last_seen_blk[v] != block) {
                            last_seen_blk[v] = block;
@@ -3162,16 +3365,28 @@ agx_opt_sink_immediates(agx_context *ctx)
                }
                free(last_seen_blk);
 
-               /* Only rematerialize constants that actually cross at least one
-                * high-pressure block live-in boundary. */
+               /* Only rematerialize constants/sysvals that actually cross at
+                * least one high-pressure block live-in boundary. For non-imm
+                * sysvals defined at loop depth 0, block indices follow RPO
+                * program order (same assumption as loop header..latch ranges
+                * above), so keeping depth-0 uses before first_high_blk[v] on
+                * the original def avoids redundant early clones without
+                * extending liveness into any high-pressure block. */
                bool *crosses_pressure = calloc(orig_alloc, sizeof(*crosses_pressure));
-               if (crosses_pressure) {
+               unsigned *first_high_blk = malloc(orig_alloc * sizeof(*first_high_blk));
+               if (crosses_pressure && first_high_blk) {
+                  for (unsigned v = 0; v < orig_alloc; ++v)
+                     first_high_blk[v] = UINT_MAX;
+
                   agx_foreach_block(ctx, block) {
                      if (block_live_in[block->index] < pressure_floor)
                         continue;
                      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
-                        if (v < orig_alloc && multi_elig[v])
+                        if (v < orig_alloc && multi_elig[v]) {
                            crosses_pressure[v] = true;
+                           if (block->index < first_high_blk[v])
+                              first_high_blk[v] = block->index;
+                        }
                      }
                   }
 
@@ -3179,8 +3394,10 @@ agx_opt_sink_immediates(agx_context *ctx)
                   for (unsigned v = 0; v < orig_alloc; ++v) {
                      if (!multi_elig[v])
                         continue;
+                     const unsigned max_blocks =
+                        def_instr[v]->op == AGX_OPCODE_MOV_IMM ? 128u : 8u;
                      if (!crosses_pressure[v] || multi_use_blocks[v] == 0 ||
-                         multi_use_blocks[v] > 128) {
+                         multi_use_blocks[v] > max_blocks) {
                         multi_elig[v] = false;
                      } else {
                         any_remat = true;
@@ -3190,7 +3407,8 @@ agx_opt_sink_immediates(agx_context *ctx)
                   if (any_remat) {
                      agx_index *cur_clone =
                         calloc(orig_alloc, sizeof(*cur_clone));
-                     if (cur_clone) {
+                     bool *kept_orig = calloc(orig_alloc, sizeof(*kept_orig));
+                     if (cur_clone && kept_orig) {
                         agx_foreach_block(ctx, block) {
                            unsigned touched_cnt = 0;
                            agx_foreach_instr_in_block(block, I) {
@@ -3201,14 +3419,20 @@ agx_opt_sink_immediates(agx_context *ctx)
                                  if (v >= orig_alloc || !multi_elig[v] ||
                                      block == def_block[v])
                                     continue;
+                                 if (def_instr[v]->op != AGX_OPCODE_MOV_IMM &&
+                                     loop_depth[def_block[v]->index] == 0 &&
+                                     block->index < first_high_blk[v]) {
+                                    kept_orig[v] = true;
+                                    continue;
+                                 }
                                  if (agx_is_null(cur_clone[v])) {
-                                    agx_instr *def = def_instr[v];
-                                    agx_index tmp =
-                                       agx_temp(ctx, def->dest[0].size);
-                                    agx_builder b = agx_init_builder(
-                                       ctx, agx_before_instr(I));
-                                    agx_mov_imm_to(&b, tmp, def->imm);
-                                    cur_clone[v] = tmp;
+                                    agx_cursor c = instr_after_logical_end(I)
+                                       ? agx_after_block_logical(block)
+                                       : agx_before_instr(I);
+                                    agx_builder b = agx_init_builder(ctx, c);
+                                    cur_clone[v] = emit_remat_clone(
+                                       ctx, &b, def_instr[v], remat_sr_def[v],
+                                       remat_sr_idx[v]);
                                     touched_cnt++;
                                  }
                                  I->src[s] = agx_replace_index(I->src[s],
@@ -3228,15 +3452,19 @@ agx_opt_sink_immediates(agx_context *ctx)
                                        if (v >= orig_alloc || !multi_elig[v] ||
                                            block == def_block[v])
                                           continue;
+                                       if (def_instr[v]->op != AGX_OPCODE_MOV_IMM &&
+                                           loop_depth[def_block[v]->index] == 0 &&
+                                           block->index < first_high_blk[v]) {
+                                          kept_orig[v] = true;
+                                          continue;
+                                       }
                                        if (agx_is_null(cur_clone[v])) {
-                                          agx_instr *def = def_instr[v];
-                                          agx_index tmp =
-                                             agx_temp(ctx, def->dest[0].size);
                                           agx_builder b = agx_init_builder(
                                              ctx,
                                              agx_after_block_logical(block));
-                                          agx_mov_imm_to(&b, tmp, def->imm);
-                                          cur_clone[v] = tmp;
+                                          cur_clone[v] = emit_remat_clone(
+                                             ctx, &b, def_instr[v],
+                                             remat_sr_def[v], remat_sr_idx[v]);
                                           touched_cnt++;
                                        }
                                        phi->src[pred_idx] =
@@ -3247,30 +3475,39 @@ agx_opt_sink_immediates(agx_context *ctx)
                               }
                            }
 
-                           if (touched_cnt)
+                           if (touched_cnt) {
+                              progress = true;
                               memset(cur_clone, 0,
                                      orig_alloc * sizeof(*cur_clone));
+                           }
                         }
-                        free(cur_clone);
 
                         for (unsigned v = 0; v < orig_alloc; ++v) {
                            if (!multi_elig[v])
                               continue;
                            agx_instr *I = def_instr[v];
-                           agx_remove_instruction(I);
-                           if (used_in_def_block[v]) {
-                              agx_cursor cursor =
-                                 def_block_first_use[v]
-                                    ? agx_before_instr(def_block_first_use[v])
-                                    : agx_after_block_logical(def_block[v]);
-                              agx_builder_insert(&cursor, I);
+                           if (I->op == AGX_OPCODE_MOV_IMM) {
+                              agx_remove_instruction(I);
+                              if (used_in_def_block[v]) {
+                                 agx_cursor cursor =
+                                    def_block_first_use[v]
+                                       ? agx_before_instr(def_block_first_use[v])
+                                       : agx_after_block_logical(def_block[v]);
+                                 agx_builder_insert(&cursor, I);
+                              }
+                              progress = true;
+                           } else if (!used_in_def_block[v] && !kept_orig[v]) {
+                              agx_remove_instruction(I);
+                              progress = true;
                            }
-                           progress = true;
                         }
                      }
+                     free(kept_orig);
+                     free(cur_clone);
                   }
-                  free(crosses_pressure);
                }
+               free(first_high_blk);
+               free(crosses_pressure);
             }
          }
       }
@@ -3286,6 +3523,9 @@ agx_opt_sink_immediates(agx_context *ctx)
    free(first_use);
    free(use_block);
    free(def_block);
+   free(remat_sr_idx);
+   free(remat_sr_def);
+   free(sr_defs);
    free(def_instr);
    free(loop_depth);
    free(loops);

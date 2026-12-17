@@ -20865,8 +20865,13 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);
 
-   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)))
-      AGX_PASS(ctx, agx_opt_sink_immediates);
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       agx_opt_sink_immediates(ctx)) {
+      agx_validate(ctx, "agx_opt_sink_immediates");
+      if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
+          agx_isa_is_agx3(ctx->key->dev.encoding))
+         AGX_PASS(ctx, agx_dce, true);
+   }
 
    /* The bottom-up register-pressure scheduler moves each load next to its
     * use, which serializes the memory round trips of small compute kernels
