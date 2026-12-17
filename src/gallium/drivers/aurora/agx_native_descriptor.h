@@ -206,7 +206,7 @@ agx_gallium_pack_g17p_txf_sampler(enum agx_chip chip,
  * KWin, Smithay) exclude external-only modifiers from their scanout
  * render-target lists and render their desktop into GBM scanout BOs imported
  * as EGLImage FBOs. A single-sample 4-byte interchange target cannot spill
- * on G17P, and Gallium refuses to reallocate shared compressed Interchange
+ * on AGX3, and Gallium refuses to reallocate shared compressed Interchange
  * resources in agx_decompress(), failing closed on feedback loops,
  * incompatible views, and writable shader images instead of swapping the
  * shared BO.
