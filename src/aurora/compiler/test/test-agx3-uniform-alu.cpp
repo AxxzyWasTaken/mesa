@@ -18,6 +18,7 @@
 #include "agx3_native_stats.h"
 #include "agx3_pack.h"
 #include "agx_test.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
@@ -120,7 +121,7 @@ uniform_difference_zero_bits(bool relax)
          result = a;
       } else {
          volatile float c = read(I->src[1]);
-         assert(I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL);
+         CHECK(I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL);
          result = I->op == AGX_OPCODE_FADD ? a + c : a * c;
       }
       values[I->dest[0].value] = result;

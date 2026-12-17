@@ -45,6 +45,7 @@
 #include "nir_builtin_builder.h"
 #include "aurora/libagx/libagx.h"
 #include "util/format/u_formats.h"
+#include "agx_test_check.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -5334,7 +5335,7 @@ build_fs_texture_typed(nir_alu_type dest_type)
       }
    }
 
-   assert(samples == 1);
+   CHECK(samples == 1);
    return shader;
 }
 
@@ -5394,7 +5395,7 @@ test_combined_sampler_scope(void)
 static nir_shader *
 build_fs_texture_api_bias(bool gradient, bool cube)
 {
-   assert(!(gradient && cube));
+   CHECK(!(gradient && cube));
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "AGX3 biased FS");
@@ -8333,14 +8334,14 @@ build_fs_native_trig_precision(bool half)
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             if (alu->op == nir_op_ffma) {
                ++fmas;
-               assert(nir_alu_instr_is_exact(alu));
+               CHECK(nir_alu_instr_is_exact(alu));
             }
             sincs += alu->op == nir_op_fsinc_agx3;
             selects += alu->op == nir_op_bittest_select_agx3;
          }
       }
    }
-   assert(fmas == 4 && sincs == 2 && selects == 4);
+   CHECK(fmas == 4 && sincs == 2 && selects == 4);
    fs_lower(b.shader);
    return b.shader;
 }

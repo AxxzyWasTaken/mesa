@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 #include "util/format/u_format.h"
+#include "agx_test_check.h"
 extern "C" {
 #include "agx_nir.h"
 }
@@ -1771,7 +1772,7 @@ compute_loads_before_first_use(enum agx_chip chip, unsigned extra_live_32,
    agx_index off = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
    agx_index held[AGX3B_NUM_REGS / 2];
-   assert(extra_live_32 <= ARRAY_SIZE(held));
+   CHECK(extra_live_32 <= ARRAY_SIZE(held));
    for (unsigned i = 0; i < extra_live_32; ++i)
       held[i] = agx_mov_imm(b, 32, 100 + i);
 
