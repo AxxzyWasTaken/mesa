@@ -305,7 +305,9 @@ draw(VkShaderEXT vs, VkShaderEXT fs)
    };
    VkResult result = PROC(AllocateCommandBuffers)(device, &cmd_info, &cmd);
    const VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-   if (result == VK_SUCCESS && PROC(BeginCommandBuffer)(cmd, &begin) == VK_SUCCESS) {
+   if (result == VK_SUCCESS)
+      result = PROC(BeginCommandBuffer)(cmd, &begin);
+   if (result == VK_SUCCESS) {
       const VkRect2D area = {{0, 0}, {64, 64}};
       const VkRenderingInfo rendering = {
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = area, .layerCount = 1,
@@ -321,6 +323,17 @@ draw(VkShaderEXT vs, VkShaderEXT fs)
       PROC(CmdSetRasterizationSamplesEXT)(cmd, VK_SAMPLE_COUNT_1_BIT);
       PROC(CmdSetSampleMaskEXT)(cmd, VK_SAMPLE_COUNT_1_BIT, &(VkSampleMask){1});
       PROC(CmdSetPolygonModeEXT)(cmd, VK_POLYGON_MODE_FILL);
+      /* The rest of the state a draw with shader objects takes from the
+       * command buffer, for the features this device enables. */
+      PROC(CmdSetRasterizerDiscardEnable)(cmd, VK_FALSE);
+      PROC(CmdSetPrimitiveRestartEnable)(cmd, VK_FALSE);
+      PROC(CmdSetCullMode)(cmd, VK_CULL_MODE_NONE);
+      PROC(CmdSetFrontFace)(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+      PROC(CmdSetDepthTestEnable)(cmd, VK_FALSE);
+      PROC(CmdSetDepthWriteEnable)(cmd, VK_FALSE);
+      PROC(CmdSetDepthBiasEnable)(cmd, VK_FALSE);
+      PROC(CmdSetStencilTestEnable)(cmd, VK_FALSE);
+      PROC(CmdSetAlphaToCoverageEnableEXT)(cmd, VK_FALSE);
       PROC(CmdDraw)(cmd, 3, 1, 0, 0);
       PROC(CmdEndRendering)(cmd);
       result = PROC(EndCommandBuffer)(cmd);

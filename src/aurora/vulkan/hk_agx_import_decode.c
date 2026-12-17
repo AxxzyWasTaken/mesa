@@ -326,7 +326,7 @@ colour_format(enum pipe_format f)
 
 /* TARGETS, which a fragment stage needs to write colour: u8 count, then per
  * slot u32 VkFormat (0: none, with no mask or tile slot), u8 mask, u16 tile
- * offset, u8 tile size. */
+ * offset, u8 tile size (0: no tile slot, at offset 0). */
 static bool
 decode_targets(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
 {
@@ -337,7 +337,8 @@ decode_targets(struct hk_agx_import_recipe *out, const uint8_t *p, size_t n)
       const uint8_t *e = p + 1 + 8 * i;
       const VkFormat vk = u32(e);
       const enum pipe_format f = vk_format_to_pipe_format(vk);
-      if (e[4] > 15 || (vk ? !colour_format(f) : e[4] || u16(e + 5) || e[7]))
+      if (e[4] > 15 || (vk ? !colour_format(f) || (!e[7] && u16(e + 5))
+                           : e[4] || u16(e + 5) || e[7]))
          return false;
       out->formats[i] = f;
       out->masks[i] = e[4];
@@ -432,15 +433,16 @@ binding_bit(const struct hk_agx_import_recipe *r, unsigned source)
 
 /* A vertex count load holds one word per VERTEX attribute. Above
  * AGX_ROBUSTNESS_DISABLED, every binding the vertex stage's pointer table
- * names has a layout and a vertex count load bounds them, and the fragment
- * stage neither names nor loads a vertex binding: it has no count to bound
- * its reads by. The draw bounds the vertex stage's loads from a binding to
- * its range. */
+ * names has a layout and a vertex count load bounds them, a layout at the
+ * bound stride has that stride loaded, as the counts are computed with it,
+ * and the fragment stage neither names nor loads a vertex binding: it has
+ * no count to bound its reads by. The draw bounds the vertex stage's loads
+ * from a binding to its range. */
 static bool
 validate_vertex(const struct hk_agx_import_recipe *r)
 {
    bool count = false;
-   uint32_t named[2] = {0}, loaded = 0, laid = 0;
+   uint32_t named[2] = {0}, loaded = 0, laid = 0, bound = 0, strided = 0;
    for (unsigned s = 0; s < 2; s++) {
       const struct hk_agx_import_stage *st = &r->stages[s];
       for (unsigned i = 0; i < st->ptr_count; i++)
@@ -452,13 +454,20 @@ validate_vertex(const struct hk_agx_import_recipe *r)
                return false;
             count = true;
          }
+         for (unsigned b = 0; op->source == HK_AGX_IMPORT_SRC_ATTRIBUTE_STRIDE &&
+                              b < op->count / 2u; b++)
+            strided |= op->data[b] ? BITFIELD_BIT(op->data[b] - 1) : 0;
          loaded |= s ? binding_bit(r, op->source) : 0;
       }
    }
-   for (unsigned k = 0; k < r->vertex.count; k++)
+   for (unsigned k = 0; k < r->vertex.count; k++) {
       laid |= BITFIELD_BIT(r->vertex.bindings[k]);
+      if (r->vertex.strides[k] == HK_AGX_IMPORT_BOUND_STRIDE)
+         bound |= BITFIELD_BIT(r->vertex.bindings[k]);
+   }
    return !r->vertex.robustness ||
-          (!named[1] && !loaded && !(named[0] & ~laid) && (!named[0] || count));
+          (!named[1] && !loaded && !(named[0] & ~laid) && (!named[0] || count) &&
+           !(bound & ~strided));
 }
 
 static bool

@@ -156,32 +156,39 @@ static const uint8_t inputs_vertex[] = {
 enum fs_reads { FS_NONE, FS_LOAD, FS_POINTER };
 
 /* A SEED_INPUTS variation: its VERTEX bytes, vertex buffer count, vertex
- * count load (count_halves, or none), fragment reads, and no fragment. */
+ * count load (count_halves, or none), fragment reads, no fragment, and no
+ * attribute stride load. */
 struct inputs {
    const uint8_t *vertex;
    uint16_t vertex_size, count_halves;
    uint8_t buffers;
    enum fs_reads fs;
-   bool vertex_only;
+   bool vertex_only, unstrided;
 };
 
 /* SEED_INPUTS: vertex buffers and one pushed buffer. The vertex stage has a
  * constant program reading half 64, which a literal binds; it reads binding
- * 0 and pushed buffer 0 through its pointer table and loads the vertex
- * counts of the VERTEX record at half 68, so its fetch is robust. The
- * fragment writes depth only. */
+ * 0 and pushed buffer 0 through its pointer table, and loads binding 0's
+ * stride at half 66 and the vertex counts of the VERTEX record at half 68,
+ * so its fetch is robust. The fragment writes depth only. */
 static void
 recipe_inputs(struct buf *o, const struct inputs *in)
 {
    struct buf core = {0};
    put(&core, (uint8_t[]){in->buffers, !in->vertex_only}, 2);
-   stage(&core, vs_code, sizeof(vs_code), 16, 136, 0, 2, in->count_halves ? 2 : 1);
+   /* 136 uniform halves: up to 68 + 64 of vertex counts, and even. */
+   stage(&core, vs_code, sizeof(vs_code), 16, 136, 0, 2,
+         1 + !!in->count_halves + !in->unstrided);
    u8(&core, HK_AGX_IMPORT_SRC_BUFFER);
    u8(&core, HK_AGX_IMPORT_SRC_PUSHED);
    load(&core, 64, 2, HK_AGX_IMPORT_SRC_LITERAL);
    u32(&core, 7);
    if (in->count_halves)
       load(&core, 68, in->count_halves, HK_AGX_IMPORT_SRC_VERTEX_COUNT);
+   if (!in->unstrided) {
+      load(&core, 66, 2, HK_AGX_IMPORT_SRC_ATTRIBUTE_STRIDE);
+      u8(&core, 1); /* binding 0 */
+   }
    if (!in->vertex_only) {
       stage(&core, fs_code, sizeof(fs_code), 0, 4 * (in->fs != FS_NONE), 0,
             in->fs == FS_POINTER, in->fs == FS_LOAD);

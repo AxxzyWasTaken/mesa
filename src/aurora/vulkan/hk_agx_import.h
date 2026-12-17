@@ -179,7 +179,9 @@ struct hk_agx_import_stage {
  * data) it is bound with, and the extent of each attribute it reads, the
  * attribute's offset plus size, which may pass the stride. A vertex count
  * load holds one word per attribute (hk_agx_import_vertex_count()). A stride
- * of HK_AGX_IMPORT_BOUND_STRIDE takes the binding's bound stride. */
+ * of HK_AGX_IMPORT_BOUND_STRIDE takes the binding's bound stride, which the
+ * vertex stage then loads to address the binding by when its fetch is
+ * bounded (HK_AGX_IMPORT_SRC_ATTRIBUTE_STRIDE). */
 #define HK_AGX_IMPORT_BOUND_STRIDE 0xffffffffu
 /* Vertex attributes (AGX_MAX_ATTRIBS). */
 #define HK_AGX_IMPORT_MAX_ATTRIBS 32
@@ -197,12 +199,14 @@ struct hk_agx_import_vertex {
  * bytes whose bytes [i * stride, i * stride + extent) lie inside it, as hk
  * clamps its own vertex attributes (agx_calculate_vbo_clamp() + 1), at most
  * UINT32_MAX. None for an unbound or null binding (range 0), or a range
- * shorter than the extent at any stride; at stride 0, every index reads
- * element 0. The code fetches element i of an attribute only when the
- * 32-bit element index, compared unsigned, is below its count (the vertex
- * index, or for per-instance data the first instance plus the instance
- * index over the divisor), and reads zero otherwise; it addresses the
- * element in 64 bits. */
+ * shorter than the extent at any stride; UINT32_MAX at stride 0, where
+ * every element is element 0. The code fetches an attribute's element only
+ * when its 32-bit index, compared unsigned, is below the count, and reads
+ * zero otherwise, so index 0xffffffff always reads zero; it addresses the
+ * element in 64 bits. The index is the vertex index for per-vertex data.
+ * For per-instance data it is firstInstance + n / divisor, where n is the
+ * instance's number within the draw (Vulkan's InstanceIndex minus
+ * firstInstance), and firstInstance at divisor 0. */
 static inline uint32_t
 hk_agx_import_vertex_count(uint64_t range, uint32_t stride, uint16_t extent)
 {

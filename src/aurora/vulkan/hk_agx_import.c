@@ -24,6 +24,7 @@
 static_assert(HK_AGX_IMPORT_LIVE_WORDS == AGX3_CPROG_INPUT_WORDS,
               "constant program input words");
 static_assert(HK_AGX_IMPORT_MAX_BUFFERS == AGX_MAX_VBUFS, "vertex bindings");
+static_assert(HK_AGX_IMPORT_MAX_ATTRIBS == AGX_MAX_ATTRIBS, "vertex attributes");
 static_assert(HK_AGX_IMPORT_MAX_GPRS == AGX_NUM_REGS, "registers");
 static_assert(HK_AGX_IMPORT_UNIFORMS == AGX_NUM_UNIFORMS, "uniform halves");
 static_assert(HK_AGX_IMPORT_MAX_RTS == HK_MAX_RTS, "colour attachments");

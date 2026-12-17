@@ -140,8 +140,9 @@ struct layout {
 /* VERTEX layouts over SEED_INPUTS with two vertex buffers: each layout
  * keeps its rate, divisor and attribute extents, and the vertex count load
  * holds one word per attribute. Above level 0 every binding the vertex
- * pointer table names has a layout and a count, and the fragment reads no
- * vertex binding. */
+ * pointer table names has a layout and a count, a layout at the bound
+ * stride has it loaded (SEED_INPUTS loads binding 0's), and the fragment
+ * reads no vertex binding. */
 static int
 check_layouts(void)
 {
@@ -150,7 +151,7 @@ check_layouts(void)
       struct layout l[2];
       uint16_t halves;
       enum fs_reads fs;
-      bool trailing, ok;
+      bool trailing, ok, unstrided;
    } cases[] = {
       {3, 2, {{0, BOUND, VTX, 1, 2, 12}, {1, 16, INST, 3, 1, 4}}, 6, FS_NONE, false, true},
       {3, 2, {{0, BOUND, VTX, 1, 2, 12}, {1, 16, INST, 3, 1, 4}}, 4, FS_NONE, false, false},
@@ -176,6 +177,10 @@ check_layouts(void)
       {0, 1, {{1, 16, INST, 3, 1, 4}}, 2, FS_NONE, false, true},
       {3, 1, {{0, BOUND, VTX, 1, 32, 4}}, 64, FS_NONE, false, true},
       {3, 2, {{0, BOUND, VTX, 1, 32, 4}, {1, 16, INST, 3, 1, 4}}, 66, FS_NONE, false, false},
+      {3, 2, {{0, BOUND, VTX, 1, 2, 12}, {1, 16, INST, 3, 1, 4}}, 6, FS_NONE, false, false, true},
+      {0, 2, {{0, BOUND, VTX, 1, 2, 12}, {1, 16, INST, 3, 1, 4}}, 6, FS_NONE, false, true, true},
+      {3, 2, {{0, 16, VTX, 1, 2, 12}, {1, 16, INST, 3, 1, 4}}, 6, FS_NONE, false, true, true},
+      {3, 2, {{0, BOUND, VTX, 1, 2, 12}, {1, BOUND, INST, 3, 1, 4}}, 6, FS_NONE, false, false},
    };
    struct hk_agx_import_recipe r;
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -194,7 +199,8 @@ check_layouts(void)
       }
       if (cases[i].trailing)
          u8(&v, 0);
-      recipe_inputs(&b, &(struct inputs){v.b, v.n, cases[i].halves, 2, cases[i].fs});
+      recipe_inputs(&b, &(struct inputs){v.b, v.n, cases[i].halves, 2, cases[i].fs,
+                                         .unstrided = cases[i].unstrided});
       if (decodes(&b, &r) != cases[i].ok) {
          fprintf(stderr, "VERTEX case %u\n", i);
          return 1;
@@ -212,8 +218,9 @@ check_layouts(void)
 }
 
 /* TARGETS slots render colour: depth, compressed, subsampled, multi-planar,
- * scaled and unknown formats are refused, an unused slot (format 0) has no
- * mask or tile slot, and only a fragment stage has targets or tile slots. */
+ * scaled and unknown formats are refused, a slot with no tile slot has no
+ * tile offset, an unused slot (format 0) has no mask or tile slot, and only
+ * a fragment stage has targets or tile slots. */
 static int
 check_targets(void)
 {
@@ -232,6 +239,8 @@ check_targets(void)
       {VK_FORMAT_R8G8B8A8_USCALED, 0xf, 4, 4, false},
       {0x7fffffff, 0xf, 4, 4, false},
       {VK_FORMAT_R8G8B8A8_UNORM, 0x1f, 4, 4, false},
+      {VK_FORMAT_R8G8B8A8_UNORM, 0xf, 0, 0, true},
+      {VK_FORMAT_R8G8B8A8_UNORM, 0xf, 4, 0, false},
       {VK_FORMAT_UNDEFINED, 0, 0, 0, true},
       {VK_FORMAT_UNDEFINED, 1, 0, 0, false},
       {VK_FORMAT_UNDEFINED, 0, 4, 0, false},
