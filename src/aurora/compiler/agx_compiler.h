@@ -564,6 +564,15 @@ typedef struct {
     * step instead of fusing into a direct-to-bf16 instruction. */
    bool no_contraction : 1;
 
+   /* An f32-to-f16 narrowing (FADD of exact -0.0 into a 16-bit destination,
+    * from nir_op_f2f16_rtz) that rounds toward zero instead of to nearest
+    * even. The packer sets field 15 of the f32add for it, and no pass may
+    * fuse it into its producer or merge it with a round-to-nearest-even
+    * narrowing. This is not `round`: that shares a union with `imm`, and
+    * AGX_ROUND_RTZ is 0, so every zero-initialised narrowing would read as
+    * toward zero. */
+   bool round_toward_zero : 1;
+
    /* FCMPSEL: a selected immediate was folded as a minifloat by the optimizer
     * (AGX3C 32-bit fself or AGX3B tied min/max), rather than raw integer bits. */
    bool fcmpsel_minifloat_select : 1;

@@ -64,13 +64,20 @@ def f2f16_rtz(x):
     return ('bcsel', ('flt', ('fabs', x), ('fabs', ('f2f32', ('f2f16_rtne', x)))),
             ('isub', ('f2f16_rtne', x), 1), ('f2f16_rtne', x))
 
+# AGX2 and G18G narrow f32 to f16 to nearest even only. AGX3B and AGX3C have a
+# native toward-zero narrowing and keep f2f16_rtz for the backend.
+lower_f2f16_rtz = [
+    (('f2f16_rtz', 'a@32'), f2f16_rtz(a)),
+]
+
 lower_pack = [
-    # The hardware converts with RTNE; D3D's f32tof16 (and AMD's packHalf)
-    # truncate, and GLSL leaves the rounding to the implementation.
+    # D3D's f32tof16 (and AMD's packHalf) truncate, and GLSL leaves the
+    # rounding to the implementation. agx_nir_lower_f2f16_rtz lowers the
+    # narrowing where the hardware cannot round toward zero.
     (('pack_half_2x16_split', a, b),
-     ('pack_32_2x16_split', f2f16_rtz(a), f2f16_rtz(b))),
+     ('pack_32_2x16_split', ('f2f16_rtz', a), ('f2f16_rtz', b))),
     (('pack_half_2x16_rtz_split', a, b),
-     ('pack_32_2x16_split', f2f16_rtz(a), f2f16_rtz(b))),
+     ('pack_32_2x16_split', ('f2f16_rtz', a), ('f2f16_rtz', b))),
 
     # We don't have 8-bit ALU, so we need to lower this. But if we lower it like
     # this, we can at least coalesce the pack_32_2x16_split and only pay the
@@ -143,8 +150,6 @@ lower_pack = [
     # bounds checking optimization which needs to run relatively late.
     (('unpack_64_2x32_split_x', ('pack_64_2x32_split', a, b)), a),
     (('unpack_64_2x32_split_y', ('pack_64_2x32_split', a, b)), b),
-
-    (('f2f16_rtz', 'a@32'), f2f16_rtz(a)),
 
     # Codegen depends on this trivial case being optimized out.
     (('ubitfield_extract', 'value', 'offset', 0), 0),
@@ -977,6 +982,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_algebraic_late",
                                       lower_sm5_shift + lower_pack +
                                       lower_selects).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2f16_rtz",
+                                      lower_f2f16_rtz).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",
                                       lower_f2bf_rtne).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf2f",

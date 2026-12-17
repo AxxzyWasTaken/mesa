@@ -16297,6 +16297,115 @@ TEST_F(AGX3PackBinary, NarrowFaddKeepsOddHalfAndLiveInput)
    }
 }
 
+/* nir_op_f2f16_rtz on AGX3B/AGX3C: the narrowing add with field 15 set
+ * (measured with this encoder: clearing field 15 alone rounds to nearest
+ * even instead of toward zero). Only the longest f32add form leaves
+ * field 15 free; every other field is the nearest-even narrowing's. */
+TEST_F(AGX3PackBinary, NarrowFaddTowardZeroSetsField15)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (bool saturate : {false, true}) {
+         uint64_t f[2][AGX3_MAX_FIELDS] = {};
+         for (bool rtz : {false, true}) {
+            SCOPED_TRACE(enc);
+            SCOPED_TRACE(saturate);
+            SCOPED_TRACE(rtz);
+            agx_builder *b = builder(enc);
+            agx_index source = agx_register(2, AGX_SIZE_32);
+            source.kill = source.discard = true;
+            agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16),
+                                       source, agx_negzero());
+            I->saturate = saturate;
+            I->round_toward_zero = rtz;
+            agx_stop(b);
+            auto code = pack(b);
+            ASSERT_FALSE(code.empty());
+            const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+            const signed len =
+               c ? agx3c_instr_length(code.data(), code.size(), nullptr)
+                 : agx3b_instr_length(code.data(), code.size(), nullptr);
+            if (rtz) {
+               EXPECT_EQ(len, c ? 12 : 10);
+            }
+            ASSERT_GT(len, 0);
+            ASSERT_GE(agx3_decode(c ? &agx3c_table : &agx3b_table, code.data(),
+                                  len, AGX3_MN_f32add, f[rtz]),
+                      0);
+            EXPECT_EQ(f[rtz][15], rtz);
+            EXPECT_EQ(f[rtz][2], 1u);
+            EXPECT_EQ(f[rtz][18], 2u);
+            EXPECT_EQ(f[rtz][14], saturate);
+         }
+         for (unsigned field : {2, 9, 10, 11, 14, 18, 25, 26, 27, 29, 30, 31,
+                                34, 42, 43, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+                                59})
+            EXPECT_EQ(f[0][field], f[1][field]) << field;
+      }
+   }
+}
+
+/* A toward-zero narrowing that cannot take the field-15 form refuses: every
+ * other narrowing rounds to nearest even. */
+TEST_F(AGX3PackBinary, NarrowFaddTowardZeroRefusesNearestEvenForms)
+{
+   /* -x: the immediate-minus-register narrowing has no field 15. */
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = builder(enc);
+      agx_index source = agx_register(2, AGX_SIZE_32);
+      source.kill = source.discard = true;
+      source.neg = true;
+      agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16), source,
+                                 agx_negzero());
+      I->round_toward_zero = true;
+      agx_stop(b);
+      pack(b, false);
+   }
+
+   /* G18G transcodes AGX3C, and its rounding field is unmeasured. */
+   key.dev.emit_agx3d = true;
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_index source = agx_register(2, AGX_SIZE_32);
+      source.kill = source.discard = true;
+      agx_instr *I = agx_fadd_to(b, agx_register(1, AGX_SIZE_16), source,
+                                 agx_negzero());
+      I->round_toward_zero = true;
+      agx_stop(b);
+      pack(b, false);
+   }
+   key.dev.emit_agx3d = false;
+
+   /* A half source (no narrowing) and a 32-bit destination. */
+   for (bool half_source : {false, true}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_index source =
+         agx_register(2, half_source ? AGX_SIZE_16 : AGX_SIZE_32);
+      source.kill = source.discard = true;
+      agx_instr *I = agx_fadd_to(
+         b, agx_register(half_source ? 1 : 4,
+                         half_source ? AGX_SIZE_16 : AGX_SIZE_32),
+         source, agx_negzero());
+      I->round_toward_zero = true;
+      agx_stop(b);
+      pack(b, false);
+   }
+}
+
+TEST_F(AGX3PackBinary, TowardZeroNarrowingIsNotCSEdWithNearestEven)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_index x = agx_register(2, AGX_SIZE_32);
+   agx_instr *a = agx_fadd_to(b, agx_register(1, AGX_SIZE_16), x,
+                              agx_negzero());
+   agx_instr *c = agx_fadd_to(b, agx_register(1, AGX_SIZE_16), x,
+                              agx_negzero());
+   EXPECT_TRUE(agx_instrs_equal_for_cse(a, c));
+   c->round_toward_zero = true;
+   EXPECT_FALSE(agx_instrs_equal_for_cse(a, c));
+   a->round_toward_zero = true;
+   EXPECT_TRUE(agx_instrs_equal_for_cse(a, c));
+}
+
 TEST_F(AGX3PackBinary, HalfMaximumRoutesLifetimesWithoutPhantomWait)
 {
    for (bool live : {false, true}) {

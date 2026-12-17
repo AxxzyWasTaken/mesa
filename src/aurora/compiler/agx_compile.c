@@ -10680,10 +10680,17 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 
    switch (instr->op) {
    case nir_op_f2f16:
-   case nir_op_f2f16_rtne: {
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz: {
+      /* A 32-bit f2f16_rtz reaches the backend only where the narrowing
+       * rounds toward zero natively; agx_nir_lower_f2f16_rtz() lowers it
+       * everywhere else. From a 16-bit source it is an exact move. */
+      const bool rtz = instr->op == nir_op_f2f16_rtz && src_sz == 32;
+      assert(!rtz || agx_device_key_native_f2f16_rtz(&b->shader->key->dev));
       agx_instr *I = agx_fmov_to(b, dst, s0);
       I->no_contraction =
          nir_alu_instr_no_contract(instr) || nir_alu_instr_is_exact(instr);
+      I->round_toward_zero = rtz;
       return I;
    }
       UNOP(f2f32, fmov);
@@ -14886,6 +14893,11 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   /* AGX3B and AGX3C other than G18G narrow f32 to f16 toward zero in one
+    * instruction (agx_device_key_native_f2f16_rtz()). Everything else steps
+    * back from the round-to-nearest-even result. */
+   if (!agx3b && !(m5 && !g18_scans))
+      NIR_PASS(late_progress, nir, agx_nir_lower_f2f16_rtz);
    /* Narrow long-lived 32-bit values provably in [-32768, 32767] to 16-bit
     * signed halves on AGX3B after lower_algebraic_late so imul(ext, 1<<k)
     * rewrites stay native 16-bit widening imads instead of reverting to ishl. */
@@ -16345,7 +16357,7 @@ pre_preamble:
     * f2f32 in RTZ lowering (while RTZ lowering itself flushes its own step-back
     * outputs when DenormFlushToZero(16) is also active). */
    if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
-      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz);
+      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz_ex, agx3b || (m5 && !g18_scans));
 
    /* AGX fp16 hardware preserves denormals on every generation, so shaders
     * requesting DenormFlushToZero(16) flush fp16 operands and results in
@@ -21769,8 +21781,11 @@ static bool
 agx_normflt_is_fmov(const agx_instr *I, enum agx_size src_size,
                     enum agx_size dst_size)
 {
+   /* A toward-zero narrowing is not the round-to-nearest-even f16 product
+    * that agx_normflt_match_narrow_f16_mul() replaces it with. */
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_HADD) &&
           I->nr_dests == 1 && I->nr_srcs == 2 && !I->saturate &&
+          !I->round_toward_zero &&
           I->dest[0].type == AGX_INDEX_NORMAL && I->dest[0].size == dst_size &&
           agx_channels(I->dest[0]) == 1 &&
           I->src[0].type == AGX_INDEX_NORMAL && I->src[0].size == src_size &&
