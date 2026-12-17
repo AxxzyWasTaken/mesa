@@ -1157,6 +1157,286 @@ TEST(FeatureMatchingOpts, DoNotCloneMultiBlockImmediateIntoLoop)
    ralloc_free(memctx);
 }
 
+/* On AGX3 compute shaders under high cross-block pressure, rematerialize
+ * thread-constant sysval expressions (e.g. gid = iadd(get_sr, u_base)) into
+ * post-pressure consumers while keeping pre-pressure consumers on the original
+ * definition. */
+TEST(FeatureMatchingOpts, RematComputeSysvalAcrossHighPressureKeepsEarlyUse)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *b0 = agx_start_block(ctx);
+   agx_block *b1 = agx_test_block(ctx);
+   agx_block *b_loop = agx_test_block(ctx);
+   agx_block *b_post = agx_test_block(ctx);
+
+   b_loop->loop_header = true;
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b1, b_loop);
+   agx_block_add_successor(b_loop, b_loop);
+   agx_block_add_successor(b_loop, b_post);
+
+   b->cursor = agx_after_block(b0);
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index gid = agx_iadd(b, sr, agx_uniform(4, AGX_SIZE_32), 0);
+
+   b->cursor = agx_after_block(b1);
+   /* Early pre-pressure consumer: must stay on original gid with no clone.
+    * Create 36 non-rematerializable 32-bit live values here so b1 itself has
+    * low live-in while b_loop/b_post exceed the 64-half pressure floor. */
+   agx_index early = agx_iadd(b, gid, agx_immediate(1), 0);
+   agx_index live[36];
+   for (unsigned i = 0; i < 36; ++i)
+      live[i] = agx_iadd(b, early, agx_uniform(8 + i * 2, AGX_SIZE_32), 0);
+
+   b->cursor = agx_after_block(b_loop);
+   agx_index loop_v = agx_fadd(b, live[0], live[1]);
+
+   b->cursor = agx_after_block(b_post);
+   agx_index acc = agx_iadd(b, gid, early, 0);
+   acc = agx_fadd(b, acc, loop_v);
+   for (unsigned i = 0; i < 36; ++i)
+      acc = agx_fadd(b, acc, live[i]);
+   agx_unit_test(b, acc);
+   agx_stop(b);
+
+   EXPECT_TRUE(agx_opt_sink_immediates(ctx));
+   agx_validate(ctx, "test_remat_compute_sysval");
+
+   unsigned b0_sr = 0, b0_iadd = 0, b1_sr = 0, post_sr = 0, post_iadd = 0;
+   bool b1_uses_orig_gid = false;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_GET_SR)
+         b0_sr++;
+      if (I->op == AGX_OPCODE_IADD && I->dest[0].value == gid.value)
+         b0_iadd++;
+   }
+   agx_foreach_instr_in_block(b1, I) {
+      if (I->op == AGX_OPCODE_GET_SR)
+         b1_sr++;
+      if (I->op == AGX_OPCODE_IADD && I->src[0].type == AGX_INDEX_NORMAL &&
+          I->src[0].value == gid.value)
+         b1_uses_orig_gid = true;
+   }
+   agx_foreach_instr_in_block(b_post, I) {
+      if (I->op == AGX_OPCODE_GET_SR &&
+          I->sr == AGX_SR_THREAD_POSITION_IN_GRID_X)
+         post_sr++;
+      if (I->op == AGX_OPCODE_IADD && I->src[1].type == AGX_INDEX_UNIFORM &&
+          I->src[1].value == 4)
+         post_iadd++;
+   }
+   EXPECT_EQ(b0_sr, 1u);
+   EXPECT_EQ(b0_iadd, 1u);
+   EXPECT_TRUE(b1_uses_orig_gid);
+   EXPECT_EQ(b1_sr, 0u);
+   EXPECT_EQ(post_sr, 1u);
+   EXPECT_EQ(post_iadd, 1u);
+   ralloc_free(memctx);
+}
+
+/* Rematerialize a compute sysval consumed by IF_ICMP before any exec-mask
+ * change in the block, inserting the clone at agx_after_block_logical().
+ * Reject if POP_EXEC precedes IF_ICMP. */
+TEST(FeatureMatchingOpts, RematComputeSysvalForIfIcmpRespectsExecMask)
+{
+   for (unsigned with_pop = 0; with_pop < 2; ++with_pop) {
+      void *memctx = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(memctx);
+      agx_context *ctx = b->shader;
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *b0 = agx_start_block(ctx);
+      agx_block *b_loop = agx_test_block(ctx);
+      agx_block *b_post = agx_test_block(ctx);
+      agx_block *b_exit = agx_test_block(ctx);
+
+      b_loop->loop_header = true;
+      agx_block_add_successor(b0, b_loop);
+      agx_block_add_successor(b_loop, b_loop);
+      agx_block_add_successor(b_loop, b_post);
+      agx_block_add_successor(b_post, b_exit);
+
+      b->cursor = agx_after_block(b0);
+      agx_index live[36];
+      for (unsigned i = 0; i < 36; ++i)
+         live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+      agx_index sr = agx_get_sr(b, 16, AGX_SR_THREAD_INDEX_IN_SUBGROUP);
+      agx_index lane = agx_mov(b, sr);
+
+      b->cursor = agx_after_block(b_loop);
+      agx_index acc = agx_fadd(b, live[0], live[1]);
+
+      b->cursor = agx_after_block(b_post);
+      for (unsigned i = 0; i < 36; ++i)
+         acc = agx_fadd(b, acc, live[i]);
+      agx_unit_test(b, acc);
+      if (with_pop)
+         agx_pop_exec(b, 1);
+      agx_if_icmp(b, lane, agx_immediate(0), 1, AGX_ICOND_UEQ, false, b_exit);
+
+      b->cursor = agx_after_block(b_exit);
+      agx_stop(b);
+
+      bool changed = agx_opt_sink_immediates(ctx);
+      if (!with_pop) {
+         EXPECT_TRUE(changed);
+         agx_validate(ctx, "test_remat_if_icmp");
+         unsigned post_sr = 0;
+         agx_foreach_instr_in_block(b_post, I) {
+            if (I->op == AGX_OPCODE_GET_SR &&
+                I->sr == AGX_SR_THREAD_INDEX_IN_SUBGROUP)
+               post_sr++;
+         }
+         EXPECT_EQ(post_sr, 1u);
+      } else {
+         EXPECT_FALSE(changed);
+         unsigned post_sr = 0;
+         agx_foreach_instr_in_block(b_post, I) {
+            if (I->op == AGX_OPCODE_GET_SR)
+               post_sr++;
+         }
+         EXPECT_EQ(post_sr, 0u);
+      }
+      ralloc_free(memctx);
+   }
+}
+
+/* Reject sysval rematerialization for non-thread-constant SRs, shaders that
+ * write uniforms (UNIFORM_STORE or uniform dest), preambles, non-compute
+ * stages, non-AGX3 encodings, and uses at strictly deeper loop depth. */
+TEST(FeatureMatchingOpts, RejectUnsafeComputeSysvalRemat)
+{
+   for (unsigned mode = 0; mode < 7; ++mode) {
+      void *memctx = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(memctx);
+      agx_context *ctx = b->shader;
+      struct agx_shader_key key = {};
+      key.dev.encoding =
+         mode == 3 ? AGX_ISA_ENCODING_AGX2 : AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->stage = mode == 2 ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE;
+      ctx->is_preamble = (mode == 4);
+
+      agx_block *b0 = agx_start_block(ctx);
+      agx_block *b_loop = agx_test_block(ctx);
+      agx_block *b_post = agx_test_block(ctx);
+
+      b_loop->loop_header = true;
+      agx_block_add_successor(b0, b_loop);
+      agx_block_add_successor(b_loop, b_loop);
+      agx_block_add_successor(b_loop, b_post);
+
+      b->cursor = agx_after_block(b0);
+      agx_index live[36];
+      for (unsigned i = 0; i < 36; ++i)
+         live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+      enum agx_sr sr_id =
+         mode == 0 ? AGX_SR_ACTIVE_THREAD_INDEX_IN_SUBGROUP
+                   : AGX_SR_THREAD_POSITION_IN_GRID_X;
+      agx_index sr = agx_get_sr(b, 32, sr_id);
+      agx_index gid = agx_iadd(b, sr, agx_uniform(4, AGX_SIZE_32), 0);
+      if (mode == 1)
+         agx_uniform_store(b, live[0], agx_immediate(4), 1);
+      else if (mode == 5)
+         agx_mov_imm_to(b, agx_uniform(4, AGX_SIZE_32), 0);
+
+      b->cursor = agx_after_block(b_loop);
+      agx_index acc = mode == 6 ? agx_iadd(b, gid, live[0], 0)
+                                : agx_fadd(b, live[0], live[1]);
+
+      b->cursor = agx_after_block(b_post);
+      acc = agx_iadd(b, gid, acc, 0);
+      for (unsigned i = 0; i < 36; ++i)
+         acc = agx_fadd(b, acc, live[i]);
+      agx_unit_test(b, acc);
+      agx_stop(b);
+
+      EXPECT_FALSE(agx_opt_sink_immediates(ctx)) << "mode=" << mode;
+      ralloc_free(memctx);
+   }
+}
+
+/* Rematerialize IADD(uniform, neg(get_sr), shift) (SR in src1 with modifier
+ * and non-zero shift) into PHI predecessors and consumer blocks, preserving
+ * operand order, neg modifier, and shift. */
+TEST(FeatureMatchingOpts, RematComputeSysvalPreservesModifiersShiftAndPhi)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *b0 = agx_start_block(ctx);
+   agx_block *b1 = agx_test_block(ctx);
+   agx_block *b2 = agx_test_block(ctx);
+   agx_block *b3 = agx_test_block(ctx);
+   agx_block *b_exit = agx_test_block(ctx);
+
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b0, b2);
+   agx_block_add_successor(b1, b3);
+   agx_block_add_successor(b2, b3);
+   agx_block_add_successor(b3, b_exit);
+
+   b->cursor = agx_after_block(b0);
+   agx_index live[36];
+   for (unsigned i = 0; i < 36; ++i)
+      live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREADGROUP_POSITION_IN_GRID_Y);
+   agx_index neg_sr = agx_neg(sr);
+   agx_index expr = agx_iadd(b, agx_uniform(6, AGX_SIZE_32), neg_sr, 2);
+
+   b->cursor = agx_after_block(b1);
+   agx_index u1 = agx_fadd(b, live[0], live[1]);
+
+   b->cursor = agx_after_block(b2);
+   agx_index u2 = agx_iadd(b, expr, live[2], 0);
+
+   b->cursor = agx_after_block(b3);
+   agx_instr *phi = agx_phi_to(b, agx_temp(ctx, AGX_SIZE_32), 2);
+   phi->src[0] = expr;
+   phi->src[1] = u2;
+   agx_index acc = agx_fadd(b, phi->dest[0], u1);
+   for (unsigned i = 0; i < 36; ++i)
+      acc = agx_fadd(b, acc, live[i]);
+
+   b->cursor = agx_after_block(b_exit);
+   agx_unit_test(b, acc);
+   agx_stop(b);
+
+   EXPECT_TRUE(agx_opt_sink_immediates(ctx));
+   agx_validate(ctx, "test_remat_sr_modifiers_phi");
+
+   EXPECT_NE(phi->src[0].value, expr.value);
+   unsigned b1_clones = 0, b2_clones = 0;
+   agx_foreach_instr_in_block(b1, I) {
+      if (I->op == AGX_OPCODE_IADD && I->src[0].type == AGX_INDEX_UNIFORM &&
+          I->src[0].value == 6 && I->src[1].neg && I->shift == 2)
+         b1_clones++;
+   }
+   agx_foreach_instr_in_block(b2, I) {
+      if (I->op == AGX_OPCODE_IADD && I->src[0].type == AGX_INDEX_UNIFORM &&
+          I->src[0].value == 6 && I->src[1].neg && I->shift == 2)
+         b2_clones++;
+   }
+   EXPECT_EQ(b1_clones, 1u);
+   EXPECT_EQ(b2_clones, 1u);
+   ralloc_free(memctx);
+}
+
 /* Pre-unroll direct-body constant-load LICM hoists speculatable bounded UBO
  * loads and their descriptor/bounds chains out of loops while leaving
  * unrelated loop-invariant integer math unhoisted. */
