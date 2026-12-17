@@ -16305,6 +16305,25 @@ pre_preamble:
          }
       }
    }
+
+   /* Preamble formation and the selects above can turn asymmetric nested
+    * control flow after two matching loops into a short ALU prefix. Retry
+    * before lowering any new 64-bit selects.
+    */
+   if (m5 && !g18_scans && preamble_size && !nir->info.internal &&
+       !late_single_block && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool merged = false;
+      NIR_PASS(merged, nir, agx_nir_opt_tail_merge_loop_pair);
+      if (merged) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (byte_indices)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_scalarize_int64);
    NIR_PASS(pre_fuse_dirty, nir, nir_lower_int64);
