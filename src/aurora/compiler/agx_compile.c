@@ -3669,13 +3669,17 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
               (dim == GLSL_SAMPLER_DIM_2D ||
                dim == GLSL_SAMPLER_DIM_3D) &&
-              !is_array && !sparse &&
+              !sparse &&
+              (!is_array ||
+               (dim == GLSL_SAMPLER_DIM_2D &&
+                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !agx_is_g18g(&b->shader->key->dev))) &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
       /* Match texelFetch's constant-level handling. Image reads also use
-       * native SMP, whose immediate level-zero form needs no PACK_SMPIR
-       * staging. This applies to heap-indexed storage images and all formats;
-       * neither the resource operand nor the component type changes the LOD.
+       * native SMP, whose immediate level-zero form needs no level in
+       * PACK_SMPIR. The array form still stages its layer. This applies
+       * to heap-indexed storage images and all formats.
        *
        * G18G too: native run112 kick 19's texture2d<uint, access::read>
        * kernel reads with the 14-byte immediate-level smp (060145c0...,
@@ -19736,7 +19740,7 @@ agx3c_private_tex_coords(agx_context *ctx)
 
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
-      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->agx3_split_coords ||
           I->src[0].type != AGX_INDEX_NORMAL || uses[I->src[0].value] < 2)
          continue;
       const unsigned n = agx_channels(I->src[0]);
@@ -21046,6 +21050,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (likely(!skip_sched)) {
       AGX_PASS(ctx, agx_pressure_schedule);
    }
+
+   /* Keep the original vector together for pressure scheduling. Expose
+    * just XY to the latency scheduler where the sampler bank can be cleared
+    * directly, before private coordinate copies hide the constant.
+    */
+   if (agx3_fold_m5_zero_layers(ctx)) {
+      agx_validate(ctx, "split zero layers");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+
    const bool m5_pf_subpeak_chained =
       ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
       ctx->stage == MESA_SHADER_COMPUTE &&
