@@ -1427,6 +1427,29 @@ test_hal200_flush_pending_indirect_for_chip(enum agx_chip chip, unsigned arch)
              AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
    util_dynarray_fini(&f.cs.pending_indirect);
    fixture_fini(&f);
+
+   /* 4. A batch is not cut at 64 launches: 200 overlap-eligible launches
+    *    flush as one run, 199 bare launches and one with its weak barrier. */
+   fixture_init(&f, chip, arch, 0);
+   f.cs.current = f.stream;
+   f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < 200; ++i) {
+      struct hk_g17p_pending_indirect e = {
+         .launch = prog,
+         .geometry_va = UINT64_C(0x100001014c0) + (uint64_t)i * 64,
+         .can_overlap = true,
+      };
+      util_dynarray_append(&f.cs.pending_indirect, e);
+   }
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(f.cs.pending_indirect.size == 0);
+   assert((uint8_t *)f.cs.current - f.stream ==
+          199 * AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE +
+             AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   assert(f.cs.weak_barrier_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   util_dynarray_fini(&f.cs.pending_indirect);
+   fixture_fini(&f);
 }
 
 static void

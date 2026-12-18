@@ -2186,7 +2186,14 @@ hk_g17p_append_indirect_launch(
    return true;
 }
 
-#define HK_G17P_MAX_PENDING_INDIRECT 64u
+/* A batch of indirect launches ends where ordering needs it, or where its
+ * main launches would no longer fit one fresh control-stream chunk:
+ * hk_flush_pending_indirect() reserves them contiguously, so that no stream
+ * link separates two bare launches. Each batch ends in a barrier that waits
+ * for all of its launches, so a smaller limit only adds drains. */
+#define HK_G17P_MAX_PENDING_INDIRECT                                          \
+   ((HK_CS_CHUNK_SIZE - AGX_CDM_STREAM_LINK_LENGTH - HK_CS_SPACE_PADDING) /   \
+    AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE)
 
 void
 hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
@@ -2198,9 +2205,8 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       util_dynarray_num_elements(&cs->pending_indirect,
                                  struct hk_g17p_pending_indirect);
    assert(count <= HK_G17P_MAX_PENDING_INDIRECT);
-   struct hk_g17p_pending_indirect entries[HK_G17P_MAX_PENDING_INDIRECT];
-   memcpy(entries, cs->pending_indirect.data,
-          count * sizeof(struct hk_g17p_pending_indirect));
+   /* Clearing keeps the storage: nothing below appends to the batch. */
+   const struct hk_g17p_pending_indirect *entries = cs->pending_indirect.data;
    util_dynarray_clear(&cs->pending_indirect);
 
    /* On G15, CDM fetch of an indirect geometry block needs a wide visibility
@@ -3881,7 +3887,6 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       const bool can_overlap =
          s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
-         !s->b.info.uses_ray_traversal &&
          !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
               linked->b.agx3_spectpr_scratch_size) <=
@@ -3996,8 +4001,16 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * strengthened, and let this launch's own tail end the stream instead.
     * Indirect launches (which use a separate grid-helper launch on G17P,
     * unlike M5's single-record hardware indirect launch in
-    * hk_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
-    * per-thread scratch frame keep their barrier. */
+    * hk_dispatch_m5_native()), ray-tracing pipeline launches, and kernels
+    * with a large per-thread scratch frame keep their barrier.
+    *
+    * Ray-query kernels overlap like any other: nothing a Gen1 native query
+    * writes is shared between launches. Its traversal state goes to the SCS
+    * stacks the kernel allocates for the kick, whose slots are addressed by
+    * resident warp/lane, so two resident warps never share one. Its launch
+    * context is in a uniform block each launch uploads for itself
+    * (hk_gen1_upload_rq_uniforms()), and the state image and AS table it
+    * reads are the same for every launch and never written by a query. */
    const bool overlap_meta =
       cmd->state.meta_overlap && linked &&
       MAX3(s->b.info.scratch_size, linked->b.scratch_size,
@@ -4006,7 +4019,6 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
-      !s->b.info.uses_ray_traversal &&
       (overlap_meta ||
        (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
         ((!cmd->in_meta && linked &&
