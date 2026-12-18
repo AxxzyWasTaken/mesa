@@ -1742,7 +1742,8 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          agx_resource_set_valid(rsrc, level);
       }
 
-      uint32_t offset =
+      uint64_t offset =
+         rsrc->layout.level_offsets_B[0] +
          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
 
       return ((uint8_t *)agx_bo_map(rsrc->bo)) + offset;
