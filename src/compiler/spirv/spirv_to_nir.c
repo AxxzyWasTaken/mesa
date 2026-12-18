@@ -4795,6 +4795,7 @@ vtn_handle_composite(struct vtn_builder *b, SpvOp opcode,
           src_val->value_type == vtn_value_type_undef) {
          struct vtn_value *dst_val = vtn_push_value(b, w[2], src_val->value_type);
          dst_val->constant = src_val->constant;
+         dst_val->is_null_constant = src_val->is_null_constant;
          dst_val->is_undef_constant = src_val->is_undef_constant;
          return;
       }
