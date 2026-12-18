@@ -11,6 +11,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_device.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
@@ -3152,6 +3153,240 @@ test_vertex_image_excl(void)
      lr->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
            lr->sync.resolved.barrier[HK_SYNC_VDM] &&
         lr->sync.resolved.barrier_ta[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
+
+   /* hk_sync_atts_from_info(): effective ops under SUSPENDING/RESUMING, plus
+    * ALIAS_BIT, NONE/NONE, multi-planar color, and sparse multiview guards. */
+   {
+      struct hk_image img = {0};
+      img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      img.vk.image_type = VK_IMAGE_TYPE_2D;
+      img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      img.plane_count = 1;
+      struct hk_image_view view = {0};
+      view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      view.vk.image = &img.vk;
+      const VkImageView iv = hk_image_view_to_handle(&view);
+      struct hk_sync_att_list w, e;
+      bool exact;
+
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = iv,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+
+      /* Normal color attachment enters both written and excl. */
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: normal clear/store enters excl",
+        exact && w.count == 1 && e.count == 1 && e.refs[0].image == &img);
+
+      /* Plain NONE/NONE rejected; DONT_CARE/DONT_CARE accepted. */
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: NONE/NONE rejected", exact && w.count == 1 && e.count == 0);
+
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: DONT_CARE/DONT_CARE enters excl",
+        exact && w.count == 1 && e.count == 1);
+
+      /* RESUMING masks loadOp to NONE. */
+      info.flags = VK_RENDERING_RESUMING_BIT;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: resuming clear/NONE becomes NONE/NONE and is rejected",
+        w.count == 1 && e.count == 0);
+
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: resuming clear/store keeps excl on non-aliased image",
+        w.count == 1 && e.count == 1);
+
+      /* SUSPENDING masks storeOp to NONE. */
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: suspending NONE/store becomes NONE/NONE and is rejected",
+        w.count == 1 && e.count == 0);
+
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: suspending load/store keeps excl on non-aliased image",
+        w.count == 1 && e.count == 1);
+
+      /* Middle spanning pass (RESUMING | SUSPENDING) masks both ops to NONE. */
+      info.flags = VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: resuming+suspending rejected", w.count == 1 && e.count == 0);
+
+      /* ALIAS_BIT: ignored clear or store cannot satisfy the write guard. */
+      img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      info.flags = 0;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: alias clear/dont_care enters excl without resuming",
+        e.count == 1);
+
+      info.flags = VK_RENDERING_RESUMING_BIT;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: alias clear/dont_care rejected when resuming", e.count == 0);
+
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: alias clear/store enters excl when resuming", e.count == 1);
+
+      info.flags = 0;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: alias load/store enters excl without suspending",
+        e.count == 1);
+
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: alias load/store rejected when suspending", e.count == 0);
+
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: alias clear/store enters excl when suspending", e.count == 1);
+
+      /* Depth/stencil loop also masks ops under RESUMING/SUSPENDING. */
+      struct hk_image ds_img = {0};
+      ds_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ds_img.vk.image_type = VK_IMAGE_TYPE_2D;
+      ds_img.vk.format = VK_FORMAT_D32_SFLOAT;
+      ds_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      ds_img.plane_count = 1;
+      struct hk_image_view ds_view = {0};
+      ds_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      ds_view.vk.image = &ds_img.vk;
+      VkRenderingAttachmentInfo ds_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&ds_view),
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      VkRenderingInfo ds_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .pDepthAttachment = &ds_att,
+      };
+      hk_sync_atts_from_info(&ds_info, 1, &w, &e, &exact);
+      T("excl info: depth alias clear/NONE rejected when resuming",
+        w.count == 1 && e.count == 0);
+
+      ds_info.flags = VK_RENDERING_SUSPENDING_BIT;
+      ds_att.loadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+      ds_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&ds_info, 1, &w, &e, &exact);
+      T("excl info: depth alias NONE/store rejected when suspending",
+        w.count == 1 && e.count == 0);
+
+      /* Positive depth cases (prove the depth path accepts valid ops). */
+      ds_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      ds_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&ds_info, 1, &w, &e, &exact);
+      T("excl info: depth alias clear/store enters excl when suspending",
+        w.count == 1 && e.count == 1 &&
+           e.refs[0].aspects == HK_SYNC_ATT_DEPTH);
+
+      ds_img.vk.create_flags = 0;
+      ds_info.flags = VK_RENDERING_RESUMING_BIT;
+      ds_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      ds_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&ds_info, 1, &w, &e, &exact);
+      T("excl info: depth load/store enters excl when resuming",
+        w.count == 1 && e.count == 1);
+
+      /* Stencil attachment masking under RESUMING/SUSPENDING. */
+      struct hk_image s_img = {0};
+      s_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      s_img.vk.image_type = VK_IMAGE_TYPE_2D;
+      s_img.vk.format = VK_FORMAT_S8_UINT;
+      s_img.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      s_img.plane_count = 1;
+      struct hk_image_view s_view = {0};
+      s_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      s_view.vk.image = &s_img.vk;
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo s_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_SUSPENDING_BIT,
+         .pStencilAttachment = &s_att,
+      };
+      hk_sync_atts_from_info(&s_info, 1, &w, &e, &exact);
+      T("excl info: stencil alias load/store rejected when suspending",
+        w.count == 1 && e.count == 0);
+
+      s_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      hk_sync_atts_from_info(&s_info, 1, &w, &e, &exact);
+      T("excl info: stencil alias clear/store enters excl when suspending",
+        w.count == 1 && e.count == 1 &&
+           e.refs[0].aspects == HK_SYNC_ATT_STENCIL);
+
+      /* Resolve target enters written, never excl (even under SUSPENDING). */
+      struct hk_image res_img = {0};
+      res_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      res_img.vk.image_type = VK_IMAGE_TYPE_2D;
+      res_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      res_img.plane_count = 1;
+      struct hk_image_view res_view = {0};
+      res_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      res_view.vk.image = &res_img.vk;
+      img.vk.create_flags = 0;
+      img.plane_count = 1;
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      att.resolveImageView = hk_image_view_to_handle(&res_view);
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: resolve target lands in written only",
+        w.count == 2 && e.count == 1 && e.refs[0].image == &img);
+      att.resolveMode = VK_RESOLVE_MODE_NONE;
+      att.resolveImageView = VK_NULL_HANDLE;
+
+      /* Multi-planar color rejected. */
+      img.vk.create_flags = 0;
+      img.plane_count = 2;
+      info.flags = 0;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      hk_sync_atts_from_info(&info, 1, &w, &e, &exact);
+      T("excl info: multi-planar color rejected", w.count == 1 && e.count == 0);
+
+      /* Sparse vs contiguous multiview viewMask. */
+      img.plane_count = 1;
+      info.viewMask = 0x2;
+      hk_sync_atts_from_info(&info, 2, &w, &e, &exact);
+      T("excl info: sparse viewMask omits excl", w.count == 1 && e.count == 0);
+
+      info.viewMask = 0x3;
+      hk_sync_atts_from_info(&info, 2, &w, &e, &exact);
+      T("excl info: contiguous viewMask keeps excl",
+        w.count == 1 && e.count == 1);
+   }
 }
 
 /* A layout transition the driver performs as work (the metadata clear of a

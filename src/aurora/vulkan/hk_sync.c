@@ -18,8 +18,11 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
+#include "hk_pass_merge.h"
 #include "hk_query_oq.h"
 #include "hk_queue.h"
+#include "vk_format.h"
 
 #include "agx_chip.h"
 #include "agx_vdm_barrier_core.h"
@@ -1368,6 +1371,138 @@ void
 hk_sync_set_ta_img_excl_atts_for_test(int val)
 {
    p_atomic_set(&hk_ta_img_excl_atts_state, val);
+}
+
+/* Whether no descriptor can name this subresource of img while the pass
+ * renders (struct hk_sync_att_list). Layout alone proves that for an image
+ * only it can alias. Multi-planar color images are rejected because
+ * HK_SYNC_ATT_COLOR does not distinguish plane aspects, and effective
+ * LOAD_OP_NONE + STORE_OP_NONE attachments may stay in a shader-read layout
+ * when no draw accesses them. A compatible VK_IMAGE_CREATE_ALIAS_BIT alias
+ * reads the same data, but while the pass effectively writes the attachment
+ * (a store or a clear) Vulkan allows no other access to that memory during
+ * the render. Callers must mask loadOp/storeOp ignored by
+ * VK_RENDERING_RESUMING_BIT / VK_RENDERING_SUSPENDING_BIT to NONE. */
+static bool
+hk_sync_att_excludes_descriptors(const struct hk_image *img,
+                                 VkImageLayout layout, uint8_t aspect,
+                                 VkAttachmentLoadOp load_op,
+                                 VkAttachmentStoreOp store_op)
+{
+   if (!img || img->swapchain_memory || img->ax03 ||
+       img->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       img->vk.image_type == VK_IMAGE_TYPE_3D ||
+       img->vk.external_handle_types != 0 ||
+       (aspect == HK_SYNC_ATT_COLOR && img->plane_count > 1) ||
+       (img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+   if (load_op == VK_ATTACHMENT_LOAD_OP_NONE &&
+       store_op == VK_ATTACHMENT_STORE_OP_NONE)
+      return false;
+   if ((img->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       store_op != VK_ATTACHMENT_STORE_OP_STORE &&
+       load_op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+      return false;
+   switch (aspect) {
+   case HK_SYNC_ATT_COLOR:
+      return hk_pass_merge_layout_excludes_descriptors(layout);
+   case HK_SYNC_ATT_DEPTH:
+      return hk_pass_merge_depth_excludes_descriptors(layout);
+   case HK_SYNC_ATT_STENCIL:
+      return hk_pass_merge_stencil_excludes_descriptors(layout);
+   default:
+      return false;
+   }
+}
+
+static void
+hk_sync_att_note(struct hk_sync_att_list *written,
+                 struct hk_sync_att_list *excl, bool *exact,
+                 const struct hk_image_view *view, uint32_t layers,
+                 uint8_t aspect, bool attachment, VkImageLayout layout,
+                 VkAttachmentLoadOp load_op, VkAttachmentStoreOp store_op)
+{
+   const struct hk_image *img = container_of(view->vk.image, struct hk_image, vk);
+   const uint32_t level = view->vk.base_mip_level;
+   const uint32_t layer0 = view->vk.base_array_layer;
+   const uint32_t layer1 = layer0 + MAX2(layers, 1u);
+   /* A depth/stencil image whose aspects share a plane is written whole. */
+   uint8_t written_aspects = aspect;
+   if (aspect != HK_SYNC_ATT_COLOR && !hk_split_depth_stencil(img->vk.format)) {
+      const VkImageAspectFlags aspects = vk_format_aspects(img->vk.format);
+      written_aspects =
+         ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? HK_SYNC_ATT_DEPTH : 0) |
+         ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? HK_SYNC_ATT_STENCIL : 0);
+   }
+   if (!hk_sync_att_list_add(written, img, level, layer0, layer1,
+                             written_aspects))
+      *exact = false;
+   if (attachment &&
+       hk_sync_att_excludes_descriptors(img, layout, aspect, load_op, store_op))
+      hk_sync_att_list_add(excl, img, level, layer0, layer1, aspect);
+}
+
+/* The subresources a pass instance described by info can write (attachments
+ * and resolve targets over its layers) and those it binds in
+ * attachment-only layouts. */
+void
+hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
+                       struct hk_sync_att_list *written,
+                       struct hk_sync_att_list *excl, bool *exact)
+{
+   written->count = 0;
+   excl->count = 0;
+   *exact = true;
+   /* A sparse multiview viewMask leaves unset lower layers unrendered; keep
+    * written conservative across [layer0, layer0 + layers) and omit excl so
+    * unrendered layers are not treated as descriptor-excluded. */
+   const bool allow_excl =
+      !info->viewMask || (layers > 0 && layers <= 32 &&
+                          info->viewMask == BITFIELD64_MASK(layers));
+   /* Vulkan ignores loadOp on resuming passes and storeOp on suspending
+    * passes; mask them to NONE so ignored ops cannot satisfy the NONE/NONE
+    * or VK_IMAGE_CREATE_ALIAS_BIT exclusion checks. */
+   const bool resuming = info->flags & VK_RENDERING_RESUMING_BIT;
+   const bool suspending = info->flags & VK_RENDERING_SUSPENDING_BIT;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+      if (!view)
+         continue;
+      const VkAttachmentLoadOp eff_load =
+         resuming ? VK_ATTACHMENT_LOAD_OP_NONE : att->loadOp;
+      const VkAttachmentStoreOp eff_store =
+         suspending ? VK_ATTACHMENT_STORE_OP_NONE : att->storeOp;
+      hk_sync_att_note(written, excl, exact, view, layers, HK_SYNC_ATT_COLOR,
+                       allow_excl, att->imageLayout, eff_load, eff_store);
+      VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
+      if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
+         hk_sync_att_note(written, excl, exact, res, layers, HK_SYNC_ATT_COLOR,
+                          false, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0);
+   }
+   const VkRenderingAttachmentInfo *zs[2] = {info->pDepthAttachment,
+                                             info->pStencilAttachment};
+   const uint8_t zs_aspect[2] = {HK_SYNC_ATT_DEPTH, HK_SYNC_ATT_STENCIL};
+   for (unsigned a = 0; a < 2; ++a) {
+      const VkRenderingAttachmentInfo *att = zs[a];
+      if (!att)
+         continue;
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+      if (view) {
+         const VkAttachmentLoadOp eff_load =
+            resuming ? VK_ATTACHMENT_LOAD_OP_NONE : att->loadOp;
+         const VkAttachmentStoreOp eff_store =
+            suspending ? VK_ATTACHMENT_STORE_OP_NONE : att->storeOp;
+         hk_sync_att_note(written, excl, exact, view, layers, zs_aspect[a],
+                          allow_excl, att->imageLayout, eff_load, eff_store);
+      }
+      VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
+      if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
+         hk_sync_att_note(written, excl, exact, res, layers, zs_aspect[a],
+                          false, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0);
+   }
 }
 
 /* Whether a render wrote nothing but attachments all lying in excl: the

@@ -450,8 +450,14 @@ struct hk_sync_xfer_dst {
  * memory, compute and write-after-read dependencies.
  *
  * Images are compared by identity, never dereferenced, as tile-hazard
- * footprints are. Images created with VK_IMAGE_CREATE_ALIAS_BIT, sparse,
- * external, swapchain, linear and 3D images never enter excl_atts.
+ * footprints are. Sparse, external, swapchain, AX03, non-OPTIMAL (linear or
+ * modifier), multi-planar color and 3D images, as well as resolve targets, never
+ * enter excl_atts. Images created with VK_IMAGE_CREATE_ALIAS_BIT enter only
+ * when the pass effectively clears or stores the attachment (after masking
+ * loadOp under VK_RENDERING_RESUMING_BIT and storeOp under
+ * VK_RENDERING_SUSPENDING_BIT). Attachments whose effective loadOp and
+ * storeOp are both NONE and sparse multiview passes also never enter
+ * excl_atts.
  */
 #define HK_SYNC_MAX_ATT_REFS 12
 
@@ -1370,6 +1376,9 @@ void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
  * by excl_atts. Off, it is hk_sync_vertex_images(). */
 bool hk_ta_img_excl_atts_enabled(void);
 void hk_sync_set_ta_img_excl_atts_for_test(int val);
+void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
+                            struct hk_sync_att_list *written,
+                            struct hk_sync_att_list *excl, bool *exact);
 bool hk_ta_img_sync_tight_enabled(void);
 void hk_sync_set_ta_img_sync_tight_for_test(int val);
 /* The render stream draws with a pre-rasterization stage that may read or

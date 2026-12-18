@@ -441,7 +441,7 @@ if with_tests
         dependencies : [
           idep_nir_headers, idep_mesautil, idep_libagx,
           idep_libagx_shaders_h, idep_agx_pack,
-          idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+          idep_vulkan_runtime_headers, idep_vulkan_util,
         ],
         link_args : [ld_args_gc_sections],
         gnu_symbol_visibility : 'hidden',
