@@ -4737,7 +4737,7 @@ agx_ra(agx_context *ctx)
             continue;
          if (!ctx->collect_split_hints.data)
             util_dynarray_init(&ctx->collect_split_hints, ctx);
-         const unsigned n = agx_is_null(I->src[7]) ? 2 : 3;
+         const unsigned n = I->src[7].type == AGX_INDEX_NORMAL ? 3 : 2;
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
          agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, n);
          hint->dest[0] = agx_vec_temp(ctx, AGX_SIZE_32, n);

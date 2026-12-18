@@ -1630,23 +1630,47 @@ test_gen9_interchange_descriptors(void)
       CHECK(decoded_pbe.acceleration_buffer == meta_va);
       CHECK(decoded_pbe.stride_B == tiles_x * 16);
 
-      /* Gen10, uncompressed, layered, or mipmapped Interchange PBEs must fail. */
-      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10,
-                                         &packed_pbe, &pbe));
+      /* Gen10 Interchange PBE packs and unpacks identically. */
+      CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10,
+                                        &packed_pbe, &pbe));
+      struct agx_pbe_agx3_2d_fields decoded_pbe10;
+      CHECK(agx_pbe_agx3_2d_unpack(AGX_PBE_AGX3_GENERATION_10,
+                                   packed_pbe.opaque, sizeof(packed_pbe.opaque),
+                                   &decoded_pbe10));
+      CHECK(decoded_pbe10.layout == AGX_LAYOUT_INTERCHANGE);
+      CHECK(decoded_pbe10.channels == cases[i].channels);
+      CHECK(decoded_pbe10.type == AGX_TEXTURE_TYPE_UNORM);
+      CHECK(decoded_pbe10.swizzle_r == cases[i].swizzle_r &&
+            decoded_pbe10.swizzle_g == cases[i].swizzle_g &&
+            decoded_pbe10.swizzle_b == cases[i].swizzle_b &&
+            decoded_pbe10.swizzle_a == cases[i].swizzle_a);
+      CHECK(decoded_pbe10.compressed);
+      CHECK(decoded_pbe10.buffer == base_va);
+      CHECK(decoded_pbe10.acceleration_buffer == meta_va);
+      CHECK(decoded_pbe10.stride_B == tiles_x * 16);
+
+      /* Uncompressed, layered, or mipmapped Interchange PBEs must fail on both
+       * Gen9 and Gen10. */
       struct AGX_PBE bad_pbe = pbe;
       bad_pbe.compressed = false;
       bad_pbe.extended = false;
       bad_pbe.acceleration_buffer = 0;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9,
                                          &packed_pbe, &bad_pbe));
+      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10,
+                                         &packed_pbe, &bad_pbe));
       bad_pbe = pbe;
       bad_pbe.levels = 2;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9,
+                                         &packed_pbe, &bad_pbe));
+      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10,
                                          &packed_pbe, &bad_pbe));
       bad_pbe = pbe;
       bad_pbe.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       bad_pbe.layers = 2;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9,
+                                         &packed_pbe, &bad_pbe));
+      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10,
                                          &packed_pbe, &bad_pbe));
 
       struct AGX_TEXTURE tex = {AGX_TEXTURE_header};
@@ -1685,9 +1709,55 @@ test_gen9_interchange_descriptors(void)
       CHECK(decoded_tex.acceleration_buffer == meta_va);
       CHECK(decoded_tex.stride == ((tiles_x - 1) << 4));
 
-      /* Gen10 rejects Interchange textures as well. */
+      /* Gen10 Interchange textures pack and unpack with matching fields. */
+      CHECK(agx_gallium_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10,
+                                            &packed_tex, &tex));
+      struct AGX_TEXTURE_GEN10 decoded_tex10 = {0};
+      CHECK(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)packed_tex.opaque,
+                                     &decoded_tex10));
+      CHECK(decoded_tex10.layout == AGX_LAYOUT_INTERCHANGE);
+      CHECK(decoded_tex10.channels == cases[i].channels);
+      CHECK(decoded_tex10.type == AGX_TEXTURE_TYPE_UNORM);
+      CHECK(decoded_tex10.swizzle_r == cases[i].swizzle_r &&
+            decoded_tex10.swizzle_g == cases[i].swizzle_g &&
+            decoded_tex10.swizzle_b == cases[i].swizzle_b &&
+            decoded_tex10.swizzle_a == cases[i].swizzle_a);
+      CHECK(decoded_tex10.compressed && decoded_tex10.extended);
+      CHECK(decoded_tex10.address == base_va);
+      CHECK(decoded_tex10.acceleration_buffer == meta_va);
+      CHECK(decoded_tex10.stride == ((tiles_x - 1) << 4));
+      CHECK(!decoded_tex10.page_aligned_layers);
+
+      /* One-layer 2D-array background texture descriptor. */
+      struct AGX_TEXTURE bg_tex = tex;
+      bg_tex.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      bg_tex.depth = 1;
+      CHECK(agx_gallium_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10,
+                                            &packed_tex, &bg_tex));
+      struct AGX_TEXTURE_GEN10 decoded_bg10 = {0};
+      CHECK(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)packed_tex.opaque,
+                                     &decoded_bg10));
+      CHECK(decoded_bg10.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY);
+      CHECK(decoded_bg10.layout == AGX_LAYOUT_INTERCHANGE);
+      CHECK(decoded_bg10.compressed && decoded_bg10.extended);
+      CHECK(decoded_bg10.stride == ((tiles_x - 1) << 4));
+      CHECK(!decoded_bg10.page_aligned_layers);
+
+      /* Gen10 rejects uncompressed, multi-layer, and mipmapped Interchange. */
+      struct AGX_TEXTURE bad_tex = tex;
+      bad_tex.compressed = false;
+      bad_tex.extended = false;
+      bad_tex.acceleration_buffer = 0;
       CHECK(!agx_gallium_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10,
-                                             &packed_tex, &tex));
+                                             &packed_tex, &bad_tex));
+      bad_tex = tex;
+      bad_tex.depth = 2;
+      CHECK(!agx_gallium_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10,
+                                             &packed_tex, &bad_tex));
+      bad_tex = tex;
+      bad_tex.last_level = 1;
+      CHECK(!agx_gallium_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10,
+                                             &packed_tex, &bad_tex));
    }
 }
 

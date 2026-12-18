@@ -443,7 +443,7 @@ bool hk_can_compress_format(const struct agx_device *dev, VkFormat format);
 /* DRM_FORMAT_MOD_APPLE_INTERCHANGE: single-level, single-layer,
  * single-sample 2D colour images of the 32-bit 8-bit and 10-bit RGB/RGBA
  * formats the display coprocessor scans out, gated by
- * AGX_CAP_GEN9_INTERCHANGE. pNext may be NULL (format queries). */
+ * agx_chip_gen9_interchange(). pNext may be NULL (format queries). */
 bool hk_interchange_format(const struct agx_device *dev, VkFormat format);
 
 /* Bytes of the memory binding a plane covers: its layout, or for an AX03

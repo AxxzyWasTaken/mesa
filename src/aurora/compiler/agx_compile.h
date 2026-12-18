@@ -401,6 +401,7 @@ struct agx_shader_info {
    bool sampled_cap_dense;
    bool has_dense_sample_block;
    bool has_pure_load_block;
+   bool fs_spill_ra_hoist_rescued;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -598,6 +599,25 @@ agx_device_key_set_target(struct agx_device_key *dev, enum agx_chip chip)
    dev->emit_agx3d = encoding == AGX_ISA_ENCODING_AGX3D;
    dev->chip = dev->emit_agx3d ? AGX_CHIP_G17G : chip;
    dev->encoding = dev->emit_agx3d ? AGX_ISA_ENCODING_AGX3C : encoding;
+}
+
+/*
+ * AGX3B (G15, G16, G17P) and AGX3C (G17G, G17S, G17C, G17D) narrow f32 to f16
+ * toward zero in one instruction: the f32add of exact -0.0 into a 16-bit
+ * destination, with field 15 set. Measured with this encoder on AGX3B
+ * hardware (G15S and G16G): field 15 = 1 rounds toward zero, field 15 = 0
+ * rounds to nearest even, and toggling field 15 alone flips the stored
+ * RGBA16Float values of suite3d formats_rgba16float_float_*_rtz between the
+ * two. AGX3C takes the same field in its 12-byte f32add form, the only form
+ * that leaves it free there as on AGX3B (10 bytes). G18G
+ * (emit_agx3d) is not measured, so it keeps the software lowering.
+ */
+static inline bool
+agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
+{
+   return (dev->encoding == AGX_ISA_ENCODING_AGX3B ||
+           dev->encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !dev->emit_agx3d;
 }
 
 /*

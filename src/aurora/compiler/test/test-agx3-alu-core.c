@@ -7335,6 +7335,26 @@ int main(void){
             fprintf(stderr,"FAIL m5 ldimm slots 7..8 wait encoding\n");
             fail++;
          } else pass++;
+
+         /* AGX3C 8-slot waits (7..8 bits set) must not overflow ov[] in
+          * agx3_alu_bit_imm() (used by high-register wait carriers >= 192) or
+          * agx3_alu_integer_reg_shift_cache(). */
+         for (unsigned wm = 0xbf; wm <= 0xff; wm += 0x40) {
+            if (!agx3_alu_bit_imm(AGX_ISA_ENCODING_AGX3C, AGX3_ALU_BOR, true,
+                                  220, 220, 0, AGX3_ALU_HINT_NONE, wm, b, &lb)) {
+               fprintf(stderr, "FAIL m5 bit_imm 8-slot wait wm=0x%x\n", wm);
+               fail++;
+            } else pass++;
+         }
+         const uint16_t isrc[2] = {4, 6};
+         const enum agx3_alu_hint ihints[2] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+         if (!agx3_alu_integer_reg_shift_cache(AGX_ISA_ENCODING_AGX3C, AGX3_ALU_IADD,
+                                               2, isrc, ihints, 0, false, 0xff, b, &lb) ||
+             !agx3_alu_integer_reg_shift_cache(AGX_ISA_ENCODING_AGX3C, AGX3_ALU_ISUB,
+                                               2, isrc, ihints, 0, false, 0xff, b, &lb)) {
+            fprintf(stderr, "FAIL m5 integer_reg_shift_cache 8-slot wait\n");
+            fail++;
+         } else pass++;
       }
    }
    if(fail){ fprintf(stderr,"agx3_alu_core: %u failed (%u passed, %u unsupported)\n",fail,pass,unsupported); return 1; }

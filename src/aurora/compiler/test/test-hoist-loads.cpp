@@ -2374,6 +2374,276 @@ TEST_F(HoistLoads, Agx3BVertexAndFragmentHoistCapRecoverOccupancy)
    }
 }
 
+TEST_F(HoistLoads, Agx3CFsSpillRaHoistBetterGuards)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 247;
+   base.device_loads = 24;
+   base.shared_loads = 4;
+   base.stats.texture_operations = 12;
+   base.stats.spills = 6;
+   base.stats.fills = 6;
+   base.stats.scratch = 24;
+   base.stats.carriers = 4;
+   base.stats.cf_drains = 2;
+   base.stats.loop_cf_drains = 1;
+   base.stats.instrs = 1600;
+   base.stats.native = 1600;
+   base.stats.staging_copies = 64;
+
+   /* Clean spill elimination at equal occupancy and metrics passes. */
+   agx_shader_info rescued = base;
+   rescued.stats.spills = 0;
+   rescued.stats.fills = 0;
+   rescued.stats.scratch = 0;
+   EXPECT_TRUE(agx3c_fs_spill_ra_hoist_better(&base, &rescued, 8));
+
+   /* Strict partial spill reduction within 1/32 AIR/native and 1/8 staging
+    * slack also passes. */
+   agx_shader_info partial = base;
+   partial.stats.spills = 5;
+   partial.stats.fills = 5;
+   partial.stats.instrs = base.stats.instrs + base.stats.instrs / 32;
+   partial.stats.native = base.stats.native + base.stats.native / 32;
+   partial.stats.staging_copies =
+      base.stats.staging_copies + base.stats.staging_copies / 8;
+   EXPECT_TRUE(agx3c_fs_spill_ra_hoist_better(&base, &partial, 4));
+
+   /* Reject if hoisting disappeared (trial_max_dist == 0). */
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &rescued, 0));
+
+   /* Reject non-spilling baseline or no spill-op reduction. */
+   agx_shader_info no_spill_base = rescued;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&no_spill_base, &rescued, 8));
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &base, 8));
+
+   /* Reject fills increase even if total spills+fills decreased. */
+   agx_shader_info more_fills = base;
+   more_fills.stats.spills = 4;
+   more_fills.stats.fills = 7;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &more_fills, 8));
+
+   /* Reject scratch increase. */
+   agx_shader_info more_scratch = partial;
+   more_scratch.stats.scratch = base.stats.scratch + 4;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &more_scratch, 8));
+
+   /* Reject occupancy drop. */
+   agx_shader_info lower_occ = rescued;
+   lower_occ.nr_gprs = 247;
+   agx_shader_info base_higher_occ = base;
+   base_higher_occ.nr_gprs = 200;
+   EXPECT_FALSE(
+      agx3c_fs_spill_ra_hoist_better(&base_higher_occ, &lower_occ, 8));
+
+   /* Reject memory load, texture, carrier, or CF drain regressions. */
+   agx_shader_info bad = rescued;
+   bad.device_loads = base.device_loads + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = rescued;
+   bad.shared_loads = base.shared_loads + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = rescued;
+   bad.stats.texture_operations = base.stats.texture_operations + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = rescued;
+   bad.stats.carriers = base.stats.carriers + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = rescued;
+   bad.stats.cf_drains = base.stats.cf_drains + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = rescued;
+   bad.stats.loop_cf_drains = base.stats.loop_cf_drains + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   /* Reject instruction, native, and staging slack overruns. */
+   bad = partial;
+   bad.stats.instrs += 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = partial;
+   bad.stats.native += 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+
+   bad = partial;
+   bad.stats.staging_copies += 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 8));
+}
+
+TEST_F(HoistLoads, Agx3CPerBlockRaCapPreservesNonPeakHoistingAboveCap)
+{
+   /* On AGX3C (M5) fragment shaders under m5_hoist_ra_cap == 10:
+    * - Block 0 (peak block, original demand 12 > cap 10) gets block_eff_cap = 12
+    *   so hoisting stops below the peak instead of raising peak demand.
+    * - Block 1 (non-peak block, <= 6 halves) retains full hoisting to pos 0. */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->m5_hoist_ra_cap = 10;
+
+   agx_block *peak_blk = agx_start_block(b->shader);
+   agx_block *nonpeak_blk = agx_test_block(b->shader);
+   agx_block_add_successor(peak_blk, nonpeak_blk);
+
+   agx_index x0 = agx_mov_imm(b, 32, 1);
+   agx_index x1 = agx_mov_imm(b, 32, 2);
+   agx_index x2 = agx_mov_imm(b, 32, 3);
+   agx_index x3 = agx_mov_imm(b, 32, 4);
+   agx_index x4 = agx_mov_imm(b, 32, 5);
+   agx_index s0 = agx_fadd(b, x0, x1);
+   agx_index s1 = agx_fadd(b, x2, x3);
+   agx_index s2 = agx_fadd(b, s0, s1);
+   agx_index s3 = agx_fadd(b, s2, x4);
+   agx_index v0 = load(b, agx_immediate(0), false);
+   agx_unit_test(b, s3);
+   agx_unit_test(b, v0);
+
+   agx_builder nb = agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+   agx_index y0 = agx_mov_imm(&nb, 32, 10);
+   agx_index y1 = agx_mov_imm(&nb, 32, 20);
+   agx_index t0 = agx_fadd(&nb, y0, y1);
+   agx_index t1 = agx_fadd(&nb, t0, y0);
+   agx_index t2 = agx_fadd(&nb, t1, y1);
+   agx_index v1 = load(&nb, agx_immediate(4), false);
+   agx_unit_test(&nb, t2);
+   agx_unit_test(&nb, v1);
+
+   EXPECT_TRUE(agx_hoist_loads(b->shader));
+   EXPECT_GT(b->shader->m5_hoist_max_dist, 0u);
+
+   unsigned peak_pos = ~0u, idx = 0;
+   agx_foreach_instr_in_block(peak_blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         peak_pos = idx;
+      idx++;
+   }
+   unsigned nonpeak_pos = ~0u;
+   idx = 0;
+   agx_foreach_instr_in_block(nonpeak_blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         nonpeak_pos = idx;
+      idx++;
+   }
+
+   EXPECT_GT(peak_pos, 0u);
+   EXPECT_EQ(nonpeak_pos, 0u);
+   agx_validate(b->shader, "agx3c per-block hoist ra cap above cap");
+
+   /* Control without m5_hoist_ra_cap hoists the peak-block load all the way
+    * to pos 0, confirming the cap is what holds it back. */
+   agx_builder *cb = agx_test_builder(mem_ctx);
+   cb->shader->key = &key;
+   cb->shader->stage = MESA_SHADER_FRAGMENT;
+   cb->shader->m5_hoist_ra_cap = 0;
+
+   agx_block *ctrl_blk = agx_start_block(cb->shader);
+   agx_index cx0 = agx_mov_imm(cb, 32, 1);
+   agx_index cx1 = agx_mov_imm(cb, 32, 2);
+   agx_index cx2 = agx_mov_imm(cb, 32, 3);
+   agx_index cx3 = agx_mov_imm(cb, 32, 4);
+   agx_index cx4 = agx_mov_imm(cb, 32, 5);
+   agx_index cs0 = agx_fadd(cb, cx0, cx1);
+   agx_index cs1 = agx_fadd(cb, cx2, cx3);
+   agx_index cs2 = agx_fadd(cb, cs0, cs1);
+   agx_index cs3 = agx_fadd(cb, cs2, cx4);
+   agx_index cv0 = load(cb, agx_immediate(0), false);
+   agx_unit_test(cb, cs3);
+   agx_unit_test(cb, cv0);
+
+   EXPECT_TRUE(agx_hoist_loads(cb->shader));
+   unsigned ctrl_pos = ~0u;
+   idx = 0;
+   agx_foreach_instr_in_block(ctrl_blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         ctrl_pos = idx;
+      idx++;
+   }
+   EXPECT_EQ(ctrl_pos, 0u);
+   agx_validate(cb->shader, "agx3c uncapped hoist control");
+}
+
+TEST_F(HoistLoads, Agx3CFragSinkRescuedTieBetter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 247;
+   base.device_loads = 24;
+   base.shared_loads = 2;
+   base.stats.texture_operations = 24;
+   base.stats.carriers = 4;
+   base.stats.cf_drains = 1;
+   base.stats.loop_cf_drains = 0;
+   base.stats.instrs = 2150;
+   base.stats.native = 2250;
+
+   /* Fewer carriers wins (even within 1/32 instr/native slack). */
+   agx_shader_info fewer_carriers = base;
+   fewer_carriers.stats.carriers = 1;
+   fewer_carriers.stats.cf_drains = 0;
+   fewer_carriers.stats.instrs = base.stats.instrs + base.stats.instrs / 32;
+   fewer_carriers.stats.native = base.stats.native + base.stats.native / 32;
+   EXPECT_TRUE(agx3c_frag_sink_rescued_tie_better(&base, &fewer_carriers));
+
+   /* Equal carriers, fewer cf_drains wins. */
+   agx_shader_info fewer_cf = base;
+   fewer_cf.stats.cf_drains = 0;
+   EXPECT_TRUE(agx3c_frag_sink_rescued_tie_better(&base, &fewer_cf));
+
+   /* Equal carriers and cf_drains: fewer instrs with native <= wins. */
+   agx_shader_info fewer_instrs = base;
+   fewer_instrs.stats.instrs = base.stats.instrs - 1;
+   EXPECT_TRUE(agx3c_frag_sink_rescued_tie_better(&base, &fewer_instrs));
+
+   agx_shader_info higher_native = fewer_instrs;
+   higher_native.stats.native = base.stats.native + 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &higher_native));
+
+   /* Identical metrics tie -> reject. */
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &base));
+
+   /* Reject regressions in loop_cf_drains, loads, tex ops, or slack. */
+   agx_shader_info bad = fewer_carriers;
+   bad.stats.loop_cf_drains = 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   bad = fewer_carriers;
+   bad.device_loads = base.device_loads + 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   bad = fewer_carriers;
+   bad.shared_loads = base.shared_loads + 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   bad = fewer_carriers;
+   bad.stats.texture_operations = base.stats.texture_operations + 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   bad = fewer_carriers;
+   bad.stats.instrs += 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   bad = fewer_carriers;
+   bad.stats.native += 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   /* Reject unequal spills or scratch. */
+   bad = fewer_carriers;
+   bad.stats.spills = 1;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+
+   bad = fewer_carriers;
+   bad.scratch_size = 4;
+   EXPECT_FALSE(agx3c_frag_sink_rescued_tie_better(&base, &bad));
+}
+
 TEST_F(HoistLoads, AgxFsOccTrialBetterGuards)
 {
    agx_shader_info base = {};

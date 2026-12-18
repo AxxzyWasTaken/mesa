@@ -60,6 +60,7 @@
 #include "hk_instance.h"
 #include "hk_image.h"
 #include "hk_agx3_vdm_decode.h"
+#include "hk_agx_import.h"
 #include "libagx.h"
 #include "libagx_dgc.h"
 #include "nir.h"
@@ -14146,7 +14147,7 @@ hk_shader_alias_bo_code(struct hk_shader *s)
 /* Report a failed executable-preamble upload, so the caller's error path
  * destroys the half-built shader instead of keeping one with preamble_addr
  * 0. */
-static VkResult
+VkResult
 hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
    /* API vertex and evaluation shaders have a compute variant. A geometry
@@ -14208,7 +14209,7 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 DERIVE_HASH_TABLE(hk_fast_link_key_vs);
 DERIVE_HASH_TABLE(hk_fast_link_key_fs);
 
-static VkResult
+VkResult
 hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage)
 {
    simple_mtx_init(&shader->linked.lock, mtx_plain);
@@ -14986,7 +14987,7 @@ hk_native_sample_shading_supported(const nir_shader *nir,
           (agx_chip_g17_m5(chip) && samples == 8);
 }
 
-static void
+void
 hk_g17p_vertex_compile_info_init(const struct hk_shader *shader,
                                  bool constant_program_allowed,
                                  struct hk_agx3_g17p_vertex_compile_info *info)
@@ -17935,8 +17936,6 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    return result;
 }
 
-static const struct vk_shader_ops hk_shader_ops;
-
 struct hk_shader *
 hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
                              struct agx_shader_part *part)
@@ -18067,6 +18066,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
       if (!s->code_is_bo_mapped)
          free((void *)s->code_ptr);
       free((void *)s->data_ptr);
+      free(s->agx_import);
       agx_bo_unreference(&dev->dev, s->bo);
    }
 
@@ -24709,8 +24709,9 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
 {
    struct hk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
-   /* A short read leaves info as it was: use none of it. */
-   if (blob->overrun)
+   /* A short read leaves info as it was: use none of it. An import
+    * serializes as its record, never in this form. */
+   if (blob->overrun || info.agx_import)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
    uint8_t mesh_primitive_comps[64] = {0}, mesh_vertex_comps[64] = {0};
@@ -26521,6 +26522,12 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    const void *binary = blob->current;
    const size_t binary_size = bytes;
 
+   if (hk_agx_import_is_record(binary, binary_size)) {
+      blob->current = blob->end;
+      return hk_agx_import_deserialize(vk_dev, binary, binary_size,
+                                       binary_version, pAllocator, shader_out);
+   }
+
    /* This callback is used by both standalone shader-binary import and the
     * pipeline cache.  Only the former has a vk_shader_bin_header immediately
     * before blob->current.  Compare the exact driver payload for cache hits;
@@ -26688,6 +26695,13 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
 {
    struct hk_api_shader *obj =
       container_of(vk_shader, struct hk_api_shader, vk);
+
+   /* An import serializes as its record, which imports it again. */
+   const struct hk_agx_import_data *import = obj->variants[0].agx_import;
+   if (import) {
+      blob_write_bytes(blob, import->record, import->size);
+      return !blob->out_of_memory;
+   }
 
    const struct hk_fs_sample_source *src = obj->sample_source;
    bool mono = false;
@@ -27104,7 +27118,7 @@ hk_shader_get_executable_internal_representations(
    return incomplete_text ? VK_INCOMPLETE : vk_outarray_status(&out);
 }
 
-static const struct vk_shader_ops hk_shader_ops = {
+const struct vk_shader_ops hk_shader_ops = {
    .destroy = hk_api_shader_destroy,
    .serialize = hk_api_shader_serialize,
    .get_executable_properties = hk_shader_get_executable_properties,

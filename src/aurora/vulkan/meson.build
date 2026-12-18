@@ -66,6 +66,9 @@ hk_files = files(
   'hk_agx3_ioto_program_core.h',
   'hk_agx3_vdm_decode.c',
   'hk_agx3_vdm_decode.h',
+  'hk_agx_import.c',
+  'hk_agx_import.h',
+  'hk_agx_import_decode.c',
   'hk_ppp_state.h',
   'hk_ax03.c',
   'hk_image.c',
@@ -207,6 +210,14 @@ if with_tests
         idep_libagx_shaders_h, idep_agx_pack,
         idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       ]),
+    suite : ['asahi'])
+
+  test('hk_agx_import',
+    executable('hk_agx_import_test',
+      files('tests/test-hk-agx-import.c', 'hk_agx_import_decode.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src],
+      dependencies : [idep_mesautil, idep_vulkan_util,
+                      idep_vulkan_runtime_headers]),
     suite : ['asahi'])
 
   test('hk_agx3b_varyings',
@@ -1102,6 +1113,14 @@ libhk = static_library(
 hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
+  # Runs on a device under the no-op DRM shim (src/aurora/meson.build).
+  hk_agx_import_device_test = executable('hk_agx_import_device_test',
+    files('tests/test-hk-agx-import-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections])
+
   test(
     'hk_agx3c_ray_query',
     executable(
@@ -2186,6 +2205,15 @@ if with_tests
   hk_vulkan_imadshl_zero_factor = executable(
     'hk-vulkan-imadshl-zero-factor',
     files('tests/hk_vulkan_imadshl_zero_factor.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_unroll_peel = executable(
+    'hk-vulkan-unroll-peel',
+    files('tests/hk_vulkan_unroll_peel.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

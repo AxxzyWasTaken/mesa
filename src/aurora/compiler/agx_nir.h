@@ -58,6 +58,7 @@ bool agx_nir_lower_divmod64(struct nir_shader *shader, bool native_add64);
 bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_avoid_square_overflow(struct nir_shader *shader);
 bool agx_nir_lower_f2bf_rtne(struct nir_shader *shader);
+bool agx_nir_lower_f2f16_rtz(struct nir_shader *shader);
 bool agx_nir_lower_bf2f(struct nir_shader *shader);
 bool agx_nir_lower_bf_alu(struct nir_shader *shader);
 bool agx_nir_lower_f16dot2_fadd(struct nir_shader *shader);
@@ -92,6 +93,7 @@ bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
 bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_if(struct nir_shader *shader);
+bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
@@ -176,6 +178,10 @@ bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp16_rtz(struct nir_shader *s);
+/* As agx_nir_lower_fp16_rtz(); with native_f2f16_rtz, narrow an exact f32
+ * value with nir_op_f2f16_rtz, which AGX3B and AGX3C encode in one
+ * instruction, instead of stepping back from round-to-nearest-even. */
+bool agx_nir_lower_fp16_rtz_ex(struct nir_shader *s, bool native_f2f16_rtz);
 bool agx_nir_lower_fp16_ftz_early(struct nir_shader *s);
 bool agx_nir_lower_fp16_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp32_rtz(struct nir_shader *s);

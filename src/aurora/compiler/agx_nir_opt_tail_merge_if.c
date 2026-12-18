@@ -35,6 +35,7 @@
 #define TAIL_MERGE_MAX_BOUNDARY_PHIS   32u
 #define TAIL_MERGE_MAX_RETRIES         8u
 #define TAIL_MERGE_MAX_HOIST_PREFIX    8u
+#define TAIL_MERGE_PREAMBLE_SLACK      4u
 
 static bool
 const_values_equal(const nir_def *a, const nir_def *b)
@@ -440,11 +441,16 @@ instrs_structurally_equal(const nir_instr *a, const nir_instr *b,
    }
 }
 
+struct match_options {
+   bool divergent;
+   bool loop_pair;
+};
+
 static bool block_phis_structurally_equal(nir_block *ba, nir_block *bb);
 static bool cf_lists_structurally_equal(struct exec_list *la,
                                         struct exec_list *lb,
                                         unsigned nested_loop_depth,
-                                        bool if_is_divergent);
+                                        struct match_options opts);
 
 static bool
 instr_is_hoistable_speculatable(const nir_instr *instr)
@@ -472,7 +478,8 @@ instr_is_hoistable_speculatable(const nir_instr *instr)
 
 static bool
 block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
-                              unsigned nested_loop_depth, bool if_is_divergent,
+                              unsigned nested_loop_depth,
+                              struct match_options opts,
                               nir_instr **start_a_out, nir_instr **start_b_out)
 {
    if (allow_phi && !block_phis_structurally_equal(ba, bb))
@@ -494,24 +501,28 @@ block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
    for (nir_instr *i = ib; i; i = next_non_const_instr(i))
       nb++;
 
-   if (na > nb) {
-      unsigned diff = na - nb;
-      if (diff > TAIL_MERGE_MAX_HOIST_PREFIX)
+   if (na != nb) {
+      nir_instr **prefix = na > nb ? &ia : &ib;
+      unsigned diff = na > nb ? na - nb : nb - na;
+
+      /* Preamble loads read existing uniforms. Charge the usual budget for
+       * real work and allow up to four extra uniform references.
+       */
+      unsigned slack = opts.loop_pair ? TAIL_MERGE_PREAMBLE_SLACK : 0;
+      if (diff > TAIL_MERGE_MAX_HOIST_PREFIX + slack)
          return false;
+      unsigned work = 0;
       for (unsigned k = 0; k < diff; k++) {
-         if (!instr_is_hoistable_speculatable(ia))
+         nir_instr *i = *prefix;
+         if (!instr_is_hoistable_speculatable(i))
             return false;
-         ia = next_non_const_instr(ia);
+         if (i->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(i)->intrinsic != nir_intrinsic_load_preamble)
+            work++;
+         *prefix = next_non_const_instr(i);
       }
-   } else if (nb > na) {
-      unsigned diff = nb - na;
-      if (diff > TAIL_MERGE_MAX_HOIST_PREFIX)
+      if (work > TAIL_MERGE_MAX_HOIST_PREFIX)
          return false;
-      for (unsigned k = 0; k < diff; k++) {
-         if (!instr_is_hoistable_speculatable(ib))
-            return false;
-         ib = next_non_const_instr(ib);
-      }
    }
 
    if (start_a_out)
@@ -521,7 +532,7 @@ block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
 
    while (ia && ib) {
       if (!instrs_structurally_equal(ia, ib, false, nested_loop_depth,
-                                     if_is_divergent))
+                                     opts.divergent))
          return false;
       ia = next_non_const_instr(ia);
       ib = next_non_const_instr(ib);
@@ -532,15 +543,15 @@ block_match_with_hoist_prefix(nir_block *ba, nir_block *bb, bool allow_phi,
 
 static bool
 blocks_structurally_equal(nir_block *ba, nir_block *bb, bool allow_phi,
-                          unsigned nested_loop_depth, bool if_is_divergent)
+                          unsigned nested_loop_depth, struct match_options opts)
 {
    return block_match_with_hoist_prefix(ba, bb, allow_phi, nested_loop_depth,
-                                        if_is_divergent, NULL, NULL);
+                                        opts, NULL, NULL);
 }
 
 static bool
 cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
-                            unsigned nested_loop_depth, bool if_is_divergent)
+                            unsigned nested_loop_depth, struct match_options opts)
 {
    if (na->type != nb->type)
       return false;
@@ -549,7 +560,7 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
    case nir_cf_node_block:
       return blocks_structurally_equal(nir_cf_node_as_block(na),
                                        nir_cf_node_as_block(nb), true,
-                                       nested_loop_depth, if_is_divergent);
+                                       nested_loop_depth, opts);
 
    case nir_cf_node_if: {
       nir_if *ifa = nir_cf_node_as_if(na);
@@ -559,9 +570,9 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
              ifb->condition.ssa->num_components)
          return false;
       return cf_lists_structurally_equal(&ifa->then_list, &ifb->then_list,
-                                         nested_loop_depth, if_is_divergent) &&
+                                         nested_loop_depth, opts) &&
              cf_lists_structurally_equal(&ifa->else_list, &ifb->else_list,
-                                         nested_loop_depth, if_is_divergent);
+                                         nested_loop_depth, opts);
    }
 
    case nir_cf_node_loop: {
@@ -572,11 +583,11 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
              nir_loop_has_continue_construct(lb))
          return false;
       if (!cf_lists_structurally_equal(&la->body, &lb->body,
-                                       nested_loop_depth + 1, if_is_divergent))
+                                       nested_loop_depth + 1, opts))
          return false;
       if (nir_loop_has_continue_construct(la) &&
           !cf_lists_structurally_equal(&la->continue_list, &lb->continue_list,
-                                       nested_loop_depth + 1, if_is_divergent))
+                                       nested_loop_depth + 1, opts))
          return false;
       return true;
    }
@@ -588,14 +599,14 @@ cf_nodes_structurally_equal(nir_cf_node *na, nir_cf_node *nb,
 
 static bool
 cf_lists_structurally_equal(struct exec_list *la, struct exec_list *lb,
-                            unsigned nested_loop_depth, bool if_is_divergent)
+                            unsigned nested_loop_depth, struct match_options opts)
 {
    nir_cf_node *na = cf_list_first(la);
    nir_cf_node *nb = cf_list_first(lb);
 
    while (na && nb) {
       if (!cf_nodes_structurally_equal(na, nb, nested_loop_depth,
-                                       if_is_divergent))
+                                       opts))
          return false;
       na = nir_cf_node_next(na);
       nb = nir_cf_node_next(nb);
@@ -659,7 +670,7 @@ struct tail_match_ctx {
    nir_block *before_if;
    nir_block *split_t_block;
    nir_block *split_e_block;
-   bool if_is_divergent;
+   struct match_options opts;
 
    struct hash_table *t_to_e;
    struct hash_table *e_to_t;
@@ -678,7 +689,8 @@ struct tail_match_ctx {
 
    unsigned matched_instrs;
    unsigned num_boundary_phis;
-   bool has_loop_or_tex;
+   bool has_tex;
+   bool has_loop;
 
    /* If verification fails at an instruction in the split block, remember it
     * so the caller can advance the split point past it and retry. */
@@ -713,7 +725,7 @@ register_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
    if (instr_counts_for_threshold(it))
       ctx->matched_instrs++;
    if (it->type == nir_instr_type_tex)
-      ctx->has_loop_or_tex = true;
+      ctx->has_tex = true;
 }
 
 static void
@@ -756,8 +768,7 @@ register_cf_node(struct tail_match_ctx *ctx, nir_cf_node *nt, nir_cf_node *ne,
 
       nir_instr *start_t = NULL, *start_e = NULL;
       bool ok = block_match_with_hoist_prefix(
-         bt, be, true, nested_loop_depth, ctx->if_is_divergent, &start_t,
-         &start_e);
+         bt, be, true, nested_loop_depth, ctx->opts, &start_t, &start_e);
       assert(ok);
       (void)ok;
 
@@ -802,7 +813,7 @@ register_cf_node(struct tail_match_ctx *ctx, nir_cf_node *nt, nir_cf_node *ne,
    case nir_cf_node_loop: {
       nir_loop *lt = nir_cf_node_as_loop(nt);
       nir_loop *le = nir_cf_node_as_loop(ne);
-      ctx->has_loop_or_tex = true;
+      ctx->has_loop = true;
       register_cf_list(ctx, &lt->body, &le->body, nested_loop_depth + 1);
       if (nir_loop_has_continue_construct(lt))
          register_cf_list(ctx, &lt->continue_list, &le->continue_list,
@@ -1563,7 +1574,8 @@ verify_suffix_and_after_phis(struct tail_match_ctx *ctx,
    util_dynarray_clear(&ctx->hoist_e);
    ctx->matched_instrs = 0;
    ctx->num_boundary_phis = 0;
-   ctx->has_loop_or_tex = false;
+   ctx->has_tex = false;
+   ctx->has_loop = false;
    ctx->fail_split_t = NULL;
    ctx->fail_split_e = NULL;
 
@@ -1605,8 +1617,11 @@ verify_suffix_and_after_phis(struct tail_match_ctx *ctx,
       return false;
 
    /* Quick profitability gate before full operand check. */
+   if (ctx->opts.loop_pair && !ctx->has_loop)
+      return false;
+
    if (ctx->matched_instrs < TAIL_MERGE_MIN_INSTRS &&
-       !(ctx->has_loop_or_tex &&
+       !((ctx->has_loop || ctx->has_tex) &&
          ctx->matched_instrs >= TAIL_MERGE_MIN_LOOP_TEX_INSTRS))
       return false;
 
@@ -2046,7 +2061,8 @@ propagate_non_uniform_across_divergent_if(struct tail_match_ctx *ctx,
 
 static bool
 try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
-                  bool *divergence_valid, nir_block **resume_block_out)
+                  bool *divergence_valid, bool loop_pair,
+                  nir_block **resume_block_out)
 {
    nir_block *then_last = nir_if_last_then_block(nif);
    nir_block *else_last = nir_if_last_else_block(nif);
@@ -2060,7 +2076,10 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       return false;
 
    ensure_divergence(impl, divergence_valid);
-   const bool if_is_divergent = nif->condition.ssa->divergent;
+   const struct match_options opts = {
+      .divergent = nif->condition.ssa->divergent,
+      .loop_pair = loop_pair,
+   };
 
    /* Phase 1: walk backwards from the ends of then_list and else_list to find
     * the maximal structurally matching suffix. */
@@ -2083,7 +2102,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       while (ti && ei &&
              ti->type != nir_instr_type_phi &&
              ei->type != nir_instr_type_phi &&
-             instrs_structurally_equal(ti, ei, false, 0, if_is_divergent)) {
+             instrs_structurally_equal(ti, ei, false, 0, opts.divergent)) {
          split_t_block = tb;
          split_t_instr = ti;
          split_e_block = eb;
@@ -2109,7 +2128,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       if (!block_phis_structurally_equal(tb, eb))
          break;
 
-      if (!cf_nodes_structurally_equal(t_prev, e_prev, 0, if_is_divergent))
+      if (!cf_nodes_structurally_equal(t_prev, e_prev, 0, opts))
          break;
 
       /* In NIR, the node preceding an if or loop is always a block. */
@@ -2143,7 +2162,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       .shader = shader,
       .nif = nif,
       .before_if = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node)),
-      .if_is_divergent = if_is_divergent,
+      .opts = opts,
       .t_to_e = _mesa_pointer_hash_table_create(NULL),
       .e_to_t = _mesa_pointer_hash_table_create(NULL),
       .block_t_to_e = _mesa_pointer_hash_table_create(NULL),
@@ -2354,7 +2373,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    /* When sinking across a divergent if, any descriptor/resource handle that
     * now varies between arms (via a boundary phi, reconstructed bindless
     * handle, or derived suffix def) becomes non-uniform across the subgroup. */
-   if (if_is_divergent)
+   if (opts.divergent)
       propagate_non_uniform_across_divergent_if(&ctx, &then_suffix);
 
    /* Step 5: reinsert then_suffix right after after_if's phis and any
@@ -2420,7 +2439,7 @@ tail_merge_cf_list(nir_shader *shader, nir_function_impl *impl,
                                         divergence_valid);
 
          nir_block *resume_block = NULL;
-         if (try_tail_merge_if(shader, impl, nif, divergence_valid,
+         if (try_tail_merge_if(shader, impl, nif, divergence_valid, false,
                                &resume_block)) {
             progress = true;
             /* Advance past the reinserted suffix (whose nested ifs were
@@ -2456,4 +2475,53 @@ agx_nir_opt_tail_merge_if(nir_shader *shader)
    }
 
    return progress;
+}
+
+/* Only retry the enclosing branch of an isolated loop pair. Merging a tail
+ * when another loop is present can extend live ranges and lower occupancy.
+ * Leave the preamble and any unrelated branches alone.
+ */
+bool
+agx_nir_opt_tail_merge_loop_pair(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_cf_node *parents[2];
+   unsigned count = 0;
+
+   nir_foreach_loop(loop, impl) {
+      if (count == ARRAY_SIZE(parents))
+         return nir_no_progress(impl);
+      parents[count++] = loop->cf_node.parent;
+   }
+
+   if (count != 2)
+      return nir_no_progress(impl);
+
+   /* Each loop may have its own guard. Matching suffixes have equal
+    * nesting depth, so walk both arms up to their common branch together.
+    */
+   nir_cf_node *parent = parents[0], *other = parents[1];
+   while (parent != other) {
+      if (parent->type != nir_cf_node_if || other->type != nir_cf_node_if)
+         return nir_no_progress(impl);
+      parent = parent->parent;
+      other = other->parent;
+   }
+   if (parent->type != nir_cf_node_if)
+      return nir_no_progress(impl);
+
+   bool divergence_valid = false;
+   if (!try_tail_merge_if(shader, impl, nir_cf_node_as_if(parent),
+                          &divergence_valid, true, NULL))
+      return nir_no_progress(impl);
+
+   /* try_tail_merge_if invalidated the entrypoint. Preserve the untouched
+    * preamble and any other functions for the shader-wide pass validator.
+    */
+   nir_foreach_function_impl(other_impl, shader) {
+      if (other_impl != impl)
+         nir_no_progress(other_impl);
+   }
+
+   return true;
 }

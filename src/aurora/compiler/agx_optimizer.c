@@ -220,6 +220,13 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
          continue;
       if (def->saturate)
          continue;
+      /* A toward-zero narrowing packs one plain f32 register source
+       * (agx3_falu_narrow_f32_rtz). Keep a modifier or a widening in its own
+       * move rather than give the narrowing a form it does not have. */
+      if (ins->round_toward_zero &&
+          (def->src[0].abs || def->src[0].neg || src.abs || src.neg ||
+           def->src[0].size != AGX_SIZE_32))
+         continue;
       if (ins->op == AGX_OPCODE_FCMPSEL && s >= 2)
          continue;
 
@@ -1273,6 +1280,11 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (!agx_is_fmov(use))
       return false;
    if (use->src[0].neg || use->src[0].abs)
+      return false;
+
+   /* No producer has a toward-zero narrowing destination: a direct f16
+    * destination of FMUL, FADD or FFMA rounds to nearest even. */
+   if (use->round_toward_zero)
       return false;
 
    /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
@@ -2904,8 +2916,11 @@ agx_optimizer_forward(agx_context *ctx)
          if (I->src[0].neg)
             value = -value;
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         const uint16_t half = I->round_toward_zero
+                                  ? _mesa_float_to_float16_rtz(value)
+                                  : _mesa_float_to_half(value);
          agx_instr *mov = agx_mov_imm_to(&b, I->dest[0],
-            I->dest[0].size == AGX_SIZE_16 ? _mesa_float_to_half(value) : fui(value));
+            I->dest[0].size == AGX_SIZE_16 ? half : fui(value));
          defs[I->dest[0].value] = mov;
          agx_remove_instruction(I);
          continue;
