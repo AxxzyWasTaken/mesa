@@ -2218,7 +2218,7 @@ agx3_alu_bit_imm(enum agx_isa_encoding enc, enum agx3_alu_op op, bool narrow,
       return false;
 
    const struct agx3_alu_form *f = &agx3_alu_forms[op][m5 ? 1 : 0];
-   struct agx3_field_kv base[20], ov[12];
+   struct agx3_field_kv base[20], ov[16];
    unsigned nb = 0, n = 0;
    for (unsigned i = 0; i < f->nbase; ++i) {
       unsigned field = f->base[i].f;
@@ -2599,7 +2599,7 @@ agx3_alu_integer_reg_shift_cache(enum agx_isa_encoding enc,
       if(src[i]>=256 || (src[i]&1) || (unsigned)hints[i]>AGX3_ALU_HINT_CACHE)
          return false;
    const struct agx3_alu_form *f=&agx3_alu_forms[op][gpu1];
-   struct agx3_field_kv base[20],ov[13];unsigned nb=0,n=0;
+   struct agx3_field_kv base[20],ov[18];unsigned nb=0,n=0;
    for(unsigned i=0;i<f->nbase;i++){
       unsigned field=f->base[i].f;bool wait=false;
       for(unsigned j=0;j<f->nwait;j++)wait|=field==f->wait[j];

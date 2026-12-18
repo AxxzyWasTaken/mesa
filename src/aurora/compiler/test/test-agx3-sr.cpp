@@ -365,4 +365,12 @@ TEST(AGX3SrCore, FailsClosed)
    d.wait_mask = 1u << 6; /* wait on slot 7: b refuses, c encodes */
    EXPECT_FALSE(agx3_sr_encode(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
    EXPECT_TRUE(agx3_sr_encode(AGX_ISA_ENCODING_AGX3C, &d, out, &len));
+
+   /* All eight AGX3C wait slots plus the coverage entry marker fit cleanly. */
+   d = ok;
+   d.sr = 39;
+   d.width = AGX3_SR_W16;
+   d.wait_mask = 0xff;
+   d.first = true;
+   EXPECT_TRUE(agx3_sr_encode(AGX_ISA_ENCODING_AGX3C, &d, out, &len));
 }
