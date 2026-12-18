@@ -847,6 +847,12 @@ struct agx_shader_key {
     */
    bool secondary;
 
+   /* Tier 0 fast-compile mode: compile in a single direct pass (skipping
+    * speculative occupancy/unroll/hoist/remat/shifted-index retries, ILP
+    * scheduling, and heavy optional NIR transforms) for minimum first-time
+    * pipeline creation latency while a background worker compiles Tier 1. */
+   bool fast_compile;
+
    /* G17P inline blending compiles a fragment program again with its colour
     * epilog inlined. The draw keeps loading the split main program's uniform
     * window, so promoted constants must sit where that program's rodata has
