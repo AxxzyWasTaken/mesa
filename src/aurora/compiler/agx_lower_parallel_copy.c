@@ -467,28 +467,64 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       }
    }
 
+   unsigned stack_ready[PCOPY_STACK_ENTRIES * 2];
+   uint8_t stack_in_ready[PCOPY_STACK_ENTRIES];
+   unsigned *ready = stack_ready;
+   uint8_t *in_ready = stack_in_ready;
+   void *ready_heap = NULL;
+   if (entry_cap > PCOPY_STACK_ENTRIES) {
+      const size_t ready_bytes = (size_t)entry_cap * 2 * sizeof(unsigned);
+      ready_heap = malloc(ready_bytes + entry_cap);
+      if (ready_heap) {
+         ready = ready_heap;
+         in_ready = (uint8_t *)ready_heap + ready_bytes;
+      }
+   }
+   if (ready_heap || entry_cap <= PCOPY_STACK_ENTRIES)
+      memset(in_ready, 0, entry_cap);
+
    bool progress = true;
    while (progress) {
       progress = false;
 
-      /* Step 1: resolve paths in the transfer graph. This means finding
-       * copies whose destination aren't blocked by something else and then
-       * emitting them, continuing this process until every copy is blocked
-       * and there are only cycles left.
-       *
-       * TODO: We should note that src is also available in dest to unblock
-       * cycles that src is involved in.
+      /* Step 1: resolve paths in the transfer graph in O(N) using a ready
+       * queue seeded once per outer phase and woken directly via
+       * ctx->physreg_dest[r] whenever a register's use count drops to 0.
        */
+      if (ready_heap || entry_cap <= PCOPY_STACK_ENTRIES) {
+         unsigned ready_head = 0, ready_tail = 0;
+         for (unsigned i = 0; i < ctx->entry_count; i++) {
+            struct agx_copy *entry = &ctx->entries[i];
+            if (!entry->done && !entry_blocked(entry, ctx) && !in_ready[i]) {
+               in_ready[i] = 1;
+               ready[ready_tail++] = i;
+            }
+         }
 
-      for (unsigned i = 0; i < ctx->entry_count; i++) {
-         struct agx_copy *entry = &ctx->entries[i];
-         if (!entry->done && !entry_blocked(entry, ctx)) {
+         while (ready_head < ready_tail) {
+            const unsigned i = ready[ready_head++];
+            in_ready[i] = 0;
+            struct agx_copy *entry = &ctx->entries[i];
+            if (entry->done || entry_blocked(entry, ctx))
+               continue;
+
             entry->done = true;
             progress = true;
             do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
             for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
-               if (is_real(entry))
-                  ctx->physreg_use_count[entry->src.value + j]--;
+               if (is_real(entry)) {
+                  const unsigned r = entry->src.value + j;
+                  if (--ctx->physreg_use_count[r] == 0) {
+                     struct agx_copy *u = ctx->physreg_dest[r];
+                     if (u && !u->done && !entry_blocked(u, ctx)) {
+                        const unsigned ui = (unsigned)(u - ctx->entries);
+                        if (!in_ready[ui]) {
+                           in_ready[ui] = 1;
+                           ready[ready_tail++] = ui;
+                        }
+                     }
+                  }
+               }
                ctx->physreg_dest[entry->dest + j] = NULL;
             }
 
@@ -508,9 +544,54 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                      do_copy_cached(b, other, &scratch_valid, &scratch_src);
                      for (unsigned j = 0;
                           j < agx_size_align_16(other->src.size); j++) {
-                        if (is_real(other))
-                           ctx->physreg_use_count[other->src.value + j]--;
+                        if (is_real(other)) {
+                           const unsigned r = other->src.value + j;
+                           if (--ctx->physreg_use_count[r] == 0) {
+                              struct agx_copy *u = ctx->physreg_dest[r];
+                              if (u && !u->done && !entry_blocked(u, ctx)) {
+                                 const unsigned ui = (unsigned)(u - ctx->entries);
+                                 if (!in_ready[ui]) {
+                                    in_ready[ui] = 1;
+                                    ready[ready_tail++] = ui;
+                                 }
+                              }
+                           }
+                        }
                         ctx->physreg_dest[other->dest + j] = NULL;
+                     }
+                  }
+               }
+            }
+         }
+      } else {
+         for (unsigned i = 0; i < ctx->entry_count; i++) {
+            struct agx_copy *entry = &ctx->entries[i];
+            if (!entry->done && !entry_blocked(entry, ctx)) {
+               entry->done = true;
+               progress = true;
+               do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
+               for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
+                  if (is_real(entry))
+                     ctx->physreg_use_count[entry->src.value + j]--;
+                  ctx->physreg_dest[entry->dest + j] = NULL;
+               }
+               if (cls && scratch_valid && same_src_head && i < initial_count) {
+                  int head = same_src_head[i];
+                  if (head >= 0 && same_src_next[head] >= 0) {
+                     for (int k = head; k >= 0 && scratch_valid;
+                          k = same_src_next[k]) {
+                        struct agx_copy *other = &ctx->entries[k];
+                        if (other->done || entry_blocked(other, ctx) ||
+                            !scratch_src_matches(&scratch_src, &other->src))
+                           continue;
+                        other->done = true;
+                        do_copy_cached(b, other, &scratch_valid, &scratch_src);
+                        for (unsigned j = 0;
+                             j < agx_size_align_16(other->src.size); j++) {
+                           if (is_real(other))
+                              ctx->physreg_use_count[other->src.value + j]--;
+                           ctx->physreg_dest[other->dest + j] = NULL;
+                        }
                      }
                   }
                }
@@ -518,8 +599,9 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          }
       }
 
-      if (progress)
+      if (progress && !(ready_heap || entry_cap <= PCOPY_STACK_ENTRIES))
          continue;
+      progress = false;
 
       /* Step 2: Find partially blocked copies and split them. In the
        * mergedregs case, we can 32-bit copies which are only blocked on one
@@ -705,6 +787,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       entry->done = true;
    }
 
+   free(ready_heap);
    free(same_heap);
    free(heap_buf);
 }

@@ -12998,6 +12998,14 @@ agx3_fixup_target(const struct agx3_branch_fixup *f)
                            : f->block->offset;
 }
 
+static int
+agx3_cmp_off_t(const void *a, const void *b)
+{
+   const off_t x = *(const off_t *)a;
+   const off_t y = *(const off_t *)b;
+   return (x > y) - (x < y);
+}
+
 static unsigned
 agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
                           size_t initial_size,
@@ -13005,6 +13013,9 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
                           const struct util_dynarray *compares,
                           const struct util_dynarray *fixups)
 {
+   if (util_dynarray_num_elements(compares, struct agx3_early_compare) == 0)
+      return 0;
+
    const struct agx3_instr_span *sp = spans->data;
    unsigned moved = 0;
 
@@ -13013,10 +13024,59 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
     * outstanding uniform write can be what a crossed wait orders. */
    bool writes_uniforms = false;
    agx_foreach_instr_global(ctx, I) {
-      writes_uniforms |= I->op == AGX_OPCODE_UNIFORM_STORE ||
-                         I->op == AGX_OPCODE_UNIFORM_FADD_AGX3 ||
-                         I->op == AGX_OPCODE_UNIFORM_FMUL_AGX3 ||
-                         I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3;
+      if (I->op == AGX_OPCODE_UNIFORM_STORE ||
+          I->op == AGX_OPCODE_UNIFORM_FADD_AGX3 ||
+          I->op == AGX_OPCODE_UNIFORM_FMUL_AGX3 ||
+          I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3) {
+         writes_uniforms = true;
+         break;
+      }
+   }
+
+   /* Pre-index fixup offsets/targets and blocks when large so each compare
+    * checks conflicts and updates block offsets in O(log N) instead of O(N). */
+   const struct agx3_branch_fixup *fix_data = fixups->data;
+   const unsigned nr_fixups =
+      util_dynarray_num_elements(fixups, struct agx3_branch_fixup);
+   off_t *fix_offsets = NULL;
+   off_t *fix_targets = NULL;
+   if (nr_fixups > 16) {
+      fix_offsets = malloc((size_t)nr_fixups * 2 * sizeof(off_t));
+      if (fix_offsets) {
+         fix_targets = fix_offsets + nr_fixups;
+         for (unsigned i = 0; i < nr_fixups; ++i) {
+            fix_offsets[i] = fix_data[i].offset;
+            fix_targets[i] = agx3_fixup_target(&fix_data[i]);
+         }
+         qsort(fix_offsets, nr_fixups, sizeof(off_t), agx3_cmp_off_t);
+         qsort(fix_targets, nr_fixups, sizeof(off_t), agx3_cmp_off_t);
+      }
+   }
+
+   agx_block **block_arr = NULL;
+   unsigned nr_blocks = 0;
+   if (ctx->num_blocks > 16) {
+      block_arr = malloc(ctx->num_blocks * sizeof(*block_arr));
+      if (block_arr) {
+         bool monotonic = true;
+         off_t prev_off = 0, prev_last = 0;
+         agx_foreach_block(ctx, block) {
+            if (nr_blocks >= ctx->num_blocks ||
+                block->last_offset < block->offset ||
+                (nr_blocks > 0 &&
+                 (block->offset < prev_off || block->last_offset < prev_last))) {
+               monotonic = false;
+               break;
+            }
+            prev_off = block->offset;
+            prev_last = block->last_offset;
+            block_arr[nr_blocks++] = block;
+         }
+         if (!monotonic) {
+            free(block_arr);
+            block_arr = NULL;
+         }
+      }
    }
 
    util_dynarray_foreach(compares, struct agx3_early_compare, c) {
@@ -13079,11 +13139,42 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
       /* Contiguity: spans [from, t) own exactly [lo, compare_start). */
       const off_t lo = sp[from].start;
       bool ok = lo < c->compare_start;
-      util_dynarray_foreach(fixups, struct agx3_branch_fixup, f) {
-         const off_t target = agx3_fixup_target(f);
-         if ((f->offset >= lo && f->offset < c->compare_end) ||
-             (target > lo && target <= c->compare_start))
+      if (ok && fix_offsets) {
+         /* Binary search fix_offsets for any entry in [lo, c->compare_end). */
+         unsigned l = 0, r = nr_fixups;
+         while (l < r) {
+            unsigned m = l + (r - l) / 2;
+            if (fix_offsets[m] < lo)
+               l = m + 1;
+            else
+               r = m;
+         }
+         if (l < nr_fixups && fix_offsets[l] < c->compare_end)
             ok = false;
+
+         if (ok) {
+            /* Binary search fix_targets for any entry in (lo, c->compare_start]. */
+            l = 0;
+            r = nr_fixups;
+            while (l < r) {
+               unsigned m = l + (r - l) / 2;
+               if (fix_targets[m] <= lo)
+                  l = m + 1;
+               else
+                  r = m;
+            }
+            if (l < nr_fixups && fix_targets[l] <= c->compare_start)
+               ok = false;
+         }
+      } else if (ok) {
+         util_dynarray_foreach(fixups, struct agx3_branch_fixup, f) {
+            const off_t target = agx3_fixup_target(f);
+            if ((f->offset >= lo && f->offset < c->compare_end) ||
+                (target > lo && target <= c->compare_start)) {
+               ok = false;
+               break;
+            }
+         }
       }
       /* Offsets the fragment linker records into this part must not move. */
       const off_t recorded[] = {
@@ -13114,14 +13205,37 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
       memcpy(base + lo, compare, clen);
 
       /* Blocks that began inside the moved run now begin at the CND. */
-      agx_foreach_block(ctx, block) {
-         if (block->offset > lo && block->offset <= c->compare_start)
-            block->offset = c->compare_end;
-         if (block->last_offset > lo && block->last_offset <= c->compare_start)
-            block->last_offset = c->compare_end;
+      if (block_arr) {
+         unsigned l = 0, r = nr_blocks;
+         while (l < r) {
+            unsigned m = l + (r - l) / 2;
+            if (block_arr[m]->last_offset <= lo)
+               l = m + 1;
+            else
+               r = m;
+         }
+         for (unsigned bi = l; bi < nr_blocks; ++bi) {
+            agx_block *block = block_arr[bi];
+            if (block->offset > c->compare_start &&
+                block->last_offset > c->compare_start)
+               break;
+            if (block->offset > lo && block->offset <= c->compare_start)
+               block->offset = c->compare_end;
+            if (block->last_offset > lo && block->last_offset <= c->compare_start)
+               block->last_offset = c->compare_end;
+         }
+      } else {
+         agx_foreach_block(ctx, block) {
+            if (block->offset > lo && block->offset <= c->compare_start)
+               block->offset = c->compare_end;
+            if (block->last_offset > lo && block->last_offset <= c->compare_start)
+               block->last_offset = c->compare_end;
+         }
       }
       moved++;
    }
+   free(block_arr);
+   free(fix_offsets);
    return moved;
 }
 

@@ -1889,33 +1889,31 @@ reserve_live_in(struct ra_ctx *rctx)
       return;
 
    if (nr_preds == 1) {
-      /* If we don't emit a phi, there is already a unique register. Scan the
-       * predecessor's register map once instead of searching it per live-in.
+      /* If we don't emit a phi, there is already a unique register. Walk the
+       * predecessor's compact live-out list once instead of scanning the full
+       * dense register/spill-slot map.
        */
       agx_block **pred = util_dynarray_begin(&rctx->block->predecessors);
 #ifndef NDEBUG
       unsigned found = 0;
 #endif
 
-      for (unsigned cls = 0; cls < RA_CLASSES; ++cls) {
-         const uint32_t *out = (*pred)->reg_to_ssa_out[cls];
-         if (!out)
+      const struct agx_live_out_reg *out_regs = (*pred)->live_out_regs;
+      const unsigned nr_out = (*pred)->nr_live_out_regs;
+      for (unsigned k = 0; k < nr_out; ++k) {
+         const uint32_t i = out_regs[k].ssa;
+         if (!BITSET_TEST(rctx->visited, i) ||
+             !u_sparse_bitset_test(&rctx->block->live_in, i))
             continue;
 
-         const unsigned bound = rctx->bound[cls];
-         for (unsigned reg = 0; reg < bound; ++reg) {
-            const uint32_t i = out[reg];
-            if (i == ~0u || !BITSET_TEST(rctx->visited, i) ||
-                !u_sparse_bitset_test(&rctx->block->live_in, i))
-               continue;
-
-            assert(rctx->classes[i] == cls);
-            set_ssa_to_reg(rctx, i, reg);
-            BITSET_SET_COUNT(rctx->used_regs[cls], reg, rctx->ncomps[i]);
+         const unsigned cls = out_regs[k].cls;
+         const unsigned reg = out_regs[k].reg;
+         assert(rctx->classes[i] == cls);
+         set_ssa_to_reg(rctx, i, reg);
+         BITSET_SET_COUNT(rctx->used_regs[cls], reg, rctx->ncomps[i]);
 #ifndef NDEBUG
-            found++;
+         found++;
 #endif
-         }
       }
 
 #ifndef NDEBUG
@@ -1981,18 +1979,10 @@ reserve_live_in(struct ra_ctx *rctx)
          continue;
       }
 
-      for (unsigned cls = 0; cls < RA_CLASSES; ++cls) {
-         const uint32_t *out = (*pred)->reg_to_ssa_out[cls];
-         if (!out)
-            continue;
-
-         const unsigned bound = rctx->bound[cls];
-         for (unsigned reg = 0; reg < bound; ++reg) {
-            const uint32_t ssa = out[reg];
-            if (ssa != ~0u)
-               rctx->pred_ssa_to_reg[ssa] = reg;
-         }
-      }
+      const struct agx_live_out_reg *out_regs = (*pred)->live_out_regs;
+      const unsigned nr_out = (*pred)->nr_live_out_regs;
+      for (unsigned k = 0; k < nr_out; ++k)
+         rctx->pred_ssa_to_reg[out_regs[k].ssa] = out_regs[k].reg;
 
       for (struct list_head *n = rctx->block->instructions.next; n != first_old;
            n = n->next) {
@@ -2000,9 +1990,10 @@ reserve_live_in(struct ra_ctx *rctx)
          unsigned i = phi->src[pred_idx].value;
          enum ra_class cls = rctx->classes[i];
          unsigned reg = rctx->pred_ssa_to_reg[i];
-         assert((*pred)->reg_to_ssa_out[cls] != NULL &&
-                reg < rctx->bound[cls] &&
-                (*pred)->reg_to_ssa_out[cls][reg] == i &&
+         assert(reg < rctx->bound[cls] &&
+                (cls == RA_MEM ||
+                 ((*pred)->reg_to_ssa_out[RA_GPR] != NULL &&
+                  (*pred)->reg_to_ssa_out[RA_GPR][reg] == i)) &&
                 "variable not defined in block");
          phi->src[pred_idx].reg = reg;
          phi->src[pred_idx].has_reg = true;
@@ -3596,22 +3587,42 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       agx_set_dests(rctx, I);
    }
 
-   for (unsigned i = 0; i < RA_CLASSES; ++i) {
-      if (rctx->bound[i] == 0) {
-         block->reg_to_ssa_out[i] = NULL;
-         continue;
-      }
-
-      block->reg_to_ssa_out[i] =
-         malloc(rctx->bound[i] * sizeof(*block->reg_to_ssa_out[i]));
+   /* Keep dense reg_to_ssa_out only for RA_GPR (at most AGX_NUM_REGS entries,
+    * also used as the allocated-block sentinel and by parallel-copy temp
+    * selection). Both classes are stored compactly in block->live_out_regs so
+    * reserve_live_in() never allocates, clears, or scans the huge RA_MEM
+    * spill-slot domain.
+    */
+   if (rctx->bound[RA_GPR] > 0) {
+      block->reg_to_ssa_out[RA_GPR] =
+         malloc(rctx->bound[RA_GPR] * sizeof(*block->reg_to_ssa_out[RA_GPR]));
 
       /* Initialize with sentinel so we don't have unused regs mapping to r0 */
-      memset(block->reg_to_ssa_out[i], 0xFF,
-             rctx->bound[i] * sizeof(*block->reg_to_ssa_out[i]));
+      memset(block->reg_to_ssa_out[RA_GPR], 0xFF,
+             rctx->bound[RA_GPR] * sizeof(*block->reg_to_ssa_out[RA_GPR]));
+   } else {
+      block->reg_to_ssa_out[RA_GPR] = NULL;
    }
+   block->reg_to_ssa_out[RA_MEM] = NULL;
 
+   unsigned nr_live_out = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i)
+      nr_live_out++;
+
+   block->nr_live_out_regs = nr_live_out;
+   block->live_out_regs =
+      nr_live_out ? malloc(nr_live_out * sizeof(*block->live_out_regs)) : NULL;
+   unsigned out_k = 0;
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
-      block->reg_to_ssa_out[rctx->classes[i]][rctx->ssa_to_reg[i]] = i;
+      const enum ra_class cls = rctx->classes[i];
+      const uint16_t reg = rctx->ssa_to_reg[i];
+      if (cls == RA_GPR)
+         block->reg_to_ssa_out[RA_GPR][reg] = i;
+      block->live_out_regs[out_k++] = (struct agx_live_out_reg){
+         .ssa = i,
+         .reg = reg,
+         .cls = (uint8_t)cls,
+      };
    }
 
    /* Also record phi targets if a loop header contained only phis. */
@@ -4295,6 +4306,15 @@ agx_licm_demand_bound(agx_context *ctx, unsigned demand,
    return MIN2(max_possible_regs, ALIGN_POT(demand, ra_file_alignment(ctx)));
 }
 
+#define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
+#define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
+#define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
+#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
+#define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
+
+static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
+                                        unsigned *nr_blocks_out);
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -4628,6 +4648,64 @@ agx_ra(agx_context *ctx)
       agx_spill(ctx, max_possible_regs, remat);
       if (ctx->ra_failed)
          return;
+
+      /* Exact early-abort for optional sampled-compute caps: every memory MOV
+       * inserted by agx_spill() lowers 1:1 to STACK_STORE / STACK_LOAD in
+       * agx_lower_spill() (and parallel copies can only add more). If those
+       * already violate agx_sampled_cap_spills_excessive(), bail out now
+       * before post-spill liveness, local RA assignment, parallel-copy
+       * lowering, and stack lowering. */
+      if (spilling && ctx->sampled_cap_applied && ctx->sampled_cap_fast_reject) {
+         unsigned ld_nr = 0;
+         uint8_t *loop_depth = agx_compute_loop_depths(ctx, &ld_nr);
+         unsigned scalar_spills = 0, scalar_fills = 0;
+         uint64_t weighted_spill_ops = 0, weighted_samples = 0;
+         bool excessive = false;
+         const bool reject_loop_spill =
+            ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !ctx->key->dev.emit_agx3d;
+
+         agx_foreach_block(ctx, blk) {
+            const unsigned depth =
+               (loop_depth && blk->index < ld_nr) ? loop_depth[blk->index] : 0;
+            const uint64_t weight = UINT64_C(1) << (3u * depth);
+            agx_foreach_instr_in_block(blk, I) {
+               if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                   I->op == AGX_OPCODE_TEXTURE_LOAD) {
+                  weighted_samples += weight;
+               } else if (I->op == AGX_OPCODE_MOV &&
+                          (I->dest[0].memory || I->src[0].memory)) {
+                  if (reject_loop_spill && depth > 0) {
+                     excessive = true;
+                     break;
+                  }
+                  const bool is_store = I->dest[0].memory;
+                  const agx_index m = is_store ? I->dest[0] : I->src[0];
+                  const unsigned comps =
+                     agx_channels(m) * (m.size == AGX_SIZE_64 ? 2u : 1u);
+                  const unsigned sw =
+                     depth ? AGX_SAMPLED_CAP_IN_LOOP_WEIGHT : 1u;
+                  if (is_store)
+                     scalar_spills += comps * sw;
+                  else
+                     scalar_fills += comps * sw;
+                  weighted_spill_ops += (uint64_t)comps * weight;
+               }
+            }
+            if (excessive)
+               break;
+         }
+         free(loop_depth);
+         if (excessive ||
+             scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
+             scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS ||
+             weighted_spill_ops >
+                weighted_samples * AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE) {
+            ctx->ra_failed = true;
+            return;
+         }
+      }
 
       /* Rematerialization changes instruction lifetimes. Measure the actual
        * result before deciding whether the optional wave-saving budget held.
@@ -5786,6 +5864,9 @@ cleanup:
          free(block->reg_to_ssa_out[i]);
          block->reg_to_ssa_out[i] = NULL;
       }
+      free(block->live_out_regs);
+      block->live_out_regs = NULL;
+      block->nr_live_out_regs = 0;
    }
 
    free(pred_ssa_to_reg);
@@ -5816,11 +5897,6 @@ cleanup:
  * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
  * when spill/fill traffic outpaces loop-weighted texture ops.
  */
-#define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
-#define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
-#define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
-#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
-#define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
 static uint8_t *
 agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out)
