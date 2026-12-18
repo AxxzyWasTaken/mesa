@@ -1905,6 +1905,8 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.gpu_access_updates_since_prune = 0;
    dev->query_stamps.gpu_access_count = 0;
    dev->query_stamps.gpu_access_oom = false;
+   memset(dev->query_stamps.gpu_access_hint, 0,
+          sizeof(dev->query_stamps.gpu_access_hint));
    dev->query_stamps.ready = true;
 }
 
@@ -2605,6 +2607,21 @@ hk_query_gpu_access_collapse_locked(struct hk_device *dev)
    dev->query_stamps.gpu_access_updates_since_prune = 0;
 }
 
+static inline uint32_t
+hk_query_gpu_access_hint_bucket(uint32_t handle, const struct hk_queue *queue,
+                                uint64_t start_B, uint64_t end_B)
+{
+   uint64_t h = (uint64_t)handle * UINT64_C(0x9e3779b97f4a7c15);
+   h ^= start_B + UINT64_C(0xbf58476d1ce4e5b9) + (h << 6) + (h >> 2);
+   h ^= end_B + UINT64_C(0x94d049bb133111eb) + (h << 6) + (h >> 2);
+   h ^= (uint64_t)(uintptr_t)queue + (h << 6) + (h >> 2);
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   /* 2-way bucket index in [0, 510], even-aligned. */
+   return (uint32_t)(h & (ARRAY_SIZE(((struct hk_device *)0)->query_stamps.gpu_access_hint) - 2u));
+}
+
 static void
 hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
                                        struct hk_queue *queue, uint64_t point,
@@ -2621,20 +2638,43 @@ hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
                                              struct hk_pending_query_access);
 
    /* Deduplicate exact (handle, queue, range) or untracked (0, queue) entries
-    * in place to keep steady-state fixed-pool reuse O(1) without growth. */
-   const size_t scan_start = handle && count > 64 ? count - 64 : 0;
-   for (size_t i = count; i > scan_start; --i) {
-      struct hk_pending_query_access *e = &entries[i - 1];
-      if (e->handle == handle && e->queue == queue &&
-          (!handle || (e->start_B == start_B && e->end_B == end_B))) {
-         if (point > e->point)
-            e->point = point;
-         if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
-             ++dev->query_stamps.gpu_access_updates_since_prune >=
-                MAX2(128u, count / 16)) {
-            hk_query_gpu_access_prune_locked(dev, true, queue, point);
+    * in place to keep steady-state fixed-pool reuse O(1) without growth.
+    * Tracked entries probe the 2-way hint table in O(1) instead of linearly
+    * scanning 64 entries on every submit. */
+   uint32_t hint_bucket = 0;
+   if (likely(handle != 0)) {
+      hint_bucket =
+         hk_query_gpu_access_hint_bucket(handle, queue, start_B, end_B);
+      for (unsigned w = 0; w < 2; ++w) {
+         const uint32_t raw = dev->query_stamps.gpu_access_hint[hint_bucket + w];
+         if (raw && (size_t)(raw - 1u) < count) {
+            struct hk_pending_query_access *e = &entries[raw - 1u];
+            if (e->handle == handle && e->queue == queue &&
+                e->start_B == start_B && e->end_B == end_B) {
+               if (point > e->point)
+                  e->point = point;
+               if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+                   ++dev->query_stamps.gpu_access_updates_since_prune >=
+                      MAX2(128u, count / 16)) {
+                  hk_query_gpu_access_prune_locked(dev, true, queue, point);
+               }
+               return;
+            }
          }
-         return;
+      }
+   } else {
+      for (size_t i = count; i > 0; --i) {
+         struct hk_pending_query_access *e = &entries[i - 1];
+         if (e->handle == 0 && e->queue == queue) {
+            if (point > e->point)
+               e->point = point;
+            if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+                ++dev->query_stamps.gpu_access_updates_since_prune >=
+                   MAX2(128u, count / 16)) {
+               hk_query_gpu_access_prune_locked(dev, true, queue, point);
+            }
+            return;
+         }
       }
    }
 
@@ -2671,6 +2711,11 @@ hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
       .queue = queue,
       .point = point,
    };
+   if (likely(handle != 0)) {
+      dev->query_stamps.gpu_access_hint[hint_bucket + 1] =
+         dev->query_stamps.gpu_access_hint[hint_bucket];
+      dev->query_stamps.gpu_access_hint[hint_bucket] = (uint32_t)(count + 1);
+   }
    __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)(count + 1),
                     __ATOMIC_RELEASE);
 }

@@ -592,6 +592,11 @@ struct hk_device {
       struct util_dynarray gpu_access;
       size_t gpu_access_prune_threshold;
       size_t gpu_access_updates_since_prune;
+      /* 2-way direct-mapped hint table into gpu_access[] (0 = empty, else
+       * index + 1) keyed on (handle, queue, start_B, end_B). Every probe
+       * validates index < count and exact key match, so prune/collapse need
+       * no rebuild. */
+      uint32_t gpu_access_hint[512];
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab

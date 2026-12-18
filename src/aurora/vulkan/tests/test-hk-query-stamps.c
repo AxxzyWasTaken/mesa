@@ -5872,6 +5872,68 @@ main(int argc, char **argv)
    check_host_qcopy_heap_reset_and_monotonic();
    check_host_qcopy_robust_index_unshatter();
    check_host_ts_alias_and_hazards();
+   /* Verify 2-way gpu_access_hint deduplicates across >64 distinct entries
+    * and remains sound across prune/reuse without growing unboundedly. */
+   {
+      struct hk_device hdev;
+      memset(&hdev, 0, sizeof(hdev));
+      hdev.dev.fd = -1;
+      hdev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      hk_query_stamps_init(&hdev);
+
+      struct hk_queue hq;
+      memset(&hq, 0, sizeof(hq));
+      p_atomic_set(&hq.drm.signalled_value, 0);
+
+      for (uint32_t i = 0; i < 80; ++i) {
+         struct hk_cs cs;
+         init_cdm_cs(&cs);
+         hk_cs_note_query_range(&cs, 100u + i, 0, 8);
+         hk_query_stamps_note_cs(&hdev, &hq, 10, &cs);
+         util_dynarray_fini(&cs.query_access_ranges);
+      }
+      assert(hdev.query_stamps.gpu_access_count == 80);
+
+      /* Re-noting entry 0 (far past the old 64-entry scan window) hits the
+       * 2-way hint table in O(1) and updates its point in place. */
+      struct hk_cs dup_cs;
+      init_cdm_cs(&dup_cs);
+      hk_cs_note_query_range(&dup_cs, 100u, 0, 8);
+      hk_query_stamps_note_cs(&hdev, &hq, 25, &dup_cs);
+      util_dynarray_fini(&dup_cs.query_access_ranges);
+      assert(hdev.query_stamps.gpu_access_count == 80);
+
+      /* Advance signalled_value past point 10 and trigger prune: entry 0
+       * (point 25) survives while stale hint indices remain safe. */
+      p_atomic_set(&hq.drm.signalled_value, 15);
+      hdev.query_stamps.gpu_access_prune_threshold = 1;
+      struct hk_cs post_cs;
+      init_cdm_cs(&post_cs);
+      hk_cs_note_query_range(&post_cs, 999u, 0, 8);
+      hk_query_stamps_note_cs(&hdev, &hq, 30, &post_cs);
+      util_dynarray_fini(&post_cs.query_access_ranges);
+      assert(hdev.query_stamps.gpu_access_count == 2);
+
+      /* Entry 0 (handle 100, point 25) still conflicts with host reset while
+       * pruned entry 1 (handle 101, point 10) does not. */
+      struct hk_query_pool p100 = {
+         .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+         .handle = 100u,
+         .query_stride = sizeof(uint64_t),
+      };
+      struct hk_query_pool p101 = {
+         .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+         .handle = 101u,
+         .query_stride = sizeof(uint64_t),
+      };
+      struct hk_ts_query_reset r100 = {.pool = &p100, .first_query = 0, .query_count = 1};
+      struct hk_ts_query_reset r101 = {.pool = &p101, .first_query = 0, .query_count = 1};
+      assert(hk_query_stamps_host_reset_conflict(&hdev, &r100, 1, NULL));
+      assert(!hk_query_stamps_host_reset_conflict(&hdev, &r101, 1, NULL));
+
+      hk_query_stamps_finish(&hdev);
+   }
+
    puts("hk_query_stamps: ok");
    return 0;
 }
