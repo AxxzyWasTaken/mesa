@@ -29652,15 +29652,13 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Gate loop sinking to AGX3B compute, fragment and vertex shaders and
-          * AGX3C fragment shaders: on AGX3C already-spilling compute matmul
-          * loops it can increase spill/fill traffic without improving occupancy. */
-         if ((is_agx3b &&
-              (mesa_shader_stage_is_compute(nir->info.stage) ||
-               nir->info.stage == MESA_SHADER_FRAGMENT ||
-               nir->info.stage == MESA_SHADER_VERTEX)) ||
-             (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              nir->info.stage == MESA_SHADER_FRAGMENT)) {
+         /* Enable loop sinking across all AGX3 graphics shaders and AGX3B
+          * compute: on AGX3C already-spilling compute matmul loops it can
+          * increase spill/fill traffic without improving occupancy. */
+         if ((is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) ||
+             (is_agx3 &&
+              (nir->info.stage == MESA_SHADER_FRAGMENT ||
+               nir->info.stage == MESA_SHADER_VERTEX))) {
             bool sunk = false;
             NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_ex,
                      key->dev.encoding, aggressive_frag_sink);
@@ -29810,7 +29808,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   if (agx_isa_is_agx3(key->dev.encoding) &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !key->is_helper &&
        !nir->info.internal) {
       /* One rewrite per walk. Revisit nested selects exposed when
@@ -30266,12 +30264,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                                          &out->info, &offset, false, NULL);
       }
 
-      /* On main AGX3B fragments, try hoisting identical guarded loads
-       * shared across an empty-else diamond before the branch, keeping the
-       * transform only when it cuts instructions without regressing occupancy,
-       * spills, scoreboard carriers, or control-flow drains. */
+      /* On main AGX3 fragments (AGX3B and AGX3C), try hoisting identical
+       * guarded loads shared across an empty-else diamond before the branch,
+       * keeping the transform only when it cuts instructions without
+       * regressing occupancy, spills, scoreboard carriers, or CF drains. */
       if (compiled && func->is_entrypoint &&
-          key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          agx_isa_is_agx3(key->dev.encoding) &&
           nir->info.stage == MESA_SHADER_FRAGMENT &&
           !key->is_helper && !nir->info.internal &&
           out->info.stats.instrs <= AGX_MAX_TRIAL_INSTRS &&

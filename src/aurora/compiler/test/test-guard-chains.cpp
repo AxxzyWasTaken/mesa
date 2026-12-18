@@ -1429,6 +1429,38 @@ TEST(GuardUniformBlend, G18GCompilesGuardedFragment)
    ralloc_free(b.shader);
 }
 
+TEST(GuardUniformBlend, Agx3bCompilesGuardedFragment)
+{
+   /* Verify AGX3B (G15/G16G/G17P) also runs agx_nir_guard_uniform_blend on
+    * fragment shaders during full compilation. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b uniform blend");
+   b.shader->info.internal = false;
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, u, 0);
+   nir_def *frag = nir_load_frag_coord(&b);
+   nir_def *rgb[3];
+   for (unsigned j = 0; j < 3; ++j) {
+      nir_def *x = nir_channel(&b, frag, j);
+      nir_def *log = nir_flog2(&b, x);
+      nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
+      rgb[j] = nir_bcsel(&b, cond, y, x);
+   }
+   make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
+                     nir_load_preamble(&b, 1, 64, .base = 4), 4);
+   agx_preprocess_nir_g17p(b.shader);
+
+   struct agx_shader_key key = g17p_key();
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 enum diamond_load_case {
    DIAMOND_MATCH_POSITIVE,
    DIAMOND_MATCH_LOAD_AGX_POSITIVE,
