@@ -348,24 +348,30 @@ hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image)
       const uint64_t data = g->src_addr;
       const uint64_t meta = g->src_addr + g->data_size_B;
       const uint32_t stride_B = ail_get_linear_stride_B(&plane->layout, 0);
+      /* The planes write disjoint shadow ranges and nothing between the
+       * decodes reads them, so overlap every plane's dispatch and let
+       * brl_discard_init_record() emit one trailing visibility flush for all
+       * acquired images in the barrier.
+       */
+      const enum agx_barrier barrier = AGX_BARRIER_OVERLAP;
 
       if (g->is_8bit && g->uv) {
-         libagx_ax12_decode_uv(cmd, agx_1d(tiles * 8), AGX_BARRIER_ALL, data,
+         libagx_ax12_decode_uv(cmd, agx_1d(tiles * 8), barrier, data,
                                meta, plane->addr, data_words, meta_words,
                                stride_B, g->cols, g->rows, g->meta_cols,
                                g->meta_rows, g->out_w, g->out_h);
       } else if (g->is_8bit) {
-         libagx_ax12_decode_y(cmd, agx_1d(tiles * 32), AGX_BARRIER_ALL, data,
+         libagx_ax12_decode_y(cmd, agx_1d(tiles * 32), barrier, data,
                               meta, plane->addr, data_words, meta_words,
                               stride_B, g->cols, g->rows, g->meta_cols,
                               g->meta_rows, g->out_w, g->out_h);
       } else if (g->uv) {
-         libagx_ax03_decode_uv(cmd, agx_1d(tiles * 8), AGX_BARRIER_ALL, data,
+         libagx_ax03_decode_uv(cmd, agx_1d(tiles * 8), barrier, data,
                                meta, plane->addr, data_words, meta_words,
                                stride_B, g->cols, g->rows, g->meta_cols,
                                g->meta_rows, g->out_w, g->out_h);
       } else {
-         libagx_ax03_decode_y(cmd, agx_1d(tiles * 32), AGX_BARRIER_ALL, data,
+         libagx_ax03_decode_y(cmd, agx_1d(tiles * 32), barrier, data,
                               meta, plane->addr, data_words, meta_words,
                               stride_B, g->cols, g->rows, g->meta_cols,
                               g->meta_rows, g->out_w, g->out_h);
