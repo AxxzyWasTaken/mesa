@@ -1582,7 +1582,7 @@ struct hk_g17p_inline_push_loader;
  * range-selecting state (hk_g17p_launch_flags()) and, for a fragment shader,
  * admission inputs derives its ranges from it. Every BO the loader names was
  * retained when it was recorded. */
-#define HK_G17P_LAUNCH_SLOTS 32
+#define HK_G17P_LAUNCH_SLOTS 64
 #define HK_G17P_LAUNCH_ROOT_SET 0xff
 
 static inline unsigned
@@ -1596,7 +1596,7 @@ hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
       ((uint64_t)(uintptr_t)hw_vs * UINT64_C(0xbf58476d1ce4e5b9));
    h ^= h >> 29;
    h *= UINT64_C(0x94d049bb133111eb);
-   return (unsigned)(h >> 59) & (HK_G17P_LAUNCH_SLOTS - 1);
+   return (unsigned)(h >> 58) & (HK_G17P_LAUNCH_SLOTS - 1);
 }
 
 struct hk_g17p_launch {
@@ -1885,6 +1885,10 @@ struct hk_graphics_state {
    bool shaders_write_memory;
    /* A bound graphics program reads or writes a storage image. */
    bool shaders_use_storage_images;
+   /* Per-stage bitmasks backing shaders_write_memory / shaders_use_storage_images
+    * so hk_cmd_bind_graphics_shader() updates them in O(1). */
+   uint32_t shaders_write_memory_mask;
+   uint32_t shaders_use_storage_images_mask;
 
    struct hk_rendering_state render;
    struct hk_descriptor_state descriptors;
@@ -2055,17 +2059,11 @@ struct hk_graphics_state {
    /* Fast linked shader data structures */
    uint64_t varyings;
    struct agx_varyings_vs linked_varyings;
-   /* hk_g17p_smooth_varyings_supported() of the last (linked FS, hardware
-    * VS, topology, provoking) it evaluated against the linked_varyings
-    * above. Cleared whenever linked_varyings is reassigned. */
-   struct {
-      const void *linked;
-      const void *vs;
-      uint32_t topology;
-      uint32_t provoking;
-      bool valid;
-      bool result;
-   } g17p_smooth_memo;
+   /* Inputs that hk_flush_shaders() last passed to agx_assign_uvs() to build
+    * linked_varyings and root.draw.uvs_index[]; NULL until populated. */
+   const struct hk_shader *linked_varyings_vs;
+   uint64_t linked_varyings_flat;
+   uint64_t linked_varyings_linear;
 
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
@@ -2083,9 +2081,25 @@ struct hk_graphics_state {
     * BO remain command-buffer-owned. Submission never mutates or consults this
     * cache. */
    struct hk_g17p_graphics_ioto_cache_entry g17p_ioto[3];
-   uint32_t g17p_launch_valid_mask[2];
+   uint64_t g17p_launch_valid_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
+   uint16_t g17p_smooth_memo_valid_mask;
    struct hk_g17p_launch g17p_launch[2][HK_G17P_LAUNCH_SLOTS];
+#define HK_G17P_SMOOTH_MEMO_SLOTS 16u
+   /* 16-entry direct-mapped cache of hk_g17p_smooth_varyings_supported()
+    * results, keyed by (linked FS, hardware VS, FS interp masks, topology,
+    * provoking, mesh) so pipeline switches reuse prior checks without
+    * re-walking cf->bindings[]. Guarded by g17p_smooth_memo_valid_mask. */
+   struct {
+      const void *linked;
+      const void *vs;
+      uint64_t fs_flat;
+      uint64_t fs_linear;
+      uint8_t topology;
+      uint8_t provoking;
+      bool mesh;
+      bool result;
+   } g17p_smooth_memo[HK_G17P_SMOOTH_MEMO_SLOTS];
    /* Exact command-buffer-owned uploads for combined texture/sampler pointer
     * pairs.  Shader/material switches may revisit the same pair thousands of
     * times; a fresh upload address would otherwise force a fresh Ioto program
@@ -2153,6 +2167,7 @@ struct hk_graphics_state {
       VkFormat vk_format;
       enum pipe_format format;
       unsigned interchange_align;
+      uint8_t interchange_shift;
    } vb_format_memo[AGX_MAX_VBUFS];
 
    /* The last VertexProgramVariant state update this command buffer encoded,
@@ -2263,9 +2278,9 @@ static inline bool
 hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
                           unsigned slot)
 {
-   static_assert(HK_G17P_LAUNCH_SLOTS <= 32,
-                 "g17p_launch_valid_mask requires <= 32 slots");
-   return (gfx->g17p_launch_valid_mask[stage] & BITFIELD_BIT(slot)) != 0;
+   static_assert(HK_G17P_LAUNCH_SLOTS <= 64,
+                 "g17p_launch_valid_mask requires <= 64 slots");
+   return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
 }
 
 static inline void
@@ -2273,9 +2288,9 @@ hk_g17p_launch_slot_set_valid(struct hk_graphics_state *gfx, unsigned stage,
                               unsigned slot, bool valid)
 {
    if (valid)
-      gfx->g17p_launch_valid_mask[stage] |= BITFIELD_BIT(slot);
+      gfx->g17p_launch_valid_mask[stage] |= BITFIELD64_BIT(slot);
    else
-      gfx->g17p_launch_valid_mask[stage] &= ~BITFIELD_BIT(slot);
+      gfx->g17p_launch_valid_mask[stage] &= ~BITFIELD64_BIT(slot);
 }
 
 static inline bool
@@ -4620,17 +4635,19 @@ struct hk_cmd_buffer {
    } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
    bool used_ppp_record_cache;
 
-   /* 4-entry ring of packed M5 HAL300 graphics cores, keyed bytewise on the
-    * zero-initialized fields struct (a pure function of its inputs and the
-    * immutable device chip). Lives outside `state` and stays warm across
-    * command-buffer resets. */
-#define HK_M5_PPP_PACK_MEMO_SIZE 4u
+   /* 16-entry direct-mapped cache of packed M5 HAL300 graphics cores, keyed on
+    * the zero-initialized fields struct with fragment_program normalized to 0
+    * (a pure function of its inputs and the immutable device chip; fragment
+    * program VA changes patch only AGX_PPP_HAL300_PROGRAM_RECORD). Lives
+    * outside `state` and stays warm across command-buffer resets. */
+#define HK_M5_PPP_PACK_MEMO_SIZE 16u
    struct hk_m5_ppp_pack_memo_entry {
+      uint32_t hash;
+      uint64_t fragment_program;
       struct agx_ppp_hal300_graphics_fields fields;
       struct agx_ppp_hal300_graphics_core state;
    } m5_ppp_pack_memo[HK_M5_PPP_PACK_MEMO_SIZE];
-   uint8_t m5_ppp_pack_memo_valid;
-   uint8_t m5_ppp_pack_memo_next;
+   uint16_t m5_ppp_pack_memo_valid;
 
    struct {
       struct hk_upload_stats upload_stats;
@@ -6535,15 +6552,71 @@ hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
    cmd->used_ppp_record_cache = true;
 }
 
+static inline uint32_t
+hk_m5_ppp_pack_memo_hash(const struct agx_ppp_hal300_graphics_fields *key)
+{
+   const uint8_t *p = (const uint8_t *)key;
+   uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
+   size_t i = 0;
+   for (; i + 8u <= sizeof(*key); i += 8u) {
+      uint64_t w;
+      memcpy(&w, p + i, sizeof(w));
+      h = (h ^ w) * UINT64_C(0xbf58476d1ce4e5b9);
+   }
+   for (; i < sizeof(*key); ++i)
+      h = (h ^ p[i]) * UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 32;
+   return (uint32_t)h;
+}
+
+static inline unsigned
+hk_m5_ppp_pack_memo_slot(uint32_t hash)
+{
+   return (hash ^ (hash >> 16)) & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
+}
+
+static inline const struct hk_m5_ppp_pack_memo_entry *
+hk_m5_ppp_pack_memo_lookup_entry(
+   const struct hk_cmd_buffer *cmd,
+   const struct agx_ppp_hal300_graphics_fields *key, uint32_t hash)
+{
+   const unsigned slot = hk_m5_ppp_pack_memo_slot(hash);
+   if (cmd->m5_ppp_pack_memo_valid & BITFIELD_BIT(slot)) {
+      const struct hk_m5_ppp_pack_memo_entry *e = &cmd->m5_ppp_pack_memo[slot];
+      if (e->hash == hash && memcmp(&e->fields, key, sizeof(*key)) == 0)
+         return e;
+   }
+   return NULL;
+}
+
 static inline const struct agx_ppp_hal300_graphics_core *
 hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
                            const struct agx_ppp_hal300_graphics_fields *fields)
 {
-   u_foreach_bit(i, cmd->m5_ppp_pack_memo_valid) {
-      if (memcmp(&cmd->m5_ppp_pack_memo[i].fields, fields, sizeof(*fields)) == 0)
-         return &cmd->m5_ppp_pack_memo[i].state;
-   }
+   struct agx_ppp_hal300_graphics_fields key;
+   memcpy(&key, fields, sizeof(key));
+   key.fragment_program = 0;
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   const struct hk_m5_ppp_pack_memo_entry *e =
+      hk_m5_ppp_pack_memo_lookup_entry(cmd, &key, hash);
+   if (e && e->fragment_program == fields->fragment_program)
+      return &e->state;
    return NULL;
+}
+
+static inline void
+hk_m5_ppp_pack_memo_insert_keyed(
+   struct hk_cmd_buffer *cmd,
+   const struct agx_ppp_hal300_graphics_fields *key, uint32_t hash,
+   uint64_t fragment_program, const struct agx_ppp_hal300_graphics_core *state)
+{
+   const unsigned slot = hk_m5_ppp_pack_memo_slot(hash);
+   struct hk_m5_ppp_pack_memo_entry *e = &cmd->m5_ppp_pack_memo[slot];
+   e->hash = hash;
+   e->fragment_program = fragment_program;
+   memcpy(&e->fields, key, sizeof(e->fields));
+   e->state = *state;
+   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
 }
 
 static inline void
@@ -6551,11 +6624,40 @@ hk_m5_ppp_pack_memo_insert(struct hk_cmd_buffer *cmd,
                            const struct agx_ppp_hal300_graphics_fields *fields,
                            const struct agx_ppp_hal300_graphics_core *state)
 {
-   const unsigned slot =
-      cmd->m5_ppp_pack_memo_next++ & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
-   cmd->m5_ppp_pack_memo[slot].fields = *fields;
-   cmd->m5_ppp_pack_memo[slot].state = *state;
-   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
+   struct agx_ppp_hal300_graphics_fields key;
+   memcpy(&key, fields, sizeof(key));
+   key.fragment_program = 0;
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   hk_m5_ppp_pack_memo_insert_keyed(cmd, &key, hash, fields->fragment_program,
+                                    state);
+}
+
+static inline bool
+hk_m5_ppp_pack_memo_get_or_pack(
+   struct hk_cmd_buffer *cmd, enum agx_chip chip,
+   const struct agx_ppp_hal300_graphics_fields *fields,
+   struct agx_ppp_hal300_graphics_core *state)
+{
+   struct agx_ppp_hal300_graphics_fields key;
+   memcpy(&key, fields, sizeof(key));
+   key.fragment_program = 0;
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   const struct hk_m5_ppp_pack_memo_entry *e =
+      hk_m5_ppp_pack_memo_lookup_entry(cmd, &key, hash);
+   if (likely(e != NULL)) {
+      *state = e->state;
+      if (e->fragment_program != fields->fragment_program &&
+          unlikely(!agx_ppp_hal300_graphics_core_patch_program(
+             chip, state, fields->fragment_program)))
+         return false;
+      return true;
+   }
+
+   if (unlikely(!agx_ppp_hal300_graphics_core_pack(chip, fields, state)))
+      return false;
+   hk_m5_ppp_pack_memo_insert_keyed(cmd, &key, hash, fields->fragment_program,
+                                    state);
+   return true;
 }
 
 static inline void

@@ -1343,6 +1343,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          cmd->state.gfx.g17p_launch_valid_mask[0] = 0;
          cmd->state.gfx.g17p_launch_valid_mask[1] = 0;
          cmd->state.gfx.g17p_combined_sampler_valid_mask = 0;
+         cmd->state.gfx.g17p_smooth_memo_valid_mask = 0;
          cmd->state.gfx.g17p_spilled_rt_descs.valid = false;
          cmd->g17p_gfx_caches_used = false;
       }
@@ -4672,17 +4673,39 @@ hk_g17p_smooth_varyings_supported(struct hk_cmd_buffer *cmd,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_shader *vs = hk_bound_hw_vs_or_null(gfx);
-   __typeof__(gfx->g17p_smooth_memo) *memo = &gfx->g17p_smooth_memo;
-   if (linked && memo->valid && memo->linked == linked && memo->vs == vs &&
-       memo->topology == gfx->topology && memo->provoking == gfx->provoking)
-      return memo->result;
+   const bool use_memo = linked && vs && gfx->linked_varyings_vs == vs;
+   const bool mesh = gfx->shaders[MESA_SHADER_MESH] != NULL;
+   unsigned slot = 0;
+   if (likely(use_memo)) {
+      slot = ((((uintptr_t)linked >> 6) ^ ((uintptr_t)vs >> 6) ^
+               ((uintptr_t)linked >> 12)) &
+              (HK_G17P_SMOOTH_MEMO_SLOTS - 1u));
+      if (gfx->g17p_smooth_memo_valid_mask & BITFIELD_BIT(slot)) {
+         const __typeof__(gfx->g17p_smooth_memo[0]) *memo =
+            &gfx->g17p_smooth_memo[slot];
+         if (memo->linked == linked && memo->vs == vs &&
+             memo->fs_flat == gfx->linked_varyings_flat &&
+             memo->fs_linear == gfx->linked_varyings_linear &&
+             memo->topology == gfx->topology &&
+             memo->provoking == gfx->provoking && memo->mesh == mesh)
+            return memo->result;
+      }
+   }
 
    const bool result = hk_g17p_smooth_varyings_supported_uncached(cmd, linked);
-   if (linked) {
-      *memo = (__typeof__(*memo)){
-         .linked = linked, .vs = vs, .topology = gfx->topology,
-         .provoking = gfx->provoking, .valid = true, .result = result,
+   if (likely(use_memo)) {
+      gfx->g17p_smooth_memo[slot] = (__typeof__(gfx->g17p_smooth_memo[0])){
+         .linked = linked,
+         .vs = vs,
+         .fs_flat = gfx->linked_varyings_flat,
+         .fs_linear = gfx->linked_varyings_linear,
+         .topology = (uint8_t)gfx->topology,
+         .provoking = (uint8_t)gfx->provoking,
+         .mesh = mesh,
+         .result = result,
       };
+      gfx->g17p_smooth_memo_valid_mask |= BITFIELD_BIT(slot);
+      cmd->g17p_gfx_caches_used = true;
    }
    return result;
 }

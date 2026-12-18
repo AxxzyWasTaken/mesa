@@ -1947,7 +1947,7 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
    /* Find the active FS launch slot. */
    struct hk_g17p_launch *fs_launch = NULL;
    for (unsigned s = 0; s < ARRAY_SIZE(gfx->g17p_launch[1]); ++s) {
-      if (gfx->g17p_launch_valid_mask[1] & BITFIELD_BIT(s)) {
+      if (hk_g17p_launch_slot_valid(gfx, 1, s)) {
          fs_launch = &gfx->g17p_launch[1][s];
          break;
       }

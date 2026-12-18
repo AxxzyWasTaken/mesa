@@ -10794,6 +10794,15 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    hk_cmd_mark_gfx_used(cmd);
 
+   assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
+
+   /* Fast path for unbinding an already-unbound non-fragment stage (the 5
+    * inactive stages on every graphics pipeline bind). */
+   if (!shader && stage != MESA_SHADER_FRAGMENT &&
+       cmd->state.gfx.shaders[stage] == NULL &&
+       (stage != MESA_SHADER_GEOMETRY || !cmd->state.gfx.folded_gs))
+      return;
+
    bool new_folded_gs = cmd->state.gfx.folded_gs;
    if (stage == MESA_SHADER_GEOMETRY) {
       if (shader && shader->folded_passthrough_gs) {
@@ -10813,93 +10822,100 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       shader = dev->null_fs;
    }
 
-   /* An M5 shader compiled without sparse-buffer guards is replaced by its
-    * guarded twin once the device has created a sparse-residency buffer. */
-   if (shader && unlikely(shader->sparse_bda_source) &&
-       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
-      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (shader &&
+       unlikely(shader->sparse_bda_source || shader->lod_bias_source ||
+                shader->min_lod_source || shader->minmax_source ||
+                shader->border_source)) {
+      struct hk_physical_device *phys = hk_device_physical(dev);
+
+      /* An M5 shader compiled without sparse-buffer guards is replaced by its
+       * guarded twin once the device has created a sparse-residency buffer. */
+      if (unlikely(shader->sparse_bda_source) &&
+          p_atomic_read(&phys->sparse_bda_residency)) {
+         struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A Gen4-sampler shader compiled without software LOD-bias lowering is
+       * replaced by its biased twin once the device creates a non-zero
+       * mipLodBias sampler. */
+      if (unlikely(shader->lod_bias_source) &&
+          p_atomic_read(&phys->lod_bias_emulation)) {
+         struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A shader with un-emulated image-view minLod candidate classes is
+       * replaced by its emulating twin once the device creates a matching view
+       * with minLod > base. */
+      if (unlikely(shader->min_lod_source) &&
+          hk_api_shader_needs_min_lod_twin(phys, shader)) {
+         struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
+       * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
+      if (unlikely(shader->minmax_source) &&
+          p_atomic_read(&phys->minmax_emulation)) {
+         struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A shader compiled without custom-border emulation is replaced by its
+       * emulating twin once the device has created a sampler that needs it. */
+      if (unlikely(shader->border_source) &&
+          p_atomic_read(&phys->border_emulation)) {
+         struct hk_api_shader *twin = hk_border_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
-   /* A Gen4-sampler shader compiled without software LOD-bias lowering is
-    * replaced by its biased twin once the device creates a non-zero
-    * mipLodBias sampler. */
-   if (shader && unlikely(shader->lod_bias_source) &&
-       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
-      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   /* A shader with un-emulated image-view minLod candidate classes is replaced
-    * by its emulating twin once the device creates a matching view with
-    * minLod > base. */
-   if (shader && unlikely(shader->min_lod_source) &&
-       hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), shader)) {
-      struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
-    * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
-   if (shader && unlikely(shader->minmax_source) &&
-       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
-      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   /* A shader compiled without custom-border emulation is replaced by its
-    * emulating twin once the device has created a sampler that needs it. */
-   if (shader && unlikely(shader->border_source) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
-      struct hk_api_shader *twin = hk_border_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
    if (cmd->state.gfx.shaders[stage] == shader &&
        (stage != MESA_SHADER_GEOMETRY ||
         cmd->state.gfx.folded_gs == new_folded_gs))
       return;
 
+   const uint32_t stage_bit = BITFIELD_BIT(stage);
    if (shader && shader->border_source)
-      cmd->state.gfx.border_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.border_free_stages |= stage_bit;
    else
-      cmd->state.gfx.border_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.border_free_stages &= ~stage_bit;
 
    if (shader && shader->minmax_source)
-      cmd->state.gfx.minmax_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.minmax_free_stages |= stage_bit;
    else
-      cmd->state.gfx.minmax_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.minmax_free_stages &= ~stage_bit;
 
    if (shader && shader->min_lod_source)
-      cmd->state.gfx.min_lod_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.min_lod_free_stages |= stage_bit;
    else
-      cmd->state.gfx.min_lod_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.min_lod_free_stages &= ~stage_bit;
 
    if (shader && shader->sparse_bda_source)
-      cmd->state.gfx.sparse_bda_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.sparse_bda_free_stages |= stage_bit;
    else
-      cmd->state.gfx.sparse_bda_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.sparse_bda_free_stages &= ~stage_bit;
 
    if (shader && shader->lod_bias_source)
-      cmd->state.gfx.lod_bias_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.lod_bias_free_stages |= stage_bit;
    else
-      cmd->state.gfx.lod_bias_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.lod_bias_free_stages &= ~stage_bit;
 
    /* Any direct stage replacement (shader objects, meta restore, or an
     * internal passthrough GS) invalidates the common runtime's redundant
@@ -10925,25 +10941,46 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
     * continuation (hk_m5_ordered_refusal()), the union of un-emulated
     * minLod candidate classes across stages with min_lod_source, or accesses
     * storage images. */
-   bool writes = false;
-   bool uses_storage = false;
-   uint32_t min_lod_unemulated = 0;
-   for (unsigned s = 0; s < ARRAY_SIZE(cmd->state.gfx.shaders); ++s) {
-      struct hk_api_shader *api = cmd->state.gfx.shaders[s];
-      if (!api)
-         continue;
-      if (api->min_lod_source)
-         min_lod_unemulated |=
-            api->min_lod_candidate_mask & ~api->min_lod_emulated_mask;
-      hk_foreach_variant(api, v) {
-         writes |= v->info.writes_external_memory;
-         uses_storage |= hk_shader_uses_storage_images(v);
+   bool stage_writes = false;
+   bool stage_uses_storage = false;
+   if (shader) {
+      if (likely(shader->variant_flags_valid)) {
+         stage_writes =
+            p_atomic_read_relaxed(&shader->any_variant_writes_external_memory);
+         stage_uses_storage =
+            p_atomic_read_relaxed(&shader->any_variant_uses_storage_images);
+      } else {
+         hk_foreach_variant(shader, v) {
+            stage_writes |= v->info.writes_external_memory;
+            stage_uses_storage |= hk_shader_uses_storage_images(v);
+         }
       }
    }
-   cmd->state.gfx.shaders_write_memory = writes;
-   cmd->state.gfx.shaders_use_storage_images = uses_storage;
+   if (stage_writes)
+      cmd->state.gfx.shaders_write_memory_mask |= stage_bit;
+   else
+      cmd->state.gfx.shaders_write_memory_mask &= ~stage_bit;
+   if (stage_uses_storage)
+      cmd->state.gfx.shaders_use_storage_images_mask |= stage_bit;
+   else
+      cmd->state.gfx.shaders_use_storage_images_mask &= ~stage_bit;
+
+   cmd->state.gfx.shaders_write_memory =
+      cmd->state.gfx.shaders_write_memory_mask != 0;
+   cmd->state.gfx.shaders_use_storage_images =
+      cmd->state.gfx.shaders_use_storage_images_mask != 0;
+
+   uint32_t min_lod_unemulated = 0;
+   if (unlikely(cmd->state.gfx.min_lod_free_stages)) {
+      u_foreach_bit(s, cmd->state.gfx.min_lod_free_stages) {
+         struct hk_api_shader *api = cmd->state.gfx.shaders[s];
+         if (api && api->min_lod_source)
+            min_lod_unemulated |=
+               api->min_lod_candidate_mask & ~api->min_lod_emulated_mask;
+      }
+   }
    cmd->state.gfx.min_lod_unemulated_mask = min_lod_unemulated;
-   cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(stage);
+   cmd->state.gfx.shaders_dirty |= stage_bit;
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
 
@@ -11139,28 +11176,37 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
    struct hk_shader *fs = hk_bound_fs(cmd);
 
    /* A new VS/FS pair or sample-count variant may change interpolation. This
-    * assignment does not depend on the fast linked shaders.
+    * assignment does not depend on the fast linked shaders. Skip both
+    * agx_assign_uvs() and the root uvs_index[] scan when the hardware VS and
+    * fragment interpolation masks match what is already installed.
     */
-   gfx->g17p_smooth_memo.valid = false;
-   agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
-                  fs->info.fs.interp.flat | BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
-                  fs->info.fs.interp.linear);
+   if (gfx->linked_varyings_vs != hw_vs ||
+       gfx->linked_varyings_flat != fs->info.fs.interp.flat ||
+       gfx->linked_varyings_linear != fs->info.fs.interp.linear) {
+      agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
+                     fs->info.fs.interp.flat |
+                        BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
+                     fs->info.fs.interp.linear);
+      gfx->linked_varyings_vs = hw_vs;
+      gfx->linked_varyings_flat = fs->info.fs.interp.flat;
+      gfx->linked_varyings_linear = fs->info.fs.interp.linear;
 
-   /* The root holds one byte per varying slot while agx_varyings_vs::slots
-    * holds unsigned ints, so the table has to be narrowed element by element;
-    * a byte copy of the first VARYING_SLOT_MAX bytes of the unsigned array
-    * left every slot past POS at the wrong UVS index for any vertex stage
-    * that reads its varying placement from the root (shader objects,
-    * graphics pipeline libraries). */
-   bool uvs_index_changed = false;
-   for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
-      assert(gfx->linked_varyings.slots[i] <= UINT8_MAX);
-      const uint8_t slot = gfx->linked_varyings.slots[i];
-      uvs_index_changed |= desc->root.draw.uvs_index[i] != slot;
-      desc->root.draw.uvs_index[i] = slot;
+      /* The root holds one byte per varying slot while agx_varyings_vs::slots
+       * holds unsigned ints, so the table has to be narrowed element by element;
+       * a byte copy of the first VARYING_SLOT_MAX bytes of the unsigned array
+       * left every slot past POS at the wrong UVS index for any vertex stage
+       * that reads its varying placement from the root (shader objects,
+       * graphics pipeline libraries). */
+      bool uvs_index_changed = false;
+      for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
+         assert(gfx->linked_varyings.slots[i] <= UINT8_MAX);
+         const uint8_t slot = gfx->linked_varyings.slots[i];
+         uvs_index_changed |= desc->root.draw.uvs_index[i] != slot;
+         desc->root.draw.uvs_index[i] = slot;
+      }
+      if (uvs_index_changed)
+         hk_root_mark_dirty(desc);
    }
-   if (uvs_index_changed)
-      hk_root_mark_dirty(desc);
 
    /* Shader replacement changes the logical root only if the selected
     * immutable data address actually changes.  In particular, equivalent
@@ -16392,17 +16438,10 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   const struct agx_ppp_hal300_graphics_core *packed =
-      hk_m5_ppp_pack_memo_lookup(cmd, fields);
    struct agx_ppp_hal300_graphics_core state;
-   if (packed) {
-      state = *packed;
-   } else {
-      if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, fields, &state)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return false;
-      }
-      hk_m5_ppp_pack_memo_insert(cmd, fields, &state);
+   if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, fields, &state)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
    }
 
    unsigned changed = 0;
@@ -17009,18 +17048,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          }
       }
 
-      const struct agx_ppp_hal300_graphics_core *packed =
-         hk_m5_ppp_pack_memo_lookup(cmd, &fields);
       struct agx_ppp_hal300_graphics_core state;
-      if (packed) {
-         state = *packed;
-      } else {
-         if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, &fields,
-                                                &state)) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
-         }
-         hk_m5_ppp_pack_memo_insert(cmd, &fields, &state);
+      if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, &fields,
+                                           &state)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
       }
       if (linked->variant_source &&
           (agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {
@@ -18921,12 +18953,14 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
             memo->format = hk_format_to_pipe_format(attr.format);
             memo->interchange_align = util_format_get_blocksize(
                agx_vbo_internal_format(memo->format));
+            assert(util_is_power_of_two_nonzero(memo->interchange_align));
+            memo->interchange_shift = util_logbase2(memo->interchange_align);
          }
          clamp = agx_calculate_vbo_clamp(
             vb.addr, memo->format, vb.range,
             dyn->vi_binding_strides[attr.binding], attr.offset, &base);
          stride =
-            dyn->vi_binding_strides[attr.binding] / memo->interchange_align;
+            dyn->vi_binding_strides[attr.binding] >> memo->interchange_shift;
       } else {
          base = AGX_ZERO_PAGE_ADDRESS;
          clamp = 0;
@@ -19970,6 +20004,8 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
       BITSET_WORD w = dyn->dirty[i];
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_CULL_MODE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
@@ -19978,8 +20014,12 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
       if (w)
@@ -20583,6 +20623,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog)));
 
       if (vb_admit && !hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
+          !(unlikely(m5_any_dyn_dirty && IS_DIRTY(DS_STENCIL_WRITE_MASK)) &&
+            hk_g17p_fs_may_read_only_early_reject(dev, fs)) &&
           hk_stat_enabled(hk_pipeline_stat_addr(
              cmd,
              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)) ==
@@ -20590,6 +20632,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           hk_line_stipple_active(cmd) ==
              gfx->fast_link_fs.key.prolog.line_stipple) {
          struct hk_descriptor_state *desc = &gfx->descriptors;
+         if (unlikely(m5_any_dyn_dirty && IS_DIRTY(CB_BLEND_CONSTANTS)) &&
+             memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                    sizeof(dyn->cb.blend_constants)) != 0) {
+            memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                   sizeof(dyn->cb.blend_constants));
+            hk_root_mark_dirty(desc);
+         }
          if (vb_dirty) {
             hk_flush_vertex_attribs_root(cmd, sw_vs);
             gfx->dirty &= ~HK_DIRTY_VB;
@@ -20608,7 +20657,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
             ppp_fields.back_stencil_reference =
                stencil_active ? (dyn->ds.stencil.back.reference & 0xffu) : 0;
-            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK)) {
+            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK) ||
+                IS_DIRTY(DS_STENCIL_WRITE_MASK)) {
                struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
                struct vk_stencil_test_face_state bs_st = dyn->ds.stencil.back;
                fs_st.compare_mask &= 0xffu;

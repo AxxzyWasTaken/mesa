@@ -752,6 +752,14 @@ struct hk_api_shader {
     * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
    bool any_variant_combined_sampler;
 
+   /* Cached summary across all compiled variants of this API shader, set once
+    * creation/deserialization finishes and updated monotonically if a late
+    * sample-count variant is built. False on synthetic test structs so
+    * hk_cmd_bind_graphics_shader() falls back to scanning variants. */
+   bool variant_flags_valid;
+   bool any_variant_writes_external_memory;
+   bool any_variant_uses_storage_images;
+
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
    struct hk_fs_sample_source *sample_source;
