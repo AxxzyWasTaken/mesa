@@ -3320,6 +3320,394 @@ test_g17p_scoped_alias_fd(void)
    fixture_fini(&f);
 }
 
+static void
+test_agx2_cdm_barrier_tracking_regressions(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } agx2_chips[] = {
+      {AGX_CHIP_G13G, 13},
+      {AGX_CHIP_G14X, 14},
+   };
+
+   VkMemoryBarrier2 ssbo_mb;
+   const VkDependencyInfo ssbo_dep = make_ssbo_dep(&ssbo_mb);
+
+   const VkMemoryBarrier2 war_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+   };
+   const VkDependencyInfo war_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &war_mb,
+   };
+
+   const VkMemoryBarrier2 host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &host_mb,
+   };
+
+   const struct agx_grid direct_grid = agx_1d(64);
+   const struct agx_grid indirect_grid = {
+      .mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+      .ptr = UINT64_C(0x100000),
+   };
+   const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+
+   /* 1. hk_agx2_shader_uses_images() covers writes_images (lowered image
+    *    atomics / MSAA stores), uses_ray_traversal, and linked->b.uses_txf. */
+   {
+      struct hk_shader s = {0};
+      struct hk_linked_shader linked = {0};
+      s.info.stage = MESA_SHADER_COMPUTE;
+      s.b.info.stage = MESA_SHADER_COMPUTE;
+      assert(!hk_agx2_shader_uses_images(&s, &linked));
+
+      s.info.writes_images = true;
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.info.writes_images = false;
+
+      s.b.info.uses_ray_traversal = true;
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.b.info.uses_ray_traversal = false;
+
+      linked.b.uses_txf = true;
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      linked.b.uses_txf = false;
+
+      s.info.reads_texel_buffers = true;
+      assert(hk_agx2_shader_uses_images(&s, &linked));
+      s.info.reads_texel_buffers = false;
+      assert(!hk_agx2_shader_uses_images(&s, &linked));
+   }
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(agx2_chips); ++ci) {
+      struct agx_shader_info pure = make_compute_shader_info(false);
+      struct agx_shader_info img = make_compute_shader_info(true);
+      struct agx_shader_info ray = make_compute_shader_info(false);
+      ray.uses_ray_traversal = true;
+
+      /* 2. hk_cmd_invalidate_compute_state() (called at vkCmdExecuteCommands()
+       *    boundary) MUST clear bound compute pipeline/descriptor state while
+       *    preserving CDM barrier and image tracking flags. */
+      for (unsigned used_cs = 0; used_cs < 2; ++used_cs) {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         f.cmd.used_cs = used_cs != 0;
+         f.cmd.state.cs.shader = (struct hk_api_shader *)(uintptr_t)0x1234;
+         f.cmd.state.cs.descriptors.generation = 77;
+         f.cmd.state.cs.cdm_barrier_pending = true;
+         f.cmd.state.cs.cdm_barrier_full_needed = true;
+         f.cmd.state.cs.cdm_barrier_war_only = true;
+         f.cmd.state.cs.cdm_stream_has_images = true;
+
+         hk_cmd_invalidate_compute_state(&f.cmd);
+         assert(f.cmd.state.cs.cdm_barrier_pending);
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         assert(f.cmd.state.cs.cdm_barrier_war_only);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         if (used_cs) {
+            assert(f.cmd.state.cs.shader == NULL);
+            assert(f.cmd.state.cs.descriptors.generation == 0);
+         }
+         fixture_fini(&f);
+      }
+
+      /* End-to-end: secondary CB ends with image launch + barrier, then
+       * hk_cmd_invalidate_compute_state() runs before primary launch; primary
+       * MUST still emit the pending 0x1ff barrier rather than dropping it. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         f.cmd.used_cs = true;
+         emit_launch(&f, &img);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(f.cmd.state.cs.cdm_barrier_pending);
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+
+         hk_cmd_invalidate_compute_state(&f.cmd);
+         assert(f.cmd.state.cs.cdm_barrier_pending);
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+
+         emit_launch(&f, &img);
+         assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+         assert(f.cs.stats.flushes == 1);
+         fixture_fini(&f);
+      }
+
+      /* 3. End-to-end hk_dispatch_with_local_size(): writes_images (lowered
+       *    image atomic with reads_images==false, texture_state_count==0) and
+       *    linked->b.uses_txf MUST force 0x1ff and mark cdm_stream_has_images. */
+      {
+         struct fixture f;
+         uint8_t usc_buf[0x4000] = {0};
+         uint8_t root_buf[0x4000] = {0};
+         uint8_t main_buf[0x4000] = {0};
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         f.dev.dev.shader_base = UINT64_C(0x10000000);
+         f.cmd.uploader.usc.map = usc_buf;
+         f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+         f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+         f.cmd.uploader.root.map = root_buf;
+         f.cmd.uploader.root.base = UINT64_C(0x20000000);
+         f.cmd.uploader.root.capacity = sizeof(root_buf);
+         f.cmd.uploader.main.map = main_buf;
+         f.cmd.uploader.main.base = UINT64_C(0x30000000);
+         f.cmd.uploader.main.capacity = sizeof(main_buf);
+
+         struct hk_linked_shader pure_linked = {.usc.size = 4};
+         struct hk_shader pure_s = {0};
+         pure_s.info.stage = MESA_SHADER_COMPUTE;
+         pure_s.b.info.stage = MESA_SHADER_COMPUTE;
+         pure_s.b.info.stats.instrs = 2;
+         pure_s.only_linked = &pure_linked;
+
+         struct hk_linked_shader write_linked = {.usc.size = 4};
+         struct hk_shader write_img_s = pure_s;
+         write_img_s.info.writes_images = true;
+         write_img_s.only_linked = &write_linked;
+
+         struct hk_linked_shader txf_linked = {.usc.size = 4, .b.uses_txf = true};
+         struct hk_shader txf_s = pure_s;
+         txf_s.only_linked = &txf_linked;
+
+         /* writes_images producer -> SSBO barrier -> pure consumer => 0x1ff */
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &write_img_s, direct_grid,
+                                     wg);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         void *after_w = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &pure_s, direct_grid, wg);
+         assert(*(uint32_t *)after_w == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         /* pure producer -> SSBO barrier -> linked->b.uses_txf consumer => 0x1ff */
+         void *after_p = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+         hk_dispatch_with_local_size(&f.cmd, &f.cs, &txf_s, direct_grid, wg);
+         assert(*(uint32_t *)after_p == barrier_record(0x1ffu));
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+
+         fixture_fini(&f);
+      }
+
+      /* 4. Transitive visibility after narrowed 0x170 (pending_ssbo_image_flush):
+       *    (a) pure -> SSBO RAW (0x170) -> pure -> img (no 2nd barrier) MUST
+       *        materialize 0x1ff before img and clear pending_ssbo_image_flush. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         emit_launch(&f, &pure);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.stats.flushes == 1);
+
+         void *after_l2 = f.cs.current;
+         emit_launch(&f, &img);
+         assert(*(uint32_t *)after_l2 == barrier_record(0x1ffu));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         assert(f.cs.stats.flushes == 2);
+         fixture_fini(&f);
+      }
+
+      /*    (b) pure -> SSBO RAW (0x170) -> pure -> WAR -> img MUST upgrade the
+       *        intervening WAR barrier to 0x1ff so L1's writes become visible. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         emit_launch(&f, &pure);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(f.cs.pending_ssbo_image_flush);
+
+         void *after_l2 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_dep));
+         assert(f.cmd.state.cs.cdm_barrier_war_only);
+         emit_launch(&f, &img);
+         assert(*(uint32_t *)after_l2 == barrier_record(0x1ffu));
+         assert(!f.cs.pending_ssbo_image_flush);
+         fixture_fini(&f);
+      }
+
+      /*    (c) Pure-SSBO chain stays narrowed (0x170 -> 0x170) with no extra
+       *        flushes, and ray-traversal consumer flushes 0x1ff. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         emit_launch(&f, &pure);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(f.cs.pending_ssbo_image_flush);
+
+         void *after_l2 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l2 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.stats.flushes == 2);
+
+         void *after_l3 = f.cs.current;
+         emit_launch(&f, &ray);
+         assert(*(uint32_t *)after_l3 == barrier_record(0x1ffu));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         fixture_fini(&f);
+      }
+
+      /*    (d) Pure WAR barrier does NOT arm pending_ssbo_image_flush, so an
+       *        unrelated following image launch emits no extra barrier. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         emit_launch(&f, &pure);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(f.cs.stats.flushes == 1);
+
+         emit_launch(&f, &img);
+         assert(f.cs.stats.flushes == 1);
+         fixture_fini(&f);
+      }
+
+      /*    (e) Indirect pure-SSBO dispatch materializes pending_ssbo_image_flush
+       *        (0x1ff before indirect) WITHOUT poisoning cdm_stream_has_images. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         emit_launch(&f, &pure);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(f.cs.pending_ssbo_image_flush);
+
+         void *after_l2 = f.cs.current;
+         hk_dispatch_with_usc(&f.dev, &f.cs, &pure, 0x1000, indirect_grid, wg);
+         assert(*(uint32_t *)after_l2 == barrier_record(0x1ffu));
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         /* Next direct pure-SSBO barrier still narrows to 0x170. */
+         void *after_l3 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l3 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         fixture_fini(&f);
+      }
+
+      /*    (f) Sparse override upgrades 0x170 -> 0xfffff so pending_ssbo_image_flush
+       *        is not set. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         p_atomic_set(&f.dev.sparse_used, 1);
+         emit_launch(&f, &pure);
+         void *after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(!f.cs.pending_ssbo_image_flush);
+         fixture_fini(&f);
+      }
+
+      /*    (g) Non-current stream (e.g. pre_gfx) launch does not clobber
+       *        current_cs.cs barrier tracking flags. */
+      {
+         struct fixture f;
+         uint8_t pre_buf[0x4000] = {0};
+         struct hk_cs pre_cs = {0};
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         pre_cs.cmd = &f.cmd;
+         pre_cs.type = HK_CS_CDM;
+         pre_cs.start = pre_buf;
+         pre_cs.current = pre_buf;
+         pre_cs.end = pre_buf + sizeof(pre_buf);
+
+         emit_launch(&f, &pure);
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_dep));
+         assert(f.cmd.state.cs.cdm_barrier_pending);
+         assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+         assert(f.cmd.state.cs.cdm_barrier_war_only);
+
+         f.cmd.current_cs.pre_gfx = &pre_cs;
+         struct agx_shader_info sw_vs = {.stage = MESA_SHADER_VERTEX};
+         hk_dispatch_with_usc(&f.dev, &pre_cs, &sw_vs, 0x1000, direct_grid, wg);
+         assert(f.cmd.state.cs.cdm_barrier_pending);
+         assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+         assert(f.cmd.state.cs.cdm_barrier_war_only);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         fixture_fini(&f);
+      }
+
+      /* 5. host_barrier on AGX2 closes the open compute stream, marks
+       *    cdm_barrier_split, and prevents stream merging across the split. */
+      {
+         struct fixture f;
+         fixture_init(&f, agx2_chips[ci].chip, agx2_chips[ci].gen, 0);
+         list_inithead(&f.cmd.control_streams);
+         list_addtail(&f.cs.node, &f.cmd.control_streams);
+         emit_launch(&f, &pure);
+         assert(hk_cdm_record_pipeline_barrier(&f.cmd, &host_dep));
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         assert(!f.cmd.state.cs.cdm_barrier_war_only);
+         assert(f.cs.cdm_barrier_split);
+
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+         assert(!f.cmd.state.cs.cdm_barrier_pending);
+
+         uint8_t s2_buf[0x1000] = {0};
+         struct hk_cs cs2 = {0};
+         cs2.cmd = &f.cmd;
+         cs2.type = HK_CS_CDM;
+         cs2.start = s2_buf;
+         cs2.current = s2_buf + 32;
+         cs2.end = s2_buf + sizeof(s2_buf);
+         cs2.stats.cmds = 1;
+         list_addtail(&cs2.node, &f.cmd.control_streams);
+         hk_cmd_buffer_merge_control_streams(&f.cmd);
+         assert(list_length(&f.cmd.control_streams) == 2);
+         list_del(&cs2.node);
+         list_del(&f.cs.node);
+
+         /* FULLCDMBARRIER also marks cdm_barrier_split on AGX2. */
+         f.cs.cdm_barrier_split = false;
+         f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+         assert(hk_cdm_record_pipeline_barrier(&f.cmd, &ssbo_dep));
+         assert(f.cs.cdm_barrier_split);
+         fixture_fini(&f);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -3346,6 +3734,7 @@ main(void)
    test_cdm_war_exec_only_narrowing();
    test_wave7_cdm_flush_narrowing();
    test_g17p_scoped_alias_fd();
+   test_agx2_cdm_barrier_tracking_regressions();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
