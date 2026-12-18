@@ -4306,6 +4306,15 @@ agx_licm_demand_bound(agx_context *ctx, unsigned demand,
    return MIN2(max_possible_regs, ALIGN_POT(demand, ra_file_alignment(ctx)));
 }
 
+#define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
+#define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
+#define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
+#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
+#define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
+
+static uint8_t *agx_compute_loop_depths(const agx_context *ctx,
+                                        unsigned *nr_blocks_out);
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -4639,6 +4648,64 @@ agx_ra(agx_context *ctx)
       agx_spill(ctx, max_possible_regs, remat);
       if (ctx->ra_failed)
          return;
+
+      /* Exact early-abort for optional sampled-compute caps: every memory MOV
+       * inserted by agx_spill() lowers 1:1 to STACK_STORE / STACK_LOAD in
+       * agx_lower_spill() (and parallel copies can only add more). If those
+       * already violate agx_sampled_cap_spills_excessive(), bail out now
+       * before post-spill liveness, local RA assignment, parallel-copy
+       * lowering, and stack lowering. */
+      if (spilling && ctx->sampled_cap_applied && ctx->sampled_cap_fast_reject) {
+         unsigned ld_nr = 0;
+         uint8_t *loop_depth = agx_compute_loop_depths(ctx, &ld_nr);
+         unsigned scalar_spills = 0, scalar_fills = 0;
+         uint64_t weighted_spill_ops = 0, weighted_samples = 0;
+         bool excessive = false;
+         const bool reject_loop_spill =
+            ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !ctx->key->dev.emit_agx3d;
+
+         agx_foreach_block(ctx, blk) {
+            const unsigned depth =
+               (loop_depth && blk->index < ld_nr) ? loop_depth[blk->index] : 0;
+            const uint64_t weight = UINT64_C(1) << (3u * depth);
+            agx_foreach_instr_in_block(blk, I) {
+               if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                   I->op == AGX_OPCODE_TEXTURE_LOAD) {
+                  weighted_samples += weight;
+               } else if (I->op == AGX_OPCODE_MOV &&
+                          (I->dest[0].memory || I->src[0].memory)) {
+                  if (reject_loop_spill && depth > 0) {
+                     excessive = true;
+                     break;
+                  }
+                  const bool is_store = I->dest[0].memory;
+                  const agx_index m = is_store ? I->dest[0] : I->src[0];
+                  const unsigned comps =
+                     agx_channels(m) * (m.size == AGX_SIZE_64 ? 2u : 1u);
+                  const unsigned sw =
+                     depth ? AGX_SAMPLED_CAP_IN_LOOP_WEIGHT : 1u;
+                  if (is_store)
+                     scalar_spills += comps * sw;
+                  else
+                     scalar_fills += comps * sw;
+                  weighted_spill_ops += (uint64_t)comps * weight;
+               }
+            }
+            if (excessive)
+               break;
+         }
+         free(loop_depth);
+         if (excessive ||
+             scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
+             scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS ||
+             weighted_spill_ops >
+                weighted_samples * AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE) {
+            ctx->ra_failed = true;
+            return;
+         }
+      }
 
       /* Rematerialization changes instruction lifetimes. Measure the actual
        * result before deciding whether the optional wave-saving budget held.
@@ -5830,11 +5897,6 @@ cleanup:
  * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
  * when spill/fill traffic outpaces loop-weighted texture ops.
  */
-#define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
-#define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
-#define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
-#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
-#define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
 static uint8_t *
 agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out)

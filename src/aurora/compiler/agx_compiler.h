@@ -988,6 +988,7 @@ typedef struct {
    /* Set by agx_ra_impl() when a sampled-compute cap actually lowered
     * max_possible_regs on this attempt, with the level it applied. */
    bool sampled_cap_applied;
+   bool sampled_cap_fast_reject;
    unsigned sampled_cap_applied_level;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
