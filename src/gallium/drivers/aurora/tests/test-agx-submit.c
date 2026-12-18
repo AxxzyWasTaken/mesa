@@ -1159,7 +1159,8 @@ static void
 run_coalesced_tests(struct pipe_screen *screen)
 {
    struct agx_device *dev = agx_device(screen);
-   const bool agx3 = agx_chip_native_agx3(dev->chip);
+   const bool agx3 =
+      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev);
    const uint16_t none = agx3 ? DRM_ASAHI_BARRIER_NONE : 0;
    dev->ops.submit = inspect_coalesced_submit;
    dev->params.max_commands_per_submission = 64;
@@ -1845,7 +1846,8 @@ test_disjoint_cdm_barriers(struct pipe_screen *screen)
 {
    struct agx_device *dev = agx_device(screen);
    dev->ops.submit = inspect_submit;
-   const bool agx3 = agx_chip_native_agx3(dev->chip);
+   const bool agx3 =
+      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev);
    const uint16_t none = agx3 ? DRM_ASAHI_BARRIER_NONE : 0;
 
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
@@ -2015,7 +2017,9 @@ run_fragment_barrier_checks(struct pipe_screen *screen)
       check_custom_barriers = true;
       expected_vdm_barrier = 0;
       expected_cdm_barrier =
-         agx_chip_native_agx3(dev->chip) ? DRM_ASAHI_BARRIER_NONE : 0;
+         (agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev))
+            ? DRM_ASAHI_BARRIER_NONE
+            : 0;
 
       struct drm_asahi_cmd_compute c = {0};
       struct drm_asahi_cmd_render r = {0};
@@ -2073,7 +2077,8 @@ sibling_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const struct drm_asahi_cmd_header *h = (void *)(uintptr_t)submit->cmdbuf;
    if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
       const uint16_t wait =
-         !ctx->sib.anchored && agx_chip_native_agx3(dev->chip)
+         !ctx->sib.anchored &&
+               (agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev))
             ? DRM_ASAHI_BARRIER_NONE
             : 0;
       CHECK(h->vdm_barrier == wait && h->cdm_barrier == wait);
