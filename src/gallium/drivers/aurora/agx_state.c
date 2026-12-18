@@ -15733,6 +15733,7 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    }
 
    batch->varyings = 0;
+   bool general_varyings = position_only;
    if (cf->nr_bindings) {
       const size_t size = AGX_CF_BINDING_HEADER_LENGTH +
                           cf->nr_bindings * AGX_CF_BINDING_LENGTH;
@@ -15749,16 +15750,29 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       const unsigned interpolation_shift =
          color->perspective ? 0 : color->smooth ? 16 : 8;
       const uint32_t counts = batch->linked_varyings.counts_32.opaque[0];
-      /* Flat beside one interpolated mode: smooth or linear, matching the
-       * reference binding, together covering every exported component. */
-      const bool counts_ok = mixed_cf
-         ? !(counts >> 24) &&
-           (mixed_interp ||
-            (((counts >> 8) & 0xff) &&
-             ((counts >> (color->perspective ? 16 : 0)) & 0xff) == 0)) &&
-           (counts & 0xff) + ((counts >> 8) & 0xff) +
-                 ((counts >> 16) & 0xff) == vs->uvs.user_size
-         : counts == (vs->uvs.user_size << interpolation_shift);
+      const bool single_mode_counts =
+         counts == (vs->uvs.user_size << interpolation_shift);
+      const bool counts_32_sum_ok =
+         !(counts >> 24) &&
+         (counts & 0xff) + ((counts >> 8) & 0xff) + ((counts >> 16) & 0xff) ==
+            vs->uvs.user_size;
+      /* The native field model counts interpolation through either the single
+       * mode below or, for layouts mixing modes (including when VS exports
+       * unused varyings of another mode after FS dead-code elimination, e.g.
+       * Alacritty's background pass), the linker's varying counts. G17G's
+       * linear counts live at bits 16..23 and its position-only reads carry no
+       * varying components, so those shapes name their counts explicitly rather
+       * than falling into the single-mode shift. The single-mode shape also
+       * stops at eight varying components and three coefficient bindings
+       * (agx_ppp_hal300_graphics_core_pack); a colour layout past either limit
+       * takes the linker's counts instead. */
+      if (color_varying &&
+          (mixed_cf || (!color->perspective && color->smooth) ||
+           vs->uvs.user_size > 8 || cf->nr_bindings > 3 ||
+           !single_mode_counts))
+         general_varyings = true;
+      const bool counts_ok =
+         general_varyings ? counts_32_sum_ok : single_mode_counts;
       if (batch->generate_primitive_id ||
           batch->linked_varyings.counts_16.opaque[0] != 0 || !counts_ok) {
          /* Every other refusal in this profile is named; this one used to
@@ -15830,19 +15844,6 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       query_index = agx_get_oq_index(batch, ctx->occlusion_query);
    }
 
-   /* The native field model counts interpolation through either the single
-    * mode below or, for layouts mixing modes, the linker's varying counts.
-    * G17G's linear counts live at bits 16..23 and its position-only reads
-    * carry no varying components, so those shapes name their counts
-    * explicitly rather than falling into the single-mode shift. The
-    * single-mode shape also stops at eight varying components and three
-    * coefficient bindings (agx_ppp_hal300_graphics_core_pack); a colour
-    * layout past either limit takes the linker's counts instead. */
-   const bool general_varyings =
-      position_only ||
-      (color_varying &&
-       (mixed_cf || (!color->perspective && color->smooth) ||
-        vs->uvs.user_size > 8 || cf->nr_bindings > 3));
    const uint32_t counts_32 = batch->linked_varyings.counts_32.opaque[0];
 
    const struct agx_ppp_hal300_graphics_fields graphics_fields = {
@@ -15889,8 +15890,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
       .vertex_varying_components = vs->uvs.user_size,
       .fragment_varying_components =
          !color_varying ? 0
-         : mixed_cf ? (counts_32 & 0xff) + ((counts_32 >> 16) & 0xff)
-                    : vs->uvs.user_size,
+         : general_varyings ? (counts_32 & 0xff) + ((counts_32 >> 16) & 0xff)
+                            : vs->uvs.user_size,
       .interpolation = !color_varying || color->perspective
                           ? AGX_PPP_HAL300_SMOOTH
                           : color->smooth ? AGX_PPP_HAL300_LINEAR
