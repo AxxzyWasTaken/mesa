@@ -1661,6 +1661,8 @@ test_copy_image_3d_dispatch(enum agx_chip chip)
    hk_DestroyImage(device, dst3d_h, NULL);
    hk_DestroyImage(device, src3d_h, NULL);
    hk_DestroyImage(device, bc_handle, NULL);
+   free(cmd->tiled_upload_regions);
+   free(cmd->tiled_upload_attach);
    vk_object_base_finish(&buf.vk.base);
    vk_object_base_finish(&cmd->vk.base);
    vk_object_base_finish(&pool->vk.base);
@@ -1877,7 +1879,8 @@ verify_tiled_upload_bit_exact(const struct test_tiled_upload_key *key,
                      origin_y | (test_compact_even16(run >> 1) << 3) | lane_y;
                   const uint32_t rx = x - push->x0;
                   const uint32_t ry = y - push->y0;
-                  if (rx < push->width && ry < push->height) {
+                  if (m < (1u << area_log2) &&
+                      rx < push->width && ry < push->height) {
                      const uint32_t src_off =
                         ry * push->src_pitch_B + rx * key->block_B;
                      const uint32_t dst_off = (tile_el + m) * key->block_B;
@@ -1977,10 +1980,10 @@ test_compressed_tiled_upload(enum agx_chip chip)
       { 256, 256, 9, 1,  0,  0, 128, 128,   0,   0, true  },
       { 256, 256, 9, 2,  0,  0,  64,  64,   0,   0, true  },
       { 256, 256, 9, 3,  0,  0,  32,  32,   0,   0, true  },
-      /* Small tail mips (< 8x8 blocks -> area_log2 < 6) fall back cleanly. */
-      { 256, 256, 9, 4,  0,  0,  16,  16,   0,   0, false },
-      { 256, 256, 9, 5,  0,  0,   8,   8,   0,   0, false },
-      { 256, 256, 9, 6,  0,  0,   4,   4,   0,   0, false },
+      /* Small tail mips (< 8x8 blocks -> area_log2 < 6) use tiled upload. */
+      { 256, 256, 9, 4,  0,  0,  16,  16,   0,   0, true  },
+      { 256, 256, 9, 5,  0,  0,   8,   8,   0,   0, true  },
+      { 256, 256, 9, 6,  0,  0,   4,   4,   0,   0, true  },
       /* Non-zero block-aligned offsets, custom row length, non-zero buf offset. */
       { 256, 256, 1, 0, 16, 12,  80,  68,  64,  96, true  },
       {  96,  96, 1, 0,  8,  4,  40,  44,  32,  48, true  },
@@ -2027,8 +2030,11 @@ test_compressed_tiled_upload(enum agx_chip chip)
          };
 
          reset_counters();
+         free(cmd->tiled_upload_regions);
+         free(cmd->tiled_upload_attach);
          init_cmd(cmd, pool, dev);
          hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+         hk_tiled_upload_pending_drain(cmd);
          assert(cmd->vk.record_result == VK_SUCCESS);
          assert(!cmd->state.meta_overlap);
 
@@ -2092,8 +2098,11 @@ test_compressed_tiled_upload(enum agx_chip chip)
          .pRegions = &reg,
       };
       reset_counters();
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
       init_cmd(cmd, pool, dev);
       hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+      hk_tiled_upload_pending_drain(cmd);
       assert(cmd->vk.record_result == VK_SUCCESS);
       assert(agx2_compute_dispatches == 0);
       assert(copy_image_dispatches == 1);

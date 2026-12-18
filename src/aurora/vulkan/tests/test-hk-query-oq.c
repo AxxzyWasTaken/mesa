@@ -69,6 +69,14 @@ hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd, const VkDependencyInfo *dep)
    (void)dep;
 }
 
+/* No tiled uploads are queued here. */
+void
+hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* hk_cmd_buffer_get_cs_general() serves every stream slot; fixtures never
  * open a graphics or pre-graphics stream through it. */
 void
