@@ -208,6 +208,7 @@ agx3_slot_token_count(const struct agx3_slot_instr *instrs, unsigned n)
 struct agx3_slot_state {
    uint16_t pending, entry_pending, active_reader_slots, active_load_slots;
    uint16_t texture_read_slots, retire_cf_slots, local_store_slots;
+   bool has_reg_slots;
    bool waited[9], reissuable[9], load_overflow[9];
    uint8_t join_class[9], join_count[9], load_count[9];
    uint16_t reg_count[9], reader_count[9];
@@ -882,7 +883,17 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
        * run. */
 #define AGX3_SLOT_SAVE(S)                                                     \
    do {                                                                       \
-      memcpy((S)->reg_slots, reg_slots, token_count * sizeof(reg_slots[0])); \
+      bool _has_reg = false;                                                  \
+      for (unsigned _s = 1; _s <= nslots; ++_s) {                             \
+         if (slot_reg_count[_s]) {                                            \
+            _has_reg = true;                                                  \
+            break;                                                            \
+         }                                                                    \
+      }                                                                       \
+      (S)->has_reg_slots = _has_reg;                                          \
+      if (_has_reg)                                                           \
+         memcpy((S)->reg_slots, reg_slots,                                    \
+                token_count * sizeof(reg_slots[0]));                          \
       if (active_reader_slots)                                                \
          memcpy((S)->reader_slots, reader_slots,                              \
                 token_count * sizeof(reader_slots[0]));                       \
@@ -914,7 +925,20 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    } while (0)
 #define AGX3_SLOT_RESTORE(S)                                                  \
    do {                                                                       \
-      memcpy(reg_slots, (S)->reg_slots, token_count * sizeof(reg_slots[0])); \
+      if ((S)->has_reg_slots) {                                               \
+         memcpy(reg_slots, (S)->reg_slots,                                    \
+                token_count * sizeof(reg_slots[0]));                          \
+      } else {                                                                \
+         bool _cur_reg = false;                                               \
+         for (unsigned _s = 1; _s <= nslots; ++_s) {                          \
+            if (slot_reg_count[_s]) {                                         \
+               _cur_reg = true;                                               \
+               break;                                                         \
+            }                                                                 \
+         }                                                                    \
+         if (_cur_reg)                                                        \
+            memset(reg_slots, 0, token_count * sizeof(reg_slots[0]));         \
+      }                                                                       \
       if ((S)->active_reader_slots) {                                         \
          memcpy(reader_slots, (S)->reader_slots,                              \
                 token_count * sizeof(reader_slots[0]));                       \
@@ -957,15 +981,17 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    } while (0)
 #define AGX3_SLOT_JOIN(S)                                                     \
    do {                                                                       \
-      for (unsigned r = 0; r < token_count; ++r) {                           \
-         const uint16_t _old = reg_slots[r];                                 \
-         const uint16_t _add = (S)->reg_slots[r] & (uint16_t)~_old;          \
-         if (_add) {                                                         \
-            reg_slots[r] = (uint16_t)(_old | _add);                          \
-            u_foreach_bit(_b, _add)                                          \
-               slot_reg_count[_b + 1]++;                                     \
-         }                                                                   \
-      }                                                                      \
+      if ((S)->has_reg_slots) {                                               \
+         for (unsigned r = 0; r < token_count; ++r) {                         \
+            const uint16_t _old = reg_slots[r];                               \
+            const uint16_t _add = (S)->reg_slots[r] & (uint16_t)~_old;        \
+            if (_add) {                                                       \
+               reg_slots[r] = (uint16_t)(_old | _add);                        \
+               u_foreach_bit(_b, _add)                                        \
+                  slot_reg_count[_b + 1]++;                                   \
+            }                                                                 \
+         }                                                                    \
+      }                                                                       \
       if ((S)->active_reader_slots) {                                        \
          if (!reader_slots_init) {                                           \
             memset(reader_slots, 0, token_count * sizeof(reader_slots[0]));  \

@@ -1889,33 +1889,31 @@ reserve_live_in(struct ra_ctx *rctx)
       return;
 
    if (nr_preds == 1) {
-      /* If we don't emit a phi, there is already a unique register. Scan the
-       * predecessor's register map once instead of searching it per live-in.
+      /* If we don't emit a phi, there is already a unique register. Walk the
+       * predecessor's compact live-out list once instead of scanning the full
+       * dense register/spill-slot map.
        */
       agx_block **pred = util_dynarray_begin(&rctx->block->predecessors);
 #ifndef NDEBUG
       unsigned found = 0;
 #endif
 
-      for (unsigned cls = 0; cls < RA_CLASSES; ++cls) {
-         const uint32_t *out = (*pred)->reg_to_ssa_out[cls];
-         if (!out)
+      const struct agx_live_out_reg *out_regs = (*pred)->live_out_regs;
+      const unsigned nr_out = (*pred)->nr_live_out_regs;
+      for (unsigned k = 0; k < nr_out; ++k) {
+         const uint32_t i = out_regs[k].ssa;
+         if (!BITSET_TEST(rctx->visited, i) ||
+             !u_sparse_bitset_test(&rctx->block->live_in, i))
             continue;
 
-         const unsigned bound = rctx->bound[cls];
-         for (unsigned reg = 0; reg < bound; ++reg) {
-            const uint32_t i = out[reg];
-            if (i == ~0u || !BITSET_TEST(rctx->visited, i) ||
-                !u_sparse_bitset_test(&rctx->block->live_in, i))
-               continue;
-
-            assert(rctx->classes[i] == cls);
-            set_ssa_to_reg(rctx, i, reg);
-            BITSET_SET_COUNT(rctx->used_regs[cls], reg, rctx->ncomps[i]);
+         const unsigned cls = out_regs[k].cls;
+         const unsigned reg = out_regs[k].reg;
+         assert(rctx->classes[i] == cls);
+         set_ssa_to_reg(rctx, i, reg);
+         BITSET_SET_COUNT(rctx->used_regs[cls], reg, rctx->ncomps[i]);
 #ifndef NDEBUG
-            found++;
+         found++;
 #endif
-         }
       }
 
 #ifndef NDEBUG
@@ -1981,18 +1979,10 @@ reserve_live_in(struct ra_ctx *rctx)
          continue;
       }
 
-      for (unsigned cls = 0; cls < RA_CLASSES; ++cls) {
-         const uint32_t *out = (*pred)->reg_to_ssa_out[cls];
-         if (!out)
-            continue;
-
-         const unsigned bound = rctx->bound[cls];
-         for (unsigned reg = 0; reg < bound; ++reg) {
-            const uint32_t ssa = out[reg];
-            if (ssa != ~0u)
-               rctx->pred_ssa_to_reg[ssa] = reg;
-         }
-      }
+      const struct agx_live_out_reg *out_regs = (*pred)->live_out_regs;
+      const unsigned nr_out = (*pred)->nr_live_out_regs;
+      for (unsigned k = 0; k < nr_out; ++k)
+         rctx->pred_ssa_to_reg[out_regs[k].ssa] = out_regs[k].reg;
 
       for (struct list_head *n = rctx->block->instructions.next; n != first_old;
            n = n->next) {
@@ -2000,9 +1990,10 @@ reserve_live_in(struct ra_ctx *rctx)
          unsigned i = phi->src[pred_idx].value;
          enum ra_class cls = rctx->classes[i];
          unsigned reg = rctx->pred_ssa_to_reg[i];
-         assert((*pred)->reg_to_ssa_out[cls] != NULL &&
-                reg < rctx->bound[cls] &&
-                (*pred)->reg_to_ssa_out[cls][reg] == i &&
+         assert(reg < rctx->bound[cls] &&
+                (cls == RA_MEM ||
+                 ((*pred)->reg_to_ssa_out[RA_GPR] != NULL &&
+                  (*pred)->reg_to_ssa_out[RA_GPR][reg] == i)) &&
                 "variable not defined in block");
          phi->src[pred_idx].reg = reg;
          phi->src[pred_idx].has_reg = true;
@@ -3596,22 +3587,42 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       agx_set_dests(rctx, I);
    }
 
-   for (unsigned i = 0; i < RA_CLASSES; ++i) {
-      if (rctx->bound[i] == 0) {
-         block->reg_to_ssa_out[i] = NULL;
-         continue;
-      }
-
-      block->reg_to_ssa_out[i] =
-         malloc(rctx->bound[i] * sizeof(*block->reg_to_ssa_out[i]));
+   /* Keep dense reg_to_ssa_out only for RA_GPR (at most AGX_NUM_REGS entries,
+    * also used as the allocated-block sentinel and by parallel-copy temp
+    * selection). Both classes are stored compactly in block->live_out_regs so
+    * reserve_live_in() never allocates, clears, or scans the huge RA_MEM
+    * spill-slot domain.
+    */
+   if (rctx->bound[RA_GPR] > 0) {
+      block->reg_to_ssa_out[RA_GPR] =
+         malloc(rctx->bound[RA_GPR] * sizeof(*block->reg_to_ssa_out[RA_GPR]));
 
       /* Initialize with sentinel so we don't have unused regs mapping to r0 */
-      memset(block->reg_to_ssa_out[i], 0xFF,
-             rctx->bound[i] * sizeof(*block->reg_to_ssa_out[i]));
+      memset(block->reg_to_ssa_out[RA_GPR], 0xFF,
+             rctx->bound[RA_GPR] * sizeof(*block->reg_to_ssa_out[RA_GPR]));
+   } else {
+      block->reg_to_ssa_out[RA_GPR] = NULL;
    }
+   block->reg_to_ssa_out[RA_MEM] = NULL;
 
+   unsigned nr_live_out = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i)
+      nr_live_out++;
+
+   block->nr_live_out_regs = nr_live_out;
+   block->live_out_regs =
+      nr_live_out ? malloc(nr_live_out * sizeof(*block->live_out_regs)) : NULL;
+   unsigned out_k = 0;
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
-      block->reg_to_ssa_out[rctx->classes[i]][rctx->ssa_to_reg[i]] = i;
+      const enum ra_class cls = rctx->classes[i];
+      const uint16_t reg = rctx->ssa_to_reg[i];
+      if (cls == RA_GPR)
+         block->reg_to_ssa_out[RA_GPR][reg] = i;
+      block->live_out_regs[out_k++] = (struct agx_live_out_reg){
+         .ssa = i,
+         .reg = reg,
+         .cls = (uint8_t)cls,
+      };
    }
 
    /* Also record phi targets if a loop header contained only phis. */
@@ -5786,6 +5797,9 @@ cleanup:
          free(block->reg_to_ssa_out[i]);
          block->reg_to_ssa_out[i] = NULL;
       }
+      free(block->live_out_regs);
+      block->live_out_regs = NULL;
+      block->nr_live_out_regs = 0;
    }
 
    free(pred_ssa_to_reg);

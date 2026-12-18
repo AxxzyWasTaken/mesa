@@ -661,6 +661,12 @@ agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
 
 struct agx_block;
 
+struct agx_live_out_reg {
+   uint32_t ssa;
+   uint16_t reg;
+   uint8_t cls;
+};
+
 typedef struct agx_block {
    /* Link to next block. Must be first */
    struct list_head link;
@@ -693,10 +699,14 @@ typedef struct agx_block {
    BITSET_DECLARE(reg_live_out, AGX_NUM_REGS);
 
    /* For visited blocks during register assignment and live-out registers, the
-    * mapping of registers to SSA names at the end of the block. This is dense,
-    * unlike its inverse.
+    * mapping of registers to SSA names at the end of the block. Only RA_GPR
+    * uses the dense table; live_out_regs stores the compact list for both
+    * classes so reserve_live_in() runs in O(|live_out|) instead of scanning
+    * the full RA_MEM spill-slot domain.
     */
    uint32_t *reg_to_ssa_out[2];
+   struct agx_live_out_reg *live_out_regs;
+   uint32_t nr_live_out_regs;
 
    /* Is this block a loop header? If not, all of its predecessors precede it in
     * source order.
