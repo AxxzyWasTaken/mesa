@@ -1748,6 +1748,11 @@ bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
+bool agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
+                                    const struct agx_shader_info *cand,
+                                    unsigned trial_max_dist);
+bool agx3c_frag_sink_rescued_tie_better(const struct agx_shader_info *base,
+                                        const struct agx_shader_info *cand);
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,

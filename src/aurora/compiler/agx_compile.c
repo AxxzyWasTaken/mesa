@@ -26304,6 +26304,75 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
 }
 
 bool
+agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,
+                               const struct agx_shader_info *cand,
+                               unsigned trial_max_dist)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs ||
+       trial_max_dist == 0)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+   if (base_spills == 0 || cand_spills >= base_spills)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+   const unsigned base_scratch = agx_effective_scratch_B(base);
+   const unsigned cand_scratch = agx_effective_scratch_B(cand);
+   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
+   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
+
+   return cand_threads >= base_threads &&
+          cand->stats.spills <= base->stats.spills &&
+          cand->stats.fills <= base->stats.fills &&
+          cand_scratch <= base_scratch &&
+          cand->device_loads <= base->device_loads &&
+          cand->shared_loads <= base->shared_loads &&
+          cand->stats.texture_operations == base->stats.texture_operations &&
+          cand->stats.carriers <= base->stats.carriers &&
+          cand->stats.cf_drains <= base->stats.cf_drains &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          cand->stats.instrs <= base->stats.instrs + air_slack &&
+          cand->stats.native <= base->stats.native + native_slack &&
+          cand->stats.staging_copies <=
+             base->stats.staging_copies + staging_slack;
+}
+
+bool
+agx3c_frag_sink_rescued_tie_better(const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   if (agx_spill_ops(&cand->stats) != agx_spill_ops(&base->stats) ||
+       agx_effective_scratch_B(cand) != agx_effective_scratch_B(base))
+      return false;
+
+   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
+   const unsigned native_slack = MAX2(8u, base->stats.native / 32);
+   if (cand->stats.texture_operations != base->stats.texture_operations ||
+       cand->device_loads > base->device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.carriers > base->stats.carriers ||
+       cand->stats.instrs > base->stats.instrs + air_slack ||
+       cand->stats.native > base->stats.native + native_slack)
+      return false;
+
+   return cand->stats.carriers < base->stats.carriers ||
+          cand->stats.cf_drains < base->stats.cf_drains ||
+          (cand->stats.instrs < base->stats.instrs &&
+           cand->stats.native <= base->stats.native);
+}
+
+bool
 agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand)
 {
@@ -26960,6 +27029,63 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
       }
    }
+   /* On spilling AGX3C (M5) fragment shaders with active load hoisting, try
+    * per-block RA-demand-capped load hoisting so non-peak blocks keep full
+    * 64-instruction hoisting while spilling peak blocks stop raising pressure.
+    * Keep strictly when spill operations drop without losing hoisting or
+    * regressing occupancy, scratch, memory loads, or scoreboard costs. */
+   bool fs_spill_ra_hoist_rescued = false;
+   if (hoist_window == AGX_HOIST_WINDOW && can_retry && m5_main &&
+       hoist_max_dist > 0 && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       agx_spill_ops(&out->stats) > 0) {
+      static const unsigned spill_ra_caps[] = {
+         AGX_HOIST_RA_CAP_TIER,
+         AGX_HOIST_RA_CAP_TIER_SAFE,
+      };
+      for (unsigned ri = 0; ri < ARRAY_SIZE(spill_ra_caps); ++ri) {
+         if (agx_spill_ops(&out->stats) == 0)
+            break;
+         const unsigned cap = spill_ra_caps[ri];
+
+         struct util_dynarray trial = {0};
+         bool ok = true;
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            ok = data != NULL;
+            if (ok)
+               memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         unsigned trial_max_dist = 0;
+         ok = ok && agx_compile_function_nir(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
+            &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, AGX_HOIST_WINDOW,
+            cap, 0, 0, 0, &trial_max_dist, NULL);
+         if (ok && agx3c_fs_spill_ra_hoist_better(out, &info, trial_max_dist)) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            fs_spill_ra_hoist_rescued = true;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            selected_hoist_ra_cap = cap;
+            hoist_max_dist = trial_max_dist;
+         } else {
+            util_dynarray_fini(&trial);
+            char *buf = agx_refusal_buffer(false);
+            if (buf)
+               memcpy(buf, refusal, strlen(refusal) + 1);
+         }
+      }
+   }
    const bool try_unhoisted =
       agx_needs_unhoisted_trial(hoist_window, compiled, hoist_max_dist);
 
@@ -27232,8 +27358,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    if (!compiled)
       return false;
-   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
+   if (!retry_remat || out->stats.instrs > AGX_MAX_TRIAL_INSTRS) {
+      out->fs_spill_ra_hoist_rescued = fs_spill_ra_hoist_rescued;
       return true;
+   }
 
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
 
@@ -28174,6 +28302,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
+   out->fs_spill_ra_hoist_rescued = fs_spill_ra_hoist_rescued;
    return true;
 }
 
@@ -29904,8 +30033,10 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    bool ok = agx_compile_backend_once(nir, key, out, post_opt_progress,
                                       uses_scs, opt_select_shifted_half,
                                       cprog_rejected, false);
+   const bool rescued_by_ra_hoist = out->info.fs_spill_ra_hoist_rescued;
    if (retry_nir && ok && (!cprog_rejected || !*cprog_rejected) &&
-       (agx_spill_ops(&out->info.stats) > 0 || out->info.scratch_size > 0)) {
+       (agx_spill_ops(&out->info.stats) > 0 || out->info.scratch_size > 0 ||
+        rescued_by_ra_hoist)) {
       struct agx_shader_part retry_out = saved_out;
       struct agx_shader_key retry_key = saved_key;
       const bool retry_ok = agx_compile_backend_once(
@@ -29920,11 +30051,15 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
          const unsigned retry_spills = agx_spill_ops(&retry_out.info.stats);
          const unsigned base_scratch = out->info.scratch_size;
          const unsigned retry_scratch = retry_out.info.scratch_size;
+         const bool better_rescued_tie =
+            rescued_by_ra_hoist &&
+            agx3c_frag_sink_rescued_tie_better(&out->info, &retry_out.info);
          if (retry_occ > base_occ ||
              (retry_occ >= base_occ &&
               (retry_spills < base_spills ||
                (retry_spills == base_spills &&
-                retry_scratch < base_scratch)))) {
+                retry_scratch < base_scratch) ||
+               better_rescued_tie))) {
             free(out->binary);
             *out = retry_out;
             *key = retry_key;
