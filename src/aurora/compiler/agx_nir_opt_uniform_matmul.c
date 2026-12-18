@@ -795,6 +795,9 @@ cleanup:
       table[idx].valid = false;
       node_id[idx] = -1;
    }
+   pool[UEXPR_ZERO].emitted = NULL;
+   pool[UEXPR_ONE].emitted = NULL;
+   pool[UEXPR_NEG_ONE].emitted = NULL;
    if (ctx.nr_uexpr > 3)
       memset(pool + 3, 0, (ctx.nr_uexpr - 3) * sizeof(*pool));
    return progress;
