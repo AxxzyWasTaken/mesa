@@ -578,6 +578,9 @@ struct hk_device {
        * empty checks. */
       uint32_t pending_count;
       uint32_t gpu_access_count;
+      /* 64-bit bloom mask of handles currently present in pending[] (under lock),
+       * for O(1) rejection of disjoint pools in hk_query_stamps_conflict(). */
+      uint64_t pending_handle_mask;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
@@ -589,6 +592,11 @@ struct hk_device {
       struct util_dynarray gpu_access;
       size_t gpu_access_prune_threshold;
       size_t gpu_access_updates_since_prune;
+      /* 2-way direct-mapped hint table into gpu_access[] (0 = empty, else
+       * index + 1) keyed on (handle, queue, start_B, end_B). Every probe
+       * validates index < count and exact key match, so prune/collapse need
+       * no rebuild. */
+      uint32_t gpu_access_hint[512];
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab

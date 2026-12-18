@@ -4700,6 +4700,9 @@ check_host_ts_alias_and_hazards(void)
          hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                                  req3);
          hk_sync_assign_submit_slots(cmd);
+         hk_cmd_buffer_finalize_submit_flags(cmd);
+         assert((cmd->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) != 0);
+         assert(cmd->submit_summary.last_mask[HK_SYNC_CDM] == 0);
 
          struct vk_command_buffer *in_cmds[1] = {&cmd->vk};
          struct vk_queue_submit src_sub = {
@@ -4733,6 +4736,7 @@ check_host_ts_alias_and_hazards(void)
 
          struct hk_cmd_buffer *mat_cb =
             (struct hk_cmd_buffer *)dst_sub.command_buffers[0];
+         assert((mat_cb->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) == 0);
          assert(list_length(&mat_cb->control_streams) == 4);
          struct hk_cs *ms[4];
          unsigned idx = 0;
@@ -4762,6 +4766,7 @@ check_host_ts_alias_and_hazards(void)
          assert(resolved[3].index == 2 &&
                 resolved[3].barrier[HK_SYNC_VDM] == 1 &&
                 resolved[3].barrier[HK_SYNC_CDM] == 2);
+         assert(q.sync.last_absolute[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM] == 2);
 
          free(strip_heap);
          list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams,
@@ -5507,10 +5512,14 @@ main(int argc, char **argv)
    for (unsigned q = 0; q < ARRAY_SIZE(many_queues); ++q)
       hk_query_stamps_clear_queue(&dev, &many_queues[q]);
 
-   /* Conflict scan budget: a retired stamp followed by > 4096 live stamps
-    * fails closed in O(1) bounded time without retiring in place or rebuilding
-    * the hash index under the lock. Keep point 199 unsignalled while inserting
-    * all stamps so insertion-time pruning cannot remove it before the checks. */
+   /* Hash-indexed conflict lookup vs linear scan budget: with > 4096 live
+    * stamps, small aligned ranges resolve via slot_index in O(words * queues)
+    * without hitting the linear scan budget or mutating pending[]/slot_index[],
+    * disjoint pools reject in O(1) via pending_handle_mask, while a large
+    * range (> 256 words) falls back to the budgeted linear scan and fails
+    * closed in O(1) bounded time without retiring or rebuilding. Keep point
+    * 199 unsignalled while inserting all stamps so insertion-time pruning
+    * cannot remove it before the checks. */
    p_atomic_set(&q1.drm.signalled_value, 198);
    mock_syncobj_points[1] = 198;
    const size_t base_budget_size = dev.query_stamps.pending.size;
@@ -5539,14 +5548,31 @@ main(int argc, char **argv)
    p_atomic_set(&q1.drm.signalled_value, 199);
    mock_syncobj_points[1] = 199;
    uint32_t *const slot_index_before = dev.query_stamps.slot_index;
+   /* Retired slot [0, 8) resolves cleanly via O(1) hash probe (no false budget fail). */
    init_cdm_cs(&cons);
    hk_cs_note_query_range(&cons, 300, 0, 8);
-   assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(!hk_query_stamps_conflict(&dev, &q1, 201, &cons));
    assert(dev.query_stamps.pending.size == before_budget_check);
    assert(dev.query_stamps.slot_index == slot_index_before);
    util_dynarray_fini(&cons.query_access_ranges);
+   /* Live slot [8, 16) still reports conflict via hash probe (both other submit and same submit). */
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 300, 8, 16);
+   assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(hk_query_stamps_conflict(&dev, &q1, 200, &cons));
+   util_dynarray_fini(&cons.query_access_ranges);
+   /* Disjoint pool rejects in O(1) via pending_handle_mask without touching pending[]. */
    init_cdm_cs(&cons);
    hk_cs_note_query_range(&cons, 301, 0, 8);
+   assert(!hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(dev.query_stamps.pending.size == before_budget_check);
+   assert(dev.query_stamps.slot_index == slot_index_before);
+   util_dynarray_fini(&cons.query_access_ranges);
+   /* Large non-overlapping range (> 256 words) on same handle falls back to
+    * the linear scan and fails closed on HK_QUERY_STAMPS_CONFLICT_BUDGET
+    * without mutating pending[] or slot_index[]. */
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 300, 5000 * 8, 5300 * 8);
    assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
    assert(dev.query_stamps.pending.size == before_budget_check);
    assert(dev.query_stamps.slot_index == slot_index_before);
@@ -5851,6 +5877,68 @@ main(int argc, char **argv)
    check_host_qcopy_heap_reset_and_monotonic();
    check_host_qcopy_robust_index_unshatter();
    check_host_ts_alias_and_hazards();
+   /* Verify 2-way gpu_access_hint deduplicates across >64 distinct entries
+    * and remains sound across prune/reuse without growing unboundedly. */
+   {
+      struct hk_device hdev;
+      memset(&hdev, 0, sizeof(hdev));
+      hdev.dev.fd = -1;
+      hdev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      hk_query_stamps_init(&hdev);
+
+      struct hk_queue hq;
+      memset(&hq, 0, sizeof(hq));
+      p_atomic_set(&hq.drm.signalled_value, 0);
+
+      for (uint32_t i = 0; i < 80; ++i) {
+         struct hk_cs cs;
+         init_cdm_cs(&cs);
+         hk_cs_note_query_range(&cs, 100u + i, 0, 8);
+         hk_query_stamps_note_cs(&hdev, &hq, 10, &cs);
+         util_dynarray_fini(&cs.query_access_ranges);
+      }
+      assert(hdev.query_stamps.gpu_access_count == 80);
+
+      /* Re-noting entry 0 (far past the old 64-entry scan window) hits the
+       * 2-way hint table in O(1) and updates its point in place. */
+      struct hk_cs dup_cs;
+      init_cdm_cs(&dup_cs);
+      hk_cs_note_query_range(&dup_cs, 100u, 0, 8);
+      hk_query_stamps_note_cs(&hdev, &hq, 25, &dup_cs);
+      util_dynarray_fini(&dup_cs.query_access_ranges);
+      assert(hdev.query_stamps.gpu_access_count == 80);
+
+      /* Advance signalled_value past point 10 and trigger prune: entry 0
+       * (point 25) survives while stale hint indices remain safe. */
+      p_atomic_set(&hq.drm.signalled_value, 15);
+      hdev.query_stamps.gpu_access_prune_threshold = 1;
+      struct hk_cs post_cs;
+      init_cdm_cs(&post_cs);
+      hk_cs_note_query_range(&post_cs, 999u, 0, 8);
+      hk_query_stamps_note_cs(&hdev, &hq, 30, &post_cs);
+      util_dynarray_fini(&post_cs.query_access_ranges);
+      assert(hdev.query_stamps.gpu_access_count == 2);
+
+      /* Entry 0 (handle 100, point 25) still conflicts with host reset while
+       * pruned entry 1 (handle 101, point 10) does not. */
+      struct hk_query_pool p100 = {
+         .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+         .handle = 100u,
+         .query_stride = sizeof(uint64_t),
+      };
+      struct hk_query_pool p101 = {
+         .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+         .handle = 101u,
+         .query_stride = sizeof(uint64_t),
+      };
+      struct hk_ts_query_reset r100 = {.pool = &p100, .first_query = 0, .query_count = 1};
+      struct hk_ts_query_reset r101 = {.pool = &p101, .first_query = 0, .query_count = 1};
+      assert(hk_query_stamps_host_reset_conflict(&hdev, &r100, 1, NULL));
+      assert(!hk_query_stamps_host_reset_conflict(&hdev, &r101, 1, NULL));
+
+      hk_query_stamps_finish(&hdev);
+   }
+
    puts("hk_query_stamps: ok");
    return 0;
 }

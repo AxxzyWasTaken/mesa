@@ -5702,6 +5702,9 @@ hk_queue_materialize_ts_aliases(
 
       struct hk_cmd_buffer *mat_cb = &out_cbs[cb_pos++];
       *mat_cb = *src_cb;
+      /* Materialization splices CDM carrier streams and updates sync.req/last
+       * on HK_SYNC_CDM, invalidating the copied precomputed submit_summary. */
+      mat_cb->submit_flags = 0;
       list_inithead(&mat_cb->control_streams);
       out_cmds[c] = &mat_cb->vk;
 
@@ -6091,57 +6094,82 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
       const bool check_uts = i == 0 && cmdbuf->sync.has_unordered_start_ts;
 
-      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         recorded_sq_count[hk_sync_sq(cs)]++;
-         if (unlikely(hk_cs_end_alias_count(cs) > 0))
+      if (likely((cmdbuf->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) &&
+                 !check_uts)) {
+         const struct hk_cmd_submit_summary *s = &cmdbuf->submit_summary;
+         recorded_sq_count[HK_SYNC_VDM] += s->sq_count[HK_SYNC_VDM];
+         recorded_sq_count[HK_SYNC_CDM] += s->sq_count[HK_SYNC_CDM];
+         est_payload_bytes += s->est_payload_bytes;
+         if (unlikely(s->has_ts_alias))
             has_ts_alias_candidates = true;
-         if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
-             cs->timestamp.start.handle)
-            uts_cs = cs;
-         if (cs->type == HK_CS_VDM) {
-            if (unlikely(check_render_rq)) {
-               if (cs->gen1_native_vertex_rq)
-                  render_rq |= HK_RENDER_RQ_VERTEX;
-               if (cs->gen1_native_fragment_rq)
-                  render_rq |= HK_RENDER_RQ_FRAGMENT;
-            }
-            est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 (has_g18_render_res
-                                     ? sizeof(struct drm_asahi_cmd_render_g18)
-                                     : sizeof(struct drm_asahi_cmd_render_staged));
-            if (fragment_attachments) {
+         if (dev->host_qcopy_enabled && unlikely(s->has_host_qcopy))
+            has_host_qcopy_candidates = true;
+         if (dev->host_qreset_enabled && unlikely(s->has_host_qreset))
+            has_host_qreset_candidates = true;
+         if (unlikely(check_render_rq)) {
+            if (s->has_vertex_rq)
+               render_rq |= HK_RENDER_RQ_VERTEX;
+            if (s->has_fragment_rq)
+               render_rq |= HK_RENDER_RQ_FRAGMENT;
+         }
+      } else {
+         list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+            recorded_sq_count[hk_sync_sq(cs)]++;
+            if (unlikely(hk_cs_end_alias_count(cs) > 0))
+               has_ts_alias_candidates = true;
+            if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
+                cs->timestamp.start.handle)
+               uts_cs = cs;
+            if (cs->type == HK_CS_VDM) {
+               if (unlikely(check_render_rq)) {
+                  if (cs->gen1_native_vertex_rq)
+                     render_rq |= HK_RENDER_RQ_VERTEX;
+                  if (cs->gen1_native_fragment_rq)
+                     render_rq |= HK_RENDER_RQ_FRAGMENT;
+               }
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
-                  MIN2(cs->fragment_attachments.count,
-                       dev->dev.params.max_attachments) *
-                     sizeof(struct drm_asahi_attachment);
-            }
-            if (has_render_res) {
-               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                    sizeof(struct drm_asahi_render_program_v2) *
-                                       (1 + cs->gen1_native_vertex_rq +
-                                        cs->gen1_native_fragment_rq) +
-                                    cs->render_resources.size;
-            }
-         } else {
-            if (dev->host_qcopy_enabled && unlikely(cs->host_qcopies.size != 0))
-               has_host_qcopy_candidates = true;
-            if (dev->host_qreset_enabled && unlikely(cs->ts_qresets.size != 0))
-               has_host_qreset_candidates = true;
-            est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 (has_g18_compute_res
-                                     ? sizeof(struct drm_asahi_cmd_compute_g18)
-                                     : sizeof(struct drm_asahi_cmd_compute_with_prior));
-            if (native_attachments) {
+                  (has_g18_render_res
+                      ? sizeof(struct drm_asahi_cmd_render_g18)
+                      : sizeof(struct drm_asahi_cmd_render_staged));
+               if (fragment_attachments) {
+                  est_payload_bytes +=
+                     sizeof(struct drm_asahi_cmd_header) +
+                     MIN2(cs->fragment_attachments.count,
+                          dev->dev.params.max_attachments) *
+                        sizeof(struct drm_asahi_attachment);
+               }
+               if (has_render_res) {
+                  est_payload_bytes +=
+                     sizeof(struct drm_asahi_cmd_header) +
+                     sizeof(struct drm_asahi_render_program_v2) *
+                        (1 + cs->gen1_native_vertex_rq +
+                         cs->gen1_native_fragment_rq) +
+                     cs->render_resources.size;
+               }
+            } else {
+               if (dev->host_qcopy_enabled &&
+                   unlikely(cs->host_qcopies.size != 0))
+                  has_host_qcopy_candidates = true;
+               if (dev->host_qreset_enabled &&
+                   unlikely(cs->ts_qresets.size != 0))
+                  has_host_qreset_candidates = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
-                  MIN2(cs->compute_attachments.count,
-                       dev->dev.params.max_attachments) *
-                     sizeof(struct drm_asahi_attachment);
-            }
-            if (has_compute_res) {
-               est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                    cs->compute_resources.size;
+                  (has_g18_compute_res
+                      ? sizeof(struct drm_asahi_cmd_compute_g18)
+                      : sizeof(struct drm_asahi_cmd_compute_with_prior));
+               if (native_attachments) {
+                  est_payload_bytes +=
+                     sizeof(struct drm_asahi_cmd_header) +
+                     MIN2(cs->compute_attachments.count,
+                          dev->dev.params.max_attachments) *
+                        sizeof(struct drm_asahi_attachment);
+               }
+               if (has_compute_res) {
+                  est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
+                                       cs->compute_resources.size;
+               }
             }
          }
       }
@@ -7600,7 +7628,9 @@ check_ts_aliases:
             continue;
          }
 
-         const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
+         const bool deferrable =
+            unlikely(cs->sync.heap_reset_only) &&
+            hk_sync_cs_is_deferrable_heap_reset(queue, cs);
          if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
             u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
                if (deferred[hs].cs) {
@@ -15960,9 +15990,21 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
       *submit_has_host_wait_out = submit_has_host_wait;
    if (submit_has_external_wait_out)
       *submit_has_external_wait_out = submit_has_external_wait;
-   return submit_has_host_wait || submit_has_external_wait ||
-          hk_queue_has_pending_host_wait(dev, queue) ||
-          hk_device_has_pending_external_wait(dev, queue);
+   if (submit_has_host_wait || submit_has_external_wait)
+      return true;
+   if (queue && (hk_single_queue_has_pending_host_wait(dev, queue) ||
+                 hk_single_queue_has_pending_external_wait_atomic(dev, queue)))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue &&
+             (hk_single_queue_has_pending_host_wait(dev, other) ||
+              hk_single_queue_has_pending_external_wait_atomic(dev, other)))
+            return true;
+      }
+   }
+   return false;
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
