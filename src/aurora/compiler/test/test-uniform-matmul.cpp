@@ -364,3 +364,52 @@ TEST(UniformMatmul, SkipsHighFanoutLowRoiUniformExpansion)
    EXPECT_FALSE(agx_nir_opt_uniform_matmul(b_skip.shader, false));
    ralloc_free(b_skip.shader);
 }
+
+TEST(UniformMatmul, ResetsConstantUexprCacheAcrossSiblingBlocks)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "sibling-const-uexpr");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *y = nir_u2f32(&b, nir_channel(&b, lid, 1));
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, lid, 2), 0);
+
+   nir_def *u0 = load_u32_f(&b, 0);
+   nir_def *u1 = load_u32_f(&b, 4);
+   nir_def *u2 = load_u32_f(&b, 8);
+   nir_def *u3 = load_u32_f(&b, 12);
+
+   auto emit_branch = [&](uint64_t addr_pos, uint64_t addr_neg,
+                          nir_def **out_pos, nir_def **out_neg) {
+      /* Winning 2-basis affine chain (10 ops -> 4 ops across two sinks) whose
+       * biases emit both UEXPR_ONE (1.0f) and UEXPR_NEG_ONE (-1.0f) in Pass 4. */
+      nir_def *t0 = nir_ffma(&b, x, u0, nir_fmul(&b, y, u1));
+      nir_def *t1 = nir_ffma(&b, t0, u2, nir_fmul(&b, x, u3));
+      nir_def *t2 = nir_ffma(&b, t1, u0, nir_fmul(&b, y, u2));
+      nir_def *t3 = nir_ffma(&b, t2, u1, nir_fmul(&b, x, u3));
+      nir_def *r_pos = nir_fadd(&b, t3, nir_imm_float(&b, 1.0f));
+      nir_def *r_neg = nir_fadd(&b, t3, nir_imm_float(&b, -1.0f));
+      nir_store_global(&b, r_pos, nir_imm_int64(&b, addr_pos));
+      nir_store_global(&b, r_neg, nir_imm_int64(&b, addr_neg));
+      *out_pos = r_pos;
+      *out_neg = r_neg;
+   };
+
+   nir_def *then_pos = NULL, *then_neg = NULL;
+   nir_def *else_pos = NULL, *else_neg = NULL;
+
+   nir_push_if(&b, cond);
+   emit_branch(0x1000, 0x1010, &then_pos, &then_neg);
+   nir_push_else(&b, NULL);
+   emit_branch(0x2000, 0x2010, &else_pos, &else_neg);
+   nir_pop_if(&b, NULL);
+
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   EXPECT_TRUE(nir_def_is_unused(then_pos));
+   EXPECT_TRUE(nir_def_is_unused(then_neg));
+   EXPECT_TRUE(nir_def_is_unused(else_pos));
+   EXPECT_TRUE(nir_def_is_unused(else_neg));
+   nir_validate_shader(b.shader, "sibling blocks constant uexpr dominance");
+   ralloc_free(b.shader);
+}
