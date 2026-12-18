@@ -29,17 +29,15 @@
 
 struct ax_reader {
    global const uint *data;
-   uint w, end_w, end_mask, rb, w0, w1;
+   uint w, last_w, last_mask, rb, w0, w1;
 };
 
+/* Branchless bounded word load; requires end_B > 0 (last_w < data_words). */
 static inline uint
-ax_word_fast(global const uint *data, uint i, uint end_w, uint end_mask)
+ax_word_fast(global const uint *data, uint i, uint last_w, uint last_mask)
 {
-   if (i < end_w)
-      return data[i];
-   if (i == end_w)
-      return end_mask ? (data[i] & end_mask) : 0u;
-   return 0u;
+   uint v = data[min(i, last_w)];
+   return i < last_w ? v : (i == last_w ? (v & last_mask) : 0u);
 }
 
 static inline void
@@ -48,12 +46,12 @@ ax_rinit(struct ax_reader *r, global const uint *data, uint byte_addr,
 {
    uint tail = end_B & 3u;
    r->data = data;
-   r->end_w = end_B >> 2;
-   r->end_mask = tail ? ((1u << (tail * 8u)) - 1u) : 0u;
+   r->last_w = (end_B - 1u) >> 2;
+   r->last_mask = tail ? ((1u << (tail * 8u)) - 1u) : 0xffffffffu;
    r->w = byte_addr >> 2;
    r->rb = (byte_addr & 3u) * 8u;
-   r->w0 = ax_word_fast(data, r->w, r->end_w, r->end_mask);
-   r->w1 = ax_word_fast(data, r->w + 1u, r->end_w, r->end_mask);
+   r->w0 = ax_word_fast(data, r->w, r->last_w, r->last_mask);
+   r->w1 = ax_word_fast(data, r->w + 1u, r->last_w, r->last_mask);
 }
 
 /* Single-byte bounded read for 1-byte/2-byte constant blocks. */
@@ -65,20 +63,25 @@ ax_read_u8(global const uint *data, uint byte_addr, uint end_B)
    return (data[byte_addr >> 2] >> ((byte_addr & 3u) * 8u)) & 0xffu;
 }
 
-/* LSB-first, n <= 16. */
+/* LSB-first, n <= 16, with precomputed bitmask. */
 static inline uint
-ax_rget(struct ax_reader *r, uint n)
+ax_rget_m(struct ax_reader *r, uint n, uint mask)
 {
-   uint v = ((r->w0 >> r->rb) | ((r->w1 << 1) << (31u - r->rb))) &
-            ((1u << n) - 1u);
+   uint v = ((r->w0 >> r->rb) | ((r->w1 << 1) << (31u - r->rb))) & mask;
    r->rb += n;
    if (r->rb >= 32u) {
       r->rb -= 32u;
       r->w += 1u;
       r->w0 = r->w1;
-      r->w1 = ax_word_fast(r->data, r->w + 1u, r->end_w, r->end_mask);
+      r->w1 = ax_word_fast(r->data, r->w + 1u, r->last_w, r->last_mask);
    }
    return v;
+}
+
+static inline uint
+ax_rget(struct ax_reader *r, uint n)
+{
+   return ax_rget_m(r, n, (1u << n) - 1u);
 }
 
 static inline int
@@ -89,15 +92,29 @@ ax_sget(struct ax_reader *r, uint n)
    return (int)(raw ^ sg) - (int)sg;
 }
 
-/* Per-8-sample residual group width and bias (W >= 1). */
-static inline void
-ax_group_params(uint g, uint M, uint W, int B, bool zero, uint *w_out,
-                int *b_out)
+/* Precomputed per-8-sample residual group parameters (W >= 1). */
+struct ax_group {
+   uint w, mask, sg;
+   int sg_plus_b;
+};
+
+static inline struct ax_group
+ax_group_init(uint g, uint M, uint W, int B, bool zero)
 {
    uint red = (M >> (2u * g)) & 3u;
    uint w = zero ? 0u : (W > red ? W - red : 0u);
-   *w_out = w;
-   *b_out = w == W ? B : 0;
+   uint mask = (1u << w) - 1u;
+   uint sg = (1u << w) >> 1;
+   int b = w == W ? B : 0;
+   struct ax_group gr = {w, mask, sg, (int)sg + b};
+   return gr;
+}
+
+static inline int
+ax_sget_g(struct ax_reader *r, struct ax_group gr)
+{
+   uint raw = ax_rget_m(r, gr.w, gr.mask);
+   return (int)(raw ^ gr.sg) - gr.sg_plus_b;
 }
 
 /* Element index inside the 8x4 Morton pair for pixel (x, r). */
@@ -353,9 +370,9 @@ ax03_decode_y(uint gid, global const uint *data, uint data_words,
 
 
    /* Fast path: zero (m == 0) or constant (m == 1) block without s[32]. */
-   if (m <= 1u) {
+   if (m <= 1u || end_B == 0u) {
       uint fill = 0u;
-      if (m == 1u) {
+      if (m == 1u && end_B != 0u) {
          struct ax_reader rd;
          ax_rinit(&rd, data, start_B, end_B);
          uint v = ax03_px((short)ax_rget(&rd, 10u));
@@ -379,14 +396,13 @@ ax03_decode_y(uint gid, global const uint *data, uint data_words,
       short anchor = (short)ax_rget(&rd, 10u);
       uint M = mapped ? ax_rget(&rd, 8u) : 0u;
       int B = biased ? ax_sget(&rd, W) : 0;
-      uint wg[4];
-      int bg[4];
-      for (uint g = 0; g < 4u; g++)
-         ax_group_params(g, M, W, B, false, &wg[g], &bg[g]);
+      struct ax_group gr = ax_group_init(0u, M, W, B, false);
       s[0] = 0;
       for (uint j = 0; j < 31u; j++) {
-         uint g = (j + 1u) >> 3;
-         s[j + 1u] = (short)(ax_sget(&rd, wg[g]) - bg[g]);
+         uint idx = j + 1u;
+         if ((idx & 7u) == 0u)
+            gr = ax_group_init(idx >> 3, M, W, B, false);
+         s[idx] = (short)ax_sget_g(&rd, gr);
       }
       if (m & 64u)
          ax_tree(s, anchor);
@@ -418,9 +434,9 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
 
 
    /* Fast path: zero (m == 0) or constant (m == 2) block without cb/cr[32]. */
-   if (m == 0u || m == 2u) {
+   if (m == 0u || m == 2u || end_B == 0u) {
       uint fill = 0u;
-      if (m == 2u) {
+      if (m == 2u && end_B != 0u) {
          struct ax_reader rd;
          ax_rinit(&rd, data, start_B, end_B);
          short a = (short)ax_rget(&rd, 10u);
@@ -448,18 +464,21 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
       uint Mr = (fr & 4u) ? ax_rget(&rd, 8u) : 0u;
       int Bb = (fb & 8u) ? ax_sget(&rd, Wb) : 0;
       int Br = (fr & 8u) ? ax_sget(&rd, Wr) : 0;
-      uint wb[4], wr[4];
-      int bb[4], br[4];
-      for (uint g = 0; g < 4u; g++) {
-         ax_group_params(g, Mb, Wb, Bb, (fb & 2u) != 0u, &wb[g], &bb[g]);
-         ax_group_params(g, Mr, Wr, Br, (fr & 2u) != 0u, &wr[g], &br[g]);
-      }
+      bool zb = (fb & 2u) != 0u;
+      bool zr = (fr & 2u) != 0u;
+      struct ax_group gb = ax_group_init(0u, Mb, Wb, Bb, zb);
+      struct ax_group gr = ax_group_init(0u, Mr, Wr, Br, zr);
       cb[0] = 0;
       cr[0] = 0;
       for (uint j = 0; j < 31u; j++) {
-         uint g = (j + 1u) >> 3;
-         cb[j + 1u] = (short)(ax_sget(&rd, wb[g]) - bb[g]);
-         cr[j + 1u] = (short)(ax_sget(&rd, wr[g]) - br[g]);
+         uint idx = j + 1u;
+         if ((idx & 7u) == 0u) {
+            uint g = idx >> 3;
+            gb = ax_group_init(g, Mb, Wb, Bb, zb);
+            gr = ax_group_init(g, Mr, Wr, Br, zr);
+         }
+         cb[idx] = (short)ax_sget_g(&rd, gb);
+         cr[idx] = (short)ax_sget_g(&rd, gr);
       }
       if (fb & 1u)
          ax_tree(cb, ab);
@@ -503,8 +522,8 @@ ax12_decode_y(uint gid, global const uint *data, uint data_words,
    uint len_m1 = m & 0x1fu;
 
    /* Fast path: zero (m == 0) or constant (L == 1, i.e. (m & 0x1f) == 0). */
-   if (len_m1 == 0u) {
-      uint a = m == 0u ? 0u : ax_read_u8(data, start_B, end_B);
+   if (len_m1 == 0u || end_B == 0u) {
+      uint a = (m != 0u && end_B != 0u) ? ax_read_u8(data, start_B, end_B) : 0u;
       ax_fill_8B(dst, dst_stride_B, x0, y0, out_w, out_h,
                  (uint2)(a * 0x01010101u));
       return;
@@ -536,14 +555,13 @@ ax12_decode_y(uint gid, global const uint *data, uint data_words,
    short anchor = (short)ax_rget(&rd, 8u);
    uint M = (m & 0x80u) ? ax_rget(&rd, 8u) : 0u;
    int B = biased ? ax_sget(&rd, W) : 0;
-   uint wg[4];
-   int bg[4];
-   for (uint g = 0; g < 4u; g++)
-      ax_group_params(g, M, W, B, false, &wg[g], &bg[g]);
+   struct ax_group gr = ax_group_init(0u, M, W, B, false);
    s[0] = 0;
    for (uint j = 0; j < 31u; j++) {
-      uint g = (j + 1u) >> 3;
-      s[j + 1u] = (short)(ax_sget(&rd, wg[g]) - bg[g]);
+      uint idx = j + 1u;
+      if ((idx & 7u) == 0u)
+         gr = ax_group_init(idx >> 3, M, W, B, false);
+      s[idx] = (short)ax_sget_g(&rd, gr);
    }
    if (m & 0x20u)
       ax_tree(s, anchor);
@@ -579,9 +597,9 @@ ax12_decode_uv(uint gid, global const uint *data, uint data_words,
    uint len_m1 = m & 0x3fu;
 
    /* Fast path: zero (m == 0) or constant (L == 2, i.e. (m & 0x3f) == 1). */
-   if (m == 0u || len_m1 == 1u) {
+   if (m == 0u || len_m1 == 1u || end_B == 0u) {
       uint fill = 0u;
-      if (m != 0u) {
+      if (m != 0u && end_B != 0u) {
          uint a = ax_read_u8(data, start_B, end_B);
          uint c = ax_read_u8(data, start_B + 1u, end_B);
          uint pair = a | (c << 8);
@@ -625,18 +643,19 @@ ax12_decode_uv(uint gid, global const uint *data, uint data_words,
    int Br = (h & 0x40u) ? ax_sget(&rd, Wr) : 0;
    bool zb = (h & 0x04u) || (m & 0x80u);
    bool zr = (h & 0x10u) != 0u;
-   uint wb[4], wr[4];
-   int bb[4], br[4];
-   for (uint g = 0; g < 4u; g++) {
-      ax_group_params(g, Mb, Wb, Bb, zb, &wb[g], &bb[g]);
-      ax_group_params(g, Mr, Wr, Br, zr, &wr[g], &br[g]);
-   }
+   struct ax_group gb = ax_group_init(0u, Mb, Wb, Bb, zb);
+   struct ax_group gr = ax_group_init(0u, Mr, Wr, Br, zr);
    cb[0] = 0;
    cr[0] = 0;
    for (uint j = 0; j < 31u; j++) {
-      uint g = (j + 1u) >> 3;
-      cb[j + 1u] = (short)(ax_sget(&rd, wb[g]) - bb[g]);
-      cr[j + 1u] = (short)(ax_sget(&rd, wr[g]) - br[g]);
+      uint idx = j + 1u;
+      if ((idx & 7u) == 0u) {
+         uint g = idx >> 3;
+         gb = ax_group_init(g, Mb, Wb, Bb, zb);
+         gr = ax_group_init(g, Mr, Wr, Br, zr);
+      }
+      cb[idx] = (short)ax_sget_g(&rd, gb);
+      cr[idx] = (short)ax_sget_g(&rd, gr);
    }
    if (m & 0x40u)
       ax_tree(cb, ab);
