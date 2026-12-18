@@ -13,7 +13,8 @@
  * (brl-vulkan-inline-blend-async). With the disk cache off, the test:
  * 1. draws once with the split program;
  * 2. waits for the merged program, which AURORA_MESA_DEBUG=perf must report
- *    as compiled and not refused;
+ *    as compiled and not refused; on a device that builds no merged program
+ *    for the shader, steps 3 and 4 still run and the test then skips;
  * 3. draws again with the merged program;
  * 4. compares both colour targets, depth, the storage image and the atomic
  *    counter of the two draws with each other and with a CPU reference.
@@ -562,7 +563,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "FAIL: a draw compiled a shader\n");
     ok = false;
   }
-  if (!compiled || refused) {
+  /* A device may build no merged program for this shader at all (AGX2, for
+   * one, merges only constant colours); one that tries must succeed. */
+  if (refused) {
     fprintf(stderr, "FAIL: the merged program was not compiled\n");
     ok = false;
   }
@@ -573,6 +576,10 @@ int main(int argc, char **argv) {
   if (colour_ref || depth_ref || marks_ref || hits[0] != expected_hits) {
     fprintf(stderr, "FAIL: a draw is off the reference\n");
     ok = false;
+  }
+  if (ok && !compiled) {
+    printf("SKIP: this device builds no merged program for this shader\n");
+    return 77;
   }
   printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
