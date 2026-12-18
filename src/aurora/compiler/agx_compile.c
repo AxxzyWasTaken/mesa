@@ -27376,7 +27376,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * Keep strictly when spill operations drop without losing hoisting or
     * regressing occupancy, scratch, memory loads, or scoreboard costs. */
    bool fs_spill_ra_hoist_rescued = false;
-   if (hoist_window == AGX_HOIST_WINDOW && can_retry && m5_main &&
+   if (hoist_window == AGX_HOIST_WINDOW && can_retry &&
+       (m5_main || agx3b_main) &&
        hoist_max_dist > 0 && nir->info.stage == MESA_SHADER_FRAGMENT &&
        agx_spill_ops(&out->stats) > 0) {
       static const unsigned spill_ra_caps[] = {
