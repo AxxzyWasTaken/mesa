@@ -341,6 +341,8 @@ struct hk_device {
       bool initialized;
       bool enabled;
       uint32_t stopping;
+      uint32_t pending_jobs;
+      uint64_t pending_bytes;
    } reopt;
 
    struct hk_descriptor_table occlusion_queries;

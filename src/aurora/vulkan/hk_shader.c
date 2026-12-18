@@ -19598,10 +19598,20 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
       hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
 }
 
+/* Bound queued Tier 1 re-optimization work well below util_queue's 512-job /
+ * 256 MiB blocking watermark so bulk PSO precompile thread pools never sleep
+ * on has_space_cond waiting for the 4 background reopt workers; once saturated,
+ * callers compile Tier 1 directly across all available caller threads. */
+#define HK_REOPT_MAX_PENDING_JOBS  256u
+#define HK_REOPT_MAX_PENDING_BYTES (128u * 1024u * 1024u)
+
 static void
 hk_tier1_reopt_cleanup(void *job, void *gdata, int thread_index)
 {
    struct hk_tier1_reopt *reopt = job;
+   __atomic_fetch_sub(&reopt->dev->reopt.pending_jobs, 1u, __ATOMIC_RELAXED);
+   __atomic_fetch_sub(&reopt->dev->reopt.pending_bytes, reopt->job_size,
+                      __ATOMIC_RELAXED);
    if (reopt->nir) {
       ralloc_free(reopt->nir);
       reopt->nir = NULL;
@@ -22543,6 +22553,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const bool can_tier0 =
          allow_tier0 && dev->reopt.enabled &&
          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE) &&
+         __atomic_load_n(&dev->reopt.pending_jobs, __ATOMIC_RELAXED) <
+            HK_REOPT_MAX_PENDING_JOBS &&
+         __atomic_load_n(&dev->reopt.pending_bytes, __ATOMIC_RELAXED) <
+            HK_REOPT_MAX_PENDING_BYTES &&
          !nir->info.internal && !twin_of &&
          !bs_cand && !s2d_cand && !co_cand && !lr_nir && !sample_variants &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
@@ -22777,6 +22791,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
             shader->info.fs.uses_sample_shading = true;
          obj->tier1_reopt = pending_reopt;
+         __atomic_fetch_add(&dev->reopt.pending_jobs, 1u, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&dev->reopt.pending_bytes, pending_reopt->job_size,
+                            __ATOMIC_RELAXED);
          util_queue_add_job(&dev->reopt.queue, pending_reopt,
                             &pending_reopt->fence, hk_tier1_reopt_execute,
                             hk_tier1_reopt_cleanup, pending_reopt->job_size);
