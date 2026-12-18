@@ -5861,6 +5861,12 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    if (stamp_copies_as_carriers(cmd) &&
        !pass_merge_tail(cmd, last_stream(cmd)))
       hk_sync_flush_stamp_copies(cmd);
+   /* A full batch launches first, as in a render pass: no stream this stamp
+    * gets need follow the stamps the batch reads, so it could stay pending
+    * to the end of the command buffer, and every later stamp would take a
+    * command of its own. */
+   if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
+      hk_sync_flush_stamp_copies(cmd);
 
    const uint16_t scope = hk_sync_stamp_scope(src_kinds) | HK_SYNC_QRESET;
    struct hk_cs *tail = last_stream(cmd);
