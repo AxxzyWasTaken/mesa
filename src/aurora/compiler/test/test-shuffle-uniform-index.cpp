@@ -100,3 +100,74 @@ TEST(ShuffleUniformIndex, BallotLeavingWaterfallLoopIsNotUniform)
       ralloc_free(b.shader);
    }
 }
+
+/* A nonmatching lane must retry the same node without observable effects.
+ * Inspect the record index since generic lowering may also remove the
+ * read_first_invocation, replacing it with other subgroup operations.
+ */
+TEST(IndependentWalk, RecordIndex)
+{
+   enum variant {
+      Plain, NestedIf, ZeroEntry, Volatile, Mutable, SkipChanges,
+      ExtraRead, ExtraExit, OutsideIndex, CrossLane, VisibleStore, Internal
+   };
+   for (auto v : {Plain, NestedIf, ZeroEntry, Volatile, Mutable, SkipChanges,
+                  ExtraRead, ExtraExit, OutsideIndex, CrossLane, VisibleStore, Internal}) {
+      SCOPED_TRACE(int(v));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "record index");
+      b.shader->info.internal = v == Internal;
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_imm_int(&b, 0);
+      nir_def *init = nir_imm_int(&b, v == ZeroEntry ? 0 : 1);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, pre, init);
+      nir_block *header = nir_cursor_current_block(b.cursor);
+      nir_def *key = nir_ixor(&b, lane, &phi->def);
+      nir_def *pick = nir_read_first_invocation(&b, key);
+      nir_def *cond = nir_ieq(&b, key, pick);
+      nir_def *skip = v == SkipChanges ? lane : &phi->def;
+      nir_deref_instr *ptr = nir_build_deref_cast(
+         &b, base, nir_var_mem_ssbo, glsl_uint_type(), 4);
+      nir_deref_instr *index = NULL;
+      if (v == OutsideIndex)
+         index = nir_build_deref_ptr_as_array(&b, ptr, pick);
+      nir_if *guard = nir_push_if(&b, cond);
+      if (!index)
+         index = nir_build_deref_ptr_as_array(&b, ptr, pick);
+      unsigned access = v == Mutable ? 0 : ACCESS_NON_WRITEABLE;
+      if (v == Volatile)
+         access |= ACCESS_VOLATILE;
+      nir_def *step = nir_load_deref_with_access(
+         &b, index, (enum gl_access_qualifier)access);
+      if (v == CrossLane)
+         step = nir_read_first_invocation(&b, step);
+      if (v == ExtraRead)
+         step = nir_ixor(&b, step, pick);
+      if (v == VisibleStore)
+         nir_store_deref(&b, ptr, step, 1);
+      if (v == ExtraExit)
+         nir_break_if(&b, nir_ieq_imm(&b, step, 1));
+      if (v == NestedIf) {
+         nir_if *nested = nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+         nir_def *alt = nir_iand_imm(&b, step, 3);
+         nir_pop_if(&b, nested);
+         step = nir_if_phi(&b, alt, step);
+      }
+      nir_pop_if(&b, guard);
+      nir_def *next = nir_if_phi(&b, step, skip);
+      nir_break_if(&b, nir_ieq_imm(&b, next, 0));
+      nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(header), &phi->instr);
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "before record walk");
+      NIR_PASS(_, b.shader, agx_nir_lower_subgroups_for_target, false, true, false);
+      nir_validate_shader(b.shader, "after record walk");
+      EXPECT_EQ(index->arr.index.ssa == key, v == Plain || v == NestedIf);
+      ralloc_free(b.shader);
+   }
+}
