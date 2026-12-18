@@ -4364,10 +4364,7 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
    if (!dense_ra_sizes || ctx->m5_dense_sample_cap == 0)
       return false;
 
-   const signed max_dense_cap =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
-         ? (signed)agx3_register_budget(ctx) - 4
-         : 132;
+   const signed max_dense_cap = (signed)agx3_register_budget(ctx) - 4;
    const signed dense_cap = MIN2((signed)ctx->m5_dense_sample_cap, max_dense_cap);
    const signed ra_peak =
       ilp_block_ra_demand(ctx, block, dense_ra_sizes, memctx);
@@ -4468,23 +4465,14 @@ agx_ilp_schedule(agx_context *ctx)
    if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
        ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut &&
        !(ctx->out && ctx->out->uses_ray_traversal)) {
-      if (m5_compute) {
-         unsigned dense_level = AGX_SAMPLED_CAP_DENSE;
-         const unsigned dense_cap_check =
-            agx_sampled_compute_cap_for_ctx(ctx, &dense_level);
-         m5_dense_sample_trial =
-            dense_cap_check != 0 && dense_level == AGX_SAMPLED_CAP_DENSE;
-      } else {
-         /* AGX3B keeps agx_sampled_compute_register_cap == 0 (no optional spill
-          * cap), so qualify spill-free dense sampled compute directly by >= 4
-          * relocatable texture/image reads. */
-         unsigned total_samples = 0;
-         agx_foreach_instr_global(ctx, I) {
-            if (ilp_is_sample(ctx, I) && ++total_samples >= 4)
-               break;
-         }
-         m5_dense_sample_trial = total_samples >= 4;
+      /* Qualify spill-free multi-sample compute shaders directly by >= 4
+       * relocatable texture/image reads on both AGX3B and non-G18G AGX3C. */
+      unsigned total_samples = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if (ilp_is_sample(ctx, I) && ++total_samples >= 4)
+            break;
       }
+      m5_dense_sample_trial = total_samples >= 4;
    }
    const bool pf_subpeak_only =
       ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
