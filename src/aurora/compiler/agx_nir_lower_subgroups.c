@@ -987,6 +987,53 @@ lower_agx3b_first_active_lane(nir_builder *b)
    return nir_bit_count(b, trailing);
 }
 
+/* A shuffle that one subgroup operation implements: a native XOR shuffle, a
+ * quad operation for an index that is a fixed function of the lane, or one
+ * read_invocation for a subgroup-uniform index. NULL otherwise; nothing is
+ * emitted then.
+ */
+static nir_def *
+lower_shuffle_one_op(nir_builder *b, nir_def *val, nir_def *target,
+                     nir_block *use,
+                     const struct agx_subgroup_lower_options *agx_options)
+{
+   if (agx_options->native_shuffle_xor && val->num_components == 1 &&
+       (val->bit_size == 32 || val->bit_size == 16)) {
+      nir_scalar s = nir_scalar_resolved(target, 0);
+      if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ixor) {
+         for (unsigned c = 0; c < 2; ++c) {
+            nir_scalar k = nir_scalar_chase_alu_src(s, c);
+            nir_scalar lane = nir_scalar_chase_alu_src(s, 1 - c);
+            if (nir_scalar_is_const(k)) {
+               const uint64_t mask = nir_scalar_as_uint(k);
+               if (mask >= 1 && mask <= 31 &&
+                   nir_def_instr(lane.def)->type ==
+                      nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(nir_def_instr(lane.def))
+                         ->intrinsic ==
+                      nir_intrinsic_load_subgroup_invocation) {
+                  return nir_shuffle_xor(b, val,
+                                         nir_imm_int(b, (uint32_t)mask));
+               }
+            }
+         }
+      }
+   }
+
+   nir_def *quad = agx_options->native_quad
+                      ? lower_lane_function_shuffle(b, val, target)
+                      : NULL;
+   if (quad)
+      return quad;
+
+   /* A subgroup-uniform index reads one invocation for every lane. */
+   unsigned budget = 64;
+   if (is_subgroup_uniform(nir_get_scalar(target, 0), use, &budget))
+      return nir_read_invocation(b, val, target);
+
+   return NULL;
+}
+
 /* Single-source dispatch for AGX's custom subgroup lowerings.
  * When `b == NULL`, reports whether `lower()` would rewrite `intr` as a
  * required legalization (excluding the optional popcount(ballot(true))
@@ -1109,45 +1156,37 @@ lower_custom_subgroup_intrinsic(
       nir_def *val = intr->src[0].ssa;
       nir_def *target = intr->src[1].ssa;
 
-      if (agx_options->native_shuffle_xor && val->num_components == 1 &&
-          (val->bit_size == 32 || val->bit_size == 16)) {
-         nir_scalar s = nir_scalar_resolved(target, 0);
-         if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ixor) {
-            for (unsigned c = 0; c < 2; ++c) {
-               nir_scalar k = nir_scalar_chase_alu_src(s, c);
-               nir_scalar lane = nir_scalar_chase_alu_src(s, 1 - c);
-               if (nir_scalar_is_const(k)) {
-                  const uint64_t mask = nir_scalar_as_uint(k);
-                  if (mask >= 1 && mask <= 31 &&
-                      nir_def_instr(lane.def)->type ==
-                         nir_instr_type_intrinsic &&
-                      nir_instr_as_intrinsic(nir_def_instr(lane.def))
-                            ->intrinsic ==
-                         nir_intrinsic_load_subgroup_invocation) {
-                     nir_def_rewrite_uses(
-                        &intr->def,
-                        nir_shuffle_xor(b, val, nir_imm_int(b, (uint32_t)mask)));
-                     return true;
-                  }
-               }
-            }
+      nir_def *one = lower_shuffle_one_op(b, val, target, intr->instr.block,
+                                          agx_options);
+      if (one) {
+         nir_def_replace(&intr->def, one);
+         return true;
+      }
+
+      /* shuffle(v, c ? x : y) == c ? shuffle(v, x) : shuffle(v, y) in every
+       * lane, as each lane's result depends only on its own index. A
+       * waterfall read of the first active lane, falling back to the own
+       * lane (c ? find_lsb(ballot) : lane), is one read_invocation and a
+       * select this way instead of four reads and three selects.
+       */
+      nir_scalar t = nir_scalar_chase_movs(nir_get_scalar(target, 0));
+      if (target->num_components == 1 && nir_scalar_is_alu(t) &&
+          nir_scalar_alu_op(t) == nir_op_bcsel &&
+          nir_scalar_chase_alu_src(t, 1).def->num_components == 1 &&
+          nir_scalar_chase_alu_src(t, 2).def->num_components == 1) {
+         nir_def *x = nir_scalar_chase_alu_src(t, 1).def;
+         nir_def *y = nir_scalar_chase_alu_src(t, 2).def;
+         /* A failed arm leaves the other one dead for DCE. */
+         nir_def *sx = lower_shuffle_one_op(b, val, x, intr->instr.block,
+                                            agx_options);
+         nir_def *sy = sx ? lower_shuffle_one_op(b, val, y, intr->instr.block,
+                                                 agx_options)
+                          : NULL;
+         if (sx && sy) {
+            nir_def *c = nir_mov_scalar(b, nir_scalar_chase_alu_src(t, 0));
+            nir_def_replace(&intr->def, nir_bcsel(b, c, sx, sy));
+            return true;
          }
-      }
-
-      nir_def *quad = agx_options->native_quad
-                         ? lower_lane_function_shuffle(b, val, target)
-                         : NULL;
-      if (quad) {
-         nir_def_replace(&intr->def, quad);
-         return true;
-      }
-
-      /* A subgroup-uniform index reads one invocation for every lane. */
-      unsigned budget = 64;
-      if (is_subgroup_uniform(nir_get_scalar(target, 0), intr->instr.block,
-                              &budget)) {
-         nir_def_replace(&intr->def, nir_read_invocation(b, val, target));
-         return true;
       }
 
       /* The hardware shuffle instruction chooses a single index within the
