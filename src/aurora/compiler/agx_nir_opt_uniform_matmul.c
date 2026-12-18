@@ -484,33 +484,35 @@ aff_is_private_multiuse_leaf(const nir_alu_instr *alu,
 }
 
 static bool
-opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
-          bool preserve_scalar_dma)
+block_has_candidate_fp32_alu(const nir_block *block)
 {
-   struct uexpr *pool = calloc(MAX_UEXPR, sizeof(*pool));
-   if (!pool)
-      return false;
-   pool[UEXPR_ZERO].kind = UEXPR_ZERO;
-   pool[UEXPR_ONE].kind = UEXPR_ONE;
-   pool[UEXPR_NEG_ONE].kind = UEXPR_NEG_ONE;
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+          alu->fp_math_ctrl != nir_fp_fast_math)
+         continue;
+      if (alu->op == nir_op_fneg || alu->op == nir_op_fadd ||
+          alu->op == nir_op_fmul || alu->op == nir_op_ffma)
+         return true;
+   }
+   return false;
+}
 
+static bool
+opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
+          bool preserve_scalar_dma, struct uexpr *pool,
+          struct aff_entry *table, int32_t *node_id,
+          struct util_dynarray *nodes)
+{
    struct umm_ctx ctx = {
       .pool = pool,
       .nr_uexpr = 3,
       .pm_cache = pm_cache,
    };
 
-   struct aff_entry *table = calloc(ssa_alloc, sizeof(*table));
-   int32_t *node_id = malloc(ssa_alloc * sizeof(*node_id));
-   if (!table || !node_id) {
-      free(node_id);
-      free(table);
-      free(pool);
-      return false;
-   }
-   memset(node_id, -1, ssa_alloc * sizeof(*node_id));
-
-   struct util_dynarray nodes = UTIL_DYNARRAY_INIT;
+   util_dynarray_clear(nodes);
 
    /* Pass 1: build affine forms for single-component fast-math fp32 ALUs. */
    nir_foreach_instr(instr, block) {
@@ -598,13 +600,13 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
          if (max_cost <= 4096) {
             table[alu->def.index] = res;
             node_id[alu->def.index] =
-               (int32_t)util_dynarray_num_elements(&nodes, nir_alu_instr *);
-            util_dynarray_append(&nodes, alu);
+               (int32_t)util_dynarray_num_elements(nodes, nir_alu_instr *);
+            util_dynarray_append(nodes, alu);
          }
       }
    }
 
-   const unsigned nr_nodes = util_dynarray_num_elements(&nodes, nir_alu_instr *);
+   const unsigned nr_nodes = util_dynarray_num_elements(nodes, nir_alu_instr *);
    bool progress = false;
    if (nr_nodes < 6 || ctx.overflow)
       goto cleanup;
@@ -621,7 +623,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
    for (unsigned i = 0; i < nr_nodes; ++i)
       uf[i] = i;
 
-   nir_alu_instr **arr = util_dynarray_begin(&nodes);
+   nir_alu_instr **arr = util_dynarray_begin(nodes);
    for (unsigned i = 0; i < nr_nodes; ++i) {
       nir_alu_instr *alu = arr[i];
       nir_scalar s = nir_get_scalar(&alu->def, 0);
@@ -786,10 +788,15 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
    free(uf);
 
 cleanup:
-   util_dynarray_fini(&nodes);
-   free(node_id);
-   free(table);
-   free(pool);
+   /* Clear only the entries written for this block so multi-block shaders stay
+    * O(instructions) instead of O(blocks * ssa_alloc). */
+   util_dynarray_foreach(nodes, nir_alu_instr *, alup) {
+      const unsigned idx = (*alup)->def.index;
+      table[idx].valid = false;
+      node_id[idx] = -1;
+   }
+   if (ctx.nr_uexpr > 3)
+      memset(pool + 3, 0, (ctx.nr_uexpr - 3) * sizeof(*pool));
    return progress;
 }
 
@@ -809,9 +816,43 @@ agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
       unsigned ssa_alloc = impl->ssa_alloc;
       bool impl_progress = false;
 
+      struct uexpr *pool = NULL;
+      struct aff_entry *table = NULL;
+      int32_t *node_id = NULL;
+      struct util_dynarray nodes = UTIL_DYNARRAY_INIT;
+
       nir_foreach_block(block, impl) {
-         impl_progress |= opt_block(block, ssa_alloc, pm_cache, preserve_scalar_dma);
+         if (!block_has_candidate_fp32_alu(block))
+            continue;
+
+         if (!pool) {
+            pool = calloc(MAX_UEXPR, sizeof(*pool));
+            table = calloc(ssa_alloc, sizeof(*table));
+            node_id = malloc(ssa_alloc * sizeof(*node_id));
+            if (!pool || !table || !node_id) {
+               free(node_id);
+               free(table);
+               free(pool);
+               pool = NULL;
+               table = NULL;
+               node_id = NULL;
+               break;
+            }
+            pool[UEXPR_ZERO].kind = UEXPR_ZERO;
+            pool[UEXPR_ONE].kind = UEXPR_ONE;
+            pool[UEXPR_NEG_ONE].kind = UEXPR_NEG_ONE;
+            memset(node_id, -1, ssa_alloc * sizeof(*node_id));
+         }
+
+         impl_progress |= opt_block(block, ssa_alloc, pm_cache,
+                                    preserve_scalar_dma, pool, table, node_id,
+                                    &nodes);
       }
+
+      util_dynarray_fini(&nodes);
+      free(node_id);
+      free(table);
+      free(pool);
 
       if (impl_progress) {
          nir_progress(true, impl, nir_metadata_control_flow);

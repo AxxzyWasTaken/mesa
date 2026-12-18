@@ -13059,17 +13059,21 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
       block_arr = malloc(ctx->num_blocks * sizeof(*block_arr));
       if (block_arr) {
          bool monotonic = true;
-         off_t prev_off = 0, prev_last = 0;
+         off_t prev_off = 0, prev_end = 0;
          agx_foreach_block(ctx, block) {
+            /* Empty blocks emit no instructions, so last_offset stays 0 while
+             * offset records the emission cursor; use max(offset, last_offset)
+             * as the monotonic upper bound for binary search. */
+            const off_t blk_end = MAX2(block->offset, block->last_offset);
             if (nr_blocks >= ctx->num_blocks ||
-                block->last_offset < block->offset ||
+                (block->last_offset != 0 && block->last_offset < block->offset) ||
                 (nr_blocks > 0 &&
-                 (block->offset < prev_off || block->last_offset < prev_last))) {
+                 (block->offset < prev_off || blk_end < prev_end))) {
                monotonic = false;
                break;
             }
             prev_off = block->offset;
-            prev_last = block->last_offset;
+            prev_end = blk_end;
             block_arr[nr_blocks++] = block;
          }
          if (!monotonic) {
@@ -13209,15 +13213,16 @@ agx3_apply_early_compares(agx_context *ctx, struct util_dynarray *emission,
          unsigned l = 0, r = nr_blocks;
          while (l < r) {
             unsigned m = l + (r - l) / 2;
-            if (block_arr[m]->last_offset <= lo)
+            const off_t m_end =
+               MAX2(block_arr[m]->offset, block_arr[m]->last_offset);
+            if (m_end <= lo)
                l = m + 1;
             else
                r = m;
          }
          for (unsigned bi = l; bi < nr_blocks; ++bi) {
             agx_block *block = block_arr[bi];
-            if (block->offset > c->compare_start &&
-                block->last_offset > c->compare_start)
+            if (block->offset > c->compare_start)
                break;
             if (block->offset > lo && block->offset <= c->compare_start)
                block->offset = c->compare_end;
