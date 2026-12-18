@@ -13151,14 +13151,15 @@ agx_optimize_loop_nir(nir_shader *nir, bool fold_d3d,
       OPT_CONSTANT_FOLDING = 9,
       OPT_UNDEF = 10,
       OPT_LOOP_UNROLL = 11,
-      NUM_PASSES = 12,
+      OPT_SELECT_TO_PHI = 12,
+      NUM_PASSES = 13,
    };
 
    uint32_t active = (1u << NUM_PASSES) - 1u;
    if (!fold_d3d)
       active &= ~(1u << OPT_FOLD_D3D);
    if (!has_loops)
-      active &= ~(1u << OPT_LOOP_UNROLL);
+      active &= ~((1u << OPT_LOOP_UNROLL) | (1u << OPT_SELECT_TO_PHI));
    if (single_block)
       active &= ~((1u << OPT_REMOVE_PHIS) | (1u << OPT_DEAD_CF) |
                   (1u << OPT_PEEPHOLE_SELECT) | (1u << OPT_PHI_PRECISION) |
@@ -13204,6 +13205,9 @@ agx_optimize_loop_nir(nir_shader *nir, bool fold_d3d,
          break;
       case OPT_PHI_PRECISION:
          NIR_PASS(progress, nir, nir_opt_phi_precision);
+         break;
+      case OPT_SELECT_TO_PHI:
+         NIR_PASS(progress, nir, nir_opt_select_to_phi);
          break;
       case OPT_FOLD_D3D:
          /* AGX3 (both AGX3B and AGX3C) hardware conversions have D3D's
