@@ -252,7 +252,6 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
                 DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
                 DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
-                DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS |
                 DRM_ASAHI_FEATURE_SPARSE_TILES |
                 DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                 DRM_ASAHI_FEATURE_GEM_RESIDENCY | /* everything stays resident */
@@ -264,6 +263,18 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
 
    if (info.hal_generation < 200)
       f |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   /* Partial renders ordered behind the fragment work a render's fragment
+    * half waits for, as stock reports them: only where the firmware holds a
+    * tiler-heap overflow partial render back while that fragment work is
+    * outstanding, the HAL300 protocol (M5, and the A18 Pro on 27.2, which
+    * keeps HAL200 silicon). Classic and HAL200 firmware (T6041 26B123 among
+    * them) runs the partial render while the render tiles, without its
+    * fragment waits. Without the bit, Borealis orders tile hazards in both
+    * halves and keeps complete writes of one attachment in order
+    * (hk_device::load_hazard_frag, unordered_partial_renders). */
+   if (info.hal_generation >= 300 ||
+       info.sched_tier >= DRM_AURORA_TIER_SKSM_HAL300)
+      f |= DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
     * renders on HAL300. */

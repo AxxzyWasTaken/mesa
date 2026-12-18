@@ -2082,6 +2082,24 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_inline_blend_async = executable(
+    'brl-vulkan-inline-blend-async',
+    files('tests/brl_vulkan_inline_blend_async.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_inline_blend_mrt_effects = executable(
+    'brl-vulkan-inline-blend-mrt-effects',
+    files('tests/brl_vulkan_inline_blend_mrt_effects.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   # Serves Wayland itself, so it needs the linux-dmabuf server code.
   if with_platform_wayland
     # The loader names the protocol 'linux-dmabuf-v1' once it uses the stable XML.

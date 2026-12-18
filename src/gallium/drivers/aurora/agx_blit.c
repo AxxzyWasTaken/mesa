@@ -3457,7 +3457,7 @@ agx_image_copy_buffer_tiled(struct pipe_context *pctx,
    struct pipe_resource *dst = &dst_rsrc->base.b;
    const struct ail_layout *layout = &dst_rsrc->layout;
 
-   if (!agx_chip_native_agx3(dev->chip) || dst->nr_samples > 1 ||
+   if (!agx_chip_agx3bc_path(dev->chip) || dst->nr_samples > 1 ||
        dst_rsrc->separate_stencil)
       return false;
 

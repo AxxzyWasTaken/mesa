@@ -1085,12 +1085,13 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
-  foreach chip : ['g13g', 'g16g', 'g17p']
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17s-kernel']
     test(
       'asahi-' + chip + '-image-copy-buffer',
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_image_copy_buffer_test],
-      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
       suite : ['asahi'],
     )
   endforeach

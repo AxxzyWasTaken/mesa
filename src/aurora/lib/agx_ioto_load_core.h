@@ -182,6 +182,8 @@ struct agx_ioto_load_core {
     * record boundary; consumers must not decode the finished body to recover
     * information already established transactionally here. */
    size_t copy_suffix_offset;
+   /* First COPY in any completed round (SIZE_MAX while none emitted yet). */
+   size_t first_copy_offset;
 
    struct agx_ioto_inflight_load *loads;
    size_t load_count;

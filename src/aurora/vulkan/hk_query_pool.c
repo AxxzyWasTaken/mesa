@@ -1895,6 +1895,7 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.prune_threshold = 64;
    dev->query_stamps.updates_since_prune = 0;
    dev->query_stamps.pending_count = 0;
+   dev->query_stamps.pending_handle_mask = 0;
    dev->query_stamps.oom = false;
    dev->query_stamps.has_unaligned_stamp = false;
    dev->query_stamps.stamp_queues_overflow = false;
@@ -1904,6 +1905,8 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.gpu_access_updates_since_prune = 0;
    dev->query_stamps.gpu_access_count = 0;
    dev->query_stamps.gpu_access_oom = false;
+   memset(dev->query_stamps.gpu_access_hint, 0,
+          sizeof(dev->query_stamps.gpu_access_hint));
    dev->query_stamps.ready = true;
 }
 
@@ -1967,6 +1970,7 @@ hk_query_stamps_rebuild_index_locked(struct hk_device *dev, size_t min_entries)
    dev->query_stamps.stamp_queue_count = 0;
    dev->query_stamps.stamp_queues_overflow = false;
    dev->query_stamps.has_unaligned_stamp = false;
+   dev->query_stamps.pending_handle_mask = 0;
 
    if (target == 0) {
       if (dev->query_stamps.slot_index) {
@@ -2029,6 +2033,8 @@ hk_query_stamps_rebuild_index_locked(struct hk_device *dev, size_t min_entries)
    uint32_t *index = dev->query_stamps.slot_index;
    for (size_t i = 0; i < count; ++i) {
       hk_query_stamps_note_queue_locked(dev, entries[i].queue);
+      dev->query_stamps.pending_handle_mask |=
+         BITFIELD64_BIT(entries[i].handle & 63u);
       if ((entries[i].offset_B & (sizeof(uint64_t) - 1u)) != 0)
          dev->query_stamps.has_unaligned_stamp = true;
       size_t pos = (size_t)hk_query_stamp_hash(
@@ -2294,14 +2300,31 @@ hk_query_stamps_conflict(struct hk_device *dev, struct hk_queue *queue,
    const size_t range_count = util_dynarray_num_elements(
       &cs->query_access_ranges, struct hk_query_access_range);
 
-   /* Build a 64-bit bloom mask of the pool handles this stream touches outside
-    * the lock so pending stamps from unrelated pools reject in O(1) without
-    * scanning cs->query_access_ranges or consuming conflict budget. */
+   /* Build a 64-bit bloom mask of the pool handles this stream touches and
+    * count the 8-byte-aligned query words covered outside the lock so disjoint
+    * pools reject in O(1) and small ranges probe slot_index in O(words * queues)
+    * instead of linearly scanning thousands of in-flight timestamps. */
    uint64_t handle_mask = 0;
+   uint64_t total_words = 0;
    util_dynarray_foreach(&cs->query_access_ranges, struct hk_query_access_range,
                          r) {
+      if (r->start_B >= r->end_B)
+         continue;
       handle_mask |= BITFIELD64_BIT(r->handle & 63u);
+      const uint64_t first_off =
+         r->start_B & ~(uint64_t)(sizeof(uint64_t) - 1u);
+      const uint64_t last_off =
+         (r->end_B - 1u) & ~(uint64_t)(sizeof(uint64_t) - 1u);
+      const uint64_t n_words =
+         ((last_off - first_off) / sizeof(uint64_t)) + 1u;
+      if (total_words <= HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+         total_words = n_words > HK_QUERY_STAMPS_CONFLICT_BUDGET - total_words
+                          ? HK_QUERY_STAMPS_CONFLICT_BUDGET + 1u
+                          : total_words + n_words;
+      }
    }
+   if (!total_words)
+      return false;
 
    simple_mtx_lock(&dev->query_stamps.lock);
    if (dev->query_stamps.oom) {
@@ -2312,42 +2335,94 @@ hk_query_stamps_conflict(struct hk_device *dev, struct hk_queue *queue,
    struct hk_pending_query_stamp *entries = dev->query_stamps.pending.data;
    const size_t count = util_dynarray_num_elements(
       &dev->query_stamps.pending, struct hk_pending_query_stamp);
+   if (!count || !(handle_mask & dev->query_stamps.pending_handle_mask)) {
+      simple_mtx_unlock(&dev->query_stamps.lock);
+      return false;
+   }
 
    /* Keep conflict checks read-only on pending[] and slot_index[]: entry
     * retirement and O(N) hash-table rebuilds belong in the amortized prune
-    * path so a budgeted conflict check stays strictly O(1) under the lock. */
+    * path so conflict checks stay bounded under the lock. */
    struct hk_query_queue_set queried;
    hk_query_queue_set_init(&queried);
    bool conflict = false;
-   size_t work = 0;
-   for (size_t i = 0; i < count; ++i) {
-      const bool same_submit =
-         entries[i].queue == queue && entries[i].point == current_point;
-      if (!(handle_mask & BITFIELD64_BIT(entries[i].handle & 63u)) ||
-          (!same_submit &&
-           entries[i].point <=
-              p_atomic_read(&entries[i].queue->drm.signalled_value))) {
-         if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+
+   const uint32_t n_queues = dev->query_stamps.stamp_queue_count;
+   const bool use_hash_lookup =
+      !dev->query_stamps.has_unaligned_stamp &&
+      !dev->query_stamps.stamp_queues_overflow &&
+      dev->query_stamps.slot_cap > 0 && n_queues > 0 &&
+      total_words <= 256u &&
+      total_words * (uint64_t)n_queues <= HK_QUERY_STAMPS_CONFLICT_BUDGET &&
+      (count > 16u || total_words * (uint64_t)n_queues < count);
+
+   if (use_hash_lookup) {
+      util_dynarray_foreach(&cs->query_access_ranges,
+                            struct hk_query_access_range, r) {
+         if (r->start_B >= r->end_B)
+            continue;
+         const uint64_t first_off =
+            r->start_B & ~(uint64_t)(sizeof(uint64_t) - 1u);
+         const uint64_t last_off =
+            (r->end_B - 1u) & ~(uint64_t)(sizeof(uint64_t) - 1u);
+         for (uint64_t off = first_off;; off += sizeof(uint64_t)) {
+            for (uint32_t qi = 0; qi < n_queues; ++qi) {
+               struct hk_queue *sq = dev->query_stamps.stamp_queues[qi];
+               struct hk_pending_query_stamp *e =
+                  hk_query_stamps_find_locked(dev, sq, r->handle, off);
+               if (!e)
+                  continue;
+               const bool same_submit =
+                  e->queue == queue && e->point == current_point;
+               if (same_submit) {
+                  conflict = true;
+                  break;
+               }
+               if (e->point <= p_atomic_read(&e->queue->drm.signalled_value))
+                  continue;
+               bool allow_query = hk_query_queue_set_take(&queried, e->queue);
+               if (!hk_query_stamp_done_locked(dev, e, allow_query)) {
+                  conflict = true;
+                  break;
+               }
+            }
+            if (conflict || off == last_off)
+               break;
+         }
+         if (conflict)
+            break;
+      }
+   } else {
+      size_t work = 0;
+      for (size_t i = 0; i < count; ++i) {
+         const bool same_submit =
+            entries[i].queue == queue && entries[i].point == current_point;
+         if (!(handle_mask & BITFIELD64_BIT(entries[i].handle & 63u)) ||
+             (!same_submit &&
+              entries[i].point <=
+                 p_atomic_read(&entries[i].queue->drm.signalled_value))) {
+            if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+               conflict = true;
+               break;
+            }
+            continue;
+         }
+         if (work + range_count > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
             conflict = true;
             break;
          }
-         continue;
-      }
-      if (work + range_count > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
-         conflict = true;
-         break;
-      }
-      work += range_count;
-      if (!hk_query_stamp_overlaps_cs(&entries[i], cs))
-         continue;
-      if (same_submit) {
-         conflict = true;
-         break;
-      }
-      bool allow_query = hk_query_queue_set_take(&queried, entries[i].queue);
-      if (!hk_query_stamp_done_locked(dev, &entries[i], allow_query)) {
-         conflict = true;
-         break;
+         work += range_count;
+         if (!hk_query_stamp_overlaps_cs(&entries[i], cs))
+            continue;
+         if (same_submit) {
+            conflict = true;
+            break;
+         }
+         bool allow_query = hk_query_queue_set_take(&queried, entries[i].queue);
+         if (!hk_query_stamp_done_locked(dev, &entries[i], allow_query)) {
+            conflict = true;
+            break;
+         }
       }
    }
    hk_query_queue_set_fini(&queried);
@@ -2415,6 +2490,7 @@ hk_query_stamps_note_one_locked(struct hk_device *dev, struct hk_queue *queue,
       .point = point,
    };
    hk_query_stamps_note_queue_locked(dev, queue);
+   dev->query_stamps.pending_handle_mask |= BITFIELD64_BIT(handle & 63u);
    if ((offset_B & (sizeof(uint64_t) - 1u)) != 0)
       dev->query_stamps.has_unaligned_stamp = true;
 
@@ -2531,6 +2607,21 @@ hk_query_gpu_access_collapse_locked(struct hk_device *dev)
    dev->query_stamps.gpu_access_updates_since_prune = 0;
 }
 
+static inline uint32_t
+hk_query_gpu_access_hint_bucket(uint32_t handle, const struct hk_queue *queue,
+                                uint64_t start_B, uint64_t end_B)
+{
+   uint64_t h = (uint64_t)handle * UINT64_C(0x9e3779b97f4a7c15);
+   h ^= start_B + UINT64_C(0xbf58476d1ce4e5b9) + (h << 6) + (h >> 2);
+   h ^= end_B + UINT64_C(0x94d049bb133111eb) + (h << 6) + (h >> 2);
+   h ^= (uint64_t)(uintptr_t)queue + (h << 6) + (h >> 2);
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   /* 2-way bucket index in [0, 510], even-aligned. */
+   return (uint32_t)(h & (ARRAY_SIZE(((struct hk_device *)0)->query_stamps.gpu_access_hint) - 2u));
+}
+
 static void
 hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
                                        struct hk_queue *queue, uint64_t point,
@@ -2547,20 +2638,43 @@ hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
                                              struct hk_pending_query_access);
 
    /* Deduplicate exact (handle, queue, range) or untracked (0, queue) entries
-    * in place to keep steady-state fixed-pool reuse O(1) without growth. */
-   const size_t scan_start = handle && count > 64 ? count - 64 : 0;
-   for (size_t i = count; i > scan_start; --i) {
-      struct hk_pending_query_access *e = &entries[i - 1];
-      if (e->handle == handle && e->queue == queue &&
-          (!handle || (e->start_B == start_B && e->end_B == end_B))) {
-         if (point > e->point)
-            e->point = point;
-         if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
-             ++dev->query_stamps.gpu_access_updates_since_prune >=
-                MAX2(128u, count / 16)) {
-            hk_query_gpu_access_prune_locked(dev, true, queue, point);
+    * in place to keep steady-state fixed-pool reuse O(1) without growth.
+    * Tracked entries probe the 2-way hint table in O(1) instead of linearly
+    * scanning 64 entries on every submit. */
+   uint32_t hint_bucket = 0;
+   if (likely(handle != 0)) {
+      hint_bucket =
+         hk_query_gpu_access_hint_bucket(handle, queue, start_B, end_B);
+      for (unsigned w = 0; w < 2; ++w) {
+         const uint32_t raw = dev->query_stamps.gpu_access_hint[hint_bucket + w];
+         if (raw && (size_t)(raw - 1u) < count) {
+            struct hk_pending_query_access *e = &entries[raw - 1u];
+            if (e->handle == handle && e->queue == queue &&
+                e->start_B == start_B && e->end_B == end_B) {
+               if (point > e->point)
+                  e->point = point;
+               if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+                   ++dev->query_stamps.gpu_access_updates_since_prune >=
+                      MAX2(128u, count / 16)) {
+                  hk_query_gpu_access_prune_locked(dev, true, queue, point);
+               }
+               return;
+            }
          }
-         return;
+      }
+   } else {
+      for (size_t i = count; i > 0; --i) {
+         struct hk_pending_query_access *e = &entries[i - 1];
+         if (e->handle == 0 && e->queue == queue) {
+            if (point > e->point)
+               e->point = point;
+            if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+                ++dev->query_stamps.gpu_access_updates_since_prune >=
+                   MAX2(128u, count / 16)) {
+               hk_query_gpu_access_prune_locked(dev, true, queue, point);
+            }
+            return;
+         }
       }
    }
 
@@ -2597,6 +2711,11 @@ hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
       .queue = queue,
       .point = point,
    };
+   if (likely(handle != 0)) {
+      dev->query_stamps.gpu_access_hint[hint_bucket + 1] =
+         dev->query_stamps.gpu_access_hint[hint_bucket];
+      dev->query_stamps.gpu_access_hint[hint_bucket] = (uint32_t)(count + 1);
+   }
    __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)(count + 1),
                     __ATOMIC_RELEASE);
 }

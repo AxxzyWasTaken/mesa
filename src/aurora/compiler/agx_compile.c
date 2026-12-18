@@ -10605,6 +10605,25 @@ agx_emit_g17p_bitrev(agx_builder *b, agx_index dst, agx_index value)
                     agx_g17p_ishl_imm(b, x, 16));
 }
 
+/* Whether def is iand(a, ineg(a)) (lower_find_lsb's form): zero or one bit. */
+static bool
+agx_nir_is_isolated_lowest_bit(nir_def *def)
+{
+   nir_alu_instr *and = nir_def_as_alu_or_null(def);
+   if (!and || and->op != nir_op_iand || def->num_components != 1)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_alu_instr *neg = nir_def_as_alu_or_null(and->src[i].src.ssa);
+      if (neg && neg->op == nir_op_ineg &&
+          neg->src[0].src.ssa == and->src[1 - i].src.ssa &&
+          neg->src[0].swizzle[0] == and->src[1 - i].swizzle[0] &&
+          neg->def.num_components == 1)
+         return true;
+   }
+   return false;
+}
+
 static agx_instr *
 agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
 {
@@ -10747,8 +10766,19 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_popcount_to(b, dst, s0);
    case nir_op_ufind_msb:
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          src_sz == 32)
+          src_sz == 32) {
+         /* find_lsb arrives lowered as ufind_msb(x & -x): at most one bit
+          * set, so its index is popcount(b - 1). b - 1 is already -1 for
+          * b == 0, the result ufind_msb needs there. */
+         if (agx_nir_is_isolated_lowest_bit(instr->src[0].src.ssa)) {
+            agx_index below = agx_iadd(b, s0, agx_neg(agx_immediate(1)), 0);
+            agx_index count = agx_temp(b->shader, AGX_SIZE_32);
+            agx_popcount_to(b, count, below);
+            return agx_icmpsel_to(b, dst, s0, agx_zero(), below, count,
+                                  AGX_ICOND_UEQ);
+         }
          return agx_emit_g17p_ufind_msb(b, dst, s0);
+      }
       return agx_ffs_to(b, dst, s0);
       BINOP(iand, and);
       BINOP(ior, or);
@@ -13151,14 +13181,15 @@ agx_optimize_loop_nir(nir_shader *nir, bool fold_d3d,
       OPT_CONSTANT_FOLDING = 9,
       OPT_UNDEF = 10,
       OPT_LOOP_UNROLL = 11,
-      NUM_PASSES = 12,
+      OPT_SELECT_TO_PHI = 12,
+      NUM_PASSES = 13,
    };
 
    uint32_t active = (1u << NUM_PASSES) - 1u;
    if (!fold_d3d)
       active &= ~(1u << OPT_FOLD_D3D);
    if (!has_loops)
-      active &= ~(1u << OPT_LOOP_UNROLL);
+      active &= ~((1u << OPT_LOOP_UNROLL) | (1u << OPT_SELECT_TO_PHI));
    if (single_block)
       active &= ~((1u << OPT_REMOVE_PHIS) | (1u << OPT_DEAD_CF) |
                   (1u << OPT_PEEPHOLE_SELECT) | (1u << OPT_PHI_PRECISION) |
@@ -13204,6 +13235,9 @@ agx_optimize_loop_nir(nir_shader *nir, bool fold_d3d,
          break;
       case OPT_PHI_PRECISION:
          NIR_PASS(progress, nir, nir_opt_phi_precision);
+         break;
+      case OPT_SELECT_TO_PHI:
+         NIR_PASS(progress, nir, nir_opt_select_to_phi);
          break;
       case OPT_FOLD_D3D:
          /* AGX3 (both AGX3B and AGX3C) hardware conversions have D3D's
@@ -18926,7 +18960,7 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
    /* Apple's store-only MRT fragments that export depth complete the class-1
     * depth transaction before the first colour transaction, which follows
     * unchanged. Admit exactly that leading wait, depth write and signal. */
-   unsigned depth_ops = 0, sample_masks = 0;
+   unsigned depth_ops = 0, sample_masks = 0, testing_masks = 0;
    agx_foreach_block(ctx, block) {
       if (tail && block != tail)
          continue;
@@ -18977,9 +19011,18 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * write-samples word, and the packer places the instruction ahead
              * of the first WAIT_PIX. That is outside the colour transaction,
              * so it does not disturb the class protocol. Admit it only there;
-             * between tile ops it would kill samples mid-transaction. */
-            if (colour_started || depth_ops || sample_masks++)
+             * between tile ops it would kill samples mid-transaction.
+             *
+             * A merged program's reconverged tail likewise carries the main
+             * part's discards ahead of its final coverage update
+             * (agx_nir_lower_sample_mask.c). Kill-only updates take no pixel
+             * class, so any number may precede the colour transaction, as in
+             * native G17P kill fragments; a SIMD group runs at most one
+             * testing update. */
+            if (colour_started || depth_ops ||
+                ((I->imm & 2) && testing_masks++))
                return false;
+            sample_masks++;
             break;
          case AGX_OPCODE_ST_TILE:
             if (store_count >= ARRAY_SIZE(stores) || I->nr_dests != 0 ||
@@ -27376,7 +27419,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * Keep strictly when spill operations drop without losing hoisting or
     * regressing occupancy, scratch, memory loads, or scoreboard costs. */
    bool fs_spill_ra_hoist_rescued = false;
-   if (hoist_window == AGX_HOIST_WINDOW && can_retry && m5_main &&
+   if (hoist_window == AGX_HOIST_WINDOW && can_retry &&
+       (m5_main || agx3b_main) &&
        hoist_max_dist > 0 && nir->info.stage == MESA_SHADER_FRAGMENT &&
        agx_spill_ops(&out->stats) > 0) {
       static const unsigned spill_ra_caps[] = {
@@ -29618,15 +29662,13 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Gate loop sinking to AGX3B compute, fragment and vertex shaders and
-          * AGX3C fragment shaders: on AGX3C already-spilling compute matmul
-          * loops it can increase spill/fill traffic without improving occupancy. */
-         if ((is_agx3b &&
-              (mesa_shader_stage_is_compute(nir->info.stage) ||
-               nir->info.stage == MESA_SHADER_FRAGMENT ||
-               nir->info.stage == MESA_SHADER_VERTEX)) ||
-             (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              nir->info.stage == MESA_SHADER_FRAGMENT)) {
+         /* Enable loop sinking across all AGX3 graphics shaders and AGX3B
+          * compute: on AGX3C already-spilling compute matmul loops it can
+          * increase spill/fill traffic without improving occupancy. */
+         if ((is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) ||
+             (is_agx3 &&
+              (nir->info.stage == MESA_SHADER_FRAGMENT ||
+               nir->info.stage == MESA_SHADER_VERTEX))) {
             bool sunk = false;
             NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_ex,
                      key->dev.encoding, aggressive_frag_sink);
@@ -29776,7 +29818,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   if (agx_isa_is_agx3(key->dev.encoding) &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !key->is_helper &&
        !nir->info.internal) {
       /* One rewrite per walk. Revisit nested selects exposed when
@@ -30232,12 +30274,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                                          &out->info, &offset, false, NULL);
       }
 
-      /* On main AGX3B fragments, try hoisting identical guarded loads
-       * shared across an empty-else diamond before the branch, keeping the
-       * transform only when it cuts instructions without regressing occupancy,
-       * spills, scoreboard carriers, or control-flow drains. */
+      /* On main AGX3 fragments (AGX3B and AGX3C), try hoisting identical
+       * guarded loads shared across an empty-else diamond before the branch,
+       * keeping the transform only when it cuts instructions without
+       * regressing occupancy, spills, scoreboard carriers, or CF drains. */
       if (compiled && func->is_entrypoint &&
-          key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          agx_isa_is_agx3(key->dev.encoding) &&
           nir->info.stage == MESA_SHADER_FRAGMENT &&
           !key->is_helper && !nir->info.internal &&
           out->info.stats.instrs <= AGX_MAX_TRIAL_INSTRS &&

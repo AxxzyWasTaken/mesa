@@ -811,8 +811,10 @@ struct hk_sync_state {
 
    /* A self-dependency has both scopes inside the current pass instance.
     * Software graphics stages execute on CDM, so it must order those streams
-    * too, without becoming a requirement on work after the pass. */
+    * too, without becoming a requirement on work after the pass.
+    * pass_req_mask tracks which kinds in pass_req[] are non-zero. */
    struct hk_sync_dep pass_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   uint16_t pass_req_mask;
    uint32_t pass_start_seq;
 
    /* Union of image-barrier blooms that raised req[HK_SYNC_GFX_IMG][CDM] (and

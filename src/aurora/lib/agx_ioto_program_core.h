@@ -254,6 +254,16 @@ bool agx_ioto_m5_resource_program_compose_classes(
    enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
    void *output, size_t capacity, size_t *written);
 
+/* Variant for trusted emitters that already established the first-COPY record
+ * boundary transactionally during body generation, avoiding a redundant full
+ * agx_ioto_decode_one() pass over the freshly emitted body. */
+bool agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+   enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
+   const void *body, size_t body_size, size_t copy_offset,
+   const struct agx_ioto_state_tail_output *packed_tail,
+   enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
+   void *output, size_t capacity, size_t *written);
+
 #ifdef __cplusplus
 }
 #endif

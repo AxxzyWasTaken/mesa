@@ -165,31 +165,54 @@ hk_g17p_patch_plan_fits(const struct hk_g17p_patch_plan *plan,
 }
 
 static inline void
-hk_g17p_patch_ldimm(uint8_t *out, bool is_short, uint64_t dest,
+hk_g17p_patch_ldimm_long(uint8_t *restrict out, uint64_t dest,
+                         uint32_t immediate)
+{
+   const uint64_t word =
+      util_cpu_to_le64(dest | agx_ioto_load_ldimm_long_immediate(immediate));
+   memcpy(out, &word, sizeof(word));
+}
+
+static inline void
+hk_g17p_patch_ldimm(uint8_t *restrict out, bool is_short, uint64_t dest,
                     uint32_t immediate)
 {
    if (is_short) {
       out[1] = (uint8_t)immediate;
    } else {
-      const uint64_t word =
-         util_cpu_to_le64(dest | agx_ioto_load_ldimm_long_immediate(immediate));
-      memcpy(out, &word, sizeof(word));
+      hk_g17p_patch_ldimm_long(out, dest, immediate);
    }
 }
 
 static inline void
-hk_g17p_patch_plan_apply(const struct hk_g17p_patch_plan *plan,
-                         const struct agx3_ioto_uniform_range *ranges,
-                         uint8_t *bytes)
+hk_g17p_patch_plan_apply(const struct hk_g17p_patch_plan *restrict plan,
+                         const struct agx3_ioto_uniform_range *restrict ranges,
+                         uint8_t *restrict bytes)
 {
-   for (unsigned r = 0; r < plan->reloc_count; ++r) {
-      const struct hk_g17p_patch_reloc *rel = &plan->relocs[r];
+   const unsigned reloc_count = plan->reloc_count;
+   const struct hk_g17p_patch_reloc *restrict rels = plan->relocs;
+
+   for (unsigned r = 0; r < reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &rels[r];
       const uint64_t base = ranges[rel->range].address + rel->delta;
+      const uint8_t short_mask = rel->short_mask;
       uint8_t *out = bytes + rel->offset;
-      const bool low_short = rel->short_mask & 1;
-      hk_g17p_patch_ldimm(out, low_short, rel->dest[0], (uint32_t)base);
-      hk_g17p_patch_ldimm(out + (low_short ? 2 : 8), rel->short_mask & 2,
-                          rel->dest[1], (uint32_t)(base >> 32));
+      const uint32_t lo = (uint32_t)base;
+      const uint32_t hi = (uint32_t)(base >> 32);
+
+      if (likely(!(short_mask & 1))) {
+         hk_g17p_patch_ldimm_long(out, rel->dest[0], lo);
+         out += 8;
+      } else {
+         out[1] = (uint8_t)lo;
+         out += 2;
+      }
+
+      if (likely(short_mask & 2)) {
+         out[1] = (uint8_t)hi;
+      } else {
+         hk_g17p_patch_ldimm_long(out, rel->dest[1], hi);
+      }
    }
 }
 
