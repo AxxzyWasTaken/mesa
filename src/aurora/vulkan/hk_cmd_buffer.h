@@ -2714,10 +2714,10 @@ struct hk_cs {
     * accesses images, textures, samplers, indirect args, or meta shaders. */
    void *pending_ssbo_barrier_end;
 
-   /* AGX3 CDM: sticky deferred visibility obligation from a narrowed pure SSBO
-    * barrier. Retained across unrelated SSBO-only dispatches so a later
-    * storage-texel/image, indirect, or meta consumer in the same stream (or
-    * stream close) still emits a strong flush. */
+   /* AGX2/AGX3 CDM: sticky deferred visibility obligation from a narrowed pure
+    * SSBO barrier. Retained across unrelated SSBO-only dispatches so a later
+    * storage-texel/image, indirect, ray-traversal, or meta consumer in the
+    * same stream (or stream close) still emits a full/strong flush. */
    bool pending_ssbo_image_flush;
 
    /* Per-stream flag set when a transfer write is recorded into this CDM stream
@@ -7146,8 +7146,8 @@ bool hk_dependency_needs_cdm_cache_flush(const struct hk_cmd_buffer *cmd,
 
 /* Record a non-native pipeline barrier against the open compute stream.
  * Returns true when the caller must end the open compute stream (non-AGX2
- * command streams such as G18G/HAL300, fullcdmbarrier, or an open graphics
- * batch). */
+ * command streams such as G18G/HAL300, fullcdmbarrier, host-access barriers,
+ * or an open graphics batch). */
 bool hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
                                     const VkDependencyInfo *dep);
 
@@ -8251,6 +8251,18 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
       cmd->state.cs.cdm_stream_has_images = false;
 }
 
+static inline bool
+hk_agx2_shader_uses_images(const struct hk_shader *s,
+                           const struct hk_linked_shader *linked)
+{
+   return s->info.reads_images || s->info.writes_images ||
+          s->info.reads_texel_buffers ||
+          s->b.info.texture_state_count != 0 ||
+          s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+          s->b.info.uses_txf || (linked && linked->b.uses_txf) ||
+          s->b.info.uses_ray_traversal;
+}
+
 static inline void
 hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, struct agx_grid grid,
@@ -8298,16 +8310,19 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool non_compute_or_meta =
       s->info.stage != MESA_SHADER_COMPUTE || cmd->in_meta;
    const bool uses_images =
-      non_compute_or_meta || s->info.reads_images ||
-      s->info.reads_texel_buffers ||
-      s->b.info.texture_state_count != 0 ||
-      s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-      s->b.info.uses_txf;
-   if (non_compute_or_meta) {
-      cmd->state.cs.cdm_barrier_full_needed = true;
-      cmd->state.cs.cdm_barrier_war_only = false;
-   } else if (uses_images && !cmd->state.cs.cdm_barrier_war_only) {
-      cmd->state.cs.cdm_barrier_full_needed = true;
+      non_compute_or_meta || hk_agx2_shader_uses_images(s, s->only_linked);
+   const bool needs_full_barrier = uses_images || agx_is_indirect(grid);
+   if (cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER)) {
+      if (non_compute_or_meta) {
+         cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
+      } else if (needs_full_barrier && cs->pending_ssbo_image_flush) {
+         cmd->state.cs.cdm_barrier_pending = true;
+         cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
+      } else if (needs_full_barrier && !cmd->state.cs.cdm_barrier_war_only) {
+         cmd->state.cs.cdm_barrier_full_needed = true;
+      }
    }
 
    hk_reserve_scratch(cmd, cs, s);

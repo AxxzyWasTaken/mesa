@@ -1446,9 +1446,11 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.conditional;
 
    hk_flush_deferred_clears(cmd);
-   cmd->state.cs.cdm_barrier_full_needed = true;
-   cmd->state.cs.cdm_barrier_war_only = false;
-   cmd->state.cs.cdm_stream_has_images = true;
+   if (cmd->current_cs.cs) {
+      cmd->state.cs.cdm_barrier_full_needed = true;
+      cmd->state.cs.cdm_barrier_war_only = false;
+      cmd->state.cs.cdm_stream_has_images = true;
+   }
    cmd->g17p_cs_cache.valid = false;
    cmd->g17p_cs_fast.valid = false;
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
@@ -10177,9 +10179,11 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
-   cmd->state.cs.cdm_barrier_full_needed = true;
-   cmd->state.cs.cdm_barrier_war_only = false;
-   cmd->state.cs.cdm_stream_has_images = true;
+   if (cs == cmd->current_cs.cs) {
+      cmd->state.cs.cdm_barrier_full_needed = true;
+      cmd->state.cs.cdm_barrier_war_only = false;
+      cmd->state.cs.cdm_stream_has_images = true;
+   }
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
                                prog->b.workgroup, false);
