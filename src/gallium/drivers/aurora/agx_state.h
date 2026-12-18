@@ -630,6 +630,11 @@ struct agx_cdm_dispatch {
    uint32_t start, end;
    /* G18G: the command carries DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE. */
    bool texture_state;
+   /* Disjoint precompiled launch that may overlap an immediately preceding
+    * open overlap launch in the same M5 submission. */
+   bool overlap;
+   /* Closes the current overlap group so the next launch waits on it. */
+   bool overlap_end;
    struct drm_asahi_g18_compute_resources resources;
    /* CPU metadata for resolving empty indirect work after its dependencies
     * retire; never serialized into a GPU command. */
@@ -2528,4 +2533,5 @@ agx_texture_buffer_size_el(enum pipe_format format, uint32_t size)
 void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                             const char *reason);
 void agx_decode_video_interchange(struct agx_batch *batch,
-                                  struct agx_resource *rsrc);
+                                  struct agx_resource *rsrc,
+                                  enum agx_barrier barrier);
