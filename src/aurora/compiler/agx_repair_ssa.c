@@ -344,9 +344,37 @@ agx_opt_trivial_phi(agx_context *ctx)
 void
 agx_repair_ssa(agx_context *ctx)
 {
-   struct repair_block *blocks = calloc(ctx->num_blocks, sizeof(*blocks));
-
    unsigned n = ctx->alloc;
+   uint8_t *def_count = calloc(n, sizeof(*def_count));
+   bool any_multi_def = false;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_dest(I, d) {
+            unsigned handle = I->dest[d].value;
+            assert(handle < n);
+            if (def_count[handle] < 2 && ++def_count[handle] == 2)
+               any_multi_def = true;
+         }
+      }
+   }
+
+   if (!any_multi_def) {
+      free(def_count);
+      agx_foreach_block(ctx, block) {
+         agx_foreach_phi_in_block(block, phi) {
+            phi->dest[0].kill = false;
+            agx_foreach_src(phi, s) {
+               phi->src[s].kill = false;
+            }
+         }
+      }
+      agx_opt_trivial_phi(ctx);
+      agx_reindex_ssa(ctx);
+      return;
+   }
+
+   struct repair_block *blocks = calloc(ctx->num_blocks, sizeof(*blocks));
 
    agx_foreach_block(ctx, block) {
       struct repair_ctx rctx = {
@@ -360,7 +388,8 @@ agx_repair_ssa(agx_context *ctx)
          if (I->op != AGX_OPCODE_PHI) {
             agx_foreach_ssa_src(I, s) {
                assert(I->src[s].value < n);
-               agx_replace_src(I, s, resolve_read(&rctx, block, I->src[s]));
+               if (def_count[I->src[s].value] > 1)
+                  agx_replace_src(I, s, resolve_read(&rctx, block, I->src[s]));
             }
          }
 
@@ -372,6 +401,9 @@ agx_repair_ssa(agx_context *ctx)
                assert(I->op == AGX_OPCODE_PHI);
                continue;
             }
+
+            if (def_count[handle] <= 1)
+               continue;
 
             I->dest[d] =
                agx_replace_index(I->dest[d], agx_temp_like(ctx, I->dest[d]));
@@ -408,10 +440,12 @@ agx_repair_ssa(agx_context *ctx)
             /* Phis (uniquely) read their sources in their corresponding
              * predecessors, so chain through for that.
              */
+            assert(phi->src[s].value < n);
+            if (def_count[phi->src[s].value] <= 1)
+               continue;
+
             agx_block *read_block =
                *util_dynarray_element(&block->predecessors, agx_block *, s);
-
-            assert(phi->src[s].value < n);
 
             struct repair_ctx rctx = {
                .shader = ctx,
@@ -428,6 +462,7 @@ agx_repair_ssa(agx_context *ctx)
    for (unsigned i = 0; i < ctx->num_blocks; ++i)
       free(blocks[i].defs.entries);
    free(blocks);
+   free(def_count);
 
    agx_opt_trivial_phi(ctx);
    agx_reindex_ssa(ctx);
