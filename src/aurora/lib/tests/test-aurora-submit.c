@@ -951,7 +951,29 @@ test_flags_and_features(void)
       assert(!!(params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
              m5);
       assert(!(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH));
+      /* Only HAL300 firmware keeps partial renders behind fragment waits. */
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) ==
+             m5);
    }
+   /* ... including HAL200 silicon on the HAL300 protocol (A18 Pro, 27.2). */
+   m.info.size = sizeof(m.info);
+   m.info.gpu_generation = 17;
+   m.info.hal_generation = 200;
+   m.info.sched_tier = DRM_AURORA_TIER_SKSM_HAL300;
+   {
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS);
+   }
+   m.info.sched_tier = DRM_AURORA_TIER_SKSM_HAL200;
+   {
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
+   }
+   m.info.sched_tier = 0;
 
    /* The kernel feature bit controls the launch format independently of
     * the firmware version reported in device info. */
