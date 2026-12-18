@@ -5507,10 +5507,14 @@ main(int argc, char **argv)
    for (unsigned q = 0; q < ARRAY_SIZE(many_queues); ++q)
       hk_query_stamps_clear_queue(&dev, &many_queues[q]);
 
-   /* Conflict scan budget: a retired stamp followed by > 4096 live stamps
-    * fails closed in O(1) bounded time without retiring in place or rebuilding
-    * the hash index under the lock. Keep point 199 unsignalled while inserting
-    * all stamps so insertion-time pruning cannot remove it before the checks. */
+   /* Hash-indexed conflict lookup vs linear scan budget: with > 4096 live
+    * stamps, small aligned ranges resolve via slot_index in O(words * queues)
+    * without hitting the linear scan budget or mutating pending[]/slot_index[],
+    * disjoint pools reject in O(1) via pending_handle_mask, while a large
+    * range (> 256 words) falls back to the budgeted linear scan and fails
+    * closed in O(1) bounded time without retiring or rebuilding. Keep point
+    * 199 unsignalled while inserting all stamps so insertion-time pruning
+    * cannot remove it before the checks. */
    p_atomic_set(&q1.drm.signalled_value, 198);
    mock_syncobj_points[1] = 198;
    const size_t base_budget_size = dev.query_stamps.pending.size;
@@ -5539,14 +5543,31 @@ main(int argc, char **argv)
    p_atomic_set(&q1.drm.signalled_value, 199);
    mock_syncobj_points[1] = 199;
    uint32_t *const slot_index_before = dev.query_stamps.slot_index;
+   /* Retired slot [0, 8) resolves cleanly via O(1) hash probe (no false budget fail). */
    init_cdm_cs(&cons);
    hk_cs_note_query_range(&cons, 300, 0, 8);
-   assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(!hk_query_stamps_conflict(&dev, &q1, 201, &cons));
    assert(dev.query_stamps.pending.size == before_budget_check);
    assert(dev.query_stamps.slot_index == slot_index_before);
    util_dynarray_fini(&cons.query_access_ranges);
+   /* Live slot [8, 16) still reports conflict via hash probe (both other submit and same submit). */
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 300, 8, 16);
+   assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(hk_query_stamps_conflict(&dev, &q1, 200, &cons));
+   util_dynarray_fini(&cons.query_access_ranges);
+   /* Disjoint pool rejects in O(1) via pending_handle_mask without touching pending[]. */
    init_cdm_cs(&cons);
    hk_cs_note_query_range(&cons, 301, 0, 8);
+   assert(!hk_query_stamps_conflict(&dev, &q1, 201, &cons));
+   assert(dev.query_stamps.pending.size == before_budget_check);
+   assert(dev.query_stamps.slot_index == slot_index_before);
+   util_dynarray_fini(&cons.query_access_ranges);
+   /* Large non-overlapping range (> 256 words) on same handle falls back to
+    * the linear scan and fails closed on HK_QUERY_STAMPS_CONFLICT_BUDGET
+    * without mutating pending[] or slot_index[]. */
+   init_cdm_cs(&cons);
+   hk_cs_note_query_range(&cons, 300, 5000 * 8, 5300 * 8);
    assert(hk_query_stamps_conflict(&dev, &q1, 201, &cons));
    assert(dev.query_stamps.pending.size == before_budget_check);
    assert(dev.query_stamps.slot_index == slot_index_before);

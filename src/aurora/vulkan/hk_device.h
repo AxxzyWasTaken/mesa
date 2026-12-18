@@ -578,6 +578,9 @@ struct hk_device {
        * empty checks. */
       uint32_t pending_count;
       uint32_t gpu_access_count;
+      /* 64-bit bloom mask of handles currently present in pending[] (under lock),
+       * for O(1) rejection of disjoint pools in hk_query_stamps_conflict(). */
+      uint64_t pending_handle_mask;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
