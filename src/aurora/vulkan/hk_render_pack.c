@@ -1338,47 +1338,71 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
    if (multi_out)
       *multi_out = false;
 
-   /* Single-VDM command buffers keep the existing whole-CB path. */
-   const struct hk_cs *whole_vdm = NULL, *whole_pre = NULL, *whole_post = NULL;
-   const char *whole_why = hk_render_pack_member_refusal_streams(
-      cmd, is_tail_edge, &whole_vdm, &whole_pre, &whole_post);
-   if (!whole_why) {
-      if (vdm_out)
-         *vdm_out = whole_vdm;
-      if (pre_out)
-         *pre_out = whole_pre;
-      if (post_out)
-         *post_out = whole_post;
-      return NULL;
-   }
-
+   if (!cmd)
+      return "null";
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return "secondary";
    if (list_is_empty(&cmd->control_streams))
       return "no stream";
-   if (list_is_singular(&cmd->control_streams))
-      return whole_why;
+
+   /* Any whole-CB member ([pre?] VDM [post?]) also has a VDM at both edges, so
+    * probing the requested edge in O(1) rejects compute-only and non-VDM-edge
+    * command buffers without walking control_streams in find_vdm(), and
+    * distinguishes whole-CB shapes from multi-stream CBs in two pointer checks. */
+   const struct hk_cs *pre = NULL, *cs = NULL, *post = NULL;
+   bool multi = false;
+   bool is_whole = false;
+   if (is_tail_edge) {
+      cs = hk_render_pack_find_tail_vdm(cmd, &post, &multi);
+      if (!cs)
+         return list_is_singular(&cmd->control_streams) ? "compute" : "streams";
+      is_whole =
+         !multi ||
+         (cs->node.prev->prev == &cmd->control_streams &&
+          list_entry(cs->node.prev, const struct hk_cs, node)->type ==
+             HK_CS_CDM);
+   } else {
+      cs = hk_render_pack_find_head_vdm(cmd, &pre, &multi);
+      if (!cs)
+         return list_is_singular(&cmd->control_streams) ? "compute" : "streams";
+      is_whole =
+         !multi ||
+         (cs->node.next->next == &cmd->control_streams &&
+          list_entry(cs->node.next, const struct hk_cs, node)->type ==
+             HK_CS_CDM);
+   }
 
    if (cmd->state.uses_events)
       return "events";
-   const bool unshatter = hk_robust_idx_unshatter_enabled();
-   if (cmd->sync.heap_pass || (!unshatter && cmd->uses_heap))
-      return "geometry heap";
    if (cmd->sync.pending_start_ts.handle || cmd->sync.has_unordered_start_ts)
       return "start stamp";
    if (cmd->sync.has_gpu_query_reset)
       return "query reset";
 
-   const struct hk_cs *pre = NULL, *cs = NULL, *post = NULL;
-   bool multi = false;
-   if (is_tail_edge) {
-      cs = hk_render_pack_find_tail_vdm(cmd, &post, &multi);
-      if (!cs)
-         return whole_why;
-      /* If there is a trailing CDM that is not a valid post-graphics reset,
-       * it cannot be sliced off after the tail VDM (tail must be at the end). */
+   const char *whole_why = "streams";
+   if (is_whole) {
+      /* Single-VDM command buffers keep the existing whole-CB path. */
+      const struct hk_cs *whole_vdm = NULL, *whole_pre = NULL, *whole_post = NULL;
+      whole_why = hk_render_pack_member_refusal_streams(
+         cmd, is_tail_edge, &whole_vdm, &whole_pre, &whole_post);
+      if (!whole_why) {
+         if (vdm_out)
+            *vdm_out = whole_vdm;
+         if (pre_out)
+            *pre_out = whole_pre;
+         if (post_out)
+            *post_out = whole_post;
+         return NULL;
+      }
       if (!multi)
          return whole_why;
+   }
+
+   const bool unshatter = hk_robust_idx_unshatter_enabled();
+   if (cmd->sync.heap_pass || (!unshatter && cmd->uses_heap))
+      return "geometry heap";
+
+   if (is_tail_edge) {
       if (cmd->uses_heap && cs->sync.heap_slot == 0)
          return "geometry heap";
       if (cs->sync.heap_slot && !post)
@@ -1420,9 +1444,6 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
             return "pass record";
       }
    } else {
-      cs = hk_render_pack_find_head_vdm(cmd, &pre, &multi);
-      if (!cs || !multi)
-         return whole_why;
       if (cmd->uses_heap && cs->sync.heap_slot == 0)
          return "geometry heap";
       if (cs->sync.heap_slot) {
