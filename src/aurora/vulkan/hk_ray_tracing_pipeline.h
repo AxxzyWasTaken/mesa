@@ -7,8 +7,9 @@
  * Stages compile into compute shader(s) with SBT dispatch lowered to group
  * index switches (AGX3 has no command-stream indirect branch). Pipelines up to
  * HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH inline and unroll recursion; deeper
- * pipelines split stages into continuations driven by a scheduler loop with
- * return records on the invocation's scratch stack.
+ * pipelines, and shallower ones whose inlining would copy 64-bit float code,
+ * split stages into continuations driven by a scheduler loop with return
+ * records on the invocation's scratch stack.
  */
 
 #ifndef HK_RAY_TRACING_PIPELINE_H
