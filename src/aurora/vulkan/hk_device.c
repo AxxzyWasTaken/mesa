@@ -40,6 +40,7 @@
 #include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
+#include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 #include "vulkan/vulkan_core.h"
 #include "vulkan/wsi/wsi_common.h"
@@ -1543,6 +1544,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_frame_anatomy_init(dev);
    hk_compute_kick_init(dev, instance->drirc.misc.compute_kick_ms);
 
+   /* A quarter of the cores at minimum priority: the application's own
+    * threads keep the rest. */
+   const unsigned mono_threads = MAX2(util_get_cpu_caps()->nr_cpus / 4, 1);
+   dev->fs_mono_queue_ok = util_queue_init(
+      &dev->fs_mono_queue, "hk_fs_mono", 64, mono_threads,
+      UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+      NULL);
+
    return VK_SUCCESS;
 
 fail_null_fs:
@@ -1626,6 +1635,13 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * application did not wait for. Bounded, so a submission that cannot
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
+
+   /* Finishes the running compiles and signals the queued ones without
+    * running them, before any shader they would link is destroyed. */
+   if (dev->fs_mono_queue_ok) {
+      util_queue_destroy(&dev->fs_mono_queue);
+      dev->fs_mono_queue_ok = false;
+   }
 
    /* Shaders kept only by the cache's LRU go before what they use. */
    vk_pipeline_cache_trim(dev->vk.mem_cache);

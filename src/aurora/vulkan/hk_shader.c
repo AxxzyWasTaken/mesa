@@ -18062,6 +18062,9 @@ static void
 hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
                   bool owns_payload)
 {
+   /* A queued compile links into this shader's tables. */
+   hk_fs_mono_drain(dev, s);
+
    if (owns_payload) {
       if (!s->code_is_bo_mapped)
          free((void *)s->code_ptr);
@@ -18109,6 +18112,9 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
       }
       _mesa_hash_table_destroy(s->linked.ht, NULL);
    }
+   util_dynarray_foreach(&s->linked.retired, struct hk_linked_shader *, l)
+      hk_destroy_linked_shader(dev, *l);
+   util_dynarray_fini(&s->linked.retired);
    if (s->static_tests_variant) {
       hk_shader_destroy(dev, s->static_tests_variant, true);
       free(s->static_tests_variant);
