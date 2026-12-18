@@ -10419,6 +10419,17 @@ hk_g17p_fill_buffer_pbe(struct hk_cmd_buffer *cmd, VkBuffer buffer,
 }
 
 static void
+hk_xfer_fill_buffer_global(struct hk_cmd_buffer *cmd, uint64_t address,
+                           VkDeviceSize size, uint32_t data)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, data);
+   cmd->state.xfer_global_store_recording = was_global_store;
+}
+
+static void
 hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
 {
@@ -10438,15 +10449,34 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       if (size)
          hk_meta_reserve_compute_attachment(cmd, address, size);
+
+      /* Keep the PBE and generic stores on separate cache lines. Leave
+       * complete texels in one dispatch. For 4-byte stores, count the
+       * full request towards the threshold. The 8-byte fallback is faster
+       * near the crossover, so require a full threshold of aligned data.
+       */
+      VkDeviceSize head = 0, bulk = size;
+      VkDeviceSize minimum = HK_G17P_FILL_PBE_MIN_SIZE;
+      if (size >= minimum && ((address | size) & 15) &&
+          !(address & 3) && address && size <= UINT64_MAX - address) {
+         head = align64(address, AIL_CACHELINE) - address;
+         bulk = (size - head) & ~(VkDeviceSize)(AIL_CACHELINE - 1);
+         if ((address | size) & 4)
+            minimum = AIL_CACHELINE;
+      }
+
       struct hk_native_pbe_descriptor pbe;
-      if (hk_g17p_buffer_pbe_supported(dev, buffer, address, dstOffset,
-                                       size, HK_G17P_FILL_PBE_MIN_SIZE, &pbe)) {
-         hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset, size, data, &pbe);
+      if (hk_g17p_buffer_pbe_supported(dev, buffer, address + head,
+                                       dstOffset + head, bulk, minimum, &pbe)) {
+         if (head)
+            hk_xfer_fill_buffer_global(cmd, address, head, data);
+         hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset + head, bulk, data,
+                                 &pbe);
+         if (size > head + bulk)
+            hk_xfer_fill_buffer_global(cmd, address + head + bulk,
+                                       size - head - bulk, data);
       } else {
-         const bool was_global_store = cmd->state.xfer_global_store_recording;
-         cmd->state.xfer_global_store_recording = true;
-         vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, data);
-         cmd->state.xfer_global_store_recording = was_global_store;
+         hk_xfer_fill_buffer_global(cmd, address, size, data);
       }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       cmd->state.xfer_upload_recording = was_xfer_upload;
