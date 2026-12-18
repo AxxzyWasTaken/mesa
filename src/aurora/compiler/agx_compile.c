@@ -29929,6 +29929,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   if (agx3_compute_opt && nir->info.stage == MESA_SHADER_COMPUTE) {
+      bool folded = false;
+      NIR_PASS(folded, nir, agx_nir_fold_u16_layer);
+      if (folded) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (uses_scs && agx_nir_dce_unused_scs_loads(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
