@@ -1356,6 +1356,10 @@ struct hk_rendering_state {
    bool zls_precise;
    struct agx_zls_control_packed zls_control_only, zls_control_last;
    const void *zls_first_cs;
+   /* A resumed pass has no zls_first_cs: the first stream its draws opened in
+    * this command buffer. Depth/stencil elision rewrites the streams from
+    * zls_first_cs, or from here. */
+   const void *zls_resume_cs;
 
    /* Track depth and stencil independently: an untouched aspect can be
     * removed from every stream even when the other aspect is cleared or
