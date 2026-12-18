@@ -266,7 +266,7 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
-    * renders on HAL300. */
+    * renders on HAL300 (and on HAL200 with two render pairs, below). */
    if (info.hal_generation < 300) {
       f |= DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
            DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
@@ -281,6 +281,15 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
            DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
            DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
+   } else if (info.hal_generation >= 200 &&
+              agx_aurora_v2_narrows_render_prior(info.feat_compat)) {
+      /* A HAL200 kernel reports exact render prefixes and attachment lists
+       * only while its queues may run renders on two render pairs. Ask for
+       * whole-attachment renders then, so that prefixes past disjoint renders
+       * can be narrowed (agx_aurora_v2_submit()): with a prefix of one, every
+       * dependent render waits for the other pair as well. The packet flag
+       * stays HAL300's. */
+      f |= DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
    }
    /* Where the kernel's kicks wait in firmware for other queues' compute once
     * its stream ends with the memory-scoped flush, which the kernel reports
@@ -1427,7 +1436,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
          if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
             rflags |= DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
-         if (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS)
+         /* HAL200 kernels refuse the flag, which this backend asks for there
+          * only to narrow prefixes (render_footprint_from_cmd()). */
+         if ((r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) &&
+             (st->info.hal_generation < 200 || st->info.hal_generation >= 300))
             rflags |= DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
          if (r.flags & DRM_ASAHI_RENDER_MESH_OUTPUT)
             rflags |= DRM_AURORA_RENDER_MESH_OUTPUT;

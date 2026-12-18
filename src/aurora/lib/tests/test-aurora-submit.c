@@ -953,6 +953,30 @@ test_flags_and_features(void)
       assert(!(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH));
    }
 
+   /* HAL200 asks for whole-attachment renders only from a kernel with exact
+    * render prefixes and attachment lists (two render pairs), to narrow
+    * prefixes; Classic never does. */
+   const uint64_t two_pairs = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                              DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   const uint64_t pair_feats[] = {0, DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
+                                  DRM_AURORA_FEAT_RENDER_ATTACHMENTS, two_pairs};
+   for (unsigned h = 0; h < 2; h++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(pair_feats); i++) {
+         m.info.size = sizeof(m.info);
+         m.info.gpu_generation = h ? 17 : 15;
+         m.info.hal_generation = h ? 200 : 100;
+         m.info.feat_compat = pair_feats[i];
+         struct drm_asahi_params_global params;
+         assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+                sizeof(params));
+         assert(!!(params.features &
+                   DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
+                (h && pair_feats[i] == two_pairs));
+         assert(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS);
+      }
+   }
+   m.info.feat_compat = 0;
+
    /* The kernel feature bit controls the launch format independently of
     * the firmware version reported in device info. */
    m.info.size = sizeof(m.info);
@@ -2424,14 +2448,18 @@ test_other_pair_render_prior(void)
       {SPLIT_LEGACY, 1, 1},
    };
 
-   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+   /* HAL200 (two render pairs) narrows as HAL300 does, but the packet
+    * keeps the whole-attachment flag to HAL300. */
+   for (unsigned c = 0; c < 2 * ARRAY_SIZE(cases); ++c) {
+      const unsigned i = c % ARRAY_SIZE(cases);
+      const uint32_t hal = c < ARRAY_SIZE(cases) ? 300 : 200;
       const unsigned mode = cases[i].mode;
       struct agx_device dev;
       struct drm_aurora_queue_progress progress;
       uint8_t ring_buf[TEST_RING_BYTES];
       struct mock_kick_ctx m;
       setup_device_and_queue(&dev, &progress, ring_buf, &m);
-      dev.aurora_v2->info.hal_generation = 300;
+      dev.aurora_v2->info.hal_generation = hal;
       if (mode != NO_RANGES)
          dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
       if (mode != LEGACY && mode != SPLIT_LEGACY)
@@ -2491,6 +2519,9 @@ test_other_pair_render_prior(void)
          memcpy(&r, ring_buf + off + sizeof(hdr), sizeof(r));
          assert(r.ta_prior_render == (n == 3 ? cases[i].ta : 0));
          assert(r.frag_prior_render == (n == 3 ? cases[i].frag : 0));
+         const bool whole = n >= 2 && !(n == 3 && mode == PARTIAL);
+         assert(!!(r.render_flags & DRM_AURORA_RENDER_WHOLE_ATTACHMENTS) ==
+                (whole && hal >= 300));
          off += hdr.size_bytes;
       }
       teardown_device_and_queue(&dev);
