@@ -18,8 +18,11 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
+#include "hk_pass_merge.h"
 #include "hk_query_oq.h"
 #include "hk_queue.h"
+#include "vk_format.h"
 
 #include "agx_chip.h"
 #include "agx_vdm_barrier_core.h"
@@ -1351,6 +1354,186 @@ hk_sync_set_ta_img_sync_tight_for_test(int val)
    p_atomic_set(&hk_ta_img_sync_tight_state, val);
 }
 
+static int hk_ta_img_excl_atts_state = -1;
+
+bool
+hk_ta_img_excl_atts_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_ta_img_excl_atts_state);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_TA_IMG_EXCL_ATTS", true) ? 1 : 0;
+      p_atomic_set(&hk_ta_img_excl_atts_state, v);
+   }
+   return v != 0;
+}
+
+void
+hk_sync_set_ta_img_excl_atts_for_test(int val)
+{
+   p_atomic_set(&hk_ta_img_excl_atts_state, val);
+}
+
+/* Whether no descriptor can name this subresource of img while the pass
+ * renders (struct hk_sync_att_list). Layout alone proves that for an image
+ * only it can alias. Multi-planar color images are rejected because
+ * HK_SYNC_ATT_COLOR does not distinguish plane aspects, and effective
+ * LOAD_OP_NONE + STORE_OP_NONE attachments may stay in a shader-read layout
+ * when no draw accesses them. A compatible VK_IMAGE_CREATE_ALIAS_BIT alias
+ * reads the same data, but while the pass effectively writes the attachment
+ * (a store or a clear) Vulkan allows no other access to that memory during
+ * the render. Callers must mask loadOp/storeOp ignored by
+ * VK_RENDERING_RESUMING_BIT / VK_RENDERING_SUSPENDING_BIT to NONE. */
+static bool
+hk_sync_att_excludes_descriptors(const struct hk_image *img,
+                                 VkImageLayout layout, uint8_t aspect,
+                                 VkAttachmentLoadOp load_op,
+                                 VkAttachmentStoreOp store_op)
+{
+   if (!img || img->swapchain_memory || img->ax03 ||
+       img->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       img->vk.image_type == VK_IMAGE_TYPE_3D ||
+       img->vk.external_handle_types != 0 ||
+       (aspect == HK_SYNC_ATT_COLOR && img->plane_count > 1) ||
+       (img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+   if (load_op == VK_ATTACHMENT_LOAD_OP_NONE &&
+       store_op == VK_ATTACHMENT_STORE_OP_NONE)
+      return false;
+   if ((img->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       store_op != VK_ATTACHMENT_STORE_OP_STORE &&
+       load_op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+      return false;
+   switch (aspect) {
+   case HK_SYNC_ATT_COLOR:
+      return hk_pass_merge_layout_excludes_descriptors(layout);
+   case HK_SYNC_ATT_DEPTH:
+      return hk_pass_merge_depth_excludes_descriptors(layout);
+   case HK_SYNC_ATT_STENCIL:
+      return hk_pass_merge_stencil_excludes_descriptors(layout);
+   default:
+      return false;
+   }
+}
+
+static void
+hk_sync_att_note(struct hk_sync_att_list *written,
+                 struct hk_sync_att_list *excl, bool *exact,
+                 const struct hk_image_view *view, uint32_t layers,
+                 uint8_t aspect, bool attachment, VkImageLayout layout,
+                 VkAttachmentLoadOp load_op, VkAttachmentStoreOp store_op)
+{
+   const struct hk_image *img = container_of(view->vk.image, struct hk_image, vk);
+   const uint32_t level = view->vk.base_mip_level;
+   const uint32_t layer0 = view->vk.base_array_layer;
+   const uint32_t layer1 = layer0 + MAX2(layers, 1u);
+   /* A depth/stencil image whose aspects share a plane is written whole. */
+   uint8_t written_aspects = aspect;
+   if (aspect != HK_SYNC_ATT_COLOR && !hk_split_depth_stencil(img->vk.format)) {
+      const VkImageAspectFlags aspects = vk_format_aspects(img->vk.format);
+      written_aspects =
+         ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? HK_SYNC_ATT_DEPTH : 0) |
+         ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? HK_SYNC_ATT_STENCIL : 0);
+   }
+   if (!hk_sync_att_list_add(written, img, level, layer0, layer1,
+                             written_aspects))
+      *exact = false;
+   if (attachment &&
+       hk_sync_att_excludes_descriptors(img, layout, aspect, load_op, store_op))
+      hk_sync_att_list_add(excl, img, level, layer0, layer1, aspect);
+}
+
+/* The subresources a pass instance described by info can write (attachments
+ * and resolve targets over its layers) and those it binds in
+ * attachment-only layouts. */
+void
+hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
+                       struct hk_sync_att_list *written,
+                       struct hk_sync_att_list *excl, bool *exact)
+{
+   written->count = 0;
+   excl->count = 0;
+   *exact = true;
+   /* A sparse multiview viewMask leaves unset lower layers unrendered; keep
+    * written conservative across [layer0, layer0 + layers) and omit excl so
+    * unrendered layers are not treated as descriptor-excluded. */
+   const bool allow_excl =
+      !info->viewMask || (layers > 0 && layers <= 32 &&
+                          info->viewMask == BITFIELD64_MASK(layers));
+   /* Vulkan ignores loadOp on resuming passes and storeOp on suspending
+    * passes; mask them to NONE so ignored ops cannot satisfy the NONE/NONE
+    * or VK_IMAGE_CREATE_ALIAS_BIT exclusion checks. */
+   const bool resuming = info->flags & VK_RENDERING_RESUMING_BIT;
+   const bool suspending = info->flags & VK_RENDERING_SUSPENDING_BIT;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+      if (!view)
+         continue;
+      const VkAttachmentLoadOp eff_load =
+         resuming ? VK_ATTACHMENT_LOAD_OP_NONE : att->loadOp;
+      const VkAttachmentStoreOp eff_store =
+         suspending ? VK_ATTACHMENT_STORE_OP_NONE : att->storeOp;
+      hk_sync_att_note(written, excl, exact, view, layers, HK_SYNC_ATT_COLOR,
+                       allow_excl, att->imageLayout, eff_load, eff_store);
+      VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
+      if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
+         hk_sync_att_note(written, excl, exact, res, layers, HK_SYNC_ATT_COLOR,
+                          false, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0);
+   }
+   const VkRenderingAttachmentInfo *zs[2] = {info->pDepthAttachment,
+                                             info->pStencilAttachment};
+   const uint8_t zs_aspect[2] = {HK_SYNC_ATT_DEPTH, HK_SYNC_ATT_STENCIL};
+   for (unsigned a = 0; a < 2; ++a) {
+      const VkRenderingAttachmentInfo *att = zs[a];
+      if (!att)
+         continue;
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+      if (view) {
+         const VkAttachmentLoadOp eff_load =
+            resuming ? VK_ATTACHMENT_LOAD_OP_NONE : att->loadOp;
+         const VkAttachmentStoreOp eff_store =
+            suspending ? VK_ATTACHMENT_STORE_OP_NONE : att->storeOp;
+         hk_sync_att_note(written, excl, exact, view, layers, zs_aspect[a],
+                          allow_excl, att->imageLayout, eff_load, eff_store);
+      }
+      VK_FROM_HANDLE(hk_image_view, res, att->resolveImageView);
+      if (att->resolveMode != VK_RESOLVE_MODE_NONE && res)
+         hk_sync_att_note(written, excl, exact, res, layers, zs_aspect[a],
+                          false, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0);
+   }
+}
+
+/* Whether a render wrote nothing but attachments all lying in excl: the
+ * same completeness the attachment bloom relies on (no memory writes, an
+ * exact pass attachment list), minus everything whose writes are not known
+ * by image (layout transitions recorded as work, ALIAS_BIT renders that may
+ * become memory writers at submission). */
+static bool
+render_written_exact(const struct hk_sync_stream *s, uint16_t kind)
+{
+   return !(kind & (HK_SYNC_GFX_MEM | HK_SYNC_XFER_MEM)) &&
+          !s->brl_transition && !s->alias_image_render && s->atts_exact;
+}
+
+static bool
+render_written_covered(const struct hk_sync_stream *s,
+                       const struct hk_sync_att_list *excl)
+{
+   return render_written_exact(s, s->kind) &&
+          hk_sync_atts_covered_by(&s->written_atts, excl);
+}
+
+/* The exclusion proof applies to cs: a read-only vertex half with a
+ * non-empty exclusion list. */
+static bool
+vertex_images_excl_ok(const struct hk_cs *cs)
+{
+   return !cs->sync.vtx_img_full && !cs->sync.vtx_exec &&
+          cs->sync.excl_atts.count && hk_ta_img_excl_atts_enabled();
+}
+
 static bool
 hk_vdm_usc_elide_enabled(void)
 {
@@ -2672,14 +2855,16 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool upgrade_pre =
       pre && hk_sync_before(pre, cs) && pre->sync.pre_gfx_no_img_sync;
-   /* Requirements only grow when the epoch advances. */
-   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
-       !upgrade_pre)
+   /* Requirements only grow when the epoch advances. A narrowed read-only
+    * wait (hk_sync_vertex_images_readonly()) is not the full one. */
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_img_full &&
+       cs->sync.vtx_images_epoch == cmd->sync.epoch && !upgrade_pre)
       return;
 
    cs->sync.lead_ts_defer = false;
    cs->sync.vtx_images = true;
    cs->sync.vtx_img_unsafe = true;
+   cs->sync.vtx_img_full = true;
    cs->sync.vtx_images_epoch = cmd->sync.epoch;
    hk_sync_dep_merge_prior(&cs->sync.dep_ta[HK_SYNC_VDM],
                            cs->sync.dep_ta_img_prior, UINT64_MAX);
@@ -2715,6 +2900,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    cs->sync.vtx_images = true;
    cs->sync.vtx_img_unsafe = true;
+   cs->sync.vtx_img_full = true;
    cs->sync.vtx_exec = true;
    cs->sync.vtx_images_epoch = cmd->sync.epoch;
    hk_sync_dep_merge_prior(&cs->sync.dep_ta[HK_SYNC_VDM],
@@ -2750,7 +2936,12 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    }
    if (cs->sync.vtx_img_unsafe) {
-      hk_sync_vertex_images(cmd, cs);
+      /* A narrowed read-only wait covers every image a read-only draw can
+       * name: no descriptor names an excluded attachment. */
+      if (cs->sync.vtx_img_full)
+         hk_sync_vertex_images(cmd, cs);
+      else
+         hk_sync_vertex_images_readonly(cmd, cs);
       return;
    }
    if (cs->sync.vtx_images && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
@@ -2806,6 +2997,76 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    cs->sync.dep_ta_img_prior |= dep[HK_SYNC_VDM].prior;
    usc_inval_update_coverage(cs);
+}
+
+/* hk_sync_vertex_images_readonly() once the exclusion proof holds, without
+ * its epoch check (hk_sync_merge_rendering() re-applies it when a
+ * continuation narrows excl_atts). */
+static void
+vertex_images_readonly_apply(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   assert(vertex_images_excl_ok(cs));
+   cs->sync.lead_ts_defer = false;
+   cs->sync.vtx_images = true;
+   cs->sync.vtx_img_unsafe = true;
+   cs->sync.vtx_images_epoch = cmd->sync.epoch;
+
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
+   clamp_dep_before(cmd, cs, dep, true);
+
+   /* Whole render / fragment half always keeps full HK_SYNC_GFX_IMG. */
+   stream_wait_frag(cs, dep);
+
+   /* Compute subqueue: the images the vertex shader reads are unknown, so
+    * the vertex half keeps every HK_SYNC_GFX_IMG compute wait. */
+   cs->sync.dep_ta[HK_SYNC_CDM].prior |= cs->sync.dep_ta_cdm_img_prior;
+   cs->sync.dep_ta_cdm_img_prior = 0;
+   if (dep[HK_SYNC_CDM].cut == cs) {
+      cs->sync.dep_ta[HK_SYNC_CDM].prior |= dep[HK_SYNC_CDM].prior;
+   } else {
+      dep_max(&cs->sync.dep_ta[HK_SYNC_CDM], &dep[HK_SYNC_CDM]);
+   }
+
+   /* Render subqueue: wait only on the latest in-CB render at or before the
+    * image-barrier cut that wrote memory, or an image cs does not bind in an
+    * attachment-only layout. Earlier command buffers and submissions are
+    * narrowed the same way at submission (resolve_exact_vdm_ta_bloom()). */
+   struct hk_cs *vdm_cut = dep[HK_SYNC_VDM].cut;
+   if (vdm_cut && vdm_cut != cs) {
+      struct hk_cs *best = NULL;
+      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+         if (it->type != HK_CS_VDM || it == cs ||
+             it->sync.seq > vdm_cut->sync.seq)
+            continue;
+         if (!render_written_covered(&it->sync, &cs->sync.excl_atts) &&
+             (!best || it->sync.seq > best->sync.seq))
+            best = it;
+      }
+      if (best)
+         cs->sync.dep_ta[HK_SYNC_VDM].cut =
+            hk_sync_later(cs->sync.dep_ta[HK_SYNC_VDM].cut, best);
+   }
+   cs->sync.dep_ta_img_prior |= dep[HK_SYNC_VDM].prior;
+   usc_inval_update_coverage(cs);
+}
+
+void
+hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   hk_sync_restore_usc_inval(cmd, cs);
+   if (!vertex_images_excl_ok(cs)) {
+      if (cs->sync.vtx_exec)
+         hk_sync_vertex_exec(cmd, cs);
+      else
+         hk_sync_vertex_images(cmd, cs);
+      return;
+   }
+   /* Requirements only grow when the epoch advances; excl_atts only shrinks
+    * at a continuation, which re-applies the wait itself. */
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
+      return;
+   vertex_images_readonly_apply(cmd, cs);
 }
 
 void
@@ -3048,6 +3309,12 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!compute) {
       cs->sync.att_bloom =
          st->in_pass ? cmd->state.gfx.render.att_bloom : UINT64_MAX;
+      if (st->in_pass) {
+         const struct hk_rendering_state *render = &cmd->state.gfx.render;
+         cs->sync.atts_exact = render->sync_atts_exact;
+         cs->sync.written_atts = render->sync_written_atts;
+         cs->sync.excl_atts = render->sync_excl_atts;
+      }
       cs->sync.att_exact =
          st->in_pass && st->pass_fp_exact && st->pass_fp_count > 0 &&
          !(cs->sync.kind & HK_SYNC_GFX_MEM);
@@ -4433,6 +4700,15 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.heap_slot = from->sync.heap_slot;
    }
    into->sync.att_bloom |= from->sync.att_bloom;
+   if (!from->sync.atts_exact ||
+       !hk_sync_att_list_union(&into->sync.written_atts,
+                               &from->sync.written_atts))
+      into->sync.atts_exact = false;
+   /* Each side's vertex-half cut already holds for its own draws; later
+    * narrowing must hold for both (hk_sync_att_list_intersect() keeps a
+    * subset of the true intersection). */
+   hk_sync_att_list_intersect(&into->sync.excl_atts, &from->sync.excl_atts);
+   into->sync.vtx_img_full |= from->sync.vtx_img_full;
    into->sync.read_img_bloom |= from->sync.read_img_bloom;
    into->sync.att_exact &= from->sync.att_exact;
    if (!into->sync.att_exact || (into->sync.kind & HK_SYNC_GFX_MEM))
@@ -4469,9 +4745,13 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    into->sync.dep_ta_cdm_img_prior |= from->sync.dep_ta_cdm_img_prior;
    if (into->sync.vtx_img_unsafe || from->sync.vtx_img_unsafe) {
       into->sync.vtx_img_unsafe = true;
-      hk_sync_dep_merge_prior(&into->sync.dep_ta[HK_SYNC_VDM],
-                              into->sync.dep_ta_img_prior, UINT64_MAX);
-      into->sync.dep_ta_img_prior = 0;
+      /* Earlier command buffers stay narrowed by excl_atts at submission
+       * while the proof holds for the merged stream. */
+      if (!vertex_images_excl_ok(into)) {
+         hk_sync_dep_merge_prior(&into->sync.dep_ta[HK_SYNC_VDM],
+                                 into->sync.dep_ta_img_prior, UINT64_MAX);
+         into->sync.dep_ta_img_prior = 0;
+      }
       into->sync.dep_ta[HK_SYNC_CDM].prior |= into->sync.dep_ta_cdm_img_prior;
       into->sync.dep_ta_cdm_img_prior = 0;
    }
@@ -5963,7 +6243,16 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_sync_restore_usc_inval(cmd, cs);
    /* The reopened stream's earlier draws read images in its vertex half,
     * which also runs the continuation's draws. */
-   cs->sync.att_bloom |= cmd->state.gfx.render.att_bloom;
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   cs->sync.att_bloom |= render->att_bloom;
+   /* The continuation's attachments: what it writes joins written_atts, and
+    * only what both instances exclude stays excluded. The caller set the
+    * continuation's lists (hk_render_sync_atts()). */
+   if (!render->sync_atts_exact ||
+       !hk_sync_att_list_union(&cs->sync.written_atts,
+                               &render->sync_written_atts))
+      cs->sync.atts_exact = false;
+   hk_sync_att_list_intersect(&cs->sync.excl_atts, &render->sync_excl_atts);
    if (cs->sync.vtx_images) {
       if (cs->sync.vtx_exec) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
@@ -5971,6 +6260,10 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          clamp_dep_before(cmd, cs, img, true);
          hk_sync_stream_wait(cs, img);
          cs->sync.vtx_images_epoch = cmd->sync.epoch;
+      } else if (cs->sync.vtx_img_unsafe && vertex_images_excl_ok(cs)) {
+         /* The continuation's draws run in the same vertex half: re-derive
+          * the narrowed wait from the intersected exclusion list. */
+         vertex_images_readonly_apply(cmd, cs);
       } else if (cs->sync.vtx_img_unsafe) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
          req_for_mask(cmd, HK_SYNC_GFX_IMG, img);
@@ -6176,6 +6469,10 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const uint64_t dst_bloom = hk_image_att_bloom_cmd(cmd, &dst_image->vk);
    cs->sync.att_bloom |= dst_bloom;
+   if (cs->sync.atts_exact &&
+       !hk_sync_att_list_add(&cs->sync.written_atts, dst_image, level, layer,
+                             layer + 1, HK_SYNC_ATT_COLOR))
+      cs->sync.atts_exact = false;
    cs->sync.att_exact = false;
    note_non_exact_gfx_vdm(cmd, cs);
    if (cs->sync.att_barrier_fallback) {
@@ -6678,17 +6975,36 @@ recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *f
    /* A dropped entry may still be running: assume it shares the tile.
     * When this pass is a complete write, only an evicted preserving pass
     * can conflict. A preserving pass still considers every evicted write.
+    * The dropped entries are told apart by subqueue: a dropped render
+    * footprint orders only fp's fragment half when load_hazard_frag() would
+    * have said so for every such entry, that is when fp and every dropped,
+    * possibly running render footprint cover whole tiles.
     */
    const uint64_t evicted = q->precise_tile_evictions && !fp->preserve
       ? q->evicted_preserve : q->evicted;
-   if (evicted > completed)
-      return BITFIELD_MASK(HK_SYNC_NUM_SQ);
+   uint8_t engines = 0, whole = 0;
+   if (evicted > completed) {
+      if (q->evicted_cdm > completed)
+         whole |= BITFIELD_BIT(HK_SYNC_CDM);
+      if (q->evicted_vdm > completed) {
+         if (q->load_hazard_frag && !fp->partial &&
+             q->evicted_vdm_partial <= completed)
+            engines |= BITFIELD_BIT(HK_SYNC_VDM);
+         else
+            whole |= BITFIELD_BIT(HK_SYNC_VDM);
+      }
+      /* recent_add() keeps evicted the larger of the two; fail closed if a
+       * caller set evicted alone. */
+      if (!(engines | whole) || whole == BITFIELD_MASK(HK_SYNC_NUM_SQ))
+         return BITFIELD_MASK(HK_SYNC_NUM_SQ);
+   }
    if (index || live_recent) {
       const uint64_t mask = tile_bloom_mask(fp);
-      if ((live_recent_bloom & mask) != mask)
-         return 0;
+      if ((live_recent_bloom & mask) != mask) {
+         *frag_only = engines & ~whole;
+         return engines | whole;
+      }
    }
-   uint8_t engines = 0, whole = 0;
    if (index) {
       for (uint16_t i = index->head[tile_bucket(fp)]; i != UINT16_MAX;
            i = index->next[i]) {
@@ -6836,6 +7152,13 @@ recent_add(struct hk_sync_queue *q, const struct hk_sync_footprint *fp,
    struct hk_sync_recent *slot = &q->recent[q->recent_next];
    if (q->recent_count >= HK_SYNC_RECENT_FOOTPRINTS) {
       q->evicted = MAX2(q->evicted, slot->point);
+      if (slot->sq == HK_SYNC_CDM) {
+         q->evicted_cdm = MAX2(q->evicted_cdm, slot->point);
+      } else {
+         q->evicted_vdm = MAX2(q->evicted_vdm, slot->point);
+         if (slot->fp.partial)
+            q->evicted_vdm_partial = MAX2(q->evicted_vdm_partial, slot->point);
+      }
       if (q->precise_tile_evictions && slot->fp.preserve)
          q->evicted_preserve = MAX2(q->evicted_preserve, slot->point);
    }
@@ -6873,17 +7196,25 @@ struct submit_footprint {
 };
 
 static void
-vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal, uint64_t att_bloom)
+vdm_att_ring_add(struct hk_sync_queue *q, uint64_t ordinal,
+                 const struct hk_cs *cs, uint16_t kind, bool alias_stale)
 {
    struct hk_sync_vdm_att *slot = &q->recent_vdm_att[q->recent_vdm_att_next];
    if (q->recent_vdm_att_count >= HK_SYNC_RECENT_VDM_ATT)
       q->recent_vdm_att_evicted =
          MAX2(q->recent_vdm_att_evicted, slot->ordinal);
    undo_save_vdm_att(q, q->recent_vdm_att_next);
+   /* kind is the stream's kind at submission (an ALIAS_BIT render may have
+    * become a memory writer since recording). */
+   const bool mem_writer = (kind & HK_SYNC_GFX_MEM) != 0;
+   const bool exact = !alias_stale && render_written_exact(&cs->sync, kind);
    *slot = (struct hk_sync_vdm_att){
       .ordinal = ordinal,
-      .att_bloom = att_bloom,
+      .att_bloom = (mem_writer || alias_stale) ? UINT64_MAX : cs->sync.att_bloom,
+      .atts_exact = exact,
    };
+   if (exact)
+      slot->written_atts = cs->sync.written_atts;
    q->recent_vdm_att_next =
       (q->recent_vdm_att_next + 1) % HK_SYNC_RECENT_VDM_ATT;
    q->recent_vdm_att_count =
@@ -6914,16 +7245,28 @@ resolve_exact_vdm_ta_bloom(const struct submit_state *ss,
       v_img_cap = MAX2(v_img_cap, earlier);
    }
 
+   /* An earlier render is skipped when the vertex shaders cannot read what
+    * it wrote: no written image in the bloom of enumerated reads, or every
+    * written subresource bound by cs in an attachment-only layout
+    * (hk_sync_vertex_images_readonly()). */
+   const bool use_bloom = !cs->sync.vtx_img_unsafe;
+   const bool use_excl = !use_bloom && vertex_images_excl_ok(cs);
    uint64_t v_need = v_base;
-   if (v_img_cap > v_base && cs->sync.vtx_img_bloom) {
+   if (v_img_cap > v_base &&
+       ((use_bloom && cs->sync.vtx_img_bloom) || use_excl)) {
       if (q->recent_vdm_att_evicted)
          v_need = MAX2(v_need, MIN2(v_img_cap, q->recent_vdm_att_evicted));
       const uint32_t n = MIN2(q->recent_vdm_att_count, HK_SYNC_RECENT_VDM_ATT);
       for (uint32_t j = 0; j < n; ++j) {
          const struct hk_sync_vdm_att *e = &q->recent_vdm_att[j];
-         if (e->ordinal > v_need && e->ordinal <= v_img_cap &&
-             (e->att_bloom & cs->sync.vtx_img_bloom))
-            v_need = e->ordinal;
+         if (e->ordinal <= v_need || e->ordinal > v_img_cap)
+            continue;
+         if (use_bloom ? !(e->att_bloom & cs->sync.vtx_img_bloom)
+                       : (e->atts_exact &&
+                          hk_sync_atts_covered_by(&e->written_atts,
+                                                  &cs->sync.excl_atts)))
+            continue;
+         v_need = e->ordinal;
       }
    }
 
@@ -7053,7 +7396,8 @@ resolve_submit_single_stream(struct hk_queue *queue,
        unlikely(cs->sync.dep_ta[HK_SYNC_VDM].rpack_vdm_img_bloom &&
                 cs->sync.dep_ta[HK_SYNC_VDM].rpack_vdm_img_bloom != UINT64_MAX) ||
        unlikely(cs->type == HK_CS_VDM && !cs->sync.brl_transition &&
-                cs->sync.vtx_images && !cs->sync.vtx_img_unsafe))
+                cs->sync.vtx_images &&
+                (!cs->sync.vtx_img_unsafe || vertex_images_excl_ok(cs))))
       return false;
 
    const unsigned nr_rec = util_dynarray_num_elements(
@@ -7119,11 +7463,8 @@ resolve_submit_single_stream(struct hk_queue *queue,
          r->ta_split |= r->barrier_ta[d] != r->barrier[d] ||
                         r->prior_ta[d] != r->prior[d];
       }
-      if (cs->type == HK_CS_VDM) {
-         const uint64_t bloom =
-            (kind & HK_SYNC_GFX_MEM) ? UINT64_MAX : cs->sync.att_bloom;
-         vdm_att_ring_add(q, q->submitted[HK_SYNC_VDM] + 1, bloom);
-      }
+      if (cs->type == HK_CS_VDM)
+         vdm_att_ring_add(q, q->submitted[HK_SYNC_VDM] + 1, cs, kind, false);
    }
 
    if (out)
@@ -7606,7 +7947,8 @@ resolve_submit_general(struct hk_queue *queue,
             const bool exact_vdm_bloom =
                sq == HK_SYNC_VDM && queue->sync.exact_prior &&
                !cs->sync.brl_transition && cs->sync.vtx_images &&
-               !cs->sync.vtx_img_unsafe && !alias_att_bloom_stale;
+               (!cs->sync.vtx_img_unsafe || vertex_images_excl_ok(cs)) &&
+               !alias_att_bloom_stale;
             const bool exact_cdm_bloom =
                sq == HK_SYNC_CDM && queue->sync.exact_prior &&
                !cs->sync.brl_transition && cs->sync.vtx_images &&
@@ -7918,13 +8260,9 @@ resolve_submit_general(struct hk_queue *queue,
                }
             }
          }
-         if (queue->sync.exact_prior && cs->type == HK_CS_VDM) {
-            const uint64_t bloom =
-               ((kind & HK_SYNC_GFX_MEM) || unlikely(alias_att_bloom_stale))
-                  ? UINT64_MAX
-                  : cs->sync.att_bloom;
-            vdm_att_ring_add(&queue->sync, vdm_base + r->index, bloom);
-         }
+         if (queue->sync.exact_prior && cs->type == HK_CS_VDM)
+            vdm_att_ring_add(&queue->sync, vdm_base + r->index, cs, kind,
+                             alias_att_bloom_stale);
 
          sync_finish_resolved_chain_and_prune(queue, chain, &seen_first,
                                               covered, first_sq, cs, r,

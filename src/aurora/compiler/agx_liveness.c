@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "c11/threads.h"
 #include "util/sparse_bitset.h"
+#include "util/u_endian.h"
 #include "agx_compiler.h"
 
 /* Liveness analysis is a backwards-may dataflow analysis pass. Within a block,
@@ -378,6 +380,153 @@ out:
    return ok;
 }
 
+struct agx_liveness_tls {
+   uint64_t *slab;
+   size_t slab_cap;
+};
+
+static tss_t agx_liveness_tls_key;
+static once_flag agx_liveness_tls_once = ONCE_FLAG_INIT;
+static bool agx_liveness_tls_key_valid;
+static _Thread_local struct agx_liveness_tls *agx_liveness_tls_ptr;
+
+static void
+agx_liveness_tls_dtor(void *ptr)
+{
+   struct agx_liveness_tls *tls = ptr;
+   agx_liveness_tls_ptr = NULL;
+   if (tls) {
+      free(tls->slab);
+      free(tls);
+   }
+}
+
+static void
+agx_liveness_tls_key_init(void)
+{
+   agx_liveness_tls_key_valid =
+      tss_create(&agx_liveness_tls_key, agx_liveness_tls_dtor) == thrd_success;
+}
+
+static uint64_t *
+agx_liveness_tls_acquire_slab(size_t need_words64)
+{
+   struct agx_liveness_tls *tls = agx_liveness_tls_ptr;
+   if (!tls) {
+      call_once(&agx_liveness_tls_once, agx_liveness_tls_key_init);
+      if (!agx_liveness_tls_key_valid)
+         return NULL;
+      tls = tss_get(agx_liveness_tls_key);
+      if (!tls) {
+         tls = calloc(1, sizeof(*tls));
+         if (!tls)
+            return NULL;
+         if (tss_set(agx_liveness_tls_key, tls) != thrd_success) {
+            free(tls);
+            return NULL;
+         }
+      }
+      agx_liveness_tls_ptr = tls;
+   }
+
+   if (need_words64 > tls->slab_cap) {
+      size_t new_cap = MAX2(need_words64, tls->slab_cap * 2);
+      uint64_t *new_slab = calloc(new_cap, sizeof(uint64_t));
+      if (!new_slab)
+         return NULL;
+      free(tls->slab);
+      tls->slab = new_slab;
+      tls->slab_cap = new_cap;
+   }
+
+   return tls->slab;
+}
+
+static inline void
+liveness_bit_set64(uint64_t *bits, unsigned v)
+{
+   bits[v >> 6] |= UINT64_C(1) << (v & 63u);
+}
+
+static inline void
+liveness_bit_clear64(uint64_t *bits, unsigned v)
+{
+   bits[v >> 6] &= ~(UINT64_C(1) << (v & 63u));
+}
+
+static inline bool
+liveness_bit_test64(const uint64_t *bits, unsigned v)
+{
+   return (bits[v >> 6] & (UINT64_C(1) << (v & 63u))) != 0;
+}
+
+static void
+liveness_recycle_nodes(struct u_sparse_bitset *s, agx_block *block,
+                       struct u_sparse_bitset_node **pool, unsigned *pool_count,
+                       unsigned pool_cap)
+{
+   if (!_u_sparse_bitset_is_small(s) && s->mem_ctx == block) {
+      rb_tree_foreach_safe(struct u_sparse_bitset_node, node, &s->tree, node) {
+         if (*pool_count < pool_cap) {
+            pool[(*pool_count)++] = node;
+         } else {
+            rb_tree_remove(&s->tree, &node->node);
+            ralloc_free(node);
+         }
+      }
+      rb_tree_init(&s->tree);
+   } else {
+      u_sparse_bitset_free(s);
+   }
+   u_sparse_bitset_init(s, 0, block);
+}
+
+static void
+liveness_from_dense64_range(struct u_sparse_bitset *s, const uint64_t *src,
+                            unsigned wlo, unsigned whi, unsigned words64,
+                            struct u_sparse_bitset_node **pool,
+                            unsigned *pool_count)
+{
+   if (wlo >= whi)
+      return;
+
+   static_assert(U_SPARSE_BITSET_BITS_PER_NODE == 1024, "16 uint64_t per node");
+   static_assert(sizeof(BITSET_WORD) == 4, "32-bit BITSET_WORD");
+
+   const unsigned first_chunk = wlo >> 4;
+   const unsigned last_chunk = (whi - 1) >> 4;
+   for (unsigned c = first_chunk; c <= last_chunk; ++c) {
+      const unsigned base = c << 4;
+      const unsigned count = MIN2(16u, words64 - base);
+      uint64_t any = 0;
+      for (unsigned i = 0; i < count; ++i)
+         any |= src[base + i];
+      if (!any)
+         continue;
+
+      struct u_sparse_bitset_node *node;
+      if (*pool_count > 0)
+         node = pool[--(*pool_count)];
+      else
+         node = ralloc(s->mem_ctx, struct u_sparse_bitset_node);
+
+      node->offset = c << U_SPARSE_BITSET_LOG2_BITS_PER_NODE;
+#if UTIL_ARCH_LITTLE_ENDIAN
+      memcpy(node->vals, &src[base], count * sizeof(uint64_t));
+      if (count < 16u)
+         memset((uint8_t *)node->vals + count * sizeof(uint64_t), 0,
+                (16u - count) * sizeof(uint64_t));
+#else
+      memset(node->vals, 0, sizeof(node->vals));
+      for (unsigned i = 0; i < count; ++i) {
+         node->vals[2 * i] = (uint32_t)src[base + i];
+         node->vals[2 * i + 1] = (uint32_t)(src[base + i] >> 32);
+      }
+#endif
+      rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
+   }
+}
+
 /* Globally, liveness analysis uses a fixed-point algorithm based on a
  * worklist. We initialize a work list with the exit block. We iterate the work
  * list to compute live_in from live_out for each block on the work list,
@@ -419,12 +568,13 @@ agx_compute_liveness(agx_context *ctx)
    }
 
    /* Fast path when the dense block x SSA bitset slab stays bounded (~16 MiB
-    * at the 1048576-word cap): precompute per-block gen/kill once, solve the
-    * fixed-point with word-wide bitset ops (no per-iteration sparse bitset
-    * dup/merge/free or repeated instruction walks), then run a single final
-    * backwards pass per block to mark src.kill and populate sparse live sets.
+    * at the 1048576 32-bit-word cap): precompute per-block gen/kill once, solve
+    * the fixed-point with branchless 64-bit word ops over a reusable TLS slab,
+    * then run a single final backwards pass per block to mark src.kill and
+    * populate sparse live sets in 1024-bit chunks with node reuse.
     */
    const unsigned words = BITSET_WORDS(ctx->alloc);
+   const unsigned words64 = DIV_ROUND_UP(ctx->alloc, 64u);
    if (ctx->num_blocks > 0 && ctx->alloc > 0) {
       bool valid_indices = true;
       bool stack_seen[64];
@@ -455,46 +605,62 @@ agx_compute_liveness(agx_context *ctx)
       }
 
       if (valid_indices) {
-         const size_t total = (size_t)ctx->num_blocks * words;
-         const size_t slab_words = 4 * total + words;
+         const size_t total64 = (size_t)ctx->num_blocks * words64;
+         const size_t slab_words64 = 4 * total64 + words64;
          enum {
             BLOCK_HAS_PHI = 1 << 0,
             BLOCK_VISITED = 1 << 1,
          };
-         BITSET_WORD stack_slab[4096];
+         uint64_t stack_slab[2048];
          uint8_t stack_flags[64];
-         BITSET_WORD *slab = slab_words <= ARRAY_SIZE(stack_slab)
-                                ? stack_slab
-                                : calloc(slab_words, sizeof(BITSET_WORD));
+         bool slab_is_tls = false;
+         bool slab_is_heap = false;
+         uint64_t *slab = NULL;
+         if (slab_words64 <= ARRAY_SIZE(stack_slab)) {
+            slab = stack_slab;
+            memset(stack_slab, 0, slab_words64 * sizeof(uint64_t));
+         } else {
+            slab = agx_liveness_tls_acquire_slab(slab_words64);
+            if (slab) {
+               slab_is_tls = true;
+            } else {
+               slab = calloc(slab_words64, sizeof(uint64_t));
+               slab_is_heap = slab != NULL;
+            }
+         }
          uint8_t *block_flags = ctx->num_blocks <= ARRAY_SIZE(stack_flags)
                                    ? stack_flags
                                    : calloc(ctx->num_blocks, sizeof(uint8_t));
-         if (slab == stack_slab)
-            memset(stack_slab, 0, slab_words * sizeof(BITSET_WORD));
          if (block_flags == stack_flags)
             memset(stack_flags, 0, ctx->num_blocks * sizeof(uint8_t));
          if (slab && block_flags) {
-            BITSET_WORD *gen = slab;
-            BITSET_WORD *kill = gen + total;
-            BITSET_WORD *live_in = kill + total;
-            BITSET_WORD *live_out = live_in + total;
-            BITSET_WORD *tmp = live_out + total;
+            uint64_t *gen = slab;
+            uint64_t *kill = gen + total64;
+            uint64_t *live_in = kill + total64;
+            uint64_t *live_out = live_in + total64;
+            uint64_t *tmp = live_out + total64;
 
             const unsigned wl_cap = ctx->num_blocks;
             agx_block *stack_wl_entries[128];
             BITSET_DECLARE(stack_wl_present, 128);
+            uint32_t stack_bounds[128 * 8];
             agx_block **wl_entries =
                wl_cap <= ARRAY_SIZE(stack_wl_entries)
                   ? stack_wl_entries
                   : malloc(wl_cap * sizeof(agx_block *));
             BITSET_WORD *wl_present =
                wl_cap <= 128 ? stack_wl_present : BITSET_CALLOC(wl_cap);
-            if (!wl_entries || !wl_present) {
+            uint32_t *bounds =
+               wl_cap <= 128 ? stack_bounds
+                             : malloc((size_t)wl_cap * 8 * sizeof(uint32_t));
+            if (!wl_entries || !wl_present || !bounds) {
+               if (bounds != stack_bounds)
+                  free(bounds);
                if (wl_entries != stack_wl_entries)
                   free(wl_entries);
                if (wl_present != stack_wl_present)
                   free(wl_present);
-               if (slab != stack_slab)
+               if (slab_is_heap)
                   free(slab);
                if (block_flags != stack_flags)
                   free(block_flags);
@@ -502,12 +668,22 @@ agx_compute_liveness(agx_context *ctx)
             }
             if (wl_present == stack_wl_present)
                memset(stack_wl_present, 0, BITSET_BYTES(wl_cap));
+            uint32_t *gen_min = bounds;
+            uint32_t *gen_max = gen_min + wl_cap;
+            uint32_t *kill_min = gen_max + wl_cap;
+            uint32_t *kill_max = kill_min + wl_cap;
+            uint32_t *out_min = kill_max + wl_cap;
+            uint32_t *out_max = out_min + wl_cap;
+            uint32_t *in_min = out_max + wl_cap;
+            uint32_t *in_max = in_min + wl_cap;
             unsigned wl_count = 0, wl_start = 0;
 
             agx_foreach_block(ctx, block) {
                const unsigned b = block->index;
-               BITSET_WORD *gb = gen + (size_t)b * words;
-               BITSET_WORD *kb = kill + (size_t)b * words;
+               uint64_t *gb = gen + (size_t)b * words64;
+               uint64_t *kb = kill + (size_t)b * words64;
+               unsigned gmin = words64, gmax = 0;
+               unsigned kmin = words64, kmax = 0;
 
                agx_foreach_instr_in_block_rev(block, I) {
                   if (I->op == AGX_OPCODE_PHI) {
@@ -516,15 +692,33 @@ agx_compute_liveness(agx_context *ctx)
                   }
                   agx_foreach_ssa_dest(I, d) {
                      const unsigned v = I->dest[d].value;
-                     BITSET_CLEAR(gb, v);
-                     BITSET_SET(kb, v);
+                     const unsigned vw = v >> 6;
+                     liveness_bit_clear64(gb, v);
+                     liveness_bit_set64(kb, v);
+                     if (vw < kmin)
+                        kmin = vw;
+                     if (vw + 1 > kmax)
+                        kmax = vw + 1;
                   }
                   agx_foreach_ssa_src(I, s) {
                      const unsigned v = I->src[s].value;
-                     BITSET_SET(gb, v);
-                     BITSET_CLEAR(kb, v);
+                     const unsigned vw = v >> 6;
+                     liveness_bit_set64(gb, v);
+                     liveness_bit_clear64(kb, v);
+                     if (vw < gmin)
+                        gmin = vw;
+                     if (vw + 1 > gmax)
+                        gmax = vw + 1;
                   }
                }
+               gen_min[b] = gmin;
+               gen_max[b] = gmax;
+               kill_min[b] = kmin;
+               kill_max[b] = kmax;
+               out_min[b] = words64;
+               out_max[b] = 0;
+               in_min[b] = words64;
+               in_max[b] = 0;
 
                if (!BITSET_TEST(wl_present, b)) {
                   wl_start = (wl_start + wl_cap - 1) % wl_cap;
@@ -540,59 +734,76 @@ agx_compute_liveness(agx_context *ctx)
                wl_count--;
                const unsigned b = blk->index;
                BITSET_CLEAR(wl_present, b);
-               const BITSET_WORD *gb = gen + (size_t)b * words;
-               const BITSET_WORD *kb = kill + (size_t)b * words;
-               BITSET_WORD *in_b = live_in + (size_t)b * words;
-               const BITSET_WORD *out_b = live_out + (size_t)b * words;
+               const uint64_t *gb = gen + (size_t)b * words64;
+               const uint64_t *kb = kill + (size_t)b * words64;
+               uint64_t *in_b = live_in + (size_t)b * words64;
+               const uint64_t *out_b = live_out + (size_t)b * words64;
 
                bool in_changed = !(block_flags[b] & BLOCK_VISITED);
                block_flags[b] |= BLOCK_VISITED;
-               unsigned min_w = words;
-               unsigned max_w = 0;
+               const unsigned lo = MIN2(gen_min[b], out_min[b]);
+               const unsigned hi = MAX2(gen_max[b], out_max[b]);
 
-               for (unsigned w = 0; w < words; ++w) {
-                  BITSET_WORD nw = (out_b[w] & ~kb[w]) | gb[w];
-                  if (nw != in_b[w]) {
+               if (lo < hi) {
+                  uint64_t diff = 0;
+                  for (unsigned w = lo; w < hi; ++w) {
+                     const uint64_t nw = (out_b[w] & ~kb[w]) | gb[w];
+                     diff |= nw ^ in_b[w];
                      in_b[w] = nw;
+                  }
+                  if (diff)
                      in_changed = true;
-                  }
-                  if (nw) {
-                     if (w < min_w)
-                        min_w = w;
-                     max_w = w + 1;
-                  }
+               }
+
+               unsigned min_w = lo, max_w = hi;
+               while (min_w < max_w && !in_b[min_w])
+                  min_w++;
+               while (max_w > min_w && !in_b[max_w - 1])
+                  max_w--;
+               if (min_w < max_w) {
+                  in_min[b] = min_w;
+                  in_max[b] = max_w;
+               } else {
+                  in_min[b] = words64;
+                  in_max[b] = 0;
                }
 
                if (!in_changed)
                   continue;
 
                const bool has_phi = block_flags[b] & BLOCK_HAS_PHI;
-               if (has_phi) {
-                  if (min_w < max_w) {
-                     memcpy(tmp + min_w, in_b + min_w,
-                            (max_w - min_w) * sizeof(BITSET_WORD));
-                     agx_foreach_phi_in_block(blk, phi) {
-                        assert(phi->dest[0].type == AGX_INDEX_NORMAL);
-                        const unsigned v = phi->dest[0].value;
-                        const unsigned vw = v / BITSET_WORDBITS;
-                        if (vw >= min_w && vw < max_w)
-                           BITSET_CLEAR(tmp, v);
-                     }
+               if (has_phi && min_w < max_w) {
+                  memcpy(tmp + min_w, in_b + min_w,
+                         (max_w - min_w) * sizeof(uint64_t));
+                  agx_foreach_phi_in_block(blk, phi) {
+                     assert(phi->dest[0].type == AGX_INDEX_NORMAL);
+                     const unsigned v = phi->dest[0].value;
+                     const unsigned vw = v >> 6;
+                     if (vw >= min_w && vw < max_w)
+                        liveness_bit_clear64(tmp, v);
                   }
                }
 
-               const BITSET_WORD *prop = has_phi ? tmp : in_b;
+               const uint64_t *prop = has_phi ? tmp : in_b;
                agx_foreach_predecessor(blk, pred) {
                   const unsigned p = (*pred)->index;
-                  BITSET_WORD *out_p = live_out + (size_t)p * words;
+                  uint64_t *out_p = live_out + (size_t)p * words64;
                   bool changed = false;
 
-                  for (unsigned w = min_w; w < max_w; ++w) {
-                     BITSET_WORD old = out_p[w];
-                     BITSET_WORD nw = old | prop[w];
-                     if (nw != old) {
+                  if (min_w < max_w) {
+                     uint64_t diff = 0;
+                     for (unsigned w = min_w; w < max_w; ++w) {
+                        const uint64_t old = out_p[w];
+                        const uint64_t nw = old | prop[w];
+                        diff |= nw ^ old;
                         out_p[w] = nw;
+                     }
+                     if (diff) {
                         changed = true;
+                        if (min_w < out_min[p])
+                           out_min[p] = min_w;
+                        if (max_w > out_max[p])
+                           out_max[p] = max_w;
                      }
                   }
 
@@ -601,8 +812,13 @@ agx_compute_liveness(agx_context *ctx)
                      agx_foreach_phi_in_block(blk, phi) {
                         agx_index operand = phi->src[pred_idx];
                         if (operand.type == AGX_INDEX_NORMAL) {
-                           if (!BITSET_TEST(out_p, operand.value)) {
-                              BITSET_SET(out_p, operand.value);
+                           if (!liveness_bit_test64(out_p, operand.value)) {
+                              liveness_bit_set64(out_p, operand.value);
+                              const unsigned vw = operand.value >> 6;
+                              if (vw < out_min[p])
+                                 out_min[p] = vw;
+                              if (vw + 1 > out_max[p])
+                                 out_max[p] = vw + 1;
                               changed = true;
                            }
                            phi->src[pred_idx].kill = false;
@@ -618,38 +834,87 @@ agx_compute_liveness(agx_context *ctx)
                }
             }
 
+            memset(tmp, 0, words64 * sizeof(uint64_t));
+            struct u_sparse_bitset_node *node_pool[64];
             agx_foreach_block(ctx, block) {
                const unsigned b = block->index;
-               const BITSET_WORD *in_b = live_in + (size_t)b * words;
-               const BITSET_WORD *out_b = live_out + (size_t)b * words;
+               const uint64_t *in_b = live_in + (size_t)b * words64;
+               const uint64_t *out_b = live_out + (size_t)b * words64;
+               const unsigned olo = out_min[b], ohi = out_max[b];
+               const unsigned ilo = in_min[b], ihi = in_max[b];
 
-               u_sparse_bitset_free(&block->live_in);
-               u_sparse_bitset_free(&block->live_out);
-               u_sparse_bitset_init(&block->live_in, ctx->alloc, block);
-               u_sparse_bitset_init(&block->live_out, ctx->alloc, block);
+               unsigned pool_count = 0;
+               liveness_recycle_nodes(&block->live_in, block, node_pool,
+                                      &pool_count, ARRAY_SIZE(node_pool));
+               liveness_recycle_nodes(&block->live_out, block, node_pool,
+                                      &pool_count, ARRAY_SIZE(node_pool));
 
-               memcpy(tmp, out_b, words * sizeof(BITSET_WORD));
+               unsigned tlo = olo, thi = ohi;
+               if (olo < ohi)
+                  memcpy(tmp + olo, out_b + olo,
+                         (ohi - olo) * sizeof(uint64_t));
                agx_foreach_instr_in_block_rev(block, I) {
-                  if (I->op != AGX_OPCODE_PHI)
-                     liveness_ins_update_dense(tmp, I);
+                  if (I->op == AGX_OPCODE_PHI)
+                     continue;
+                  agx_foreach_ssa_dest(I, d) {
+                     const unsigned v = I->dest[d].value;
+                     liveness_bit_clear64(tmp, v);
+                  }
+                  agx_foreach_ssa_src(I, s) {
+                     const unsigned v = I->src[s].value;
+                     const unsigned vw = v >> 6;
+                     I->src[s].kill = !liveness_bit_test64(tmp, v);
+                     liveness_bit_set64(tmp, v);
+                     if (vw < tlo)
+                        tlo = vw;
+                     if (vw + 1 > thi)
+                        thi = vw + 1;
+                  }
                }
-               assert(memcmp(tmp, in_b, words * sizeof(BITSET_WORD)) == 0);
+               assert(memcmp(tmp, in_b, words64 * sizeof(uint64_t)) == 0);
+               if (tlo < thi)
+                  memset(tmp + tlo, 0, (thi - tlo) * sizeof(uint64_t));
 
-               u_sparse_bitset_from_dense(&block->live_in, in_b, ctx->alloc);
-               u_sparse_bitset_from_dense(&block->live_out, out_b, ctx->alloc);
+               liveness_from_dense64_range(&block->live_in, in_b, ilo, ihi,
+                                           words64, node_pool, &pool_count);
+               liveness_from_dense64_range(&block->live_out, out_b, olo, ohi,
+                                           words64, node_pool, &pool_count);
+               for (unsigned i = 0; i < pool_count; ++i)
+                  ralloc_free(node_pool[i]);
             }
 
+            /* Restore the TLS slab's all-zero invariant by clearing only the
+             * touched [min, max) slices per block (tmp is already zeroed). */
+            if (slab_is_tls) {
+               for (unsigned b = 0; b < wl_cap; ++b) {
+                  if (gen_min[b] < gen_max[b])
+                     memset(gen + (size_t)b * words64 + gen_min[b], 0,
+                            (gen_max[b] - gen_min[b]) * sizeof(uint64_t));
+                  if (kill_min[b] < kill_max[b])
+                     memset(kill + (size_t)b * words64 + kill_min[b], 0,
+                            (kill_max[b] - kill_min[b]) * sizeof(uint64_t));
+                  if (in_min[b] < in_max[b])
+                     memset(live_in + (size_t)b * words64 + in_min[b], 0,
+                            (in_max[b] - in_min[b]) * sizeof(uint64_t));
+                  if (out_min[b] < out_max[b])
+                     memset(live_out + (size_t)b * words64 + out_min[b], 0,
+                            (out_max[b] - out_min[b]) * sizeof(uint64_t));
+               }
+            }
+
+            if (bounds != stack_bounds)
+               free(bounds);
             if (wl_entries != stack_wl_entries)
                free(wl_entries);
             if (wl_present != stack_wl_present)
                free(wl_present);
-            if (slab != stack_slab)
+            if (slab_is_heap)
                free(slab);
             if (block_flags != stack_flags)
                free(block_flags);
             return;
          }
-         if (slab != stack_slab)
+         if (slab_is_heap)
             free(slab);
          if (block_flags != stack_flags)
             free(block_flags);
