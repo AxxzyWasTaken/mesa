@@ -1049,14 +1049,15 @@ m5_no_resource_program_compose(
 }
 
 bool
-agx_ioto_m5_resource_program_compose_classes(
+agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
    enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
-   const void *body, size_t body_size,
+   const void *body, size_t body_size, size_t copy_offset,
    const struct agx_ioto_state_tail_output *packed_tail,
    enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
    void *output, size_t capacity, size_t *written)
 {
    if (!agx_chip_g17_m5(chip) || !output || !written ||
+       (body_size && !body) || copy_offset > body_size ||
        (colour_classes == 0 || (colour_classes & ~7u)) ||
        (stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
@@ -1066,11 +1067,6 @@ agx_ioto_m5_resource_program_compose_classes(
         stage != AGX_IOTO_G17G_PROGRAM_COMPUTE &&
         stage != AGX_IOTO_G17G_PROGRAM_MESH &&
         stage != AGX_IOTO_G17G_PROGRAM_OBJECT))
-      return false;
-
-   size_t copy_offset;
-   if (!agx_ioto_program_first_copy_offset(AGX_CHIP_G17G, body, body_size,
-                                            &copy_offset))
       return false;
 
    uint8_t base[AGX_IOTO_G17G_FRAGMENT_NO_RESOURCE_PROGRAM_SIZE];
@@ -1122,9 +1118,26 @@ agx_ioto_m5_resource_program_compose_classes(
        program_va > UINT64_C(0x1000000000000) - size)
       return false;
 
-   uint8_t *staged = malloc(size);
-   if (!staged)
-      return false;
+   /* Write directly into output when it does not overlap body (all validation
+    * is already complete), avoiding a per-draw heap allocation and extra copy. */
+   const uintptr_t out_lo = (uintptr_t)output;
+   const uintptr_t body_lo = (uintptr_t)body;
+   const bool overlaps =
+      body_size != 0 &&
+      out_lo < body_lo + body_size && body_lo < out_lo + size;
+   uint8_t stack_buf[2048];
+   uint8_t *heap_buf = NULL;
+   uint8_t *dst = output;
+   if (overlaps) {
+      if (size <= sizeof(stack_buf)) {
+         dst = stack_buf;
+      } else {
+         heap_buf = malloc(size);
+         if (!heap_buf)
+            return false;
+         dst = heap_buf;
+      }
+   }
    /* The compute profile helper must run after the uniform uploads. On M5,
     * calling it before COPY leaves the probe's uniforms zero, even when
     * those copies follow in the Ioto stream. Keep shader-state setup
@@ -1133,18 +1146,39 @@ agx_ioto_m5_resource_program_compose_classes(
    const size_t before_copy = stage == AGX_IOTO_G17G_PROGRAM_COMPUTE
                                 ? AGX_IOTO_STATE_TAIL_TYPE0_SIZE : prefix_size;
    if (copy_offset)
-      memcpy(staged, body, copy_offset);
-   memcpy(staged + copy_offset, base, before_copy);
+      memcpy(dst, body, copy_offset);
+   memcpy(dst + copy_offset, base, before_copy);
    if (body_size != copy_offset)
-      memcpy(staged + copy_offset + before_copy,
+      memcpy(dst + copy_offset + before_copy,
              (const uint8_t *)body + copy_offset, body_size - copy_offset);
    if (before_copy != prefix_size)
-      memcpy(staged + body_size + before_copy, base + before_copy,
+      memcpy(dst + body_size + before_copy, base + before_copy,
              prefix_size - before_copy);
-   memcpy(staged + body_size + prefix_size,
+   memcpy(dst + body_size + prefix_size,
           base + base_size - suffix_size, suffix_size);
-   memcpy(output, staged, size);
-   free(staged);
+   if (overlaps) {
+      memcpy(output, dst, size);
+      free(heap_buf);
+   }
    *written = size;
    return true;
+}
+
+bool
+agx_ioto_m5_resource_program_compose_classes(
+   enum agx_chip chip, unsigned usc_clusters, uint64_t program_va,
+   const void *body, size_t body_size,
+   const struct agx_ioto_state_tail_output *packed_tail,
+   enum agx_ioto_g17g_program_stage stage, unsigned colour_classes,
+   void *output, size_t capacity, size_t *written)
+{
+   size_t copy_offset;
+   if (!agx_chip_g17_m5(chip) ||
+       !agx_ioto_program_first_copy_offset(AGX_CHIP_G17G, body, body_size,
+                                           &copy_offset))
+      return false;
+
+   return agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+      chip, usc_clusters, program_va, body, body_size, copy_offset, packed_tail,
+      stage, colour_classes, output, capacity, written);
 }

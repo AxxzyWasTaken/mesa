@@ -65,6 +65,46 @@ TEST(InlineMRT, IncompleteMainPartStillRejected)
    EXPECT_FALSE(ok);
 }
 
+/* A merged program carries the main part's discards into its colour tail:
+ * kill-only coverage updates, then one testing update
+ * (agx_nir_lower_sample_mask.c). The strict MRT order pass must admit them
+ * ahead of the colour transaction, or the packer refuses the program. */
+TEST(InlineMRT, DiscardsBeforeColourTail)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "MRT discards");
+   b.shader->info.fs.uses_discard = true;
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+
+   nir_def *all = nir_imm_intN_t(&b, 0xff, 16);
+   nir_def *none = nir_imm_intN_t(&b, 0, 16);
+   nir_def *killed = none;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *cond =
+         nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 2 * i), 0);
+      nir_def *kill = nir_bcsel(&b, cond, all, none);
+      nir_sample_mask_agx(&b, kill, none);
+      killed = nir_ior(&b, killed, kill);
+   }
+   nir_sample_mask_agx(&b, all, nir_ixor(&b, killed, all));
+
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_test_store_local_pixel_agx(&b, agx_test_load_preamble(&b, 4, 16, 4),
+                                     all, nir_undef(&b, 2, 16), int(8 * i),
+                                     0xf, PIPE_FORMAT_R16_FLOAT);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + i);
+      BITSET_SET(key.g17p_tile_partitions, 8 * i);
+   }
+   agx_preprocess_nir(b.shader);
+   agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   free(part.binary);
+}
+
 TEST(Background, M5MultisampleTileTransaction)
 {
    for (unsigned samples : {2u, 4u, 8u}) {

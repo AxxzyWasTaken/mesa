@@ -18062,6 +18062,9 @@ static void
 hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
                   bool owns_payload)
 {
+   /* A queued compile links into this shader's tables. */
+   hk_fs_mono_drain(dev, s);
+
    if (owns_payload) {
       if (!s->code_is_bo_mapped)
          free((void *)s->code_ptr);
@@ -18109,6 +18112,9 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
       }
       _mesa_hash_table_destroy(s->linked.ht, NULL);
    }
+   util_dynarray_foreach(&s->linked.retired, struct hk_linked_shader *, l)
+      hk_destroy_linked_shader(dev, *l);
+   util_dynarray_fini(&s->linked.retired);
    if (s->static_tests_variant) {
       hk_shader_destroy(dev, s->static_tests_variant, true);
       free(s->static_tests_variant);
@@ -18952,6 +18958,10 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
       }
       if (obj->variants[i].info.agx3_combined_sampler_valid)
          p_atomic_set(&obj->any_variant_combined_sampler, true);
+      if (obj->variants[i].info.writes_external_memory)
+         p_atomic_set(&obj->any_variant_writes_external_memory, true);
+      if (hk_shader_uses_storage_images(&obj->variants[i]))
+         p_atomic_set(&obj->any_variant_uses_storage_images, true);
       p_atomic_set(&src->ready_mask, src->ready_mask | BITFIELD_BIT(i));
    }
    return result;
@@ -19129,6 +19139,10 @@ hk_fs_build_sample_variant(struct hk_device *dev, struct hk_api_shader *obj,
          src->owned_mask |= BITFIELD_BIT(i);
          if (obj->variants[i].info.agx3_combined_sampler_valid)
             p_atomic_set(&obj->any_variant_combined_sampler, true);
+         if (obj->variants[i].info.writes_external_memory)
+            p_atomic_set(&obj->any_variant_writes_external_memory, true);
+         if (hk_shader_uses_storage_images(&obj->variants[i]))
+            p_atomic_set(&obj->any_variant_uses_storage_images, true);
          p_atomic_set(&src->ready_mask, src->ready_mask | BITFIELD_BIT(i));
       } else {
          nir_shader *nir = hk_deserialize_nested_nir(
@@ -22111,6 +22125,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     */
    if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
       hk_only_variant(obj)->info.fs.uses_sample_shading = true;
+
+   hk_foreach_variant(obj, v) {
+      if (v->info.writes_external_memory)
+         obj->any_variant_writes_external_memory = true;
+      if (hk_shader_uses_storage_images(v))
+         obj->any_variant_uses_storage_images = true;
+   }
+   obj->variant_flags_valid = true;
 
    result = hk_shader_prepare_device_for_stage(dev, sw_stage);
    if (result != VK_SUCCESS) {
@@ -25605,9 +25627,14 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          result = hk_deserialize_shader_ex(dev, blob, shader,
                                            marker == HK_SERIALIZED_ABSENT,
                                            cache_candidate, need_promote);
-         if (result == VK_SUCCESS && shader->compiled &&
-             shader->info.agx3_combined_sampler_valid)
-            obj->any_variant_combined_sampler = true;
+         if (result == VK_SUCCESS && shader->compiled) {
+            if (shader->info.agx3_combined_sampler_valid)
+               obj->any_variant_combined_sampler = true;
+            if (shader->info.writes_external_memory)
+               obj->any_variant_writes_external_memory = true;
+            if (hk_shader_uses_storage_images(shader))
+               obj->any_variant_uses_storage_images = true;
+         }
       } else {
          result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
@@ -25625,6 +25652,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
+   obj->variant_flags_valid = true;
 
    if (has_static_tests_variant) {
       struct hk_shader *main = &obj->variants[0];
@@ -26202,11 +26230,21 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
    obj->any_variant_combined_sampler =
       p_atomic_read_relaxed(&src_obj->any_variant_combined_sampler);
+   obj->any_variant_writes_external_memory =
+      p_atomic_read_relaxed(&src_obj->any_variant_writes_external_memory);
+   obj->any_variant_uses_storage_images =
+      p_atomic_read_relaxed(&src_obj->any_variant_uses_storage_images);
    for (unsigned i = 0; i < hk_api_num_variants(src_obj); ++i) {
-      if (src_obj->variants[i].compiled &&
-          src_obj->variants[i].info.agx3_combined_sampler_valid)
-         obj->any_variant_combined_sampler = true;
+      if (src_obj->variants[i].compiled) {
+         if (src_obj->variants[i].info.agx3_combined_sampler_valid)
+            obj->any_variant_combined_sampler = true;
+         if (src_obj->variants[i].info.writes_external_memory)
+            obj->any_variant_writes_external_memory = true;
+         if (hk_shader_uses_storage_images(&src_obj->variants[i]))
+            obj->any_variant_uses_storage_images = true;
+      }
    }
+   obj->variant_flags_valid = true;
    obj->border_emulating = src_obj->border_emulating;
    obj->minmax_emulating = src_obj->minmax_emulating;
    obj->min_lod_candidate_mask = src_obj->min_lod_candidate_mask;

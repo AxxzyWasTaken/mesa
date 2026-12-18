@@ -778,22 +778,30 @@ test_host_published_stamps_get_carriers(void)
             T("long run resolves", submit(new_queue(exact), &lcmd, 1));
          }
 
-         /* Past a full copy batch too, the run stays a few commands. */
-         record_count = 0;
-         struct hk_cmd_buffer *vcmd = new_host_published_cmd(chips[c], exact);
-         dispatch(vcmd);
-         const unsigned vrun = 2 * HK_SYNC_STAMP_COPIES + 3;
-         for (unsigned i = 0; i < vrun; ++i)
-            stamp_all(vcmd, i);
-         hk_sync_flush_stamp_copies(vcmd);
-         unsigned launched = 0;
-         for (unsigned i = 0; i < record_count; ++i)
-            launched += records[i].count;
-         T("very long run: every stamp is carried or copied once",
-           stamped_streams(vcmd) + launched == vrun &&
-           list_length(&vcmd->control_streams) <=
-              2 + HK_SYNC_STAMP_CARRIER_RUN + vrun / HK_SYNC_STAMP_COPIES);
-         T("very long run resolves", submit(new_queue(exact), &vcmd, 1));
+         /* Past a full copy batch too, the run stays a few commands. Also
+          * for top-of-pipe stamps (vkd3d-proton initializes a timestamp
+          * query heap so): their commands wait for the query resets alone,
+          * never for what a full batch reads, so the batch must launch
+          * before the next stamp rather than pend to the end. */
+         static const VkPipelineStageFlags2 vstages[] = {
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_NONE};
+         for (unsigned st = 0; st < ARRAY_SIZE(vstages); ++st) {
+            record_count = 0;
+            struct hk_cmd_buffer *vcmd = new_host_published_cmd(chips[c], exact);
+            dispatch(vcmd);
+            const unsigned vrun = 2 * HK_SYNC_STAMP_COPIES + 3;
+            for (unsigned i = 0; i < vrun; ++i)
+               stamp(vcmd, vstages[st], i);
+            hk_sync_flush_stamp_copies(vcmd);
+            unsigned launched = 0;
+            for (unsigned i = 0; i < record_count; ++i)
+               launched += records[i].count;
+            T("very long run: every stamp is carried or copied once",
+              stamped_streams(vcmd) + launched == vrun &&
+              list_length(&vcmd->control_streams) <=
+                 2 + HK_SYNC_STAMP_CARRIER_RUN + vrun / HK_SYNC_STAMP_COPIES);
+            T("very long run resolves", submit(new_queue(exact), &vcmd, 1));
+         }
       }
    }
 }

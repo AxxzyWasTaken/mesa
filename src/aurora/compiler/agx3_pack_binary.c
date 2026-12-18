@@ -10818,6 +10818,9 @@ struct agx3_g17p_mrt_protocol {
    uint8_t targets[AGX_MAX_RTS];
    uint8_t loads[AGX_MAX_RTS];
    uint8_t stores[AGX_MAX_RTS];
+   /* When !valid: the packer line that declined the shader, for the
+    * refusal report of a multi-target shader. */
+   uint16_t refused_line;
 };
 
 /* Partitions 1 and 2 own class pairs 1 and 2; every other partition shares
@@ -11455,10 +11458,11 @@ agx3_emit_g18_mixed_tile(struct util_dynarray *emission,
 }
 
 static struct agx3_g17p_mrt_protocol
-agx3_g17p_mrt_refused(void)
+agx3_g17p_mrt_refused_at(unsigned line)
 {
-   return (struct agx3_g17p_mrt_protocol){0};
+   return (struct agx3_g17p_mrt_protocol){.refused_line = line};
 }
+#define agx3_g17p_mrt_refused() agx3_g17p_mrt_refused_at(__LINE__)
 
 bool
 agx3_g17p_interleaved_zs(const agx_context *ctx)
@@ -11745,7 +11749,9 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
    const bool g18_native_mixed =
       g18 && !g18_ms && agx3_g18_native_mixed_shader(ctx);
    agx_block *tail = g18 ? NULL : agx_reconverged_mrt_tail(ctx);
-   /* G18G admits only j873's G18 shapes. */
+   /* G18G admits only j873's G18 shapes. Each condition keeps its own line
+    * so a refusal names the one that declined. */
+   unsigned declined = 0;
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
         !(agx_is_g18g(&ctx->key->dev)
              ? g18
@@ -11753,12 +11759,18 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
                   ctx->key->fs.nr_samples <= 8)) ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18 &&
-        ctx->key->fs.ignore_tib_dependencies) ||
-       !ctx->agx3_mrt_tile_ops_ordered ||
-       (!g18 && !ctx->key->secondary && !ctx->key->fs.ignore_tib_dependencies &&
-        (ctx->key->no_stop ||
-         !(agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) ||
-       (!multi_block && list_length(&ctx->blocks) != 1 && !tail)) {
+        ctx->key->fs.ignore_tib_dependencies))
+      declined = __LINE__;
+   else if (!ctx->agx3_mrt_tile_ops_ordered)
+      declined = __LINE__;
+   else if (!g18 && !ctx->key->secondary &&
+            !ctx->key->fs.ignore_tib_dependencies &&
+            (ctx->key->no_stop ||
+             !(agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND)))
+      declined = __LINE__;
+   else if (!multi_block && list_length(&ctx->blocks) != 1 && !tail)
+      declined = __LINE__;
+   if (declined) {
       /* Not a refusal by itself -- a single-target shader legitimately has no
        * MRT protocol -- so report only when the key names two or more tile
        * partitions, which is when the protocol is the thing a later tile op
@@ -11775,7 +11787,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
                  ctx->key->fs.ignore_tib_dependencies, ctx->key->g17p_emrt,
                  list_length(&ctx->blocks));
       }
-      return p;
+      return agx3_g17p_mrt_refused_at(declined);
    }
 
    const bool partitions =
@@ -11786,7 +11798,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
       if (__bitset_count(ctx->key->g17p_tile_partitions,
                          BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE)) >
           ARRAY_SIZE(p.offsets))
-         return p;
+         return agx3_g17p_mrt_refused();
       unsigned offset;
       BITSET_FOREACH_SET(offset, ctx->key->g17p_tile_partitions,
                          AGX_G17P_MAX_BYTES_PER_SAMPLE) {
@@ -14703,11 +14715,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
        ctx->stage == MESA_SHADER_FRAGMENT &&
        tile_stores_left > 1 && !g17p_mrt.valid && !g17p_multi_background &&
        !g17p_msaa_background_stores && !g17p_sample_colour_stores &&
-       !g18_sample_colour_stores && !g18_ms_mrt_background)
+       !g18_sample_colour_stores && !g18_ms_mrt_background) {
+      char *first = agx3_refusal_buffer(true);
+      if (first && !first[0])
+         snprintf(first, AGX3_REFUSAL_SIZE,
+                  "at agx3_pack_binary.c:%u, MRT protocol declined at line %u",
+                  __LINE__, g17p_mrt.refused_line);
       AGX3_PACK_FAIL();
+   }
    /* Exact native RGBA8 alpha pipeline: one class-8 read wait/load followed
     * by one class-4 write wait/store, under the same class-12 entry/release.
-    * Keep MRT, special coordinates, other formats and control flow closed.
+    * Keep MRT, special coordinates and control flow closed, and other formats
+    * outside inline-blend programs.
     */
    bool g17p_blend_protocol =
       (enc == AGX_ISA_ENCODING_AGX3B ||
@@ -14750,13 +14769,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             } else if (P->op == AGX_OPCODE_LD_TILE ||
                        P->op == AGX_OPCODE_ST_TILE) {
                const bool load = P->op == AGX_OPCODE_LD_TILE;
-               const bool m5_inline_format =
-                  enc == AGX_ISA_ENCODING_AGX3C &&
-                  !ctx->key->m5_uniform_blend &&
+               /* The bracket does not depend on the tile format: an
+                * inline-blend program loads and stores any format the tile
+                * instructions encode, on M5 and on AGX3B alike. A separate
+                * epilog keeps the RGBA8 forms below. */
+               const bool inline_format =
+                  ((enc == AGX_ISA_ENCODING_AGX3C &&
+                    !ctx->key->m5_uniform_blend) ||
+                   (enc == AGX_ISA_ENCODING_AGX3B && inline_blend)) &&
                   agx3_tile_format_width(P->format) >= 0 &&
                   P->mask >= 1 && P->mask <= 15;
                if (phase != (load ? 1 : 3) ||
-                   !(m5_inline_format ||
+                   !(inline_format ||
                      (agx3_g17p_8norm_format(P->format) &&
                       (P->mask == 3 || P->mask == 15)) ||
                      (ctx->key->m5_uniform_blend &&

@@ -42,6 +42,7 @@ struct epilog_shape {
    bool z, s, a2c;
    bool blend = false, sample_shading = false;
    enum pipe_format format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   unsigned colormask = 0xf;
 };
 
 static nir_shader *
@@ -64,7 +65,7 @@ build_epilog(const epilog_shape &shape)
    fs.remap[0] = 0;
    for (unsigned rt = 1; rt < ARRAY_SIZE(fs.remap); ++rt)
       fs.remap[rt] = -1;
-   fs.blend.rt[0].colormask = 0xf;
+   fs.blend.rt[0].colormask = shape.colormask;
    fs.blend.rt[0].mode =
       shape.blend
          ? agx_pack_blend_standard(PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
@@ -543,6 +544,49 @@ TEST_F(M5DepthExport, InlineBlendPublishesCompletePixelProtocol)
       auto ops = mnemonics(part);
       EXPECT_EQ(count_of(ops, "lldcol"), 1u);
       EXPECT_EQ(count_of(ops, "lstcol"), 1u);
+      free(part.binary);
+      ralloc_free(s);
+   }
+}
+
+/* AGX3B inline-blend programs: the class-12 entry gate, class-8 load and
+ * class-4 store, then the final release before END, for every tile format and
+ * partial write mask, as on M5 above. larp blends to all of these. */
+TEST_F(M5DepthExport, G17PInlineBlendPublishesCompletePixelProtocol)
+{
+   const struct {
+      enum pipe_format format;
+      unsigned colormask;
+   } cases[] = {
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 0xf},
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 0x7},
+      {PIPE_FORMAT_R16G16B16A16_FLOAT, 0xf},
+      {PIPE_FORMAT_R16G16B16A16_FLOAT, 0x7},
+      {PIPE_FORMAT_R8_UNORM, 0xf},
+      {PIPE_FORMAT_R32_FLOAT, 0xf},
+      {PIPE_FORMAT_R11G11B10_FLOAT, 0xf},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(util_format_short_name(c.format));
+      SCOPED_TRACE(c.colormask);
+      epilog_shape shape = {AGX_CHIP_G17P, 1, false, false, false};
+      shape.blend = true;
+      shape.format = c.format;
+      shape.colormask = c.colormask;
+      nir_shader *s = build_epilog(shape);
+      agx_preprocess_nir(s);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.fs.nr_samples = 1;
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.agx3_colour_link.entry_emitted);
+      EXPECT_EQ(part.info.agx3_colour_link.colour_classes, 1u);
+      EXPECT_TRUE(agx3_fragment_pixel_protocol_proven(&part));
       free(part.binary);
       ralloc_free(s);
    }
