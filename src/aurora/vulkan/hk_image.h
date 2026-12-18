@@ -51,11 +51,14 @@ VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling);
 
-/* An AX03 plane (hk_ax03.c): the compressed payload and metadata in the
- * memory binding, decoded into the plane's linear layout at addr. */
+/* An Apple Interchange plane (hk_ax03.c) for 10-bit AX03 (P010/P030,
+ * R16/R16G16, 1280/640 B slots) or 8-bit AX12 (NV12, R8/R8G8, 1024/512 B
+ * slots): the compressed payload and metadata in the memory binding, decoded
+ * into the plane's linear layout at addr. */
 struct hk_ax03_plane {
    bool enabled;
    bool uv;
+   bool is_8bit;
    uint32_t cols, rows, meta_cols, meta_rows;
    uint32_t out_w, out_h;
    /* Payload region, then the metadata region right after it. */
