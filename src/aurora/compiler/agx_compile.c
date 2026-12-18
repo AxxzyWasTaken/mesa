@@ -10605,6 +10605,25 @@ agx_emit_g17p_bitrev(agx_builder *b, agx_index dst, agx_index value)
                     agx_g17p_ishl_imm(b, x, 16));
 }
 
+/* Whether def is iand(a, ineg(a)) (lower_find_lsb's form): zero or one bit. */
+static bool
+agx_nir_is_isolated_lowest_bit(nir_def *def)
+{
+   nir_alu_instr *and = nir_def_as_alu_or_null(def);
+   if (!and || and->op != nir_op_iand || def->num_components != 1)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_alu_instr *neg = nir_def_as_alu_or_null(and->src[i].src.ssa);
+      if (neg && neg->op == nir_op_ineg &&
+          neg->src[0].src.ssa == and->src[1 - i].src.ssa &&
+          neg->src[0].swizzle[0] == and->src[1 - i].swizzle[0] &&
+          neg->def.num_components == 1)
+         return true;
+   }
+   return false;
+}
+
 static agx_instr *
 agx_emit_g17p_ufind_msb(agx_builder *b, agx_index dst, agx_index value)
 {
@@ -10747,8 +10766,19 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_popcount_to(b, dst, s0);
    case nir_op_ufind_msb:
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          src_sz == 32)
+          src_sz == 32) {
+         /* find_lsb arrives lowered as ufind_msb(x & -x): at most one bit
+          * set, so its index is popcount(b - 1). b - 1 is already -1 for
+          * b == 0, the result ufind_msb needs there. */
+         if (agx_nir_is_isolated_lowest_bit(instr->src[0].src.ssa)) {
+            agx_index below = agx_iadd(b, s0, agx_neg(agx_immediate(1)), 0);
+            agx_index count = agx_temp(b->shader, AGX_SIZE_32);
+            agx_popcount_to(b, count, below);
+            return agx_icmpsel_to(b, dst, s0, agx_zero(), below, count,
+                                  AGX_ICOND_UEQ);
+         }
          return agx_emit_g17p_ufind_msb(b, dst, s0);
+      }
       return agx_ffs_to(b, dst, s0);
       BINOP(iand, and);
       BINOP(ior, or);
