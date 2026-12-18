@@ -18960,7 +18960,7 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
    /* Apple's store-only MRT fragments that export depth complete the class-1
     * depth transaction before the first colour transaction, which follows
     * unchanged. Admit exactly that leading wait, depth write and signal. */
-   unsigned depth_ops = 0, sample_masks = 0;
+   unsigned depth_ops = 0, sample_masks = 0, testing_masks = 0;
    agx_foreach_block(ctx, block) {
       if (tail && block != tail)
          continue;
@@ -19011,9 +19011,18 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * write-samples word, and the packer places the instruction ahead
              * of the first WAIT_PIX. That is outside the colour transaction,
              * so it does not disturb the class protocol. Admit it only there;
-             * between tile ops it would kill samples mid-transaction. */
-            if (colour_started || depth_ops || sample_masks++)
+             * between tile ops it would kill samples mid-transaction.
+             *
+             * A merged program's reconverged tail likewise carries the main
+             * part's discards ahead of its final coverage update
+             * (agx_nir_lower_sample_mask.c). Kill-only updates take no pixel
+             * class, so any number may precede the colour transaction, as in
+             * native G17P kill fragments; a SIMD group runs at most one
+             * testing update. */
+            if (colour_started || depth_ops ||
+                ((I->imm & 2) && testing_masks++))
                return false;
+            sample_masks++;
             break;
          case AGX_OPCODE_ST_TILE:
             if (store_count >= ARRAY_SIZE(stores) || I->nr_dests != 0 ||
