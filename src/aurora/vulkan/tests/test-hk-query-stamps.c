@@ -4700,6 +4700,9 @@ check_host_ts_alias_and_hazards(void)
          hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
                                  req3);
          hk_sync_assign_submit_slots(cmd);
+         hk_cmd_buffer_finalize_submit_flags(cmd);
+         assert((cmd->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) != 0);
+         assert(cmd->submit_summary.last_mask[HK_SYNC_CDM] == 0);
 
          struct vk_command_buffer *in_cmds[1] = {&cmd->vk};
          struct vk_queue_submit src_sub = {
@@ -4733,6 +4736,7 @@ check_host_ts_alias_and_hazards(void)
 
          struct hk_cmd_buffer *mat_cb =
             (struct hk_cmd_buffer *)dst_sub.command_buffers[0];
+         assert((mat_cb->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) == 0);
          assert(list_length(&mat_cb->control_streams) == 4);
          struct hk_cs *ms[4];
          unsigned idx = 0;
@@ -4762,6 +4766,7 @@ check_host_ts_alias_and_hazards(void)
          assert(resolved[3].index == 2 &&
                 resolved[3].barrier[HK_SYNC_VDM] == 1 &&
                 resolved[3].barrier[HK_SYNC_CDM] == 2);
+         assert(q.sync.last_absolute[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM] == 2);
 
          free(strip_heap);
          list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams,

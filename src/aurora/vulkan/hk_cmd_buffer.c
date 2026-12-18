@@ -1023,6 +1023,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    struct hk_device *dev = hk_cmd_pool_device(pool);
    p_atomic_set(&cmd->pack_gen, 0);
    cmd->submit_flags = 0;
+   cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
    if (!already_reaped)
@@ -2252,15 +2253,100 @@ void
 hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
 {
    uint32_t flags = HK_CMD_SUBMIT_FLAGS_VALID;
+   struct hk_cmd_submit_summary summary = {0};
+
+   const struct hk_device *dev =
+      cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
+   const bool native_attachments =
+      dev && agx_chip_uses_attachment_hints(dev->dev.chip);
+   const bool fragment_attachments =
+      dev && agx_uses_fragment_attachments(&dev->dev);
+   const bool has_compute_res =
+      dev && ((agx_chip_g17_m5(dev->dev.chip) &&
+               (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) ||
+              (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev)));
+   const bool has_g18_compute_res =
+      dev && agx_g18_compute_resources(&dev->dev);
+   const bool has_g18_render_res =
+      dev && agx_g18_graphics_scratch(&dev->dev);
+   const bool has_render_res =
+      dev && (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
+   const uint32_t max_att = dev ? dev->dev.params.max_attachments : 0;
 
    list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      summary.sq_count[hk_sync_sq(cs)]++;
+      if (unlikely(hk_cs_end_alias_count(cs) > 0))
+         summary.has_ts_alias = true;
       if (cs->type == HK_CS_VDM) {
          flags |= HK_CMD_SUBMIT_HAS_VDM;
+         if (unlikely(cs->gen1_native_vertex_rq))
+            summary.has_vertex_rq = true;
+         if (unlikely(cs->gen1_native_fragment_rq))
+            summary.has_fragment_rq = true;
+         summary.est_payload_bytes +=
+            sizeof(struct drm_asahi_cmd_header) +
+            (has_g18_render_res ? sizeof(struct drm_asahi_cmd_render_g18)
+                                : sizeof(struct drm_asahi_cmd_render_staged));
+         if (fragment_attachments) {
+            summary.est_payload_bytes +=
+               sizeof(struct drm_asahi_cmd_header) +
+               MIN2(cs->fragment_attachments.count, max_att) *
+                  sizeof(struct drm_asahi_attachment);
+         }
+         if (has_render_res) {
+            summary.est_payload_bytes +=
+               sizeof(struct drm_asahi_cmd_header) +
+               sizeof(struct drm_asahi_render_program_v2) *
+                  (1 + cs->gen1_native_vertex_rq +
+                   cs->gen1_native_fragment_rq) +
+               cs->render_resources.size;
+         }
       } else {
          flags |= HK_CMD_SUBMIT_HAS_COMPUTE;
          if (cs->uses_global_atomics)
             flags |= HK_CMD_SUBMIT_HAS_CDM_ATOMICS;
+         if (unlikely(cs->host_qcopies.size != 0))
+            summary.has_host_qcopy = true;
+         if (unlikely(cs->ts_qresets.size != 0))
+            summary.has_host_qreset = true;
+         summary.est_payload_bytes +=
+            sizeof(struct drm_asahi_cmd_header) +
+            (has_g18_compute_res ? sizeof(struct drm_asahi_cmd_compute_g18)
+                                 : sizeof(struct drm_asahi_cmd_compute_with_prior));
+         if (native_attachments) {
+            summary.est_payload_bytes +=
+               sizeof(struct drm_asahi_cmd_header) +
+               MIN2(cs->compute_attachments.count, max_att) *
+                  sizeof(struct drm_asahi_attachment);
+         }
+         if (has_compute_res) {
+            summary.est_payload_bytes +=
+               sizeof(struct drm_asahi_cmd_header) + cs->compute_resources.size;
+         }
       }
+   }
+
+   summary.has_single_stream =
+      (summary.sq_count[HK_SYNC_VDM] + summary.sq_count[HK_SYNC_CDM]) == 1;
+   if (flags & HK_CMD_SUBMIT_HAS_VDM) {
+      summary.has_head_vdm_edge =
+         hk_render_pack_find_head_vdm(cmd, NULL, NULL) != NULL;
+      summary.has_tail_vdm_edge =
+         hk_render_pack_find_tail_vdm(cmd, NULL, NULL) != NULL;
+   }
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      uint16_t rm = 0, lm = 0;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].cut || cmd->sync.req[k][sq].prior)
+            rm |= BITFIELD_BIT(k);
+         if (cmd->sync.last[k][sq])
+            lm |= BITFIELD_BIT(k);
+      }
+      if (sq == HK_SYNC_VDM && cmd->sync.att_barrier_vdm)
+         rm |= HK_SYNC_GFX_FRAG;
+      summary.req_mask[sq] = rm;
+      summary.last_mask[sq] = lm;
    }
 
    if (cmd->alias_sites.size != 0)
@@ -2280,6 +2366,7 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
    if (cmd->sync.has_unordered_start_ts)
       flags |= HK_CMD_SUBMIT_HAS_UNORDERED_TS;
 
+   cmd->submit_summary = summary;
    cmd->submit_flags = flags;
 }
 

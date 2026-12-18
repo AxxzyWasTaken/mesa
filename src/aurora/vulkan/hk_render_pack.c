@@ -1342,6 +1342,13 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
       return "null";
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return "secondary";
+   if (likely(cmd->submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)) {
+      const struct hk_cmd_submit_summary *s = &cmd->submit_summary;
+      if (s->sq_count[HK_SYNC_VDM] == 0 && s->sq_count[HK_SYNC_CDM] == 0)
+         return "no stream";
+      if (!(is_tail_edge ? s->has_tail_vdm_edge : s->has_head_vdm_edge))
+         return s->has_single_stream ? "compute" : "streams";
+   }
    if (list_is_empty(&cmd->control_streams))
       return "no stream";
 

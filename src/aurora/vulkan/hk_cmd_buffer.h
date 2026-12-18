@@ -4979,6 +4979,24 @@ struct hk_cmd_buffer {
    /* Summary of submit-time slow-path features (enum hk_cmd_submit_flag),
     * finalized once in hk_EndCommandBuffer() and cleared on begin/reset. */
    uint32_t submit_flags;
+   /* Precomputed per-CB submit pre-scan and sync masks, valid iff
+    * (submit_flags & HK_CMD_SUBMIT_FLAGS_VALID). Lets queue submission,
+    * sync resolution, and render-pack edge refusal avoid walking
+    * control_streams and touching cold hk_cs cache lines on vkd3d_queue. */
+   struct hk_cmd_submit_summary {
+      uint32_t sq_count[HK_SYNC_NUM_SQ];
+      size_t est_payload_bytes;
+      uint16_t req_mask[HK_SYNC_NUM_SQ];
+      uint16_t last_mask[HK_SYNC_NUM_SQ];
+      bool has_ts_alias;
+      bool has_host_qcopy;
+      bool has_host_qreset;
+      bool has_vertex_rq;
+      bool has_fragment_rq;
+      bool has_head_vdm_edge;
+      bool has_tail_vdm_edge;
+      bool has_single_stream;
+   } submit_summary;
 
    /* AGX2 reduced-word CDM barrier records emitted while no sparse resource
     * existed (struct hk_sparse_site), upgraded to the full word at submit
