@@ -1907,7 +1907,9 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
 
       return transfer->map;
    } else {
-      assert(rsrc->modifier == DRM_FORMAT_MOD_LINEAR);
+      assert(rsrc->modifier == DRM_FORMAT_MOD_LINEAR ||
+             (rsrc->interchange.enabled &&
+              rsrc->layout.tiling == AIL_TILING_LINEAR));
 
       transfer->base.b.stride = ail_get_linear_stride_B(&rsrc->layout, level);
       transfer->base.b.layer_stride = rsrc->layout.layer_stride_B;
