@@ -1774,8 +1774,10 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
           !(usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE |
                      PIPE_MAP_UNSYNCHRONIZED))) {
          struct agx_batch *batch = agx_get_compute_batch(ctx);
-         if (batch)
+         if (batch) {
+            agx_batch_init_state(batch);
             agx_decode_video_interchange(batch, rsrc);
+         }
       }
    }
 
