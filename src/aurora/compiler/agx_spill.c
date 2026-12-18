@@ -276,6 +276,13 @@ struct spill_ctx {
    /* Simulation mode used to inspect loop-body survival before emitting code. */
    bool dry_run;
 
+   /* Exact early-abort for optional AGX3C sampled-cap tiers that reject any
+    * in-loop scratch spill: stop emitting once a non-remat, non-repeat memory
+    * reload is required for a provably surviving instruction inside a loop. */
+   const BITSET_WORD *must_live;
+   bool reject_loop_reload;
+   bool aborted;
+
    /* Optional allow-list for loop-header W_entry after pruning values that are
     * evicted before every backedge. */
    const BITSET_WORD *hdr_keep;
@@ -2673,6 +2680,32 @@ agx_before_instr_logical(const agx_context *ctx, agx_block *block, agx_instr *I)
    }
 }
 
+static bool
+instr_is_spill_dce_root(const agx_instr *I)
+{
+   const bool rt_completion =
+      (I->op == AGX_OPCODE_SCS_LOAD_REGISTER_INDEXED_AGX3 ||
+       I->op == AGX_OPCODE_SCS_LOAD_REGISTER_BASE_AGX3) &&
+      I->scs_rt_completion;
+   return !agx_opcodes_info[I->op].can_eliminate ||
+          I->agx3_tex_coord_stage || rt_completion;
+}
+
+static bool
+instr_must_survive_spill_dce(const struct spill_ctx *ctx, const agx_instr *I)
+{
+   if (instr_is_spill_dce_root(I))
+      return true;
+   if (!ctx->must_live)
+      return false;
+   agx_foreach_ssa_dest(I, d) {
+      unsigned v = I->dest[d].value;
+      if (v < ctx->n && BITSET_TEST(ctx->must_live, v))
+         return true;
+   }
+   return false;
+}
+
 /*
  * Insert spills/fills for a single basic block, following Belady's algorithm.
  * Corresponds to minAlgorithm from the paper.
@@ -3137,6 +3170,21 @@ min_algorithm(struct spill_ctx *ctx)
        * for all the reloaded values right before the parallel exports.
        */
       if (!ctx->dry_run) {
+         if (ctx->reject_loop_reload && sblock->in_loop &&
+             n_emit_order > 0 && instr_must_survive_spill_dce(ctx, I)) {
+            for (unsigned k = 0; k < n_emit_order; ++k) {
+               unsigned i = emit_order[k];
+               if (!ctx->remat[R[i]] && !by_repeat[i]) {
+                  for (unsigned w = 0; w < ctx->nW_list; ++w)
+                     BITSET_CLEAR(ctx->W, ctx->W_list[w]);
+                  for (unsigned si = 0; si < ctx->nS_list; ++si)
+                     BITSET_CLEAR(ctx->S, ctx->S_list[si]);
+                  util_dynarray_fini(&local_next_ip);
+                  ctx->aborted = true;
+                  return;
+               }
+            }
+         }
          for (unsigned k = 0; k < n_emit_order; ++k) {
             unsigned i = emit_order[k];
             insert_reload(ctx, ctx->block,
@@ -5512,6 +5560,70 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       (!remat_only || allow_remat_only_repeat) &&
       (ctx->stage != MESA_SHADER_VERTEX || ctx->has_preamble) &&
       (!ctx->sampled_cap_applied || !has_loop);
+   const bool reject_loop_reload =
+      !remat_only && has_loop && ctx->sampled_cap_applied &&
+      ctx->sampled_cap_fast_reject &&
+      ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d;
+
+   /* Exact early-abort liveness proof for reject_loop_reload: a non-remat,
+    * non-repeat reload emitted inside a loop before instruction I is
+    * guaranteed to survive agx_fold_agx3_spill_constant_phis(),
+    * agx_spill_dce(), agx_spill_sink_fills(), and agx_dce() if I itself is
+    * guaranteed to survive. Compute backward reachability from non-eliminable
+    * DCE roots strictly through values that cannot be bypassed by remat,
+    * repeat, or constant-PHI folding. */
+   BITSET_WORD *must_live = NULL;
+   if (reject_loop_reload && n > 0) {
+      agx_instr **defs = rzalloc_array(memctx, agx_instr *, n);
+      uint32_t *worklist = ralloc_array(memctx, uint32_t, n);
+      must_live = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+      if (defs && worklist && must_live) {
+         agx_foreach_instr_global(ctx, I) {
+            agx_foreach_ssa_dest(I, d) {
+               unsigned v = I->dest[d].value;
+               if (v < n)
+                  defs[v] = I;
+            }
+         }
+
+         unsigned head = 0, tail = 0;
+         agx_foreach_instr_global(ctx, I) {
+            if (!instr_is_spill_dce_root(I))
+               continue;
+            agx_foreach_ssa_src(I, s) {
+               unsigned v = I->src[s].value;
+               if (v < n && !remat[v] && !repeat[v] &&
+                   !(defs[v] && defs[v]->op == AGX_OPCODE_MOV &&
+                     constant_phi_transparent(ctx, defs[v])) &&
+                   !BITSET_TEST(must_live, v)) {
+                  BITSET_SET(must_live, v);
+                  worklist[tail++] = v;
+               }
+            }
+         }
+
+         while (head < tail) {
+            unsigned v = worklist[head++];
+            agx_instr *D = defs[v];
+            if (!D)
+               continue;
+            agx_foreach_ssa_src(D, s) {
+               unsigned src = D->src[s].value;
+               if (src < n && !remat[src] && !repeat[src] &&
+                   !(defs[src] && defs[src]->op == AGX_OPCODE_MOV &&
+                     constant_phi_transparent(ctx, defs[src])) &&
+                   !BITSET_TEST(must_live, src)) {
+                  BITSET_SET(must_live, src);
+                  worklist[tail++] = src;
+               }
+            }
+         }
+      }
+      ralloc_free(defs);
+      ralloc_free(worklist);
+   }
 
    agx_foreach_block(ctx, block) {
       bool use_hdr_keep = false;
@@ -5654,6 +5766,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .remat_only = remat_only,
          .allow_repeat_load_evict = allow_repeat_load_evict,
          .allow_remat_only_repeat = allow_remat_only_repeat,
+         .must_live = must_live,
+         .reject_loop_reload = reject_loop_reload,
          .hdr_keep = use_hdr_keep ? hdr_keep : NULL,
       };
 
@@ -5661,6 +5775,11 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       compute_s_entry(&sctx);
       sctx.next_uses = next_uses;
       min_algorithm(&sctx);
+      if (sctx.aborted) {
+         ralloc_free(memctx);
+         ctx->ra_failed = true;
+         return;
+      }
    }
 
    /* Now that all blocks are processed separately, stitch it together */
