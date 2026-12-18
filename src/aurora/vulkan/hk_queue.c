@@ -915,14 +915,7 @@ hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
 bool
 hk_attachmentless_render(const struct hk_cs *cs)
 {
-   /* A multisample layout reserves one empty sample without any colour
-    * attachment (agx_build_tilebuffer_layout_with_limits()), so its
-    * sample_size_B is no attachment: vkd3d-proton's multisample passes
-    * without render targets must be sized from their draws too. A
-    * single-sample layout with storage keeps counting as one.
-    */
-   if ((cs->tib.sample_size_B != 0 && cs->tib.nr_samples <= 1) ||
-       cs->cr.process_empty_tiles ||
+   if (cs->cr.process_empty_tiles ||
        cs->cr.depth.buffer || cs->cr.depth.meta ||
        cs->cr.stencil.buffer || cs->cr.stencil.meta)
       return false;
@@ -935,6 +928,21 @@ hk_attachmentless_render(const struct hk_cs *cs)
       if (cs->tib.logical_format[i] != PIPE_FORMAT_NONE)
          return false;
    }
+
+   /* A multisample layout reserves one empty sample without any colour
+    * attachment (agx_build_tilebuffer_layout_with_limits()), and M5's native
+    * imageblock likewise reserves one eight-byte sample for a layered
+    * colourless pass (agx_build_tilebuffer_layout_internal()), so their
+    * sample_size_B is no attachment: vkd3d-proton's multisample and layered
+    * M5 passes without render targets must be sized from their draws too.
+    * Any other single-sample layout with storage keeps counting as one.
+    */
+   const bool reserved_empty_sample =
+      cs->tib.nr_samples > 1 ||
+      (cs->tib.native_imageblock && cs->tib.layered &&
+       cs->tib.sample_size_B == 8);
+   if (cs->tib.sample_size_B != 0 && !reserved_empty_sample)
+      return false;
 
    return true;
 }
@@ -1153,11 +1161,20 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * hope this is good enough in practice. This only affects a case that would
     * otherwise be guaranteed broken.
     *
+    * On HAL300 chips (M5 and G18G), compact 32-bit TA/deflake pointers
+    * constrain kernel TVB/tiler allocations to the 4 GiB driver VA window
+    * (agx_m5_va_layout()), so 16384x16384x32 can still exhaust that window
+    * when a pass cannot be bounded from its draws (especially with 32x16 or
+    * 16x16 tiles). Clamp tighter there.
+    *
     * XXX: Hack for vkd3d-proton.
     */
    if (c->layers == 2048 && c->width_px == 16384 && c->height_px == 16384) {
       mesa_log(MESA_LOG_WARN, MESA_LOG_TAG, "Clamping massive framebuffer");
-      c->layers = 32;
+      if (agx_chip_hal300_path(dev->dev.chip))
+         c->layers = (c->utile_width_px < 32 || c->utile_height_px < 32) ? 4 : 16;
+      else
+         c->layers = 32;
    }
 
    c->ppp_multisamplectl = cs->ppp_multisamplectl;
