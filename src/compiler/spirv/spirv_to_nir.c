@@ -4789,7 +4789,15 @@ vtn_handle_composite(struct vtn_builder *b, SpvOp opcode,
 
    case SpvOpCopyLogical: {
       struct vtn_type *dest_type = vtn_get_value_type(b, w[2]);
-      vtn_assert(vtn_types_compatible(b, vtn_get_value_type(b, w[3]), dest_type));
+      struct vtn_value *src_val = vtn_untyped_value(b, w[3]);
+      vtn_assert(vtn_types_compatible(b, src_val->type, dest_type));
+      if (src_val->value_type == vtn_value_type_constant ||
+          src_val->value_type == vtn_value_type_undef) {
+         struct vtn_value *dst_val = vtn_push_value(b, w[2], src_val->value_type);
+         dst_val->constant = src_val->constant;
+         dst_val->is_undef_constant = src_val->is_undef_constant;
+         return;
+      }
       ssa = vtn_composite_copy_logical(b, vtn_ssa_value(b, w[3]), dest_type);
       break;
    }

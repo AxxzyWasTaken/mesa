@@ -310,9 +310,17 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
 
 struct spirv_to_nir_options
 hk_get_spirv_options(struct vk_physical_device *vk_pdev,
-                     UNUSED mesa_shader_stage stage,
+                     mesa_shader_stage stage,
                      const struct vk_pipeline_robustness_state *rs)
 {
+   const enum agx_chip chip = ((struct hk_physical_device *)vk_pdev)->dev.chip;
+   const bool large_const_store =
+      (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 ||
+       agx_chip_agx3_path(chip)) &&
+      (stage == MESA_SHADER_COMPUTE ||
+       stage == MESA_SHADER_VERTEX ||
+       stage == MESA_SHADER_FRAGMENT);
+
    return (struct spirv_to_nir_options){
       .ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
@@ -325,6 +333,8 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .min_ssbo_alignment =
          hk_min_ssbo_alignment(&((struct hk_physical_device *)vk_pdev)->dev),
       .min_ubo_alignment = HK_MIN_UBO_ALIGNMENT,
+      .large_constant_store_threshold_bytes =
+         large_const_store ? AGX_SCRATCH_ARRAY_THRESHOLD_B : 0,
    };
 }
 
