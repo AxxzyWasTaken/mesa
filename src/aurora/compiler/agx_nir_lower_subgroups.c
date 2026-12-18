@@ -1468,6 +1468,45 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
    return progress;
 }
 
+/* A value computed before the loop can still vary between lanes. The
+ * election may be the only thing making the descriptor uniform at use.
+ * Follow the resource from its consumer, even across the loop boundary.
+ * Array indexing within an already selected buffer is lane-local.
+ */
+static bool
+walk_uniform_resource(nir_deref_instr *d, nir_block *use)
+{
+   unsigned budget = 64;
+   for (; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_var)
+         return true;
+
+      if (d->deref_type == nir_deref_type_array &&
+          (d->modes == nir_var_uniform ||
+           glsl_type_is_interface(glsl_without_array(d->type))) &&
+          !is_subgroup_uniform(nir_get_scalar(d->arr.index.ssa, 0), use, &budget))
+         return false;
+
+      if (d->deref_type != nir_deref_type_cast || nir_deref_instr_parent(d))
+         continue;
+
+      nir_intrinsic_instr *desc = nir_src_as_intrinsic(d->parent);
+      if (!desc || desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+         return nir_src_is_const(d->parent);
+
+      nir_intrinsic_instr *res = nir_src_as_intrinsic(desc->src[0]);
+      while (res && res->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+         if (!is_subgroup_uniform(nir_get_scalar(res->src[1].ssa, 0), use, &budget))
+            return false;
+         res = nir_src_as_intrinsic(res->src[0]);
+      }
+
+      return res && res->intrinsic == nir_intrinsic_vulkan_resource_index &&
+             is_subgroup_uniform(nir_get_scalar(res->src[0].ssa, 0), use, &budget);
+   }
+   return false;
+}
+
 /* Read-only linked list walk. Only the key-equal lanes update their state.
  * The other lanes retry the same node. If each iteration is lane-local,
  * all lanes can consume their own current node instead of serializing by key.
@@ -1493,7 +1532,15 @@ independent_walk_body(nir_loop *loop, nir_intrinsic_instr *read)
             for (unsigned j = 0; j < t->num_srcs; j++) {
                switch (t->src[j].src_type) {
                case nir_tex_src_texture_deref:
-               case nir_tex_src_sampler_deref:
+               case nir_tex_src_sampler_deref: {
+                  bool non_uniform = t->src[j].src_type == nir_tex_src_texture_deref
+                                        ? t->texture_non_uniform
+                                        : t->sampler_non_uniform;
+                  if (!non_uniform &&
+                      !walk_uniform_resource(nir_src_as_deref(t->src[j].src), i->block))
+                     return false;
+                  break;
+               }
                case nir_tex_src_coord:
                case nir_tex_src_lod:
                   break;
@@ -1538,6 +1585,8 @@ independent_walk_body(nir_loop *loop, nir_intrinsic_instr *read)
             nir_deref_instr *d = nir_src_as_deref(in->src[0]);
             unsigned access = nir_intrinsic_access(in);
             if (access & (ACCESS_VOLATILE | ACCESS_COHERENT))
+               return false;
+            if (!(access & ACCESS_NON_UNIFORM) && !walk_uniform_resource(d, i->block))
                return false;
             if (d->modes != nir_var_mem_ubo &&
                 !(d->modes == nir_var_mem_ssbo && (access & ACCESS_NON_WRITEABLE)))
