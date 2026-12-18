@@ -390,6 +390,29 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    hk_cmd_buffer_dirty_all(cmd);
 }
 
+/* Sets the render's attachment lists (struct hk_sync_att_list) for a pass
+ * begun with info. A continuation (pass merge, resume) keeps writing the
+ * earlier instance's attachments and is read by the earlier instance's
+ * draws: its lists join the previous ones. */
+static void
+hk_render_sync_atts(struct hk_rendering_state *render,
+                    const VkRenderingInfo *info, uint32_t layers,
+                    bool continuation)
+{
+   struct hk_sync_att_list written, excl;
+   bool exact;
+   hk_sync_atts_from_info(info, layers, &written, &excl, &exact);
+   if (!continuation) {
+      render->sync_atts_exact = exact;
+      render->sync_written_atts = written;
+      render->sync_excl_atts = excl;
+      return;
+   }
+   if (!exact || !hk_sync_att_list_union(&render->sync_written_atts, &written))
+      render->sync_atts_exact = false;
+   hk_sync_att_list_intersect(&render->sync_excl_atts, &excl);
+}
+
 static void
 hk_attachment_init(struct hk_attachment *att,
                    const VkRenderingAttachmentInfo *info)
@@ -5896,6 +5919,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = info->flags;
    render->resumed_in_cb = false;
    render->active_color_mask = subset.active_color_mask;
@@ -6250,6 +6274,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
    render->resumed_in_cb = true;
 
@@ -7914,6 +7939,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          }
       }
    }
+   hk_render_sync_atts(render, pRenderingInfo, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
    if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
