@@ -6,12 +6,15 @@
  * pipeline's fragment shader at creation, so its first draw builds the linked
  * program. On native AGX3 that program is the inline-blend one, a full
  * backend compile of the fragment shader; the draw must not wait for it.
+ * Every Borealis device builds one for a fragment shader with a constant
+ * colour; AGX2 builds none for a colour that varies per pixel.
  *
- * With the disk cache off, the test:
+ * With the disk cache off, for a constant and a varying colour, the test:
  * 1. records a draw and counts the shaders compiled in vkCmdDraw
  *    (vulkan_compile_count.h): must be 0, the draw links the split program;
- * 2. waits for the inline-blend program to be compiled in the background
- *    (one shader compiled after recording);
+ * 2. waits up to 10 s for the inline-blend program to be compiled in the
+ *    background (one shader compiled after recording): required for the
+ *    constant colour, reported for the varying one;
  * 3. records the same draw again: must compile nothing;
  * 4. compares both images with each other and with a CPU reference;
  * 5. records the fragment shader in a pass without attachments: the draw
@@ -37,6 +40,7 @@
 #include <vulkan/vulkan.h>
 
 #include "agx3b_vulkan_gpl_fast_link_shaders.h"
+#include "brl_vulkan_inline_blend_async_shaders.h"
 #include "vulkan_compile_count.h"
 
 #define CHECK(call)                                                            \
@@ -56,6 +60,8 @@ static VkDevice dev;
 static VkQueue queue;
 static VkPipelineLayout layout;
 static VkShaderModule vs, fs;
+/* Mapped readback buffers of the two draws. */
+static uint8_t *pix[2];
 static const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
 static const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
 
@@ -249,6 +255,77 @@ static uint8_t unorm8(float x) {
   return (uint8_t)lrintf(x * 255.0f);
 }
 
+struct result {
+  unsigned first, second, background, diff_ab, diff_ref;
+  double first_ms, second_ms, waited;
+};
+
+/* Steps 1-4 for one fragment shader. */
+static struct result run(VkCommandPool pool, VkImage img, VkImageView view,
+                         const VkBuffer buf[2], VkShaderModule frag,
+                         bool constant) {
+  struct result r = {0};
+  fs = frag;
+  VkPipeline p = pipeline(VK_BLEND_FACTOR_ONE, 1);
+
+  /* 1. First draw. */
+  struct compile_count bg;
+  r.first = draw(pool, img, view, p, buf[0], &bg);
+  r.first_ms = record_ms;
+
+  /* 2. The background compile prints its statistics line when it is done. */
+  r.background = compile_count_end(&bg);
+  const double t0 = now();
+  while (r.background == 0 && now() - t0 < 10.0) {
+    compile_count_begin(&bg);
+    usleep(20000);
+    r.background += compile_count_end(&bg);
+  }
+  r.waited = now() - t0;
+
+  /* 3. Same draw again. */
+  r.second = draw(pool, img, view, p, buf[1], NULL);
+  r.second_ms = record_ms;
+  vkDestroyPipeline(dev, p, NULL);
+
+  /* 4. Images. Fragment colour c = (0.125, 0.25, 0.375, 0.5) or
+   * (x, y, 0.5, 0.5) * 0.5 (premultiplied), blend ONE, ONE_MINUS_SRC_ALPHA
+   * over the clear colour. */
+  for (unsigned y = 0; y < H; y++) {
+    for (unsigned x = 0; x < W; x++) {
+      /* The triangle covers the whole target: p = pixel centre * 0.25. */
+      const float px = (x + 0.5f) / W * 0.5f, py = (y + 0.5f) / H * 0.5f;
+      const float src[4] = {constant ? 0.125f : px * 0.5f,
+                            constant ? 0.25f : py * 0.5f,
+                            constant ? 0.375f : 0.25f,
+                            constant ? 0.5f : 0.25f};
+      for (unsigned c = 0; c < 4; c++) {
+        const uint8_t a = pix[0][(y * W + x) * 4 + c];
+        const uint8_t b = pix[1][(y * W + x) * 4 + c];
+        const uint8_t ref = unorm8(src[c] + clear[c] * (1.0f - src[3]));
+        const unsigned dab = a > b ? a - b : b - a;
+        const unsigned dra = a > ref ? a - ref : ref - a;
+        const unsigned drb = b > ref ? b - ref : ref - b;
+        r.diff_ab = dab > r.diff_ab ? dab : r.diff_ab;
+        r.diff_ref = dra > r.diff_ref ? dra : r.diff_ref;
+        r.diff_ref = drb > r.diff_ref ? drb : r.diff_ref;
+      }
+    }
+  }
+  return r;
+}
+
+static void report(const char *name, const struct result *r) {
+  printf("%s: shaders compiled by vkCmdDraw: first draw %u, after the "
+         "background compile %u\n", name, r->first, r->second);
+  printf("%s: vkCmdDraw time: first draw %.3f ms, second draw %.3f ms\n",
+         name, r->first_ms, r->second_ms);
+  printf("%s: background compiles seen: %u (%.0f ms)\n", name, r->background,
+         r->waited * 1e3);
+  printf("%s: max channel difference: first vs second draw %u, vs reference "
+         "%u\n", name, r->diff_ab, r->diff_ref);
+}
+
 int main(void) {
   /* Every run must compile: a cached program would skip what is tested. */
   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
@@ -317,7 +394,6 @@ int main(void) {
 
   VkBuffer buf[2];
   VkDeviceMemory bmem[2];
-  uint8_t *pix[2];
   for (unsigned i = 0; i < 2; i++) {
     CHECK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = W * H * 4,
@@ -336,54 +412,20 @@ int main(void) {
   CHECK(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}, NULL, &layout));
   vs = module(gpl_fast_link_vert, sizeof(gpl_fast_link_vert));
-  fs = module(gpl_fast_link_frag, sizeof(gpl_fast_link_frag));
-  VkPipeline p = pipeline(VK_BLEND_FACTOR_ONE, 1);
+  const VkShaderModule varying_fs =
+     module(gpl_fast_link_frag, sizeof(gpl_fast_link_frag));
+  const VkShaderModule constant_fs =
+     module(constant_frag, sizeof(constant_frag));
   VkCommandPool pool;
   CHECK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
 
-  /* 1. First draw. */
-  struct compile_count bg;
-  const unsigned first = draw(pool, img, view, p, buf[0], &bg);
-  const double first_ms = record_ms;
-
-  /* 2. The background compile prints its statistics line when it is done. */
-  unsigned background = compile_count_end(&bg);
-  const double t0 = now();
-  while (background == 0 && now() - t0 < 10.0) {
-    compile_count_begin(&bg);
-    usleep(20000);
-    background += compile_count_end(&bg);
-  }
-  const double waited = now() - t0;
-
-  /* 3. Same draw again. */
-  const unsigned second = draw(pool, img, view, p, buf[1], NULL);
-  const double second_ms = record_ms;
-
-  /* 4. Images. Fragment colour c = (x, y, 0.5, 0.5) * 0.5 (premultiplied),
-   * blend ONE, ONE_MINUS_SRC_ALPHA over the clear colour. */
-  unsigned diff_ab = 0, diff_ref = 0;
-  for (unsigned y = 0; y < H; y++) {
-    for (unsigned x = 0; x < W; x++) {
-      /* The triangle covers the whole target: p = pixel centre * 0.25. */
-      const float px = (x + 0.5f) / W * 0.5f, py = (y + 0.5f) / H * 0.5f;
-      const float src[4] = {px * 0.5f, py * 0.5f, 0.25f, 0.25f};
-      for (unsigned c = 0; c < 4; c++) {
-        const uint8_t a = pix[0][(y * W + x) * 4 + c];
-        const uint8_t b = pix[1][(y * W + x) * 4 + c];
-        const uint8_t ref = unorm8(src[c] + clear[c] * (1.0f - src[3]));
-        const unsigned dab = a > b ? a - b : b - a;
-        const unsigned dra = a > ref ? a - ref : ref - a;
-        const unsigned drb = b > ref ? b - ref : ref - b;
-        diff_ab = dab > diff_ab ? dab : diff_ab;
-        diff_ref = dra > diff_ref ? dra : diff_ref;
-        diff_ref = drb > diff_ref ? drb : diff_ref;
-      }
-    }
-  }
+  struct result constant = run(pool, img, view, buf, constant_fs, true);
+  struct result varying = run(pool, img, view, buf, varying_fs, false);
+  fs = varying_fs;
 
   /* 5. No attachments. */
+  struct compile_count bg;
   VkPipeline p3 = pipeline(VK_BLEND_FACTOR_ONE, 0);
   const unsigned colourless = draw_attachmentless(pool, p3, &bg);
   static const char *const protocol_refusal[1] = {"refused by pixel protocol"};
@@ -398,26 +440,24 @@ int main(void) {
       compile_count_end_find(&bg, protocol_refusal, &colourless_refused, 1);
   vkDestroyPipeline(dev, p3, NULL);
 
-  /* 6. A new key, then teardown while its compile may be queued or running. */
+  /* 6. A new key, then teardown while its compile may be queued or running.
+   * The constant colour queues it on every device. */
+  fs = constant_fs;
   VkPipeline p2 = pipeline(VK_BLEND_FACTOR_ZERO, 1);
   const unsigned third = draw(pool, img, view, p2, VK_NULL_HANDLE, NULL);
   vkDestroyPipeline(dev, p2, NULL);
 
-  printf("shaders compiled by vkCmdDraw: first draw %u, after the "
-         "background compile %u, new key %u\n", first, second, third);
-  printf("vkCmdDraw time: first draw %.3f ms, second draw %.3f ms\n",
-         first_ms, second_ms);
-  printf("background compiles seen: %u (%.0f ms)\n", background, waited * 1e3);
-  printf("max channel difference: first vs second draw %u, vs reference %u\n",
-         diff_ab, diff_ref);
+  report("constant colour", &constant);
+  report("varying colour", &varying);
+  printf("new key: shaders compiled by vkCmdDraw %u\n", third);
   printf("no attachments: shaders compiled by vkCmdDraw %u, in the "
          "background %u, refused after compiling for the pixel protocol %u\n",
          colourless, colourless_bg, colourless_refused);
 
   vkDestroyCommandPool(dev, pool, NULL);
-  vkDestroyPipeline(dev, p, NULL);
   vkDestroyShaderModule(dev, vs, NULL);
-  vkDestroyShaderModule(dev, fs, NULL);
+  vkDestroyShaderModule(dev, varying_fs, NULL);
+  vkDestroyShaderModule(dev, constant_fs, NULL);
   vkDestroyPipelineLayout(dev, layout, NULL);
   for (unsigned i = 0; i < 2; i++) {
     vkDestroyBuffer(dev, buf[i], NULL);
@@ -430,11 +470,12 @@ int main(void) {
   vkDestroyInstance(inst, NULL);
 
   bool ok = true;
-  if (first || second || third || colourless) {
+  if (constant.first || constant.second || varying.first || varying.second ||
+      third || colourless) {
     fprintf(stderr, "FAIL: a draw compiled a shader\n");
     ok = false;
   }
-  if (!background) {
+  if (!constant.background) {
     fprintf(stderr, "FAIL: no background compile within 10 s\n");
     ok = false;
   }
@@ -444,7 +485,8 @@ int main(void) {
     ok = false;
   }
   /* Merged and split programs round the same blend the same way. */
-  if (diff_ab > 1 || diff_ref > 1) {
+  if (constant.diff_ab > 1 || constant.diff_ref > 1 || varying.diff_ab > 1 ||
+      varying.diff_ref > 1) {
     fprintf(stderr, "FAIL: images differ\n");
     ok = false;
   }
