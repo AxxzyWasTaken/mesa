@@ -4982,9 +4982,7 @@ agx_ra(agx_context *ctx)
     * conflict-free, without forcing mod-3 bank conflicts. */
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
-   if (ctx->alloc > 0 &&
-       agx_isa_is_agx3(ctx->key->dev.encoding) &&
-       !ctx->is_preamble) {
+   if (ctx->alloc > 0 && !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);
          if (block->loop_header)
