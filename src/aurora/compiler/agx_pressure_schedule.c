@@ -7241,29 +7241,42 @@ remat_extract_pair(agx_context *ctx, agx_instr *I, agx_block *block,
  * cloning the chain right before the post-gap uses kills y before the peak
  * without increasing pressure anywhere in the block.
  */
+static unsigned
+agx_remat_register_budget(agx_context *ctx)
+{
+   if (agx_isa_is_agx3(ctx->key->dev.encoding))
+      return agx3_register_budget(ctx);
+
+   unsigned budget = AGX_NUM_REGS;
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble && ctx->nir) {
+      unsigned threads_per_workgroup = 1024;
+      if (!ctx->nir->info.workgroup_size_variable) {
+         threads_per_workgroup = ctx->nir->info.workgroup_size[0] *
+                                 ctx->nir->info.workgroup_size[1] *
+                                 ctx->nir->info.workgroup_size[2];
+      }
+      budget = MIN2(budget,
+                    agx_max_registers_for_occupancy(threads_per_workgroup));
+   }
+   return budget;
+}
+
 bool
 agx_remat_high_pressure_chains(agx_context *ctx)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       ctx->is_preamble || !ctx->alloc)
+   if (!ctx->key || ctx->is_preamble || !ctx->alloc)
       return false;
 
-   bool uniforms_written = false;
-   agx_foreach_instr_global(ctx, I) {
-      if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE) {
-         uniforms_written = true;
-         break;
-      }
-   }
-
-   const signed spill_budget = (signed)agx_ilp_effective_register_budget(ctx);
+   const bool is_agx3 = agx_isa_is_agx3(ctx->key->dev.encoding);
+   const signed hw_budget = (signed)agx_remat_register_budget(ctx);
+   const signed spill_budget =
+      is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx) : hw_budget;
    /* The local pressure excludes the register allocator's reserved halves.
     * In a packed occupancy trial, use the target budget here as well. */
    const signed local_budget = ctx->occupancy_remat_cap
       ? MIN2(spill_budget, (signed)ctx->occupancy_remat_cap -
                              (signed)agx_reserved_registers(ctx))
       : spill_budget;
-   const signed hw_budget = (signed)agx3_register_budget(ctx);
    const bool optional_sampled_cap =
       spill_budget < hw_budget && !(ctx->out && ctx->out->uses_ray_traversal);
 
@@ -7278,6 +7291,40 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
    const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
+
+   /* Fast O(N) early-exit for small shaders whose total SSA destination halves
+    * cannot exceed either the intra-block spill budget or the 104-half minimum
+    * occupancy-cliff threshold, avoiding liveness and 23 heap allocations. */
+   bool uniforms_written = false;
+   if (!compute_trial && !ctx->occupancy_remat_cap) {
+      const signed min_threshold =
+         ctx->num_blocks > 1 ? MIN2(local_budget, 104) : local_budget;
+      signed total_halves = ilp_ra_reserved_halves(ctx);
+      bool may_exceed = total_halves > min_threshold;
+      agx_foreach_instr_global(ctx, I) {
+         if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE)
+            uniforms_written = true;
+         if (!may_exceed) {
+            agx_foreach_ssa_dest(I, d) {
+               total_halves +=
+                  util_next_power_of_two(agx_index_size_16(I->dest[d]));
+            }
+            if (total_halves > min_threshold)
+               may_exceed = true;
+         }
+         if (may_exceed && uniforms_written)
+            break;
+      }
+      if (!may_exceed)
+         return false;
+   } else {
+      agx_foreach_instr_global(ctx, I) {
+         if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE) {
+            uniforms_written = true;
+            break;
+         }
+      }
+   }
 
    if (compute_trial) {
       const unsigned pre_alloc = ctx->alloc;
@@ -7728,9 +7775,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
     * rematerialize dead immutable operands and split 3-SSA-src ALUs across
     * spilling bottlenecks or all-or-nothing occupancy cliffs, without opening
     * trial-only partial commits or occupancy_remat_cap targeting. */
-   const bool extended_remat =
-      trial_extended_remat ||
-      (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble);
+   const bool extended_remat = trial_extended_remat || !ctx->is_preamble;
    const unsigned nr_blocks = ctx->num_blocks;
    if (nr_blocks > 1) {
       if (progress)

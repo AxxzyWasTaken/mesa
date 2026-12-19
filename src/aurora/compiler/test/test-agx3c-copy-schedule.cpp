@@ -5849,3 +5849,144 @@ TEST(M5CopySchedule, Agx3bOuterLoopAluSinkNonSpillingAndTrialGated)
    EXPECT_FALSE(run_case(50, false));
    EXPECT_TRUE(run_case(50, true));
 }
+
+TEST(M5CopySchedule, Agx2IntraBlockHighPressureChainRemat)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+   agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+   agx_index root = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+   agx_index derived = agx_iadd(&bld, root, agx_immediate(13), 0);
+
+   /* Push intra-block pressure past AGX2's 256-half file (132 x 32-bit = 264h
+    * + base/root/derived) while keeping root live across the gap. */
+   const unsigned nr_keep = 132;
+   std::vector<agx_index> keep;
+   keep.reserve(nr_keep);
+   for (unsigned i = 0; i < nr_keep; ++i) {
+      keep.push_back(agx_device_load(&bld, base, agx_immediate(i * 4),
+                                     AGX_FORMAT_I32, 1, 0, false));
+   }
+   agx_index acc = keep[0];
+   for (unsigned i = 1; i < nr_keep; ++i)
+      acc = agx_iadd(&bld, acc, keep[i], 0);
+
+   agx_index out = agx_iadd(&bld, acc, derived, 0);
+   out = agx_iadd(&bld, out, root, 0);
+   agx_device_store(&bld, out, base, agx_immediate(0), AGX_FORMAT_I32, 1, 0,
+                    false);
+   agx_stop(&bld);
+
+   unsigned iadds_before = 0;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_IADD && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].value == 13)
+         iadds_before++;
+   }
+   ASSERT_EQ(iadds_before, 1u);
+
+   EXPECT_TRUE(agx_remat_high_pressure_chains(b->shader));
+
+   unsigned iadds_after = 0;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_IADD && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].value == 13)
+         iadds_after++;
+   }
+   EXPECT_EQ(iadds_after, 2u);
+   ralloc_free(mem);
+}
+
+TEST(M5CopySchedule, Agx2CrossBlockOccupancyCliffSplit)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b1, b2);
+
+   agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+   agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+   agx_index x = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+   agx_index derived0 = agx_iadd(&bld, x, agx_immediate(7), 0);
+   agx_index derived1 = agx_iadd(&bld, x, agx_immediate(11), 0);
+
+   /* Load 49 x 32-bit (98h) inside b1 while base (4h) + x (2h) + derived0/1 (4h)
+    * are live-through -> b1 peaks at 108h (4h above the 104h 1024-thread tier). */
+   bld = agx_init_builder(b->shader, agx_after_block(b1));
+   const unsigned nr_keep = 49;
+   std::vector<agx_index> keep;
+   keep.reserve(nr_keep);
+   for (unsigned i = 0; i < nr_keep; ++i) {
+      keep.push_back(agx_device_load(&bld, base, agx_immediate(i * 4),
+                                     AGX_FORMAT_I32, 1, 0, false));
+   }
+   agx_index acc = keep[0];
+   for (unsigned i = 1; i < nr_keep; ++i)
+      acc = agx_iadd(&bld, acc, keep[i], 0);
+
+   bld = agx_init_builder(b->shader, agx_after_block(b2));
+   agx_index out = agx_iadd(&bld, acc, derived0, 0);
+   out = agx_iadd(&bld, out, derived1, 0);
+   out = agx_iadd(&bld, out, x, 0);
+   agx_device_store(&bld, out, base, agx_immediate(0), AGX_FORMAT_I32, 1, 0,
+                    false);
+   agx_stop(&bld);
+
+   EXPECT_TRUE(agx_remat_high_pressure_chains(b->shader));
+
+   unsigned remat_in_b2 = 0;
+   agx_foreach_instr_in_block(b2, I) {
+      if (I->op == AGX_OPCODE_IADD && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          (I->src[1].value == 7 || I->src[1].value == 11))
+         remat_in_b2++;
+   }
+   EXPECT_GE(remat_in_b2, 1u);
+   ralloc_free(mem);
+}
+
+TEST(M5CopySchedule, LowPressureFastExitSkipsRemat)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+
+      agx_builder bld = agx_init_builder(b->shader, agx_after_block(b0));
+      agx_index base = agx_preload(&bld, agx_register(0, AGX_SIZE_64));
+      agx_index x = agx_preload(&bld, agx_register(4, AGX_SIZE_32));
+      agx_index y = agx_iadd(&bld, x, agx_immediate(5), 0);
+
+      bld = agx_init_builder(b->shader, agx_after_block(b1));
+      agx_index out = agx_iadd(&bld, y, x, 0);
+      agx_device_store(&bld, out, base, agx_immediate(0), AGX_FORMAT_I32, 1, 0,
+                       false);
+      agx_stop(&bld);
+
+      EXPECT_FALSE(agx_remat_high_pressure_chains(b->shader));
+      ralloc_free(mem);
+   }
+}
