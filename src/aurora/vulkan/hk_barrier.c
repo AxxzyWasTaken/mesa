@@ -441,16 +441,20 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
 
    const VkPipelineStageFlags2 compute_stage =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
-   /* Admitted alongside COMPUTE_SHADER_BIT when no graphics stream, transfer,
-    * or AS build is open (!gfx_open && !as_build && !cdm_stream_has_images &&
-    * !xfer_blocks_weak && !copy_pending && !imm_writes). Non-compute stages
-    * (graphics, ray tracing, AS build) cannot execute inside the open
-    * SSBO-only compute stream; any subsequent image/sampler/texel-buffer,
-    * indirect, transfer/meta, or ray-traversal dispatch triggers the deferred
+   /* Admitted alongside COMPUTE_SHADER_BIT / ACCELERATION_STRUCTURE_BUILD_BIT
+    * when no graphics stream or transfer is open (!gfx_open &&
+    * !cdm_stream_has_images && !xfer_blocks_weak && !copy_pending &&
+    * !imm_writes). AS build/update dispatches run as pure-SSBO compute shaders
+    * in the CDM stream; any subsequent image/sampler/texel-buffer, indirect,
+    * transfer/meta, or ray-traversal dispatch triggers the deferred
     * pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch_ex(), and
     * stream end flushes via hk_cdm_end_stream_flush() before any graphics or
-    * AS work runs. ALL_COMMANDS_BIT excludes HOST_BIT (Vulkan 1.4 Table 4). */
+    * ray-tracing consumer runs. ALL_COMMANDS_BIT excludes HOST_BIT (Vulkan 1.4
+    * Table 4). TOP_OF_PIPE (src) and BOTTOM_OF_PIPE (dst) are empty endpoint
+    * stages; their opposites (BOTTOM_OF_PIPE in src, TOP_OF_PIPE in dst) stay
+    * rejected. */
    const VkPipelineStageFlags2 allowed_stages =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0) |
@@ -477,6 +481,10 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_PIPELINE_STAGE_2_CLEAR_BIT |
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   const VkPipelineStageFlags2 allowed_src_stages =
+      allowed_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 allowed_dst_stages =
+      allowed_stages | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
    /* On chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P, G16G
     * including AGX_QUIRK_NATIVE_PREAMBLE, 2-cluster G15S, G17G, G17S,
     * and G17C): same-VA compute
@@ -522,8 +530,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
       if (b->pNext != NULL ||
-          (b->srcStageMask & ~allowed_stages) != 0 ||
-          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcStageMask & ~allowed_src_stages) != 0 ||
+          (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
@@ -543,8 +551,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
-          (b->srcStageMask & ~allowed_stages) != 0 ||
-          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcStageMask & ~allowed_src_stages) != 0 ||
+          (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
@@ -583,8 +591,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           b->oldLayout != b->newLayout ||
           b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
           b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
-          (b->srcStageMask & ~allowed_stages) != 0 ||
-          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcStageMask & ~allowed_src_stages) != 0 ||
+          (b->dstStageMask & ~allowed_dst_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;

@@ -3538,7 +3538,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
-      !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
       !cmd->copy_pending.batch.count &&
       !cmd->tiled_upload_pending.count &&

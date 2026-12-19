@@ -2482,7 +2482,9 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
                                         const struct hk_shader *s,
                                         const struct hk_linked_shader *linked)
 {
-   if (cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+   const bool meta_blocks =
+      cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
+   if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
        s->info.writes_images || s->info.reads_texel_buffers ||
        s->b.info.uses_ray_traversal)
       return true;
@@ -2533,7 +2535,9 @@ hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
 {
    if (cmd->in_meta && cmd->state.xfer_global_store_recording)
       return false;
-   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+   const bool meta_blocks =
+      cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
+   return meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
           s->info.writes_images || s->b.info.uses_ray_traversal;
 }
 
