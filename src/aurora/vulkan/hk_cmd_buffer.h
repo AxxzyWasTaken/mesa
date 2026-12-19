@@ -8558,6 +8558,9 @@ void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 void hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                             enum agx_barrier barrier, enum libagx_program idx,
                             const void *data, size_t data_size);
+struct agx_ptr hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd,
+                                            const void *noop_tmpl,
+                                            size_t tmpl_size);
 bool hk_g18_emit_indirect_launch(
    struct hk_cmd_buffer *cmd, struct hk_cs **target,
    const struct agx3_compute_program *launch, struct agx_grid grid,

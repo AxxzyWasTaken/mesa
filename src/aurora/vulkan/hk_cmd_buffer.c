@@ -10120,6 +10120,27 @@ hk_g18_prepare_precomp_launch(
    return true;
 }
 
+/* Allocates the root of the stream a G18 indirect launch runs and seeds it
+ * with the no-op fallback launch, which libagx_g18_indirect_launch overwrites
+ * on the GPU, followed by the zeroed bytes the hardware reads past the end of
+ * a stream. */
+struct agx_ptr
+hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd, const void *noop_tmpl,
+                             size_t tmpl_size)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const size_t root_size = hk_cs_root_size(dev->dev.chip, true);
+   assert(tmpl_size <= root_size &&
+          HK_CS_SPACE_PADDING <= root_size - tmpl_size);
+   struct agx_ptr root = hk_pool_cs_alloc(cmd, root_size, 1024);
+   if (!root.cpu)
+      return root;
+
+   memcpy(root.cpu, noop_tmpl, tmpl_size);
+   memset((uint8_t *)root.cpu + tmpl_size, 0, HK_CS_SPACE_PADDING);
+   return root;
+}
+
 bool
 hk_g18_emit_indirect_launch(
    struct hk_cmd_buffer *cmd, struct hk_cs **target,
@@ -10200,15 +10221,16 @@ hk_g18_emit_indirect_launch(
    const uint64_t tmpl_gpu = hk_pool_upload(cmd, tmpl, sizeof(tmpl), 16);
    const uint64_t noop_gpu =
       hk_pool_upload(cmd, noop_tmpl, sizeof(noop_tmpl), 16);
-   struct agx_ptr stream_mem =
-      hk_pool_cs_alloc(cmd, hk_cs_root_size(dev->dev.chip, true), 1024);
-   if (!tmpl_gpu || !noop_gpu || !stream_mem.cpu) {
+   if (!tmpl_gpu || !noop_gpu) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
    }
-   memcpy(stream_mem.cpu, noop_tmpl, sizeof(noop_tmpl));
-   memset((uint8_t *)stream_mem.cpu + sizeof(noop_tmpl), 0,
-          HK_CS_SPACE_PADDING);
+   struct agx_ptr stream_mem =
+      hk_g18_indirect_stream_alloc(cmd, noop_tmpl, sizeof(noop_tmpl));
+   if (!stream_mem.cpu) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
 
    const enum agx_barrier helper_barrier =
       AGX_BARRIER_ALL |
