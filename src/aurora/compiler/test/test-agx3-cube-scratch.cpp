@@ -507,3 +507,106 @@ TEST(Agx3CubeScratch, Agx3cCubeArrayRegisterLodKeepsSharedScratch)
    util_dynarray_fini(&bin);
    ralloc_free(mem);
 }
+
+/* On AGX3B, cube-array register-LOD coordinate vectors carry tex_low128 so
+ * coords + 6 stays within the 7-bit layer register field of
+ * agx3_tex_stage_cube_array_lod(). Verify RA preserves that bound across
+ * register shuffling when live demand exceeds half 128 and an intervening
+ * low-bank-constrained sample forces eviction from the low 128 halves. */
+TEST(Agx3CubeScratch, Agx3bCubeArrayRegisterLodPreservesLow128UnderPressure)
+{
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      agx_shader_info out = {};
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index base = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+      /* Define cube-array coordinates early so they occupy the low bank
+       * before high pressure and intervening low-bank destinations arrive. */
+      agx_index c_vals[4];
+      for (unsigned c = 0; c < 4; ++c)
+         c_vals[c] = agx_iadd(b, base, agx_immediate(c), 0);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *collect = agx_collect_to(b, coords, 4);
+      for (unsigned c = 0; c < 4; ++c)
+         collect->src[c] = c_vals[c];
+      agx_index lod = agx_mov_imm(b, 16, 0x3c00);
+
+      /* Fill > 128 halves with live scalars across the samples. */
+      const unsigned nr_live = 72;
+      agx_index live[72];
+      for (unsigned i = 0; i < nr_live; ++i)
+         live[i] = agx_iadd(b, base, agx_immediate(i + 8), 0);
+
+      /* Emit an intervening 2D texture sample whose vec4 destination is
+       * constrained below half 128, forcing low-bank eviction while coords
+       * remains live. */
+      agx_index c2_vals[2] = {base, live[0]};
+      agx_index coords2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col2 = agx_collect_to(b, coords2, 2);
+      col2->src[0] = c2_vals[0];
+      col2->src[1] = c2_vals[1];
+      agx_index tex2d = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, tex2d, coords2, agx_immediate(0),
+                            agx_immediate(0), agx_uniform(0, AGX_SIZE_64),
+                            agx_uniform(4, AGX_SIZE_64), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+      agx_instr *split2 = agx_split(b, 4, tex2d);
+      for (unsigned c = 0; c < 4; ++c)
+         split2->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index sampled = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, sampled, coords, lod, agx_immediate(0),
+                            agx_uniform(0, AGX_SIZE_64),
+                            agx_uniform(4, AGX_SIZE_64), agx_null(),
+                            AGX_DIM_CUBE_ARRAY, AGX_LOD_MODE_LOD_MIN, 0xf,
+                            false, false, false, AGX_GATHER_NONE, false);
+      agx_instr *split = agx_split(b, 4, sampled);
+      for (unsigned c = 0; c < 4; ++c)
+         split->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index acc = agx_iadd(b, split->dest[0], split2->dest[0], 0);
+      for (unsigned i = 0; i < nr_live; ++i)
+         acc = agx_iadd(b, acc, live[i], 0);
+      agx_export(b, acc, 16);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_reserve_cube_scratch(b->shader));
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed) << "chip " << chip;
+      EXPECT_GE(b->shader->max_reg, 128u) << "chip " << chip;
+
+      bool saw_cube_array = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->dim == AGX_DIM_CUBE_ARRAY) {
+            ASSERT_EQ(I->src[0].type, AGX_INDEX_REGISTER);
+            EXPECT_LE(I->src[0].value + 8u, 128u) << "chip " << chip;
+            saw_cube_array = true;
+         }
+      }
+      ASSERT_TRUE(saw_cube_array);
+
+      agx_validate(b->shader, "agx3b cube array reg lod high pressure");
+      agx_lower_pseudo(b->shader);
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "chip " << chip << " pack failed: " << agx3_last_pack_refusal();
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+}

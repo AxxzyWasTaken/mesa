@@ -659,6 +659,8 @@ ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
    return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
            bound > rctx->tile_gpr_limit) ||
           (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
+          (agx3b && rctx->tex_low128 && BITSET_TEST(rctx->tex_low128, ssa) &&
+           bound > 128) ||
           (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
           (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
           BITSET_TEST(rctx->high_gpr, ssa);
@@ -678,6 +680,8 @@ ssa_bank_range(const struct ra_ctx *rctx, unsigned ssa, unsigned *floor,
       *limit = MIN2(*limit, rctx->tile_gpr_limit);
    if (BITSET_TEST(rctx->texture_gpr, ssa))
       *limit = MIN2(*limit, 128);
+   if (agx3b && rctx->tex_low128 && BITSET_TEST(rctx->tex_low128, ssa))
+      *limit = MIN2(*limit, 128);
    if (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa))
       *limit = MIN2(*limit, 64);
    if (agx3b && BITSET_TEST(rctx->log2_gpr, ssa))
@@ -685,8 +689,8 @@ ssa_bank_range(const struct ra_ctx *rctx, unsigned ssa, unsigned *floor,
 }
 
 /* Whether a value's bank limit narrows the current register file, mirroring
- * dest_limit(): the low-bank and log2 bounds are AGX3B encodings, and
- * the texture/COPY bound means nothing when the register file fits inside it. */
+ * dest_limit(): the low-bank, tex_low128, and log2 bounds are AGX3B encodings,
+ * and the texture/COPY bound means nothing when the register file fits inside it. */
 static bool
 ssa_has_binding_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
 {
@@ -697,6 +701,8 @@ ssa_has_binding_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
    return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
            bound > rctx->tile_gpr_limit) ||
           (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
+          (agx3b && rctx->tex_low128 && BITSET_TEST(rctx->tex_low128, ssa) &&
+           bound > 128) ||
           (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
           (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
           BITSET_TEST(rctx->high_gpr, ssa);
@@ -5665,11 +5671,12 @@ agx_ra(agx_context *ctx)
                   sizeof(BITSET_WORD))
          : NULL;
 
-   BITSET_WORD low_any = 0, tex_any = 0, g18g_sample_any = 0, log2_any = 0,
-               high_any = 0;
+   BITSET_WORD low_any = 0, tex_any = 0, tex_low128_any = 0,
+               g18g_sample_any = 0, log2_any = 0, high_any = 0;
    for (unsigned w = 0; w < alloc_words; ++w) {
       low_any |= low_gpr[w];
       tex_any |= texture_gpr[w];
+      tex_low128_any |= tex_low128[w];
       g18g_sample_any |= g18g_sample_coord_gpr[w];
       log2_any |= log2_gpr[w];
       high_any |= high_gpr[w];
@@ -5679,6 +5686,7 @@ agx_ra(agx_context *ctx)
    const bool any_bank_constrained = is_agx3
       ? ((is_agx3b && low_any && max_regs > tile_gpr_limit) ||
          (tex_any && max_regs > 128) ||
+         (is_agx3b && tex_low128_any && max_regs > 128) ||
          (g18g_sample_any && max_regs > 64) ||
          (is_agx3b && log2_any && max_regs > 192) || high_any != 0)
       : (low_any || tex_any || log2_any || high_any);
