@@ -4257,6 +4257,143 @@ test_as_build_pure_ssbo_weak_barrier(void)
    }
 }
 
+/* FS2CS CDM stream barriers on M5:
+ * - Pure WAR / execution-only barriers keep the weak ordering barrier (no
+ *   strong cache flush) while clearing app_dispatch_end.
+ * - Real RAW (COLOR_ATTACHMENT_WRITE -> SHADER_READ) barriers MUST emit a
+ *   strong visibility flush and clear fs2cs_dirty_att_bloom.
+ * - Disjoint attachment-only image barriers on a pure FS2CS stream skip the
+ *   strong flush while retaining fs2cs_dirty_att_bloom; overlapping attachment
+ *   barriers emit the strong flush. */
+static void
+test_fs2cs_stream_war_and_disjoint_att_barriers(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 17, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 2;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   struct hk_image img_a = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_IMAGE},
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+      },
+      .plane_count = 1,
+      .planes = {{.addr = 0x1000000}},
+   };
+   struct hk_image img_b = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_IMAGE},
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+      },
+      .plane_count = 1,
+      .planes = {{.addr = 0x2000000}},
+   };
+   const uint64_t bloom_a = hk_image_att_bloom_cmd(&f.cmd, &img_a.vk);
+   const uint64_t bloom_b = hk_image_att_bloom_cmd(&f.cmd, &img_b.vk);
+   assert(bloom_a && bloom_b && bloom_a != bloom_b);
+
+   /* 1. Pure WAR barrier (FRAGMENT_SHADER/SHADER_READ -> COLOR_ATTACHMENT_WRITE):
+    *    keeps weak barrier, clears app_dispatch_end, zero strong flushes. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.sync.kind = HK_SYNC_GFX;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.fs2cs_dirty_att_bloom = bloom_a;
+   const VkImageMemoryBarrier2 war_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .image = hk_image_to_handle(&img_b),
+   };
+   const VkDependencyInfo war_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &war_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &war_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.strong_flush_end == NULL);
+   assert(f.cs.weak_barrier_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.fs2cs_dirty_att_bloom == bloom_a);
+
+   /* 2. RAW barrier (COLOR_ATTACHMENT_WRITE -> SHADER_READ): MUST emit strong
+    *    visibility flush and clear fs2cs_dirty_att_bloom (must NOT be ignored
+    *    as a VDM-only stage). */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.sync.kind = HK_SYNC_GFX;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.fs2cs_dirty_att_bloom = bloom_a;
+   const VkImageMemoryBarrier2 raw_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = hk_image_to_handle(&img_a),
+   };
+   const VkDependencyInfo raw_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &raw_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &raw_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.fs2cs_dirty_att_bloom == 0);
+
+   /* 3. Disjoint attachment-only WAW barrier on img_b while only img_a is
+    *    dirty in the pure FS2CS stream skips the strong flush; matching img_a
+    *    emits the strong flush. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.sync.kind = HK_SYNC_GFX;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.fs2cs_dirty_att_bloom = bloom_a;
+   const VkImageMemoryBarrier2 disj_att_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .image = hk_image_to_handle(&img_b),
+   };
+   const VkDependencyInfo disj_att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &disj_att_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &disj_att_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.weak_barrier_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.fs2cs_dirty_att_bloom == bloom_a);
+
+   VkImageMemoryBarrier2 match_att_ib = disj_att_ib;
+   match_att_ib.image = hk_image_to_handle(&img_a);
+   const VkDependencyInfo match_att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &match_att_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &match_att_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.fs2cs_dirty_att_bloom == 0);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -4287,6 +4424,7 @@ main(void)
    test_agx3_coherent_global_store_xfer_barrier();
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
+   test_fs2cs_stream_war_and_disjoint_att_barriers();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

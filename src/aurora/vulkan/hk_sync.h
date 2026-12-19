@@ -1594,9 +1594,19 @@ bool hk_sync_load_hazard_frag(const struct hk_device *dev);
  * take over its waits and its place in the instance's footprints. */
 void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
                             const struct list_head *after);
-bool hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
-                                const struct hk_cs *from,
-                                const struct hk_cs *cs);
+bool hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
+                                   const struct hk_cs *from,
+                                   const struct hk_cs *cs,
+                                   bool *overlaps_cs_out);
+static inline bool
+hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
+                           const struct hk_cs *from, const struct hk_cs *cs)
+{
+   return hk_sync_can_reuse_fs2cs_cs_ex(cmd, from, cs, NULL);
+}
+bool hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
+                                             const VkDependencyInfo *info,
+                                             uint64_t dirty_bloom);
 void hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *from, struct hk_cs *cs,
                                     uint16_t stream_kinds);

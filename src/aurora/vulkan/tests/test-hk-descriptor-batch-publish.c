@@ -1365,12 +1365,11 @@ test_update_seq_after_publish(void)
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 2, w, 0, NULL);
    assert(flush_count == 2);
-   assert(fence_count == 2);
+   assert(fence_count == 1);
    for (unsigned i = 0; i < flush_count; ++i)
       assert(flushes[i].seq == 0);
-   assert(fences[0].flushes_seen == 1 && fences[0].seq[0] == 0);
-   assert(fences[1].flushes_seen == 2 && fences[1].seq[0] == 1 &&
-          fences[1].seq[1] == 0);
+   assert(fences[0].flushes_seen == 2 && fences[0].seq[0] == 0 &&
+          fences[0].seq[1] == 0);
    assert(sets[0]->update_seq == 1 && sets[1]->update_seq == 1);
 
    /* sets[2] is the copy source. */
@@ -2927,13 +2926,35 @@ test_cacheline_coalescing(void)
    assert(flushes[1].size == 16);
 
    /* 3. Reverse-order writes on same cache line (elem 2 [32, 48) then elem 0
-    *    [0, 16)) must flush separately and never underflow size. */
+    *    [0, 16)) coalesce cleanly into [0, 48) without underflowing size. */
    VkWriteDescriptorSet reverse[2] = { same_and_adj[1], same_and_adj[0] };
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 2, reverse, 0, NULL);
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(flushes[0].start == buf + layout->binding[0].offset);
+   assert(flushes[0].size == 48);
+
+   /* 4. Descending across adjacent cache line (elem 4 [64, 80) -> elem 2
+    *    [32, 48) -> elem 0 [0, 16)) coalesces into one [0, 80) flush. */
+   VkWriteDescriptorSet reverse_adj[3] = {
+      same_and_adj[2], same_and_adj[1], same_and_adj[0],
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 3, reverse_adj, 0, NULL);
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(flushes[0].start == buf + layout->binding[0].offset);
+   assert(flushes[0].size == 80);
+
+   /* 5. Descending disjoint gap (elem 5 [80, 96) then elem 0 [0, 16)):
+    *    cur_start (80) > ALIGN_POT(16, 64) (64) -> 2 separate flushes. */
+   VkWriteDescriptorSet reverse_gap[2] = { wide_gap[1], wide_gap[0] };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, reverse_gap, 0, NULL);
    assert(flush_count == 2);
    assert(fence_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset + 32);
+   assert(flushes[0].start == buf + layout->binding[0].offset + 80);
    assert(flushes[0].size == 16);
    assert(flushes[1].start == buf + layout->binding[0].offset);
    assert(flushes[1].size == 16);
@@ -3335,6 +3356,127 @@ test_copy_dynamic_storage_buffer_sizes(void)
    destroy_env(e);
 }
 
+/* Verify that multi-set vkUpdateDescriptorSets batches writes and copies
+ * behind a single post-flush fence (up to HK_DESC_UPDATE_SEQ_BATCH_CAP sets),
+ * deduplicates repeated sets, and overflows cleanly past 32 distinct sets. */
+static void
+test_multiset_single_fence_and_overflow(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G17P, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_ALL, NULL},
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, bindings, ARRAY_SIZE(bindings), NULL);
+   const uint32_t set_size = align64(layout->non_variable_descriptor_buffer_size,
+                                     HK_MIN_UBO_ALIGNMENT);
+
+   enum { N_SETS = 40 };
+   struct hk_descriptor_set *sets[N_SETS + 1];
+   uint8_t *bufs[N_SETS + 1];
+   for (unsigned i = 0; i <= N_SETS; ++i) {
+      sets[i] = calloc(1, sizeof(*sets[i]));
+      bufs[i] = calloc(1, set_size);
+      assert(sets[i] && bufs[i]);
+      init_set(sets[i], layout, bufs[i], set_size, true);
+   }
+
+   const VkDescriptorBufferInfo info = {
+      .buffer = hk_buffer_to_handle(&e->buffers[0]),
+      .offset = 0,
+      .range = 256,
+   };
+
+   /* 16 distinct writes + 16 distinct copies in one call -> 32 flushes, 1 fence. */
+   VkWriteDescriptorSet writes16[16];
+   VkCopyDescriptorSet copies16[16];
+   for (unsigned i = 0; i < 16; ++i) {
+      writes16[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(sets[i]),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &info,
+      };
+      copies16[i] = (VkCopyDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(sets[N_SETS]),
+         .srcBinding = 0,
+         .srcArrayElement = 0,
+         .dstSet = hk_descriptor_set_to_handle(sets[16 + i]),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+      };
+   }
+   seq_sets[0] = sets[0];
+   seq_sets[1] = sets[31];
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 16, writes16, 16, copies16);
+   assert(flush_count == 32);
+   assert(fence_count == 1);
+   assert(fences[0].flushes_seen == 32);
+   assert(fences[0].seq[0] == 0 && fences[0].seq[1] == 0);
+   for (unsigned i = 0; i < 32; ++i)
+      assert(sets[i]->update_seq == 1);
+
+   /* Interleaved write + copy touching sets[0], sets[1], sets[0] shares one
+    * post-flush fence and advances every touched set's update_seq after it. */
+   VkWriteDescriptorSet w_interleaved[2] = { writes16[0], writes16[1] };
+   VkCopyDescriptorSet c_interleaved = copies16[0];
+   c_interleaved.dstSet = hk_descriptor_set_to_handle(sets[0]);
+   c_interleaved.dstArrayElement = 1;
+   seq_sets[0] = sets[0];
+   seq_sets[1] = sets[1];
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, w_interleaved, 1, &c_interleaved);
+   assert(fence_count == 1);
+   assert(fences[0].seq[0] == 1 && fences[0].seq[1] == 1);
+   assert(sets[0]->update_seq > 1);
+   assert(sets[1]->update_seq == 2);
+
+   /* 40 distinct sets exceed the 32-entry seq batch -> 2 fences, all 40 bumped. */
+   VkWriteDescriptorSet writes40[N_SETS];
+   uint32_t prev_seq[N_SETS];
+   for (unsigned i = 0; i < N_SETS; ++i) {
+      prev_seq[i] = sets[i]->update_seq;
+      writes40[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(sets[i]),
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &info,
+      };
+   }
+   seq_sets[0] = sets[0];
+   seq_sets[1] = sets[39];
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, N_SETS, writes40, 0, NULL);
+   assert(flush_count == N_SETS);
+   assert(fence_count == 2);
+   assert(fences[0].seq[0] == prev_seq[0]);
+   assert(fences[1].flushes_seen == N_SETS);
+   assert(fences[1].seq[0] == prev_seq[0] + 1);
+   assert(fences[1].seq[1] == prev_seq[39]);
+   for (unsigned i = 0; i < N_SETS; ++i)
+      assert(sets[i]->update_seq == prev_seq[i] + 1);
+
+   seq_sets[0] = NULL;
+   seq_sets[1] = NULL;
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+   for (unsigned i = 0; i <= N_SETS; ++i) {
+      free(bufs[i]);
+      free(sets[i]);
+   }
+   destroy_env(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3423,6 +3565,7 @@ main(int argc, char **argv)
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17P);
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17S);
    test_copy_dynamic_storage_buffer_sizes();
+   test_multiset_single_fence_and_overflow();
    printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

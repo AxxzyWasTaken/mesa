@@ -1025,6 +1025,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_xfer_requires_global_store = false;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->fs2cs_dirty_att_bloom = 0;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs)
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1045,6 +1046,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->pending_xfer_requires_global_store = false;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      cs->fs2cs_dirty_att_bloom = 0;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs)
          cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -3686,6 +3688,17 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true, true);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
+   const bool can_overlap =
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+      !HK_PERF(dev, FULLCDMBARRIER) && !s->b.info.uses_ray_traversal &&
+      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B;
+   void *saved_cur = NULL;
+   if (can_overlap && cs->stats.cmds && cs->app_dispatch_end == cs->current &&
+       cs->current == cs->weak_barrier_end && cs->current != cs->alias_pin) {
+      saved_cur = cs->current;
+      cs->current = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
+      cs->weak_barrier_end = NULL;
+   }
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
       .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
@@ -3696,14 +3709,19 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .local_size = {wg_sz, wg_sz, 1u},
       .dimensions = 2,
    };
-   if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink))
+   if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink)) {
+      if (saved_cur) {
+         cs->current = saved_cur;
+         cs->weak_barrier_end = saved_cur;
+      }
       return false;
+   }
 
    if (record_out)
       *record_out = sink.data;
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
-   cs->app_dispatch_end = NULL;
+   cs->app_dispatch_end = can_overlap ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B, wg_sz * wg_sz);

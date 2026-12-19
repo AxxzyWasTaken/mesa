@@ -19,11 +19,33 @@
 void
 agx_opt_compact_constants(agx_context *ctx)
 {
+   if (ctx->alloc == 0)
+      return;
+
    /* TODO: Handle ints too */
-   BITSET_WORD *src_float = calloc(ctx->alloc, sizeof(BITSET_WORD));
-   BITSET_WORD *src_other = calloc(ctx->alloc, sizeof(BITSET_WORD));
-   BITSET_WORD *src_wide = calloc(ctx->alloc, sizeof(BITSET_WORD));
-   BITSET_WORD *replaced = calloc(ctx->alloc, sizeof(BITSET_WORD));
+   enum { STACK_BITS = 4096 };
+   BITSET_DECLARE(stack_float, STACK_BITS);
+   BITSET_DECLARE(stack_other, STACK_BITS);
+   BITSET_DECLARE(stack_wide, STACK_BITS);
+   BITSET_DECLARE(stack_replaced, STACK_BITS);
+   const bool on_stack = ctx->alloc <= STACK_BITS;
+   BITSET_WORD *src_float, *src_other, *src_wide, *replaced;
+   if (on_stack) {
+      const size_t bytes = BITSET_BYTES(ctx->alloc);
+      memset(stack_float, 0, bytes);
+      memset(stack_other, 0, bytes);
+      memset(stack_wide, 0, bytes);
+      memset(stack_replaced, 0, bytes);
+      src_float = stack_float;
+      src_other = stack_other;
+      src_wide = stack_wide;
+      replaced = stack_replaced;
+   } else {
+      src_float = BITSET_CALLOC(ctx->alloc);
+      src_other = BITSET_CALLOC(ctx->alloc);
+      src_wide = BITSET_CALLOC(ctx->alloc);
+      replaced = BITSET_CALLOC(ctx->alloc);
+   }
 
    /* An AGX3 f32 add takes at most one half register, so a constant added to
     * a half in an f32 add must stay 32-bit. */
@@ -77,8 +99,10 @@ agx_opt_compact_constants(agx_context *ctx)
       }
    }
 
-   free(replaced);
-   free(src_wide);
-   free(src_float);
-   free(src_other);
+   if (!on_stack) {
+      free(replaced);
+      free(src_wide);
+      free(src_float);
+      free(src_other);
+   }
 }

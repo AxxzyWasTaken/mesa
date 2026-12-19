@@ -960,6 +960,15 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
    simple_mtx_unlock(&st->lock);
 }
 
+/* Maximum average compressed render tile load/store sweeps per decompress
+ * below which adaptive demotion triggers. A multi-pass render target (e.g.
+ * >= 2 LOAD+STORE passes = 4 sweeps per decompress, such as HDR scene color
+ * targets with 5 full-res LS:LS passes and 1 post-process decompress) saves
+ * far more memory bandwidth staying compressed than the single decompress
+ * costs; single-pass UAV-hot ping-pong targets (1-2 sweeps/decompress) still
+ * demote at demote_threshold. */
+#define HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP 4u
+
 static void
 note_decompress_count(struct hk_g17p_storage_dev_state *st,
                       struct hk_image *image)
@@ -969,7 +978,10 @@ note_decompress_count(struct hk_g17p_storage_dev_state *st,
 
    const uint32_t count = __atomic_add_fetch(
       &image->g17p_storage_decompress_count, 1u, __ATOMIC_RELAXED);
+   const uint64_t sweeps = __atomic_load_n(
+      &image->g17p_storage_render_sweeps, __ATOMIC_RELAXED);
    if (count >= st->demote_threshold &&
+       sweeps < (uint64_t)count * HK_G17P_STORAGE_DEMOTE_MAX_SWEEPS_PER_DECOMP &&
        !__atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_RELAXED)) {
       if (__atomic_exchange_n(&image->g17p_storage_demoted, 1u,
                               __ATOMIC_RELEASE) == 0u) {
@@ -1451,6 +1463,16 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
          struct hk_image *img =
             container_of(att->iview->vk.image, struct hk_image, vk);
          if (img->g17p_storage_decomp) {
+            if (!mid_pass_split &&
+                __atomic_load_n(&img->g17p_storage_view_created,
+                                __ATOMIC_RELAXED) != 0 &&
+                !__atomic_load_n(&img->g17p_storage_demoted,
+                                 __ATOMIC_RELAXED)) {
+               const uint64_t sweep_weight =
+                  att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ? 2u : 1u;
+               __atomic_add_fetch(&img->g17p_storage_render_sweeps,
+                                  sweep_weight, __ATOMIC_RELAXED);
+            }
             const uint32_t layers =
                MIN2(pass_layers, att->iview->vk.layer_count);
             hk_g17p_storage_cmd_mark_dirty(cmd, img,
@@ -1467,6 +1489,13 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
          struct hk_image *res_img =
             container_of(att->resolve_iview->vk.image, struct hk_image, vk);
          if (res_img->g17p_storage_decomp) {
+            if (__atomic_load_n(&res_img->g17p_storage_view_created,
+                                __ATOMIC_RELAXED) != 0 &&
+                !__atomic_load_n(&res_img->g17p_storage_demoted,
+                                 __ATOMIC_RELAXED)) {
+               __atomic_add_fetch(&res_img->g17p_storage_render_sweeps, 1u,
+                                  __ATOMIC_RELAXED);
+            }
             const uint32_t layers =
                MIN2(pass_layers, att->resolve_iview->vk.layer_count);
             hk_g17p_storage_cmd_mark_dirty(
@@ -1664,9 +1693,20 @@ hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
       return HK_G17P_STORAGE_BAR_DECOMPRESS;
 
    /* Explicit transition into GENERAL from a non-GENERAL layout (e.g.
-    * COLOR_ATTACHMENT_OPTIMAL -> GENERAL) unless explicitly sampled-only. */
+    * COLOR_ATTACHMENT_OPTIMAL -> GENERAL) unless dstAccessMask names only
+    * non-storage accesses that work natively on compressed Gen9 surfaces.
+    * Empty dstAccessMask (layout-only / QFOT) and legacy SHADER_READ_BIT
+    * (which encompasses storage reads) remain conservative and decompress. */
+   const VkAccessFlags2 non_storage_access =
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT;
    if (bar->oldLayout != VK_IMAGE_LAYOUT_GENERAL &&
-       bar->dstAccessMask != VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)
+       (bar->dstAccessMask == 0 ||
+        (bar->dstAccessMask & ~non_storage_access) != 0))
       return HK_G17P_STORAGE_BAR_DECOMPRESS;
 
    /* Under VK_KHR_unified_image_layouts (GENERAL -> GENERAL) with only
