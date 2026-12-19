@@ -2342,6 +2342,31 @@ barrier_is_color_att_only(const VkMemoryBarrier2 *b)
    return true;
 }
 
+static bool
+image_barrier_is_att_only(const VkImageMemoryBarrier2 *b)
+{
+   if (!b->srcStageMask || !b->dstStageMask)
+      return false;
+   if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+       b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+       b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+      return false;
+   const VkPipelineStageFlags2 att_stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   if ((b->srcStageMask & ~att_stages) || (b->dstStageMask & ~att_stages))
+      return false;
+   const VkAccessFlags2 att_access =
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   if ((b->srcAccessMask & ~att_access) || (b->dstAccessMask & ~att_access))
+      return false;
+   return true;
+}
+
 static void
 sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info,
@@ -2353,6 +2378,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
                                  uint64_t *cdm_gfx_img_bloom_out,
                                  bool *gfx_may_sync_img_out,
                                  bool *color_att_only_mem_out,
+                                 uint64_t *att_only_vdm_bloom_out,
                                  uint64_t *att_transition_bloom_out)
 {
    memset(src_for_dst, 0, HK_SYNC_NUM_KINDS * sizeof(src_for_dst[0]));
@@ -2360,8 +2386,12 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
    memset(xfer_bloom_for_dst, 0, HK_SYNC_NUM_KINDS * sizeof(uint64_t));
    if (color_att_only_mem_out)
       *color_att_only_mem_out = false;
+   if (att_only_vdm_bloom_out)
+      *att_only_vdm_bloom_out = 0;
    if (att_transition_bloom_out)
       *att_transition_bloom_out = 0;
+   bool att_only_bloom_ok = true;
+   uint64_t att_only_vdm_bloom = 0;
    bool vdm_bloom_ok[HK_SYNC_NUM_KINDS];
    bool xfer_bloom_ok[HK_SYNC_NUM_KINDS];
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -2387,6 +2417,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
          continue;
       if (color_att_only_mem_out && barrier_is_color_att_only(b)) {
          *color_att_only_mem_out = true;
+         att_only_bloom_ok = false;
          continue;
       }
       if ((d & (HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
@@ -2461,6 +2492,21 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
       VK_FROM_HANDLE(vk_image, img, b->image);
       const uint64_t b_bloom =
          img ? hk_image_att_bloom_cmd(cmd, img) : UINT64_MAX;
+      if (color_att_only_mem_out && b_bloom != UINT64_MAX &&
+          image_barrier_is_att_only(b)) {
+         *color_att_only_mem_out = true;
+         if (b->oldLayout != b->newLayout) {
+            /* A layout transition may order WAR against an earlier render that
+             * sampled this image without writing it as an attachment: include
+             * all prior graphics renders in att_barrier_vdm so
+             * hk_sync_pass_footprints_done() checks read_img_bloom against
+             * att_transition_bloom. */
+            att_only_bloom_ok = false;
+         } else if (att_only_bloom_ok) {
+            att_only_vdm_bloom |= b_bloom;
+         }
+         continue;
+      }
       const bool xfer_only =
          b->srcStageMask &&
          !(b->srcStageMask & ~(HK_SYNC_XFER_STAGES | attachment_stages)) &&
@@ -2499,6 +2545,8 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
    *cdm_gfx_img_bloom_out = gfx_img_bloom ? gfx_img_bloom : UINT64_MAX;
    if (gfx_may_sync_img_out)
       *gfx_may_sync_img_out = gfx_may_sync_img;
+   if (att_only_vdm_bloom_out)
+      *att_only_vdm_bloom_out = att_only_bloom_ok ? att_only_vdm_bloom : 0;
 }
 
 static bool
@@ -2546,12 +2594,14 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
    const bool narrow_att =
       !in_pass && image_class && hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
    bool color_att_only_mem = false;
+   uint64_t att_only_vdm_bloom = 0;
    uint64_t att_transition_bloom = 0;
    sync_collect_dependency_barriers(cmd, info, image_class, src_for_dst,
                                     vdm_bloom_for_dst, xfer_bloom_for_dst,
                                     &cdm_img_bloom, &cdm_gfx_img_bloom,
                                     &gfx_may_sync_img,
                                     narrow_att ? &color_att_only_mem : NULL,
+                                    narrow_att ? &att_only_vdm_bloom : NULL,
                                     narrow_att ? &att_transition_bloom : NULL);
    if (narrow_att) {
       const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
@@ -2589,7 +2639,8 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
    if (color_att_only_mem && !cmd->sync.as_build) {
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
       barrier_source_dependencies_from_req(
-         cmd, HK_SYNC_GFX, 0, 0, req_snap, NULL, att_vdm_snap, dep);
+         cmd, HK_SYNC_GFX, att_only_vdm_bloom, 0, req_snap, NULL,
+         att_vdm_snap, dep);
 
       struct hk_cs *vdm_cut = dep[HK_SYNC_VDM].cut;
       struct hk_cs *must_vdm = NULL;
@@ -2686,7 +2737,7 @@ hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
    sync_collect_dependency_barriers(cmd, info, image_class, src_for_dst,
                                     vdm_bloom_for_dst, xfer_bloom_for_dst,
                                     &cdm_img_bloom, &cdm_gfx_img_bloom, NULL,
-                                    NULL, NULL);
+                                    NULL, NULL, NULL);
 
    struct hk_sync_dep pass_req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    const bool has_pass_req = st->pass_req_mask != 0;

@@ -964,11 +964,11 @@ struct hk_sync_state {
     * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
     * memory barrier. */
    struct hk_cs *pass_att_wait;
-   /* Latest intra-CB VDM render covered only by pure
-    * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barriers,
-    * resolved against exact attachment overlap on later renders and folded
-    * into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment barriers, timestamps,
-    * events, and command buffer end. */
+   /* Latest intra-CB VDM render covered only by attachment-only memory or
+    * image barriers (COLOR_ATTACHMENT_OUTPUT / EARLY_FRAGMENT_TESTS /
+    * LATE_FRAGMENT_TESTS), resolved against exact attachment overlap on later
+    * renders and folded into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment
+    * barriers, timestamps, events, and command buffer end. */
    struct hk_cs *att_barrier_vdm;
    /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
     * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,

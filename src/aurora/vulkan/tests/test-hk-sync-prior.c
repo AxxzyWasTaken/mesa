@@ -6034,6 +6034,264 @@ test_color_att_only_barrier_narrowing(void)
         r1->sync.resolved.index == 1 &&
         r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
    }
+
+   /* 21. Attachment-only VkImageMemoryBarrier2 (including depth/stencil
+    * EARLY|LATE_FRAGMENT_TESTS | COLOR_ATTACHMENT_OUTPUT -> same, access
+    * COLOR_ATTACHMENT_WRITE | DEPTH_STENCIL_ATTACHMENT_WRITE) defers into
+    * att_barrier_vdm for exact per-subresource checking:
+    * - (a) 6 cubemap faces with disjoint color + depth layers: zero inter-face
+    *   VDM barriers, while a closing compute barrier waits on all 6 faces.
+    * - (b) 2 cubemap faces sharing a single 2D depth layer: MUST keep VDM
+    *   barrier (strictly preserving dependent render ordering).
+    * - (c) 2 renders targeting the same cubemap layer: MUST keep VDM barrier.
+    * - (d) Aliasing image (has_va_alias != 0) or non-attachment access: NOT
+    *   narrowed, keeps blanket VDM barrier. */
+   {
+      struct hk_image cube_rt0 = {
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_IMAGE},
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x40000000ull}},
+      };
+      struct hk_image cube_rt1 = {
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_IMAGE},
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x41000000ull}},
+      };
+      struct hk_image cube_ds = {
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_IMAGE},
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = 0x42000000ull}},
+      };
+      const VkImageMemoryBarrier2 face_ibs[3] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&cube_rt0),
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&cube_rt1),
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&cube_ds),
+         },
+      };
+      const VkDependencyInfo face_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 3,
+         .pImageMemoryBarriers = face_ibs,
+      };
+      const VkRect2D area_512 = {{0, 0}, {512, 512}};
+      const uint64_t face_stride = 0x100000ull;
+
+      /* (a) 6 disjoint cubemap faces (rt0 + rt1 + ds). */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      struct hk_cs *faces[6];
+      for (unsigned f = 0; f < 6; ++f) {
+         hk_sync_begin_rendering(cmd, false);
+         hk_sync_pass_footprint_va_spans(
+            cmd, &cube_rt0.vk, 0, f, f + 1, 512, 512, area_512, false, false,
+            true, true, false, 0x40000000ull, 0x40600000ull,
+            0x40000000ull + f * face_stride,
+            0x40000000ull + (f + 1) * face_stride, 0, 0);
+         hk_sync_pass_footprint_va_spans(
+            cmd, &cube_rt1.vk, 0, f, f + 1, 512, 512, area_512, false, false,
+            true, true, false, 0x41000000ull, 0x41600000ull,
+            0x41000000ull + f * face_stride,
+            0x41000000ull + (f + 1) * face_stride, 0, 0);
+         hk_sync_pass_footprint_va_spans(
+            cmd, &cube_ds.vk, 0, f, f + 1, 512, 512, area_512, false, false,
+            true, true, false, 0x42000000ull, 0x42600000ull,
+            0x42000000ull + f * face_stride,
+            0x42000000ull + (f + 1) * face_stride, 0, 0);
+         hk_sync_pass_footprints_done(cmd);
+         cmd->state.gfx.render.att_bloom =
+            hk_sync_image_bloom(0x40000000ull) |
+            hk_sync_image_bloom(0x41000000ull) |
+            hk_sync_image_bloom(0x42000000ull);
+         faces[f] = add(cmd, false);
+         hk_sync_end_rendering(cmd, false);
+         if (f < 5)
+            hk_sync_pipeline_barrier_info(cmd, &face_dep, true);
+      }
+      const VkImageMemoryBarrier2 post_cs_ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .image = hk_image_to_handle(&cube_rt0),
+      };
+      const VkDependencyInfo post_cs_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &post_cs_ib,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &post_cs_dep, true);
+      struct hk_cs *c_light = add(cmd, true);
+
+      T("6-face cubemap att-only image barriers resolve", submit(q, cmd));
+      bool faces_independent = true;
+      for (unsigned f = 0; f < 6; ++f) {
+         faces_independent &=
+            faces[f]->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE;
+      }
+      T("6 disjoint cubemap faces have zero inter-face VDM barriers",
+        faces_independent);
+      T("closing compute waits for all 6 cubemap faces",
+        c_light->sync.resolved.barrier[HK_SYNC_VDM] ==
+           faces[5]->sync.resolved.index);
+
+      /* (b) Shared 2D depth buffer across two cubemap color faces: MUST wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt0.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x40000000ull, 0x40600000ull, 0x40000000ull,
+         0x40100000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x42000000ull, 0x42100000ull, 0x42000000ull,
+         0x42100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom =
+         hk_sync_image_bloom(0x40000000ull) | hk_sync_image_bloom(0x42000000ull);
+      struct hk_cs *f0 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &face_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt0.vk, 0, 1, 2, 512, 512, area_512, false, false, true,
+         true, false, 0x40000000ull, 0x40600000ull, 0x40100000ull,
+         0x40200000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x42000000ull, 0x42100000ull, 0x42000000ull,
+         0x42100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *f1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("shared-depth cubemap faces resolve", submit(q, cmd));
+      T("shared 2D depth layer MUST keep VDM barrier on face 0",
+        f0->sync.resolved.index == 1 &&
+        f1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* (c) Overlapping same cubemap layer: MUST wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt0.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x40000000ull, 0x40600000ull, 0x40000000ull,
+         0x40100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = hk_sync_image_bloom(0x40000000ull);
+      f0 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &face_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt0.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x40000000ull, 0x40600000ull, 0x40000000ull,
+         0x40100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      f1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("same cubemap layer resolves", submit(q, cmd));
+      T("same cubemap layer MUST keep VDM barrier on face 0",
+        f0->sync.resolved.index == 1 &&
+        f1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* (d) Aliasing image (has_va_alias != 0) falls back to blanket wait. */
+      struct hk_image alias_img = {
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_IMAGE},
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+         },
+         .plane_count = 1,
+         .has_va_alias = 1,
+         .planes = {{.addr = 0x43000000ull}},
+      };
+      VkImageMemoryBarrier2 alias_ib = face_ibs[0];
+      alias_ib.image = hk_image_to_handle(&alias_img);
+      const VkDependencyInfo alias_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &alias_ib,
+      };
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt0.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x40000000ull, 0x40600000ull, 0x40000000ull,
+         0x40100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      f0 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &alias_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt1.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x41000000ull, 0x41600000ull, 0x41000000ull,
+         0x41100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      f1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("aliasing att-only image barrier resolves", submit(q, cmd));
+      T("aliasing att-only image barrier keeps blanket VDM wait",
+        f0->sync.resolved.index == 1 &&
+        f1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
 }
 
 static struct hk_cmd_buffer *
