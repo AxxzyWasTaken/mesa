@@ -21502,7 +21502,7 @@ after_pre_ilp:
       agx_validate(ctx, "agx_hoist_loads");
    }
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble) {
+       agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble) {
       if (agx_order_sample_consumers(ctx))
          agx_validate(ctx, "agx_order_sample_consumers");
    }
@@ -29880,6 +29880,27 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             }
          }
       }
+   }
+
+   bool aligned_cmp = false;
+   NIR_PASS(aligned_cmp, nir, agx_nir_opt_aligned_cmp);
+   if (aligned_cmp) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+      NIR_PASS(_, nir, nir_opt_dce);
+      if (!agx_isa_is_agx3(key->dev.encoding) || key->dev.emit_agx3d) {
+         for (unsigned bg_iter = 0; bg_iter < 6; ++bg_iter) {
+            bool bg = false;
+            NIR_PASS(bg, nir, agx_nir_opt_bcsel_guard);
+            if (!bg)
+               break;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
+      nir_divergence_analysis(nir);
    }
 
    /* This is a register-pressure heuristic for AGX3B/C selects. The AGX3D

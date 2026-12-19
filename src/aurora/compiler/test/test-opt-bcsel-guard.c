@@ -462,6 +462,103 @@ test_divergent_handle_keeps_non_uniform(void)
    ralloc_free(b.shader);
 }
 
+static nir_def *
+build_6elem_lut(nir_builder *b, nir_def *idx)
+{
+   nir_def *c2 = nir_ilt_imm(b, idx, 2);
+   nir_def *s0 = nir_bcsel(b, c2, nir_imm_float(b, 0.25f),
+                           nir_imm_float(b, -0.25f));
+   nir_def *c4 = nir_ilt_imm(b, idx, 4);
+   nir_def *s1 = nir_bcsel(b, c4, nir_imm_float(b, -0.25f),
+                           nir_imm_float(b, -0.125f));
+   nir_def *c6 = nir_ilt_imm(b, idx, 6);
+   nir_def *s2 = nir_bcsel(b, c6, nir_imm_float(b, -0.375f),
+                           nir_imm_float(b, 0.375f));
+   nir_def *c5 = nir_ilt_imm(b, idx, 5);
+   nir_def *s3 = nir_bcsel(b, c5, s1, s2);
+   nir_def *c3 = nir_ilt_imm(b, idx, 3);
+   return nir_bcsel(b, c3, s0, s3);
+}
+
+static void
+test_aligned_cmp_even_odd_lut_tree(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "aligned_cmp_lut");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+
+   /* Matches lowered vec2[] LUT indexing: even = (0 * 1) + (idx << 1),
+    * odd = even + 1. */
+   nir_def *even =
+      nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1), idx,
+                      nir_imm_int(&b, 1));
+   nir_def *odd = nir_iadd_imm(&b, even, 1);
+
+   nir_def *vx = build_6elem_lut(&b, even);
+   nir_def *vy = build_6elem_lut(&b, odd);
+   nir_store_agx(&b, nir_vec2(&b, vx, vy), base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32G32_FLOAT);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 10);
+   CHECK(count_alu_op(b.shader, nir_op_ilt) == 10);
+
+   CHECK(agx_nir_opt_aligned_cmp(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "aligned_cmp_lut");
+
+   /* Even tree: c3==c4 and c5==c6 collapse s1 & s2 -> 3 bcsels, 3 ilts.
+    * Odd tree: c2==c3 and c4==c5 collapse s0 & s1 -> 3 bcsels, 3 ilts. */
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 6);
+   CHECK(count_alu_op(b.shader, nir_op_ilt) == 6);
+   CHECK(!agx_nir_opt_aligned_cmp(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_aligned_cmp_stride4_and_overflow_guards(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "aligned_cmp_stride4");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *idx = nir_load_subgroup_invocation(&b);
+   nir_def *m4 = nir_ishl_imm(&b, idx, 2);
+
+   /* m4 < 1, m4 < 2, m4 < 3 all canonicalize to m4 < 4. */
+   nir_def *a = nir_ilt_imm(&b, m4, 1);
+   nir_def *c = nir_ilt_imm(&b, m4, 3);
+   /* Impossible equality: (m4 & 3) == 0 != 2 -> false. */
+   nir_def *eq = nir_ieq_imm(&b, m4, 2);
+   /* LHS const: 3 < m4 -> 0 < m4. */
+   nir_def *lhs = nir_ilt(&b, nir_imm_int(&b, 3), m4);
+   /* Overflow guard: m4 < INT32_MAX must not wrap to INT32_MIN. */
+   nir_def *ovf = nir_ilt_imm(&b, m4, INT32_MAX);
+
+   nir_def *res = nir_iand(&b, nir_ior(&b, a, c),
+                           nir_iand(&b, nir_inot(&b, eq),
+                                    nir_iand(&b, lhs, ovf)));
+   nir_store_agx(&b, nir_b2i32(&b, res), base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(agx_nir_opt_aligned_cmp(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_constant_folding(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "aligned_cmp_stride4");
+
+   /* eq folded away; a and c CSEd into one ilt(m4, 4); lhs became ilt(0, m4);
+    * ovf stayed ilt(m4, INT32_MAX). */
+   CHECK(count_alu_op(b.shader, nir_op_ieq) == 0);
+   CHECK(count_alu_op(b.shader, nir_op_ilt) == 3);
+   CHECK(nir_src_as_int(nir_def_as_alu(lhs)->src[0].src) == 0);
+   CHECK(nir_src_as_int(nir_def_as_alu(ovf)->src[1].src) == INT32_MAX);
+   CHECK(!agx_nir_opt_aligned_cmp(b.shader));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -485,6 +582,8 @@ main(void)
    test_identical_arms_bcsel_guard();
    test_trivial_bcsel_clears_non_uniform();
    test_divergent_handle_keeps_non_uniform();
+   test_aligned_cmp_even_odd_lut_tree();
+   test_aligned_cmp_stride4_and_overflow_guards();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
       return EXIT_FAILURE;

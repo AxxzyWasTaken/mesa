@@ -564,3 +564,297 @@ agx_nir_opt_trivial_bcsel_and_non_uniform(nir_shader *nir)
 
    return progress;
 }
+
+/*
+ * Infer a contiguous power-of-two low-bit mask `mask = (1u << k) - 1` (k >= 1)
+ * and residue `rem = val & mask` proved constant for scalar 32-bit `def`.
+ */
+static bool
+agx_def_known_mod(const nir_def *def, unsigned depth, uint32_t *mask_out,
+                  uint32_t *rem_out)
+{
+   if (!def || def->bit_size != 32 || def->num_components != 1 || depth > 4)
+      return false;
+
+   const nir_instr *instr = nir_def_instr((nir_def *)def);
+   if (instr->type == nir_instr_type_load_const) {
+      const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      *mask_out = 0xffffu;
+      *rem_out = lc->value[0].u32 & 0xffffu;
+      return true;
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      if (alu->src[0].swizzle[0] != 0)
+         return false;
+      return agx_def_known_mod(alu->src[0].src.ssa, depth + 1, mask_out,
+                               rem_out);
+   case nir_op_ishl:
+      if (nir_src_is_const(alu->src[1].src)) {
+         uint32_t sh =
+            nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) & 31u;
+         if (sh >= 1) {
+            *mask_out = (1u << MIN2(sh, 16u)) - 1u;
+            *rem_out = 0;
+            return true;
+         }
+      }
+      return false;
+   case nir_op_imadshl_agx:
+   case nir_op_imsubshl_agx: {
+      /* (src0 * src1) +/- (src2 << src3) */
+      if (!nir_src_is_const(alu->src[3].src))
+         return false;
+      uint32_t sh =
+         nir_src_comp_as_uint(alu->src[3].src, alu->src[3].swizzle[0]) & 31u;
+      if (sh < 1)
+         return false;
+      uint32_t m_shl = (1u << MIN2(sh, 16u)) - 1u;
+
+      uint32_t m01 = 0, r01 = 0;
+      bool c0 = nir_src_is_const(alu->src[0].src);
+      bool c1 = nir_src_is_const(alu->src[1].src);
+      uint32_t v0 = c0 ? nir_src_comp_as_uint(alu->src[0].src,
+                                              alu->src[0].swizzle[0])
+                       : 0;
+      uint32_t v1 = c1 ? nir_src_comp_as_uint(alu->src[1].src,
+                                              alu->src[1].swizzle[0])
+                       : 0;
+      if ((c0 && v0 == 0) || (c1 && v1 == 0)) {
+         m01 = 0xffffu;
+         r01 = 0;
+      } else if (c0 && c1) {
+         m01 = 0xffffu;
+         r01 = (v0 * v1) & 0xffffu;
+      } else if (c0 && v0 != 0) {
+         unsigned tz = __builtin_ctz(v0);
+         if (tz == 0)
+            return false;
+         m01 = (1u << MIN2(tz, 16u)) - 1u;
+         r01 = 0;
+      } else if (c1 && v1 != 0) {
+         unsigned tz = __builtin_ctz(v1);
+         if (tz == 0)
+            return false;
+         m01 = (1u << MIN2(tz, 16u)) - 1u;
+         r01 = 0;
+      } else {
+         return false;
+      }
+
+      uint32_t m = m01 & m_shl;
+      if (!m)
+         return false;
+      *mask_out = m;
+      *rem_out = r01 & m;
+      return true;
+   }
+   case nir_op_iand: {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (!nir_src_is_const(alu->src[s].src))
+            continue;
+         uint32_t k = nir_src_comp_as_uint(alu->src[s].src, alu->src[s].swizzle[0]);
+         if (k == 0) {
+            *mask_out = 0xffffu;
+            *rem_out = 0;
+            return true;
+         }
+         unsigned tz = __builtin_ctz(k);
+         if (tz >= 1) {
+            *mask_out = (1u << MIN2(tz, 16u)) - 1u;
+            *rem_out = 0;
+            return true;
+         }
+      }
+      return false;
+   }
+   case nir_op_ior: {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (!nir_src_is_const(alu->src[s].src))
+            continue;
+         uint32_t k = nir_src_comp_as_uint(alu->src[s].src, alu->src[s].swizzle[0]);
+         uint32_t m, r;
+         if (alu->src[1 - s].swizzle[0] == 0 &&
+             agx_def_known_mod(alu->src[1 - s].src.ssa, depth + 1, &m, &r)) {
+            *mask_out = m;
+            *rem_out = (r | k) & m;
+            return true;
+         }
+      }
+      return false;
+   }
+   case nir_op_imul: {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (!nir_src_is_const(alu->src[s].src))
+            continue;
+         uint32_t k = nir_src_comp_as_uint(alu->src[s].src, alu->src[s].swizzle[0]);
+         if (k == 0) {
+            *mask_out = 0xffffu;
+            *rem_out = 0;
+            return true;
+         }
+         unsigned tz = __builtin_ctz(k);
+         if (tz >= 1) {
+            *mask_out = (1u << MIN2(tz, 16u)) - 1u;
+            *rem_out = 0;
+            return true;
+         }
+      }
+      return false;
+   }
+   case nir_op_iadd:
+   case nir_op_isub: {
+      uint32_t m0, r0, m1, r1;
+      bool ok0 = alu->src[0].swizzle[0] == 0 &&
+                 agx_def_known_mod(alu->src[0].src.ssa, depth + 1, &m0, &r0);
+      bool ok1 = alu->src[1].swizzle[0] == 0 &&
+                 agx_def_known_mod(alu->src[1].src.ssa, depth + 1, &m1, &r1);
+      if (!ok0 || !ok1)
+         return false;
+      uint32_t m = m0 & m1;
+      if (!m)
+         return false;
+      *mask_out = m;
+      *rem_out = (alu->op == nir_op_iadd ? (r0 + r1) : (r0 - r1)) & m;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/*
+ * Canonicalize integer comparisons against misaligned constants when the other
+ * operand has a proved power-of-two residue `(x & mask) == rem`.
+ *
+ * When a strided constant LUT (e.g. vec2[] indexed by 2*i and 2*i+1) is lowered
+ * to a binary-search tree of `ilt(idx, C)` + `bcsel`, half (or 3/4 for vec4[])
+ * of the comparison thresholds do not match the index's parity/alignment.
+ * Rounding `C` to the next/previous aligned value makes redundant thresholds
+ * CSE onto their neighbors so `agx_nir_opt_bcsel_guard` folds the dead leaves.
+ */
+bool
+agx_nir_opt_aligned_cmp(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.num_components != 1 || alu->def.bit_size != 1)
+               continue;
+
+            bool is_signed = false;
+            bool is_eq = false;
+            switch (alu->op) {
+            case nir_op_ilt:
+            case nir_op_ige:
+               is_signed = true;
+               break;
+            case nir_op_ult:
+            case nir_op_uge:
+               is_signed = false;
+               break;
+            case nir_op_ieq:
+            case nir_op_ine:
+               is_eq = true;
+               break;
+            default:
+               continue;
+            }
+
+            if (alu->src[0].src.ssa->bit_size != 32 ||
+                alu->src[1].src.ssa->bit_size != 32)
+               continue;
+
+            bool c0 = nir_src_is_const(alu->src[0].src);
+            bool c1 = nir_src_is_const(alu->src[1].src);
+            if (c0 == c1)
+               continue;
+
+            unsigned c_idx = c1 ? 1 : 0;
+            unsigned x_idx = 1 - c_idx;
+            if (alu->src[x_idx].swizzle[0] != 0)
+               continue;
+
+            uint32_t mask = 0, rem = 0;
+            if (!agx_def_known_mod(alu->src[x_idx].src.ssa, 0, &mask, &rem))
+               continue;
+
+            uint32_t c_u32 =
+               nir_src_comp_as_uint(alu->src[c_idx].src,
+                                    alu->src[c_idx].swizzle[0]);
+            if ((c_u32 & mask) == rem)
+               continue;
+
+            if (is_eq) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def *k = nir_imm_bool(&b, alu->op == nir_op_ine);
+               nir_def_rewrite_uses(&alu->def, k);
+               nir_instr_remove(instr);
+               impl_progress = true;
+               continue;
+            }
+
+            uint32_t new_c = 0;
+            bool ok = false;
+            if (c_idx == 1) {
+               /* x < C  or  x >= C: round C up to smallest v >= C with (v & mask) == rem */
+               uint32_t delta = (rem - c_u32) & mask;
+               if (is_signed) {
+                  int64_t next = (int64_t)(int32_t)c_u32 + (int64_t)delta;
+                  if (next <= INT32_MAX) {
+                     new_c = (uint32_t)(int32_t)next;
+                     ok = true;
+                  }
+               } else {
+                  uint64_t next = (uint64_t)c_u32 + (uint64_t)delta;
+                  if (next <= UINT32_MAX) {
+                     new_c = (uint32_t)next;
+                     ok = true;
+                  }
+               }
+            } else {
+               /* C < x  or  C >= x: round C down to largest v <= C with (v & mask) == rem */
+               uint32_t delta = (c_u32 - rem) & mask;
+               if (is_signed) {
+                  int64_t prev = (int64_t)(int32_t)c_u32 - (int64_t)delta;
+                  if (prev >= INT32_MIN) {
+                     new_c = (uint32_t)(int32_t)prev;
+                     ok = true;
+                  }
+               } else {
+                  if (c_u32 >= delta) {
+                     new_c = c_u32 - delta;
+                     ok = true;
+                  }
+               }
+            }
+
+            if (!ok)
+               continue;
+
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def *k = nir_imm_int(&b, (int32_t)new_c);
+            nir_src_rewrite(&alu->src[c_idx].src, k);
+            alu->src[c_idx].swizzle[0] = 0;
+            impl_progress = true;
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
