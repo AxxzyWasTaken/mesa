@@ -50,6 +50,10 @@ struct hk_tess_batch {
    /* The pre-graphics stream is being fetched for a batched draw, which must
     * not flush the batch. */
    bool recording;
+
+   /* Any batched VS/TCS shader writes storage images or uses ray traversal,
+    * requiring strong inter-stage CDM cache flushes. */
+   bool writes_images;
 };
 
 /*

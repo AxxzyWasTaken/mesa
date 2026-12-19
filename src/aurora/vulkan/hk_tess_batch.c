@@ -62,15 +62,23 @@ stage_batch_prepare(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
 
 static void
 stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
-                  void **dropped, bool *last_overlap, unsigned count)
+                  void **dropped, bool *last_overlap, unsigned count,
+                  bool weak_inter_stage)
 {
    /* Created by the first batched draw, and kept open until after this. */
    struct hk_cs *cs = cmd->current_cs.pre_gfx;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   int last_nonempty = -1;
+   for (unsigned i = 0; i < count; ++i) {
+      if (stages[i] && stages[i]->stats.cmds)
+         last_nonempty = (int)i;
+   }
+
    for (unsigned i = 0; i < count; ++i) {
       /* Every stage then ends in its last launch's weak barrier, which the
-       * flush below strengthens in place. */
+       * flush below either strengthens in place or keeps for pure-SSBO
+       * inter-stage ordering on coherent single-die AGX3/M5 chips. */
       stage_batch_restore(stages, dropped, i);
       if (last_overlap)
          last_overlap[i] = false;
@@ -96,7 +104,13 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
          /* The next stage reads what this one wrote. No chunk link may come
           * between the copy and this, which needs no room. */
          assert(cs->current == cs->weak_barrier_end);
-         hk_cdm_cache_flush(dev, cs);
+         if (!weak_inter_stage || (int)i == last_nonempty) {
+            hk_cdm_cache_flush(dev, cs);
+         } else {
+            cs->app_dispatch_end = NULL;
+            cs->overlap_precomp_end = NULL;
+            hk_cdm_note_alias_site(cmd, cs);
+         }
       }
 
       /* A stage the merge linked to instead is part of cs now. */
@@ -146,6 +160,8 @@ hk_launch_tess_batched(struct hk_cmd_buffer *cmd, struct hk_shader *vs,
 
    /* As hk_dispatch_with_local_size(), without its flush. */
    if (!agx_is_shader_empty(&vs->b)) {
+      if (vs->info.writes_images || vs->b.info.uses_ray_traversal)
+         batch->writes_images = true;
       struct hk_cs *cs = hk_tess_batch_stage(cmd, HK_TESS_STAGE_VS);
       if (m5) {
          hk_dispatch_m5_native(cmd, cs, vs, grid_vs, agx_workgroup(64, 1, 1));
@@ -155,6 +171,8 @@ hk_launch_tess_batched(struct hk_cmd_buffer *cmd, struct hk_shader *vs,
       }
    }
    if (!agx_is_shader_empty(&tcs->b)) {
+      if (tcs->info.writes_images || tcs->b.info.uses_ray_traversal)
+         batch->writes_images = true;
       struct hk_cs *cs = hk_tess_batch_stage(cmd, HK_TESS_STAGE_TCS);
       const struct agx_workgroup wg =
          agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1);
@@ -286,8 +304,15 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
 {
    struct hk_tess_batch *tess = &cmd->tess_batch;
    if (tess->draws && !tess->recording) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool weak_inter_stage =
+         agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+         !HK_PERF(dev, FULLCDMBARRIER) && !hk_cmd_alias_scope(cmd) &&
+         !tess->writes_images;
       tess->draws = 0;
-      stage_batch_flush(cmd, tess->stages, tess->dropped, NULL, HK_TESS_STAGES);
+      tess->writes_images = false;
+      stage_batch_flush(cmd, tess->stages, tess->dropped, NULL, HK_TESS_STAGES,
+                        weak_inter_stage);
    }
 
    struct hk_gs_batch *gs = &cmd->gs_batch;
@@ -335,7 +360,7 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
          util_dynarray_clear(&gs->setup_jobs);
       }
       stage_batch_flush(cmd, gs->stages, gs->dropped, gs->last_overlap,
-                        HK_GS_STAGES);
+                        HK_GS_STAGES, false);
    }
 }
 
