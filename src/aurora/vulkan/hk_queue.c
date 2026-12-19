@@ -9189,7 +9189,7 @@ hk_queue_pack_ensure_packets(struct hk_queue *queue, unsigned count)
    if (count <= queue->pack.packets_cap)
       return true;
 
-   unsigned new_cap = queue->pack.packets_cap ? queue->pack.packets_cap * 2 : 8;
+   unsigned new_cap = queue->pack.packets_cap ? queue->pack.packets_cap * 2 : HK_QUEUE_PACK_PACKETS_MAX_RETAIN;
    if (new_cap < count)
       new_cap = count;
 
@@ -13909,10 +13909,12 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 struct hk_render_packet {
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
-   struct hk_cs lead_stamp_cs;
-   struct hk_cs pre_cs[HK_RENDER_PACK_MAX_PRE];
-   struct hk_cs post_cs[HK_HEAP_SLOTS];
-   struct hk_cs stamp_cs[HK_RENDER_PACK_MAX_STAMPS];
+   /* Auxiliary streams carved from queue->rpack.aux_cs for the active submit;
+    * NULL when the run carries none. */
+   struct hk_cs *lead_stamp_cs;
+   struct hk_cs *pre_cs;
+   struct hk_cs *post_cs;
+   struct hk_cs *stamp_cs;
    unsigned pre_count;
    unsigned post_count;
 };
@@ -13920,6 +13922,8 @@ struct hk_render_packet {
 struct hk_render_pack_run {
    unsigned first, count, real_count;
    unsigned overflow_stamps;
+   uint8_t pre_cap;
+   uint8_t post_cap;
    bool ends_pass;
    bool detach_lead_ts;
    bool first_multi;
@@ -13932,8 +13936,8 @@ struct hk_render_pack_run {
    const struct hk_cs *scissor, *zbias;
 };
 
-void
-hk_queue_rpack_free_packets(struct hk_queue *queue)
+static void
+hk_queue_rpack_free_packet_array(struct hk_queue *queue)
 {
    for (unsigned i = 0; i < queue->rpack.packets_cap; ++i) {
       util_dynarray_fini(&queue->rpack.packets[i].cs.render_resources);
@@ -13943,12 +13947,23 @@ hk_queue_rpack_free_packets(struct hk_queue *queue)
    free(queue->rpack.packets);
    queue->rpack.packets = NULL;
    queue->rpack.packets_cap = 0;
+}
 
+static void
+hk_queue_rpack_free_slice_array(struct hk_queue *queue)
+{
    for (unsigned i = 0; i < queue->rpack.slices_cap; ++i)
       util_dynarray_fini(&queue->rpack.slices[i].sync_pass_records);
    free(queue->rpack.slices);
    queue->rpack.slices = NULL;
    queue->rpack.slices_cap = 0;
+}
+
+void
+hk_queue_rpack_free_packets(struct hk_queue *queue)
+{
+   hk_queue_rpack_free_packet_array(queue);
+   hk_queue_rpack_free_slice_array(queue);
 }
 
 static bool
@@ -13997,7 +14012,7 @@ hk_queue_rpack_ensure_packets(struct hk_queue *queue, unsigned count)
    if (!packets)
       return false;
 
-   hk_queue_rpack_free_packets(queue);
+   hk_queue_rpack_free_packet_array(queue);
    queue->rpack.packets = packets;
    queue->rpack.packets_cap = cap;
    return true;
@@ -14517,6 +14532,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             first->timestamp.vtx_end.handle && !first->oq_stamp[1].handle &&
             !first->timestamp.start.handle &&
             total_draws >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
+         run.pre_cap = (uint8_t)run_pre;
+         run.post_cap = (uint8_t)run_post;
          runs[run_count++] = run;
          if (run.last_multi) {
             i = run.first + run.count - 1;
@@ -14533,7 +14550,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    /* Count exact output commands, slices, and copied control streams upfront so
     * scratch buffers never reallocate while building slices and packets. */
-   unsigned total_commands = 0, total_slices = 0, total_slice_cs = 0;
+   unsigned total_commands = 0, total_slices = 0, total_slice_cs = 0, total_aux_cs = 0;
    if (run_count) {
       unsigned pos = 0;
       bool pending_suffix = false;
@@ -14583,6 +14600,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             total_slice_cs += hk_render_pack_count_range(p_first, p_last);
             total_commands++;
          }
+         total_aux_cs += (unsigned)run->pre_cap + (unsigned)run->post_cap +
+                         run->overflow_stamps + (run->detach_lead_ts ? 1u : 0u);
          total_commands++;
          if (run->last_multi) {
             pos = run->first + run->count - 1;
@@ -14615,6 +14634,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
     * command buffer as recorded. */
    struct vk_command_buffer **commands = NULL;
    struct hk_cs *slice_cs_buf = NULL;
+   struct hk_cs *aux_cs_buf = NULL;
    if (run_count) {
       bool need_ts_carrier = false;
       for (unsigned r = 0; r < run_count; ++r) {
@@ -14633,13 +14653,17 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          slice_cs_buf = hk_queue_pack_scratch(&queue->rpack.slice_cs,
                                               total_slice_cs,
                                               sizeof(*slice_cs_buf));
+      if (total_aux_cs)
+         aux_cs_buf = hk_queue_pack_scratch(&queue->rpack.aux_cs, total_aux_cs,
+                                            sizeof(*aux_cs_buf));
       if (!commands || !hk_queue_rpack_ensure_packets(queue, run_count) ||
           (total_slices && !hk_queue_rpack_ensure_slices(queue, total_slices)) ||
-          (total_slice_cs && !slice_cs_buf))
+          (total_slice_cs && !slice_cs_buf) ||
+          (total_aux_cs && !aux_cs_buf))
          run_count = 0;
    }
 
-   unsigned out = 0, slice_idx = 0, slice_cs_off = 0, pos = 0;
+   unsigned out = 0, slice_idx = 0, slice_cs_off = 0, aux_cs_off = 0, pos = 0;
    bool pending_suffix = false;
    for (unsigned r = 0; r < run_count; ++r) {
       const struct hk_render_pack_run *run = &runs[r];
@@ -14713,6 +14737,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
       struct hk_render_packet *p = &queue->rpack.packets[r];
       p->cmd.vk.base.device = &dev->vk;
+      p->pre_cs = run->pre_cap ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->pre_cap;
+      p->post_cs = run->post_cap ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->post_cap;
+      p->stamp_cs = run->overflow_stamps ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->overflow_stamps;
+      p->lead_stamp_cs = run->detach_lead_ts ? aux_cs_buf + aux_cs_off : NULL;
+      aux_cs_off += run->detach_lead_ts ? 1u : 0u;
       hk_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
       uint16_t preceding = 0;
       unsigned added = 0;
@@ -14790,7 +14822,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             item = list_first_entry(&source->control_streams, struct hk_cs, node);
          struct hk_cs *packed_pre = NULL, *packed_post = NULL;
          if (pre) {
-            assert(n_pre < HK_RENDER_PACK_MAX_PRE);
+            assert(n_pre < run->pre_cap);
             struct hk_cs *dst = packed_pre = &p->pre_cs[n_pre++];
             *dst = *pre;
             list_inithead(&dst->node);
@@ -14837,7 +14869,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.seq = n_pre;
          }
          if (post) {
-            assert(n_post < HK_HEAP_SLOTS);
+            assert(n_post < run->post_cap);
             struct hk_cs *dst = packed_post = &p->post_cs[n_post++];
             *dst = *post;
             list_inithead(&dst->node);
@@ -14983,7 +15015,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             assert(detached_lead && lead_req.handle);
             const size_t carrier_len = hk_ts_carrier_stream_len(dev->dev.chip);
             void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
-            struct hk_cs *lcs = &p->lead_stamp_cs;
+            struct hk_cs *lcs = p->lead_stamp_cs;
             memset(lcs, 0, sizeof(*lcs));
             lcs->type = HK_CS_CDM;
             lcs->cmd = &p->cmd;
@@ -15010,7 +15042,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             p->cs.sync.dep_ta[HK_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
          }
          if (run->detach_lead_ts)
-            p->cs.sync.dep[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+            p->cs.sync.dep[HK_SYNC_CDM].cut = p->lead_stamp_cs;
          list_addtail(&p->cs.node, &p->cmd.control_streams);
          for (unsigned j = 0; j < n_post; ++j) {
             p->post_cs[j].sync.seq = ++seq;
@@ -15045,8 +15077,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   scs->sync.dep[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
                   scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
                } else if (run->detach_lead_ts) {
-                  scs->sync.dep[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
-                  scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+                  scs->sync.dep[HK_SYNC_CDM].cut = p->lead_stamp_cs;
+                  scs->sync.dep_ta[HK_SYNC_CDM].cut = p->lead_stamp_cs;
                }
                list_addtail(&scs->node, &p->cmd.control_streams);
                u_foreach_bit(k, scs->sync.kind)
@@ -15059,8 +15091,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                if (p->cmd.sync.req[k][HK_SYNC_VDM].cut == &p->cs &&
                    (!p->cmd.sync.req[k][HK_SYNC_CDM].cut ||
                     p->cmd.sync.req[k][HK_SYNC_CDM].cut->sync.seq <
-                       p->lead_stamp_cs.sync.seq)) {
-                  p->cmd.sync.req[k][HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+                       p->lead_stamp_cs->sync.seq)) {
+                  p->cmd.sync.req[k][HK_SYNC_CDM].cut = p->lead_stamp_cs;
                }
             }
          }
@@ -15106,6 +15138,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          assert(out == total_commands);
          assert(slice_idx == total_slices);
          assert(slice_cs_off == total_slice_cs);
+         assert(aux_cs_off == total_aux_cs);
 
          /* Coalesce contiguous hoisted robust-index pre_cs CDM streams across
           * packed render packets into one shared BO so multiple member CBs pay
@@ -15316,9 +15349,10 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
    return true;
 }
 
-#define HK_PACK_CACHE_ENTRIES      8u
-#define HK_PACK_CACHE_MAX_CMDS     1024u
-#define HK_PACK_CACHE_MAX_BO_BYTES (2u * 1024u * 1024u)
+#define HK_PACK_CACHE_ENTRIES            8u
+#define HK_PACK_CACHE_MAX_CMDS           1024u
+#define HK_PACK_CACHE_MAX_BO_BYTES       (2u * 1024u * 1024u)
+#define HK_PACK_CACHE_MAX_TOTAL_BO_BYTES (4u * 1024u * 1024u)
 
 struct hk_pack_cache_entry {
    bool valid;
@@ -15336,6 +15370,7 @@ struct hk_pack_cache_entry {
    struct agx_bo *bo;
    struct agx_bo *ioto_bo;
    struct agx_bo *root_bo;
+   uint64_t bo_bytes;
    struct agx_bo **extra_bos;
    unsigned extra_bo_count;
    unsigned packet_count;
@@ -15346,6 +15381,7 @@ struct hk_pack_cache_entry {
 
 struct hk_pack_cache {
    uint64_t tick;
+   uint64_t total_bo_bytes;
    struct hk_pack_cache_entry entries[HK_PACK_CACHE_ENTRIES];
    struct vk_command_buffer **scratch_cmds;
    unsigned scratch_cap;
@@ -15376,10 +15412,15 @@ hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
 }
 
 static void
-hk_pack_cache_entry_fini(struct hk_device *dev, struct hk_pack_cache_entry *e)
+hk_pack_cache_entry_fini(struct hk_device *dev, struct hk_pack_cache *cache,
+                         struct hk_pack_cache_entry *e)
 {
    if (!e->valid)
       return;
+   if (cache) {
+      assert(cache->total_bo_bytes >= e->bo_bytes);
+      cache->total_bo_bytes -= e->bo_bytes;
+   }
    for (unsigned i = 0; i < e->packet_count; ++i) {
       util_dynarray_fini(&e->packets[i].cs.compute_resources);
       util_dynarray_fini(&e->packets[i].cs.query_access_ranges);
@@ -15408,7 +15449,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
    if (!queue->pack_cache)
       return;
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i)
-      hk_pack_cache_entry_fini(dev, &queue->pack_cache->entries[i]);
+      hk_pack_cache_entry_fini(dev, queue->pack_cache, &queue->pack_cache->entries[i]);
    free(queue->pack_cache->scratch_cmds);
    free(queue->pack_cache);
    queue->pack_cache = NULL;
@@ -15538,6 +15579,28 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
+   const uint64_t entry_bo_bytes =
+      (runs->bo ? runs->bo->size : 0) +
+      (runs->ioto_bo ? runs->ioto_bo->size : 0) +
+      (runs->root_bo ? runs->root_bo->size : 0);
+
+   /* Enforce the aggregate BO byte budget across all entries by evicting
+    * oldest LRU entries until the new entry fits. */
+   while (cache->total_bo_bytes + entry_bo_bytes >
+          HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
+      int oldest = -1;
+      for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
+         if (!cache->entries[i].valid)
+            continue;
+         if (oldest < 0 ||
+             cache->entries[i].lru_tick < cache->entries[oldest].lru_tick)
+            oldest = (int)i;
+      }
+      if (oldest < 0)
+         break;
+      hk_pack_cache_entry_fini(dev, cache, &cache->entries[oldest]);
+   }
+
    unsigned victim = 0;
    for (unsigned i = 0; i < HK_PACK_CACHE_ENTRIES; ++i) {
       if (!cache->entries[i].valid) {
@@ -15548,9 +15611,11 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
          victim = i;
    }
    struct hk_pack_cache_entry *e = &cache->entries[victim];
-   hk_pack_cache_entry_fini(dev, e);
+   hk_pack_cache_entry_fini(dev, cache, e);
 
    e->valid = true;
+   e->bo_bytes = entry_bo_bytes;
+   cache->total_bo_bytes += entry_bo_bytes;
    e->hash = hash;
    e->lru_tick = ++cache->tick;
    e->n = n;
@@ -15653,7 +15718,9 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
           runs.packet_count > 0 &&
           runs.bo_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
           runs.ioto_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
-          runs.root_total <= HK_PACK_CACHE_MAX_BO_BYTES) {
+          runs.root_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
+          (uint64_t)runs.bo_total + runs.ioto_total + runs.root_total <=
+             HK_PACK_CACHE_MAX_TOTAL_BO_BYTES) {
          cached_entry = hk_pack_cache_store(
             dev, queue, cache_hash, n, render_kinds, atomics, alias_scope,
             sparse_used, frame_anatomy, submit->command_buffers, stack_gens,
@@ -15723,6 +15790,43 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    return result;
 }
 
+/* Release high-watermark submit/packing scratch buffers that spiked above
+ * steady-state caps so one large submit does not pin multi-megabyte host
+ * arrays on the queue until device teardown. */
+void
+hk_queue_trim_scratch(struct hk_queue *queue)
+{
+   if (unlikely(queue->rpack.packets_cap > HK_QUEUE_RPACK_PACKETS_MAX_RETAIN))
+      hk_queue_rpack_free_packet_array(queue);
+   if (unlikely(queue->rpack.slices_cap > HK_QUEUE_RPACK_SLICES_MAX_RETAIN))
+      hk_queue_rpack_free_slice_array(queue);
+   if (unlikely(queue->rpack.slice_cs.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->rpack.slice_cs);
+   if (unlikely(queue->rpack.aux_cs.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->rpack.aux_cs);
+   if (unlikely(queue->pack.packets_cap > HK_QUEUE_PACK_PACKETS_MAX_RETAIN))
+      hk_queue_pack_free_packets(queue);
+   if (unlikely(queue->ts_mat.cbs.capacity >
+                HK_QUEUE_TS_MAT_CBS_MAX_RETAIN * sizeof(struct hk_cmd_buffer)))
+      util_dynarray_fini(&queue->ts_mat.cbs);
+   if (unlikely(queue->ts_mat.cs_buf.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->ts_mat.cs_buf);
+   if (unlikely(queue->lead_ts_detach.wrappers_cap >
+                HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN))
+      hk_queue_lead_ts_detach_free(queue);
+   else if (unlikely(queue->lead_ts_detach.cs_buf.capacity >
+                     HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->lead_ts_detach.cs_buf);
+   if (unlikely(queue->sync_resolved.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->sync_resolved);
+   if (unlikely(queue->absorb_mask.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->absorb_mask);
+   if (unlikely(queue->absorb_ts.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->absorb_ts);
+   if (unlikely(queue->qcopy_remap.capacity > HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->qcopy_remap);
+}
+
 static VkResult
 queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit, bool allow_gpu_waits,
@@ -15769,6 +15873,7 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
          dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
          rpack_pre_bo ? 1 : 0, NULL, allow_gpu_waits, untouched);
       agx_bo_unreference(&dev->dev, rpack_pre_bo);
+      hk_queue_trim_scratch(queue);
       return result;
    }
 
@@ -15788,6 +15893,7 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
       hk_compute_kick_pack_atomics_end(
          dev, queue, packed_atomics && after > before ? after : 0);
    }
+   hk_queue_trim_scratch(queue);
    return result;
 }
 
@@ -16925,6 +17031,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->rpack.runs);
    util_dynarray_fini(&queue->rpack.targets);
    util_dynarray_fini(&queue->rpack.slice_cs);
+   util_dynarray_fini(&queue->rpack.aux_cs);
    util_dynarray_fini(&queue->ts_mat.commands);
    util_dynarray_fini(&queue->ts_mat.cbs);
    util_dynarray_fini(&queue->ts_mat.cs_buf);

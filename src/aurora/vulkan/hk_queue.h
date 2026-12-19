@@ -366,6 +366,7 @@ struct hk_queue {
       struct util_dynarray runs;
       struct util_dynarray targets;
       struct util_dynarray slice_cs;
+      struct util_dynarray aux_cs;
       struct hk_render_packet *packets;
       unsigned packets_cap;
       struct hk_cmd_buffer *slices;
@@ -822,8 +823,17 @@ VkResult hk_queue_ensure_ts_carrier(struct hk_device *dev,
                                     struct hk_queue *queue);
 bool hk_render_pack_overflow_stamps_ok(const struct hk_device *dev);
 
+#define HK_QUEUE_PACK_PACKETS_MAX_RETAIN    4u
+#define HK_QUEUE_RPACK_PACKETS_MAX_RETAIN   4u
+#define HK_QUEUE_RPACK_SLICES_MAX_RETAIN    4u
+#define HK_QUEUE_TS_MAT_CBS_MAX_RETAIN      2u
+#define HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN 2u
+#define HK_QUEUE_CS_SCRATCH_MAX_RETAIN      (256u * 1024u)
+#define HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN    (64u * 1024u)
+
 void hk_queue_rpack_free_packets(struct hk_queue *queue);
 void hk_queue_lead_ts_detach_free(struct hk_queue *queue);
+void hk_queue_trim_scratch(struct hk_queue *queue);
 
 bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,

@@ -398,12 +398,115 @@ test_recent_conflict_bloom_parity(void)
    }
 }
 
+static void
+test_queue_trim_scratch(void)
+{
+   struct hk_queue *q = calloc(1, sizeof(*q));
+   assert(q != NULL);
+
+   /* Steady-state capacities at or below retain caps must stay warm. */
+   q->rpack.slices = calloc(HK_QUEUE_RPACK_SLICES_MAX_RETAIN,
+                            sizeof(*q->rpack.slices));
+   q->rpack.slices_cap = HK_QUEUE_RPACK_SLICES_MAX_RETAIN;
+   assert(q->rpack.slices != NULL);
+   assert(util_dynarray_ensure_cap(&q->rpack.slice_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->rpack.aux_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cbs,
+                                   HK_QUEUE_TS_MAT_CBS_MAX_RETAIN *
+                                      sizeof(struct hk_cmd_buffer)));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   q->lead_ts_detach.wrappers = calloc(HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN,
+                                       sizeof(*q->lead_ts_detach.wrappers));
+   q->lead_ts_detach.wrappers_cap = HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN;
+   assert(q->lead_ts_detach.wrappers != NULL);
+   assert(util_dynarray_ensure_cap(&q->lead_ts_detach.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->sync_resolved,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->absorb_mask,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->absorb_ts,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+   assert(util_dynarray_ensure_cap(&q->qcopy_remap,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN));
+
+   hk_queue_trim_scratch(q);
+   assert(q->rpack.slices != NULL &&
+          q->rpack.slices_cap == HK_QUEUE_RPACK_SLICES_MAX_RETAIN);
+   assert(q->rpack.slice_cs.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->rpack.aux_cs.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->ts_mat.cbs.capacity >=
+          HK_QUEUE_TS_MAT_CBS_MAX_RETAIN * sizeof(struct hk_cmd_buffer));
+   assert(q->ts_mat.cs_buf.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->lead_ts_detach.wrappers != NULL &&
+          q->lead_ts_detach.wrappers_cap ==
+             HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN);
+   assert(q->lead_ts_detach.cs_buf.capacity >= HK_QUEUE_CS_SCRATCH_MAX_RETAIN);
+   assert(q->sync_resolved.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+   assert(q->absorb_mask.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+   assert(q->absorb_ts.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+   assert(q->qcopy_remap.capacity >= HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN);
+
+   /* Oversized spike capacities must be released cleanly back to 0. */
+   free(q->rpack.slices);
+   q->rpack.slices = calloc(HK_QUEUE_RPACK_SLICES_MAX_RETAIN + 4,
+                            sizeof(*q->rpack.slices));
+   q->rpack.slices_cap = HK_QUEUE_RPACK_SLICES_MAX_RETAIN + 4;
+   assert(q->rpack.slices != NULL);
+   assert(util_dynarray_ensure_cap(&q->rpack.slice_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->rpack.aux_cs,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cbs,
+                                   (HK_QUEUE_TS_MAT_CBS_MAX_RETAIN + 2) *
+                                      sizeof(struct hk_cmd_buffer)));
+   assert(util_dynarray_ensure_cap(&q->ts_mat.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   free(q->lead_ts_detach.wrappers);
+   q->lead_ts_detach.wrappers =
+      calloc(HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN + 2,
+             sizeof(*q->lead_ts_detach.wrappers));
+   q->lead_ts_detach.wrappers_cap = HK_QUEUE_LEAD_TS_WRAPPERS_MAX_RETAIN + 2;
+   assert(q->lead_ts_detach.wrappers != NULL);
+   assert(util_dynarray_ensure_cap(&q->lead_ts_detach.cs_buf,
+                                   HK_QUEUE_CS_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->sync_resolved,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->absorb_mask,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->absorb_ts,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+   assert(util_dynarray_ensure_cap(&q->qcopy_remap,
+                                   HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN + 4096));
+
+   hk_queue_trim_scratch(q);
+   assert(q->rpack.slices == NULL && q->rpack.slices_cap == 0);
+   assert(q->rpack.slice_cs.capacity == 0 && q->rpack.slice_cs.data == NULL);
+   assert(q->rpack.aux_cs.capacity == 0 && q->rpack.aux_cs.data == NULL);
+   assert(q->ts_mat.cbs.capacity == 0 && q->ts_mat.cbs.data == NULL);
+   assert(q->ts_mat.cs_buf.capacity == 0 && q->ts_mat.cs_buf.data == NULL);
+   assert(q->lead_ts_detach.wrappers == NULL &&
+          q->lead_ts_detach.wrappers_cap == 0);
+   assert(q->lead_ts_detach.cs_buf.capacity == 0 &&
+          q->lead_ts_detach.cs_buf.data == NULL);
+   assert(q->sync_resolved.capacity == 0 && q->sync_resolved.data == NULL);
+   assert(q->absorb_mask.capacity == 0 && q->absorb_mask.data == NULL);
+   assert(q->absorb_ts.capacity == 0 && q->absorb_ts.data == NULL);
+   assert(q->qcopy_remap.capacity == 0 && q->qcopy_remap.data == NULL);
+
+   free(q);
+}
+
 int
 main(void)
 {
    test_submit_flags();
    test_wait_dedup_equivalence();
    test_recent_conflict_bloom_parity();
+   test_queue_trim_scratch();
    puts("hk_submit_fastpath: ok");
    return 0;
 }
