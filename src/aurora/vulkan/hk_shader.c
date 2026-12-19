@@ -198,10 +198,12 @@ struct hk_shader_binary_cache_entry {
    uint32_t binary_version;
    struct hk_api_shader *shader;
 
-   /* Atomic reference count: the cache owns one reference until device
-    * teardown and each live API wrapper owns one, allowing concurrent
-    * rdlock hits and lock-free unrefs. */
+   /* Atomic reference count: the cache owns one reference while installed
+    * and each live API wrapper owns one, allowing concurrent rdlock hits,
+    * safe clock eviction, and lock-free unrefs. */
    uint32_t refcount;
+   uint32_t referenced;
+   struct hk_shader_binary_cache_entry *bucket_next;
 };
 
 static_assert(sizeof(struct hk_fs_key) == 8, "packed");
@@ -14315,7 +14317,7 @@ hk_shader_alias_bo_code(struct hk_shader *s)
       void *map = agx_bo_map(s->bo);
       if (map)
          bo_code = (const uint8_t *)map + s->bo_offset;
-   } else if (s->only_linked && s->only_linked->b.bo && !s->linked.ht &&
+   } else if (s->only_linked && s->only_linked->b.bo && !hk_shader_has_link_ht(s) &&
               !s->info.uvs.relocatable &&
               s->info.stage != MESA_SHADER_FRAGMENT &&
               !s->b.info.agx3_uvs_reloc_count && s->b.info.main_offset == 0 &&
@@ -14372,7 +14374,7 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
          hk_shader_code_va(shader) + shader->b.info.preamble_offset;
    }
 
-   if (!shader->linked.ht) {
+   if (!hk_shader_has_link_ht(shader)) {
       /* If we only have a single variant, link now. */
       shader->only_linked = hk_fast_link_vertex(dev, shader, NULL, 0, 0);
       if (!shader->only_linked)
@@ -14410,13 +14412,10 @@ hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage)
    if (!multiple_variants)
       return VK_SUCCESS;
 
-   if (sw_stage == MESA_SHADER_VERTEX)
-      shader->linked.ht = hk_fast_link_key_vs_table_create(NULL);
-   else
-      shader->linked.ht = hk_fast_link_key_fs_table_create(NULL);
-
-   return (shader->linked.ht == NULL) ? VK_ERROR_OUT_OF_HOST_MEMORY
-                                      : VK_SUCCESS;
+   /* Allocate the variant hash table lazily on the first slow-path link so
+    * shaders that are never drawn (or remain unlinked) avoid ralloc overhead. */
+   shader->linked.lazy_ht = true;
+   return VK_SUCCESS;
 }
 
 bool
@@ -15355,17 +15354,8 @@ hk_shader_save_preamble_nir(struct hk_shader *shader, nir_shader *vs_nir)
       nir_progress(true, impl, nir_metadata_control_flow);
       nir_shader_gather_info(pre, impl);
       nir_validate_shader(pre, "hoisted AGX3 vertex preamble");
-      struct blob blob;
-      blob_init(&blob);
-      nir_serialize(&blob, pre, false);
-      if (!blob.out_of_memory && blob.size > 0) {
-         shader->preamble_nir = malloc(blob.size);
-         if (shader->preamble_nir) {
-            memcpy(shader->preamble_nir, blob.data, blob.size);
-            shader->preamble_nir_size = blob.size;
-         }
-      }
-      blob_finish(&blob);
+      hk_serialize_nested_nir(pre, &shader->preamble_nir,
+                              &shader->preamble_nir_size);
    }
 
    ralloc_free(pre);
@@ -18496,7 +18486,7 @@ hk_shader_binary_cache_entry_destroy(
    free(entry);
 }
 
-static void
+void
 hk_shader_binary_cache_entry_unref(
    struct hk_device *dev, struct hk_shader_binary_cache_entry *entry)
 {
@@ -18638,12 +18628,17 @@ hk_shader_binary_cache_finish(struct hk_device *dev)
 {
    const uint32_t count = dev->shader_binary_cache.count;
    dev->shader_binary_cache.count = 0;
+   dev->shader_binary_cache.clock_hand = 0;
+   memset(dev->shader_binary_cache.buckets, 0,
+          sizeof(dev->shader_binary_cache.buckets));
    for (unsigned i = 0; i < count; ++i) {
       struct hk_shader_binary_cache_entry *entry =
          dev->shader_binary_cache.entries[i];
       dev->shader_binary_cache.entries[i] = NULL;
-      if (entry)
+      if (entry) {
+         entry->bucket_next = NULL;
          hk_shader_binary_cache_entry_unref(dev, entry);
+      }
    }
 
    u_rwlock_destroy(&dev->shader_binary_cache.lock);
@@ -19151,22 +19146,14 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    }
    backend_key.fs.nr_samples = lr_samples;
 
-   struct blob blob;
-   blob_init(&blob);
-   nir_serialize(&blob, nir, false);
-   if (!blob.out_of_memory) {
-      shader->local_read_nir = malloc(blob.size);
-      if (shader->local_read_nir) {
-         memcpy(shader->local_read_nir, blob.data, blob.size);
-         shader->local_read_nir_size = blob.size;
-         shader->local_read_key = backend_key;
-         shader->local_read = *lr_info;
-         shader->local_read.uses_sample_shading =
-            nir->info.fs.uses_sample_shading;
-         shader->local_read_meta = meta;
-      }
+   if (hk_serialize_nested_nir(nir, &shader->local_read_nir,
+                               &shader->local_read_nir_size)) {
+      shader->local_read_key = backend_key;
+      shader->local_read = *lr_info;
+      shader->local_read.uses_sample_shading =
+         nir->info.fs.uses_sample_shading;
+      shader->local_read_meta = meta;
    }
-   blob_finish(&blob);
    ralloc_free(nir);
 }
 
@@ -26207,7 +26194,8 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
     * can deserialize once with the final object's allocation callbacks.
     * VK_NOT_READY is private to this probe and is consumed by the wrapper. */
    if (cache_candidate &&
-       (b_info.has_preamble || b_info.rodata.size_16 || !shader->linked.ht))
+       (b_info.has_preamble || b_info.rodata.size_16 ||
+        !hk_shader_has_link_ht(shader)))
       return VK_NOT_READY;
 
    shader->b.info = b_info;
@@ -27622,17 +27610,26 @@ hk_api_shader_matches_emulation(const struct hk_device *dev,
    return true;
 }
 
+static_assert((HK_SHADER_BINARY_CACHE_BUCKETS &
+               (HK_SHADER_BINARY_CACHE_BUCKETS - 1)) == 0,
+              "shader binary cache bucket count must be a power of two");
+
+static inline uint32_t
+hk_shader_binary_cache_bucket(uint64_t binary_hash)
+{
+   return (uint32_t)(binary_hash & (HK_SHADER_BINARY_CACHE_BUCKETS - 1));
+}
+
 static struct hk_shader_binary_cache_entry *
 hk_shader_binary_cache_find_locked(struct hk_device *dev,
                                    const void *binary, size_t binary_size,
                                    uint64_t binary_hash,
                                    uint32_t binary_version)
 {
-   const uint32_t count = dev->shader_binary_cache.count;
-   for (unsigned i = 0; i < count; ++i) {
-      struct hk_shader_binary_cache_entry *entry =
-         dev->shader_binary_cache.entries[i];
-
+   const uint32_t b = hk_shader_binary_cache_bucket(binary_hash);
+   for (struct hk_shader_binary_cache_entry *entry =
+           dev->shader_binary_cache.buckets[b];
+        entry != NULL; entry = entry->bucket_next) {
       if (entry->binary_hash == binary_hash &&
           entry->binary_version == binary_version &&
           entry->binary_size == binary_size &&
@@ -27644,6 +27641,119 @@ hk_shader_binary_cache_find_locked(struct hk_device *dev,
    return NULL;
 }
 
+static void
+hk_shader_binary_cache_unlink_locked(
+   struct hk_device *dev, struct hk_shader_binary_cache_entry *victim)
+{
+   const uint32_t b = hk_shader_binary_cache_bucket(victim->binary_hash);
+   struct hk_shader_binary_cache_entry **pp =
+      &dev->shader_binary_cache.buckets[b];
+   while (*pp) {
+      if (*pp == victim) {
+         *pp = victim->bucket_next;
+         victim->bucket_next = NULL;
+         return;
+      }
+      pp = &(*pp)->bucket_next;
+   }
+   UNREACHABLE("evicted shader binary cache entry missing from bucket");
+}
+
+struct hk_shader_binary_cache_entry *
+hk_shader_binary_cache_lookup(struct hk_device *dev, const void *binary,
+                              size_t binary_size, uint64_t binary_hash,
+                              uint32_t binary_version)
+{
+   u_rwlock_rdlock(&dev->shader_binary_cache.lock);
+   struct hk_shader_binary_cache_entry *entry =
+      hk_shader_binary_cache_find_locked(dev, binary, binary_size, binary_hash,
+                                         binary_version);
+   if (entry) {
+      p_atomic_inc(&entry->refcount);
+      if (!p_atomic_read_relaxed(&entry->referenced))
+         p_atomic_set(&entry->referenced, 1);
+   }
+   u_rwlock_rdunlock(&dev->shader_binary_cache.lock);
+   return entry;
+}
+
+struct hk_shader_binary_cache_entry *
+hk_shader_binary_cache_insert(struct hk_device *dev, const void *binary,
+                              size_t binary_size, uint64_t binary_hash,
+                              uint32_t binary_version,
+                              struct hk_api_shader *template_obj)
+{
+   struct hk_shader_binary_cache_entry *new_entry =
+      calloc(1, sizeof(*new_entry));
+   if (!new_entry)
+      return NULL;
+
+   new_entry->binary = malloc(binary_size);
+   if (!new_entry->binary) {
+      free(new_entry);
+      return NULL;
+   }
+
+   memcpy(new_entry->binary, binary, binary_size);
+   new_entry->binary_size = binary_size;
+   new_entry->binary_hash = binary_hash;
+   new_entry->binary_version = binary_version;
+   new_entry->shader = template_obj;
+   p_atomic_set(&new_entry->refcount, 2); /* cache + caller */
+   /* Start newly inserted entries unreferenced so reused (2+ hit) shaders get
+    * second-chance protection ahead of one-shot streaming misses. */
+   p_atomic_set(&new_entry->referenced, 0);
+
+   struct hk_shader_binary_cache_entry *evicted = NULL;
+   struct hk_shader_binary_cache_entry *result = NULL;
+
+   u_rwlock_wrlock(&dev->shader_binary_cache.lock);
+   struct hk_shader_binary_cache_entry *existing =
+      hk_shader_binary_cache_find_locked(dev, binary, binary_size, binary_hash,
+                                         binary_version);
+   if (existing) {
+      p_atomic_inc(&existing->refcount);
+      p_atomic_set(&existing->referenced, 1);
+      result = existing;
+   } else {
+      uint32_t slot;
+      if (dev->shader_binary_cache.count < HK_SHADER_BINARY_CACHE_MAX) {
+         slot = dev->shader_binary_cache.count++;
+      } else {
+         /* Clock / second-chance eviction: scan at most MAX + 1 entries so
+          * hot shaders survive while cold entries yield their slot. */
+         uint32_t hand = dev->shader_binary_cache.clock_hand;
+         while (true) {
+            struct hk_shader_binary_cache_entry *cand =
+               dev->shader_binary_cache.entries[hand];
+            if (p_atomic_xchg(&cand->referenced, 0) == 0) {
+               slot = hand;
+               evicted = cand;
+               dev->shader_binary_cache.clock_hand =
+                  (hand + 1u) % HK_SHADER_BINARY_CACHE_MAX;
+               break;
+            }
+            hand = (hand + 1u) % HK_SHADER_BINARY_CACHE_MAX;
+         }
+         hk_shader_binary_cache_unlink_locked(dev, evicted);
+      }
+
+      dev->shader_binary_cache.entries[slot] = new_entry;
+      const uint32_t b = hk_shader_binary_cache_bucket(binary_hash);
+      new_entry->bucket_next = dev->shader_binary_cache.buckets[b];
+      dev->shader_binary_cache.buckets[b] = new_entry;
+      result = new_entry;
+      new_entry = NULL;
+   }
+   u_rwlock_wrunlock(&dev->shader_binary_cache.lock);
+
+   if (new_entry)
+      hk_shader_binary_cache_entry_destroy(dev, new_entry);
+   if (evicted)
+      hk_shader_binary_cache_entry_unref(dev, evicted);
+   return result;
+}
+
 static bool
 hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
 {
@@ -27653,7 +27763,7 @@ hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
       /* A never-compiled variant carries nothing to share. */
       if (!shader->compiled)
          continue;
-      if (shader->bo || shader->only_linked || !shader->linked.ht)
+      if (shader->bo || shader->only_linked || !hk_shader_has_link_ht(shader))
          return false;
       /* Clones would share the first-provoking-fan form it owns. */
       if (shader->first_fan_variant)
@@ -27662,25 +27772,26 @@ hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
 
    if (obj->byte_stencil && obj->byte_stencil->shader.compiled) {
       const struct hk_shader *bs = &obj->byte_stencil->shader;
-      if (bs->bo || bs->only_linked || !bs->linked.ht)
+      if (bs->bo || bs->only_linked || !hk_shader_has_link_ht(bs))
          return false;
    }
 
    if (obj->stencil_2d && obj->stencil_2d->shader.compiled) {
       const struct hk_shader *s2d = &obj->stencil_2d->shader;
-      if (s2d->bo || s2d->only_linked || !s2d->linked.ht)
+      if (s2d->bo || s2d->only_linked || !hk_shader_has_link_ht(s2d))
          return false;
    }
 
    if (obj->stencil_2d && obj->stencil_2d->sobel_nms) {
       const struct hk_shader *fused = obj->stencil_2d->sobel_nms->variants[0].shader;
-      if (fused->compiled && (fused->bo || fused->only_linked || !fused->linked.ht))
+      if (fused->compiled &&
+          (fused->bo || fused->only_linked || !hk_shader_has_link_ht(fused)))
          return false;
    }
 
    if (obj->compute_opt && obj->compute_opt->shader.compiled) {
       const struct hk_shader *co = &obj->compute_opt->shader;
-      if (co->bo || co->only_linked || !co->linked.ht)
+      if (co->bo || co->only_linked || !hk_shader_has_link_ht(co))
          return false;
    }
 
@@ -28090,24 +28201,9 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
    const uint64_t binary_hash = XXH64(binary, binary_size, binary_version);
 
-   u_rwlock_rdlock(&dev->shader_binary_cache.lock);
    struct hk_shader_binary_cache_entry *entry =
-      hk_shader_binary_cache_find_locked(dev, binary, binary_size, binary_hash,
-                                         binary_version);
-   if (entry)
-      p_atomic_inc(&entry->refcount);
-   const bool cache_has_room =
-      !entry && dev->shader_binary_cache.count < HK_SHADER_BINARY_CACHE_MAX;
-   u_rwlock_rdunlock(&dev->shader_binary_cache.lock);
-
-   /* Entries remain installed until device destruction. A full-cache miss
-    * cannot gain a slot, so decode directly with the caller's allocator.
-    * Existing hits still share their template; racing insertions below keep
-    * their locked recheck when a slot was available at this first lookup. */
-   if (!entry && !cache_has_room)
-      return hk_deserialize_api_shader_impl(
-         vk_dev, blob, binary_version, pAllocator, false,
-         HK_DESER_EMU_PROMOTE, shader_out);
+      hk_shader_binary_cache_lookup(dev, binary, binary_size, binary_hash,
+                                    binary_version);
 
    VkResult result;
    if (entry) {
@@ -28134,54 +28230,15 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          : NULL;
       if (result == VK_SUCCESS &&
           hk_shader_binary_payload_cacheable(template_obj)) {
-         struct hk_shader_binary_cache_entry *new_entry =
-            calloc(1, sizeof(*new_entry));
-         if (new_entry)
-            new_entry->binary = malloc(binary_size);
-         if (new_entry && !new_entry->binary) {
-            free(new_entry);
-            new_entry = NULL;
-         }
-
-         if (new_entry && new_entry->binary) {
-            memcpy(new_entry->binary, binary, binary_size);
-            new_entry->binary_size = binary_size;
-            new_entry->binary_hash = binary_hash;
-            new_entry->binary_version = binary_version;
-            new_entry->shader = template_obj;
-            p_atomic_set(&new_entry->refcount, 2); /* cache + wrapper below */
-
-            u_rwlock_wrlock(&dev->shader_binary_cache.lock);
-            entry = hk_shader_binary_cache_find_locked(
-               dev, binary, binary_size, binary_hash, binary_version);
-            if (entry) {
-               p_atomic_inc(&entry->refcount);
-            } else if (dev->shader_binary_cache.count <
-                       HK_SHADER_BINARY_CACHE_MAX) {
-               dev->shader_binary_cache.entries[dev->shader_binary_cache.count++] =
-                  new_entry;
-               entry = new_entry;
-               new_entry = NULL;
-            }
-            u_rwlock_wrunlock(&dev->shader_binary_cache.lock);
-         }
-
-         if (new_entry) {
-            hk_shader_binary_cache_entry_destroy(dev, new_entry);
-            new_entry = NULL;
-            template_obj = NULL;
-         } else if (entry && entry->shader != template_obj) {
-            hk_api_shader_destroy(vk_dev, &template_obj->vk, NULL);
-            template_obj = NULL;
-         }
-
+         entry = hk_shader_binary_cache_insert(
+            dev, binary, binary_size, binary_hash, binary_version,
+            template_obj);
          if (entry) {
             blob->current = blob->end;
             result = hk_shader_binary_cache_clone(
                dev, entry, pAllocator, shader_out);
          } else {
-            if (template_obj)
-               hk_api_shader_destroy(vk_dev, &template_obj->vk, NULL);
+            hk_api_shader_destroy(vk_dev, &template_obj->vk, NULL);
             result = hk_deserialize_api_shader_impl(
                vk_dev, blob, binary_version, pAllocator, false,
                HK_DESER_EMU_PROMOTE, shader_out);
