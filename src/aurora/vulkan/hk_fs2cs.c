@@ -361,6 +361,28 @@ fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
        gfx->shaders[MESA_SHADER_TASK] || gfx->shaders[MESA_SHADER_MESH])
       return false;
 
+   /* Refuse when a bound VS or FS still needs lazy twin promotion
+    * (hk_flush_gfx_state() promotes on the normal VDM draw path). */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   const uint32_t vs_fs_mask =
+      BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   if ((unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
+        p_atomic_read(&pdev->sparse_bda_residency)) ||
+       (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
+        p_atomic_read(&pdev->lod_bias_emulation)) ||
+       (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
+        p_atomic_read(&pdev->minmax_emulation)) ||
+       (unlikely(gfx->border_free_stages & vs_fs_mask) &&
+        p_atomic_read(&pdev->border_emulation)))
+      return false;
+   if (unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
+       (hk_physical_device_min_lod_mask(pdev) & gfx->min_lod_unemulated_mask)) {
+      if (hk_api_shader_needs_min_lod_twin(pdev, gfx->shaders[MESA_SHADER_VERTEX]) ||
+          hk_api_shader_needs_min_lod_twin(pdev, gfx->shaders[MESA_SHADER_FRAGMENT]))
+         return false;
+   }
+
    struct hk_shader *vs =
       &gfx->shaders[MESA_SHADER_VERTEX]->variants[HK_VS_VARIANT_HW];
    struct hk_shader *fs = hk_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT], 1);
@@ -394,8 +416,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    if (!cmd->sync.in_pass || cmd->in_meta ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !vdm_cs ||
        vdm_cs != cmd->sync.pass_vdm || vdm_cs->stats.cmds != 0 ||
-       !vdm_cs->g17p_pass_begins || cmd->current_cs.pre_gfx ||
-       cmd->current_cs.post_gfx) {
+       !vdm_cs->g17p_pass_begins || vdm_cs->m5_continued_pass ||
+       cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_NOT_FIRST_DRAW);
       return false;
    }
@@ -816,6 +838,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                   : (vp.maxDepth - vp.minDepth);
    const float vp_z_bias =
       z_neg1_to_1 ? 0.5f * (vp.maxDepth + vp.minDepth) : vp.minDepth;
+   const float vp_min_z = MIN2(vp.minDepth, vp.maxDepth);
+   const float vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
 
    uint32_t pflags = 0;
    if (load_clear)
@@ -826,9 +850,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       pflags |= HK_FS2CS_FLAG_CULL_BACK;
    if (dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE)
       pflags |= HK_FS2CS_FLAG_FRONT_CCW;
-   if (dyn->rs.depth_clamp_enable ||
-       dyn->rs.depth_clip_enable == VK_MESA_DEPTH_CLIP_ENABLE_FALSE)
+   if (dyn->rs.depth_clamp_enable)
       pflags |= HK_FS2CS_FLAG_DEPTH_CLAMP;
+   if (!vk_rasterization_state_depth_clip_enable(&dyn->rs))
+      pflags |= HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE;
    if (z_neg1_to_1)
       pflags |= HK_FS2CS_FLAG_Z_NEG1_TO_1;
    if (dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT)
@@ -850,6 +875,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .vp_trans_y = vp_trans_y,
       .vp_z_scale = vp_z_scale,
       .vp_z_bias = vp_z_bias,
+      .vp_min_z = vp_min_z,
+      .vp_max_z = vp_max_z,
       .vp_min_x = vp_min_x,
       .vp_max_x = vp_max_x,
       .vp_min_y = vp_min_y,
@@ -945,6 +972,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          return false;
       }
 
+      if (vdm_cs->sync.alias_image_render)
+         open_cs->sync.alias_image_render = true;
       hk_sync_pass_fill(cmd, iview->vk.image, iview->vk.base_mip_level, layer0,
                         layer1);
       hk_sync_replace_render_into_cs(cmd, vdm_cs, open_cs, stream_kinds);
@@ -973,6 +1002,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       cmd->sync.kind_override = 0;
+      if (vdm_cs->sync.alias_image_render)
+         cdm_cs->sync.alias_image_render = true;
       hk_sync_pass_fill(cmd, iview->vk.image, iview->vk.base_mip_level, layer0,
                         layer1);
       hk_sync_replace_render(cmd, vdm_cs, before_fills);

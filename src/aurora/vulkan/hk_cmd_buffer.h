@@ -7418,6 +7418,17 @@ hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
       hk_fs2cs_flush_pending_slow(cmd);
 }
 
+static inline void
+hk_fs2cs_end_deferred_cdm(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(cmd->current_cs.gfx && cmd->current_cs.cs && dev &&
+                agx_chip_g17_m5(dev->dev.chip) &&
+                cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut ==
+                   cmd->current_cs.cs))
+      hk_cmd_buffer_end_compute(cmd);
+}
+
 static bool
 hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 {
@@ -7435,9 +7446,8 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
    if (cs && cs->stats.cmds == 0 && hk_optimize_empty_vdm(cmd))
       cs = NULL;
 
-   if (cs && cmd->current_cs.cs &&
-       cs->sync.dep[HK_SYNC_CDM].cut == cmd->current_cs.cs)
-      hk_cmd_buffer_end_compute(cmd);
+   if (cs)
+      hk_fs2cs_end_deferred_cdm(cmd);
 
    if (cs) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);

@@ -8597,6 +8597,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       if (!hk_fs2cs_execute_pending(cmd))
          hk_fs2cs_flush_pending_slow(cmd);
    }
+   hk_fs2cs_end_deferred_cdm(cmd);
 
    /* The last control stream of the render pass is special since it gets its
     * stores dropped. Swap it in.
@@ -25256,11 +25257,7 @@ static __attribute__((hot)) void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
 {
    hk_fs2cs_flush_pending(cmd);
-   if (unlikely(cmd->current_cs.gfx && cmd->current_cs.cs &&
-                agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
-                cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut ==
-                   cmd->current_cs.cs))
-      hk_cmd_buffer_end_compute(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
    hk_draw_impl(cmd, draw_id, draw, NULL);
 }
 
@@ -27771,6 +27768,8 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
                        bool try_gpu_coalesce)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
 
    /* From the Vulkan 1.3.238 spec:
     *
@@ -27960,6 +27959,8 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
                                bool try_gpu_coalesce)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
 
    /* From the Vulkan 1.3.238 spec:
     *
@@ -28842,6 +28843,8 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
                        uint32_t maxDrawCount, uint32_t stride, bool indexed)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
 
    perf_debug(cmd, "Draw indirect count");
    hk_m5_pass_merge_end_ordered(cmd, "indirect count draw");
@@ -28950,6 +28953,8 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
                                uint32_t counterOffset, uint32_t vertexStride)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
    VK_FROM_HANDLE(hk_buffer, counter, counterBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, counter);
 

@@ -597,6 +597,292 @@ check_build_non_uniform_fallback_and_affine_ddx(void)
    ralloc_free(vs);
 }
 
+static void
+check_back_face_agx_lowering(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "back_face_fs");
+   nir_def *bf = nir_load_back_face_agx(&b, 1);
+   nir_def *col = nir_bcsel(&b, bf, nir_imm_vec4(&b, 1, 0, 0, 1),
+                            nir_imm_vec4(&b, 0, 1, 0, 1));
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&b, col, nir_imm_int(&b, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(b.shader, b.impl);
+   CHECK(hk_fs2cs_fs_eligible(b.shader, NULL));
+
+   struct hk_fs2cs_key key = {
+      .vs_id = 50,
+      .fs_id = 51,
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_base_type = HK_FS2CS_RT_FLOAT,
+      .pbe_set = 1,
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vs, b.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               CHECK(op != nir_intrinsic_load_back_face_agx);
+               CHECK(op != nir_intrinsic_load_front_face);
+            }
+         }
+      }
+   }
+
+   ralloc_free(cs);
+   ralloc_free(b.shader);
+   ralloc_free(vs);
+}
+
+static void
+check_2tri_overlap_order_t1_wins(void)
+{
+   /* Two identical overlapping triangles (k=0..2 and k=3..5): primitive 1 must
+    * win over primitive 0 when both cover the pixel. With the inverted
+    * (!t0.covered && t1.covered) bug, CSE collapses t0.covered == t1.covered
+    * and folds prim_id to constant 0. */
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "overlap_vs");
+   nir_def *vid = nir_umod_imm(&vb, nir_load_vertex_id(&vb), 3);
+   nir_def *u = nir_u2f32(&vb, nir_ishl_imm(&vb, nir_iand_imm(&vb, vid, 1), 1));
+   nir_def *v = nir_u2f32(&vb, nir_iand_imm(&vb, vid, 2));
+   nir_def *pos = nir_vec4(&vb, nir_fadd_imm(&vb, nir_fmul_imm(&vb, u, 2.0f), -1.0f),
+                           nir_fadd_imm(&vb, nir_fmul_imm(&vb, v, 2.0f), -1.0f),
+                           nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+   nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "prim_id_fs");
+   nir_def *pid = nir_load_primitive_id(&fb);
+   nir_def *tag = nir_bcsel(&fb, nir_ieq_imm(&fb, pid, 1),
+                            nir_imm_int(&fb, 0x1111),
+                            nir_imm_int(&fb, 0x2222));
+   nir_def *col = nir_vec4(&fb, tag, nir_imm_int(&fb, 0), nir_imm_int(&fb, 0),
+                           nir_imm_int(&fb, 1));
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, col, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_uint32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_fs2cs_key key = {
+      .vs_id = 60,
+      .fs_id = 61,
+      .num_verts = 6,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_base_type = HK_FS2CS_RT_UINT,
+      .pbe_set = 1,
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vb.shader, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+
+   /* With t1 winning overlap (use_t1 = t1.covered), covered pixels select
+    * 0x1111 (primitive 1), never 0x2222 (primitive 0). */
+   unsigned stores = 0;
+   bool saw_prim1 = false;
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+               continue;
+            stores++;
+            nir_scalar ch0 = nir_scalar_resolved(intr->src[3].ssa, 0);
+            if (nir_scalar_is_alu(ch0) &&
+                nir_scalar_alu_op(ch0) == nir_op_bcsel) {
+               nir_scalar tval = nir_scalar_chase_alu_src(ch0, 1);
+               CHECK(!nir_scalar_is_const(tval) ||
+                     nir_scalar_as_uint(tval) == 0x1111);
+               if (nir_scalar_is_const(tval) &&
+                   nir_scalar_as_uint(tval) == 0x1111)
+                  saw_prim1 = true;
+               else if (nir_scalar_is_alu(tval) &&
+                        nir_scalar_alu_op(tval) == nir_op_bcsel) {
+                  nir_scalar inner = nir_scalar_chase_alu_src(tval, 1);
+                  if (nir_scalar_is_const(inner) &&
+                      nir_scalar_as_uint(inner) == 0x1111)
+                     saw_prim1 = true;
+               }
+            }
+         }
+      }
+   }
+   CHECK(stores == 1);
+   CHECK(saw_prim1);
+
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
+static void
+check_flat_f16_varying_narrowing(void)
+{
+   /* VS loads dynamic f16 and u16 from a global constant address so they cannot
+    * constant-fold away, then stores them to VAR0 (f16) and VAR1 (u16). */
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "flat16_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *u = nir_u2f32(&vb, nir_ishl_imm(&vb, nir_iand_imm(&vb, vid, 1), 1));
+   nir_def *v = nir_u2f32(&vb, nir_iand_imm(&vb, vid, 2));
+   nir_def *pos = nir_vec4(&vb, nir_fadd_imm(&vb, nir_fmul_imm(&vb, u, 2.0f), -1.0f),
+                           nir_fadd_imm(&vb, nir_fmul_imm(&vb, v, 2.0f), -1.0f),
+                           nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+   nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+
+   nir_def *dyn_addr = nir_iadd_imm(&vb, nir_load_root_agx(&vb), 64);
+   nir_def *f16_in = nir_load_global_constant(&vb, 1, 16, dyn_addr, .align_mul = 2);
+   nir_def *u16_in =
+      nir_load_global_constant(&vb, 1, 16, nir_iadd_imm(&vb, dyn_addr, 2),
+                               .align_mul = 2);
+   nir_io_semantics var0 = {.location = VARYING_SLOT_VAR0, .num_slots = 1};
+   nir_io_semantics var1 = {.location = VARYING_SLOT_VAR1, .num_slots = 1};
+   nir_store_output(&vb, f16_in, nir_imm_int(&vb, 0), .io_semantics = var0,
+                    .write_mask = 0x1, .src_type = nir_type_float16);
+   nir_store_output(&vb, u16_in, nir_imm_int(&vb, 0), .io_semantics = var1,
+                    .write_mask = 0x1, .src_type = nir_type_uint16);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "flat16_fs");
+   nir_def *f16 = nir_load_input(&fb, 1, 16, nir_imm_int(&fb, 0),
+                                 .io_semantics = var0,
+                                 .dest_type = nir_type_float16);
+   nir_def *u16 = nir_load_input(&fb, 1, 16, nir_imm_int(&fb, 0),
+                                 .io_semantics = var1,
+                                 .dest_type = nir_type_uint16);
+   nir_def *col = nir_vec4(&fb, nir_f2f32(&fb, f16), nir_u2f32(&fb, u16),
+                           nir_imm_float(&fb, 0.0f), nir_imm_float(&fb, 1.0f));
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, col, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_fs2cs_key key = {
+      .vs_id = 70,
+      .fs_id = 71,
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_base_type = HK_FS2CS_RT_FLOAT,
+      .pbe_set = 1,
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vb.shader, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+
+   /* Verify the flat float16 path does NOT use u2u16 on the float16 value
+    * (f2f32(f2f16(f2f32(f16_in))) may fold to f2f32(f16_in) via algebraic opt,
+    * whereas the broken path kept u2u16(f2f32(f16_in))). */
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_u2u16) {
+               nir_instr *src_instr = nir_def_instr(alu->src[0].src.ssa);
+               if (src_instr->type == nir_instr_type_alu)
+                  CHECK(nir_instr_as_alu(src_instr)->op != nir_op_f2f32);
+            }
+         }
+      }
+   }
+
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
+static void
+check_depth_clamp_and_clip_separation(void)
+{
+   /* Use z_ndc = 2.0 (outside [0, 1] and [-1, 1]) so depth clipping depends on
+    * HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE while z_frag clamping independently
+    * depends on HK_FS2CS_FLAG_DEPTH_CLAMP. */
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "z2_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *u = nir_u2f32(&vb, nir_ishl_imm(&vb, nir_iand_imm(&vb, vid, 1), 1));
+   nir_def *v = nir_u2f32(&vb, nir_iand_imm(&vb, vid, 2));
+   nir_def *pos = nir_vec4(&vb, nir_fadd_imm(&vb, nir_fmul_imm(&vb, u, 2.0f), -1.0f),
+                           nir_fadd_imm(&vb, nir_fmul_imm(&vb, v, 2.0f), -1.0f),
+                           nir_imm_float(&vb, 2.0f), nir_imm_float(&vb, 1.0f));
+   nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+   nir_shader *vs = vb.shader;
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fragcoord_fs");
+   nir_def *fc = nir_load_frag_coord(&fb);
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, fc, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_fs2cs_key key = {
+      .vs_id = 80,
+      .fs_id = 81,
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_base_type = HK_FS2CS_RT_FLOAT,
+      .pbe_set = 1,
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+
+   bool saw_clamp_flag = false;
+   bool saw_clip_disable_flag = false;
+   bool saw_fmin = false;
+   bool saw_fmax = false;
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_iand) {
+               for (unsigned i = 0; i < 2; ++i) {
+                  if (nir_src_is_const(alu->src[i].src)) {
+                     uint64_t v = nir_src_as_uint(alu->src[i].src);
+                     if (v == HK_FS2CS_FLAG_DEPTH_CLAMP)
+                        saw_clamp_flag = true;
+                     if (v == HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE)
+                        saw_clip_disable_flag = true;
+                  }
+               }
+            } else if (alu->op == nir_op_fmin) {
+               saw_fmin = true;
+            } else if (alu->op == nir_op_fmax) {
+               saw_fmax = true;
+            }
+         }
+      }
+   }
+   CHECK(saw_clamp_flag);
+   CHECK(saw_clip_disable_flag);
+   CHECK(saw_fmin && saw_fmax);
+
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vs);
+}
+
 int
 main(void)
 {
@@ -607,6 +893,10 @@ main(void)
    check_build_1tri_affine_txl_and_unswizzle();
    check_build_2tri_strip_fan_and_list();
    check_build_non_uniform_fallback_and_affine_ddx();
+   check_back_face_agx_lowering();
+   check_2tri_overlap_order_t1_wins();
+   check_flat_f16_varying_narrowing();
+   check_depth_clamp_and_clip_separation();
 
    glsl_type_singleton_decref();
    return 0;

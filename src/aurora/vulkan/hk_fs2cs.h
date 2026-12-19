@@ -56,12 +56,14 @@ enum hk_fs2cs_param_flags {
    HK_FS2CS_FLAG_DEPTH_CLAMP = BITFIELD_BIT(4),
    HK_FS2CS_FLAG_Z_NEG1_TO_1 = BITFIELD_BIT(5),
    HK_FS2CS_FLAG_PROVOKING_LAST = BITFIELD_BIT(6),
+   HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE = BITFIELD_BIT(7),
 };
 
 /* Per-dispatch uniform parameter block passed via root.draw.geometry_params. */
 struct hk_fs2cs_params {
    float vp_scale_x, vp_scale_y, vp_trans_x, vp_trans_y;
    float vp_z_scale, vp_z_bias;
+   float vp_min_z, vp_max_z;
    float vp_min_x, vp_max_x;
    float vp_min_y, vp_max_y;
 
