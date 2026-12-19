@@ -61,6 +61,9 @@ struct agx_texture_lower_options {
     * the primary mapping, so nothing else delivers
     * sparseResidencyNonResidentStrict for these reads. */
    bool sparse_buffer_residency;
+
+   /* Omit the raw-memory fallback for > 2^28-element integer texel buffers. */
+   bool no_long_buffer;
 };
 
 static_assert(AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET ==
@@ -919,7 +922,7 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
     * get a zero texel.
     */
    /* Long views have unsigned integer formats only. */
-   const bool may_be_long = !is_float;
+   const bool may_be_long = !is_float && !(options && options->no_long_buffer);
    if (fixed_format == AGX_BUFFER_NOT_RGB32 && !may_be_long)
       fixed_format = 0;
 
@@ -2664,7 +2667,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    const enum pipe_format format = nir_intrinsic_format(intr);
    const uint32_t format_kind =
       format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
-   if (buffer_metadata && rw &&
+   if (buffer_metadata && rw && !(options && options->no_long_buffer) &&
        nir_alu_type_get_base_type(data_type) != nir_type_float &&
        (format == PIPE_FORMAT_NONE || format_kind)) {
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
@@ -3831,7 +3834,9 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    const bool image_sideband = generation & AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
    const bool hw_txf_bounds = generation & AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
    const bool level_zero_extent = generation & AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT;
-   generation &= ~(AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT |
+   const bool no_long_buffer = generation & AGX_NIR_TEXTURE_NO_LONG_BUFFER;
+   generation &= ~(AGX_NIR_TEXTURE_NO_LONG_BUFFER |
+                   AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT |
                    AGX_NIR_TEXTURE_HW_TXF_BOUNDS |
                    AGX_NIR_TEXTURE_GENERATION_G18G |
                    AGX_NIR_TEXTURE_IMAGE_SIDEBAND);
@@ -3853,6 +3858,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       .hw_txf_bounds = hw_txf_bounds,
       .sparse_ro_offset = sparse_ro_offset,
       .sparse_buffer_residency = sparse_buffer_residency,
+      .no_long_buffer = no_long_buffer,
    };
 
    nir_tex_src_type_constraints tex_constraints = {

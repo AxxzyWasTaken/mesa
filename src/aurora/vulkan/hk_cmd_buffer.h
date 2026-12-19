@@ -1766,6 +1766,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
    uint32_t lod_bias_free_stages;
+   uint32_t long_texel_free_stages;
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
@@ -1978,6 +1979,11 @@ struct hk_graphics_state {
     * lowering that has a biased twin to switch to once a non-zero mipLodBias
     * sampler exists. */
    uint32_t lod_bias_free_stages;
+
+   /* Stages bound to an AGX3 shader compiled without long-texel-buffer
+    * lowering that has a long-texel twin to switch to once a > 2^28-element
+    * texel buffer view exists. */
+   uint32_t long_texel_free_stages;
 
    /* G17P: the twin of the bound fragment shader that reads its per-primitive
     * inputs from the bound mesh shader's records (hk_mesh_fs_twin()), or
@@ -5088,10 +5094,12 @@ struct hk_cmd_buffer {
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
    bool lazy_twin_needs_lod_bias;
+   bool lazy_twin_needs_long_texel;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
    uint32_t lazy_twin_patched_lod_bias;
+   uint32_t lazy_twin_patched_long_texel;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
 
@@ -5227,6 +5235,7 @@ struct hk_lazy_twin_site {
    bool needs_border;
    bool needs_minmax;
    bool needs_lod_bias;
+   bool needs_long_texel;
    uint32_t min_lod_unemulated_mask;
 
    uint64_t root_gpu;

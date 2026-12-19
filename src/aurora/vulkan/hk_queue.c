@@ -16125,7 +16125,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                 p_atomic_read(&pdev->border_emulation) ||
                 p_atomic_read(&pdev->minmax_emulation) ||
                 p_atomic_read(&pdev->min_lod_emulation_mask) ||
-                p_atomic_read(&pdev->lod_bias_emulation))) {
+                p_atomic_read(&pdev->lod_bias_emulation) ||
+                p_atomic_read(&pdev->long_texel_buffer))) {
       VkResult twin_res = hk_submit_patch_lazy_twin_sites(
          dev, submit->command_buffers, submit->command_buffer_count,
          force_full_lazy_twins);

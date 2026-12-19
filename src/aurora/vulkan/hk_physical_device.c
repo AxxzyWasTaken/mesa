@@ -2431,6 +2431,55 @@ hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 #endif
 }
 
+/* Like border emulation above: an AGX3 program that creates its first texel
+ * buffer view past 2^28 elements after compiling pipelines switches to
+ * long-texel twins and recalls the flag on the next run so pipelines compile
+ * with long-texel support immediately. */
+static bool
+hk_long_texel_buffer_key(struct hk_physical_device *pdev, cache_key key)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!pdev->vk.disk_cache)
+      return false;
+   static const char tag[] = "hk long texel buffer";
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   return true;
+#else
+   return false;
+#endif
+}
+
+void
+hk_long_texel_buffer_recall(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   size_t size;
+   if (!hk_long_texel_buffer_key(pdev, key))
+      return;
+   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+   if (seen)
+      p_atomic_set(&pdev->long_texel_buffer, 1);
+   free(seen);
+#endif
+}
+
+void
+hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   cache_key key;
+   if (hk_long_texel_buffer_key(pdev, key))
+      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+#endif
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2469,6 +2518,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
       hk_sparse_bda_residency_recall(pdev);
       hk_minmax_emulation_recall(pdev);
       hk_lod_bias_emulation_recall(pdev);
+      hk_long_texel_buffer_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;

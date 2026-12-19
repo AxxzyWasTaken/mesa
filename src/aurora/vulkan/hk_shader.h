@@ -871,6 +871,23 @@ struct hk_api_shader {
     * later sparse_bda twin applies LOD-bias lowering too. */
    bool sparse_bda_deferred_lod_bias;
 
+   /* Non-NULL for an AGX3 shader compiled without the > 2^28-element raw-memory
+    * texel-buffer fallback because no long texel buffer view existed yet:
+    * what its long-texel twin compiles from, and the twin once built
+    * (hk_long_texel_twin). */
+   struct hk_border_source *long_texel_source;
+
+   /* Compiled with the > 2^28-element integer texel-buffer raw-memory fallback
+    * that an AGX3 device without any long texel buffer view would have left
+    * out (serialized; refused there so a cache never hands out a long-texel
+    * binary unneeded). */
+   bool long_texel_lowered;
+
+   /* In-memory only: set on a long-texel twin cloned from a shader whose
+    * sparse_bda_source was captured before long-texel lowering, so a later
+    * sparse_bda twin applies long-texel lowering too. */
+   bool sparse_bda_deferred_long_texel;
+
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary
     * without it is refused by a device that enabled the feature). */
@@ -999,6 +1016,12 @@ struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
  * exists. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
+
+/* The long-texel-buffer twin of an AGX3 shader with a long_texel source,
+ * built on first use once a > 2^28-element texel buffer view exists.
+ * Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_long_texel_twin(struct hk_device *dev,
+                                         struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it

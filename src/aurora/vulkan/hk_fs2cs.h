@@ -243,6 +243,9 @@ bool hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
                                    VkImageAspectFlags feedback_loops);
 
 /* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
+bool hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd,
+                                struct hk_shader **vs_out,
+                                struct hk_shader **fs_out);
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t count, uint32_t instance_count,
                              uint32_t first, int32_t vertex_offset,

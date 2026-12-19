@@ -166,6 +166,16 @@ struct hk_physical_device {
     * (reusing promoted twins from disk_cache) and refuses demotions while
     * shaders without eligible sampling stay cached. */
    uint32_t lod_bias_emulation;
+
+   /* Set once a device of this GPU creates a texel buffer view past 2^28
+    * elements (hk_CreateBufferView or hk_texel_buffer_descriptor when
+    * raw_kind != 0). AGX3 shaders compiled before then omit the raw-memory
+    * fallback for integer texel buffers and switch to a long-texel twin when
+    * bound or drawn/dispatched (hk_long_texel_twin);
+    * hk_deserialize_api_shader_impl() eagerly promotes deferred-twin entries
+    * (reusing promoted twins from disk_cache) and refuses demotions while
+    * shaders without integer texel-buffer ops stay cached. */
+   uint32_t long_texel_buffer;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
@@ -216,6 +226,8 @@ void hk_minmax_emulation_recall(struct hk_physical_device *pdev);
 void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
+void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);
+void hk_long_texel_buffer_remember(struct hk_physical_device *pdev);
 
 void hk_get_device_properties(const struct agx_device *dev,
                               const struct hk_instance *instance,
