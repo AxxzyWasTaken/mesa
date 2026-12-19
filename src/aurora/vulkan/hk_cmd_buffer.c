@@ -6794,6 +6794,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
       case HK_G17P_RANGE_SOURCE_BLEND_CONST:
          root_src_mask |= BITFIELD_BIT(i);
          break;
+      case HK_G17P_RANGE_SOURCE_DRAW_PARAMS:
       case HK_G17P_RANGE_SOURCE_SET:
       case HK_G17P_RANGE_SOURCE_CONSTANT:
          break;
@@ -6905,6 +6906,11 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
          uint64_t address;
          if (root_mask & BITFIELD_BIT(i)) {
             address = root + launch->offset[i];
+         } else if (launch->source[i] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+            /* A separate upload, even when the rest of the vertex ranges
+             * use the graphics root. Resolve it again on every draw.
+             */
+            address = gfx->draw_params;
          } else if (launch->source[i] == HK_G17P_RANGE_SOURCE_SET) {
             const uint64_t base = gfx->descriptors.root.sets[launch->set[i]];
             address = base ? base + launch->offset[i] : AGX_ZERO_PAGE_ADDRESS;

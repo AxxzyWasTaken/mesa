@@ -2401,6 +2401,20 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
       CHECK(cmd->ioto.programs == 2);
       CHECK(cmd->state.gfx.g17p_ioto[0].loader == vs_loader);
 
+      const unsigned slot = hk_g17p_launch_slot_index(&linked_vs, NULL);
+      CHECK(hk_g17p_launch_slot_valid(&cmd->state.gfx, 0, slot));
+      const struct hk_g17p_launch *launch = &cmd->state.gfx.g17p_launch[0][slot];
+      CHECK(launch->simple_sources);
+      bool found_params = false;
+      for (unsigned j = 0; j < launch->count; ++j) {
+         if (launch->source[j] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+            CHECK(cmd->state.gfx.g17p_ioto[0].loader_ranges[j].address ==
+                  cmd->state.gfx.draw_params);
+            found_params = true;
+         }
+      }
+      CHECK(found_params);
+
       /* Adding identical draw ID reuses draw_id_ptr and keeps loader_program
        * stable across consecutive draws. */
       hk_cmd_upload_draw_id(cmd, 5);
