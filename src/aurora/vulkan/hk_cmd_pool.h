@@ -100,17 +100,19 @@ static inline unsigned
 hk_cmd_pool_span_cache_max(const struct agx_device *dev,
                            UNUSED enum hk_cmd_bo_type type)
 {
-   return !dev->is_virtio
-             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-             : HK_CMD_POOL_BO_MAX;
+   const unsigned base = !dev->is_virtio
+                            ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+                            : HK_CMD_POOL_BO_MAX;
+   return hk_cmd_ram_scale_cap(dev, base);
 }
 
 static inline unsigned
 hk_cmd_pool_ioto_span_cache_max(const struct agx_device *dev)
 {
-   return !dev->is_virtio
-             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-             : HK_CMD_POOL_BO_MAX;
+   const unsigned base = !dev->is_virtio
+                            ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+                            : HK_CMD_POOL_BO_MAX;
+   return hk_cmd_ram_scale_cap(dev, base);
 }
 
 static inline unsigned
