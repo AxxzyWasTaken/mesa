@@ -57,6 +57,12 @@ struct hk_descriptor_table {
     * allocations. */
    uint32_t *replay_free_table;
    uint32_t replay_free_count;
+
+   /* 1-bit-per-slot membership bitmap for free_table U replay_free_table,
+    * grown alongside table->alloc under table->mutex so
+    * hk_descriptor_table_is_freed_locked() is O(1). */
+   uint64_t *free_bitmap;
+   uint32_t free_bitmap_words;
 };
 
 static inline void *

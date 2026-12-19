@@ -30,6 +30,7 @@
 #include "hk_native_descriptor.h"
 #include "hk_native_descriptor_pack.h"
 #include "hk_physical_device.h"
+#include "util/os_time.h"
 #include "vk_alloc.h"
 
 struct test_fixture {
@@ -1176,6 +1177,156 @@ check_desc_table_size_mismatch_and_nulls(void)
 }
 
 static void
+check_desc_table_free_bitmap_high_churn(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+
+   /* Chunked table (8192 entries per 256 KiB chunk, up to 65536 entries) so
+    * free_bitmap grows and zeroes new words across multiple chunk expansions. */
+   struct hk_descriptor_table table;
+   assert(hk_descriptor_table_init(&f.dev, &table, 32, 8192, 65536) ==
+          VK_SUCCESS);
+   assert(table.free_bitmap != NULL && table.free_bitmap_words == 8192u / 64u);
+
+   uint8_t desc[32];
+   memset(desc, 0x7c, sizeof(desc));
+
+   /* 1. add_at() skipping across a chunk boundary pushes skipped indices onto
+    * free_table and must mark them freed in free_bitmap so remove() rejects
+    * double-frees on skipped entries. */
+   const uint32_t jump_idx = 8200u;
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                     jump_idx) == VK_SUCCESS);
+   assert(table.chunk_count == 2 && table.alloc == 16384u);
+   assert(table.free_bitmap_words == 16384u / 64u);
+   assert(table.free_count == jump_idx && table.next_desc == jump_idx + 1u);
+
+   /* Skipped slots are already freed: removing them again must be a no-op. */
+   hk_descriptor_table_remove(&f.dev, &table, 0);
+   hk_descriptor_table_remove(&f.dev, &table, 63);
+   hk_descriptor_table_remove(&f.dev, &table, 8191);
+   hk_descriptor_table_remove_replay(&f.dev, &table, 8199);
+   assert(table.free_count == jump_idx && table.replay_free_count == 0);
+
+   /* In-use slot at jump_idx rejects add_at() in O(1), then accepts once freed. */
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                     jump_idx) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   hk_descriptor_table_remove_replay(&f.dev, &table, jump_idx);
+   assert(table.replay_free_count == 1);
+   hk_descriptor_table_remove(&f.dev, &table, jump_idx);
+   hk_descriptor_table_remove_replay(&f.dev, &table, jump_idx);
+   assert(table.free_count == jump_idx && table.replay_free_count == 1);
+   assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
+                                     jump_idx) == VK_SUCCESS);
+   assert(table.replay_free_count == 0);
+   hk_descriptor_table_remove(&f.dev, &table, jump_idx);
+   assert(table.free_count == jump_idx + 1u);
+
+   /* Drain all skipped slots so table starts fresh for the 32,768-view churn. */
+   for (uint32_t i = 0; i <= jump_idx; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+             VK_SUCCESS);
+      assert(idx <= jump_idx);
+   }
+   assert(table.free_count == 0 && table.replay_free_count == 0);
+
+   /* 2. High-churn 32,768-view alloc -> remove -> double-free -> realloc
+    * proving O(1) remove speed and exact double-free protection across both
+    * normal and replay free lists. */
+   const uint32_t total = 32768u;
+   uint32_t *indices = calloc(total, sizeof(uint32_t));
+   uint8_t *seen = calloc(total, sizeof(uint8_t));
+   assert(indices != NULL && seen != NULL);
+
+   /* First jump_idx + 1 slots are already live; allocate the remainder up to
+    * 32,768 total live descriptors (mix normal + replay). */
+   for (uint32_t i = 0; i <= jump_idx; ++i)
+      indices[i] = i;
+   for (uint32_t i = jump_idx + 1u; i < total; ++i) {
+      uint32_t idx = UINT32_MAX;
+      if ((i & 3u) == 0) {
+         assert(hk_descriptor_table_add_replay(&f.dev, &table, desc,
+                                               sizeof(desc), &idx) ==
+                VK_SUCCESS);
+      } else {
+         assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc),
+                                        &idx) == VK_SUCCESS);
+      }
+      assert(idx < total);
+      indices[i] = idx;
+   }
+   assert(table.alloc == total && table.free_bitmap_words == total / 64u);
+   for (uint32_t w = 0; w < table.free_bitmap_words; ++w)
+      assert(table.free_bitmap[w] == 0);
+
+   const int64_t t0 = os_time_get_nano();
+   uint32_t expected_free = 0;
+   uint32_t expected_replay = 0;
+   for (uint32_t i = 0; i < total; ++i) {
+      if ((i & 3u) == 0) {
+         hk_descriptor_table_remove_replay(&f.dev, &table, indices[i]);
+         expected_replay++;
+      } else {
+         hk_descriptor_table_remove(&f.dev, &table, indices[i]);
+         expected_free++;
+      }
+   }
+   const int64_t remove_ns = os_time_get_nano() - t0;
+
+   assert(table.free_count == expected_free);
+   assert(table.replay_free_count == expected_replay);
+   for (uint32_t w = 0; w < table.free_bitmap_words; ++w)
+      assert(table.free_bitmap[w] == UINT64_MAX);
+
+   /* O(N^2) linear scan over 32,768 frees takes ~300-1000 ms; O(1) bitmap
+    * takes a few milliseconds. Keep a generous 250 ms ceiling for loaded CI. */
+   if (remove_ns > 250000000ll) {
+      fprintf(stderr,
+              "FAIL: 32768 descriptor removes took %.1f ms (expected O(1) bitmap)\n",
+              (double)remove_ns / 1e6);
+      exit(1);
+   }
+
+   /* Double-free and cross-list free across all 32,768 slots must be no-ops. */
+   for (uint32_t i = 0; i < total; ++i) {
+      hk_descriptor_table_remove(&f.dev, &table, indices[i]);
+      hk_descriptor_table_remove_replay(&f.dev, &table, indices[i]);
+   }
+   assert(table.free_count == expected_free);
+   assert(table.replay_free_count == expected_replay);
+
+   /* Re-allocate every replay and normal slot and verify zero duplicates and
+    * fully cleared free_bitmap. */
+   for (uint32_t i = 0; i < expected_replay; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add_replay(&f.dev, &table, desc, sizeof(desc),
+                                            &idx) == VK_SUCCESS);
+      assert(idx < total && !seen[idx]);
+      seen[idx] = 1;
+   }
+   assert(table.replay_free_count == 0);
+   for (uint32_t i = 0; i < expected_free; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, desc, sizeof(desc), &idx) ==
+             VK_SUCCESS);
+      assert(idx < total && !seen[idx]);
+      seen[idx] = 1;
+   }
+   assert(table.free_count == 0 && table.replay_free_count == 0);
+   for (uint32_t w = 0; w < table.free_bitmap_words; ++w)
+      assert(table.free_bitmap[w] == 0);
+
+   free(seen);
+   free(indices);
+   hk_descriptor_table_finish(&f.dev, &table);
+   assert(table.free_bitmap == NULL && table.free_bitmap_words == 0);
+   dt_fixture_finish(&f);
+}
+
+static void
 check_buffer_view_unsupported_formats(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G17P};
@@ -1723,6 +1874,8 @@ main(int argc, char **argv)
          check_desc_table_finish_uaf_and_va_null();
       } else if (!strcmp(argv[1], "--check-desc-table-size-mismatch-and-nulls")) {
          check_desc_table_size_mismatch_and_nulls();
+      } else if (!strcmp(argv[1], "--check-desc-table-free-bitmap-high-churn")) {
+         check_desc_table_free_bitmap_high_churn();
       } else if (!strcmp(argv[1], "--check-buffer-view-unsupported-formats")) {
          check_buffer_view_unsupported_formats();
       } else if (!strcmp(argv[1], "--check-buffer-view-offset-range-alignment")) {
@@ -1750,6 +1903,7 @@ main(int argc, char **argv)
    check_desc_table_remove_double_free_oob();
    check_desc_table_finish_uaf_and_va_null();
    check_desc_table_size_mismatch_and_nulls();
+   check_desc_table_free_bitmap_high_churn();
    check_buffer_view_unsupported_formats();
    check_buffer_view_offset_range_alignment();
    check_buffer_view_windows_overflow_and_oom();
