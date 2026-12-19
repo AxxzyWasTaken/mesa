@@ -10377,6 +10377,78 @@ test_m5_fs2cs_compute_coalesce(void)
            (HK_SYNC_GFX | HK_SYNC_COMPUTE));
    }
 
+   /* 1b. hk_sync_can_reuse_fs2cs_cs_ex() accurately reports attachment overlap
+    *     against earlier FS2CS passes in open_cs (disjoint -> false,
+    *     overlapping even with loadOp=CLEAR -> true). */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      const int img_a = 1, img_b = 2;
+      const VkRect2D area = {.extent = {256, 256}};
+
+      /* First FS2CS pass writes img_a into cs. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img_a, 0, 0, 1, 256, 256, area,
+                                       false, false, true, true, false,
+                                       0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *vdm0 = test_alloc(sizeof(*vdm0));
+      vdm0->type = HK_CS_VDM;
+      list_addtail(&vdm0->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm0;
+      hk_sync_stream_created(cmd, vdm0, &cmd->current_cs.gfx, false);
+      const struct list_head *before = cmd->control_streams.prev;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+      hk_sync_pass_fill(cmd, &img_a, 0, 0, 1);
+      hk_sync_replace_render(cmd, vdm0, before);
+      list_del(&vdm0->node);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+
+      /* Second FS2CS pass writes disjoint img_b -> overlaps_cs == false. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img_b, 0, 0, 1, 256, 256, area,
+                                       false, false, true, true, false,
+                                       0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *vdm1 = test_alloc(sizeof(*vdm1));
+      vdm1->type = HK_CS_VDM;
+      list_addtail(&vdm1->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm1;
+      hk_sync_stream_created(cmd, vdm1, &cmd->current_cs.gfx, false);
+      bool overlaps_disjoint = true;
+      T("M5 FS2CS->FS2CS disjoint attachment reports overlaps_cs=false",
+        hk_sync_can_reuse_fs2cs_cs_ex(cmd, vdm1, cs, &overlaps_disjoint) &&
+           !overlaps_disjoint);
+      hk_sync_pass_fill(cmd, &img_b, 0, 0, 1);
+      hk_sync_replace_render_into_cs(cmd, vdm1, cs, HK_SYNC_GFX);
+      list_del(&vdm1->node);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+
+      /* Third FS2CS pass overwrites img_a (loadOp=CLEAR) -> overlaps_cs == true. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img_a, 0, 0, 1, 256, 256, area,
+                                       false, false, true, true, false,
+                                       0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *vdm2 = test_alloc(sizeof(*vdm2));
+      vdm2->type = HK_CS_VDM;
+      list_addtail(&vdm2->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm2;
+      hk_sync_stream_created(cmd, vdm2, &cmd->current_cs.gfx, false);
+      bool overlaps_same = false;
+      T("M5 FS2CS->FS2CS overlapping attachment reports overlaps_cs=true",
+        hk_sync_can_reuse_fs2cs_cs_ex(cmd, vdm2, cs, &overlaps_same) &&
+           overlaps_same);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+   }
+
    /* 2. FS2CS -> barrier(GFX -> COMPUTE) -> plain COMPUTE on M5:
     *    hk_sync_check_cs() keeps the FS2CS stream open and unions COMPUTE. */
    {

@@ -1296,17 +1296,34 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       HK_SYNC_GFX | (needs_gfx_mem ? HK_SYNC_GFX_MEM : 0);
 
    struct hk_cs *open_cs = cmd->current_cs.cs;
+   bool overlaps_open_cs = false;
    const bool can_coalesce =
       hk_fs2cs_cs_coalesceable(open_cs) &&
-      hk_sync_can_reuse_fs2cs_cs(cmd, vdm_cs, open_cs);
+      hk_sync_can_reuse_fs2cs_cs_ex(cmd, vdm_cs, open_cs, &overlaps_open_cs);
    struct hk_cs *target_cs = NULL;
    void *dispatch_record = NULL;
 
    if (can_coalesce) {
-      const bool alias_scope = hk_cmd_alias_scope(cmd);
-      if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
-         hk_ensure_cs_has_space(cmd, open_cs, AGX3_CDM_BARRIER_SIZE);
-         hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+      /* hk_CmdPipelineBarrier2() already emitted the required CDM visibility
+       * flush for any RAW/WAW barrier on open_cs (and kept the weak ordering
+       * barrier for pure WAR/execution-only or disjoint attachment-only
+       * barriers), while hk_agx3_prepare_cdm_dispatch_ex() materializes any
+       * deferred SSBO/transfer flush. Only emit a visibility flush here when
+       * this pass overlaps an attachment already written by open_cs, or when
+       * an internal hk_sync_barrier() cut on open_cs bypassed
+       * hk_CmdPipelineBarrier2() (leaving app_dispatch_end armed). */
+      const bool unbarriered_dep =
+         (vdm_cs->sync.dep[HK_SYNC_CDM].cut == open_cs ||
+          vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut == open_cs) &&
+         open_cs->app_dispatch_end == open_cs->current;
+      if (overlaps_open_cs || unbarriered_dep) {
+         const bool alias_scope = hk_cmd_alias_scope(cmd);
+         if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
+            hk_ensure_cs_has_space(cmd, open_cs, AGX3_CDM_BARRIER_SIZE);
+            hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+         }
+         if (!alias_scope)
+            hk_cdm_note_alias_site(cmd, open_cs);
       }
 
       if (!hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
@@ -1323,6 +1340,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          const struct hk_image_view *iv = render->color_att[i].iview;
          const uint32_t l0 = iv->vk.base_array_layer;
          hk_sync_pass_fill(cmd, iv->vk.image, iv->vk.base_mip_level, l0, l0 + 1);
+         open_cs->fs2cs_dirty_att_bloom |=
+            hk_image_att_bloom_cmd(cmd, iv->vk.image);
       }
       hk_sync_replace_render_into_cs(cmd, vdm_cs, open_cs, stream_kinds);
       if (unlikely(hk_fs2cs_stats_enabled()))
@@ -1358,6 +1377,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          const struct hk_image_view *iv = render->color_att[i].iview;
          const uint32_t l0 = iv->vk.base_array_layer;
          hk_sync_pass_fill(cmd, iv->vk.image, iv->vk.base_mip_level, l0, l0 + 1);
+         cdm_cs->fs2cs_dirty_att_bloom |=
+            hk_image_att_bloom_cmd(cmd, iv->vk.image);
       }
       hk_sync_replace_render(cmd, vdm_cs, before_fills);
    }

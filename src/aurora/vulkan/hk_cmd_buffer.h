@@ -2817,6 +2817,9 @@ struct hk_cs {
     * continuation chunks whose finished predecessors were already cache-cleaned
     * on jump; cleared if any external jump links this stream. */
    bool chunk_only_linked;
+   /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
+    * since the last strong visibility flush (cleared on strong flush). */
+   uint64_t fs2cs_dirty_att_bloom;
 
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
