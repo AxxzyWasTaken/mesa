@@ -391,7 +391,13 @@ hk_CreateSampler(VkDevice device,
    }
 
    bool deferred_rgba4_border = false;
-   if (is_native_agx3 && agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
+   /* G17S uses Gen10 descriptors with the same alternate heap slots.
+    * Keep comparison samplers on the existing depth-gather path. */
+   const bool defer_g17s =
+      dev->dev.chip == AGX_CHIP_G17S && workaround_rgba4 &&
+      !info->compareEnable && !HK_PERF(dev, NOBORDER);
+   if ((is_native_agx3 || defer_g17s) &&
+       agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
        !capture && !replay && !sampler->vk.ycbcr_conversion &&

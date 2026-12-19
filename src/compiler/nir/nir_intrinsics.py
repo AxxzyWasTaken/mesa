@@ -2945,6 +2945,11 @@ intrinsic("bindless_image_agx", [1], dest_comp=1, bit_sizes=[32],
 intrinsic("bindless_sampler_agx", [1, 1], dest_comp=1, bit_sizes=[16],
           indices=[DESC_SET], flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# HK variant selection before AGX compilation. The three inputs are the
+# native heap index, signed clamp-to-zero field, and alternate white index.
+intrinsic("hk_border_sampler_agx", [1, 1, 1], dest_comp=1, bit_sizes=[16],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Intel-specific query for loading from the isl_image_param struct passed
 # into the shader as a uniform.  The variable is a deref to the image
 # variable. The const index specifies which of the six parameters to load.
