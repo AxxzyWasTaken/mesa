@@ -673,10 +673,10 @@ test_cgroup_memory_budget(struct hk_device *dev)
    agx_bo_cache_evict_all(&dev->dev);
 
    sibling_snapshot = 0;
-   cache_bo(dev, 128 * MIB);
+   cache_bo(dev, 64 * MIB);
    sibling_snapshot = limit;
    pdev->budget_sample.when_ns = 0;
-   assert(budget_headroom(pdev) == 128 * MIB);
+   assert(budget_headroom(pdev) == 64 * MIB);
    agx_bo_cache_evict_all(&dev->dev);
 
    /* 4. On a 128 GiB host (reserve 2.56 GiB > 2 GiB cgroup limit), the host
