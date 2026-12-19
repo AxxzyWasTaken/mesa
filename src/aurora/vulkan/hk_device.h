@@ -209,9 +209,11 @@ struct hk_device {
 
    /* Host-CPU async query copy controls and fast-path atomic counters.
     * host_qcopy_enabled is computed once at device creation from HK_HOST_QCOPY
-    * and hk_queue_host_qcopy_supported() so non-native-AGX3 chips pay zero
+    * and hk_queue_host_qcopy_supported() so non-AGX3-path chips pay zero
     * tracking overhead. When host_qcopy_inflight == 0, submits and teardown
-    * skip all host-qcopy worker locks. */
+    * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
+    * jobs that own deferred user output signals (excluding pure ts_alias jobs
+    * whose signals stayed on the kernel submit). */
    bool host_qcopy_enabled;
    bool host_qcopy_stats;
    /* Submit-time detachment of deferred graphics-scoped leading timestamps
@@ -221,6 +223,7 @@ struct hk_device {
    bool ts_alias_pack_enabled;
    bool empty_cdm_coalesce_enabled;
    int32_t host_qcopy_inflight;
+   int32_t host_qcopy_signal_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;

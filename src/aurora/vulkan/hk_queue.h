@@ -78,6 +78,11 @@ struct hk_host_qcopy_worker {
    uint64_t next_point;
    uint64_t completed_point;
    int32_t inflight;
+   /* Active jobs that write VkBuffers (op_count > 0) or own deferred user
+    * output signals (signal_count > 0), requiring subsequent signal-bearing
+    * submissions on this queue to FIFO-defer their signals behind the worker.
+    * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
+   int32_t signal_barrier_inflight;
 
    /* Active struct hk_host_qcopy_job nodes in FIFO order. */
    struct list_head jobs;
@@ -621,7 +626,7 @@ hk_queue_host_qcopy_supported(const struct agx_device *dev,
                               bool host_qcopy_enabled)
 {
    return host_qcopy_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_SYNC) && agx_chip_native_agx3(dev->chip);
+          !(dev->debug & AGX_DBG_SYNC) && agx_chip_agx3bc_path(dev->chip);
 }
 
 /* Whether a device may elide pure VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool
@@ -712,6 +717,9 @@ void hk_device_wait_host_qcopy_idle(struct hk_device *dev);
 void hk_device_wait_host_qcopy_range(struct hk_device *dev,
                                      uint32_t pool_handle, uint64_t start_B,
                                      uint64_t end_B);
+void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
+                                           uint32_t pool_handle,
+                                           uint64_t start_B, uint64_t end_B);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(
@@ -723,6 +731,11 @@ VkResult hk_host_qcopy_enqueue_direct(
    struct hk_device *dev, struct hk_queue *queue, uint64_t wait_point,
    uint64_t empty_wait_point, const struct hk_host_qcopy_op *ops,
    unsigned op_count, uint32_t alias_gen, uint32_t signal_count,
+   const struct vk_sync_signal *signals);
+VkResult hk_host_qcopy_enqueue_ts_alias_direct(
+   struct hk_device *dev, struct hk_queue *queue, uint64_t wait_point,
+   uint64_t empty_wait_point, const struct hk_host_ts_alias_op *ops,
+   unsigned op_count, uint32_t signal_count,
    const struct vk_sync_signal *signals);
 
 VkResult hk_queue_init(struct hk_device *dev,
