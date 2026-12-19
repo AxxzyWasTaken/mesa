@@ -408,9 +408,27 @@ agx_liveness_tls_key_init(void)
       tss_create(&agx_liveness_tls_key, agx_liveness_tls_dtor) == thrd_success;
 }
 
+/* Cap the reusable per-thread dense-liveness slab at 256 KiB (32768 x 64-bit
+ * words). Typical and medium-large shaders (e.g. up to ~128 blocks x 4096 SSAs)
+ * stay zero-alloc in TLS, while rare uber-shaders needing up to 16 MiB fall
+ * back to an ephemeral calloc()/free() slab so physical pages are returned to
+ * the OS immediately instead of pinning 16-32 MiB on every compile thread for
+ * the process lifetime. */
+#define AGX_LIVENESS_TLS_MAX_WORDS64 (32u * 1024u)
+
+size_t
+agx_liveness_tls_slab_bytes(void)
+{
+   const struct agx_liveness_tls *tls = agx_liveness_tls_ptr;
+   return tls ? tls->slab_cap * sizeof(uint64_t) : 0;
+}
+
 static uint64_t *
 agx_liveness_tls_acquire_slab(size_t need_words64)
 {
+   if (need_words64 > AGX_LIVENESS_TLS_MAX_WORDS64)
+      return NULL;
+
    struct agx_liveness_tls *tls = agx_liveness_tls_ptr;
    if (!tls) {
       call_once(&agx_liveness_tls_once, agx_liveness_tls_key_init);
@@ -430,7 +448,8 @@ agx_liveness_tls_acquire_slab(size_t need_words64)
    }
 
    if (need_words64 > tls->slab_cap) {
-      size_t new_cap = MAX2(need_words64, tls->slab_cap * 2);
+      size_t new_cap = MIN2(MAX2(need_words64, tls->slab_cap * 2),
+                            (size_t)AGX_LIVENESS_TLS_MAX_WORDS64);
       uint64_t *new_slab = calloc(new_cap, sizeof(uint64_t));
       if (!new_slab)
          return NULL;

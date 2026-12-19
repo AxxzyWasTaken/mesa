@@ -1325,11 +1325,25 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
        (ctx->stage == MESA_SHADER_FRAGMENT &&
         ctx->key->fs.ignore_tib_dependencies))
       return false;
+   bool has_pub = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
+          !I->agx3_tex_coords_staged && I->nr_srcs == 3) {
+         has_pub = true;
+         break;
+      }
+   }
+   if (!has_pub)
+      return false;
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
    agx_block **def_block = rzalloc_array(ctx, agx_block *, ctx->alloc);
    unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
-   if (!defs || !def_block || !uses)
+   if (!defs || !def_block || !uses) {
+      ralloc_free(defs);
+      ralloc_free(def_block);
+      ralloc_free(uses);
       return false;
+   }
    bool immutable = true;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -1507,5 +1521,8 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
       }
    }
+   ralloc_free(defs);
+   ralloc_free(def_block);
+   ralloc_free(uses);
    return progress;
 }

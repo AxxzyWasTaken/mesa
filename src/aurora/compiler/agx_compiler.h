@@ -2029,6 +2029,7 @@ void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
                                    unsigned num_copies, agx_index temp);
 
 void agx_compute_liveness(agx_context *ctx);
+size_t agx_liveness_tls_slab_bytes(void);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
