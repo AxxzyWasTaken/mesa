@@ -1313,7 +1313,9 @@ TEST(FeatureMatchingOpts, RematComputeSysvalForIfIcmpRespectsExecMask)
 
 /* Reject sysval rematerialization for non-thread-constant SRs, shaders that
  * write uniforms (UNIFORM_STORE or uniform dest), preambles, non-compute
- * stages, non-AGX3 encodings, and uses at strictly deeper loop depth. */
+ * stages, and uses at strictly deeper loop depth on both AGX2 and AGX3C.
+ * Positive AGX2 compute case (mode 3) rematerializes thread-constant SR+IADD
+ * across the high-pressure loop. */
 TEST(FeatureMatchingOpts, RejectUnsafeComputeSysvalRemat)
 {
    for (unsigned mode = 0; mode < 7; ++mode) {
@@ -1361,7 +1363,19 @@ TEST(FeatureMatchingOpts, RejectUnsafeComputeSysvalRemat)
       agx_unit_test(b, acc);
       agx_stop(b);
 
-      EXPECT_FALSE(agx_opt_sink_immediates(ctx)) << "mode=" << mode;
+      if (mode == 3) {
+         EXPECT_TRUE(agx_opt_sink_immediates(ctx)) << "mode=" << mode;
+         agx_validate(ctx, "test_agx2_sysval_remat");
+         unsigned post_sr = 0;
+         agx_foreach_instr_in_block(b_post, I) {
+            if (I->op == AGX_OPCODE_GET_SR &&
+                I->sr == AGX_SR_THREAD_POSITION_IN_GRID_X)
+               post_sr++;
+         }
+         EXPECT_EQ(post_sr, 1u);
+      } else {
+         EXPECT_FALSE(agx_opt_sink_immediates(ctx)) << "mode=" << mode;
+      }
       ralloc_free(memctx);
    }
 }
