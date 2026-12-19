@@ -5990,3 +5990,132 @@ TEST(M5CopySchedule, LowPressureFastExitSkipsRemat)
       ralloc_free(mem);
    }
 }
+
+/* AGX3B fragment loops containing non-coherent device loads alongside texture
+ * samples hoist texture samples ahead of independent ALU (matching AGX3C's
+ * frag_loop_unsafe_memory gate), while coherent device loads keep pressure
+ * order. */
+TEST(M5CopySchedule, Agx3bFragmentLoopHoistsSamplesWithNonCoherentLoad)
+{
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      for (bool coherent : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " coherent=" << coherent);
+         copy_shader s;
+         copy_shader_init(&s, MESA_SHADER_FRAGMENT, true);
+         s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         s.key.dev.chip = chip;
+         agx_builder *b = s.b;
+
+         b->cursor = agx_after_block(agx_start_block(b->shader));
+         agx_index addr = agx_preload(b, agx_register(0, AGX_SIZE_64));
+         agx_index vig_in = agx_preload(b, agx_register(8, AGX_SIZE_32));
+         agx_index coords = make_2d_coords(b, 4, 6);
+
+         b->cursor = agx_after_block(s.body);
+         agx_index ld_val = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *ld = agx_device_load_to(b, ld_val, addr, agx_immediate(0),
+                                            AGX_FORMAT_I32, 1, 0, false);
+         ld->coherent = coherent;
+
+         agx_index vig = agx_fmul(b, vig_in, vig_in);
+         vig = agx_fadd(b, vig, ld_val);
+
+         agx_index tex0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *smp0 = agx_texture_sample_to(
+            b, tex0, coords, agx_zero(), agx_zero(), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         smp0->mask = 0x7;
+         agx_instr *sp0 = agx_split(b, 4, tex0);
+         for (unsigned c = 0; c < 4; ++c)
+            sp0->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+         agx_index acc = agx_fmul(b, sp0->dest[0], vig);
+
+         agx_index tex1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *smp1 = agx_texture_sample_to(
+            b, tex1, coords, agx_zero(), agx_zero(), agx_immediate(1),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         smp1->mask = 0x7;
+         agx_instr *sp1 = agx_split(b, 4, tex1);
+         for (unsigned c = 0; c < 4; ++c)
+            sp1->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+         acc = agx_fadd(b, acc, agx_fmul(b, sp1->dest[0], vig));
+         agx_unit_test(b, acc);
+
+         agx_validate(b->shader, "before");
+         agx_ilp_schedule(b->shader);
+         agx_validate(b->shader, "after");
+
+         unsigned samples_before_first_fmul = 0;
+         agx_foreach_instr_in_block(s.body, I) {
+            if (I->op == AGX_OPCODE_FMUL)
+               break;
+            samples_before_first_fmul += I->op == AGX_OPCODE_TEXTURE_SAMPLE;
+         }
+         if (!coherent)
+            EXPECT_EQ(samples_before_first_fmul, 2u);
+         else
+            EXPECT_EQ(samples_before_first_fmul, 0u);
+         ralloc_free(s.mem);
+      }
+   }
+}
+
+/* AGX3B fragment loops with chained device_load -> texture_sample pairs
+ * (clustered lighting / shadow cascades) batch both device loads before the
+ * first dependent FMUL inside the occupancy step. */
+TEST(M5CopySchedule, Agx3bFragmentLoopBatchesChainedDeviceLoadsAndSamples)
+{
+   for (agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_FRAGMENT, true);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      s.key.dev.chip = chip;
+      agx_builder *b = s.b;
+
+      b->cursor = agx_after_block(agx_start_block(b->shader));
+      agx_index addr = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index w = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      b->cursor = agx_after_block(s.body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned k = 0; k < 2; ++k) {
+         agx_index u = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, u, addr, agx_immediate(k * 4), AGX_FORMAT_I32,
+                            1, 0, false);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = u;
+         col->src[1] = y;
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *smp = agx_texture_sample_to(
+            b, tex, coords, agx_zero(), agx_zero(), agx_immediate(k),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         smp->mask = 0x7;
+         agx_instr *sp = agx_split(b, 4, tex);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, agx_fmul(b, sp->dest[0], w));
+      }
+      agx_unit_test(b, acc);
+
+      agx_validate(b->shader, "before");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after");
+
+      unsigned loads_before_first_fmul = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_FMUL)
+            break;
+         loads_before_first_fmul += I->op == AGX_OPCODE_DEVICE_LOAD;
+      }
+      EXPECT_EQ(loads_before_first_fmul, 2u) << "chip " << chip;
+      ralloc_free(s.mem);
+   }
+}
