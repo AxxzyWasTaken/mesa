@@ -870,8 +870,8 @@ TEST_P(SpillWord, JoinWordOnLoopExit)
 
 INSTANTIATE_TEST_SUITE_P(Spill, SpillWord, testing::Bool());
 
-/* Before AGX3 nothing is repeated, pairs included */
-TEST_F(SpillRepeatPair, Agx2IsFilled)
+/* AGX2 now repeats cheap pure ALU chains instead of spilling them to scratch */
+TEST_F(SpillRepeatPair, Agx2RepeatsPureAluPair)
 {
    key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    key.dev.chip = AGX_CHIP_G14G;
@@ -886,8 +886,8 @@ TEST_F(SpillRepeatPair, Agx2IsFilled)
    spill();
 
    counts n = count();
-   EXPECT_EQ(n.stores, 1u);
-   EXPECT_EQ(n.fills, 1u);
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
 }
 
 TEST_F(SpillRepeatPair, RepeatsHalfFloatAndExtract)
