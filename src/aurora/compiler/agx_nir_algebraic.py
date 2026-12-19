@@ -621,6 +621,101 @@ fold_selected_f2i32 = [
 # free source modifier on AGX3 f32add). Only non-exact (~) ops without
 # SignedZeroInfNanPreserve (nnan,ninf,nsz) match, preserving precise /
 # NoContraction and VK_KHR_shader_float_controls semantics.
+# Bit-exact IEEE-754 finite/NaN/Inf predicate folding:
+# - Ordered comparisons (flt/fge/feq) already return false for NaN, so ANDing
+#   them with feq(x, x) (!isnan(x)) is redundant.
+# - !isnan(x) && !isinf(x)  <==>  fabs(x) < +inf  (1 fcmp instead of 4-6 ops).
+# - isnan(x) || isinf(x)    <==>  !(fabs(x) < +inf).
+# - Vector !(any(isnan(v)) || any(isinf(v))) && c <==> all(|v| < +inf) && c.
+# Every transform preserves exact NaN, +/-Inf, +/-0, and subnormal semantics.
+opt_isfinite = [
+    # Redundant feq(x, x) with ordered float comparisons
+    (('bcsel', ('feq', 'x@32', 'x'), ('flt', 'x', 'y'), False), ('flt', 'x', 'y')),
+    (('bcsel', ('feq', 'x@32', 'x'), ('flt', 'y', 'x'), False), ('flt', 'y', 'x')),
+    (('bcsel', ('feq', 'x@32', 'x'), ('fge', 'x', 'y'), False), ('fge', 'x', 'y')),
+    (('bcsel', ('feq', 'x@32', 'x'), ('fge', 'y', 'x'), False), ('fge', 'y', 'x')),
+    (('bcsel', ('feq', 'x@32', 'x'), ('feq', 'x', 'y'), False), ('feq', 'x', 'y')),
+    (('bcsel', ('flt', 'x@32', 'y'), ('feq', 'x', 'x'), False), ('flt', 'x', 'y')),
+    (('bcsel', ('flt', 'y@32', 'x'), ('feq', 'x', 'x'), False), ('flt', 'y', 'x')),
+    (('bcsel', ('fge', 'x@32', 'y'), ('feq', 'x', 'x'), False), ('fge', 'x', 'y')),
+    (('bcsel', ('fge', 'y@32', 'x'), ('feq', 'x', 'x'), False), ('fge', 'y', 'x')),
+    (('iand', ('feq', 'x@32', 'x'), ('flt', 'x', 'y')), ('flt', 'x', 'y')),
+    (('iand', ('feq', 'x@32', 'x'), ('flt', 'y', 'x')), ('flt', 'y', 'x')),
+    (('iand', ('feq', 'x@32', 'x'), ('fge', 'x', 'y')), ('fge', 'x', 'y')),
+    (('iand', ('feq', 'x@32', 'x'), ('fge', 'y', 'x')), ('fge', 'y', 'x')),
+
+    # Exact isfinite(x): (x == x) && (|x| != +inf)  <==>  |x| < +inf
+    (('bcsel', ('feq', 'x@32', 'x'), ('fneu', ('fabs', 'x'), float('inf')), False),
+     ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf'))),
+    (('bcsel', ('fneu', ('fabs', 'x@32'), float('inf')), ('feq', 'x', 'x'), False),
+     ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf'))),
+    (('iand', ('feq', 'x@32', 'x'), ('fneu', ('fabs', 'x'), float('inf'))),
+     ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf'))),
+
+    # Nested 3-way: (x == x) && (|x| != +inf) && c  <==>  (|x| < +inf) && c
+    (('bcsel', ('feq', 'x@32', 'x'),
+      ('bcsel', ('fneu', ('fabs', 'x'), float('inf')), 'c@1', False), False),
+     ('bcsel', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')), 'c', False)),
+    (('bcsel', ('feq', 'x@32', 'x'),
+      ('bcsel', 'c@1', ('fneu', ('fabs', 'x'), float('inf')), False), False),
+     ('bcsel', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')), 'c', False)),
+    (('bcsel', ('fneu', ('fabs', 'x@32'), float('inf')),
+      ('bcsel', ('feq', 'x', 'x'), 'c@1', False), False),
+     ('bcsel', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')), 'c', False)),
+    (('bcsel', ('fneu', ('fabs', 'x@32'), float('inf')),
+      ('bcsel', 'c@1', ('feq', 'x', 'x'), False), False),
+     ('bcsel', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')), 'c', False)),
+
+    # Exact !isfinite(x): (|x| == +inf) || (x != x)  <==>  !(|x| < +inf)
+    (('bcsel', ('feq', ('fabs', 'x@32'), float('inf')), True, ('fneu', 'x', 'x')),
+     ('inot', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')))),
+    (('bcsel', ('fneu', 'x@32', 'x'), True, ('feq', ('fabs', 'x'), float('inf'))),
+     ('inot', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')))),
+    (('ior', ('feq', ('fabs', 'x@32'), float('inf')), ('fneu', 'x', 'x')),
+     ('inot', ('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', 'x'), float('inf')))),
+]
+
+def _or_tree(items):
+    t = items[-1]
+    for it in reversed(items[:-1]):
+        t = ('bcsel', it, True, t)
+    return t
+
+def _and_chain(items, tail):
+    t = tail
+    for it in reversed(items):
+        t = ('bcsel', it, t, False)
+    return t
+
+for _vars in (('p@32', 'q@32'),
+              ('p@32', 'q@32', 'r@32'),
+              ('p@32', 'q@32', 'r@32', 's@32')):
+    _raw = [v.split('@')[0] for v in _vars]
+    _nan_t = _or_tree([('fneu', v, r) for v, r in zip(_vars, _raw)])
+    _inf_t = _or_tree([('feq', ('fabs', r), float('inf')) for r in _raw])
+    _fin_list = [('flt(preserve_nan_inf)', ('fabs(preserve_nan_inf)', r), float('inf')) for r in _raw]
+    _all_fin_c = _and_chain(_fin_list, 'c')
+    _any_bad = ('inot', _and_chain(_fin_list[:-1], _fin_list[-1]))
+    opt_isfinite.extend([
+        (('bcsel', _nan_t, False, ('bcsel', _inf_t, False, 'c@1')), _all_fin_c),
+        (('bcsel', _inf_t, False, ('bcsel', _nan_t, False, 'c@1')), _all_fin_c),
+        (('bcsel', _nan_t, True, _inf_t), _any_bad),
+        (('bcsel', _inf_t, True, _nan_t), _any_bad),
+    ])
+
+# Simplify texel-snap fract cancellation:
+#   (a*b + f) - ((a*b + e) - d)  -->  d + (f - e)
+opt_ffma_offset_cancel = [
+    (('~fadd(nnan,ninf,nsz)',
+      ('fneg', ('~fadd(nnan,ninf,nsz)', ('~ffma(nnan,ninf,nsz)', 'a@32', 'b@32', '#e'), ('fneg', 'd@32'))),
+      ('~ffma(nnan,ninf,nsz)', 'a', 'b', '#f')),
+     ('fadd', 'd', ('fsub', 'f', 'e'))),
+    (('~fadd(nnan,ninf,nsz)',
+      ('fneg', ('~fadd(nnan,ninf,nsz)', ('fneg', 'd@32'), ('~ffma(nnan,ninf,nsz)', 'a@32', 'b@32', '#e'))),
+      ('~ffma(nnan,ninf,nsz)', 'a', 'b', '#f')),
+     ('fadd', 'd', ('fsub', 'f', 'e'))),
+]
+
 opt_flrp_contract = [
     (('~ffma(nnan,ninf,nsz)',
       ('~fadd(nnan,ninf,nsz)', 1.0, ('fneg', 't')), 'a',
@@ -1045,6 +1140,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +
                                       opt_flrp_contract +
+                                      opt_isfinite +
+                                      opt_ffma_offset_cancel +
                                       fold_signed_pow2_idiv).render())
 
 
