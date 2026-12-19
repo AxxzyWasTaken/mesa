@@ -21482,10 +21482,17 @@ after_pre_ilp:
    /* The bottom-up register-pressure scheduler moves each load next to its
     * use, which serializes the memory round trips of small compute kernels
     * (the LLM decode chain: +1.7% tokens/s with it off, bit-identical
-    * results). AGX2 skips it on compute shaders. */
+    * results). AGX2 skips it on the first compute pass, but retries with
+    * pressure scheduling (AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST) when a compute
+    * shader spills. */
+   const bool agx2_pressure_first =
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
    bool skip_sched = (agx_compiler_debug & AGX_DBG_NOSCHED) ||
                      (nir->info.stage == MESA_SHADER_COMPUTE &&
-                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2);
+                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+                      !agx2_pressure_first);
    if (likely(!skip_sched)) {
       AGX_PASS(ctx, agx_pressure_schedule);
    }
@@ -21536,7 +21543,8 @@ after_pre_ilp:
     * schedule. */
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        ((nir->info.stage == MESA_SHADER_COMPUTE &&
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2) ||
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+         !agx2_pressure_first) ||
         ctx->m5_hoist_window != 0)) {
       agx_hoist_loads(ctx);
       agx_validate(ctx, "agx_hoist_loads");
@@ -27259,11 +27267,61 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    }
 
    if (!retry_remat && !m5_hoist && !retry_rt_budgets) {
+      const bool agx2_cs_spill_retry =
+         key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+         nir->info.stage == MESA_SHADER_COMPUTE &&
+         impl->function->is_entrypoint && !impl->function->is_preamble &&
+         !key->is_helper &&
+         !(agx_compiler_debug & (AGX_DBG_NOSCHED | AGX_DBG_SPILL));
+      const struct agx_shader_info saved_out = *out;
+      const struct agx_shader_key saved_key = *key;
+      const unsigned prefix = binary->size;
       struct agx_pre_ilp_snapshot snap = {0};
       bool r = agx_compile_function_nir_ex(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
          rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL, &snap, NULL);
+         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL,
+         agx2_cs_spill_retry ? &snap : NULL, NULL);
+      if (r && agx2_cs_spill_retry && agx_spill_ops(&out->stats) > 0 &&
+          out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+         struct util_dynarray trial = {0};
+         bool ok = true;
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            ok = data != NULL;
+            if (ok)
+               memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = saved_out;
+         struct agx_shader_key trial_key = saved_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         ok = ok && agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half, &shifted,
+            0, false, AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 0, 0, 0, NULL,
+            NULL, &snap, NULL);
+         if (ok &&
+             agx_spill_ops(&info.stats) < agx_spill_ops(&out->stats) &&
+             info.scratch_size <= out->scratch_size &&
+             agx_occupancy_for_register_count(info.nr_gprs).max_threads >=
+                agx_occupancy_for_register_count(out->nr_gprs).max_threads) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+         } else {
+            util_dynarray_fini(&trial);
+            char *buf = agx_refusal_buffer(false);
+            if (buf)
+               memcpy(buf, refusal, strlen(refusal) + 1);
+         }
+      }
       ralloc_free(snap.ctx);
       return r;
    }

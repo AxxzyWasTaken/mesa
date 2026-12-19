@@ -2965,3 +2965,85 @@ TEST_F(HoistLoads, Agx3BComputeSpillRaCapHoist)
    bad_shared.shared_loads = base.shared_loads + 1;
    EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad_shared, 16));
 }
+
+TEST_F(HoistLoads, Agx2SpillingComputeRetriesWithPressureSchedule)
+{
+   /* Build a 1024-thread workgroup AGX2 (G15S) compute shader (104-half file
+    * limit) that keeps 9 vec4 accumulators live across a series of global
+    * loads + SFU math. On the default AGX2 compute pass (no pressure schedule,
+    * agx_hoist_loads enabled), hoisting loads pushes live pressure past 104
+    * halves and forces spills. The AGX2 compute spill-retry re-runs from the
+    * pre-ILP snapshot with agx_pressure_schedule() enabled and load hoisting
+    * disabled, strictly reducing spills without regressing occupancy. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "agx2_spilling_compute_pressure_retry");
+   b.shader->info.workgroup_size[0] = 1024;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *in_base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *lane_off = nir_u2u64(&b, nir_imul_imm(&b, gid, 4096));
+   nir_def *row_base = nir_iadd(&b, in_base, lane_off);
+
+   constexpr unsigned A = 9;
+   nir_def *acc[A];
+   for (unsigned a = 0; a < A; ++a) {
+      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)a * 16);
+      acc[a] = nir_load_global(&b, 4, 32, addr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
+   }
+
+   for (unsigned step = 0; step < 12; ++step) {
+      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
+      nir_def *ld = nir_load_global(&b, 4, 32, addr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
+      nir_def *t = nir_fexp2(&b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * step)));
+      for (unsigned a = 0; a < A; ++a)
+         acc[a] = nir_fadd(&b, acc[a], nir_fmul(&b, t, nir_imm_float(&b, 0.5f + 0.05f * a)));
+   }
+
+   for (unsigned a = 0; a < A; ++a) {
+      nir_def *dst = nir_iadd(&b, out_base,
+                              nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
+      nir_intrinsic_set_align(store, 16, 0);
+   }
+
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+
+   /* Compile with fast_compile=true (default AGX2 pass, no spill retry) vs
+    * fast_compile=false (enables AGX2 compute pressure-first spill retry). */
+   agx_shader_key key_base = key;
+   key_base.fast_compile = true;
+   agx_shader_part base = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key_base, &base))
+      << agx_last_compile_refusal();
+   ASSERT_NE(base.binary, nullptr);
+
+   agx_shader_key key_opt = key;
+   agx_shader_part opt = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key_opt, &opt))
+      << agx_last_compile_refusal();
+   ASSERT_NE(opt.binary, nullptr);
+
+   ASSERT_GT(base.info.stats.spills + base.info.stats.fills, 0u);
+   EXPECT_LT(opt.info.stats.spills + opt.info.stats.fills,
+             base.info.stats.spills + base.info.stats.fills);
+   EXPECT_LE(opt.info.scratch_size, base.info.scratch_size);
+   EXPECT_GE(agx_occupancy_for_register_count(opt.info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(base.info.nr_gprs).max_threads);
+
+   free(base.binary);
+   free(opt.binary);
+   ralloc_free(b.shader);
+}
