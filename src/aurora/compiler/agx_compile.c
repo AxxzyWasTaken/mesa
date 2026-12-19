@@ -26660,6 +26660,29 @@ agx_effective_scratch_B(const struct agx_shader_info *info)
                MAX2(info->scratch_size, info->agx3_spectpr_scratch_size));
 }
 
+unsigned
+agx_occupancy_lift_max_steps(bool agx3b_main)
+{
+   return agx3b_main ? 6u : 2u;
+}
+
+unsigned
+agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
+                                   bool base_spilling,
+                                   const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand,
+                                   unsigned base_threads,
+                                   unsigned cand_threads)
+{
+   if (!agx3b_main || target == 0 || base_spilling || !base || !cand ||
+       cand_threads <= base_threads || agx_spill_ops(&cand->stats) ||
+       agx_effective_scratch_B(cand) || cand->stats.loop_cf_drains ||
+       cand->stats.cf_drains > base->stats.cf_drains)
+      return 0u;
+
+   return MAX2(2u, MIN2(32u, base->stats.native / 512u));
+}
+
 bool
 agx_m5_sampled_sched_better(const struct agx_shader_info *base,
                             const struct agx_shader_info *cand)
@@ -28215,8 +28238,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* Allow one follow-up occupancy step when a tier-lift trial succeeds. */
-   for (unsigned step = 0; step < 2; ++step) {
+   /* Allow one follow-up occupancy step when a tier-lift trial succeeds. On
+    * AGX3B keep stepping while each trial lifts a tier: every accepted step
+    * still has to pass the same zero-spill, zero-scratch, scoreboard and
+    * instruction-overhead gates below, and stops at the first tier that
+    * fails them. */
+   const unsigned max_occ_steps = agx_occupancy_lift_max_steps(agx3b_main);
+   for (unsigned step = 0; step < max_occ_steps; ++step) {
       const bool spilling = agx_spill_ops(&out->stats) != 0;
       const bool had_ra_spills =
          out->ra_spill_ops != 0 || out->ra_spill_bytes != 0;
@@ -28448,11 +28476,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             ok && info.nr_gprs
                ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
                : 0;
+         /* A clean AGX3B tier lift may add a few scoreboard wait carriers:
+          * the pressure-first schedule that frees registers interleaves
+          * consumers closer to their loads. Allow up to one carrier per 512
+          * native instructions (at least 2, at most 32) as long as nothing
+          * spills, no control-flow drain is added and memory loads stay
+          * within budget. */
+         const unsigned agx3b_occ_carrier_slack =
+            ok ? agx3b_occupancy_lift_carrier_slack(
+                    agx3b_main, target, spilling, out, &info, threads,
+                    cand_threads)
+               : 0u;
          const bool clean_big_occ_lift =
             agx3b_main && target != 0 && !spilling && ok &&
             cand_threads > threads && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info) &&
-            info.stats.carriers <= out->stats.carriers &&
+            info.stats.carriers <= out->stats.carriers + agx3b_occ_carrier_slack &&
             info.stats.cf_drains <= out->stats.cf_drains &&
             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
             info.device_loads <=
@@ -28487,8 +28526,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                info.stats.cf_drains <= out->stats.cf_drains &&
                ((target != 0 && cand_threads > threads) ||
                 (spill_eliminated && info.stats.native <= out->stats.native))
-               ? (agx3_main && info.stats.native <= out->stats.native ? 2u
-                                                                      : 1u)
+               ? MAX2(agx3_main && info.stats.native <= out->stats.native ? 2u
+                                                                          : 1u,
+                      clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u)
                : 0u;
          const bool clean_occ_better =
             clean_big_occ_lift &&
