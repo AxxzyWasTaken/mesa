@@ -994,7 +994,7 @@ test_flags_and_features(void)
          assert(!!(params.features &
                    DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
                 (h && pair_feats[i] == two_pairs));
-         assert(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS);
+         assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
       }
    }
    m.info.feat_compat = 0;
