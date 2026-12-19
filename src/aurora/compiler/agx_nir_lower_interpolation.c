@@ -120,29 +120,33 @@ static nir_def *
 interpolate_flat_explicit(nir_builder *b, nir_def *coefficients,
                           unsigned vertex)
 {
-   /* Logical vertex `vertex` maps to hardware vertex `(provoking + vertex) % 3`
-    * in agx_link_varyings_vs_fs(). AGX_SHADE_MODEL_FLAT_VERTEX_1 stores the
-    * flat value in coefficient B (channel 1), while FLAT_VERTEX_0 and
-    * FLAT_VERTEX_2 store it in C (channel 2).
+   /* Logical vertex `vertex` maps to hardware vertex `(vertex + 1) % 3` for
+    * first-provoking triangle fans (provoking == 1) and `vertex` otherwise in
+    * agx_link_varyings_vs_fs(). AGX_SHADE_MODEL_FLAT_VERTEX_1 stores
+    * (v0, v1, v2) in (A, B, C) for triangles, (v0, v1, 0) for lines and
+    * (v0, 0, 0) for points, while FLAT_VERTEX_0 and FLAT_VERTEX_2 store the
+    * flat value in C (channel 2).
     */
    assert(vertex < 3);
 
-   nir_def *use_b;
+   if (vertex == 2)
+      return nir_channel(b, coefficients, 2);
+
+   nir_def *first_fan = nir_load_is_first_fan_agx(b);
    if (vertex == 0) {
-      /* (provoking + 0) % 3 == 1  <=>  provoking == 1 */
-      use_b = nir_load_is_first_fan_agx(b);
-   } else if (vertex == 1) {
-      /* (provoking + 1) % 3 == 1  <=>  provoking == 0 */
-      nir_def *is_fan = nir_load_is_first_fan_agx(b);
-      nir_def *is_last = nir_ine_imm(b, nir_load_provoking_last(b), 0);
-      use_b = nir_inot(b, nir_ior(b, is_fan, is_last));
-   } else {
-      /* (provoking + 2) % 3 == 1  <=>  provoking == 2 */
-      use_b = nir_ine_imm(b, nir_load_provoking_last(b), 0);
+      return nir_bcsel(b, first_fan, nir_channel(b, coefficients, 1),
+                       nir_channel(b, coefficients, 2));
    }
 
-   return nir_bcsel(b, use_b, nir_channel(b, coefficients, 1),
-                    nir_channel(b, coefficients, 2));
+   /* vertex == 1: hw vertex 2 (channel C) for first-provoking triangle fans,
+    * hw vertex 1 otherwise — channel A for points (where FLAT_VERTEX_1 places
+    * the point's sole vertex in A and zeroes B/C), channel B for lines and
+    * triangles.
+    */
+   nir_def *non_fan = nir_bcsel(b, nir_load_is_point_agx(b),
+                                nir_channel(b, coefficients, 0),
+                                nir_channel(b, coefficients, 1));
+   return nir_bcsel(b, first_fan, nir_channel(b, coefficients, 2), non_fan);
 }
 
 static bool
@@ -304,32 +308,20 @@ lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *bary = barycentric_at(
       b, intr, perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
 
-   /* Without agx_chip_clipped_barycentrics(), the rasterizer's planes. */
-   if (!clipped_barycentrics) {
-      nir_def *uv = nir_load_interpolated_input(
-         b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = perspective
-                                         ? AGX_BARYCENTRIC_PERSP_SLOT
-                                         : AGX_BARYCENTRIC_LINEAR_SLOT,
-                          .num_slots = 1});
-      nir_def *u = nir_channel(b, uv, 0);
-      nir_def *v = nir_channel(b, uv, 1);
-      nir_def *w = nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1.0f), u), v);
-      return nir_f2fN(b, nir_vec3(b, u, v, w), intr->def.bit_size);
-   }
-
    /* Hardware AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD provides 2 components
-    * (u, v); reconstruct the third weight as (1 - u - v). For at_offset, the
-    * emitted load_interpolated_input is lowered immediately on the next
-    * iteration of nir_shader_lower_instructions().
+    * (u, v); reconstruct the third weight as (1 - u - v). Without
+    * agx_chip_clipped_barycentrics(), read the rasterizer's linear/perspective
+    * planes directly. For at_offset, the emitted load_interpolated_input is
+    * lowered immediately on the next iteration of nir_shader_lower_instructions().
     */
    nir_def *uv =
-      perspective
+      (perspective || !clipped_barycentrics)
          ? nir_load_interpolated_input(
               b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
               .dest_type = nir_type_float32,
-              .io_semantics = {.location = AGX_BARYCENTRIC_PERSP_SLOT,
+              .io_semantics = {.location = perspective
+                                              ? AGX_BARYCENTRIC_PERSP_SLOT
+                                              : AGX_BARYCENTRIC_LINEAR_SLOT,
                                .num_slots = 1})
          : linear_hw_weights(b, intr, bary);
 

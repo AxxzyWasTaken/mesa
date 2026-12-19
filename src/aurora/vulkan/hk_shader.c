@@ -14638,15 +14638,28 @@ hk_g17p_lower_storage_records(nir_builder *b, nir_intrinsic_instr *intr,
  * introduces this intrinsic after descriptor lowering, so lower it to the
  * draw-root provoking selector here. The later G17P root-resource pass then
  * publishes the root pointer through the normal native uniform contract. */
+struct hk_first_fan_fold_state {
+   bool fold;
+   bool folded_first_fan;
+   bool folded_is_point;
+};
+
 static bool
 hk_g17p_lower_is_first_fan(nir_builder *b, nir_intrinsic_instr *intr,
                            void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_load_is_first_fan_agx)
+   const bool is_fan = intr->intrinsic == nir_intrinsic_load_is_first_fan_agx;
+   const bool is_point = intr->intrinsic == nir_intrinsic_load_is_point_agx;
+   if (!is_fan && !is_point)
       return false;
 
+   struct hk_first_fan_fold_state *st = data;
    b->cursor = nir_before_instr(&intr->instr);
-   if (data) {
+   if (st && st->fold) {
+      if (is_fan)
+         st->folded_first_fan = true;
+      else
+         st->folded_is_point = true;
       nir_def_replace(&intr->def, nir_imm_false(b));
       return true;
    }
@@ -14655,16 +14668,17 @@ hk_g17p_lower_is_first_fan(nir_builder *b, nir_intrinsic_instr *intr,
       b, nir_load_root_agx(b), nir_imm_int64(b, offset));
    nir_def *provoking = nir_load_global_constant(
       b, 1, 16, addr, .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
-   nir_def_replace(&intr->def, nir_ieq_imm(b, provoking, 1));
+   nir_def_replace(&intr->def, nir_ieq_imm(b, provoking, is_point ? 3 : 1));
    return true;
 }
 
-/* Whether a fragment compile with this key folds load_is_first_fan_agx to
- * false. Only a draw that rasterizes a triangle fan with the first vertex
- * provoking (hk_provoking_selector() == 1) puts the flat value in coefficient
- * B, so on AGX3 a fragment main reads C directly and the draw binds
- * hk_shader::first_fan_variant, compiled with first_fan_select, for those
- * draws only (hk_bound_fs()). AGX2 keeps the draw-time select. */
+/* Whether a fragment compile with this key folds load_is_first_fan_agx and
+ * load_is_point_agx to false. Only a draw that rasterizes a triangle fan with
+ * the first vertex provoking (hk_provoking_selector() == 1) or points with
+ * explicit-vertex PerVertexKHR bindings on HAL300 needs those selects, so on
+ * AGX3 a fragment main folds them to false and those draws bind
+ * hk_shader::first_fan_variant, compiled with first_fan_select (hk_bound_fs()).
+ * AGX2 keeps the draw-time select. */
 static bool
 hk_fs_folds_first_fan(const struct hk_device *dev, const union hk_key *key)
 {
@@ -14672,13 +14686,19 @@ hk_fs_folds_first_fan(const struct hk_device *dev, const union hk_key *key)
           !key->fs.first_fan_select;
 }
 
-/* Lower load_is_first_fan_agx, which agx_nir_lower_interpolation() emits for
- * flat inputs, explicit-vertex inputs and barycentric coordinates: to false
- * when fold is set, otherwise to the draw-root selector (here on native AGX3,
- * in hk_lower_uvs_index() elsewhere). Returns whether it folded a select. */
+/* Lower load_is_first_fan_agx and load_is_point_agx, which
+ * agx_nir_lower_interpolation() emits for flat inputs, explicit-vertex inputs
+ * and barycentric coordinates: to false when fold is set, otherwise to the
+ * draw-root selector (here on native AGX3, in hk_lower_uvs_index() elsewhere).
+ * Returns whether it folded a first-fan select; optionally reports whether it
+ * folded a point select. */
 static bool
-hk_fs_lower_first_fan(const struct hk_device *dev, nir_shader *nir, bool fold)
+hk_fs_lower_first_fan(const struct hk_device *dev, nir_shader *nir, bool fold,
+                      bool *folded_point_out)
 {
+   if (folded_point_out)
+      *folded_point_out = false;
+
    if (!fold) {
       if (agx_chip_native_agx3(dev->dev.chip)) {
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
@@ -14687,11 +14707,12 @@ hk_fs_lower_first_fan(const struct hk_device *dev, nir_shader *nir, bool fold)
       return false;
    }
 
-   bool folded = false;
-   NIR_PASS(folded, nir, nir_shader_intrinsics_pass,
-            hk_g17p_lower_is_first_fan, nir_metadata_control_flow,
-            (void *)(uintptr_t)1);
-   return folded;
+   struct hk_first_fan_fold_state st = { .fold = true };
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+            hk_g17p_lower_is_first_fan, nir_metadata_control_flow, &st);
+   if (folded_point_out)
+      *folded_point_out = st.folded_is_point;
+   return st.folded_first_fan;
 }
 
 
@@ -17409,10 +17430,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       /* Fold the first-provoking-fan coefficient select. Unless the pipeline
        * rules such draws out, hk_compile_nir() then also compiles the select
        * form for them (hk_shader::first_fan_variant). */
+      bool folded_is_point = false;
       const bool folded_first_fan = hk_fs_lower_first_fan(
-         dev, nir, hk_fs_folds_first_fan(dev, key));
+         dev, nir, hk_fs_folds_first_fan(dev, key), &folded_is_point);
       shader->info.fs.needs_first_fan_variant =
-         folded_first_fan && !key->fs.static_non_first_fan;
+         (folded_first_fan && !key->fs.static_non_first_fan) || folded_is_point;
    } else if (sw_stage == MESA_SHADER_TESS_EVAL ||
               sw_stage == MESA_SHADER_TESS_CTRL) {
 
@@ -18258,8 +18280,12 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
    /* The main part folds the first-provoking-fan select. Unless the pipeline
     * rules those draws out, keep the NIR to compile their form if it did. */
    nir_shader *fan_nir = NULL;
+   const bool may_need_point_select =
+      sw_stage == MESA_SHADER_FRAGMENT &&
+      !agx_chip_clipped_barycentrics(dev->dev.chip) &&
+      agx_nir_per_vertex_inputs(nir) != 0;
    if (sw_stage == MESA_SHADER_FRAGMENT && hk_fs_folds_first_fan(dev, key) &&
-       !key->fs.static_non_first_fan)
+       (!key->fs.static_non_first_fan || may_need_point_select))
       fan_nir = nir_shader_clone(NULL, nir);
 
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
@@ -19115,15 +19141,21 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    if (!nir->info.fs.uses_sample_shading)
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
 
+   const bool may_need_point_select =
+      !agx_chip_clipped_barycentrics(dev->dev.chip) &&
+      agx_nir_per_vertex_inputs(nir) != 0;
    NIR_PASS(_, nir, agx_nir_lower_interpolation, true,
             agx_chip_clipped_barycentrics(dev->dev.chip));
    /* This program stands in for `shader`, so it may read C directly only
-    * where `shader` itself is never bound for a first-provoking fan: the
-    * pipeline rules those draws out or they bind its first_fan_variant. */
+    * where `shader` itself is never bound for a first-provoking fan or
+    * HAL300 point PerVertexKHR draw: the pipeline rules those draws out or
+    * they bind its first_fan_variant. */
    hk_fs_lower_first_fan(dev, nir,
                          hk_fs_folds_first_fan(dev, key) &&
-                            (key->fs.static_non_first_fan ||
-                             shader->first_fan_variant));
+                            ((key->fs.static_non_first_fan &&
+                              !may_need_point_select) ||
+                             shader->first_fan_variant),
+                         NULL);
 
    unsigned root = AGX_ABI_FUNI_ROOT;
    meta.set_count = set_count;

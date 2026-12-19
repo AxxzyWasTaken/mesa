@@ -714,6 +714,7 @@ lower_driver_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
       nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xFF, 16));
       return true;
    case nir_intrinsic_load_is_first_fan_agx:
+   case nir_intrinsic_load_is_point_agx:
       nir_def_replace(&intr->def, nir_imm_false(b));
       return true;
    case nir_intrinsic_load_provoking_last:
@@ -11028,6 +11029,80 @@ test_explicit_vertex_inputs(void)
          }
       }
       free(part.binary);
+   }
+
+   /* 4. Unclipped (HAL300) barycentric coords still rotate for first-provoking
+    * triangle fans via load_is_first_fan_agx. */
+   for (unsigned persp = 0; persp < 2; ++persp) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-hal300-bary-fan");
+      nir_def *bc = nir_load_barycentric_coord_pixel(
+         &b, 32,
+         .interp_mode = persp ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
+      fs_store_colour(&b, nir_pad_vec4(&b, bc));
+      nir_shader *s = b.shader;
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+
+      bool saw_first_fan = false;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_is_first_fan_agx)
+               saw_first_fan = true;
+         }
+      }
+      ralloc_free(s);
+      if (!saw_first_fan) {
+         fprintf(stderr, "hal300 bary persp=%u missing load_is_first_fan_agx\n",
+                 persp);
+         return false;
+      }
+   }
+
+   /* 5. Explicit-vertex PerVertexKHR lowering does not rotate on
+    * load_provoking_last, and selects coefficient A via load_is_point_agx for
+    * vertex 1 on point primitives. */
+   for (unsigned vtx = 0; vtx < 3; ++vtx) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-explicit-vtx-sysvals");
+      nir_def *v = nir_load_per_vertex_input(
+         &b, 1, 32, nir_imm_int(&b, vtx), nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      fs_store_colour(&b, nir_pad_vec4(&b, v));
+      nir_shader *s = b.shader;
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+
+      bool saw_fan = false, saw_point = false, saw_last = false;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_is_first_fan_agx:
+               saw_fan = true;
+               break;
+            case nir_intrinsic_load_is_point_agx:
+               saw_point = true;
+               break;
+            case nir_intrinsic_load_provoking_last:
+               saw_last = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+      ralloc_free(s);
+      const bool expect_fan = (vtx == 0 || vtx == 1);
+      const bool expect_point = (vtx == 1);
+      if (saw_fan != expect_fan || saw_point != expect_point || saw_last) {
+         fprintf(stderr,
+                 "explicit vtx=%u sysvals mismatch: fan=%d point=%d last=%d\n",
+                 vtx, saw_fan, saw_point, saw_last);
+         return false;
+      }
    }
 
    return true;
