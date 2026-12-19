@@ -3547,7 +3547,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
        * because of the SSA form.
        */
       if (I->op != AGX_OPCODE_PHI && block->loop_header &&
-          rctx->g17p_coread && !recorded_header_phis) {
+          rctx->loop_header_phi_out && !recorded_header_phis) {
          recorded_header_phis = true;
          bool any_phi_target = false;
          agx_foreach_phi_in_block(block, phi) {
@@ -3557,8 +3557,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                unsigned nr = rctx->ncomps[phi->dest[0].value];
                if (reg + nr <= AGX_NUM_REGS) {
                   BITSET_SET_COUNT(loop_phi_targets, reg, nr);
-                  if (rctx->loop_header_phi_out)
-                     BITSET_SET_COUNT(rctx->loop_header_phi_out, reg, nr);
+                  BITSET_SET_COUNT(rctx->loop_header_phi_out, reg, nr);
                   any_phi_target = true;
                }
             }
@@ -3659,7 +3658,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    }
 
    /* Also record phi targets if a loop header contained only phis. */
-   if (block->loop_header && rctx->g17p_coread && !recorded_header_phis &&
+   if (block->loop_header && !recorded_header_phis &&
        rctx->loop_header_phi_out) {
       agx_foreach_phi_in_block(block, phi) {
          if (phi->dest[0].type == AGX_INDEX_NORMAL && !phi->dest[0].memory &&
@@ -5661,7 +5660,7 @@ agx_ra(agx_context *ctx)
       !list_is_singular(&ctx->blocks) ? malloc(ctx->alloc * sizeof(uint16_t))
                                       : NULL;
    BITSET_WORD *hdr_phi_targets =
-      (any_loop_header && g17p_coread && loop_last && nr_blocks)
+      (any_loop_header && loop_last && nr_blocks)
          ? calloc((size_t)nr_blocks * BITSET_WORDS(AGX_NUM_REGS),
                   sizeof(BITSET_WORD))
          : NULL;
