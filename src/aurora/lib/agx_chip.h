@@ -410,7 +410,8 @@ enum agx_chip_quirk {
    X(G16G, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, CLASSIC, NATIVE_AGX3,    \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE |                   \
-        AGX_QUIRK_VA_TAGGED_CACHES, __VA_ARGS__)                               \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_VA_TAGGED_CACHES, \
+     __VA_ARGS__)                               \
    X(G16S, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16C, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
