@@ -1178,6 +1178,7 @@ struct hk_border_source {
     * eagerly, and a lazily stippled one's twin saves its own software
     * source from its own NIR. */
    uint8_t line_stipple_mode;
+   uint8_t conservative_rast_mode;
 
    /* Built by hk_border_twin() / hk_min_lod_twin() and owned by this source;
     * published with __ATOMIC_RELEASE once complete. Superseded twins (when
@@ -1374,6 +1375,42 @@ hk_clip_m1_1(const struct hk_device *dev, enum hk_feature_key features)
  *   1 = dynamic / shader-object / GPL without RS/IA (compile SW VS lazily)
  *   2 = statically enabled stippled Bresenham lines (compile SW VS eagerly)
  */
+/* Mirror of hk_line_stipple_mode() for VK_EXT_conservative_rasterization:
+ *   0 = cannot use conservative overestimate (statically disabled or non-triangle)
+ *   1 = dynamic / shader-object / GPL without RS/IA (compile SW VS lazily)
+ *   2 = statically enabled overestimate on triangles (compile SW VS eagerly)
+ */
+static uint8_t
+hk_conservative_rast_mode(bool enabled,
+                          const struct vk_graphics_pipeline_state *state,
+                          mesa_shader_stage stage)
+{
+   if (!enabled)
+      return 0;
+   if (state == NULL)
+      return 1;
+   if (state->rs != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE) &&
+       state->rs->conservative_mode !=
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)
+      return 0;
+   if (state->rs != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE) &&
+       state->rs->polygon_mode != VK_POLYGON_MODE_FILL)
+      return 0;
+   if (stage == MESA_SHADER_VERTEX && state->ia != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+       u_reduced_prim(vk_topology_to_mesa(state->ia->primitive_topology)) !=
+          MESA_PRIM_TRIANGLES)
+      return 0;
+   if (state->rs != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE) &&
+       state->rs->conservative_mode ==
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)
+      return 2;
+   return 1;
+}
+
 static uint8_t
 hk_line_stipple_mode(bool enabled,
                      const struct vk_graphics_pipeline_state *state,
@@ -1557,6 +1594,16 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
             : 0,
       };
       _mesa_blake3_update(&blake3_ctx, stipple_modes, sizeof(stipple_modes));
+      const uint8_t conservative_modes[2] = {
+         (stages & VK_SHADER_STAGE_VERTEX_BIT)
+            ? hk_conservative_rast_mode(true, state, MESA_SHADER_VERTEX)
+            : 0,
+         (stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+            ? hk_conservative_rast_mode(true, state, MESA_SHADER_TESS_EVAL)
+            : 0,
+      };
+      _mesa_blake3_update(&blake3_ctx, conservative_modes,
+                          sizeof(conservative_modes));
    }
 
    /* border_emulation and min_lod_emulation are checked in
@@ -20913,7 +20960,8 @@ static struct hk_border_source *
 hk_compile_source_create(void *nir, size_t nir_size, const union hk_key *key,
                          bool has_key, const struct vk_shader_compile_info *info,
                          enum hk_feature_key features, uint8_t static_set_mask,
-                         uint8_t line_stipple_mode)
+                         uint8_t line_stipple_mode,
+                         uint8_t conservative_rast_mode)
 {
    struct hk_border_source *src = calloc(1, sizeof(*src));
    if (!src)
@@ -20931,6 +20979,7 @@ hk_compile_source_create(void *nir, size_t nir_size, const union hk_key *key,
    src->set_layout_count = info->set_layout_count;
    src->static_set_mask = static_set_mask;
    src->line_stipple_mode = line_stipple_mode;
+   src->conservative_rast_mode = conservative_rast_mode;
    return src;
 }
 
@@ -21920,13 +21969,30 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       info->stage == MESA_SHADER_VERTEX ||
       (info->stage == MESA_SHADER_TESS_EVAL &&
        nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES);
+   const bool conservative_stage =
+      info->stage == MESA_SHADER_VERTEX ||
+      info->stage == MESA_SHADER_TESS_EVAL;
+   const uint8_t conservative_mode =
+      !conservative_stage ? 0
+      : twin_of           ? twin_of->conservative_rast_mode
+                          : hk_conservative_rast_mode(
+                               dev->vk.enabled_extensions
+                                  .EXT_conservative_rasterization ||
+                                  state == NULL,
+                               state, info->stage);
+   const bool conservative_stage_ok =
+      info->stage == MESA_SHADER_VERTEX ||
+      (info->stage == MESA_SHADER_TESS_EVAL &&
+       nir->info.tess._primitive_mode != TESS_PRIMITIVE_ISOLINES &&
+       !nir->info.tess.point_mode);
    const bool eager_sw_vs =
       (info->next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                                 VK_SHADER_STAGE_GEOMETRY_BIT)) ||
       nir->xfb_info != NULL || per_vertex ||
       (info->stage == MESA_SHADER_TESS_EVAL && nir->info.ray_queries > 0 &&
        hk_tes_ray_queries_in_compute(dev)) ||
-      (stipple_stage_ok && stipple_mode == 2);
+      (stipple_stage_ok && stipple_mode == 2) ||
+      (conservative_stage_ok && conservative_mode == 2);
    /* Likewise a vertex stage compiled without its fragment shader, on a
     * device that may create one reading PerVertexKHR inputs: such a draw
     * rasterizes through a passthrough geometry shader
@@ -21941,7 +22007,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       hk_may_meet_per_vertex(dev, vk_features);
    void *sw_vs_nir = NULL;
    size_t sw_vs_nir_size = 0;
-   if (((stipple_stage_ok && stipple_mode == 1) || per_vertex_lazy) &&
+   if (((stipple_stage_ok && stipple_mode == 1) ||
+        (conservative_stage_ok && conservative_mode == 1) ||
+        per_vertex_lazy) &&
        !eager_sw_vs) {
       if (!hk_serialize_nested_nir(nir, &sw_vs_nir, &sw_vs_nir_size)) {
          free(border_nir);
@@ -22067,35 +22135,35 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (need_border_source) {
       obj->border_source = hk_compile_source_create(
          border_nir, border_nir_size, &key_tmp, has_key, info, features,
-         twin_static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode, conservative_mode);
       if (!obj->border_source)
          free(border_nir);
    }
    if (minmax_nir) {
       obj->minmax_source = hk_compile_source_create(
          minmax_nir, minmax_nir_size, &key_tmp, has_key, info, features,
-         twin_static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode, conservative_mode);
       if (!obj->minmax_source)
          free(minmax_nir);
    }
    if (min_lod_nir) {
       obj->min_lod_source = hk_compile_source_create(
          min_lod_nir, min_lod_nir_size, &key_tmp, has_key, info, features,
-         twin_static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode, conservative_mode);
       if (!obj->min_lod_source)
          free(min_lod_nir);
    }
    if (lod_bias_nir) {
       obj->lod_bias_source = hk_compile_source_create(
          lod_bias_nir, lod_bias_nir_size, &key_tmp, has_key, info, features,
-         twin_static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode, conservative_mode);
       if (!obj->lod_bias_source)
          free(lod_bias_nir);
    }
    if (long_texel_nir) {
       obj->long_texel_source = hk_compile_source_create(
          long_texel_nir, long_texel_nir_size, &key_tmp, has_key, info, features,
-         twin_static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode, conservative_mode);
       if (!obj->long_texel_source)
          free(long_texel_nir);
    }
@@ -22119,14 +22187,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (sparse_bda_nir) {
       obj->sparse_bda_source = hk_compile_source_create(
          sparse_bda_nir, sparse_bda_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask, stipple_mode);
+         static_set_mask, stipple_mode, conservative_mode);
       if (!obj->sparse_bda_source)
          free(sparse_bda_nir);
    }
    if (mesh_nir) {
       obj->mesh_source = hk_compile_source_create(
          mesh_nir, mesh_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask, stipple_mode);
+         static_set_mask, stipple_mode, conservative_mode);
       if (!obj->mesh_source)
          free(mesh_nir);
    }
@@ -22135,7 +22203,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       fbl_key.fs.zs_self_dep = true;
       obj->fbl_source = hk_compile_source_create(
          fbl_nir, fbl_nir_size, &fbl_key, has_key, info, features,
-         static_set_mask, stipple_mode);
+         static_set_mask, stipple_mode, conservative_mode);
       if (!obj->fbl_source)
          free(fbl_nir);
    }
@@ -22144,7 +22212,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       sw_info.next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
       obj->sw_vs_source = hk_compile_source_create(
          sw_vs_nir, sw_vs_nir_size, &key_tmp, has_key, &sw_info, features,
-         static_set_mask, stipple_mode);
+         static_set_mask, stipple_mode, conservative_mode);
       if (!obj->sw_vs_source)
          free(sw_vs_nir);
    }
@@ -22826,7 +22894,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool sw_variant =
          (next_stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                         VK_SHADER_STAGE_GEOMETRY_BIT)) ||
-         (stipple_stage_ok && stipple_mode == 2);
+         (stipple_stage_ok && stipple_mode == 2) ||
+         (conservative_stage_ok && conservative_mode == 2);
       /* Keep the original NIR until the hardware compile tells us whether
        * to run this stage on the compute engine. */
       const bool may_need_compute = hk_queue_lacks_vertex_scratch(&dev->dev);
@@ -23668,6 +23737,8 @@ hk_hash_border_source(struct mesa_blake3 *ctx,
                        sizeof(src->static_set_mask));
    _mesa_blake3_update(ctx, &src->line_stipple_mode,
                        sizeof(src->line_stipple_mode));
+   _mesa_blake3_update(ctx, &src->conservative_rast_mode,
+                       sizeof(src->conservative_rast_mode));
    const uint32_t nir_size = (uint32_t)src->nir_size;
    _mesa_blake3_update(ctx, &nir_size, sizeof(nir_size));
    if (src->nir_size)
@@ -26310,8 +26381,9 @@ hk_border_source_deserialize(struct hk_border_source **out,
    src->set_layout_count = blob_read_uint32(blob);
    src->static_set_mask = blob_read_uint8(blob);
    src->line_stipple_mode = blob_read_uint8(blob);
+   src->conservative_rast_mode = blob_read_uint8(blob);
    src->nir_size = blob_read_uint32(blob);
-   if (src->line_stipple_mode > 2) {
+   if (src->line_stipple_mode > 2 || src->conservative_rast_mode > 2) {
       free(src);
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
    }
@@ -28478,6 +28550,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       blob_write_uint32(blob, sources[i]->set_layout_count);
       blob_write_uint8(blob, sources[i]->static_set_mask);
       blob_write_uint8(blob, sources[i]->line_stipple_mode);
+      blob_write_uint8(blob, sources[i]->conservative_rast_mode);
       blob_write_uint32(blob, sources[i]->nir_size);
       if (sources[i]->nir_size)
          blob_write_bytes(blob, sources[i]->nir, sources[i]->nir_size);
