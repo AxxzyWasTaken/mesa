@@ -1812,6 +1812,35 @@ static_assert(sizeof(struct libagx_task_record) == 40,
 
 #define LIBAGX_TASK_ENTRY_PAYLOAD_B 16
 
+/* Parameters shared between the compute mesh conservative rasterization stage
+ * (HK_MESH_VARIANT_SW) and the pre-graphics prep/finish helpers. */
+struct libagx_mesh_conservative_params {
+   uint64_t output_buffer;    /* poly_vertex_params::output_buffer (3 verts/tri) */
+   uint64_t draw_cmd;         /* uint32_t[4] VkDrawIndirectCommand */
+   uint64_t staging_buffer;   /* optional global staging when > 32 KiB shared */
+   uint32_t max_triangles;    /* hard cap on emitted triangles */
+   uint32_t staging_stride_B; /* per-workgroup bytes in staging_buffer */
+};
+static_assert(sizeof(struct libagx_mesh_conservative_params) == 32,
+              "mesh conservative params host/device ABI");
+
+struct libagx_mesh_conservative_prep_info {
+   uint64_t task_rec;
+   uint64_t grid;
+   uint64_t draw_count;
+   uint64_t predicate;
+   uint32_t draw_index;
+   uint32_t inverted;
+   uint32_t max_primitives_out;
+   uint32_t vert_stride_B;
+   uint32_t staging_stride_B;
+   uint32_t local_x;
+   uint32_t local_y;
+   uint32_t local_z;
+};
+static_assert(sizeof(struct libagx_mesh_conservative_prep_info) == 64,
+              "mesh conservative prep info host/device ABI");
+
 static inline unsigned
 libagx_remap_adj_count(unsigned count, enum mesa_prim prim)
 {

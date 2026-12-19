@@ -2304,7 +2304,8 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_linked_shader *linked_vs = vs && vs->only_linked
       ? vs->only_linked : gfx->linked[MESA_SHADER_VERTEX];
    struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
-   const bool mesh = gfx->shaders[MESA_SHADER_MESH] != NULL;
+   const bool mesh =
+      gfx->shaders[MESA_SHADER_MESH] != NULL && !gfx->conservative_gs;
    struct hk_shader *fs = hk_bound_fs(cmd);
    hk_m5_accumulate_shader_writes(&cs->m5_shader_writes_memory,
                                   vs && vs->info.writes_external_memory);
@@ -2325,7 +2326,8 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * relies on this hook running on every slow draw; enabling the capability
     * on a chip that does not enter hk_m5_note_render_resources_slow() (such
     * as G18G) requires wiring the same invalidation there. */
-   if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled || mesh ||
+   if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
+                gfx->shaders[MESA_SHADER_MESH] ||
                 gfx->shaders[MESA_SHADER_TESS_CTRL] ||
                 gfx->shaders[MESA_SHADER_TESS_EVAL] ||
                 gfx->shaders[MESA_SHADER_GEOMETRY]))
@@ -9935,7 +9937,8 @@ static enum mesa_prim
 hk_rast_prim(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   struct hk_api_shader *gs =
+      gfx->conservative_gs ?: gfx->shaders[MESA_SHADER_GEOMETRY];
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
    if (gs != NULL) {
@@ -10291,8 +10294,9 @@ hk_draw_as_indexed_indirect(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 }
 
 static struct agx_draw
-hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
-                        uint32_t draw_count)
+hk_draw_without_restart_ex(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+                           uint32_t draw_count, enum mesa_prim prim,
+                           uint32_t restart_index)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
@@ -10300,9 +10304,6 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 
    /* The unroll kernel assumes an indirect draw. Synthesize one if needed */
    draw = hk_draw_as_indexed_indirect(cmd, draw);
-
-   /* Next, we unroll the index buffer used by the indirect draw */
-   enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
 
    assert(draw_count == 1 && "TODO: multidraw");
 
@@ -10315,7 +10316,7 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          .index_buffer = draw.index_buffer,
          .in_draw = draw.b.ptr,
          .out_draw = out_draw,
-         .restart_index = dyn->ia.primitive_restart_index,
+         .restart_index = restart_index,
          .index_buffer_size_el = agx_draw_index_range_el(draw),
          .index_size_log2 = draw.index_size,
          .verts_per_patch = dyn->ts.patch_control_points,
@@ -10330,7 +10331,7 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          .in_draw = draw.b.ptr,
          .out_draw = out_draw,
          .max_draws = 1 /* TODO: MDI */,
-         .restart_index = dyn->ia.primitive_restart_index,
+         .restart_index = restart_index,
          .index_buffer_size_el = agx_draw_index_range_el(draw),
          .index_size_log2 = draw.index_size,
          .flatshade_first =
@@ -10346,6 +10347,16 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    return agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
                                     hk_heap_size(cmd), draw.index_size,
                                     false /* restart */);
+}
+
+static struct agx_draw
+hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+                        uint32_t draw_count)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   return hk_draw_without_restart_ex(
+      cmd, draw, draw_count, vk_topology_to_mesa(dyn->ia.primitive_topology),
+      dyn->ia.primitive_restart_index);
 }
 
 static struct hk_cs *
@@ -10387,6 +10398,50 @@ hk_line_stipple_active(const struct hk_cmd_buffer *cmd)
 }
 
 static inline bool
+hk_conservative_rast_user_gs_active(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   if (cmd->in_meta ||
+       dyn->rs.conservative_mode !=
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+       dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
+      return false;
+
+   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   if (!gs || gs->is_passthrough)
+      return false;
+
+   return u_reduced_prim(gs->variants[HK_GS_VARIANT_RAST].info.gs.mode) ==
+             MESA_PRIM_TRIANGLES &&
+          hk_rast_sw_gs_variant(gs)->compiled;
+}
+
+static inline bool
+hk_conservative_rast_mesh_active(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   if (cmd->in_meta ||
+       dyn->rs.conservative_mode !=
+          VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ||
+       dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
+      return false;
+
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   if (!mesh || !hk_sw_mesh_variant(mesh)->compiled)
+      return false;
+
+   struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+   if (task && hk_sw_task_variant(task)->b.info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   return true;
+}
+
+static inline bool
 hk_conservative_rast_active(const struct hk_cmd_buffer *cmd)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -10398,14 +10453,11 @@ hk_conservative_rast_active(const struct hk_cmd_buffer *cmd)
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       return false;
 
-   /* Known gap: user geometry shaders and mesh shaders currently bypass
-    * passthrough-GS dilation and rasterize non-conservatively. Only the
-    * VS/TES triangle path (used for D3D12 Tier 1) is dilated here. */
    if (gfx->shaders[MESA_SHADER_MESH])
-      return false;
+      return hk_conservative_rast_mesh_active(cmd);
    if (gfx->shaders[MESA_SHADER_GEOMETRY] &&
        !gfx->shaders[MESA_SHADER_GEOMETRY]->is_passthrough)
-      return false;
+      return hk_conservative_rast_user_gs_active(cmd);
 
    enum mesa_prim in_prim = gfx->shaders[MESA_SHADER_TESS_EVAL]
                                ? gfx->tess.prim
@@ -10660,6 +10712,256 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          };
       }
    }
+}
+
+static struct agx_draw
+hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              struct hk_shader *stage1_rast_sw,
+                              struct agx_draw draw1, enum mesa_prim mode2,
+                              uint64_t stage1_root, uint64_t stage2_root)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *cons_gs = gfx->conservative_gs;
+   struct hk_shader *cons_main = hk_main_gs_variant(cons_gs);
+   struct hk_shader *cons_count = hk_count_gs_variant(cons_gs);
+   struct poly_gs_info *cons_gsi = &cons_count->info.gs;
+   struct hk_shader *fs = hk_bound_fs(cmd);
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const uint32_t wg_size[3] = {64, 1, 1};
+   const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+
+   if (!agx_is_indirect(draw1.b) &&
+       (draw1.b.count[0] == 0 || draw1.b.count[1] == 0))
+      return draw1;
+
+   if (draw1.restart) {
+      const uint32_t restart_idx =
+         agx_primitive_restart_index(draw1.index_size);
+      draw1 = hk_draw_without_restart_ex(cmd, draw1, 1, mode2, restart_idx);
+      mode2 = u_decomposed_prim(mode2);
+   }
+
+   struct agx_ptr vp2 = gfx->conservative_stage2_vp;
+   struct agx_ptr gp2 = gfx->conservative_stage2_gp;
+
+   struct poly_vertex_params vp_cpu;
+   poly_vertex_params_init(&vp_cpu, 0, wg_size);
+   vp_cpu.outputs = stage1_rast_sw->b.info.outputs;
+   if (draw1.indexed) {
+      unsigned index_size_B = agx_index_size_to_B(draw1.index_size);
+      unsigned range_el = agx_draw_index_range_el(draw1);
+      vp_cpu.index_buffer =
+         hk_index_buffer(agx_draw_index_buffer(draw1), range_el, 0, index_size_B);
+      vp_cpu.index_size_B = index_size_B;
+      vp_cpu.index_buffer_range_el = range_el;
+   }
+
+   struct poly_geometry_params gp_cpu;
+   poly_geometry_params_init(&gp_cpu, mode2, wg_size);
+   gp_cpu.flat_outputs = fs->info.fs.interp.flat;
+   if (dyn->vp.viewport_count > 0) {
+      const VkViewport *vp = &dyn->vp.viewports[0];
+      const float w = fabsf(vp->width);
+      const float h = fabsf(vp->height);
+      gp_cpu.conservative_ndc_half_x = w > 0.0f ? (1.0f / w) : 0.0f;
+      gp_cpu.conservative_ndc_half_y = h > 0.0f ? (1.0f / h) : 0.0f;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
+      gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
+      gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
+      gp_cpu.xfb_size[i] = 0;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb_query); ++i) {
+      gp_cpu.xfb_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      gp_cpu.prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      gp_cpu.query_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      gp_cpu.xfb_overflow[i] = AGX_SCRATCH_PAGE_ADDRESS;
+   }
+   gp_cpu.xfb_any_overflow = AGX_SCRATCH_PAGE_ADDRESS;
+   gp_cpu.count_buffer_stride = 0;
+
+   struct agx_grid grid_vs2, grid_gs2;
+   const bool is_indirect2 = agx_is_indirect(draw1.b);
+   uint64_t geom_index_buffer = 0;
+   uint32_t geom_index_count = 0;
+   uint32_t geom_instance_count = 0;
+
+   if (is_indirect2) {
+      if (cons_gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         hk_heap(cmd);
+         geom_index_buffer = hk_heap_base(cmd);
+         geom_index_count = hk_heap_size(cmd);
+      } else {
+         geom_index_count =
+            poly_gs_rast_vertices(cons_gsi->shape, cons_gsi->max_indices, 1, 0);
+      }
+      memcpy(vp2.cpu, &vp_cpu, sizeof(vp_cpu));
+      memcpy(gp2.cpu, &gp_cpu, sizeof(gp_cpu));
+
+      struct libagx_gs_setup_indirect_args gsi2 = {
+         .heap = hk_heap(cmd),
+         .index_buffer = draw1.index_buffer,
+         .draw = draw1.b.ptr,
+         .vp = vp2.gpu,
+         .p = gp2.gpu,
+         .vs_outputs = stage1_rast_sw->b.info.outputs,
+         .prim = mode2,
+         .is_prefix_summing = false,
+         .max_indices = cons_gsi->max_indices,
+         .shape = cons_gsi->shape,
+      };
+      if (draw1.indexed) {
+         gsi2.index_size_B = agx_index_size_to_B(draw1.index_size);
+         gsi2.index_buffer_range_el = agx_draw_index_range_el(draw1);
+      }
+      libagx_gs_setup_indirect_struct(cmd, agx_1d(1),
+                                      AGX_BARRIER_ALL | AGX_PREGFX, gsi2);
+
+      grid_vs2 = agx_grid_indirect_local(
+         vp2.gpu + offsetof(struct poly_vertex_params, grid));
+      grid_gs2 = agx_grid_indirect_local(
+         gp2.gpu + offsetof(struct poly_geometry_params, grid));
+   } else {
+      poly_vertex_params_set_draw(&vp_cpu, draw1.b.count[0], draw1.b.count[1]);
+      uint32_t vb_size = 0;
+      if (!hk_direct_vs_output_size_B(draw1.b.count[0], draw1.b.count[1],
+                                      stage1_rast_sw->b.info.outputs,
+                                      &vb_size)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return (struct agx_draw){0};
+      }
+      if (vb_size) {
+         vp_cpu.output_buffer = hk_pool_alloc(cmd, vb_size, 4).gpu;
+         if (!vp_cpu.output_buffer)
+            return (struct agx_draw){0};
+      } else {
+         vp_cpu.output_buffer = AGX_SCRATCH_PAGE_ADDRESS;
+      }
+
+      uint32_t count_size_B = 0, index_size_B = 0;
+      if (!hk_direct_gs_draw_sizes(
+             cons_gsi->shape, cons_gsi->max_indices,
+             u_decomposed_prims_for_vertices(mode2, draw1.b.count[0]),
+             draw1.b.count[1], false, 0, &count_size_B, &index_size_B)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return (struct agx_draw){0};
+      }
+      poly_geometry_params_set_draw(&gp_cpu, mode2, cons_gsi->shape,
+                                    cons_gsi->max_indices, draw1.b.count[0],
+                                    draw1.b.count[1]);
+      geom_index_count = gp_cpu.draw.index_count;
+      geom_instance_count = gp_cpu.draw.instance_count;
+      if (cons_gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         struct agx_ptr idx = hk_pool_alloc(cmd, index_size_B, 4);
+         if (!idx.cpu)
+            return (struct agx_draw){0};
+         gp_cpu.output_index_buffer = idx.gpu;
+         geom_index_buffer = gp_cpu.output_index_buffer;
+      } else if (cons_gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+         geom_index_buffer = hk_pool_upload(cmd, cons_gsi->topology,
+                                            cons_gsi->max_indices * 4, 4);
+      }
+
+      memcpy(vp2.cpu, &vp_cpu, sizeof(vp_cpu));
+      memcpy(gp2.cpu, &gp_cpu, sizeof(gp_cpu));
+
+      grid_vs2 = draw1.b;
+      grid_gs2 = draw1.b;
+      grid_gs2.count[0] =
+         u_decomposed_prims_for_vertices(mode2, draw1.b.count[0]);
+   }
+
+   /* Stage 1 rast_sw runs with the user GS root (vp1/gp1) plus conservative_vp
+    * pointing at vp2, writing un-dilated GS outputs (and XFB) into vp2. */
+   gfx->root = stage1_root;
+   cs = hk_refresh_pre_gfx_cs(cmd, cs);
+   if (!cs)
+      return (struct agx_draw){0};
+   hk_dispatch_with_local_size(cmd, cs, stage1_rast_sw, grid_vs2, wg);
+
+   /* Stage 2 conservative passthrough GS runs with the graphics root (vp2/gp2). */
+   gfx->root = stage2_root;
+   cs = hk_refresh_pre_gfx_cs(cmd, cs);
+   if (!cs)
+      return (struct agx_draw){0};
+   hk_dispatch_with_local_size(cmd, cs, cons_main, grid_gs2, wg);
+
+   cmd->geom_index_buffer = geom_index_buffer;
+   cmd->geom_index_count = geom_index_count;
+   cmd->geom_instance_count = geom_instance_count;
+
+   if (poly_gs_indexed(cons_gsi->shape)) {
+      enum agx_index_size index_size =
+         agx_translate_index_size(poly_gs_index_size(cons_gsi->shape));
+      if (is_indirect2) {
+         return agx_draw_indexed_indirect(
+            gp2.gpu + offsetof(struct poly_geometry_params, draw),
+            geom_index_buffer, geom_index_count, index_size, true);
+      } else {
+         return agx_draw_indexed(geom_index_count, geom_instance_count, 0, 0, 0,
+                                 geom_index_buffer, geom_index_count * 4,
+                                 index_size, true);
+      }
+   } else {
+      if (is_indirect2) {
+         return agx_draw_indirect(gp2.gpu +
+                                  offsetof(struct poly_geometry_params, draw));
+      } else {
+         return (struct agx_draw){
+            .b = agx_3d(geom_index_count, geom_instance_count, 1),
+         };
+      }
+   }
+}
+
+static struct agx_draw
+hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                               struct agx_draw draw)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_api_shader *user_gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(user_gs);
+
+   const uint64_t stage2_root = gfx->root;
+   const uint64_t saved_vp = desc->root.draw.vertex_params;
+   const uint64_t saved_gp = desc->root.draw.geometry_params;
+   const uint64_t saved_vo = desc->root.draw.vertex_outputs;
+   const uint64_t saved_cvp = desc->root.draw.conservative_vp;
+   const uint16_t saved_api_gs = desc->root.draw.api_gs;
+
+   desc->root.draw.vertex_params = gfx->conservative_stage1_vp;
+   desc->root.draw.geometry_params = gfx->conservative_stage1_gp;
+   desc->root.draw.vertex_outputs = hk_bound_sw_vs_before_gs(gfx)->b.info.outputs;
+   desc->root.draw.conservative_vp = gfx->conservative_stage2_vp.gpu;
+   desc->root.draw.api_gs = 1;
+   const uint64_t stage1_root =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   if (!stage1_root) {
+      desc->root.draw.vertex_params = saved_vp;
+      desc->root.draw.geometry_params = saved_gp;
+      desc->root.draw.vertex_outputs = saved_vo;
+      desc->root.draw.conservative_vp = saved_cvp;
+      desc->root.draw.api_gs = saved_api_gs;
+      gfx->root = stage2_root;
+      return (struct agx_draw){0};
+   }
+   gfx->root = stage1_root;
+
+   struct agx_draw draw1 = hk_launch_gs_prerast(cmd, cs, draw, false);
+   struct agx_draw draw2 = hk_launch_conservative_stage2(
+      cmd, cs, rast_sw, draw1,
+      user_gs->variants[HK_GS_VARIANT_RAST].info.gs.mode, stage1_root,
+      stage2_root);
+
+   desc->root.draw.vertex_params = saved_vp;
+   desc->root.draw.geometry_params = saved_gp;
+   desc->root.draw.vertex_outputs = saved_vo;
+   desc->root.draw.conservative_vp = saved_cvp;
+   desc->root.draw.api_gs = saved_api_gs;
+   gfx->root = stage2_root;
+   return draw2;
 }
 
 /*
@@ -11043,8 +11345,12 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    cmd->vk.last_graphics_pipeline = NULL;
 
    cmd->state.gfx.shaders[stage] = shader;
-   if (stage == MESA_SHADER_GEOMETRY)
+   if (stage == MESA_SHADER_GEOMETRY) {
       cmd->state.gfx.folded_gs = new_folded_gs;
+      cmd->state.gfx.conservative_gs = NULL;
+   } else if (stage == MESA_SHADER_MESH) {
+      cmd->state.gfx.conservative_gs = NULL;
+   }
    if (!(shader && shader->per_vertex_twin)) {
       if (stage == MESA_SHADER_MESH)
          cmd->state.gfx.mesh_base = shader;
@@ -11146,9 +11452,10 @@ hk_select_mesh_fs(struct hk_cmd_buffer *cmd)
    struct hk_api_shader *twin = NULL;
 
    /* A twin compiles custom-border emulation in, so it has no border twin. */
-   if (fs_orig->mesh_source && mesh) {
-      VkResult result =
-         hk_mesh_fs_twin(dev, fs_orig, hk_main_mesh_variant(mesh), &twin);
+   if (fs_orig && fs_orig->mesh_source && mesh) {
+      VkResult result = hk_mesh_fs_twin(
+         dev, fs_orig,
+         gfx->conservative_gs ? NULL : hk_main_mesh_variant(mesh), &twin);
       /* vkEndCommandBuffer may only report memory errors or VK_ERROR_UNKNOWN;
        * the refusal itself was logged by vk_error. */
       if (result != VK_SUCCESS)
@@ -11256,7 +11563,8 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
 
    if (gfx->shaders_dirty & (BITFIELD_BIT(MESA_SHADER_FRAGMENT) |
                              BITFIELD_BIT(MESA_SHADER_MESH))) {
-      hk_select_per_vertex(cmd, MESA_SHADER_MESH, gfx->mesh_base);
+      if (!gfx->conservative_gs)
+         hk_select_per_vertex(cmd, MESA_SHADER_MESH, gfx->mesh_base);
       hk_select_mesh_fs(cmd);
    }
 
@@ -11287,7 +11595,9 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
       struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
       struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
-      const bool api_gs = (gs && !gs->is_passthrough) || gfx->folded_gs;
+      const bool api_gs =
+         ((gs && !gs->is_passthrough && !gfx->conservative_gs) ||
+          gfx->folded_gs);
       if (desc->root.draw.api_gs != api_gs) {
          desc->root.draw.api_gs = api_gs;
          hk_root_mark_dirty(desc);
@@ -14429,7 +14739,7 @@ hk_effective_viewport_count(struct hk_cmd_buffer *cmd)
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (gfx->shaders[MESA_SHADER_MESH]) {
+   if (gfx->shaders[MESA_SHADER_MESH] && !gfx->conservative_gs) {
       const struct hk_mesh_info *mesh = &hk_bound_hw_vs(gfx)->info.mesh;
       if (!((mesh->vertex_outputs | mesh->primitive_outputs) &
             (VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER)))
@@ -14753,7 +15063,8 @@ hk_draw_restart_index(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (!draw.indexed)
       return 0;
 
-   if (!draw.restart || cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY])
+   if (!draw.restart || cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] ||
+       cmd->state.gfx.conservative_gs)
       return agx_primitive_restart_index(draw.index_size);
 
    return cmd->vk.dynamic_graphics_state.ia.primitive_restart_index;
@@ -14762,7 +15073,8 @@ hk_draw_restart_index(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 static void
 hk_flush_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
-   struct hk_api_shader *gs = cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
+   struct hk_api_shader *gs = cmd->state.gfx.conservative_gs
+                                 ?: cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
    uint32_t index = cmd->vk.dynamic_graphics_state.ia.primitive_restart_index;
 
    if (gs) {
@@ -19619,13 +19931,27 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_shader *fs = hk_bound_fs(cmd);
    bool gt_dirty = IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL) ||
                    IS_SHADER_DIRTY(GEOMETRY);
-   const bool native_mesh = gfx->shaders[MESA_SHADER_MESH] != NULL;
+   const bool mesh_pipeline = gfx->shaders[MESA_SHADER_MESH] != NULL;
+   const bool native_mesh = mesh_pipeline && !gfx->conservative_gs;
    bool vgt_dirty = IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(MESH) || gt_dirty;
    bool fs_dirty = IS_SHADER_DIRTY(FRAGMENT);
-   if (native_mesh && gfx->linked[MESA_SHADER_VERTEX] != hw_vs->only_linked) {
-      gfx->fast_link_vs.valid = false;
-      gfx->linked[MESA_SHADER_VERTEX] = hw_vs->only_linked;
-      gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_VERTEX);
+   if (mesh_pipeline) {
+      struct hk_linked_shader *mesh_linked = hw_vs->only_linked;
+      if (!native_mesh && hw_vs->info.uvs.relocatable) {
+         uint64_t flat, linear;
+         hk_uvs_fs_masks(cmd, hw_vs, &flat, &linear);
+         mesh_linked = hk_only_linked_for_fs(dev, hw_vs, flat, linear);
+         if (!mesh_linked) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            cs->current = out;
+            return;
+         }
+      }
+      if (gfx->linked[MESA_SHADER_VERTEX] != mesh_linked) {
+         gfx->fast_link_vs.valid = false;
+         gfx->linked[MESA_SHADER_VERTEX] = mesh_linked;
+         gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_VERTEX);
+      }
    }
    if (IS_DIRTY(CB_BLEND_CONSTANTS) &&
        memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
@@ -19774,20 +20100,20 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       linked_prolog->sw_index_size_B !=
          (draw.indexed ? agx_index_size_to_B(draw.index_size) : 0);
    const bool vi_robustness_changed =
-      gfx->fast_link_vs.valid && !native_mesh &&
+      gfx->fast_link_vs.valid && !mesh_pipeline &&
       linked_prolog->robustness.level !=
          hk_vertex_robustness_level(dev, sw_vs, dyn->vertex_input_robustness);
    /* Nor does a vertex buffer bound at a new offset, which can make an
     * attribute unaligned (hk_vi_unaligned_slots()). */
    const bool vi_unaligned_changed =
-      gfx->fast_link_vs.valid && !native_mesh &&
+      gfx->fast_link_vs.valid && !mesh_pipeline &&
       dev->vk.enabled_features.legacyVertexAttributes &&
       sw_vs->info.vs.use_prolog && (gfx->dirty & HK_DIRTY_VB) &&
       hk_vi_unaligned_slots(dyn->vi, dyn->vi_binding_strides, gfx->vb,
                             sw_vs->info.vs.attribs_read) !=
          hk_prolog_unaligned_slots(linked_prolog);
 
-   if (!native_mesh &&
+   if (!mesh_pipeline &&
        (vgt_dirty || !gfx->fast_link_vs.valid || sw_index_size_changed ||
         (sw_vs->info.vs.use_prolog &&
          (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
@@ -19807,7 +20133,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    }
 
-   if (!native_mesh && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+   if (!mesh_pipeline && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
        IS_DIRTY(VI_BINDING_STRIDES) || vgt_dirty ||
        (gfx->dirty & HK_DIRTY_VB))) {
       hk_flush_vertex_attribs_root(cmd, sw_vs);
@@ -20011,7 +20337,23 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const uint64_t geometry_params = hk_upload_geometry_params(cmd, draw);
       if (!geometry_params)
          return;
-      if (gfx->descriptors.root.draw.geometry_params != geometry_params) {
+      if (gfx->conservative_gs) {
+         gfx->conservative_stage1_vp = desc->root.draw.vertex_params;
+         gfx->conservative_stage1_gp = geometry_params;
+         gfx->conservative_stage2_vp =
+            hk_pool_alloc(cmd, sizeof(struct poly_vertex_params), 8);
+         gfx->conservative_stage2_gp =
+            hk_pool_alloc(cmd, sizeof(struct poly_geometry_params), 8);
+         if (!gfx->conservative_stage2_vp.cpu ||
+             !gfx->conservative_stage2_gp.cpu)
+            return;
+         struct hk_shader *rast_sw =
+            hk_rast_sw_gs_variant(gfx->shaders[MESA_SHADER_GEOMETRY]);
+         desc->root.draw.vertex_params = gfx->conservative_stage2_vp.gpu;
+         desc->root.draw.geometry_params = gfx->conservative_stage2_gp.gpu;
+         desc->root.draw.vertex_outputs = rast_sw->b.info.outputs;
+         hk_root_mark_dirty(desc);
+      } else if (gfx->descriptors.root.draw.geometry_params != geometry_params) {
          gfx->descriptors.root.draw.geometry_params = geometry_params;
          hk_root_mark_dirty(&gfx->descriptors);
       }
@@ -20133,7 +20475,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->current = out;
          return;
       }
-      if (!native_mesh)
+      if (!mesh_pipeline)
          hk_maybe_hoist_vertex_preamble(cmd, cs, hw_vs, sw_vs, linked_vs);
       const uint64_t pipeline_program = native_mesh
          ? hk_upload_native_mesh_program(cmd, hw_vs, linked_hw_vs, false, false)
@@ -21406,7 +21748,7 @@ hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw,
 
    /* Geometry or tessellation use robust software index buffer fetch anyway */
    if (gfx->shaders[MESA_SHADER_GEOMETRY] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL])
+       gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->conservative_gs)
       return false;
 
    /* Soft fault does not cover the hardware index buffer fetch, use the zero
@@ -22062,9 +22404,75 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
              VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)))
       return;
 
-   /* If there's an application geometry shader, there's nothing to un/bind */
-   if (gs && !gs->is_passthrough)
+   /* If there's an application geometry shader, bind or clear the chained
+    * conservative overestimate passthrough GS without replacing the user GS. */
+   if (gs && !gs->is_passthrough) {
+      const bool user_gs_cons = hk_conservative_rast_user_gs_active(cmd);
+      if (!user_gs_cons) {
+         if (gfx->conservative_gs != NULL) {
+            gfx->conservative_gs = NULL;
+            gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+            gfx->dirty |= HK_DIRTY_VARYINGS;
+         }
+         return;
+      }
+
+      const uint64_t per_vertex =
+         hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+            ->info.fs.per_vertex_inputs;
+      struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
+      size_t key_size = poly_passthrough_gs_key_size(0);
+      struct poly_passthrough_gs_key *key = alloca(key_size);
+      *key = (struct poly_passthrough_gs_key){
+         .prim = MESA_PRIM_TRIANGLES,
+         .outputs = rast_sw->b.info.outputs & ~per_vertex,
+         .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
+         .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
+         .vertex_indices = per_vertex != 0,
+         .barycentrics =
+            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+                ? 2
+                : 0),
+      };
+      for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+         unsigned num_comps = 0;
+         switch (i) {
+         case VARYING_SLOT_TESS_LEVEL_OUTER:
+         case VARYING_SLOT_TESS_LEVEL_INNER:
+         case VARYING_SLOT_BOUNDING_BOX1:
+            num_comps = 4;
+            break;
+         default:
+            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+            break;
+         }
+         key->output_components[i] = num_comps ?: 4;
+         key->output_types[i] = nir_type_uint32;
+      }
+
+      VkResult result;
+      struct hk_api_shader *cons = hk_meta_shader(
+         hk_cmd_buffer_device(cmd), hk_nir_passthrough_gs_conservative, key,
+         key_size, &result);
+      if (!cons) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      cons->is_passthrough = true;
+      if (gfx->conservative_gs != cons) {
+         gfx->conservative_gs = cons;
+         gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+         gfx->dirty |= HK_DIRTY_VARYINGS;
+      }
       return;
+   }
+
+   if (gfx->conservative_gs != NULL) {
+      gfx->conservative_gs = NULL;
+      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+      gfx->dirty |= HK_DIRTY_VARYINGS;
+   }
 
    /* Determine if we need a geometry shader to emulate XFB, stippled Bresenham
     * lines, conservative overestimate rasterization, or to rasterize a TES
@@ -22192,6 +22600,93 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const bool folded_gs = gfx->folded_gs;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
    gfx->folded_gs = folded_gs;
+}
+
+static void
+hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   if (!mesh)
+      return;
+
+   if (!hk_conservative_rast_mesh_active(cmd)) {
+      if (gfx->conservative_gs != NULL) {
+         gfx->conservative_gs = NULL;
+         gfx->shaders_dirty |=
+            BITFIELD_BIT(MESA_SHADER_GEOMETRY) | BITFIELD_BIT(MESA_SHADER_MESH);
+         gfx->dirty |= HK_DIRTY_VARYINGS;
+      }
+      return;
+   }
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_api_shader *fs =
+      gfx->fbl_fs ? gfx->fbl_fs : gfx->shaders[MESA_SHADER_FRAGMENT];
+   struct hk_api_shader *fs_orig =
+      (fs && fs->tier0_origin) ? fs->tier0_origin : fs;
+   struct hk_api_shader *cons_fs = fs;
+   if (fs_orig && fs_orig->mesh_source) {
+      struct hk_api_shader *flat_fs = NULL;
+      VkResult fs_res = hk_mesh_fs_twin(dev, fs_orig, NULL, &flat_fs);
+      if (fs_res != VK_SUCCESS) {
+         vk_command_buffer_set_error(
+            &cmd->vk, fs_res == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                            fs_res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+                         ? fs_res
+                         : VK_ERROR_UNKNOWN);
+         return;
+      }
+      if (flat_fs)
+         cons_fs = flat_fs;
+   }
+   const uint64_t per_vertex =
+      hk_any_variant(cons_fs)->info.fs.per_vertex_inputs;
+   struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
+   size_t key_size = poly_passthrough_gs_key_size(0);
+   struct poly_passthrough_gs_key *key = alloca(key_size);
+   *key = (struct poly_passthrough_gs_key){
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = mesh_sw->b.info.outputs & ~per_vertex,
+      .clip_distance_array_size = mesh_sw->info.clip_distance_array_size,
+      .cull_distance_array_size = mesh_sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
+   };
+   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   VkResult result;
+   struct hk_api_shader *cons_gs = hk_meta_shader(
+      dev, hk_nir_passthrough_gs_conservative, key, key_size, &result);
+   if (!cons_gs) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   cons_gs->is_passthrough = true;
+   if (gfx->conservative_gs != cons_gs) {
+      gfx->conservative_gs = cons_gs;
+      gfx->shaders_dirty |=
+         BITFIELD_BIT(MESA_SHADER_GEOMETRY) | BITFIELD_BIT(MESA_SHADER_MESH);
+      gfx->dirty |= HK_DIRTY_VARYINGS;
+   }
 }
 
 struct hk_robust_index_batch;
@@ -22558,11 +23053,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 
    /* TODO: Try to reduce draw overhead of this */
    if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-                IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE)) &&
-       !gfx->shaders[MESA_SHADER_MESH]) {
-      if (IS_SHADER_DIRTY(FRAGMENT) || IS_SHADER_DIRTY(GEOMETRY))
-         hk_select_per_vertex(cmd, MESA_SHADER_GEOMETRY, gfx->gs_base);
-      hk_handle_passthrough_gs(cmd, *draw);
+                IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE) ||
+                IS_DIRTY(RS_CONSERVATIVE_MODE) || IS_DIRTY(RS_POLYGON_MODE))) {
+      if (gfx->shaders[MESA_SHADER_MESH]) {
+         hk_handle_conservative_mesh_gs(cmd);
+      } else {
+         if (IS_SHADER_DIRTY(FRAGMENT) || IS_SHADER_DIRTY(GEOMETRY))
+            hk_select_per_vertex(cmd, MESA_SHADER_GEOMETRY, gfx->gs_base);
+         hk_handle_passthrough_gs(cmd, *draw);
+      }
    }
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
@@ -22588,7 +23087,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          hk_g17p_storage_flush_dirty_gfx(cmd);
    }
 
-   const bool geom = gfx->shaders[MESA_SHADER_GEOMETRY];
+   const bool geom =
+      gfx->shaders[MESA_SHADER_GEOMETRY] != NULL || gfx->conservative_gs != NULL;
    const bool tess = gfx->shaders[MESA_SHADER_TESS_EVAL];
    bool adj =
       dyn->ia.primitive_topology >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY &&
@@ -23145,7 +23645,7 @@ hk_note_attachmentless_draws(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* The root field forces layer 0 only in programs hk_lower_hw_vs()
        * lowered; a mesh program stores its own layer. */
       layer_zero = gfx->descriptors.root.draw.no_attachments &&
-                   !gfx->shaders[MESA_SHADER_MESH];
+                   (!gfx->shaders[MESA_SHADER_MESH] || gfx->conservative_gs);
 
    if (layer_zero)
       cs->layer_zero_draws += draws;
@@ -25738,13 +26238,45 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       if (tess) {
          cmd->state.gfx.tess.tes_direct_threads =
             hk_tes_direct_query_threads(cmd, draw);
-         draw = hk_launch_tess(cmd, ccs, draw, geom ? 0 : stat_c_prims,
-                               geom ? 0 : stat_c_inv,
-                               geom ? 0 : prims_generated, tess_batch);
+         if (geom && cmd->state.gfx.conservative_gs) {
+            struct hk_graphics_state *gfx = &cmd->state.gfx;
+            struct hk_descriptor_state *desc = &gfx->descriptors;
+            const uint64_t stage2_root = gfx->root;
+            const uint64_t saved_vp = desc->root.draw.vertex_params;
+            const uint64_t saved_gp = desc->root.draw.geometry_params;
+            const uint64_t saved_vo = desc->root.draw.vertex_outputs;
+
+            desc->root.draw.vertex_params = gfx->conservative_stage1_vp;
+            desc->root.draw.geometry_params = gfx->conservative_stage1_gp;
+            desc->root.draw.vertex_outputs = hk_bound_sw_vs(gfx)->b.info.outputs;
+            const uint64_t tess_root =
+               hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            if (!tess_root) {
+               desc->root.draw.vertex_params = saved_vp;
+               desc->root.draw.geometry_params = saved_gp;
+               desc->root.draw.vertex_outputs = saved_vo;
+               gfx->root = stage2_root;
+               return;
+            }
+            gfx->root = tess_root;
+            draw = hk_launch_tess(cmd, ccs, draw, 0, 0, 0, tess_batch);
+            desc->root.draw.vertex_params = saved_vp;
+            desc->root.draw.geometry_params = saved_gp;
+            desc->root.draw.vertex_outputs = saved_vo;
+            gfx->root = stage2_root;
+         } else {
+            draw = hk_launch_tess(cmd, ccs, draw, geom ? 0 : stat_c_prims,
+                                  geom ? 0 : stat_c_inv,
+                                  geom ? 0 : prims_generated, tess_batch);
+         }
       }
 
-      if (geom)
-         draw = hk_launch_gs_prerast(cmd, ccs, draw, gs_batch);
+      if (geom) {
+         if (cmd->state.gfx.conservative_gs)
+            draw = hk_launch_user_gs_conservative(cmd, ccs, draw);
+         else
+            draw = hk_launch_gs_prerast(cmd, ccs, draw, gs_batch);
+      }
 
       if (adj) {
          assert(!geom && "geometry shaders handle adj directly");
@@ -26468,6 +27000,277 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
 }
 
 static void
+hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
+                          const uint32_t *cpu_grid, uint32_t draw_id,
+                          uint64_t count_address)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_api_shader *mesh_api = gfx->shaders[MESA_SHADER_MESH];
+   struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
+   struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh_api);
+
+   hk_xfer_check_draw(cmd, grid, grid + 3 * sizeof(uint32_t));
+   if (count_address)
+      hk_xfer_check_draw(cmd, count_address, count_address + sizeof(uint32_t));
+
+   hk_handle_conservative_mesh_gs(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk) || !gfx->conservative_gs)
+      return;
+
+   if (!hk_cmd_ensure_geometry_heap(cmd))
+      return;
+
+   struct hk_api_shader *cons_gs = gfx->conservative_gs;
+   struct hk_shader *cons_main = hk_main_gs_variant(cons_gs);
+   struct hk_shader *cons_count = hk_count_gs_variant(cons_gs);
+   struct poly_gs_info *cons_gsi = &cons_count->info.gs;
+
+   const bool conditional = hk_conditional_render_is_active(
+      &cmd->state.conditional, cmd->in_meta, cmd->conditional_meta);
+
+   uint64_t task_record = 0;
+   bool task_gpu_setup = false;
+   bool task_pool_entries = false;
+   struct hk_shader *task_sw = NULL;
+   if (task_api) {
+      task_sw = hk_sw_task_variant(task_api);
+      struct libagx_task_record rec = {
+         .stride_B = task_sw->info.mesh.payload_size_B,
+         .mesh_threads = mesh_sw->info.mesh.local_size[0] *
+                         mesh_sw->info.mesh.local_size[1] *
+                         mesh_sw->info.mesh.local_size[2],
+      };
+      const uint64_t tasks =
+         cpu_grid ? (uint64_t)cpu_grid[0] * cpu_grid[1] * cpu_grid[2] : 0;
+      task_pool_entries =
+         cpu_grid && tasks * rec.stride_B <= HK_TASK_POOL_ENTRIES_B;
+      task_gpu_setup = !task_pool_entries || count_address || conditional;
+      if (task_pool_entries) {
+         struct agx_ptr entries = hk_pool_alloc(cmd, tasks * rec.stride_B, 16);
+         if (!entries.cpu) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         memset(entries.cpu, 0, tasks * rec.stride_B);
+         rec.entries = entries.gpu;
+         rec.task_count = tasks;
+         for (unsigned i = 0; i < 3; ++i)
+            rec.dispatch[i] = cpu_grid[i];
+      }
+      task_record = hk_pool_upload(cmd, &rec, sizeof(rec), 16);
+      if (!task_record) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+   }
+
+   struct agx_ptr vp2 =
+      hk_pool_alloc(cmd, sizeof(struct poly_vertex_params), 16);
+   struct agx_ptr gp2 =
+      hk_pool_alloc(cmd, sizeof(struct poly_geometry_params), 16);
+   struct agx_ptr cons_params =
+      hk_pool_alloc(cmd, sizeof(struct libagx_mesh_conservative_params), 16);
+   struct agx_ptr draw_cmd = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 16);
+   struct agx_ptr mesh_dispatch = hk_pool_alloc(cmd, 6 * sizeof(uint32_t), 16);
+   if (!vp2.cpu || !gp2.cpu || !cons_params.cpu || !draw_cmd.cpu ||
+       !mesh_dispatch.cpu) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   desc->root.draw.vertex_params = vp2.gpu;
+   desc->root.draw.geometry_params = gp2.gpu;
+   desc->root.draw.vertex_outputs = mesh_sw->b.info.outputs;
+   desc->root.draw.conservative_vp = cons_params.gpu;
+   desc->root.mesh_grid_addr = grid;
+   desc->root.mesh_draw_id = draw_id;
+   desc->root.mesh_task_flag = task_record;
+   hk_root_mark_dirty(desc);
+   gfx->mesh.grid = grid;
+
+   const enum agx_index_size index_size =
+      agx_translate_index_size(poly_gs_index_size(cons_gsi->shape));
+   struct agx_draw draw2 = agx_draw_indexed_indirect(
+      gp2.gpu + offsetof(struct poly_geometry_params, draw),
+      hk_heap_base(cmd), hk_heap_size(cmd), index_size, true);
+
+   hk_g17p_note_depth_use(cmd);
+   bool robust = false, tail = false;
+   struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, &draw2, &robust, &tail,
+                                         NULL, NULL);
+   if (!cs || vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   /* Re-ensure and refresh geometry heap bounds after hk_flush_gfx_state() in
+    * case the flush split the render pass and leased a new heap slot. */
+   if (!hk_cmd_ensure_geometry_heap(cmd))
+      return;
+   draw2.index_buffer = hk_heap_base(cmd);
+   draw2.index_buffer_range_B = hk_heap_size(cmd);
+
+   /* Populate vp2/gp2 after hk_flush_gfx_state() so hk_bound_fs() reflects any
+    * flat-varying twin selected on Gen1 mesh chips. */
+   const uint32_t wg_size[3] = {64, 1, 1};
+   struct poly_vertex_params vp_cpu;
+   poly_vertex_params_init(&vp_cpu, 0, wg_size);
+   vp_cpu.outputs = mesh_sw->b.info.outputs;
+   memcpy(vp2.cpu, &vp_cpu, sizeof(vp_cpu));
+
+   struct hk_shader *fs = hk_bound_fs(cmd);
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct poly_geometry_params gp_cpu;
+   poly_geometry_params_init(&gp_cpu, MESA_PRIM_TRIANGLES, wg_size);
+   gp_cpu.flat_outputs = fs->info.fs.interp.flat;
+   if (dyn->vp.viewport_count > 0) {
+      const VkViewport *vp = &dyn->vp.viewports[0];
+      const float w = fabsf(vp->width);
+      const float h = fabsf(vp->height);
+      gp_cpu.conservative_ndc_half_x = w > 0.0f ? (1.0f / w) : 0.0f;
+      gp_cpu.conservative_ndc_half_y = h > 0.0f ? (1.0f / h) : 0.0f;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
+      gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
+      gp_cpu.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
+      gp_cpu.xfb_size[i] = 0;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb_query); ++i) {
+      gp_cpu.xfb_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      gp_cpu.prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      gp_cpu.query_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      gp_cpu.xfb_overflow[i] = AGX_SCRATCH_PAGE_ADDRESS;
+   }
+   gp_cpu.xfb_any_overflow = AGX_SCRATCH_PAGE_ADDRESS;
+   gp_cpu.count_buffer_stride = 0;
+   memcpy(gp2.cpu, &gp_cpu, sizeof(gp_cpu));
+
+   struct libagx_mesh_conservative_params cp_cpu = {
+      .draw_cmd = draw_cmd.gpu,
+      .staging_stride_B = mesh_sw->info.mesh.sw_staging_stride_B,
+   };
+   memcpy(cons_params.cpu, &cp_cpu, sizeof(cp_cpu));
+
+   const struct libagx_mesh_conservative_prep_info prep_info = {
+      .task_rec = task_record,
+      .grid = grid,
+      .draw_count = count_address,
+      .predicate = conditional ? cmd->state.conditional.address : 0,
+      .draw_index = draw_id,
+      .inverted = conditional && cmd->state.conditional.inverted,
+      .max_primitives_out = mesh_sw->info.mesh.max_primitives,
+      .vert_stride_B = poly_tcs_in_size(1, mesh_sw->b.info.outputs),
+      .staging_stride_B = mesh_sw->info.mesh.sw_staging_stride_B,
+      .local_x = mesh_sw->b.info.workgroup_size[0],
+      .local_y = mesh_sw->b.info.workgroup_size[1],
+      .local_z = mesh_sw->b.info.workgroup_size[2],
+   };
+   const uint64_t prep_info_gpu =
+      hk_pool_upload(cmd, &prep_info, sizeof(prep_info), 16);
+   if (!prep_info_gpu) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   if (task_sw) {
+      hk_dispatch_task_kernel(cmd, task_sw, task_record, grid, cpu_grid,
+                              draw_id, count_address, conditional,
+                              task_gpu_setup, task_pool_entries);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
+   libagx_mesh_conservative_prep(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                                 cons_params.gpu, vp2.gpu, mesh_dispatch.gpu,
+                                 hk_heap(cmd), prep_info_gpu);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   struct hk_cs *ccs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+   if (!ccs)
+      return;
+   ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
+   if (!ccs)
+      return;
+   const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
+   hk_dispatch_with_local_size(
+      cmd, ccs, mesh_sw, agx_grid_indirect_local(mesh_dispatch.gpu),
+      agx_workgroup(mwg[0], mwg[1], mwg[2]));
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   /* Make draw_cmd[0] and output_buffer writes visible to finish + GS. */
+   const bool alias_scope = hk_cmd_alias_scope(cmd);
+   if (!ccs->g18_dispatch_sealed &&
+       hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
+      hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, ccs, alias_scope);
+   }
+   if (!alias_scope)
+      hk_cdm_note_alias_site(cmd, ccs);
+
+   libagx_mesh_conservative_finish(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                                   draw_cmd.gpu, vp2.gpu, gp2.gpu, hk_heap(cmd),
+                                   cons_gsi->max_indices, cons_gsi->shape);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+   if (!ccs)
+      return;
+   ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
+   if (!ccs)
+      return;
+   hk_dispatch_with_local_size(
+      cmd, ccs, cons_main,
+      agx_grid_indirect_local(gp2.gpu +
+                              offsetof(struct poly_geometry_params, grid)),
+      agx_workgroup(64, 1, 1));
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   cmd->geom_index_buffer = hk_heap_base(cmd);
+   cmd->geom_index_count = hk_heap_size(cmd);
+   cmd->geom_instance_count = 0;
+
+   cs->g17p_primitive_bound = UINT64_MAX;
+   enum agx_primitive topology = gfx->topology;
+   if (!agx_vdm_draw_supported(agx_vdm_index_list_record_chip(dev->dev.chip),
+                               draw2, topology)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   uint8_t *out = cs->current;
+   if (agx_chip_native_agx3(dev->dev.chip)) {
+      if (!hk_g17p_emit_draw(cmd, cs, out, draw2, topology, tail))
+         return;
+   } else {
+      cs->current = (void *)agx_vdm_draw(
+         (uint32_t *)out, agx_vdm_index_list_record_chip(dev->dev.chip), draw2,
+         topology, hk_draw_restart_index(cmd, draw2));
+      if (agx_chip_hal300_path(dev->dev.chip))
+         cs->restart_index_set = false;
+   }
+
+   hk_m5_note_render_resources(cmd, cs);
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
+      hk_frame_anatomy_note_vs(cs, hk_bound_hw_vs(gfx));
+   }
+   cs->stats.calls++;
+   hk_upload_stat(cmd, draws, 1);
+   hk_note_attachmentless_draws(cmd, cs, 1);
+   hk_note_pre_raster_images_ex(cmd, cs, true);
+   cs->stats.cmds++;
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   gfx->dirty = gfx->shaders_dirty = gfx->linked_dirty = 0;
+   hk_root_mark_clean(desc);
+}
+
+static void
 hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                     const uint32_t *cpu_grid, uint32_t draw_id,
                     uint64_t count_address)
@@ -26476,6 +27279,10 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
       hk_flush_gfx_late_emulation_slow(cmd);
+   if (hk_conservative_rast_mesh_active(cmd)) {
+      hk_draw_mesh_conservative(cmd, grid, cpu_grid, draw_id, count_address);
+      return;
+   }
    struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
    const bool sw_task = task_api && agx_chip_gen1_mesh(dev->dev.chip);
    if (!gfx->shaders[MESA_SHADER_MESH] ||

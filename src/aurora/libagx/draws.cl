@@ -287,6 +287,133 @@ libagx_task_setup(global struct libagx_task_record *rec,
       rec->dispatch[i] = enabled ? grid[i] : 0;
 }
 
+/* Prepare the compute mesh conservative rasterization dispatch: resolve the
+ * workgroup grid (from a software task record or an indirect/predicated mesh
+ * grid), allocate the unwelded vertex buffer (and optional staging buffer) from
+ * the geometry heap, zero the draw command, and write the indirect-local grid. */
+KERNEL(1)
+libagx_mesh_conservative_prep(
+   global struct libagx_mesh_conservative_params *params,
+   global struct poly_vertex_params *vp,
+   global uint32_t *out_dispatch,
+   global struct poly_heap *heap,
+   constant struct libagx_mesh_conservative_prep_info *info)
+{
+   global uint32_t *draw_cmd = (global uint32_t *)(uintptr_t)params->draw_cmd;
+   draw_cmd[0] = 0;
+   draw_cmd[1] = 1;
+   draw_cmd[2] = 0;
+   draw_cmd[3] = 0;
+
+   uint32_t gx = 0, gy = 0, gz = 0;
+   if (info->task_rec) {
+      constant struct libagx_task_record *rec =
+         (constant struct libagx_task_record *)(uintptr_t)info->task_rec;
+      gx = rec->max_children;
+      gy = rec->task_count;
+      gz = 1;
+   } else {
+      bool enabled = true;
+      if (info->draw_count) {
+         constant uint32_t *dc =
+            (constant uint32_t *)(uintptr_t)info->draw_count;
+         enabled = enabled && info->draw_index < *dc;
+      }
+      if (info->predicate) {
+         constant uint32_t *pred =
+            (constant uint32_t *)(uintptr_t)info->predicate;
+         enabled = enabled && ((*pred != 0) != (info->inverted != 0));
+      }
+      if (enabled && info->grid) {
+         constant uint32_t *g = (constant uint32_t *)(uintptr_t)info->grid;
+         gx = g[0];
+         gy = g[1];
+         gz = g[2];
+      }
+   }
+
+   uint64_t total_wgs = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz;
+   uint64_t max_tris = total_wgs * (uint64_t)info->max_primitives_out;
+   uint64_t threads_x = (uint64_t)gx * (uint64_t)info->local_x;
+   uint64_t threads_y = (uint64_t)gy * (uint64_t)info->local_y;
+   uint64_t threads_z = (uint64_t)gz * (uint64_t)info->local_z;
+   bool ok = total_wgs != 0 && max_tris != 0 &&
+             max_tris <= (UINT32_MAX / 3u) &&
+             threads_x <= UINT32_MAX && threads_y <= UINT32_MAX &&
+             threads_z <= UINT32_MAX;
+
+   uint32_t out_offs = 0, stage_offs = 0;
+   if (ok) {
+      uint64_t out_bytes = max_tris * 3u * (uint64_t)info->vert_stride_B;
+      ok &= poly_heap_try_alloc_offs(heap, out_bytes, &out_offs);
+      if (ok && info->staging_stride_B) {
+         uint64_t stage_bytes = total_wgs * (uint64_t)info->staging_stride_B;
+         ok &= poly_heap_try_alloc_offs(heap, stage_bytes, &stage_offs);
+      }
+   }
+
+   if (!ok) {
+      gx = gy = gz = 0;
+      max_tris = 0;
+      out_offs = stage_offs = 0;
+   }
+
+   uint64_t out_buf = (uint64_t)(uintptr_t)heap->base + out_offs;
+   params->output_buffer = out_buf;
+   params->staging_buffer =
+      info->staging_stride_B ? ((uint64_t)(uintptr_t)heap->base + stage_offs)
+                             : 0;
+   params->max_triangles = (uint32_t)max_tris;
+   params->staging_stride_B = info->staging_stride_B;
+   vp->output_buffer = out_buf;
+
+   out_dispatch[0] = gx * info->local_x;
+   out_dispatch[1] = gy * info->local_y;
+   out_dispatch[2] = gz * info->local_z;
+   out_dispatch[3] = info->local_x;
+   out_dispatch[4] = info->local_y;
+   out_dispatch[5] = info->local_z;
+}
+
+/* Finalize poly_vertex_params and poly_geometry_params after HK_MESH_VARIANT_SW
+ * has atomically accumulated its unwelded triangle vertex count into draw_cmd[0].
+ * Preserves vp->output_buffer (already populated by the compute mesh shader). */
+KERNEL(1)
+libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
+                                global struct poly_vertex_params *vp,
+                                global struct poly_geometry_params *p,
+                                global struct poly_heap *heap,
+                                uint32_t max_indices, uint32_t shape_u32)
+{
+   enum poly_gs_shape shape = (enum poly_gs_shape)shape_u32;
+   uint32_t vertex_count = draw_cmd[0];
+   poly_vertex_params_set_draw(vp, vertex_count, 1);
+   poly_geometry_params_set_draw(p, MESA_PRIM_TRIANGLES, shape, max_indices,
+                                 vertex_count, 1);
+
+   uint64_t primitives = (uint64_t)p->grid[0];
+   uint32_t index_offs = 0;
+   bool allocated = true;
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      uint64_t indices = primitives * (uint64_t)max_indices;
+      allocated &= poly_heap_try_alloc_offs(
+         heap, min(indices, (uint64_t)UINT32_MAX + 1) * 4u, &index_offs);
+   }
+
+   if (!allocated) {
+      index_offs = 0;
+      p->draw.index_count = 0;
+      poly_vertex_params_set_draw(vp, 0, 0);
+      poly_geometry_params_set_draw(p, MESA_PRIM_TRIANGLES, shape, max_indices,
+                                    0, 0);
+   }
+
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      p->draw.first_index = index_offs / 4u;
+      p->output_index_buffer = (global uint *)(heap->base + index_offs);
+   }
+}
+
 KERNEL(1)
 libagx_conditional_render(global uint32_t *out, constant uint32_t *in,
                           constant uint32_t *predicate, uint32_t words,

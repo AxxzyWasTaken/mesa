@@ -4968,7 +4968,8 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * primitive's private vertices (agx_m5_mesh_gather_varyings) and
           * links like any other user word below. */
          const bool mesh_primitive_id =
-            mesh && vs->info.stage == MESA_SHADER_MESH &&
+            ((mesh && vs->info.stage == MESA_SHADER_MESH) ||
+             gfx->conservative_gs != NULL) &&
             b->slot == VARYING_SLOT_PRIMITIVE_ID &&
             gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] &&
             b->count == 1 && b->offset == 0 && !b->smooth && !b->perspective;
