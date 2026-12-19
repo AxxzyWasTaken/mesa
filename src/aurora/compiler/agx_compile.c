@@ -30154,15 +30154,21 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   const bool agx2_graphics_post =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+      !key->is_helper && !nir->info.internal &&
+      (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_VERTEX);
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
-       agx2_compute_post) {
+       agx2_compute_post || agx2_graphics_post) {
       bool forward_merged = false;
       NIR_PASS(forward_merged, nir, agx_nir_opt_forward_merge_loads);
       if (forward_merged)
          NIR_PASS(_, nir, nir_opt_dce);
 
       if (mesa_shader_stage_is_compute(nir->info.stage) ||
+          agx2_graphics_post ||
           ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
             (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
              key->dev.emit_agx3d)) &&
