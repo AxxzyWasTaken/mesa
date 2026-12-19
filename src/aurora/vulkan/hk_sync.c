@@ -3567,10 +3567,20 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       /* The open compute stream sits before this render. It stays open
        * across the pass unless the render waits on it: then later compute
-       * must not extend what the render waits for. */
+       * must not extend what the render waits for. For an M5 FS2CS batch
+       * followed by an empty primary render pass, defer closing until
+       * hk_sync_first_render_stream() (or the first real VDM draw / EndGraphics)
+       * so consecutive FS2CS passes can coalesce into the open CDM stream. */
       if (slot == &cmd->current_cs.gfx && cmd->current_cs.cs &&
-          cs->sync.dep[HK_SYNC_CDM].cut == cmd->current_cs.cs)
-         hk_cmd_buffer_end_compute(cmd);
+          cs->sync.dep[HK_SYNC_CDM].cut == cmd->current_cs.cs) {
+         const bool defer_fs2cs =
+            dev && agx_chip_g17_m5(dev->dev.chip) && hk_fs2cs_enabled() &&
+            (cmd->current_cs.cs->sync.kind & HK_SYNC_GFX) && st->in_pass &&
+            st->pass_vdm == cs && cs->stats.cmds == 0 &&
+            cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta;
+         if (!defer_fs2cs)
+            hk_cmd_buffer_end_compute(cmd);
+      }
    } else if (pre_gfx) {
       /* The render consumes what its pre-graphics stream produces. */
       const struct hk_sync_dep pre[HK_SYNC_NUM_SQ] = {{0}, {.cut = cs}};
@@ -3996,6 +4006,11 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
       return;
 
    const uint16_t kinds = stream_kind(cmd, &cmd->current_cs.cs, true);
+
+   if ((cs->sync.kind & HK_SYNC_GFX) && !(kinds & HK_SYNC_GFX)) {
+      hk_cmd_buffer_end_compute(cmd);
+      return;
+   }
 
    if (!cs_reusable(cmd, cs, kinds)) {
       hk_cmd_buffer_end_compute(cmd);
@@ -4615,6 +4630,118 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
    tile[HK_SYNC_VDM].cut =
       hk_sync_later(tile[HK_SYNC_VDM].cut, from->sync.att_barrier_fallback);
    hk_sync_stream_wait(first, tile);
+}
+
+static bool
+fs2cs_dep_covered_by_cs(const struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
+                        const struct hk_cs *cs)
+{
+   /* Intra-CB VDM dependency must be no later than what cs already waited on,
+    * so coalescing neither reorders past a later VDM nor delays pass 1 on an
+    * unrelated earlier VDM. Prior-submission bits refer strictly to earlier
+    * submissions and are safely unioned onto cs in hk_sync_replace_render_into_cs(). */
+   if (dep[HK_SYNC_VDM].cut) {
+      if (!cs->sync.dep[HK_SYNC_VDM].cut ||
+          cs->sync.dep[HK_SYNC_VDM].cut->sync.seq < dep[HK_SYNC_VDM].cut->sync.seq)
+         return false;
+   }
+
+   /* CDM dependency may wait on cs itself (satisfied by in-stream flush) or earlier. */
+   if (dep[HK_SYNC_CDM].cut && dep[HK_SYNC_CDM].cut->sync.seq > cs->sync.seq)
+      return false;
+
+   return true;
+}
+
+bool
+hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
+                           const struct hk_cs *from, const struct hk_cs *cs)
+{
+   const struct hk_sync_state *st = &cmd->sync;
+   if (!st->in_pass || !from || !cs || from->type != HK_CS_VDM ||
+       cs->type != HK_CS_CDM)
+      return false;
+
+   /* cs must immediately precede from at the tail of cmd->control_streams. */
+   if (cmd->control_streams.prev != &from->node || from->node.prev != &cs->node)
+      return false;
+
+   if (st->lead_ts_vdm == from || st->pending_start_ts.handle ||
+       cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       from->timestamp.start.handle || from->timestamp.end.handle ||
+       from->timestamp.vtx_end.handle)
+      return false;
+
+   if (!fs2cs_dep_covered_by_cs(from->sync.dep, cs) ||
+       !fs2cs_dep_covered_by_cs(from->sync.dep_ta, cs))
+      return false;
+
+   /* Read-only check that every earlier pass sharing a tile with this pass
+    * (treated as preserving, matching hk_sync_pass_fill()) is already covered
+    * by cs. */
+   if (cmd->sync_pass_records.size) {
+      util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                            rec) {
+         if (!rec->last)
+            continue;
+         bool overlaps = false;
+         for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+            if (footprints_share_tile(&rec->fp, &st->pass_fp[i])) {
+               overlaps = true;
+               break;
+            }
+         }
+         if (!overlaps)
+            continue;
+         const unsigned sq = hk_sync_sq(rec->last);
+         if (sq == HK_SYNC_VDM) {
+            if (!cs->sync.dep[HK_SYNC_VDM].cut ||
+                cs->sync.dep[HK_SYNC_VDM].cut->sync.seq < rec->last->sync.seq)
+               return false;
+         } else {
+            if (rec->last->sync.seq > cs->sync.seq)
+               return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+void
+hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                               struct hk_cs *cs, uint16_t stream_kinds)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   assert(from->type == HK_CS_VDM);
+   assert(cs->type == HK_CS_CDM);
+   assert(st->in_pass);
+
+   if (st->lead_ts_vdm == from)
+      hk_sync_resolve_lead_ts(cmd, false);
+   st->usc_inval_vdm = NULL;
+   st->epoch++;
+
+   if (st->pass_tile_first == from)
+      st->pass_tile_first = cs;
+   if (st->pass_tile_last == from)
+      st->pass_tile_last = cs;
+
+   /* Propagate any prior-submission waits (and earlier intra-CB cuts) from
+    * the replaced render onto cs; a wait on cs itself is satisfied by the
+    * in-stream CDM visibility flush emitted before the coalesced dispatch. */
+   struct hk_sync_dep merged[HK_SYNC_NUM_SQ] = {0};
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      dep_max(&merged[sq], &from->sync.dep[sq]);
+      dep_max(&merged[sq], &from->sync.dep_ta[sq]);
+   }
+   if (merged[HK_SYNC_CDM].cut == cs)
+      merged[HK_SYNC_CDM].cut = NULL;
+   hk_sync_stream_wait(cs, merged);
+
+   hk_sync_pass_footprints_done(cmd);
+   cs->sync.kind |= stream_kinds;
+   note_last(cmd, cs);
 }
 
 void
@@ -6202,8 +6329,20 @@ hk_sync_first_render_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * resumed instance creates its first stream at its first draw, so the
     * decision lives there for both paths. */
    struct hk_cs *open = cmd->current_cs.cs;
-   if (open && cs->sync.dep[HK_SYNC_CDM].cut == open)
+   if (open && cs->sync.dep[HK_SYNC_CDM].cut == open) {
+      /* If the open CDM stream is an M5 FS2CS batch and this new render pass
+       * is still an empty primary non-meta candidate, leave it open until we
+       * see whether the pass coalesces into it at EndRendering. Any real VDM
+       * draw, EndGraphics, or subsequent non-FS2CS compute closes it before
+       * anything can extend it ahead of a surviving render. */
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (agx_chip_g17_m5(dev->dev.chip) && hk_fs2cs_enabled() &&
+          (open->sync.kind & HK_SYNC_GFX) && cs->stats.cmds == 0 &&
+          cs->g17p_pass_begins &&
+          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta)
+         return;
       hk_cmd_buffer_end_compute(cmd);
+   }
 }
 
 void

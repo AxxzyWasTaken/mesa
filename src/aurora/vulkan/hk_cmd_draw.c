@@ -7356,6 +7356,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+   cmd->state.fs2cs.pending = false;
 
    if (unlikely(cmd->suspended_pass.valid) &&
        hk_agx3_resume_suspended_pass(cmd, pRenderingInfo))
@@ -8591,6 +8592,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * ends empty may fill depth layers (struct hk_zclear_state). */
    if (cmd->zclear.pass_depth)
       cmd->zclear.pass_depth--;
+
+   if (unlikely(cmd->state.fs2cs.pending)) {
+      if (!hk_fs2cs_execute_pending(cmd))
+         hk_fs2cs_flush_pending_slow(cmd);
+   }
 
    /* The last control stream of the render pass is special since it gets its
     * stores dropped. Swap it in.
@@ -10792,6 +10798,7 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+   hk_fs2cs_flush_pending(cmd);
    hk_cmd_mark_gfx_used(cmd);
 
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
@@ -19228,6 +19235,53 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
    gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
 }
 
+void
+hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
+                          const struct hk_shader *vs,
+                          const struct vk_dynamic_graphics_state *dyn)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   unsigned slot = 0;
+   bool base_changed = false;
+   bool clamp_changed = false;
+   bool stride_changed = false;
+   u_foreach_bit(a, vs->info.vs.attribs_read) {
+      uint64_t base;
+      uint32_t clamp;
+      uint32_t stride;
+      if (dyn->vi && (dyn->vi->attributes_valid & BITFIELD_BIT(a))) {
+         struct vk_vertex_attribute_state attr = dyn->vi->attributes[a];
+         struct hk_addr_range vb = gfx->vb[attr.binding];
+         enum pipe_format fmt = hk_format_to_pipe_format(attr.format);
+         unsigned ialign = util_format_get_blocksize(agx_vbo_internal_format(fmt));
+         clamp = agx_calculate_vbo_clamp(
+            vb.addr, fmt, vb.range, dyn->vi_binding_strides[attr.binding],
+            attr.offset, &base);
+         stride = dyn->vi_binding_strides[attr.binding] / ialign;
+      } else {
+         base = AGX_ZERO_PAGE_ADDRESS;
+         clamp = 0;
+         stride = 0;
+      }
+
+      base_changed |= desc->root.draw.attrib_base[slot] != base;
+      clamp_changed |= desc->root.draw.attrib_clamps[slot] != clamp;
+      stride_changed |= desc->root.draw.attrib_strides[slot] != stride;
+      desc->root.draw.attrib_base[slot] = base;
+      desc->root.draw.attrib_clamps[slot] = clamp;
+      desc->root.draw.attrib_strides[slot] = stride;
+      ++slot;
+   }
+
+   if (stride_changed)
+      hk_root_mark_dirty(desc);
+   else if (base_changed || clamp_changed)
+      hk_root_mark_vb_dirty(desc, base_changed, clamp_changed);
+   gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+}
+
 /* Direct draws use an immutable parameter block, reused while the values
  * match. Indirect draws always retain the execution-time GPU pointer. */
 static inline void
@@ -22088,6 +22142,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                           VkIndexType indexType)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
 
@@ -22141,6 +22196,7 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                          const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
 
    if (pStrides) {
       vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount,
@@ -25199,6 +25255,11 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 static __attribute__((hot)) void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
 {
+   hk_fs2cs_flush_pending(cmd);
+   if (unlikely(cmd->current_cs.gfx && cmd->current_cs.cs &&
+                cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut ==
+                   cmd->current_cs.cs))
+      hk_cmd_buffer_end_compute(cmd);
    hk_draw_impl(cmd, draw_id, draw, NULL);
 }
 
@@ -25936,6 +25997,7 @@ hk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t groupCountX,
                       uint32_t groupCountY, uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
    const uint32_t grid[4] = {groupCountX, groupCountY, groupCountZ, 0};
@@ -25953,6 +26015,7 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
                               uint32_t stride)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
    hk_cmd_note_alias_fd_buffer(cmd, src);
    const VkDrawIndirect2InfoKHR info = {
@@ -25974,6 +26037,7 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
                                    uint32_t maxDrawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
    VK_FROM_HANDLE(hk_buffer, count, countBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, src);
@@ -26000,6 +26064,14 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
            uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (unlikely(cmd->state.fs2cs.pending)) {
+      hk_fs2cs_flush_pending_slow(cmd);
+   } else if (!HK_TEST_INDIRECTS &&
+              hk_fs2cs_try_defer_draw(cmd, false, vertexCount, instanceCount,
+                                      firstVertex, 0, firstInstance)) {
+      return;
+   }
 
    if (likely(!HK_TEST_INDIRECTS &&
               hk_agx3_try_fast_direct_draw(cmd, vertexCount, instanceCount,
@@ -26074,12 +26146,40 @@ hk_draw_indexed(VkCommandBuffer commandBuffer, uint16_t draw_id,
    hk_draw(cmd, draw_id, draw);
 }
 
+void
+hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
+                     uint32_t first, int32_t vertex_offset,
+                     uint32_t first_instance)
+{
+   if (indexed) {
+      hk_draw_indexed(hk_cmd_buffer_to_handle(cmd), 0, count, 1, first,
+                      vertex_offset, first_instance);
+   } else {
+      struct agx_draw draw = {
+         .b = agx_3d(count, 1, 1),
+         .start = first,
+         .start_instance = first_instance,
+      };
+      hk_draw(cmd, 0, draw);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                   uint32_t instanceCount, uint32_t firstIndex,
                   int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (unlikely(cmd->state.fs2cs.pending)) {
+      hk_fs2cs_flush_pending_slow(cmd);
+   } else if (!HK_TEST_INDIRECTS &&
+              hk_fs2cs_try_defer_draw(cmd, true, indexCount, instanceCount,
+                                      firstIndex, vertexOffset,
+                                      firstInstance)) {
+      return;
+   }
+
    const struct hk_agx3_direct_draw_fast *fast =
       &cmd->state.gfx.direct_draw_fast;
 
@@ -28989,6 +29089,7 @@ hk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                                 const VkDeviceSize *pCounterBufferOffsets)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_buffer_addrs(cmd, firstCounterBuffer, counterBufferCount,
                                pCounterBuffers, pCounterBufferOffsets, addrs);
@@ -29004,6 +29105,7 @@ hk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
                               const VkDeviceSize *pCounterBufferOffsets)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_buffer_addrs(cmd, firstCounterBuffer, counterBufferCount,
                                pCounterBuffers, pCounterBufferOffsets, addrs);
@@ -29017,6 +29119,7 @@ hk_CmdBeginConditionalRenderingEXT(
    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */
    hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
@@ -29042,6 +29145,7 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    struct hk_conditional_render_state *conditional =
       &cmd->state.conditional;
@@ -29065,6 +29169,7 @@ hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
                           const VkBindIndexBuffer3InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
@@ -29084,6 +29189,7 @@ hk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
                             const VkBindVertexBuffer3InfoKHR *pBindingInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    for (uint32_t i = 0; i < bindingCount; i++) {
@@ -29169,6 +29275,7 @@ hk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
                                 const VkDrawIndirect2InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    const uint64_t base = pInfo->addressRange.address;
    const uint64_t stride = pInfo->addressRange.stride;
 
@@ -29183,6 +29290,7 @@ hk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
                                      const VkDrawIndirectCount2InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    const uint64_t base = pInfo->addressRange.address;
    const uint64_t stride = pInfo->addressRange.stride;
    const uint64_t count_address = pInfo->countAddressRange.address;
@@ -29257,6 +29365,7 @@ hk_CmdBeginTransformFeedback2EXT(
    uint32_t counterRangeCount,
    const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
+   hk_fs2cs_flush_pending(hk_cmd_buffer_from_handle(commandBuffer));
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
                               pCounterInfos, addrs);
@@ -29270,6 +29379,7 @@ hk_CmdEndTransformFeedback2EXT(
    uint32_t counterRangeCount,
    const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
 {
+   hk_fs2cs_flush_pending(hk_cmd_buffer_from_handle(commandBuffer));
    uint64_t addrs[MAX_XFB_BUFFERS];
    hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
                               pCounterInfos, addrs);
@@ -29283,6 +29393,7 @@ hk_CmdBeginConditionalRendering2EXT(
    const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */

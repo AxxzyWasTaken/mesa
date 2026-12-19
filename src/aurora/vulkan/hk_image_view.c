@@ -37,6 +37,7 @@ enum hk_desc_usage {
    HK_DESC_USAGE_BG_EOT_RAW32,
    HK_DESC_USAGE_LAYERED_BG_EOT_RAW32,
    HK_DESC_USAGE_EMRT,
+   HK_DESC_USAGE_FS2CS,
 };
 
 static bool
@@ -70,7 +71,10 @@ translate_image_view_type(VkImageViewType view_type, bool msaa, bool layered,
                   : AGX_TEXTURE_DIMENSION_2D_ARRAY;
    }
 
-   /* For background/EOT, we ignore the application-provided view type */
+   /* For background/EOT and FS2CS single-layer 2D stores, ignore view type */
+   if (usage == HK_DESC_USAGE_FS2CS)
+      return AGX_TEXTURE_DIMENSION_2D;
+
    if (usage == HK_DESC_USAGE_BG_EOT ||
        usage == HK_DESC_USAGE_LAYERED_BG_EOT ||
        usage == HK_DESC_USAGE_BG_EOT_RAW32 ||
@@ -636,7 +640,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    /* A non-layered auxiliary program addresses only layer zero, even when
     * the attachment view spans more layers. Keep the linear extension and
     * native layer count consistent with its 2D descriptor dimension. */
-   if (usage == HK_DESC_USAGE_BG_EOT)
+   if (usage == HK_DESC_USAGE_BG_EOT || usage == HK_DESC_USAGE_FS2CS)
       layers = 1;
 
    struct AGX_PBE cfg = {AGX_PBE_header};
@@ -992,6 +996,30 @@ hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
    return pack_pbe(dev, (struct hk_image_view *)view, view_plane,
                    layered ? HK_DESC_USAGE_LAYERED_BG_EOT : HK_DESC_USAGE_BG_EOT,
                    out, NULL, NULL, true);
+}
+
+bool
+hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
+                             const struct hk_image_view *view,
+                             struct hk_native_pbe_descriptor *out)
+{
+   if (!view || view->plane_count != 1 || view->vk.image->samples != 1 ||
+       view->vk.image->image_type != VK_IMAGE_TYPE_2D)
+      return false;
+
+   const struct hk_3d denom = view_denominator((struct hk_image_view *)view);
+   if (denom.x != 1 || denom.y != 1 || denom.z != 1)
+      return false;
+
+   enum pipe_format p_format = format_for_plane((struct hk_image_view *)view, 0);
+   if (p_format == PIPE_FORMAT_NONE ||
+       hk_padded_image_format(p_format) != p_format ||
+       hk_scaled_texture_format(p_format) != PIPE_FORMAT_NONE ||
+       !ail_is_valid_pixel_format(p_format))
+      return false;
+
+   return pack_pbe(dev, (struct hk_image_view *)view, 0, HK_DESC_USAGE_FS2CS,
+                   out, NULL, NULL, false);
 }
 
 /* Put a view texture in the device heap: at the captured index when the view

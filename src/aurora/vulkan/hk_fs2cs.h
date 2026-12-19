@@ -1,0 +1,200 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * General 1-draw depthless fullscreen render-pass-to-compute lowering (FS2CS).
+ *
+ * On M5, dependent render passes must serialize TA after the previous render's
+ * 3D work. Single-draw depthless render passes (bloom, blur, downsample,
+ * upsample, tone-map, post-process, composite) pay ~17-50 us of TA/3D kick and
+ * handoff overhead per pass. Lowering eligible 1-draw passes into native CDM
+ * compute dispatches that evaluate the vertex shader, perform exact homogeneous
+ * rasterization with 2x2 quad derivatives, run the fragment shader, and store
+ * through hardware PBE eliminates the TA/3D handoff and lets consecutive passes
+ * coalesce into one CDM stream separated by hardware cache-flush barriers.
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "agx_linker.h"
+#include "agx_nir_lower_vbo.h"
+#include "hk_native_descriptor_pack.h"
+#include "nir.h"
+#include "util/hash_table.h"
+#include "util/simple_mtx.h"
+#include "util/u_atomic.h"
+#include "vk_graphics_state.h"
+#include "vulkan/vulkan_core.h"
+
+struct hk_cmd_buffer;
+struct hk_cs;
+struct hk_device;
+struct hk_image_view;
+struct hk_shader;
+struct hk_root_descriptor_table;
+
+enum hk_fs2cs_topology {
+   HK_FS2CS_TOPO_TRI_LIST = 0,
+   HK_FS2CS_TOPO_TRI_STRIP = 1,
+   HK_FS2CS_TOPO_TRI_FAN = 2,
+};
+
+enum hk_fs2cs_rt_base_type {
+   HK_FS2CS_RT_FLOAT = 0,
+   HK_FS2CS_RT_UINT = 1,
+   HK_FS2CS_RT_SINT = 2,
+};
+
+enum hk_fs2cs_param_flags {
+   HK_FS2CS_FLAG_LOAD_CLEAR = BITFIELD_BIT(0),
+   HK_FS2CS_FLAG_CULL_FRONT = BITFIELD_BIT(1),
+   HK_FS2CS_FLAG_CULL_BACK = BITFIELD_BIT(2),
+   HK_FS2CS_FLAG_FRONT_CCW = BITFIELD_BIT(3),
+   HK_FS2CS_FLAG_DEPTH_CLAMP = BITFIELD_BIT(4),
+   HK_FS2CS_FLAG_Z_NEG1_TO_1 = BITFIELD_BIT(5),
+   HK_FS2CS_FLAG_PROVOKING_LAST = BITFIELD_BIT(6),
+};
+
+/* Per-dispatch uniform parameter block passed via root.draw.geometry_params. */
+struct hk_fs2cs_params {
+   float vp_scale_x, vp_scale_y, vp_trans_x, vp_trans_y;
+   float vp_z_scale, vp_z_bias;
+   float vp_min_x, vp_max_x;
+   float vp_min_y, vp_max_y;
+
+   int32_t origin_x, origin_y, disp_x1, disp_y1;
+   int32_t ra_x0, ra_y0, ra_x1, ra_y1;
+   int32_t sc_x0, sc_y0, sc_x1, sc_y1;
+
+   uint32_t clear_color[4];
+
+   uint32_t first_vertex;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+   uint32_t flags;
+
+   uint64_t index_buffer_addr;
+   uint32_t index_buffer_range_B;
+   uint32_t index_size_B;
+};
+
+/* Compile-time cache key for a fused VS+FS->CS compute kernel. */
+struct hk_fs2cs_key {
+   uint64_t vs_id;
+   uint64_t fs_id;
+   uint32_t attribs_read;
+   struct agx_velem_key attribs[AGX_MAX_ATTRIBS];
+   uint8_t num_verts;       /* 3, 4, or 6 */
+   uint8_t topology;        /* enum hk_fs2cs_topology */
+   uint8_t indexed;         /* 0 or 1 */
+   uint8_t rt_base_type;    /* enum hk_fs2cs_rt_base_type */
+   uint8_t dynamic_strides; /* 0 or 1 */
+   uint8_t pbe_set;         /* descriptor set slot carrying the RT PBE */
+   uint8_t _pad[2];
+};
+
+enum hk_fs2cs_refusal {
+   HK_FS2CS_REFUSE_DISABLED = 0,
+   HK_FS2CS_REFUSE_NOT_FIRST_DRAW,
+   HK_FS2CS_REFUSE_PASS_SHAPE,
+   HK_FS2CS_REFUSE_RT_COUNT,
+   HK_FS2CS_REFUSE_DEPTH_STENCIL,
+   HK_FS2CS_REFUSE_ATTACHMENT,
+   HK_FS2CS_REFUSE_DRAW_SHAPE,
+   HK_FS2CS_REFUSE_MAX_PIXELS,
+   HK_FS2CS_REFUSE_DYNAMIC_STATE,
+   HK_FS2CS_REFUSE_BLEND,
+   HK_FS2CS_REFUSE_WRITEMASK,
+   HK_FS2CS_REFUSE_SHADERS,
+   HK_FS2CS_REFUSE_VBO,
+   HK_FS2CS_REFUSE_PBE,
+   HK_FS2CS_REFUSE_COMPILE,
+   HK_FS2CS_REFUSE_TXD,
+   HK_FS2CS_REFUSE_DISPATCH,
+   HK_FS2CS_REFUSE_FLUSHED_MIDPASS,
+   HK_FS2CS_REFUSE_COUNT,
+};
+
+struct hk_fs2cs_stats {
+   uint64_t hits;
+   uint64_t coalesced;
+   uint64_t compiled;
+   uint64_t cache_hits;
+   uint64_t refusals[HK_FS2CS_REFUSE_COUNT];
+};
+
+struct hk_fs2cs_cache {
+   simple_mtx_t lock;
+   struct hash_table *ht;
+   uint64_t next_shader_id;
+   struct hk_fs2cs_stats stats;
+};
+
+/* Deferred 1st draw state embedded in struct hk_graphics_state. */
+struct hk_fs2cs_pending {
+   bool pending;
+   bool indexed;
+   uint32_t count;
+   uint32_t first;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+   uint64_t saved_dyn_gen;
+   struct vk_dynamic_graphics_state saved_dyn;
+   struct vk_vertex_input_state saved_vi;
+   bool has_saved_vi;
+};
+
+/* Runtime environment gates (default ON on M5; HK_FS2CS=0 disables). */
+bool hk_fs2cs_enabled(void);
+bool hk_fs2cs_stats_enabled(void);
+
+/* Device cache lifecycle. */
+void hk_fs2cs_cache_init(struct hk_device *dev);
+void hk_fs2cs_cache_finish(struct hk_device *dev);
+void hk_fs2cs_cache_evict_shader(struct hk_device *dev, uint64_t shader_id);
+
+/* NIR eligibility and fused compute shader builder (hk_nir_fs2cs.c). */
+bool hk_fs2cs_vs_eligible(const nir_shader *vs);
+bool hk_fs2cs_fs_eligible(const nir_shader *fs, const struct hk_shader *shader);
+nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
+                               const nir_shader *fs_src,
+                               const struct hk_fs2cs_key *key,
+                               struct agx_robustness vbo_rs,
+                               bool *out_uses_txd);
+
+/* PBE descriptor packing for an arbitrary single-sample 2D color attachment. */
+bool hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
+                                  const struct hk_image_view *view,
+                                  struct hk_native_pbe_descriptor *out);
+
+/* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
+bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
+                             uint32_t count, uint32_t instance_count,
+                             uint32_t first, int32_t vertex_offset,
+                             uint32_t first_instance);
+void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+
+/* Implemented in hk_cmd_draw.c for fallback replay and VBO root refresh. */
+void hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
+                          uint32_t count, uint32_t first, int32_t vertex_offset,
+                          uint32_t first_instance);
+void hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
+                               const struct hk_shader *vs,
+                               const struct vk_dynamic_graphics_state *dyn);
+
+/* Implemented in hk_cmd_dispatch.c: M5 native CDM launch with graphics root. */
+bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                          struct hk_shader *s,
+                          const struct hk_root_descriptor_table *root_copy,
+                          uint64_t root_gpu, uint32_t tiles_x,
+                          uint32_t tiles_y);
+
+/* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader. */
+struct hk_shader *hk_fs2cs_compile_shader(struct hk_device *dev,
+                                          nir_shader *cs_nir,
+                                          unsigned set_count);
+void hk_fs2cs_destroy_shader(struct hk_device *dev, struct hk_shader *cs);

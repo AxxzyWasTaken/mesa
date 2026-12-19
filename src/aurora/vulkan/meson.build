@@ -28,6 +28,9 @@ hk_files = files(
   'hk_cmd_dispatch.c',
   'hk_gen1_query_state.c',
   'hk_cmd_draw.c',
+  'hk_fs2cs.c',
+  'hk_fs2cs.h',
+  'hk_nir_fs2cs.c',
   'hk_g16_host_use.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
@@ -1374,6 +1377,12 @@ if with_tests
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_binding_base', executable('hk_binding_base_test',
     files('tests/test-hk-binding-base.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_fs2cs', executable('hk_fs2cs_test',
+    files('tests/test-hk-fs2cs.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],

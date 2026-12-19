@@ -41,6 +41,7 @@
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
+#include "hk_fs2cs.h"
 #include "hk_fragment_main_tests.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_shader.h"
@@ -4856,6 +4857,7 @@ struct hk_cmd_buffer {
          bool fs_barrier_seen;
       } pending_msaa_resolve;
 
+      struct hk_fs2cs_pending fs2cs;
       struct hk_compute_state cs;
       struct hk_graphics_state gfx;
    } state;
@@ -6298,10 +6300,18 @@ hk_agx3_can_batch_indirect_compute(enum agx_chip chip)
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
+static void hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd);
+
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
 {
+   /* Never let ordinary compute/transfer work extend an open FS2CS CDM stream
+    * whose close was deferred across an in-progress render pass. */
+   if (compute && ptr == &cmd->current_cs.cs && *ptr && cmd->current_cs.gfx &&
+       cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut == *ptr)
+      hk_cmd_buffer_end_compute(cmd);
+
    /* Compute work may write anything unless its caller says what it writes:
     * a transfer with a known destination noted that range when it began. */
    if (compute && !cmd->zclear.internal_depth &&
@@ -7401,9 +7411,17 @@ bool hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
 bool hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd);
 
 /* Return whether a physical render was finalized (empty renders can vanish). */
+static inline void
+hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.fs2cs.pending))
+      hk_fs2cs_flush_pending_slow(cmd);
+}
+
 static bool
 hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 {
+   hk_fs2cs_flush_pending(cmd);
    hk_tess_batch_flush(cmd);
    if (cmd->current_cs.pre_gfx &&
        unlikely(cmd->current_cs.pre_gfx->robust_index_pending.count))
@@ -7416,6 +7434,10 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 
    if (cs && cs->stats.cmds == 0 && hk_optimize_empty_vdm(cmd))
       cs = NULL;
+
+   if (cs && cmd->current_cs.cs &&
+       cs->sync.dep[HK_SYNC_CDM].cut == cmd->current_cs.cs)
+      hk_cmd_buffer_end_compute(cmd);
 
    if (cs) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -8018,6 +8040,11 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
  * 48-bit Ioto program VA consumed by HAL200 VDM state. */
 struct agx3_ioto_uniform_range;
 
+bool hk_m5_compute_uniform_dma_ranges_for_bind_point(
+   struct hk_cmd_buffer *cmd, VkPipelineBindPoint bind_point,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
 bool hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
