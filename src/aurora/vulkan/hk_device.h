@@ -10,6 +10,7 @@
 #include "util/u_atomic.h"
 #include "util/u_queue.h"
 
+#include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_device.h"
 #include "util/rwlock.h"
 
@@ -342,8 +343,8 @@ struct hk_device {
    struct hk_compute_kick *compute_kick;
    uint32_t compute_kick_queues;
 
-   /* Background Tier 1 re-optimization queue for AGX3 shaders initially
-    * compiled in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
+   /* Background Tier 1 re-optimization queue for shaders initially compiled
+    * in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
    struct {
       struct util_queue queue;
       bool initialized;
@@ -1125,6 +1126,19 @@ void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
 uint32_t hk_code_heap_max_chunk_size(uint64_t sysmem_B);
 void hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B);
 void hk_code_heap_finish(struct hk_device *dev);
+
+/* Whether a device may use Tier 0 fast-compile mode and background Tier 1
+ * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the
+ * background reopt queue/binary cache are chip-agnostic across all admitted
+ * chips (AGX2, AGX3B, AGX3C, AGX3D). */
+static inline bool
+hk_device_tier0_reopt_supported(enum agx_chip chip, bool env_enabled,
+                                uint64_t compiler_debug)
+{
+   return agx_chip_is_admitted(chip) && env_enabled &&
+          !(compiler_debug &
+            (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT));
+}
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

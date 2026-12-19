@@ -1639,10 +1639,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
       NULL);
 
-   if (agx_chip_agx3bc_path(dev->dev.chip) &&
-       debug_get_bool_option("HK_TIER0_REOPT", true) &&
-       !(agx_get_compiler_debug() &
-         (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT))) {
+   if (hk_device_tier0_reopt_supported(
+          dev->dev.chip, debug_get_bool_option("HK_TIER0_REOPT", true),
+          agx_get_compiler_debug())) {
       const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       if (util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,

@@ -450,17 +450,17 @@ init_render_cb(struct hk_device *dev, struct hk_cmd_buffer *cb,
 }
 
 static void
-test_g16g_lead_ts_detach_preserves_ta_3d_barriers(void)
+check_launch_lead_ts_detach_for_chip(enum agx_chip chip)
 {
    struct hk_device dev;
-   init_test_dev(&dev, AGX_CHIP_G16G);
+   init_test_dev(&dev, chip);
 
    struct agx_precompiled_shader prog;
    struct agx_bo shader_bo;
    install_fake_write_u32(&dev, &prog, &shader_bo);
 
    /* 1. Dependent render B (saved_dep_ta_prior[VDM] == HK_SYNC_GFX_FRAG):
-    *    detaching lead_ts onto G16G's launch-backed carrier MUST NOT weaken
+    *    detaching lead_ts onto a launch-backed carrier MUST NOT weaken
     *    render B's TA wait on render A's 3D (render barrier hazard). */
    {
       struct hk_cmd_buffer cb_a, cb_b;
@@ -551,15 +551,33 @@ test_g16g_lead_ts_detach_preserves_ta_3d_barriers(void)
       util_dynarray_fini(&cb_a.sync_pass_records);
       util_dynarray_fini(&cb_b.sync_pass_records);
    }
+}
 
-   /* 3. Negative check on G15S: lead_ts_detach stays disabled. */
-   {
-      struct hk_device g15;
-      init_test_dev(&g15, AGX_CHIP_G15S);
+static void
+test_g16g_lead_ts_detach_preserves_ta_3d_barriers(void)
+{
+   /* Both G16G (M4) and G15S (M3 Pro) use the 48B launch-backed carrier. */
+   check_launch_lead_ts_detach_for_chip(AGX_CHIP_G16G);
+   check_launch_lead_ts_detach_for_chip(AGX_CHIP_G15S);
+
+   /* 3. Negative checks on chips without ts_carrier support (AGX2 G13G/G14G
+    *    and bring-up AGX3D G18G): lead_ts_detach stays disabled even with
+    *    exact_prior and COMPUTE_NO_QUERY_ACCESS set. */
+   static const enum agx_chip unsupported_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G14G,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(unsupported_chips); ++i) {
+      struct hk_device udev;
+      init_test_dev(&udev, unsupported_chips[i]);
+      struct agx_precompiled_shader prog;
+      struct agx_bo shader_bo;
+      install_fake_write_u32(&udev, &prog, &shader_bo);
       struct hk_cmd_buffer cb_a, cb_b;
       struct hk_cs cs_a, cs_b;
-      init_render_cb(&g15, &cb_a, &cs_a, 8, false, 0);
-      init_render_cb(&g15, &cb_b, &cs_b, HK_SYNC_LEAD_TS_DETACH_DRAWS, true, 0);
+      init_render_cb(&udev, &cb_a, &cs_a, 8, false, 0);
+      init_render_cb(&udev, &cb_b, &cs_b, HK_SYNC_LEAD_TS_DETACH_DRAWS, true, 0);
       struct vk_command_buffer *arr[2] = {&cb_a.vk, &cb_b.vk};
       struct vk_queue_submit submit = {
          .command_buffers = arr,
@@ -568,7 +586,7 @@ test_g16g_lead_ts_detach_preserves_ta_3d_barriers(void)
       struct vk_queue_submit eff = {0};
       struct hk_queue q = {0};
       q.sync.exact_prior = true;
-      CHECK(!hk_lead_ts_detach_submit(&g15, &q, &submit, &eff));
+      CHECK(!hk_lead_ts_detach_submit(&udev, &q, &submit, &eff));
       CHECK(q.ts_carrier_bo == NULL);
       util_dynarray_fini(&cb_a.sync_pass_records);
       util_dynarray_fini(&cb_b.sync_pass_records);
