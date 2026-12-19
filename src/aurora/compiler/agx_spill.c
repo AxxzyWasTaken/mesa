@@ -409,14 +409,16 @@ bool
 agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
 {
    return ctx->key &&
-          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
             !agx_is_g18g(&ctx->key->dev))) &&
           !ctx->is_preamble && !ctx->uniforms_written &&
           is_uniform_mov(I) && agx_channels(I->dest[0]) == 1 &&
           (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_64 ||
            (I->dest[0].size == AGX_SIZE_16 &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) &&
+            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C))) &&
           I->src[0].value <= AGX_NUM_UNIFORMS - agx_size_align_16(I->src[0].size) &&
           !(I->src[0].value & 1);
 }
@@ -512,7 +514,9 @@ remat_load_elem_bytes(const agx_instr *L)
 static bool
 can_remat_load(const agx_context *ctx, const agx_instr *L)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
+   if (!ctx->key ||
+       (!agx_isa_is_agx3(ctx->key->dev.encoding) &&
+        (agx_channels(L->dest[0]) != 1 || L->memory_byte_offset != 0)) ||
        L->op != AGX_OPCODE_DEVICE_LOAD || !L->memory_can_reorder ||
        L->coherent || L->memory_is_packed || ctx->is_preamble ||
        L->nr_dests != 1 || L->dest[0].type != AGX_INDEX_NORMAL ||
@@ -601,7 +605,7 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    }
 
    /* A texture coordinate producer is paired with its sample */
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
+   if (!ctx->key || ctx->is_preamble ||
        I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
        I->dest[0].memory || I->agx3_tex_coord_stage ||
        I->agx3_tex_coord_component || I->agx3_tex_coord_start)
@@ -628,8 +632,7 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
 static bool
 can_repeat_collect(const agx_context *ctx, const agx_instr *I)
 {
-   if (I->op != AGX_OPCODE_COLLECT || !ctx->key ||
-       !agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
+   if (I->op != AGX_OPCODE_COLLECT || !ctx->key || ctx->is_preamble ||
        I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
        I->dest[0].memory || I->agx3_tex_coord_stage ||
        I->agx3_tex_coord_component || I->agx3_tex_coord_start)
@@ -656,8 +659,7 @@ can_repeat_collect(const agx_context *ctx, const agx_instr *I)
 static bool
 can_repeat_split(const agx_context *ctx, const agx_instr *I)
 {
-   return I->op == AGX_OPCODE_SPLIT && ctx->key &&
-          agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
+   return I->op == AGX_OPCODE_SPLIT && ctx->key && !ctx->is_preamble &&
           I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL &&
           !I->src[0].memory && I->nr_dests >= 1;
 }
@@ -1651,8 +1653,7 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
     * ALU op may combine two live register sources when both stay live through
     * the consumer (on AGX3B/AGX3, cheap 1-cycle binary ALU beats spilling to
     * scratch regardless of register budget k). */
-   const bool agx3 =
-      ctx->shader->key && agx_isa_is_agx3(ctx->shader->key->dev.encoding);
+   const bool agx3 = ctx->shader->key != NULL;
    const bool binary_alu_op =
       I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
       I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||

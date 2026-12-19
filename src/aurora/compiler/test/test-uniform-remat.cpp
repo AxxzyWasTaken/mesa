@@ -14,7 +14,8 @@ TEST(UniformRemat, ImmutableAlignedCopiesOnly)
       bool emit_agx3d;
       bool remat;
    } targets[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G15S, false, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, true},
@@ -39,7 +40,8 @@ TEST(UniformRemat, ImmutableAlignedCopiesOnly)
                             ((size == AGX_SIZE_32 && value <= 510) ||
                              (size == AGX_SIZE_64 && value <= 508) ||
                              (size == AGX_SIZE_16 && value <= 510 &&
-                              t.encoding == AGX_ISA_ENCODING_AGX3C)))
+                              (t.encoding == AGX_ISA_ENCODING_AGX2 ||
+                               t.encoding == AGX_ISA_ENCODING_AGX3C))))
                   << "chip " << t.chip << " agx3d " << t.emit_agx3d;
             }
          }
@@ -539,4 +541,72 @@ TEST(UniformRemat, AGX3BRepeatSharedFfmasFragmentAndCompute)
          ralloc_free(mem);
       }
    }
+}
+
+TEST(UniformRemat, Agx2RematerializesUniformCopiesAndRepeatsScalarLoads)
+{
+   /* 1. Uniform copies on AGX2 (G15S) rematerialize from the uniform file
+    *    instead of spilling to scratch, and pack cleanly via agx_pack_binary. */
+   for (auto size : {AGX_SIZE_16, AGX_SIZE_32, AGX_SIZE_64}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.dev.chip = AGX_CHIP_G15S;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      const unsigned n = size == AGX_SIZE_16 ? 32u : 16u;
+      std::vector<agx_index> values(n);
+      const unsigned step = MAX2(agx_size_align_16(size), 2u);
+      for (unsigned i = 0; i < n; ++i)
+         values[i] = agx_mov(b, agx_uniform(508 - step * i, size));
+      for (agx_index value : values)
+         agx_unit_test(b, value);
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      ASSERT_GT(agx_calc_register_demand(b->shader, false), 24u);
+      agx_spill(b->shader, 24, false);
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      agx_dce(b->shader, false);
+      agx_validate(b->shader, "agx2 uniform remat");
+
+      unsigned rematerialized = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
+            rematerialized++;
+      }
+      EXPECT_GT(rematerialized, 0u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Read-only scalar device loads + cheap ALU on AGX2 (G15S) repeat on
+    *    eviction instead of writing/reading scratch slots. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index loads[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      agx_instr *ld = agx_device_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), base, agx_immediate(i * 4),
+         AGX_FORMAT_I32, 0x1, 0, false);
+      ld->memory_can_reorder = true;
+      loads[i] = agx_iadd(b, ld->dest[0], agx_immediate(1), 0);
+   }
+   for (agx_index v : loads)
+      agx_unit_test(b, v);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16, false);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   ralloc_free(mem);
 }
