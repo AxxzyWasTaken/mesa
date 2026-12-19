@@ -625,3 +625,130 @@ TEST(OptJmpNone, UnfoldedBreakCascadesAfterPopExecPastBarrier)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+TEST(OptJmpNone, WeightsImageMemorySpillAndRayQueryOps)
+{
+   /* Guarded IMAGE_LOAD, IMAGE_WRITE, and ray-query ops (cost 50) skip empty
+    * execution on both AGX3B and AGX3C compute. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = enc;
+         key.dev.chip =
+            enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G16G : AGX_CHIP_G17S;
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         agx_block *entry =
+            list_first_entry(&b->shader->blocks, agx_block, link);
+         agx_block *body = agx_test_block(b->shader);
+         agx_block *end = agx_test_block(b->shader);
+
+         agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                     AGX_ICOND_UEQ, true, end);
+         agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+         if (kind == 0) {
+            agx_index dst = agx_register(4, AGX_SIZE_32);
+            dst.channels_m1 = 3;
+            agx_index coord = agx_register(12, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            agx_image_load_to(&mb, dst, coord, agx_immediate(0), agx_zero(),
+                              agx_immediate(0), agx_immediate(0), agx_null(),
+                              AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+                              false, false);
+         } else if (kind == 1) {
+            agx_index data = agx_register(4, AGX_SIZE_32);
+            data.channels_m1 = 3;
+            agx_index coord = agx_register(12, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            agx_image_write(&mb, data, coord, agx_immediate(0),
+                            agx_uniform(20, AGX_SIZE_64), agx_immediate(0),
+                            AGX_DIM_2D, false);
+         } else {
+            agx_enter_query_m5_to(&mb, agx_register(4, AGX_SIZE_32), 0);
+         }
+         agx_builder eb = agx_init_builder(b->shader, agx_after_block(end));
+         agx_pop_exec(&eb, 1);
+         agx_stop(&eb);
+
+         agx_opt_jmp_none(b->shader);
+         EXPECT_EQ(agx_last_instr(entry)->op, AGX_OPCODE_JMP_EXEC_NONE)
+            << "enc=" << enc << " kind=" << kind;
+         ralloc_free(mem);
+      }
+   }
+
+   /* Guarded STACK_LOAD and DEVICE_STORE (cost 10) skip on AGX3B (threshold 10),
+    * while a short load+store+5 ALU bounds check (cost 25 < 38) stays jump-free
+    * on AGX3C compute. */
+   for (bool use_stack : {true, false}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G16G;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *end = agx_test_block(b->shader);
+
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                  AGX_ICOND_UEQ, true, end);
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+      if (use_stack) {
+         agx_stack_load_to(&mb, agx_register(4, AGX_SIZE_32), agx_immediate(32),
+                           AGX_FORMAT_I32, 1);
+      } else {
+         agx_device_store(&mb, agx_register(4, AGX_SIZE_32),
+                          agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                          AGX_FORMAT_I32, 0x1, 0, false);
+      }
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(end));
+      agx_pop_exec(&eb, 1);
+      agx_stop(&eb);
+
+      agx_opt_jmp_none(b->shader);
+      EXPECT_EQ(agx_last_instr(entry)->op, AGX_OPCODE_JMP_EXEC_NONE)
+         << "use_stack=" << use_stack;
+      ralloc_free(mem);
+   }
+
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *end = agx_test_block(b->shader);
+
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                  AGX_ICOND_UEQ, true, end);
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+      agx_device_load_to(&mb, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+      for (unsigned i = 0; i < 5; ++i)
+         agx_iadd_to(&mb, agx_register(4, AGX_SIZE_32),
+                     agx_register(4, AGX_SIZE_32), agx_immediate(1), 0);
+      agx_device_store(&mb, agx_register(4, AGX_SIZE_32),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 0x1, 0, false);
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(end));
+      agx_pop_exec(&eb, 1);
+      agx_stop(&eb);
+
+      agx_opt_jmp_none(b->shader);
+      EXPECT_NE(agx_last_instr(entry)->op, AGX_OPCODE_JMP_EXEC_NONE);
+      ralloc_free(mem);
+   }
+}
