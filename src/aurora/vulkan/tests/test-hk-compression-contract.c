@@ -555,8 +555,12 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
    dev->sampled_images.free_table = calloc(heap_entries, sizeof(uint32_t));
    dev->sampled_images.replay_free_table =
       calloc(heap_entries, sizeof(uint32_t));
+   dev->sampled_images.free_bitmap_words = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.free_bitmap =
+      calloc(dev->sampled_images.free_bitmap_words, sizeof(uint64_t));
    assert(dev->sampled_images.free_table &&
-          dev->sampled_images.replay_free_table);
+          dev->sampled_images.replay_free_table &&
+          dev->sampled_images.free_bitmap);
 
    VkDevice device = hk_device_to_handle(dev);
    const bool nocompress = (dev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
@@ -921,6 +925,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
 
    free(dev->sampled_images.free_table);
    free(dev->sampled_images.replay_free_table);
+   free(dev->sampled_images.free_bitmap);
    simple_mtx_destroy(&dev->sampled_images.mutex);
    free(heap);
    vk_object_base_finish(&dev->vk.base);
@@ -1615,8 +1620,12 @@ check_image_view_usage_gated_descs(struct hk_physical_device *pdev)
    dev->sampled_images.free_table = calloc(heap_entries, sizeof(uint32_t));
    dev->sampled_images.replay_free_table =
       calloc(heap_entries, sizeof(uint32_t));
+   dev->sampled_images.free_bitmap_words = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.free_bitmap =
+      calloc(dev->sampled_images.free_bitmap_words, sizeof(uint64_t));
    assert(dev->sampled_images.free_table &&
-          dev->sampled_images.replay_free_table);
+          dev->sampled_images.replay_free_table &&
+          dev->sampled_images.free_bitmap);
 
    VkDevice device = hk_device_to_handle(dev);
    const uint64_t base_addr = UINT64_C(0x4000100000);
@@ -1806,6 +1815,7 @@ check_image_view_usage_gated_descs(struct hk_physical_device *pdev)
 
    free(dev->sampled_images.free_table);
    free(dev->sampled_images.replay_free_table);
+   free(dev->sampled_images.free_bitmap);
    free(heap);
    simple_mtx_destroy(&dev->sampled_images.mutex);
    vk_object_base_finish(&dev->vk.base);
