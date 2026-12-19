@@ -2424,6 +2424,10 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             summary.has_vertex_rq = true;
          if (unlikely(cs->gen1_native_fragment_rq))
             summary.has_fragment_rq = true;
+         if (unlikely(cs->scratch.vs.main || cs->scratch.vs.preamble))
+            summary.has_vs_scratch = true;
+         if (unlikely(cs->scratch.fs.main || cs->scratch.fs.preamble))
+            summary.has_fs_scratch = true;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
             (has_g18_render_res ? sizeof(struct drm_asahi_cmd_render_g18)
@@ -2450,6 +2454,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
             summary.has_host_qcopy = true;
          if (unlikely(cs->ts_qresets.size != 0))
             summary.has_host_qreset = true;
+         if (unlikely(cs->scratch.cs.main || cs->scratch.cs.preamble))
+            summary.has_cs_scratch = true;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
             (has_g18_compute_res ? sizeof(struct drm_asahi_cmd_compute_g18)

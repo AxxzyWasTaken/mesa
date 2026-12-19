@@ -5153,6 +5153,9 @@ struct hk_cmd_buffer {
       bool has_host_qreset;
       bool has_vertex_rq;
       bool has_fragment_rq;
+      bool has_vs_scratch;
+      bool has_fs_scratch;
+      bool has_cs_scratch;
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;

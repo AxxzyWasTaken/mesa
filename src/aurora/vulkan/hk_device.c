@@ -577,18 +577,53 @@ hk_init_vm_status_mirror(struct hk_device *dev)
    dev->vm_status_mirror.word = word;
 }
 
-#define HK_CODE_CHUNK_SIZE (1024 * 1024)
-#define HK_CODE_ALIGNMENT  256
+#define HK_CODE_CHUNK_INITIAL_SIZE (128u * 1024u)
+#define HK_CODE_CHUNK_MAX_SIZE_8G  (256u * 1024u)
+#define HK_CODE_CHUNK_MAX_SIZE_16G (512u * 1024u)
+#define HK_CODE_CHUNK_MAX_SIZE     (1024u * 1024u)
+#define HK_CODE_ALIGNMENT          256u
+
+uint32_t
+hk_code_heap_max_chunk_size(uint64_t sysmem_B)
+{
+   if (sysmem_B <= 8ull * 1024 * 1024 * 1024)
+      return HK_CODE_CHUNK_MAX_SIZE_8G;
+   if (sysmem_B <= 16ull * 1024 * 1024 * 1024)
+      return HK_CODE_CHUNK_MAX_SIZE_16G;
+   return HK_CODE_CHUNK_MAX_SIZE;
+}
+
+void
+hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B)
+{
+   simple_mtx_init(&heap->lock, mtx_plain);
+   heap->chunk = NULL;
+   heap->offset = 0;
+   heap->max_chunk_size = hk_code_heap_max_chunk_size(sysmem_B);
+   heap->next_chunk_size =
+      MIN2(HK_CODE_CHUNK_INITIAL_SIZE, heap->max_chunk_size);
+}
+
+void
+hk_code_heap_finish(struct hk_device *dev)
+{
+   agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
+   dev->code_heap.chunk = NULL;
+   dev->code_heap.offset = 0;
+   simple_mtx_destroy(&dev->code_heap.lock);
+}
 
 struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
+   const uint32_t max_chunk =
+      heap->max_chunk_size ? heap->max_chunk_size : HK_CODE_CHUNK_MAX_SIZE;
 
-   /* Oversized allocations exceed a full chunk: allocate a dedicated BO
+   /* Oversized allocations exceed the chunk cap: allocate a dedicated BO
     * outside heap->lock so we neither stall concurrent shader uploads nor
     * discard the active chunk's remaining USC window space. */
-   if (size > HK_CODE_CHUNK_SIZE) {
+   if (size > max_chunk) {
       struct agx_bo *bo =
          agx_bo_create(&dev->dev, size, 0,
                        AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
@@ -605,19 +640,26 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
    if (likely(heap->chunk && size <= heap->chunk->size &&
               at <= heap->chunk->size - size)) {
-      heap->offset = at + size;
+      heap->offset = at + (uint32_t)size;
       *offset = at;
       struct agx_bo *bo = heap->chunk;
       agx_bo_reference(bo);
       simple_mtx_unlock(&heap->lock);
       return bo;
    }
+   uint32_t chunk_size = heap->next_chunk_size
+                            ? heap->next_chunk_size
+                            : MIN2(HK_CODE_CHUNK_INITIAL_SIZE, max_chunk);
+   if (chunk_size > max_chunk)
+      chunk_size = max_chunk;
+   while (chunk_size < size && chunk_size < max_chunk)
+      chunk_size = chunk_size <= max_chunk / 2u ? chunk_size * 2u : max_chunk;
    simple_mtx_unlock(&heap->lock);
 
    /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
     * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
    struct agx_bo *new_chunk =
-      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0,
+      agx_bo_create(&dev->dev, chunk_size, 0,
                     AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
                     "Shader code");
    if (!new_chunk || !agx_bo_map(new_chunk)) {
@@ -632,7 +674,7 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    if (heap->chunk && size <= heap->chunk->size &&
        at <= heap->chunk->size - size) {
       /* Another thread installed a fresh chunk while we were allocating. */
-      heap->offset = at + size;
+      heap->offset = at + (uint32_t)size;
       *offset = at;
       bo = heap->chunk;
       agx_bo_reference(bo);
@@ -640,7 +682,11 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    } else {
       drop_bo = heap->chunk;
       heap->chunk = new_chunk;
-      heap->offset = size;
+      heap->offset = (uint32_t)size;
+      uint32_t next =
+         chunk_size <= max_chunk / 2u ? chunk_size * 2u : max_chunk;
+      if (next > heap->next_chunk_size)
+         heap->next_chunk_size = next;
       *offset = 0;
       bo = new_chunk;
       agx_bo_reference(bo);
@@ -755,6 +801,39 @@ hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
    VK_FROM_HANDLE(hk_device, dev, device);
    VkResult status = vk_device_check_status(&dev->vk);
    return status == VK_SUCCESS ? result : status;
+}
+
+/* Trim AGX2 spill scratch BOs only after they have sat unused for at least
+ * this long and all queues are idle, avoiding per-frame re-allocation thrash
+ * when an app calls vkDeviceWaitIdle() every frame. */
+#define HK_SCRATCH_IDLE_TRIM_NS (5ll * 1000 * 1000 * 1000)
+
+size_t
+hk_device_trim_scratch_idle(struct hk_device *dev, int64_t now_ns,
+                            int64_t idle_ns)
+{
+   if (agx_chip_agx3_path(dev->dev.chip))
+      return 0;
+
+   size_t freed = 0;
+   simple_mtx_lock(&dev->scratch.lock);
+   freed += agx_scratch_trim_if_idle(&dev->scratch.vs, now_ns, idle_ns);
+   freed += agx_scratch_trim_if_idle(&dev->scratch.fs, now_ns, idle_ns);
+   freed += agx_scratch_trim_if_idle(&dev->scratch.cs, now_ns, idle_ns);
+   simple_mtx_unlock(&dev->scratch.lock);
+   return freed;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_DeviceWaitIdle(VkDevice _device)
+{
+   VkResult result = vk_common_DeviceWaitIdle(_device);
+   if (result == VK_SUCCESS) {
+      VK_FROM_HANDLE(hk_device, dev, _device);
+      hk_device_trim_scratch_idle(dev, os_time_get_nano(),
+                                  HK_SCRATCH_IDLE_TRIM_NS);
+   }
+   return result;
 }
 
 static VkResult
@@ -1130,7 +1209,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(
       &dev->cmd_dispatch, &vk_common_device_entrypoints, false);
 
-   simple_mtx_init(&dev->code_heap.lock, mtx_plain);
+   hk_code_heap_init(&dev->code_heap, pdev->mem_heaps[0].size);
    dev->dev.code_alloc = hk_code_alloc_linked;
 
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo,
@@ -1540,6 +1619,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);
+   dev->scratch.vs.defer_free = true;
+   dev->scratch.fs.defer_free = true;
+   dev->scratch.cs.defer_free = true;
 
    u_rwlock_init(&dev->external_bos.lock);
    dev->external_bos.counts = UTIL_DYNARRAY_INIT;
@@ -1620,6 +1702,7 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
+   dev->code_heap.chunk = NULL;
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
@@ -1633,6 +1716,7 @@ fail_init:
    hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
 fail_alloc:
+   simple_mtx_destroy(&dev->code_heap.lock);
    vk_free(&dev->vk.alloc, dev);
    return result;
 }
@@ -1794,8 +1878,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
-   agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
-   simple_mtx_destroy(&dev->code_heap.lock);
+   hk_code_heap_finish(dev);
    hk_g17p_storage_decomp_device_finish(dev);
    hk_sparse_alias_fini(&dev->sparse_alias);
    hk_host_imports_fini(&dev->host_alias.imports);
