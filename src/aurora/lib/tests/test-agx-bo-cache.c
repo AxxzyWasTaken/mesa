@@ -7,6 +7,7 @@
 #undef NDEBUG
 
 #include <assert.h>
+#include <errno.h>
 #include <malloc.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -2277,6 +2278,137 @@ test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
    finish_mock_device(&dev);
 }
 
+struct mock_aurora_madvise_ctx {
+   unsigned ioctl_calls;
+   uint32_t last_handle;
+   uint32_t last_madv;
+   uint32_t reply_retained;
+   int fail_errno;
+};
+
+static int
+mock_aurora_madvise_ioctl(int fd, unsigned long req, void *arg, void *user)
+{
+   (void)fd;
+   struct mock_aurora_madvise_ctx *ctx = user;
+   assert(req == DRM_IOCTL_AURORA_GEM_MADVISE);
+   struct drm_aurora_gem_madvise *args = arg;
+   assert(args->pad == 0);
+   ctx->ioctl_calls++;
+   ctx->last_handle = args->handle;
+   ctx->last_madv = args->madv;
+   if (ctx->fail_errno) {
+      errno = ctx->fail_errno;
+      return -1;
+   }
+   args->retained = ctx->reply_retained;
+   return 0;
+}
+
+static void
+test_aurora_v2_bo_madvise(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   assert(agx_aurora_v2_ops.bo_madvise != NULL);
+   dev.ops.bo_madvise = agx_aurora_v2_ops.bo_madvise;
+
+   struct mock_aurora_madvise_ctx ctx = { .reply_retained = 1 };
+   struct agx_aurora_v2_state v2 = {
+      .ioctl_fn = mock_aurora_madvise_ioctl,
+      .ioctl_user = &ctx,
+   };
+   dev.aurora_v2 = &v2;
+
+   /* 1. Older kernels without DRM_AURORA_FEAT_GEM_MADVISE return -ENOTTY
+    * immediately with zero ioctl round-trips and permanently disable cache
+    * madvise for the device. */
+   bool retained = true;
+   assert(dev.ops.bo_madvise(&dev, 42, true, &retained) == -ENOTTY);
+   assert(ctx.ioctl_calls == 0);
+
+   const size_t sz = 64 * 1024;
+   struct agx_bo *old_bo = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "old");
+   struct agx_bo *poke = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "poke");
+   assert(old_bo && poke);
+   agx_bo_unreference(&dev, old_bo);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   old_bo->cached_ns -= INT64_C(500) * 1000 * 1000;
+   simple_mtx_unlock(&dev.bo_cache.lock);
+   agx_bo_unreference(&dev, poke);
+   assert(dev.bo_cache.madvise == -1);
+   assert(!old_bo->purgeable);
+   assert(ctx.ioctl_calls == 0);
+   agx_bo_cache_evict_all(&dev);
+
+   /* 2. With DRM_AURORA_FEAT_GEM_MADVISE advertised, aged private BOs are
+    * advised DONTNEED, retained BOs are reclaimed with WILLNEED, and purged
+    * BOs (retained == 0) are discarded and replaced. */
+   dev.bo_cache.madvise = 0;
+   v2.info.feat_compat = DRM_AURORA_FEAT_GEM_MADVISE;
+
+   struct agx_bo *b1 = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "b1");
+   struct agx_bo *sh =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE, "sh");
+   struct agx_bo *p1 = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "p1");
+   assert(b1 && sh && p1);
+   const uint32_t h1 = b1->handle;
+
+   agx_bo_unreference(&dev, b1);
+   agx_bo_unreference(&dev, sh);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   b1->cached_ns -= INT64_C(500) * 1000 * 1000;
+   sh->cached_ns -= INT64_C(500) * 1000 * 1000;
+   simple_mtx_unlock(&dev.bo_cache.lock);
+   agx_bo_unreference(&dev, p1);
+
+   assert(ctx.ioctl_calls == 1);
+   assert(ctx.last_handle == h1);
+   assert(ctx.last_madv == DRM_AURORA_GEM_MADV_DONTNEED);
+   assert(b1->purgeable);
+   assert(!sh->purgeable);
+   assert(dev.bo_cache.madvise == 1);
+
+   /* WILLNEED with retained == 1 reuses the cached BO. */
+   ctx.reply_retained = 1;
+   struct agx_bo *reused = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "reused");
+   assert(reused && reused->handle == h1);
+   assert(!reused->purgeable);
+   assert(ctx.ioctl_calls == 2);
+   assert(ctx.last_handle == h1);
+   assert(ctx.last_madv == DRM_AURORA_GEM_MADV_WILLNEED);
+
+   /* WILLNEED with retained == 0 discards the purged BO and allocates fresh. */
+   agx_bo_unreference(&dev, reused);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   reused->cached_ns -= INT64_C(500) * 1000 * 1000;
+   simple_mtx_unlock(&dev.bo_cache.lock);
+   struct agx_bo *p2 = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "p2");
+   agx_bo_unreference(&dev, p2);
+   assert(reused->purgeable);
+   assert(ctx.ioctl_calls == 3);
+   assert(ctx.last_madv == DRM_AURORA_GEM_MADV_DONTNEED);
+
+   mock.freed_count = 0;
+   ctx.reply_retained = 0;
+   struct agx_bo *fresh = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "fresh");
+   assert(fresh && fresh->handle != h1);
+   assert(ctx.ioctl_calls == 4);
+   assert(ctx.last_handle == h1);
+   assert(ctx.last_madv == DRM_AURORA_GEM_MADV_WILLNEED);
+   assert(mock.freed_count == 1 && mock.freed_handles[0] == h1);
+
+   /* 3. Kernel ioctl errors propagate as -errno and WILLNEED errors discard. */
+   ctx.fail_errno = EIO;
+   assert(dev.ops.bo_madvise(&dev, fresh->handle, false, &retained) == -EIO);
+   ctx.fail_errno = 0;
+
+   agx_bo_unreference(&dev, fresh);
+   dev.aurora_v2 = NULL;
+   assert(dev.ops.bo_madvise(&dev, 1, true, &retained) == -ENOTTY);
+   finish_mock_device(&dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2349,6 +2481,7 @@ main(int argc, char **argv)
    test_aurora_v2_bo_free_list_batching_and_fallback();
    test_stock_asahi_bo_free_no_bo_range_unbind();
    test_aurora_v2_gpu_cached_alias_binds_and_publish();
+   test_aurora_v2_bo_madvise();
 
    printf("agx bo cache: ok\n");
    return 0;

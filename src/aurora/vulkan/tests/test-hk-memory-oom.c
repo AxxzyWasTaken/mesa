@@ -623,6 +623,101 @@ test_budget_admission(struct hk_device *dev)
    limited = true;
 }
 
+static void
+test_cgroup_memory_budget(struct hk_device *dev)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_memory_heap *heap = &pdev->mem_heaps[0];
+   const uint64_t gib = 1024 * MIB;
+   const float pct = 0.9f;
+   VkDeviceMemory held;
+
+   passing = 1024;
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.bo_cache.size_counter = heap->cached;
+   pdev->mem_heap_count = 1;
+   fake_total = 32 * gib;
+   fake_available = 64 * gib;
+   heap->size = heap->allocation_limit = 8 * gib;
+   sibling_snapshot = 0;
+   limited = true;
+
+   /* 1. Inside a 2 GiB cgroup (limit 2048 MiB, host 384 MiB -> 1664 MiB free)
+    * with abundant host RAM, budget is clamped to the cgroup headroom rather
+    * than the 8 GiB heap. */
+   pdev->budget_sample.when_ns = 0;
+   uint64_t expected =
+      vk_physical_device_heap_budget(limit - host, pct, heap->size, 0);
+   assert(budget_headroom(pdev) == expected);
+
+   /* 2. Tighter cgroup headroom (128 MiB free via sibling usage) lowers the
+    * budget accordingly and prevents stale cache reuse. */
+   sibling_snapshot = limit - host - 128 * MIB;
+   pdev->budget_sample.when_ns = 0;
+   expected = vk_physical_device_heap_budget(128 * MIB, pct, heap->size, 0);
+   assert(budget_headroom(pdev) == expected);
+
+   /* 3. Exhausted cgroup (0 bytes free) keeps heapBudget >= 1 when empty and
+    * heapBudget >= heapUsage when allocations are live, while counting idle
+    * cached BOs that freeing/reusing can reclaim inside the cgroup. */
+   sibling_snapshot = limit;
+   pdev->budget_sample.when_ns = 0;
+   assert(budget_headroom(pdev) == 1);
+
+   sibling_snapshot = 0;
+   assert(alloc(dev, 256 * MIB, &held) == VK_SUCCESS);
+   sibling_snapshot = limit;
+   pdev->budget_sample.when_ns = 0;
+   assert(budget_headroom(pdev) == 0);
+   hk_FreeMemory(hk_device_to_handle(dev), held, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   sibling_snapshot = 0;
+   cache_bo(dev, 128 * MIB);
+   sibling_snapshot = limit;
+   pdev->budget_sample.when_ns = 0;
+   assert(budget_headroom(pdev) == 128 * MIB);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   /* 4. On a 128 GiB host (reserve 2.56 GiB > 2 GiB cgroup limit), the host
+    * reserve is not double-subtracted from the cgroup's remaining 512 MiB. */
+   fake_total = 128 * gib;
+   fake_available = 100 * gib;
+   sibling_snapshot = limit - host - 512 * MIB;
+   pdev->budget_sample.when_ns = 0;
+   expected = vk_physical_device_heap_budget(512 * MIB, pct, heap->size, 0);
+   assert(budget_headroom(pdev) == expected);
+
+   /* 5. When host RAM itself is below the host reserve, the host reserve still
+    * governs even if the cgroup has headroom left. */
+   fake_total = 32 * gib;
+   fake_available = gib - 64 * MIB;
+   sibling_snapshot = 0;
+   pdev->budget_sample.when_ns = 0;
+   assert(budget_headroom(pdev) == 1);
+
+   /* 6. Virtio ignores guest cgroup limits for host GPU memory. */
+   fake_available = 64 * gib;
+   sibling_snapshot = limit;
+   pdev->dev.is_virtio = true;
+   pdev->budget_sample.when_ns = 0;
+   assert(budget_headroom(pdev) == heap->size);
+   pdev->dev.is_virtio = false;
+
+   /* 7. Unlimited cgroup is a no-op. */
+   limited = false;
+   pdev->budget_sample.when_ns = 0;
+   assert(budget_headroom(pdev) == heap->size);
+
+   sibling_snapshot = 0;
+   dev->dev.bo_cache.size_counter = NULL;
+   pdev->mem_heap_count = 0;
+   pdev->budget_sample.when_ns = 0;
+   fake_total = 32 * gib;
+   fake_available = 64 * gib;
+   limited = true;
+}
+
 int
 main(void)
 {
@@ -1646,6 +1741,7 @@ main(void)
    }
 
    test_budget_admission(dev);
+   test_cgroup_memory_budget(dev);
 
    assert(!pinned && !host_live && !kernel_oom_attempts);
    wsi_headless_finish_wsi(&pdev->wsi_device, vk_default_allocator());
