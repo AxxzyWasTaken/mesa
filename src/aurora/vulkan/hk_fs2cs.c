@@ -461,6 +461,8 @@ fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
         p_atomic_read(&pdev->sparse_bda_residency)) ||
        (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
         p_atomic_read(&pdev->lod_bias_emulation)) ||
+       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
+        p_atomic_read(&pdev->long_texel_buffer)) ||
        (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
         p_atomic_read(&pdev->minmax_emulation)) ||
        (unlikely(gfx->border_free_stages & vs_fs_mask) &&

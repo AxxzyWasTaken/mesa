@@ -543,11 +543,13 @@ check_agx3_g17p_unchanged(void)
    }
 
    /* G17P hk_CreateBufferView: a raw (long) view holds up to the 32-bit
-    * metadata element count; one texel more is rejected, not truncated. */
+    * metadata element count; one texel more is rejected, not truncated.
+    * Only an accepted > 2^28-element view sets pdev->long_texel_buffer. */
    {
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
       struct hk_buffer big;
       init_buffer(&big, &f.dev, base_addr, (UINT64_C(1) << 32) + 16);
-      const VkDeviceSize ranges[] = {UINT32_MAX, UINT64_C(1) << 32};
+      const VkDeviceSize ranges[] = {UINT64_C(1) << 32, UINT32_MAX};
       for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
          const VkBufferViewCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
@@ -560,9 +562,11 @@ check_agx3_g17p_unchanged(void)
                                                   &ci, NULL, &bv_handle);
          if (ranges[i] > UINT32_MAX) {
             assert(res == VK_ERROR_FORMAT_NOT_SUPPORTED);
+            assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
             continue;
          }
          assert(res == VK_SUCCESS);
+         assert(p_atomic_read(&f.pdev.long_texel_buffer) == 1);
          VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
          assert(view->buffer_metadata.elements == UINT32_MAX);
          assert(view->buffer_metadata.rgb32 ==
@@ -720,6 +724,22 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
          assert(memcmp(packed, expected_null, sizeof(expected_null)) == 0);
       }
       assert(f.dev.sampled_images.next_desc == next_before);
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
+   }
+
+   /* 5. A valid > 2^28-element descriptor-buffer texel view flips
+    * pdev->long_texel_buffer to 1. */
+   {
+      uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+      const VkDescriptorAddressInfoEXT long_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = base_addr,
+         .range = (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE + 64,
+         .format = VK_FORMAT_R8_UINT,
+      };
+      hk_texel_buffer_descriptor(&f.dev, &long_info, false, packed);
+      assert(memcmp(packed, expected_null, sizeof(expected_null)) != 0);
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 1);
    }
 
    fixture_finish(&f);

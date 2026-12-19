@@ -260,6 +260,10 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * extent the driver keeps in the descriptor's last word
  * (AGX_GEN10_IMAGE_EXTENT_OFFSET, agx_chip_texture_descriptor_spare_word). */
 #define AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT (1u << 11)
+/* No texel buffer view past 2^28 elements exists on this device yet: omit the
+ * raw-memory fallback switch for long integer texel buffers (libagx_buffer_raw_*)
+ * and let Borealis switch to a long-texel twin if one is created later. */
+#define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
 /* robust_formatless_images: formatless image loads have not been lowered for
  * view-bounds robustness and require it. */
