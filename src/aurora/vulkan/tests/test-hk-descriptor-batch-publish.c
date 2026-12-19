@@ -3424,15 +3424,19 @@ test_multiset_single_fence_and_overflow(void)
    for (unsigned i = 0; i < 32; ++i)
       assert(sets[i]->update_seq == 1);
 
-   /* Interleaved write + copy touching the same set deduplicates update_seq. */
-   VkWriteDescriptorSet w_dedup[2] = { writes16[0], writes16[1] };
-   VkCopyDescriptorSet c_dedup = copies16[0];
-   c_dedup.dstSet = hk_descriptor_set_to_handle(sets[0]);
-   c_dedup.dstArrayElement = 1;
+   /* Interleaved write + copy touching sets[0], sets[1], sets[0] shares one
+    * post-flush fence and advances every touched set's update_seq after it. */
+   VkWriteDescriptorSet w_interleaved[2] = { writes16[0], writes16[1] };
+   VkCopyDescriptorSet c_interleaved = copies16[0];
+   c_interleaved.dstSet = hk_descriptor_set_to_handle(sets[0]);
+   c_interleaved.dstArrayElement = 1;
+   seq_sets[0] = sets[0];
+   seq_sets[1] = sets[1];
    reset_flushes();
-   hk_UpdateDescriptorSets(dev, 2, w_dedup, 1, &c_dedup);
+   hk_UpdateDescriptorSets(dev, 2, w_interleaved, 1, &c_interleaved);
    assert(fence_count == 1);
-   assert(sets[0]->update_seq == 2);
+   assert(fences[0].seq[0] == 1 && fences[0].seq[1] == 1);
+   assert(sets[0]->update_seq > 1);
    assert(sets[1]->update_seq == 2);
 
    /* 40 distinct sets exceed the 32-entry seq batch -> 2 fences, all 40 bumped. */

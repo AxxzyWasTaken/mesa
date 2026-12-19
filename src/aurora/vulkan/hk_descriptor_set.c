@@ -133,43 +133,46 @@ hk_desc_publish_batch_finish(struct hk_desc_publish_batch *batch)
 
 #define HK_DESC_UPDATE_SEQ_BATCH_CAP 32
 
-/* Track descriptor sets modified in a single vkUpdateDescriptorSets call so
- * all cache cleans across writes and copies share one post-flush fence before
- * any set's update_seq advances. */
-struct hk_desc_update_seq_batch {
-   struct hk_descriptor_set *last_set;
-   struct hk_descriptor_set *sets[HK_DESC_UPDATE_SEQ_BATCH_CAP];
-   uint32_t count;
-};
-
-static inline void
-hk_desc_update_seq_commit(struct hk_desc_publish_batch *batch,
-                          struct hk_desc_update_seq_batch *seq)
+/* Flush pending cache cleans, issue a single post-flush fence, and advance
+ * update_seq for every modified set. Keeping last_set separate avoids
+ * initializing or touching the stack array on single-set updates, avoids
+ * O(N^2) deduplication scans on multi-set updates, and keeps last_set and
+ * seq_count in registers across the write loop. */
+static ATTRIBUTE_NOINLINE void
+hk_desc_update_seq_flush_sets(struct hk_desc_publish_batch *batch,
+                              struct hk_descriptor_set **sets,
+                              uint32_t count,
+                              struct hk_descriptor_set *last_set)
 {
    hk_desc_publish_batch_finish(batch);
-   for (uint32_t i = 0; i < seq->count; i++)
-      p_atomic_inc(&seq->sets[i]->update_seq);
-   seq->count = 0;
-   seq->last_set = NULL;
+   for (uint32_t i = 0; i < count; i++)
+      p_atomic_inc(&sets[i]->update_seq);
+   if (likely(last_set != NULL))
+      p_atomic_inc(&last_set->update_seq);
 }
 
 static inline void
 hk_desc_update_seq_mark(struct hk_desc_publish_batch *batch,
-                        struct hk_desc_update_seq_batch *seq,
+                        struct hk_descriptor_set **sets,
+                        uint32_t *seq_count,
+                        struct hk_descriptor_set **last_set,
                         struct hk_descriptor_set *set)
 {
-   if (likely(seq->last_set == set))
+   struct hk_descriptor_set *prev = *last_set;
+   if (likely(prev == set))
       return;
-   for (uint32_t i = 0; i < seq->count; i++) {
-      if (seq->sets[i] == set) {
-         seq->last_set = set;
-         return;
-      }
+   if (likely(prev == NULL)) {
+      *last_set = set;
+      return;
    }
-   if (unlikely(seq->count == ARRAY_SIZE(seq->sets)))
-      hk_desc_update_seq_commit(batch, seq);
-   seq->sets[seq->count++] = set;
-   seq->last_set = set;
+   if (unlikely(*seq_count == HK_DESC_UPDATE_SEQ_BATCH_CAP)) {
+      hk_desc_update_seq_flush_sets(batch, sets, *seq_count, prev);
+      *seq_count = 0;
+      *last_set = set;
+      return;
+   }
+   sets[(*seq_count)++] = prev;
+   *last_set = set;
 }
 
 /* Coalesce CPU-cached writes within the same descriptor set in either order
@@ -206,7 +209,6 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
       }
       util_flush_range_no_fence(batch->start, batch->size);
       batch->cleaned = true;
-      batch->set = set;
       batch->start = ptr;
       batch->size = size;
    } else {
@@ -1731,7 +1733,9 @@ static ATTRIBUTE_NOINLINE void
 hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies,
                         struct hk_desc_publish_batch *batch,
-                        struct hk_desc_update_seq_batch *seq)
+                        struct hk_descriptor_set **sets,
+                        uint32_t *seq_count,
+                        struct hk_descriptor_set **last_set)
 {
    if (descriptorCopyCount == 0 || !pDescriptorCopies)
       return;
@@ -1908,7 +1912,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
             }
          }
 
-         hk_desc_update_seq_mark(batch, seq, dst);
+         hk_desc_update_seq_mark(batch, sets, seq_count, last_set, dst);
       }
    }
 }
@@ -1925,7 +1929,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       descriptorCopyCount = 0;
 
    struct hk_desc_publish_batch batch = {0};
-   struct hk_desc_update_seq_batch seq = {0};
+   struct hk_descriptor_set *seq_sets[HK_DESC_UPDATE_SEQ_BATCH_CAP];
+   struct hk_descriptor_set *last_set = NULL;
+   uint32_t seq_count = 0;
 
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[w];
@@ -2035,14 +2041,37 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
       }
 
-      hk_desc_update_seq_mark(&batch, &seq, set);
+      if (unlikely(last_set != set)) {
+         if (unlikely(last_set != NULL)) {
+            if (unlikely(seq_count == HK_DESC_UPDATE_SEQ_BATCH_CAP)) {
+               hk_desc_update_seq_flush_sets(&batch, seq_sets, seq_count,
+                                             last_set);
+               seq_count = 0;
+            } else {
+               seq_sets[seq_count++] = last_set;
+            }
+         }
+         last_set = set;
+      }
    }
 
-   if (descriptorCopyCount)
+   if (unlikely(descriptorCopyCount)) {
+      uint32_t copy_seq_count = seq_count;
+      struct hk_descriptor_set *copy_last_set = last_set;
       hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies,
-                              &batch, &seq);
+                              &batch, seq_sets, &copy_seq_count,
+                              &copy_last_set);
+      seq_count = copy_seq_count;
+      last_set = copy_last_set;
+   }
 
-   hk_desc_update_seq_commit(&batch, &seq);
+   hk_desc_publish_batch_finish(&batch);
+   if (unlikely(seq_count != 0)) {
+      for (uint32_t i = 0; i < seq_count; i++)
+         p_atomic_inc(&seq_sets[i]->update_seq);
+   }
+   if (likely(last_set != NULL))
+      p_atomic_inc(&last_set->update_seq);
 }
 
 /* Points a push descriptor set at layout for an update, and returns false,
