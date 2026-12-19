@@ -5000,9 +5000,8 @@ agx_ra(agx_context *ctx)
       agx_instr **rmw_defs = calloc(ctx->alloc, sizeof(*rmw_defs));
       unsigned *def_blk = calloc(ctx->alloc, sizeof(unsigned));
       uint32_t *use_cnt = calloc(ctx->alloc, sizeof(uint32_t));
-      uint32_t *in_loop_use_cnt = calloc(ctx->alloc, sizeof(uint32_t));
       if (rmw_phi && loop_last && innermost_hdr && innermost_span && rmw_defs &&
-          def_blk && use_cnt && in_loop_use_cnt) {
+          def_blk && use_cnt) {
          for (unsigned i = 0; i < MAX2(nr_blocks, 1u); ++i) {
             innermost_hdr[i] = -1;
             innermost_span[i] = UINT_MAX;
@@ -5054,12 +5053,6 @@ agx_ra(agx_context *ctx)
                      if (nr_seen < ARRAY_SIZE(seen))
                         seen[nr_seen++] = v;
                      use_cnt[v]++;
-                     if (rmw_defs[v] && rmw_defs[v]->op == AGX_OPCODE_PHI) {
-                        unsigned h = def_blk[v];
-                        if (h < nr_blocks && block->index >= h &&
-                            block->index <= loop_last[h])
-                           in_loop_use_cnt[v]++;
-                     }
                   }
                }
             }
@@ -5088,13 +5081,17 @@ agx_ra(agx_context *ctx)
                                 (int32_t)header->index))
                            rmw_phi[back.value] = phi;
 
-                        if (agx_channels(pd) != 1 ||
-                            in_loop_use_cnt[pd.value] != 1) {
+                        if (agx_channels(pd) != 1) {
                            pred_idx++;
                            continue;
                         }
                         /* Walk the unique 1-use tree backwards from `back` to
-                         * `pd.value` within this loop's direct blocks. */
+                         * `pd.value` within this loop's direct blocks. The phi
+                         * itself may be read more than once: a marked value
+                         * takes the phi's register only while it is free,
+                         * which is from the phi's last read on. Left unmarked,
+                         * the chain would be moved off the register it returns
+                         * to by loop-header phi target protection. */
                         unsigned stack_ssa[64];
                         unsigned stack_src[64];
                         unsigned sp = 0;
@@ -5144,9 +5141,8 @@ agx_ra(agx_context *ctx)
                                  if (src.type != AGX_INDEX_NORMAL ||
                                      src.memory || src.size != pd.size ||
                                      agx_channels(src) != 1 ||
-                                     (src.value == pd.value
-                                         ? in_loop_use_cnt[src.value] != 1
-                                         : use_cnt[src.value] != 1))
+                                     (src.value != pd.value &&
+                                      use_cnt[src.value] != 1))
                                     continue;
                                  stack_src[sp] = s + 1;
                                  if (src.value == pd.value) {
@@ -5189,7 +5185,6 @@ agx_ra(agx_context *ctx)
       free(rmw_defs);
       free(def_blk);
       free(use_cnt);
-      free(in_loop_use_cnt);
    }
 
    /* Group the phi webs that make up the operands of matrix multiplies */
