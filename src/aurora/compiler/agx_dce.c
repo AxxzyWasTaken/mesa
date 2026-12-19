@@ -4,23 +4,17 @@
  */
 
 #include "agx_compiler.h"
+#include "aurora/lib/agx_chip.h"
 
 static bool
-agx_device_load_can_narrow(const agx_instr *I, unsigned alloc)
+agx_vector_load_can_narrow(const agx_context *ctx, const agx_instr *I,
+                           unsigned alloc)
 {
-   if (I->op != AGX_OPCODE_DEVICE_LOAD || I->coherent || I->memory_is_packed ||
-       I->agx3_tex_coord_stage || I->agx3_tex_coord_start)
-      return false;
-
-   if (I->format != AGX_FORMAT_I8 && I->format != AGX_FORMAT_I16 &&
-       I->format != AGX_FORMAT_F16 && I->format != AGX_FORMAT_I32)
+   if (I->agx3_tex_coord_stage || I->agx3_tex_coord_start)
       return false;
 
    if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
        I->dest[0].value >= alloc)
-      return false;
-
-   if (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32)
       return false;
 
    if (I->mask < 3 || I->mask > 15)
@@ -30,18 +24,60 @@ agx_device_load_can_narrow(const agx_instr *I, unsigned alloc)
    if (I->mask != BITFIELD_MASK(n_ch) || agx_channels(I->dest[0]) != n_ch)
       return false;
 
-   return true;
+   switch (I->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+      if (I->coherent || I->memory_is_packed)
+         return false;
+      if (I->format != AGX_FORMAT_I8 && I->format != AGX_FORMAT_I16 &&
+          I->format != AGX_FORMAT_F16 && I->format != AGX_FORMAT_I32)
+         return false;
+      return I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32;
+
+   case AGX_OPCODE_LOCAL_LOAD:
+      if (I->memory_is_packed)
+         return false;
+      if (I->format != AGX_FORMAT_I8 && I->format != AGX_FORMAT_I16 &&
+          I->format != AGX_FORMAT_F16 && I->format != AGX_FORMAT_I32)
+         return false;
+      return I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32;
+
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+      if (!ctx->key)
+         return false;
+      if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+          !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !agx_is_g18g(&ctx->key->dev)))
+         return false;
+      if (I->sparse || I->query_lod || I->shadow ||
+          I->gather != AGX_GATHER_NONE)
+         return false;
+      return I->dest[0].size == AGX_SIZE_32;
+
+   case AGX_OPCODE_TEXTURE_LOAD:
+      /* AGX3B supports all 1..15 result masks on texture loads; AGX3C fetch
+       * encoding restricts non-15 masks and indexed fetches. */
+      if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+         return false;
+      if (I->sparse || I->query_lod || I->shadow ||
+          I->gather != AGX_GATHER_NONE)
+         return false;
+      return I->dest[0].size == AGX_SIZE_32;
+
+   default:
+      return false;
+   }
 }
 
 /*
  * When partial DCE has nulled dead trailing destinations of SPLIT instructions
- * fed by a non-coherent contiguous-mask device_load (e.g. xyzw -> xyz), narrow
- * the device_load mask and destination channel count (and shrink the SPLITs)
- * so RA does not allocate register space for dead trailing channels and the
- * hardware does not fetch unused trailing components.
+ * fed by a narrowable contiguous-mask vector load (device_load, local_load,
+ * AGX3 texture_sample, or AGX3B texture_load; e.g. xyzw -> xyz/xy/x), narrow
+ * the load mask and destination channel count (and shrink the SPLITs) so RA
+ * does not allocate register space for dead trailing channels and the hardware
+ * does not fetch or write back unused trailing components.
  */
 static void
-agx_narrow_dead_device_loads(agx_context *ctx)
+agx_narrow_dead_vector_loads(agx_context *ctx)
 {
    if (ctx->alloc == 0)
       return;
@@ -52,7 +88,7 @@ agx_narrow_dead_device_loads(agx_context *ctx)
    unsigned n_cands = 0;
 
    agx_foreach_instr_global(ctx, I) {
-      if (!agx_device_load_can_narrow(I, ctx->alloc))
+      if (!agx_vector_load_can_narrow(ctx, I, ctx->alloc))
          continue;
 
       if (!loads) {
@@ -159,7 +195,16 @@ agx_narrow_dead_device_loads(agx_context *ctx)
 void
 agx_dce(agx_context *ctx, bool partial)
 {
-   BITSET_WORD *seen = BITSET_CALLOC(ctx->alloc);
+   enum { STACK_BITS = 4096 };
+   BITSET_DECLARE(stack_seen, STACK_BITS);
+   const bool on_stack = ctx->alloc <= STACK_BITS;
+   BITSET_WORD *seen;
+   if (on_stack) {
+      memset(stack_seen, 0, BITSET_BYTES(ctx->alloc));
+      seen = stack_seen;
+   } else {
+      seen = BITSET_CALLOC(ctx->alloc);
+   }
 
    agx_foreach_block(ctx, block) {
       if (block->loop_header) {
@@ -170,6 +215,8 @@ agx_dce(agx_context *ctx, bool partial)
          }
       }
    }
+
+   bool has_trailing_null_split = false;
 
    agx_foreach_block_rev(ctx, block) {
       agx_foreach_instr_in_block_safe_rev(block, I) {
@@ -206,6 +253,10 @@ agx_dce(agx_context *ctx, bool partial)
              !I->agx3_tex_coord_stage && !rt_completion) {
             agx_remove_instruction(I);
          } else {
+            if (partial && I->op == AGX_OPCODE_SPLIT && I->nr_dests > 1 &&
+                I->dest[I->nr_dests - 1].type == AGX_INDEX_NULL)
+               has_trailing_null_split = true;
+
             agx_foreach_ssa_src(I, s) {
                BITSET_SET(seen, I->src[s].value);
             }
@@ -213,8 +264,9 @@ agx_dce(agx_context *ctx, bool partial)
       }
    }
 
-   free(seen);
+   if (!on_stack)
+      free(seen);
 
-   if (partial)
-      agx_narrow_dead_device_loads(ctx);
+   if (partial && has_trailing_null_split)
+      agx_narrow_dead_vector_loads(ctx);
 }
