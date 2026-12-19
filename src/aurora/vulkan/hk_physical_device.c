@@ -28,6 +28,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device_memory.h"
 #include "hk_image_view.h"
+#include "hk_memory_budget.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -3143,6 +3144,8 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
 /* Only coalesce OS estimates for VK_EXT_memory_budget. Keep allocation
  * checks live and never reuse estimates near the memory reserve. Date a
  * sample from before the read, so a slow read cannot extend its lifetime.
+ * Clamp available headroom by any cgroup v2 memory limit (without double-
+ * subtracting the host desktop reserve from small cgroups).
  */
 static bool
 hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
@@ -3161,6 +3164,17 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
       *available = pdev->budget_sample.available;
    } else {
       ok = os_get_available_system_memory(available);
+      if (ok && !pdev->dev.is_virtio) {
+         uint64_t cgroup_avail;
+         if (hk_get_cgroup_memory_available("/proc/self/cgroup",
+                                            "/proc/self/mountinfo",
+                                            &cgroup_avail)) {
+            const uint64_t cgroup_cap =
+               cgroup_avail > UINT64_MAX - reserve ? UINT64_MAX
+                                                   : reserve + cgroup_avail;
+            *available = MIN2(*available, cgroup_cap);
+         }
+      }
       pdev->budget_sample.when_ns = ok ? now : 0;
       if (ok)
          pdev->budget_sample.available = *available;

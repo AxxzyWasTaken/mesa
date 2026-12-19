@@ -597,6 +597,27 @@ agx_aurora_v2_bo_set_resident(struct agx_device *dev, uint32_t handle,
 }
 
 static int
+agx_aurora_v2_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
+                         bool *retained)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st || !(st->info.feat_compat & DRM_AURORA_FEAT_GEM_MADVISE))
+      return -ENOTTY;
+
+   struct drm_aurora_gem_madvise args = {
+      .handle = handle,
+      .madv = dontneed ? DRM_AURORA_GEM_MADV_DONTNEED
+                       : DRM_AURORA_GEM_MADV_WILLNEED,
+   };
+
+   if (agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_GEM_MADVISE, &args))
+      return -errno;
+
+   *retained = args.retained != 0;
+   return 0;
+}
+
+static int
 agx_aurora_v2_bo_bind_object(struct agx_device *dev,
                              struct drm_asahi_gem_bind_object *bind)
 {
@@ -1884,4 +1905,5 @@ const agx_device_ops_t agx_aurora_v2_ops = {
    .simple_ioctl = agx_aurora_v2_simple_ioctl,
    .bo_munmap = agx_drm_bo_munmap,
    .bo_free = agx_drm_bo_close,
+   .bo_madvise = agx_aurora_v2_bo_madvise,
 };
