@@ -781,32 +781,31 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
       return false;
    const struct hk_physical_device *pdev =
       container_of(dev->vk.physical, struct hk_physical_device, vk);
-   const bool border_active =
-      force_full || p_atomic_read(&pdev->border_emulation) != 0;
    const bool need_border =
-      cmd->lazy_twin_needs_border && border_active &&
+      cmd->lazy_twin_needs_border &&
+      (force_full || p_atomic_read_relaxed(&pdev->border_emulation) != 0) &&
       !p_atomic_read(&cmd->lazy_twin_patched_border);
-   const bool minmax_active =
-      force_full || p_atomic_read(&pdev->minmax_emulation) != 0;
    const bool need_minmax =
-      cmd->lazy_twin_needs_minmax && minmax_active &&
+      cmd->lazy_twin_needs_minmax &&
+      (force_full || p_atomic_read_relaxed(&pdev->minmax_emulation) != 0) &&
       !p_atomic_read(&cmd->lazy_twin_patched_minmax);
-   const bool lod_bias_active =
-      force_full || p_atomic_read(&pdev->lod_bias_emulation) != 0;
    const bool need_lod_bias =
-      cmd->lazy_twin_needs_lod_bias && lod_bias_active &&
+      cmd->lazy_twin_needs_lod_bias &&
+      (force_full || p_atomic_read_relaxed(&pdev->lod_bias_emulation) != 0) &&
       !p_atomic_read(&cmd->lazy_twin_patched_lod_bias);
-   const bool long_texel_active =
-      force_full || p_atomic_read(&pdev->long_texel_buffer) != 0;
    const bool need_long_texel =
-      cmd->lazy_twin_needs_long_texel && long_texel_active &&
+      cmd->lazy_twin_needs_long_texel &&
+      (force_full || p_atomic_read_relaxed(&pdev->long_texel_buffer) != 0) &&
       !p_atomic_read(&cmd->lazy_twin_patched_long_texel);
    const uint32_t target_min_lod =
-      (force_full ? cmd->lazy_twin_min_lod_mask
-                  : (hk_physical_device_min_lod_mask(pdev) &
-                     cmd->lazy_twin_min_lod_mask));
+      cmd->lazy_twin_min_lod_mask
+         ? (force_full
+               ? cmd->lazy_twin_min_lod_mask
+               : (hk_physical_device_min_lod_mask_relaxed(pdev) &
+                  cmd->lazy_twin_min_lod_mask))
+         : 0;
    const uint32_t patched_min_lod =
-      p_atomic_read(&cmd->lazy_twin_patched_min_lod_mask);
+      target_min_lod ? p_atomic_read(&cmd->lazy_twin_patched_min_lod_mask) : 0;
    const bool need_min_lod = (target_min_lod & ~patched_min_lod) != 0;
    if (need_border_out)
       *need_border_out = need_border;

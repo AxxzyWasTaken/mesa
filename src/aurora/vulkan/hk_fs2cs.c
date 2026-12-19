@@ -487,20 +487,21 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
       BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
    bool needs_promote =
       (unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
-       p_atomic_read(&pdev->sparse_bda_residency)) ||
+       p_atomic_read_relaxed(&pdev->sparse_bda_residency)) ||
       (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
-       p_atomic_read(&pdev->lod_bias_emulation)) ||
+       p_atomic_read_relaxed(&pdev->lod_bias_emulation)) ||
       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
-       p_atomic_read(&pdev->long_texel_buffer)) ||
+       p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
       (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
-       p_atomic_read(&pdev->minmax_emulation)) ||
+       p_atomic_read_relaxed(&pdev->minmax_emulation)) ||
       (unlikely(gfx->border_free_stages & vs_fs_mask) &&
-       p_atomic_read(&pdev->border_emulation));
+       p_atomic_read_relaxed(&pdev->border_emulation));
    if (!needs_promote && unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
-       (hk_physical_device_min_lod_mask(pdev) & gfx->min_lod_unemulated_mask)) {
+       (hk_physical_device_min_lod_mask_relaxed(pdev) &
+        gfx->min_lod_unemulated_mask)) {
       needs_promote =
-         hk_api_shader_needs_min_lod_twin(pdev, vs_api) ||
-         hk_api_shader_needs_min_lod_twin(pdev, fs_api);
+         hk_api_shader_needs_min_lod_twin_relaxed(pdev, vs_api) ||
+         hk_api_shader_needs_min_lod_twin_relaxed(pdev, fs_api);
    }
    if (unlikely(needs_promote)) {
       struct hk_api_shader *vs_orig =

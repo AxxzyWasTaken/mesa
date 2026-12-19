@@ -751,6 +751,76 @@ hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
    cmd->state.cs.shader = shader;
 }
 
+static ATTRIBUTE_NOINLINE struct hk_api_shader *
+hk_cmd_resolve_compute_emulation_slow(struct hk_cmd_buffer *cmd,
+                                      struct hk_api_shader *shader)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *phys = hk_device_physical(dev);
+
+   if (shader->sparse_bda_source && p_atomic_read(&phys->sparse_bda_residency)) {
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader->lod_bias_source && p_atomic_read(&phys->lod_bias_emulation)) {
+      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader->long_texel_source && p_atomic_read(&phys->long_texel_buffer)) {
+      struct hk_api_shader *twin = hk_long_texel_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader->min_lod_source && hk_api_shader_needs_min_lod_twin(phys, shader)) {
+      struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader->minmax_source && p_atomic_read(&phys->minmax_emulation)) {
+      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader->border_source && p_atomic_read(&phys->border_emulation)) {
+      struct hk_api_shader *twin = hk_border_twin(dev, shader);
+      if (twin) {
+         cmd->state.cs.shader = twin;
+         shader = twin;
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   return shader;
+}
+
 /* A compute shader compiled without sparse-buffer guards, image-view minLod
  * emulation, or custom-border emulation dispatches as its guarded / emulating
  * twin once the device needs it. */
@@ -766,69 +836,22 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    }
    struct hk_api_shader *tier0_orig = shader;
 
-   if (shader && unlikely(shader->sparse_bda_source) &&
-       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
-      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
-      if (twin) {
-         cmd->state.cs.shader = twin;
-         shader = twin;
-      } else {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (shader && unlikely(shader->lod_bias_source) &&
-       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
-      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
-      if (twin) {
-         cmd->state.cs.shader = twin;
-         shader = twin;
-      } else {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (shader && unlikely(shader->long_texel_source) &&
-       p_atomic_read(&hk_device_physical(dev)->long_texel_buffer)) {
-      struct hk_api_shader *twin = hk_long_texel_twin(dev, shader);
-      if (twin) {
-         cmd->state.cs.shader = twin;
-         shader = twin;
-      } else {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (shader && unlikely(shader->min_lod_source) &&
-       hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), shader)) {
-      struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
-      if (twin) {
-         cmd->state.cs.shader = twin;
-         shader = twin;
-      } else {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (shader && unlikely(shader->minmax_source) &&
-       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
-      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
-      if (twin) {
-         cmd->state.cs.shader = twin;
-         shader = twin;
-      } else {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
-
-   if (shader && unlikely(shader->border_source) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
-      struct hk_api_shader *twin = hk_border_twin(dev, shader);
-      if (twin) {
-         cmd->state.cs.shader = twin;
-         shader = twin;
-      } else {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (shader) {
+      const struct hk_physical_device *phys = hk_device_physical(dev);
+      if (unlikely(
+             (shader->sparse_bda_source &&
+              p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
+             (shader->lod_bias_source &&
+              p_atomic_read_relaxed(&phys->lod_bias_emulation)) ||
+             (shader->long_texel_source &&
+              p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+             (shader->min_lod_source &&
+              hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
+             (shader->minmax_source &&
+              p_atomic_read_relaxed(&phys->minmax_emulation)) ||
+             (shader->border_source &&
+              p_atomic_read_relaxed(&phys->border_emulation)))) {
+         shader = hk_cmd_resolve_compute_emulation_slow(cmd, shader);
       }
    }
 
@@ -9051,12 +9074,17 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
       struct hk_physical_device *pdev =
          hk_device_physical(hk_cmd_buffer_device(cmd));
       const struct hk_api_shader *api = fast->api_shader;
-      if ((api->sparse_bda_source && p_atomic_read(&pdev->sparse_bda_residency)) ||
-          (api->lod_bias_source && p_atomic_read(&pdev->lod_bias_emulation)) ||
-          (api->long_texel_source && p_atomic_read(&pdev->long_texel_buffer)) ||
-          hk_api_shader_needs_min_lod_twin(pdev, api) ||
-          (api->minmax_source && p_atomic_read(&pdev->minmax_emulation)) ||
-          (api->border_source && p_atomic_read(&pdev->border_emulation)))
+      if ((api->sparse_bda_source &&
+           p_atomic_read_relaxed(&pdev->sparse_bda_residency)) ||
+          (api->lod_bias_source &&
+           p_atomic_read_relaxed(&pdev->lod_bias_emulation)) ||
+          (api->long_texel_source &&
+           p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
+          hk_api_shader_needs_min_lod_twin_relaxed(pdev, api) ||
+          (api->minmax_source &&
+           p_atomic_read_relaxed(&pdev->minmax_emulation)) ||
+          (api->border_source &&
+           p_atomic_read_relaxed(&pdev->border_emulation)))
          return false;
    }
 
