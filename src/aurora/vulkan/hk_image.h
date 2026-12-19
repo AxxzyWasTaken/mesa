@@ -130,6 +130,11 @@ struct hk_image {
     */
    bool swapchain_memory;
 
+   /* True when the application requested COLOR_ATTACHMENT or
+    * DEPTH_STENCIL_ATTACHMENT usage (before TRANSFER_DST adds COLOR_ATTACHMENT
+    * internally for meta operations). */
+   bool app_attachment;
+
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;

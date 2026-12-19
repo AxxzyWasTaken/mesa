@@ -244,6 +244,80 @@ main(void)
                                           &ds_req_info, &req);
       assert(req.memoryRequirements.memoryTypeBits == 0x6u);
 
+      /* Small SAMPLED | TRANSFER_DST textures must NOT prefer dedicated
+       * allocations even though hk_image_init() adds COLOR_ATTACHMENT_BIT
+       * internally for meta clears/blits. Genuine attachments and >= 4 MiB
+       * images still prefer dedicated allocations. */
+      {
+         VkMemoryDedicatedRequirements ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+         };
+         VkMemoryRequirements2 ded_req = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &ded,
+         };
+         VkImageCreateInfo tex_ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {256, 256, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+         };
+         VkDeviceImageMemoryRequirements tex_info = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+            .pCreateInfo = &tex_ici,
+         };
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &tex_info, &ded_req);
+         assert(ded_req.memoryRequirements.size < (4ull << 20));
+         assert(!ded.prefersDedicatedAllocation);
+         assert(!ded.requiresDedicatedAllocation);
+
+         /* Large (>= 4 MiB) sampled texture still prefers dedicated. */
+         tex_ici.extent.width = 2048;
+         tex_ici.extent.height = 2048;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &tex_info, &ded_req);
+         assert(ded_req.memoryRequirements.size >= (4ull << 20));
+         assert(ded.prefersDedicatedAllocation);
+         assert(!ded.requiresDedicatedAllocation);
+
+         /* Small genuine color attachment still prefers dedicated. */
+         tex_ici.extent.width = 256;
+         tex_ici.extent.height = 256;
+         tex_ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &tex_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation);
+
+         /* Small genuine depth/stencil attachment still prefers dedicated. */
+         tex_ici.format = VK_FORMAT_D32_SFLOAT;
+         tex_ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &tex_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation);
+
+         /* Separate stencil-only attachment usage also prefers dedicated. */
+         VkImageStencilUsageCreateInfo st_att = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+            .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+         };
+         tex_ici.pNext = &st_att;
+         tex_ici.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+         tex_ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &tex_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation);
+      }
+
       ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       VkExternalMemoryImageCreateInfo ext_ici = {
          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
