@@ -2819,6 +2819,125 @@ TEST(FeatureMatchingOpts, GuardSelectedLoadsG18GFragmentAndVertex)
    }
 }
 
+
+/* Verify that AGX2 runs agx_nir_opt_forward_merge_loads and
+ * agx_nir_opt_guard_selected_loads on non-helper, non-internal fragment and
+ * vertex shaders and inserts the fallback guard. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsAgx2FragmentAndVertex)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      nir_builder b = nir_builder_init_simple_shader(
+         stage, &agx_nir_options, "agx2-guard-selected-loads-gfx");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      if (stage == MESA_SHADER_FRAGMENT)
+         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *flag = load_preamble_base(&b, 1, 32, 4);
+      nir_def *x = stage == MESA_SHADER_FRAGMENT
+                      ? nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0))
+                      : nir_load_vertex_id(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+
+      enum gl_access_qualifier acc =
+         (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+      nir_def *base_val = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                       .format = PIPE_FORMAT_R32_UINT);
+      nir_def *fallback = nir_imm_int(&b, 0);
+      nir_def *l1 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_agx(&b, 1, 32, base, nir_iadd_imm(&b, x, 2),
+                                 .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *sel0 = nir_bcsel(&b, nir_ine_imm(&b, flag, 0), base_val, fallback);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, sel0, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+
+      if (stage == MESA_SHADER_FRAGMENT) {
+         nir_store_local_pixel_agx(&b, root, nir_imm_intN_t(&b, 0xff, 16),
+                                   nir_undef(&b, 2, 16), .base = 0,
+                                   .write_mask = 1,
+                                   .format = PIPE_FORMAT_R32_UINT);
+      } else {
+         nir_store_uvs_agx(&b, root, nir_imm_intN_t(&b, 0, 16));
+      }
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G14G;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+
+      unsigned ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node,
+                         &nir_shader_get_entrypoint(b.shader)->body) {
+         if (node->type == nir_cf_node_if)
+            ++ifs;
+      }
+      EXPECT_GE(ifs, 1u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+
+/* Verify that AGX2 fragment/vertex shaders run agx_nir_opt_forward_merge_loads
+ * on non-coherent store->load round trips. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsAgx2Fragment)
+{
+   auto compile_store_reload = [&](enum gl_access_qualifier acc) -> unsigned {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2-forward-merge-fs");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *x = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+      nir_def *v = nir_iadd_imm(&b, x, 7);
+
+      nir_store_agx(&b, v, base, x, .access = acc,
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_def *ld1 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                  .format = PIPE_FORMAT_R32_UINT);
+      nir_def *ld2 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                  .format = PIPE_FORMAT_R32_UINT);
+      nir_def *root = nir_iadd(&b, ld1, ld2);
+      nir_store_local_pixel_agx(&b, root, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 1,
+                                .format = PIPE_FORMAT_R32_UINT);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G14G;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      unsigned size = part.info.binary_size;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return size;
+   };
+
+   unsigned forwarded_size = compile_store_reload((gl_access_qualifier)0);
+   unsigned coherent_size = compile_store_reload(ACCESS_COHERENT);
+   EXPECT_LT(forwarded_size, coherent_size);
+}
+
 /* G18G compute forms no constant program, so enabling g17p_uniform_dma lowers
  * constant-offset root/push loads into launch-time uniform DMA spans and packs
  * cleanly as AGX3D without leaving a main-shader root uniform dependency. */
