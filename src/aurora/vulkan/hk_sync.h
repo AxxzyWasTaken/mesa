@@ -1566,6 +1566,12 @@ bool hk_sync_load_hazard_frag(const struct hk_device *dev);
  * take over its waits and its place in the instance's footprints. */
 void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
                             const struct list_head *after);
+bool hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *from,
+                                const struct hk_cs *cs);
+void hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *from, struct hk_cs *cs,
+                                    uint16_t stream_kinds);
 /* The compute fills recorded after the position `after` of the control
  * stream list write the whole of a single-level, single-layer image for a
  * clear-only pass instance that has ended (a deferred clear recorded as a

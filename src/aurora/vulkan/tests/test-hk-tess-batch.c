@@ -73,6 +73,12 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    return (uint8_t *)current + AGX_CDM_STREAM_LINK_LENGTH;
 }
 
+void
+hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   assert(!cmd->state.fs2cs.pending);
+}
+
 /* The streams here record no sparse sites (hk_cs::sparse_sites stays zero),
  * so the merge never moves any. */
 void

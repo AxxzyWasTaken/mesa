@@ -528,6 +528,11 @@ struct hk_shader {
    size_t preamble_nir_size;
    struct hk_shader *preamble_cs;
    bool preamble_cs_attempted;
+
+   /* Lowered VS/FS NIR retained for lazy M5 1-draw render-to-compute fusion. */
+   void *fs2cs_nir;
+   size_t fs2cs_nir_size;
+   uint64_t fs2cs_id;
 };
 
 static inline uint64_t

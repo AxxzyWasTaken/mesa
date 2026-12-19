@@ -1270,6 +1270,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                  "deferred_clear, pending_msaa_resolve, cs, and gfx must sit at the tail of state");
    memset(&cmd->state, 0, state_tail);
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.fs2cs.pending = false;
    if (cmd->used_cs) {
       static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
                     "descriptors must be first in hk_compute_state");
@@ -1438,6 +1439,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       const VkCommandBuffer *pCommandBuffers)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
    const struct vk_device_dispatch_table *disp =
@@ -3105,6 +3107,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (cmd->sync.in_pass)
+      hk_fs2cs_flush_pending(cmd);
+
    /* Queued buffer copies stay open across a dependency between transfers
     * (hk_cmd_meta.c); any other dependency may name them. */
    if (unlikely(cmd->copy_pending.batch.count)) {
@@ -3409,8 +3414,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             !hk_sync_xfer_pending(&cmd->sync));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
-   if (cs && weak_only && weak_alias_ok && weak_scope_ok &&
-       !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+   const bool fs2cs_stream =
+      cs && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
+   if (cs && !fs2cs_stream && weak_only && weak_alias_ok &&
+       weak_scope_ok && !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
         !hk_cdm_visibility_flush_needed(dev, cs,
                                         no_cache_flush ? false : alias_scope))) {
@@ -3492,7 +3499,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * access take the memory-scoped strong flush below. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-   } else if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+   } else if (cs &&
+              (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                            (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
               dst_kinds) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
@@ -3842,6 +3851,8 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
                          const uint32_t *pDynamicOffsets)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
 
    if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
       hk_cmd_mark_gfx_used(cmd);
@@ -3870,6 +3881,8 @@ hk_CmdBindDescriptorSets2KHR(
    const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
    const VkShaderStageFlags stage_flags = pBindDescriptorSetsInfo->stageFlags;
    const VkPipelineLayout layout = pBindDescriptorSetsInfo->layout;
    const uint32_t first_set = pBindDescriptorSetsInfo->firstSet;
@@ -4024,6 +4037,8 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
                     uint32_t size, const void *pValues)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
 
    if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                      VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -4051,6 +4066,8 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
 
    if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
@@ -4085,6 +4102,7 @@ hk_CmdBindDescriptorBuffersEXT(
    const VkDescriptorBufferBindingInfoEXT *pBindingInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
 
    /* Push descriptors keep their own command-buffer storage
     * (bufferlessPushDescriptors is true) and do not require or read a bound
@@ -4169,6 +4187,8 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
    const VkSetDescriptorBufferOffsetsInfoEXT *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
 
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -4235,6 +4255,8 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (pInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
 
    if (pInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                             VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -4400,6 +4422,8 @@ hk_CmdPushDescriptorSet2KHR(
    const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_flush_pending(cmd);
 
    if (pPushDescriptorSetInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
@@ -4492,6 +4516,7 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
                                      *pPushDescriptorSetWithTemplateInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout,
@@ -5230,12 +5255,16 @@ hk_g17p_dma_buffer(const struct hk_cmd_buffer *cmd,
  * Every dispatch resolves the currently bound compute descriptor state; no
  * pointer-value cache or GPU prepass is introduced. */
 bool
-hk_m5_compute_uniform_dma_ranges(
-   struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
+hk_m5_compute_uniform_dma_ranges_for_bind_point(
+   struct hk_cmd_buffer *cmd, VkPipelineBindPoint bind_point,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count)
 {
    if (!cmd || !s || !ranges || !count || *count > capacity)
       return false;
+   const struct hk_descriptor_state *desc =
+      hk_get_descriptors_state(cmd, bind_point);
    const unsigned root = s->info.agx3_root_uniform;
    for (unsigned i = 0; i < s->b.info.agx3_uniform_dma_count; ++i) {
       const struct agx3_uniform_dma_span *span = &s->b.info.agx3_uniform_dma[i];
@@ -5249,7 +5278,7 @@ hk_m5_compute_uniform_dma_ranges(
          return false;
       if (span->source == AGX3_UNIFORM_DMA_BUFFER) {
          struct hk_buffer_address buffer;
-         if (!hk_g17p_dma_buffer(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, set,
+         if (!hk_g17p_dma_buffer(cmd, bind_point, set,
                                 span->descriptor_B, &buffer))
             return false;
          const uint64_t size_B = (uint64_t)buffer.size & ~UINT64_C(3);
@@ -5274,8 +5303,10 @@ hk_m5_compute_uniform_dma_ranges(
             };
          }
       } else if (span->source == AGX3_UNIFORM_DMA_POINTER) {
-         const uint64_t base = set < 0 ? root_ptr
-            : cmd->state.cs.descriptors.root.sets[set];
+         const uint64_t base =
+            set < 0 ? root_ptr
+                    : (root_override ? root_override->sets[set]
+                                     : desc->root.sets[set]);
          if (set < 0 && !base)
             return false;
          const uint64_t address = base ? base + span->offset_B
@@ -5291,6 +5322,16 @@ hk_m5_compute_uniform_dma_ranges(
       }
    }
    return true;
+}
+
+bool
+hk_m5_compute_uniform_dma_ranges(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count)
+{
+   return hk_m5_compute_uniform_dma_ranges_for_bind_point(
+      cmd, VK_PIPELINE_BIND_POINT_COMPUTE, NULL, s, root_ptr, ranges, capacity,
+      count);
 }
 
 /*

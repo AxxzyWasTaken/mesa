@@ -22,6 +22,7 @@
 #include "vk_cmd_queue.h"
 #include "vk_dispatch_table.h"
 
+#include "hk_fs2cs.h"
 #include "hk_private.h"
 
 #include "hk_descriptor_table.h"
@@ -408,6 +409,8 @@ struct hk_device {
    struct agx_bg_eot_cache bg_eot;
    /* frg-codegen v4 BG/EOT device cache (hk_cmd_draw.c). */
    struct hk_g17p_bg_eot_dev_cache *g17p_bg_eot_dev_cache;
+   /* General 1-draw depthless render-pass-to-compute lowering cache (hk_fs2cs.c). */
+   struct hk_fs2cs_cache fs2cs;
 
    /* VK_KHR_ray_tracing_pipeline shader group handles.  A handle is one
     * device-unique index, so a handle captured from a pipeline library keeps

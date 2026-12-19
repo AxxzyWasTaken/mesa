@@ -10634,6 +10634,7 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                        uint32_t rectCount, const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
