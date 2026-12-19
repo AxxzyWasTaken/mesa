@@ -402,6 +402,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
 
    /* Refuse when queries, timestamps, markers, or conditional rendering are active. */
    if (cmd->state.oq_pending_render ||
+       gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
+       gfx->occlusion.active_count != 0 ||
        gfx->descriptors.root.draw.pipeline_stats_flags != 0 ||
        cmd->state.conditional.active ||
        cmd->sync.in_pass_marker_cs ||
@@ -473,11 +475,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
       return false;
    }
-   if ((dyn->cb.attachments[0].write_mask & req_mask) != req_mask) {
+   if (!(dyn->cb.color_write_enables & BITFIELD_BIT(0)) ||
+       (dyn->cb.attachments[0].write_mask & req_mask) != req_mask) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
       return false;
    }
-   if (dyn->rs.rasterizer_discard_enable ||
+   if (dyn->cal.color_map[0] != 0 ||
+       dyn->rs.rasterizer_discard_enable ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
        dyn->cb.logic_op_enable ||

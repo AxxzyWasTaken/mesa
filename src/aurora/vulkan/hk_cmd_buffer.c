@@ -3414,7 +3414,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             !hk_sync_xfer_pending(&cmd->sync));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
-   if (cs && !(cs->sync.kind & HK_SYNC_GFX) && weak_only && weak_alias_ok &&
+   const bool fs2cs_stream =
+      cs && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
+   if (cs && !fs2cs_stream && weak_only && weak_alias_ok &&
        weak_scope_ok && !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
         !hk_cdm_visibility_flush_needed(dev, cs,
@@ -3499,7 +3501,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs->overlap_precomp_end = NULL;
    } else if (cs &&
               (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
-                            (cs->sync.kind & HK_SYNC_GFX))) &&
+                            (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
               dst_kinds) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;

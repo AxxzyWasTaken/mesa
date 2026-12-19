@@ -1100,7 +1100,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush ||
-        (cs->sync.kind & HK_SYNC_GFX)) &&
+        (agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX))) &&
        hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       hk_cdm_visibility_flush(dev, cs, alias_scope);

@@ -4006,8 +4006,10 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
       return;
 
    const uint16_t kinds = stream_kind(cmd, &cmd->current_cs.cs, true);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if ((cs->sync.kind & HK_SYNC_GFX) && !(kinds & HK_SYNC_GFX)) {
+   if (dev && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
+       !(kinds & HK_SYNC_GFX)) {
       hk_cmd_buffer_end_compute(cmd);
       return;
    }
