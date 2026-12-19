@@ -706,8 +706,14 @@ void
 hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                   const struct hk_lazy_twin_site *site)
 {
-   if (!site || !site->ref || !site->record)
+   if (!site || !site->record)
       return;
+   if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
+      if (!site->fs2cs.vs_ref || !site->fs2cs.fs_ref)
+         return;
+   } else if (!site->ref) {
+      return;
+   }
    struct hk_lazy_twin_site *dst =
       util_dynarray_grow(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, 1);
    if (!dst) {
@@ -715,7 +721,12 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
       return;
    }
    *dst = *site;
-   hk_lazy_twin_ref_ref(dst->ref);
+   if (dst->kind == HK_LAZY_TWIN_SITE_FS2CS) {
+      hk_lazy_twin_ref_ref(dst->fs2cs.vs_ref);
+      hk_lazy_twin_ref_ref(dst->fs2cs.fs_ref);
+   } else {
+      hk_lazy_twin_ref_ref(dst->ref);
+   }
    if (dst->needs_border)
       cmd->lazy_twin_needs_border = true;
    if (dst->needs_minmax)
@@ -725,10 +736,7 @@ hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
    if (dst->needs_long_texel)
       cmd->lazy_twin_needs_long_texel = true;
    cmd->lazy_twin_min_lod_mask |= dst->min_lod_unemulated_mask;
-   if (dst->cs &&
-       (dst->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
-        dst->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT ||
-        dst->kind == HK_LAZY_TWIN_SITE_AGX2_CDM))
+   if (dst->cs && hk_lazy_twin_site_is_cdm(dst->kind))
       dst->cs->lazy_twin_sites++;
 }
 
@@ -736,8 +744,14 @@ void
 hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site)
-      hk_lazy_twin_ref_unref(site->ref);
+   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
+      if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
+         hk_lazy_twin_ref_unref(site->fs2cs.vs_ref);
+         hk_lazy_twin_ref_unref(site->fs2cs.fs_ref);
+      } else {
+         hk_lazy_twin_ref_unref(site->ref);
+      }
+   }
    util_dynarray_clear(&cmd->lazy_twin_sites);
    util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
       agx_bo_unreference(&dev->dev, *bo);
@@ -905,31 +919,87 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
           !site_need_long_texel && !site_need_min_lod)
          continue;
 
-      simple_mtx_lock(&site->ref->lock);
-      struct hk_api_shader *orig = site->ref->shader;
-      if (!orig) {
-         simple_mtx_unlock(&site->ref->lock);
-         continue;
-      }
-
-      struct hk_api_shader *twin =
-         hk_resolve_emulation_twin(dev, orig, force_full);
-      if (!twin) {
-         simple_mtx_unlock(&site->ref->lock);
-         res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         break;
-      }
-
       struct hk_lazy_twin_staged_patch *p = &staged[staged_count];
       bool ok;
-      if (site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
-          site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT ||
-          site->kind == HK_LAZY_TWIN_SITE_AGX2_CDM) {
-         ok = hk_patch_compute_lazy_twin_site(dev, &alloc, site, twin, p);
+      if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
+         struct hk_lazy_twin_ref *vs_ref = site->fs2cs.vs_ref;
+         struct hk_lazy_twin_ref *fs_ref = site->fs2cs.fs_ref;
+         if (vs_ref == fs_ref) {
+            simple_mtx_lock(&vs_ref->lock);
+         } else if ((uintptr_t)vs_ref < (uintptr_t)fs_ref) {
+            simple_mtx_lock(&vs_ref->lock);
+            simple_mtx_lock(&fs_ref->lock);
+         } else {
+            simple_mtx_lock(&fs_ref->lock);
+            simple_mtx_lock(&vs_ref->lock);
+         }
+         struct hk_api_shader *vs_orig = vs_ref->shader;
+         struct hk_api_shader *fs_orig = fs_ref->shader;
+         if (!vs_orig || !fs_orig) {
+            if (vs_ref == fs_ref) {
+               simple_mtx_unlock(&vs_ref->lock);
+            } else if ((uintptr_t)vs_ref < (uintptr_t)fs_ref) {
+               simple_mtx_unlock(&fs_ref->lock);
+               simple_mtx_unlock(&vs_ref->lock);
+            } else {
+               simple_mtx_unlock(&vs_ref->lock);
+               simple_mtx_unlock(&fs_ref->lock);
+            }
+            continue;
+         }
+         struct hk_api_shader *vs_twin =
+            hk_resolve_emulation_twin(dev, vs_orig, force_full);
+         struct hk_api_shader *fs_twin =
+            vs_twin ? hk_resolve_emulation_twin(dev, fs_orig, force_full) : NULL;
+         if (!vs_twin || !fs_twin) {
+            if (vs_ref == fs_ref) {
+               simple_mtx_unlock(&vs_ref->lock);
+            } else if ((uintptr_t)vs_ref < (uintptr_t)fs_ref) {
+               simple_mtx_unlock(&fs_ref->lock);
+               simple_mtx_unlock(&vs_ref->lock);
+            } else {
+               simple_mtx_unlock(&vs_ref->lock);
+               simple_mtx_unlock(&fs_ref->lock);
+            }
+            res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+         ok = hk_patch_fs2cs_lazy_twin_site(dev, &alloc, site, vs_twin, fs_twin,
+                                            p);
+         if (vs_ref == fs_ref) {
+            simple_mtx_unlock(&vs_ref->lock);
+         } else if ((uintptr_t)vs_ref < (uintptr_t)fs_ref) {
+            simple_mtx_unlock(&fs_ref->lock);
+            simple_mtx_unlock(&vs_ref->lock);
+         } else {
+            simple_mtx_unlock(&vs_ref->lock);
+            simple_mtx_unlock(&fs_ref->lock);
+         }
       } else {
-         ok = hk_patch_graphics_lazy_twin_site(dev, &alloc, site, twin, p);
+         simple_mtx_lock(&site->ref->lock);
+         struct hk_api_shader *orig = site->ref->shader;
+         if (!orig) {
+            simple_mtx_unlock(&site->ref->lock);
+            continue;
+         }
+
+         struct hk_api_shader *twin =
+            hk_resolve_emulation_twin(dev, orig, force_full);
+         if (!twin) {
+            simple_mtx_unlock(&site->ref->lock);
+            res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+
+         if (site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
+             site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT ||
+             site->kind == HK_LAZY_TWIN_SITE_AGX2_CDM) {
+            ok = hk_patch_compute_lazy_twin_site(dev, &alloc, site, twin, p);
+         } else {
+            ok = hk_patch_graphics_lazy_twin_site(dev, &alloc, site, twin, p);
+         }
+         simple_mtx_unlock(&site->ref->lock);
       }
-      simple_mtx_unlock(&site->ref->lock);
 
       if (!ok) {
          res = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);

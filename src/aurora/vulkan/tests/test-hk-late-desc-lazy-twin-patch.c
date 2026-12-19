@@ -2288,6 +2288,315 @@ test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy(void)
    }
 }
 
+static nir_shader *
+build_plain_fullscreen_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fs2cs plain vs");
+   b.shader->info.internal = false;
+
+   nir_variable *pos =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *uv_out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "uv");
+   uv_out->data.location = VARYING_SLOT_VAR0;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_ishl_imm(&b, nir_iand_imm(&b, vid, 1), 1));
+   nir_def *y = nir_u2f32(&b, nir_iand_imm(&b, vid, 2));
+   nir_def *p = nir_vec4(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, x, 2.0f), -1.0f),
+                         nir_fadd_imm(&b, nir_fmul_imm(&b, y, 2.0f), -1.0f),
+                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   nir_store_var(&b, pos, p, 0xf);
+   nir_store_var(&b, uv_out, nir_vec2(&b, x, y), 0x3);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_fs2cs_sampled_and_tbuf_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs late lazy fs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "fs_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *tbuf = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT),
+      "fs_tbuf");
+   tbuf->data.descriptor_set = 0;
+   tbuf->data.binding = 1;
+
+   nir_variable *uv_in =
+      nir_variable_create(b.shader, nir_var_shader_in, glsl_vec2_type(), "uv");
+   uv_in->data.location = VARYING_SLOT_VAR0;
+   uv_in->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *uv = nir_load_var(&b, uv_in);
+   nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *smp = nir_tex_instr_create(b.shader, 3);
+   smp->op = nir_texop_tex;
+   smp->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   smp->coord_components = 2;
+   smp->dest_type = nir_type_float32;
+   smp->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+   smp->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+   smp->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   nir_def_init(&smp->instr, &smp->def, 4, 32);
+   nir_builder_instr_insert(&b, &smp->instr);
+
+   nir_deref_instr *tbuf_deref = nir_build_deref_var(&b, tbuf);
+   nir_def *idx = nir_f2u32(&b, nir_channel(&b, uv, 0));
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   txf->coord_components = 1;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] =
+      nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tbuf_deref->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, idx);
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   nir_def *sum = nir_fadd(&b, &smp->def, nir_u2f32(&b, &txf->def));
+   nir_store_var(&b, out, sum, 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static struct hk_descriptor_set_layout *
+create_late_sampler_and_tbuf_layout(struct hk_physical_device *pdev)
+{
+   struct hk_descriptor_set_layout *layout = calloc(
+      1, sizeof(*layout) + 2 * sizeof(struct hk_descriptor_set_binding_layout));
+   CHECK(layout);
+   vk_object_base_init(NULL, &layout->vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   uint32_t s_stride = 0, s_align = 0, t_stride = 0, t_align = 0;
+   hk_descriptor_stride_align_for_type(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NULL, &s_stride,
+      &s_align);
+   hk_descriptor_stride_align_for_type(
+      pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, &t_stride, &t_align);
+   CHECK(s_stride > 0 && t_stride > 0);
+   const uint32_t b1_off = ALIGN_POT(s_stride, MAX2(t_align, 1u));
+   const uint32_t total = b1_off + t_stride;
+   layout->vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+   layout->descriptor_generation = agx_chip_descriptor_generation(pdev->dev.chip);
+   layout->binding_count = 2;
+   layout->non_variable_descriptor_buffer_size = total;
+   layout->max_buffer_size = total;
+   layout->has_update_after_bind = true;
+
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = s_stride,
+   };
+   layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .array_size = 1,
+      .offset = b1_off,
+      .stride = t_stride,
+   };
+   return layout;
+}
+
+static void
+test_fs2cs_late_desc_lazy_twin_patch(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17S);
+   hk_fs2cs_cache_init(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_tbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   /* Plain fullscreen VS (no lazy_twin_ref initially) + late-desc lazy-twin FS
+    * with border, min_lod, minmax, and long_texel sources. */
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_plain_fullscreen_vs(), 1,
+                    layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
+                    build_fs2cs_sampled_and_tbuf_fs(), 1, layouts);
+   CHECK(!vs_api->late_desc_lazy_twin && vs_api->lazy_twin_ref == NULL);
+   CHECK(fs_api->late_desc_lazy_twin && fs_api->lazy_twin_ref != NULL);
+   CHECK(fs_api->border_source != NULL);
+   CHECK(fs_api->min_lod_source != NULL);
+   CHECK(fs_api->long_texel_source != NULL);
+   CHECK(vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
+   CHECK(fs_api->variants[0].fs2cs_nir != NULL);
+
+   /* hk_fs2cs_get_bound_shaders() MUST admit the late-desc lazy-twin FS! */
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_VERTEX, vs_api);
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_FRAGMENT, fs_api);
+   struct hk_shader *vs_s = NULL, *fs_s = NULL;
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(vs_s == &vs_api->variants[HK_VS_VARIANT_HW] &&
+         fs_s == &fs_api->variants[0]);
+
+   /* Build FS2CS key, compile fast FS2CS compute shader, and emit an M5 CDM
+    * direct dispatch + HK_LAZY_TWIN_SITE_FS2CS. */
+   struct hk_fs2cs_key key = {0};
+   key.vs_id = vs_s->fs2cs_id;
+   key.fs_id = fs_s->fs2cs_id;
+   key.num_verts = 3;
+   key.topology = HK_FS2CS_TOPO_TRI_LIST;
+   key.rt_count = 1;
+   key.pbe_set = 1;
+   key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
+   key.rts[0].clamp_mode = HK_FS2CS_CLAMP_UNORM;
+   key.rts[0].write_mask = 0xf;
+   key.rts[0].fs_loc = 0;
+
+   struct hk_shader *fs2cs_cs =
+      hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
+   CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   root_copy.sets[0] = UINT64_C(0x75000000);
+   root_copy.sets[1] = UINT64_C(0x76000000);
+   root_copy.draw.geometry_params = UINT64_C(0x77000000);
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   void *record = NULL;
+   const uint32_t tiles_x = 8, tiles_y = 8, wg_sz = 8;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                              root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                              &record));
+   CHECK(record != NULL);
+
+   struct hk_lazy_twin_ref *vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
+   struct hk_lazy_twin_ref *fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
+   CHECK(vs_ref != NULL && fs_ref != NULL && vs_ref != fs_ref);
+
+   const uint32_t min_lod_mask =
+      fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask;
+   CHECK(min_lod_mask != 0);
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_FS2CS,
+      .cs = &f->cs,
+      .record = record,
+      .needs_border = fs_api->border_source != NULL,
+      .needs_minmax = fs_api->minmax_source != NULL,
+      .needs_lod_bias = fs_api->lod_bias_source != NULL,
+      .needs_long_texel = fs_api->long_texel_source != NULL,
+      .min_lod_unemulated_mask = min_lod_mask,
+      .root_gpu = root_alloc.gpu,
+      .root_cpu = root_alloc.cpu,
+      .root_size = sizeof(root_copy),
+      .fs2cs = {
+         .vs_ref = vs_ref,
+         .fs_ref = fs_ref,
+         .key = key,
+         .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
+         .local_size = {wg_sz, wg_sz, 1u},
+      },
+   };
+   hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+   CHECK(f->cs.lazy_twin_sites == 1);
+   CHECK(f->cmd.lazy_twin_needs_border && f->cmd.lazy_twin_needs_long_texel);
+   CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_mask) == min_lod_mask);
+
+   uint8_t before[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memcpy(before, record, sizeof(before));
+   const uint64_t va_before = decode_agx3_cdm_program_va(before);
+   CHECK(va_before != 0);
+
+   /* 1. Fast path: submitting before any emulation flag activates is a no-op. */
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+   CHECK(f->cmd.lazy_twin_bos.size == 0);
+   CHECK(memcmp(before, record, sizeof(before)) == 0);
+
+   /* 2. Flip long_texel_buffer AFTER vkEndCommandBuffer(): patches FS2CS CDM
+    * dispatch to the long-texel promoted twin cleanly. */
+   p_atomic_set(&f->pdev.long_texel_buffer, 1);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel) == 1);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+   CHECK(f->cmd.lazy_twin_bos.size > 0);
+   uint8_t after_long[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memcpy(after_long, record, sizeof(after_long));
+   const uint64_t va_long = decode_agx3_cdm_program_va(after_long);
+   CHECK(va_long != 0 && va_long != va_before);
+
+   /* Idempotent repeat submit. */
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+   CHECK(memcmp(after_long, record, sizeof(after_long)) == 0);
+
+   /* 3. Flip border_emulation + min_lod_emulation_mask later: upgrades the
+    * already-patched FS2CS site (exercising nir_tex_src_lod_bias_min_agx
+    * lowering in hk_nir_fs2cs.c end-to-end!). */
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_mask);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
+   CHECK((p_atomic_read(&f->cmd.lazy_twin_patched_min_lod_mask) &
+          min_lod_mask) == min_lod_mask);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+   const uint64_t va_full = decode_agx3_cdm_program_va(record);
+   CHECK(va_full != 0 && va_full != va_long && va_full != va_before);
+
+   /* 4. Stream move/retarget helper updates HK_LAZY_TWIN_SITE_FS2CS too. */
+   uint8_t moved_buf[256] = {0};
+   struct hk_cs dst_cs = {0};
+   const size_t rec_off = (uint8_t *)record - (uint8_t *)f->cs.start;
+   memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, sizeof(before));
+   hk_cmd_buffer_move_lazy_twin_sites(&f->cmd, &f->cs, &dst_cs,
+                                      f->cs.start, f->cs.current,
+                                      moved_buf, rec_off);
+   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(sites[0].cs == &dst_cs && sites[0].record == moved_buf);
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   hk_fs2cs_cache_finish(&f->dev);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -2318,6 +2627,7 @@ main(void)
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17P);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
+   test_fs2cs_late_desc_lazy_twin_patch();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

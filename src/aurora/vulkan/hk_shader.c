@@ -18541,13 +18541,16 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    const uint32_t owned_mask =
       obj->sample_source ? obj->sample_source->owned_mask : 0;
 
-   if (!obj->tier0_origin && obj->lazy_twin_ref) {
-      struct hk_lazy_twin_ref *ref = obj->lazy_twin_ref;
-      simple_mtx_lock(&ref->lock);
-      ref->shader = NULL;
-      simple_mtx_unlock(&ref->lock);
-      hk_lazy_twin_ref_unref(ref);
-      obj->lazy_twin_ref = NULL;
+   if (!obj->tier0_origin) {
+      struct hk_lazy_twin_ref *ref =
+         __atomic_load_n(&obj->lazy_twin_ref, __ATOMIC_ACQUIRE);
+      if (ref) {
+         simple_mtx_lock(&ref->lock);
+         ref->shader = NULL;
+         simple_mtx_unlock(&ref->lock);
+         hk_lazy_twin_ref_unref(ref);
+         __atomic_store_n(&obj->lazy_twin_ref, NULL, __ATOMIC_RELEASE);
+      }
    }
 
    hk_foreach_variant(obj, shader) {
