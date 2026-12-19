@@ -1522,12 +1522,12 @@ bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
                                        agx_index sampler);
 /* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
  * (agx3_uniform_float_encode). */
-bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3c_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
-bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+bool agx3c_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
 
@@ -1540,11 +1540,11 @@ bool agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
 
 /* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
  * (agx3_isel_encode). */
-bool agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3c_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether an M5 main-program 32-bit FCMPSEL is a native uniform-operand form
  * (agx3_alu_fcmp_select32_gpu1). */
-bool agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3c_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 struct agx3b_uniform_shift;
 bool agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
