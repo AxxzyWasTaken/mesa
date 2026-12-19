@@ -14006,6 +14006,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
       }
    }
    bool lowered_buf_io = false;

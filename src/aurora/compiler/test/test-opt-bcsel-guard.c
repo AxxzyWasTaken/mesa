@@ -358,6 +358,110 @@ test_conflicting_facts(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_identical_arms_bcsel_guard(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_identical_arms");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *x = nir_load_subgroup_invocation(&b);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+   nir_def *sel = nir_bcsel(&b, cond, u, u);
+   nir_intrinsic_instr *store = nir_store_agx(
+      &b, sel, base, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 1);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "identical arms");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   CHECK(store->src[0].ssa == u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_trivial_bcsel_clears_non_uniform(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "trivial_bcsel_non_uniform");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *h_off = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *coord = nir_load_pixel_coord(&b);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, coord, 0), 0);
+
+   /* Identical-arm bcsel makes the handle artificially divergent. */
+   nir_def *sel_off = nir_bcsel(&b, cond, h_off, h_off);
+   nir_def *tex_h = nir_load_constant_agx(&b, 1, 32, base, sel_off);
+   nir_def *samp_h = nir_load_constant_agx(&b, 1, 32, base,
+                                           nir_iadd_imm(&b, sel_off, 4));
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_non_uniform = true;
+   tex->sampler_non_uniform = true;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_u2f32(&b, coord));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_agx(&b, &tex->def, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+
+   CHECK(agx_nir_opt_trivial_bcsel_and_non_uniform(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "cleared non_uniform");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   CHECK(!tex->texture_non_uniform);
+   CHECK(!tex->sampler_non_uniform);
+   CHECK(!tex_h->divergent);
+   CHECK(!samp_h->divergent);
+   ralloc_free(b.shader);
+}
+
+static void
+test_divergent_handle_keeps_non_uniform(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "divergent_keeps_non_uniform");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *h0 = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *h1 = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *coord = nir_load_pixel_coord(&b);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, coord, 0), 0);
+
+   nir_def *sel_h = nir_bcsel(&b, cond, h0, h1);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_non_uniform = true;
+   tex->sampler_non_uniform = true;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_u2f32(&b, coord));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, sel_h);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_agx(&b, &tex->def, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+
+   /* sampler_non_uniform has no divergent sampler handle so it clears,
+    * while genuinely divergent texture_non_uniform must remain set. */
+   CHECK(agx_nir_opt_trivial_bcsel_and_non_uniform(b.shader));
+   nir_validate_shader(b.shader, "keeps texture_non_uniform");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 1);
+   CHECK(tex->texture_non_uniform);
+   CHECK(!tex->sampler_non_uniform);
+   /* Re-running is a no-op once sampler_non_uniform has cleared. */
+   CHECK(!agx_nir_opt_trivial_bcsel_and_non_uniform(b.shader));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -378,6 +482,9 @@ main(void)
    test_swizzled_arm(false, true);
    test_swizzled_store();
    test_conflicting_facts();
+   test_identical_arms_bcsel_guard();
+   test_trivial_bcsel_clears_non_uniform();
+   test_divergent_handle_keeps_non_uniform();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
       return EXIT_FAILURE;

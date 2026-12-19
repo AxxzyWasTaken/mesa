@@ -204,6 +204,23 @@ agx_has_scalar_guard(const nir_alu_instr *alu)
           alu->src[0].src.ssa->num_components == 1;
 }
 
+static bool
+agx_bcsel_arms_equal(const nir_alu_instr *alu)
+{
+   if (alu->op != nir_op_bcsel)
+      return false;
+
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa,
+                                          alu->src[1].swizzle[c]);
+      nir_scalar s2 = nir_scalar_resolved(alu->src[2].src.ssa,
+                                          alu->src[2].swizzle[c]);
+      if (!nir_scalar_equal(s1, s2))
+         return false;
+   }
+   return true;
+}
+
 static inline bool
 agx_def_is_zero_pressure(const nir_def *d)
 {
@@ -262,7 +279,7 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             first = MIN2(first, alu->def.index);
             last = alu->def.index;
-            candidate |= agx_has_scalar_guard(alu);
+            candidate |= agx_has_scalar_guard(alu) || agx_bcsel_arms_equal(alu);
          }
 
          if (!candidate)
@@ -340,6 +357,14 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             const struct agx_bcsel_guard_set *g =
                &guards[alu->def.index - first];
 
+            if (agx_bcsel_arms_equal(alu)) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[1]);
+               nir_instr_remove(instr);
+               impl_progress = true;
+               continue;
+            }
+
             if (agx_has_scalar_guard(alu)) {
                bool val;
                if (agx_bcsel_guard_lookup(g, alu->src[0].src.ssa, &val)) {
@@ -391,6 +416,149 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
       }
 
       free(guards);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+static bool
+agx_tex_srcs_convergent(const nir_tex_instr *tex, unsigned group)
+{
+   for (unsigned i = 0; i < tex->num_srcs; ++i) {
+      bool match = false;
+      switch (tex->src[i].src_type) {
+      case nir_tex_src_texture_deref:
+      case nir_tex_src_texture_handle:
+      case nir_tex_src_texture_offset:
+      case nir_tex_src_texture_heap_offset:
+      case nir_tex_src_texture_deref_intrinsic:
+         match = (group == 0);
+         break;
+      case nir_tex_src_sampler_deref:
+      case nir_tex_src_sampler_handle:
+      case nir_tex_src_sampler_offset:
+      case nir_tex_src_sampler_heap_offset:
+      case nir_tex_src_sampler_deref_intrinsic:
+         match = (group == 1);
+         break;
+      case nir_tex_src_texture_2_deref:
+      case nir_tex_src_texture_2_handle:
+      case nir_tex_src_texture_2_heap_offset:
+         match = (group == 2);
+         break;
+      case nir_tex_src_sampler_2_deref:
+      case nir_tex_src_sampler_2_handle:
+      case nir_tex_src_sampler_2_heap_offset:
+         match = (group == 3);
+         break;
+      default:
+         break;
+      }
+      if (match && tex->src[i].src.ssa->divergent)
+         return false;
+   }
+   return true;
+}
+
+/*
+ * Fold trivial bcsel instructions — identical arms bcsel(c, x, x) -> x and
+ * constant scalar conditions bcsel(const, a, b) — and clear stale
+ * texture_non_uniform / sampler_non_uniform flags when every resource handle
+ * source is proved convergent by divergence analysis.
+ *
+ * Tail-merging (agx_nir_opt_tail_merge_if) and late nir_opt_peephole_select
+ * can leave bcsel(div_cond, uniform_handle, uniform_handle) feeding texture
+ * descriptor loads; folding those selects before preamble formation and after
+ * late peephole select restores convergence, lets uniform descriptor loads
+ * hoist into the preamble, and drops unnecessary non-uniform texture flags.
+ */
+bool
+agx_nir_opt_trivial_bcsel_and_non_uniform(nir_shader *nir)
+{
+   bool progress = false;
+   const nir_divergence_options div_opts =
+      nir->options ? nir->options->divergence_analysis_options : 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool bcsel_progress = false;
+      bool any_non_uniform_tex = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->texture_non_uniform || tex->sampler_non_uniform ||
+                   tex->texture_2_non_uniform || tex->sampler_2_non_uniform)
+                  any_non_uniform_tex = true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_bcsel)
+               continue;
+
+            if (agx_bcsel_arms_equal(alu)) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[1]);
+               nir_instr_remove(instr);
+               bcsel_progress = true;
+               continue;
+            }
+
+            if (agx_has_scalar_guard(alu) &&
+                nir_src_is_const(alu->src[0].src)) {
+               bool cond_val =
+                  nir_src_comp_as_bool(alu->src[0].src, alu->src[0].swizzle[0]);
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
+                                                 alu->src[cond_val ? 1 : 2]);
+               nir_instr_remove(instr);
+               bcsel_progress = true;
+               continue;
+            }
+         }
+      }
+
+      bool non_uniform_progress = false;
+      if (any_non_uniform_tex) {
+         if (bcsel_progress ||
+             !(impl->valid_metadata & nir_metadata_divergence)) {
+            nir_divergence_analysis_impl(impl, div_opts);
+         }
+
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->texture_non_uniform &&
+                   agx_tex_srcs_convergent(tex, 0)) {
+                  tex->texture_non_uniform = false;
+                  non_uniform_progress = true;
+               }
+               if (tex->sampler_non_uniform &&
+                   agx_tex_srcs_convergent(tex, 1)) {
+                  tex->sampler_non_uniform = false;
+                  non_uniform_progress = true;
+               }
+               if (tex->texture_2_non_uniform &&
+                   agx_tex_srcs_convergent(tex, 2)) {
+                  tex->texture_2_non_uniform = false;
+                  non_uniform_progress = true;
+               }
+               if (tex->sampler_2_non_uniform &&
+                   agx_tex_srcs_convergent(tex, 3)) {
+                  tex->sampler_2_non_uniform = false;
+                  non_uniform_progress = true;
+               }
+            }
+         }
+      }
+
+      bool impl_progress = bcsel_progress || non_uniform_progress;
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 
