@@ -337,8 +337,18 @@ agx_along_edge(agx_block *pred, agx_block *succ)
 
    if (to == pred)
       return agx_after_block_logical(pred);
-   else
-      return agx_before_block(succ);
+
+   /* Preserve block-entry PRELOAD/ELSE_* headers so edge spills and reloads
+    * execute under succ's active execution mask and keep valid block form. */
+   agx_instr *last_hdr = NULL;
+   agx_foreach_instr_in_block(succ, I) {
+      if (I->op == AGX_OPCODE_PRELOAD || I->op == AGX_OPCODE_ELSE_ICMP ||
+          I->op == AGX_OPCODE_ELSE_FCMP)
+         last_hdr = I;
+      else
+         break;
+   }
+   return last_hdr ? agx_after_instr(last_hdr) : agx_before_block(succ);
 }
 
 static inline agx_index
@@ -2761,6 +2771,18 @@ min_algorithm(struct spill_ctx *ctx)
             I->dest[0] = agx_index_as_mem(I->dest[0], ctx->spill_base);
          }
 
+         ctx->ip += instr_cycles(I);
+         continue;
+      }
+
+      /* Block-entry ELSE_* headers switch the hardware execution mask to the
+       * else branch and must remain before any body instructions. Never emit
+       * spills or reloads ahead of them (e.g. when a remat-only pass enters
+       * the block with nW > k). */
+      if (I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP) {
+         assert(I->nr_dests == 0 && I->src[0].type != AGX_INDEX_NORMAL &&
+                I->src[1].type != AGX_INDEX_NORMAL &&
+                "else headers have no SSA operands");
          ctx->ip += instr_cycles(I);
          continue;
       }
