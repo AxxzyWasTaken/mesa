@@ -830,6 +830,7 @@ typedef struct {
    agx_block *break_block;
    agx_block *after_block;
    agx_block **indexed_nir_blocks;
+   unsigned num_indexed_nir_blocks;
 
    /* During instruction selection, map from vector agx_index to its scalar
     * components, populated by a split. */
@@ -2085,6 +2086,12 @@ bool agx_should_place_preamble_bases_low(const nir_shader *nir,
                                          bool form_preamble,
                                          unsigned push_count);
 agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
+
+/* Copy of a context after instruction selection, for compile trials that
+ * restart from it (agx_compile.c). Exposed for tests. */
+agx_context *agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
+                                   struct agx_shader_key *key,
+                                   struct agx_shader_info *out);
 bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);

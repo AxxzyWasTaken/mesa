@@ -107,6 +107,7 @@ struct TailFixture {
       nir_index_blocks(nb.impl);
       ctx->indexed_nir_blocks =
          rzalloc_array(ctx, agx_block *, nb.impl->num_blocks);
+      ctx->num_indexed_nir_blocks = nb.impl->num_blocks;
       ctx->indexed_nir_blocks[nir_impl_last_block(nb.impl)->index] = tail;
       ctx->stage = MESA_SHADER_FRAGMENT;
       key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
