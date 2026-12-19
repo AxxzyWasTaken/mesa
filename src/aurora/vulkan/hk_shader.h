@@ -187,6 +187,10 @@ struct hk_shader_info {
          uint64_t per_vertex_inputs;
          /* Fragment shader declares or reads any subpass input attachment. */
          bool has_input_attachments;
+         /* AGX3: this main folded the coefficient select of a first-provoking
+          * triangle fan to C while the pipeline does not rule those draws out,
+          * so it has a hk_shader::first_fan_variant. */
+         bool needs_first_fan_variant;
       } fs;
 
       struct {
@@ -419,6 +423,12 @@ struct hk_shader {
    struct hk_shader_info info;
    /* Optional single-sample depth-only main with the test selector folded. */
    struct hk_shader *static_tests_variant;
+   /* AGX3 fragment main that folded the first-provoking-fan coefficient
+    * select (info.fs.needs_first_fan_variant): the same shader with that
+    * select kept, which draws rasterizing a triangle fan with the first
+    * vertex provoking bind instead (hk_bound_fs()). Owned, serialized with
+    * this shader. */
+   struct hk_shader *first_fan_variant;
    /* Root table prefix a compute shader (or native HAL200 graphics shader)
     * reads (whole table for other stages, zero when unmeasured); serialized
     * after hk_shader_info. */
