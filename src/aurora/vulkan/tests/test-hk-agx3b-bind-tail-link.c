@@ -45,8 +45,10 @@ struct bind_tail_fixture {
    struct hk_api_shader *dummy_vs;
    struct hk_shader dummy_fs;
    struct hk_cmd_bo stream_bo;
+   struct hk_cmd_bo streams_bo;
    struct hk_cmd_bo main_bo;
    uint8_t *stream_mem;
+   uint8_t *streams_mem;
    uint8_t *main_mem;
 };
 
@@ -56,10 +58,11 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
 {
    memset(f, 0, sizeof(*f));
    f->stream_mem = calloc(1, stream_size);
+   f->streams_mem = calloc(1, 256 * 1024);
    f->main_mem = calloc(1, 256 * 1024);
    f->dummy_vs = calloc(1, sizeof(struct hk_api_shader) +
                               sizeof(struct hk_shader));
-   CHECK(f->stream_mem && f->main_mem && f->dummy_vs);
+   CHECK(f->stream_mem && f->streams_mem && f->main_mem && f->dummy_vs);
 
    f->pdev.dev.chip = AGX_CHIP_G17P;
    f->dev.vk.physical = &f->pdev.vk;
@@ -81,11 +84,12 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
 
    list_inithead(&f->cmd.vdm_allocations);
    list_inithead(&f->cmd.uploader.main.bos);
+   list_inithead(&f->cmd.uploader.streams.bos);
    list_inithead(&f->cmd.uploader.usc.bos);
    list_inithead(&f->cmd.uploader.root.bos);
    list_inithead(&f->cmd.control_streams);
 
-   /* Place both BOs inside the G17P compact VDM window so
+   /* Place BOs inside the G17P compact VDM window so
     * agx_g17p_vdm_payload_compact() resolves addresses directly. */
    f->stream_bo.map = f->stream_mem;
    f->stream_bo.addr = AGX_G17P_VDM_USER_BASE + 0x100000ULL;
@@ -93,6 +97,19 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
    f->stream_bo.stream_only = true;
    f->stream_bo.stream_linked = false;
    list_addtail(&f->stream_bo.link, &f->cmd.uploader.main.bos);
+
+   f->streams_bo.map = f->streams_mem;
+   f->streams_bo.addr = AGX_G17P_VDM_USER_BASE + 0x300000ULL;
+   f->streams_bo.size = 256 * 1024;
+   f->streams_bo.stream_only = true;
+   f->streams_bo.stream_linked = false;
+   list_addtail(&f->streams_bo.link, &f->cmd.uploader.streams.bos);
+
+   f->cmd.uploader.streams.current_bo = &f->streams_bo;
+   f->cmd.uploader.streams.map = f->streams_mem;
+   f->cmd.uploader.streams.base = f->streams_bo.addr;
+   f->cmd.uploader.streams.offset = 0;
+   f->cmd.uploader.streams.capacity = f->streams_bo.size;
 
    f->main_bo.map = f->main_mem;
    f->main_bo.addr = AGX_G17P_VDM_USER_BASE + 0x200000ULL;
@@ -171,6 +188,7 @@ fixture_fini(struct bind_tail_fixture *f)
    util_dynarray_fini(&f->cs.depth_bias);
    free(f->dummy_vs);
    free(f->stream_mem);
+   free(f->streams_mem);
    free(f->main_mem);
 }
 
@@ -230,7 +248,8 @@ test_indirect_record_rollover_reemits_bind_tail(void)
    CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
    CHECK(f.cs.chunk.cpu != old_chunk);
    CHECK(f.cs.stream_linked);
-   CHECK(f.stream_bo.stream_linked);
+   CHECK(f.cs.chunk_only_linked);
+   CHECK(!f.stream_bo.stream_linked);
    CHECK(f.cs.g17p_bind_tail.valid);
 
    /* New chunk must begin with the 68-byte HAL200 bind tail, followed by the
@@ -282,7 +301,8 @@ check_indirect_multi_rollover(size_t stream_size, size_t stream_used,
    CHECK(f.cs.stats.cmds == count);
    CHECK(f.cs.chunk.cpu != f.stream_mem);
    CHECK(f.cs.stream_linked);
-   CHECK(f.stream_bo.stream_linked);
+   CHECK(f.cs.chunk_only_linked);
+   CHECK(!f.stream_bo.stream_linked);
    CHECK(f.cs.g17p_bind_tail.valid);
 
    uint64_t target;
