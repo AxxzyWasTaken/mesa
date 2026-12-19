@@ -2525,3 +2525,680 @@ agx_nir_opt_tail_merge_loop_pair(nir_shader *shader)
 
    return true;
 }
+
+#define AGX_HOIST_IF_COMMON_MAX_PAIRS 64
+
+struct hoist_if_pair {
+   nir_instr *t;
+   nir_instr *e;
+};
+
+static bool
+hoist_if_instr_eligible(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_intrinsic:
+      return nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_preamble;
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      switch (alu->op) {
+      case nir_op_idiv:
+      case nir_op_udiv:
+      case nir_op_imod:
+      case nir_op_umod:
+      case nir_op_irem:
+         return false;
+      default:
+         return true;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+hoist_if_is_sfu(nir_op op)
+{
+   switch (op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static int
+hoist_if_find_then_pair(const struct hoist_if_pair *pairs, unsigned n_pairs,
+                        const nir_def *def)
+{
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (nir_instr_def(pairs[i].t) == def)
+         return (int)i;
+   }
+   return -1;
+}
+
+static int
+hoist_if_find_else_pair(const struct hoist_if_pair *pairs, unsigned n_pairs,
+                        const nir_instr *instr)
+{
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (pairs[i].e == instr)
+         return (int)i;
+   }
+   return -1;
+}
+
+static bool
+hoist_if_defs_match(nir_def *d1, nir_def *d2, nir_block *pre_blk,
+                    const struct hoist_if_pair *pairs, unsigned n_pairs)
+{
+   if (d1 == d2 && nir_block_dominates(nir_def_block(d1), pre_blk))
+      return true;
+   int idx = hoist_if_find_then_pair(pairs, n_pairs, d1);
+   return idx >= 0 && nir_instr_def(pairs[idx].e) == d2;
+}
+
+static bool
+hoist_if_alu_srcs_match(const nir_alu_instr *a1, unsigned s1,
+                        const nir_alu_instr *a2, unsigned s2,
+                        nir_block *pre_blk, const struct hoist_if_pair *pairs,
+                        unsigned n_pairs)
+{
+   unsigned comps = nir_ssa_alu_instr_src_components(a1, s1);
+   if (comps != nir_ssa_alu_instr_src_components(a2, s2))
+      return false;
+   for (unsigned c = 0; c < comps; ++c) {
+      if (a1->src[s1].swizzle[c] != a2->src[s2].swizzle[c])
+         return false;
+   }
+   return hoist_if_defs_match(a1->src[s1].src.ssa, a2->src[s2].src.ssa, pre_blk,
+                              pairs, n_pairs);
+}
+
+static bool
+hoist_if_instrs_match(const nir_instr *ti, const nir_instr *ei,
+                      nir_block *pre_blk, const struct hoist_if_pair *pairs,
+                      unsigned n_pairs)
+{
+   if (ti->type != ei->type)
+      return false;
+
+   switch (ti->type) {
+   case nir_instr_type_load_const: {
+      const nir_load_const_instr *c1 = nir_instr_as_load_const(ti);
+      const nir_load_const_instr *c2 = nir_instr_as_load_const(ei);
+      return c1->def.num_components == c2->def.num_components &&
+             c1->def.bit_size == c2->def.bit_size &&
+             memcmp(c1->value, c2->value,
+                    c1->def.num_components * sizeof(nir_const_value)) == 0;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *i1 = nir_instr_as_intrinsic(ti);
+      const nir_intrinsic_instr *i2 = nir_instr_as_intrinsic(ei);
+      return i1->intrinsic == nir_intrinsic_load_preamble &&
+             i2->intrinsic == nir_intrinsic_load_preamble &&
+             i1->def.num_components == i2->def.num_components &&
+             i1->def.bit_size == i2->def.bit_size &&
+             nir_intrinsic_base(i1) == nir_intrinsic_base(i2);
+   }
+   case nir_instr_type_alu: {
+      const nir_alu_instr *a1 = nir_instr_as_alu(ti);
+      const nir_alu_instr *a2 = nir_instr_as_alu(ei);
+      if (a1->op != a2->op ||
+          a1->def.num_components != a2->def.num_components ||
+          a1->def.bit_size != a2->def.bit_size ||
+          a1->fp_math_ctrl != a2->fp_math_ctrl ||
+          a1->no_signed_wrap != a2->no_signed_wrap ||
+          a1->no_unsigned_wrap != a2->no_unsigned_wrap)
+         return false;
+
+      unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+      bool direct = true;
+      for (unsigned s = 0; s < num_inputs; ++s) {
+         if (!hoist_if_alu_srcs_match(a1, s, a2, s, pre_blk, pairs, n_pairs)) {
+            direct = false;
+            break;
+         }
+      }
+      if (direct)
+         return true;
+
+      if (nir_op_infos[a1->op].algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) {
+         if (hoist_if_alu_srcs_match(a1, 0, a2, 1, pre_blk, pairs, n_pairs) &&
+             hoist_if_alu_srcs_match(a1, 1, a2, 0, pre_blk, pairs, n_pairs)) {
+            bool rest = true;
+            for (unsigned s = 2; s < num_inputs; ++s) {
+               if (!hoist_if_alu_srcs_match(a1, s, a2, s, pre_blk, pairs,
+                                            n_pairs)) {
+                  rest = false;
+                  break;
+               }
+            }
+            if (rest)
+               return true;
+         }
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+hoist_if_then_srcs_ready(const nir_instr *ti, nir_block *pre_blk,
+                         const struct hoist_if_pair *pairs, unsigned n_pairs)
+{
+   if (ti->type != nir_instr_type_alu)
+      return true;
+   const nir_alu_instr *a1 = nir_instr_as_alu(ti);
+   unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+   for (unsigned s = 0; s < num_inputs; ++s) {
+      nir_def *sd = a1->src[s].src.ssa;
+      if (!nir_block_dominates(nir_def_block(sd), pre_blk) &&
+          hoist_if_find_then_pair(pairs, n_pairs, sd) < 0)
+         return false;
+   }
+   return true;
+}
+
+static bool
+try_hoist_if_common_alu(nir_if *nif)
+{
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   nir_block *else_blk = nir_if_first_else_block(nif);
+   nir_block *pre_blk = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   if (!then_blk || !else_blk || !pre_blk ||
+       nir_block_is_unreachable(then_blk) ||
+       nir_block_is_unreachable(else_blk) ||
+       exec_list_is_empty(&then_blk->instr_list) ||
+       exec_list_is_empty(&else_blk->instr_list))
+      return false;
+
+   struct hoist_if_pair pairs[AGX_HOIST_IF_COMMON_MAX_PAIRS];
+   unsigned n_pairs = 0;
+
+   nir_foreach_instr(ti, then_blk) {
+      if (n_pairs >= AGX_HOIST_IF_COMMON_MAX_PAIRS)
+         break;
+      if (!hoist_if_instr_eligible(ti) ||
+          !hoist_if_then_srcs_ready(ti, pre_blk, pairs, n_pairs))
+         continue;
+
+      nir_foreach_instr(ei, else_blk) {
+         if (!hoist_if_instr_eligible(ei) ||
+             hoist_if_find_else_pair(pairs, n_pairs, ei) >= 0)
+            continue;
+         if (hoist_if_instrs_match(ti, ei, pre_blk, pairs, n_pairs)) {
+            pairs[n_pairs++] = (struct hoist_if_pair){.t = ti, .e = ei};
+            break;
+         }
+      }
+   }
+
+   unsigned alu_pairs = 0;
+   unsigned sfu_pairs = 0;
+   unsigned exported_halves = 0;
+
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (pairs[i].t->type != nir_instr_type_alu)
+         continue;
+      alu_pairs++;
+      if (hoist_if_is_sfu(nir_instr_as_alu(pairs[i].t)->op))
+         sfu_pairs++;
+
+      bool exported = false;
+      nir_def *td = nir_instr_def(pairs[i].t);
+      nir_foreach_use_including_if(use, td) {
+         if (nir_src_is_if(use) ||
+             hoist_if_find_then_pair(pairs, n_pairs,
+                                     nir_instr_def(nir_src_use_instr(use))) < 0) {
+            exported = true;
+            break;
+         }
+      }
+      if (!exported) {
+         nir_def *ed = nir_instr_def(pairs[i].e);
+         nir_foreach_use_including_if(use, ed) {
+            if (nir_src_is_if(use) ||
+                hoist_if_find_else_pair(pairs, n_pairs,
+                                        nir_src_use_instr(use)) < 0) {
+               exported = true;
+               break;
+            }
+         }
+      }
+      if (exported) {
+         unsigned halves =
+            td->num_components * DIV_ROUND_UP(td->bit_size, 16);
+         exported_halves += halves ? util_next_power_of_two(halves) : 0;
+      }
+   }
+
+   if ((alu_pairs < 4 && (sfu_pairs == 0 || alu_pairs < 2)) ||
+       exported_halves > 8)
+      return false;
+
+   /* Count pre-branch GPR inputs that die completely once the matched pairs
+    * hoist before the branch so we never inflate live-through pressure across
+    * tight if/else diamonds for small subexpressions. */
+   nir_def *seen_inputs[AGX_HOIST_IF_COMMON_MAX_PAIRS * 2];
+   unsigned n_seen_inputs = 0;
+   unsigned freed_input_halves = 0;
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      if (pairs[i].t->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *a1 = nir_instr_as_alu(pairs[i].t);
+      unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+      for (unsigned s = 0; s < num_inputs; ++s) {
+         nir_def *sd = a1->src[s].src.ssa;
+         if (!nir_block_dominates(nir_def_block(sd), pre_blk))
+            continue;
+         nir_instr *si = nir_def_instr(sd);
+         if (si->type == nir_instr_type_load_const ||
+             si->type == nir_instr_type_undef ||
+             (si->type == nir_instr_type_intrinsic &&
+              nir_instr_as_intrinsic(si)->intrinsic ==
+                 nir_intrinsic_load_preamble))
+            continue;
+         bool dup = false;
+         for (unsigned k = 0; k < n_seen_inputs; ++k) {
+            if (seen_inputs[k] == sd) {
+               dup = true;
+               break;
+            }
+         }
+         if (dup || n_seen_inputs >= ARRAY_SIZE(seen_inputs))
+            continue;
+         seen_inputs[n_seen_inputs++] = sd;
+
+         bool all_in_pairs = true;
+         nir_foreach_use_including_if(use, sd) {
+            if (nir_src_is_if(use)) {
+               all_in_pairs = false;
+               break;
+            }
+            nir_instr *ui = nir_src_use_instr(use);
+            if (hoist_if_find_then_pair(pairs, n_pairs, nir_instr_def(ui)) < 0 &&
+                hoist_if_find_else_pair(pairs, n_pairs, ui) < 0) {
+               all_in_pairs = false;
+               break;
+            }
+         }
+         if (all_in_pairs) {
+            unsigned halves =
+               sd->num_components * DIV_ROUND_UP(sd->bit_size, 16);
+            freed_input_halves += halves ? util_next_power_of_two(halves) : 0;
+         }
+      }
+   }
+
+   unsigned max_net_growth = (alu_pairs >= 20) ? 2 : 0;
+   if (exported_halves > freed_input_halves + max_net_growth)
+      return false;
+
+   nir_cursor cur = nir_after_block_before_jump(pre_blk);
+   for (unsigned i = 0; i < n_pairs; ++i) {
+      nir_instr *ti = pairs[i].t;
+      nir_instr *ei = pairs[i].e;
+      nir_instr_remove(ti);
+      nir_instr_insert(cur, ti);
+      cur = nir_after_instr(ti);
+      nir_def_rewrite_uses(nir_instr_def(ei), nir_instr_def(ti));
+      nir_instr_remove(ei);
+   }
+
+   return true;
+}
+
+static bool
+hoist_if_common_in_cf_list(struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= try_hoist_if_common_alu(nif);
+         progress |= hoist_if_common_in_cf_list(&nif->then_list);
+         progress |= hoist_if_common_in_cf_list(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= hoist_if_common_in_cf_list(&loop->body);
+         progress |= hoist_if_common_in_cf_list(&loop->continue_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+/*
+ * Hoist identical pure ALU subexpressions (along with their local constants
+ * and preamble loads) out of both entry blocks of an if/else branch into the
+ * predecessor block. Because both arms unconditionally evaluate the expression
+ * before any branch-local control flow, hoisting never speculates and removes
+ * duplicate execution whenever a subgroup diverges across the branch, while
+ * capping the number of live halves exported into the arms (<= 8 halves).
+ */
+bool
+agx_nir_opt_hoist_if_common_alu(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      if (hoist_if_common_in_cf_list(&impl->body)) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return progress;
+}
+
+#define AGX_SINK_PHI_BCSEL_MAX_PHIS 64
+
+struct phi_bcsel_match {
+   nir_phi_instr *phi;
+   nir_def *c_then; /* NULL => constant bool (inv_then) */
+   bool inv_then;
+   nir_def *c_else; /* NULL => constant bool (inv_else) */
+   bool inv_else;
+   nir_def *a;
+   nir_def *b;
+   bool both_arms_single_use_bcsel;
+   unsigned group;
+};
+
+static nir_def *
+phi_src_for_pred(nir_phi_instr *phi, nir_block *pred)
+{
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred)
+         return src->src.ssa;
+   }
+   return NULL;
+}
+
+static bool
+match_arm_scalar_bcsel(nir_def *val, nir_block *arm_blk, nir_block *pre_blk,
+                       nir_def **cond_out, nir_def **a_out, nir_def **b_out,
+                       bool *single_use_out)
+{
+   if (val->num_components != 1 || nir_def_block(val) != arm_blk)
+      return false;
+   nir_instr *instr = nir_def_instr(val);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_bcsel)
+      return false;
+
+   nir_def *c = alu->src[0].src.ssa;
+   nir_def *a = alu->src[1].src.ssa;
+   nir_def *b = alu->src[2].src.ssa;
+   if (c->bit_size != 1 || c->num_components != 1 || alu->src[0].swizzle[0] != 0 ||
+       a->num_components != 1 || alu->src[1].swizzle[0] != 0 ||
+       b->num_components != 1 || alu->src[2].swizzle[0] != 0)
+      return false;
+   if (!nir_block_dominates(nir_def_block(a), pre_blk) ||
+       !nir_block_dominates(nir_def_block(b), pre_blk))
+      return false;
+
+   *cond_out = c;
+   *a_out = a;
+   *b_out = b;
+   *single_use_out = list_is_singular(&val->uses);
+   return true;
+}
+
+static bool
+try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif)
+{
+   nir_block *pre_blk = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   nir_block *then_pred = nir_if_last_then_block(nif);
+   nir_block *else_pred = nir_if_last_else_block(nif);
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+
+   if (!pre_blk || !then_pred || !else_pred || !merge ||
+       nir_block_is_unreachable(then_pred) ||
+       nir_block_is_unreachable(else_pred) ||
+       nir_block_is_unreachable(merge) ||
+       nir_block_ends_in_jump(then_pred) ||
+       nir_block_ends_in_jump(else_pred))
+      return false;
+
+   struct phi_bcsel_match matches[AGX_SINK_PHI_BCSEL_MAX_PHIS];
+   unsigned n_matches = 0;
+
+   struct {
+      nir_def *c_then;
+      bool inv_then;
+      nir_def *c_else;
+      bool inv_else;
+      unsigned count;
+      bool any_both_single;
+   } groups[AGX_SINK_PHI_BCSEL_MAX_PHIS];
+   unsigned n_groups = 0;
+
+   nir_foreach_phi(phi, merge) {
+      if (n_matches >= AGX_SINK_PHI_BCSEL_MAX_PHIS)
+         break;
+      if (phi->def.num_components != 1 || phi->def.bit_size == 1)
+         continue;
+
+      nir_def *vt = phi_src_for_pred(phi, then_pred);
+      nir_def *ve = phi_src_for_pred(phi, else_pred);
+      if (!vt || !ve || vt == ve)
+         continue;
+
+      nir_def *ct = NULL, *at = NULL, *bt = NULL;
+      nir_def *ce = NULL, *ae = NULL, *be = NULL;
+      bool su_t = false, su_e = false;
+      bool mt = match_arm_scalar_bcsel(vt, then_pred, pre_blk, &ct, &at, &bt,
+                                       &su_t);
+      bool me = match_arm_scalar_bcsel(ve, else_pred, pre_blk, &ce, &ae, &be,
+                                       &su_e);
+
+      struct phi_bcsel_match m = {.phi = phi};
+      bool ok = false;
+
+      if (mt && me) {
+         if (at == ae && bt == be) {
+            m.c_then = ct;
+            m.inv_then = false;
+            m.c_else = ce;
+            m.inv_else = false;
+            m.a = at;
+            m.b = bt;
+            m.both_arms_single_use_bcsel = su_t && su_e;
+            ok = true;
+         } else if (at == be && bt == ae) {
+            m.c_then = ct;
+            m.inv_then = false;
+            m.c_else = ce;
+            m.inv_else = true;
+            m.a = at;
+            m.b = bt;
+            m.both_arms_single_use_bcsel = su_t && su_e;
+            ok = true;
+         }
+      } else if (mt && su_t && (ve == bt || ve == at)) {
+         m.c_then = ct;
+         m.inv_then = false;
+         m.c_else = NULL;
+         m.inv_else = (ve == at);
+         m.a = at;
+         m.b = bt;
+         ok = true;
+      } else if (me && su_e && (vt == be || vt == ae)) {
+         m.c_then = NULL;
+         m.inv_then = (vt == ae);
+         m.c_else = ce;
+         m.inv_else = false;
+         m.a = ae;
+         m.b = be;
+         ok = true;
+      }
+
+      if (!ok)
+         continue;
+
+      unsigned g = n_groups;
+      for (unsigned i = 0; i < n_groups; ++i) {
+         if (groups[i].c_then == m.c_then &&
+             groups[i].inv_then == m.inv_then &&
+             groups[i].c_else == m.c_else &&
+             groups[i].inv_else == m.inv_else) {
+            g = i;
+            break;
+         }
+      }
+      if (g == n_groups) {
+         groups[n_groups].c_then = m.c_then;
+         groups[n_groups].inv_then = m.inv_then;
+         groups[n_groups].c_else = m.c_else;
+         groups[n_groups].inv_else = m.inv_else;
+         groups[n_groups].count = 0;
+         groups[n_groups].any_both_single = false;
+         n_groups++;
+      }
+      groups[g].count++;
+      groups[g].any_both_single |= m.both_arms_single_use_bcsel;
+      m.group = g;
+      matches[n_matches++] = m;
+   }
+
+   bool progress = false;
+   for (unsigned g = 0; g < n_groups; ++g) {
+      if (groups[g].count < 2 && !groups[g].any_both_single)
+         continue;
+
+      b->cursor = nir_after_block_before_jump(then_pred);
+      nir_def *cond_t;
+      if (!groups[g].c_then)
+         cond_t = nir_imm_bool(b, groups[g].inv_then);
+      else if (groups[g].inv_then)
+         cond_t = nir_inot(b, groups[g].c_then);
+      else
+         cond_t = groups[g].c_then;
+
+      b->cursor = nir_after_block_before_jump(else_pred);
+      nir_def *cond_e;
+      if (!groups[g].c_else)
+         cond_e = nir_imm_bool(b, groups[g].inv_else);
+      else if (groups[g].inv_else)
+         cond_e = nir_inot(b, groups[g].c_else);
+      else
+         cond_e = groups[g].c_else;
+
+      nir_phi_instr *cphi = nir_phi_instr_create(b->shader);
+      nir_def_init(&cphi->instr, &cphi->def, 1, 1);
+      nir_phi_instr_add_src(cphi, then_pred, cond_t);
+      nir_phi_instr_add_src(cphi, else_pred, cond_e);
+      nir_instr_insert(nir_before_block(merge), &cphi->instr);
+
+      b->cursor = nir_after_phis(merge);
+      for (unsigned i = 0; i < n_matches; ++i) {
+         if (matches[i].group != g)
+            continue;
+         nir_def *sel =
+            nir_bcsel(b, &cphi->def, matches[i].a, matches[i].b);
+         nir_def_rewrite_uses(&matches[i].phi->def, sel);
+         nir_instr_remove(&matches[i].phi->instr);
+      }
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool
+sink_phi_bcsel_in_cf_list(nir_builder *b, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         /* Process inner branches first so sunk bcsels become visible to the
+          * enclosing branch's merge phis in the same pass. */
+         progress |= sink_phi_bcsel_in_cf_list(b, &nif->then_list);
+         progress |= sink_phi_bcsel_in_cf_list(b, &nif->else_list);
+         progress |= try_sink_phi_bcsel_if(b, nif);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= sink_phi_bcsel_in_cf_list(b, &loop->body);
+         progress |= sink_phi_bcsel_in_cf_list(b, &loop->continue_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+/*
+ * Sink shared-condition bcsel trees across if/else merge phis:
+ *
+ *    phi(then: bcsel(c1, A, B), else: bcsel(c2, A, B))
+ *       -> bcsel(phi(then: c1, else: c2), A, B)
+ *
+ * and likewise when one arm passes A or B directly or swaps (B, A). When many
+ * wide (32-bit) phis select between pre-branch values under a small number of
+ * per-arm boolean predicates, this collapses dozens of 32-bit phis into a
+ * handful of 1-bit boolean phis, eliminates duplicate arm selects, and lets
+ * the pre-branch inputs die in place at the merge block instead of staying
+ * live alongside all arm outputs across divergent if/else execution.
+ */
+bool
+agx_nir_opt_sink_phi_bcsel(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      nir_builder b = nir_builder_create(impl);
+      if (sink_phi_bcsel_in_cf_list(&b, &impl->body)) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return progress;
+}

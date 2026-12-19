@@ -200,6 +200,88 @@ test_negative_fuseable_fmul_inside_fadd(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_pattern_c_chained_and_multi_use(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "reassoc_loop_fma_pattern_c");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *gx = nir_channel(&b, gid, 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *inv_scale = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *inv_bias = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *inv_k0 = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *inv_k1 = nir_load_preamble(&b, 1, 32, .base = 10);
+   nir_def *inv_k2 = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *gx_f = nir_u2f32(&b, gx);
+   nir_def *inv_ou = nir_fadd_imm(&b, gx_f, 0.25f);
+   nir_def *inv_o0 = nir_fadd_imm(&b, gx_f, 0.5f);
+   nir_def *inv_o1 = nir_fadd_imm(&b, gx_f, 1.0f);
+   nir_def *inv_o2 = nir_fadd_imm(&b, gx_f, 2.0f);
+   nir_def *jitter = nir_fmul_imm(&b, gx_f, 0.25f);
+
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr_add_src(i_phi, pre, zero_i);
+   nir_builder_instr_insert(&b, &i_phi->instr);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero_f);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+
+   nir_def *fi = nir_i2f32(&b, &i_phi->def);
+
+   /* Chained: ffma(jitter, 0.5, fi) -> ffma(inv_k0, t, inv_ou) -> fmul(u, inv_k1) */
+   nir_def *t = nir_ffma(&b, jitter, nir_imm_float(&b, 0.5f), fi);
+   nir_def *u = nir_ffma(&b, inv_k0, t, inv_ou);
+   nir_def *u_px = nir_fmul(&b, u, inv_k1);
+
+   /* 3-user convergent-scale affine chain: ffma(fi, inv_scale, inv_bias) -> 3 ffmas */
+   nir_def *aff = nir_ffma(&b, fi, inv_scale, inv_bias);
+   nir_def *p0 = nir_ffma(&b, aff, inv_k0, inv_o0);
+   nir_def *p1 = nir_ffma(&b, aff, inv_k1, inv_o1);
+   nir_def *p2 = nir_ffma(&b, aff, inv_k2, inv_o2);
+
+   nir_def *acc_next =
+      nir_fadd(&b, &acc_phi->def, nir_fadd(&b, u_px, nir_fadd(&b, p0, nir_fadd(&b, p1, p2))));
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+   nir_push_if(&b, nir_ige_imm(&b, i_next, 8));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+   nir_instr_remove(&i_phi->instr);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_instr_insert(nir_before_block(header), &i_phi->instr);
+   nir_instr_remove(&acc_phi->instr);
+   nir_phi_instr_add_src(acc_phi, latch, acc_next);
+   nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_agx(&b, acc_next, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_FLOAT);
+
+   nir_validate_shader(b.shader, "before pattern C");
+   CHECK(agx_nir_reassociate_loop_invariant_fma(b.shader));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after pattern C");
+
+   /* Both chained ops (t, u) and multi-use aff collapse in the loop header,
+    * leaving only the 4 final ffmas (u_px, p0, p1, p2) and 0 fmuls in header. */
+   CHECK(count_op_in_block(header, nir_op_ffma) == 4);
+   CHECK(count_op_in_block(header, nir_op_fmul) == 0);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -217,6 +299,8 @@ main(void)
    /* Pattern B: ffma(fadd(X, invA), invB, -1.0) and pre-FMA fmul+fadd form. */
    test_pattern_b_ffma_fadd(false);
    test_pattern_b_ffma_fadd(true);
+   /* Pattern C: chained ffma(inv, inv, X) -> ffma -> fmul and 3-user affine. */
+   test_pattern_c_chained_and_multi_use();
    /* Negative: do not steal fadd from a fuseable fmul. */
    test_negative_fuseable_fmul_inside_fadd();
 

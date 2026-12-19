@@ -29995,8 +29995,18 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             }
          }
       }
-      NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_for_encoding,
+      bool licm_progress = false;
+      NIR_PASS(licm_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);
+      if (licm_progress) {
+         post_opt_progress = true;
+         bool post_fma_reassoc = false;
+         NIR_PASS(post_fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
+         if (post_fma_reassoc) {
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
       if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
             !key->dev.emit_agx3d)) &&
@@ -30009,9 +30019,21 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       const unsigned threads = nir->info.workgroup_size_variable ? 1024 :
          nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
          nir->info.workgroup_size[2];
-      if (threads)
-         NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_agx2_integer,
+      if (threads) {
+         bool licm_progress = false;
+         NIR_PASS(licm_progress, nir, agx_nir_opt_licm_agx2_integer,
                   agx_max_registers_for_occupancy(threads));
+         if (licm_progress) {
+            post_opt_progress = true;
+            bool post_fma_reassoc = false;
+            NIR_PASS(post_fma_reassoc, nir,
+                     agx_nir_reassociate_loop_invariant_fma);
+            if (post_fma_reassoc) {
+               NIR_PASS(_, nir, nir_opt_cse);
+               NIR_PASS(_, nir, nir_opt_dce);
+            }
+         }
+      }
    }
 
    const bool agx2_compute_post =
@@ -30172,6 +30194,30 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (!nir->info.internal && !key->is_helper) {
+      bool hoisted_if_alu = false;
+      NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
+      bool sunk_phi_bcsel = false;
+      NIR_PASS(sunk_phi_bcsel, nir, agx_nir_opt_sink_phi_bcsel);
+      if (hoisted_if_alu || sunk_phi_bcsel) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         if (sunk_phi_bcsel) {
+            nir_opt_peephole_select_options sel_opts = {
+               .limit = 16,
+               .indirect_load_ok = false,
+               .expensive_alu_ok = false,
+            };
+            bool flattened = false;
+            NIR_PASS(flattened, nir, nir_opt_peephole_select, &sel_opts);
+            if (flattened) {
+               NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
+               NIR_PASS(_, nir, nir_opt_cse);
+               NIR_PASS(_, nir, nir_opt_dce);
+            }
+         }
+         nir_divergence_analysis(nir);
+      }
+
       bool paired_tex = false;
       NIR_PASS(paired_tex, nir, agx_nir_opt_pair_cond_tex);
       if (paired_tex) {

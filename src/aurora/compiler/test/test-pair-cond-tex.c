@@ -252,6 +252,119 @@ test_bilateral_pattern(unsigned num_ch, bool use_bcsel_or, bool diff_handle,
    ralloc_free(b.shader);
 }
 
+static void
+test_swizzled_vec4_init_accum(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "pair_cond_tex_swizzled_vec4");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_h = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *p = nir_u2u32(&b, nir_load_pixel_coord(&b));
+   nir_def *px = nir_channel(&b, p, 0);
+   nir_def *py = nir_channel(&b, p, 1);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_def *c0 = nir_vec3(&b, px, py, zero);
+   nir_def *init_vec = emit_txf2d(&b, c0, tex_h, nir_texop_txf);
+   nir_def *init_mov[4];
+   for (unsigned k = 0; k < 4; ++k)
+      init_mov[k] = nir_channel(&b, init_vec, k);
+
+   nir_def *w1 = nir_u2f32(&b, px);
+   nir_def *w2 = nir_u2f32(&b, py);
+   nir_def *c1 = nir_flt(&b, nir_imm_float(&b, 0.0f), w1);
+   nir_def *c2 = nir_flt(&b, nir_imm_float(&b, 0.0f), w2);
+   nir_def *either = nir_bcsel(&b, c1, nir_imm_true(&b), c2);
+
+   nir_def *coord1 = nir_vec3(&b, nir_iadd_imm(&b, px, 1), py, zero);
+   nir_def *coord2 = nir_vec3(&b, nir_iadd_imm(&b, px, -1), py, zero);
+
+   nir_if *outer = nir_push_if(&b, either);
+
+   nir_if *if1 = nir_push_if(&b, c1);
+   nir_def *t1 = emit_txf2d(&b, coord1, tex_h, nir_texop_txf);
+   nir_def *a1[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_alu_instr *fma = nir_alu_instr_create(b.shader, nir_op_ffma);
+      fma->src[0].src = nir_src_for_ssa(t1);
+      fma->src[0].swizzle[0] = k;
+      fma->src[1].src = nir_src_for_ssa(w1);
+      fma->src[2].src = nir_src_for_ssa(init_vec);
+      fma->src[2].swizzle[0] = k;
+      nir_def_init(&fma->instr, &fma->def, 1, 32);
+      nir_builder_instr_insert(&b, &fma->instr);
+      a1[k] = &fma->def;
+   }
+   nir_block *b4 = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if1);
+   nir_block *b5 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if1);
+
+   nir_phi_instr *mid[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      mid[k] = nir_phi_instr_create(b.shader);
+      nir_def_init(&mid[k]->instr, &mid[k]->def, 1, 32);
+      nir_phi_instr_add_src(mid[k], b4, a1[k]);
+      nir_phi_instr_add_src(mid[k], b5, init_mov[k]);
+      nir_builder_instr_insert(&b, &mid[k]->instr);
+   }
+
+   nir_if *if2 = nir_push_if(&b, c2);
+   nir_def *t2 = emit_txf2d(&b, coord2, tex_h, nir_texop_txf);
+   nir_def *a2[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_alu_instr *fma = nir_alu_instr_create(b.shader, nir_op_ffma);
+      fma->src[0].src = nir_src_for_ssa(t2);
+      fma->src[0].swizzle[0] = k;
+      fma->src[1].src = nir_src_for_ssa(w2);
+      fma->src[2].src = nir_src_for_ssa(&mid[k]->def);
+      nir_def_init(&fma->instr, &fma->def, 1, 32);
+      nir_builder_instr_insert(&b, &fma->instr);
+      a2[k] = &fma->def;
+   }
+   nir_block *b7 = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if2);
+   nir_block *b8 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if2);
+
+   nir_phi_instr *out9[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      out9[k] = nir_phi_instr_create(b.shader);
+      nir_def_init(&out9[k]->instr, &out9[k]->def, 1, 32);
+      nir_phi_instr_add_src(out9[k], b7, a2[k]);
+      nir_phi_instr_add_src(out9[k], b8, &mid[k]->def);
+      nir_builder_instr_insert(&b, &out9[k]->instr);
+   }
+   nir_block *b9 = nir_cursor_current_block(b.cursor);
+
+   nir_push_else(&b, outer);
+   nir_block *b10 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, outer);
+
+   nir_phi_instr *out11[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      out11[k] = nir_phi_instr_create(b.shader);
+      nir_def_init(&out11[k]->instr, &out11[k]->def, 1, 32);
+      nir_phi_instr_add_src(out11[k], b9, &out9[k]->def);
+      nir_phi_instr_add_src(out11[k], b10, init_mov[k]);
+      nir_builder_instr_insert(&b, &out11[k]->instr);
+   }
+
+   nir_def *res =
+      nir_vec4(&b, &out11[0]->def, &out11[1]->def, &out11[2]->def, &out11[3]->def);
+   nir_store_agx(&b, res, base, zero, .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+
+   nir_validate_shader(b.shader, "before swizzled vec4 pair_cond_tex");
+   CHECK(agx_nir_opt_pair_cond_tex(b.shader));
+   nir_validate_shader(b.shader, "after swizzled vec4 pair_cond_tex");
+   CHECK(count_tex_in_shader(b.shader) == 4);
+   CHECK(has_back_to_back_tex(b.shader));
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -259,6 +372,8 @@ main(void)
    test_bilateral_pattern(4, true, false, nir_texop_txf, false, true);
    /* 1-channel bilateral with ior(c1, c2) outer guard (s31). */
    test_bilateral_pattern(1, false, false, nir_texop_txf, false, true);
+   /* 4-channel non-loop bilateral with swizzled vec4 init vs scalar mov phi. */
+   test_swizzled_vec4_init_accum();
    /* Negative: different texture handles. */
    test_bilateral_pattern(4, true, true, nir_texop_txf, false, false);
    /* Negative: implicit derivative texture op. */

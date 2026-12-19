@@ -309,7 +309,7 @@ clone_tex_with_srcs(nir_builder *b, const nir_tex_instr *orig,
 
 static nir_def *
 clone_alu_with_srcs(nir_builder *b, const nir_alu_instr *orig,
-                    nir_def *const *srcs)
+                    nir_def *const *srcs, const bool *zero_swizzle)
 {
    unsigned num_inputs = nir_op_infos[orig->op].num_inputs;
    nir_alu_instr *alu = nir_alu_instr_create(b->shader, orig->op);
@@ -318,8 +318,11 @@ clone_alu_with_srcs(nir_builder *b, const nir_alu_instr *orig,
    alu->no_unsigned_wrap = orig->no_unsigned_wrap;
    for (unsigned s = 0; s < num_inputs; ++s) {
       alu->src[s].src = nir_src_for_ssa(srcs[s]);
-      memcpy(alu->src[s].swizzle, orig->src[s].swizzle,
-             sizeof(alu->src[s].swizzle));
+      if (zero_swizzle && zero_swizzle[s])
+         memset(alu->src[s].swizzle, 0, sizeof(alu->src[s].swizzle));
+      else
+         memcpy(alu->src[s].swizzle, orig->src[s].swizzle,
+                sizeof(alu->src[s].swizzle));
    }
    nir_def_init(&alu->instr, &alu->def, orig->def.num_components,
                 orig->def.bit_size);
@@ -339,6 +342,7 @@ struct matched_src {
    unsigned idx; /* instruction index for SRC_INTERNAL, accum index for SRC_ACCUM */
    nir_def *d1;
    nir_def *d2;
+   bool accum_zero_swizzle;
 };
 
 static bool
@@ -599,13 +603,47 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
          bool allow_accum = (tex_pos >= 0);
          for (unsigned s = 0; s < num_inputs; ++s) {
             unsigned comps = nir_ssa_alu_instr_src_components(a1, s);
+            nir_def *d1 = a1->src[s].src.ssa;
+            nir_def *d2 = a2->src[s].src.ssa;
+            bool matched_scalar_accum = false;
+
+            /* Arm 1 may read a swizzled component of a vector (e.g. %22.y)
+             * while b8's merge phi carries a scalar mov of that component
+             * (%36 = mov %22.y) and arm 2 reads the scalar phi directly. */
+            if (allow_accum && comps == 1 && d2->num_components == 1 &&
+                a2->src[s].swizzle[0] == 0) {
+               for (unsigned k = 0; k < num_accums; ++k) {
+                  if (d2 == &phi8[k]->def && init_vals[k]->num_components == 1 &&
+                      d1->bit_size == d2->bit_size) {
+                     nir_scalar s1_res =
+                        nir_scalar_resolved(d1, a1->src[s].swizzle[0]);
+                     nir_scalar init_res =
+                        nir_scalar_resolved(init_vals[k], 0);
+                     if (nir_scalar_equal(s1_res, init_res)) {
+                        alu_srcs[i][s] = (struct matched_src){
+                           .kind = SRC_ACCUM,
+                           .idx = k,
+                           .d1 = init_vals[k],
+                           .d2 = d2,
+                           .accum_zero_swizzle = true,
+                        };
+                        matched_scalar_accum = true;
+                        break;
+                     }
+                  }
+               }
+            }
+            if (matched_scalar_accum)
+               continue;
+
             for (unsigned c = 0; c < comps; ++c) {
                if (a1->src[s].swizzle[c] != a2->src[s].swizzle[c])
                   return false;
             }
-            if (!classify_src_pair(a1->src[s].src.ssa, a2->src[s].src.ssa, i,
-                                   ins1, ins2, num_accums, init_vals, phi8, b5,
-                                   allow_accum, &alu_srcs[i][s]))
+            alu_srcs[i][s].accum_zero_swizzle = false;
+            if (!classify_src_pair(d1, d2, i, ins1, ins2, num_accums,
+                                   init_vals, phi8, b5, allow_accum,
+                                   &alu_srcs[i][s]))
                return false;
          }
          break;
@@ -671,8 +709,9 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
             s1[s] = (ms->kind == SRC_INTERNAL) ? then1_defs[ms->idx] : ms->d1;
             s2[s] = (ms->kind == SRC_INTERNAL) ? then2_defs[ms->idx] : ms->d2;
          }
-         then1_defs[i] = clone_alu_with_srcs(b, a1, s1);
-         then2_defs[i] = clone_alu_with_srcs(b, nir_instr_as_alu(ins2[i]), s2);
+         then1_defs[i] = clone_alu_with_srcs(b, a1, s1, NULL);
+         then2_defs[i] =
+            clone_alu_with_srcs(b, nir_instr_as_alu(ins2[i]), s2, NULL);
       }
    }
 
@@ -705,6 +744,7 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
          nir_alu_instr *a1 = nir_instr_as_alu(ins1[i]);
          unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
          nir_def *s1[NIR_MAX_VEC_COMPONENTS];
+         bool zswz[NIR_MAX_VEC_COMPONENTS] = {false};
          for (unsigned s = 0; s < num_inputs; ++s) {
             struct matched_src *ms = &alu_srcs[i][s];
             switch (ms->kind) {
@@ -713,13 +753,14 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
                break;
             case SRC_ACCUM:
                s1[s] = init_vals[ms->idx];
+               zswz[s] = ms->accum_zero_swizzle;
                break;
             default:
                s1[s] = ms->d1;
                break;
             }
          }
-         then1_defs[i] = clone_alu_with_srcs(b, a1, s1);
+         then1_defs[i] = clone_alu_with_srcs(b, a1, s1, zswz);
       }
    }
 
@@ -744,7 +785,7 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
                break;
             }
          }
-         then2_defs[i] = clone_alu_with_srcs(b, a2, s2);
+         then2_defs[i] = clone_alu_with_srcs(b, a2, s2, NULL);
       }
    }
 
@@ -811,6 +852,7 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
          nir_alu_instr *a1 = nir_instr_as_alu(ins1[i]);
          unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
          nir_def *sm[NIR_MAX_VEC_COMPONENTS];
+         bool zswz[NIR_MAX_VEC_COMPONENTS] = {false};
          for (unsigned s = 0; s < num_inputs; ++s) {
             struct matched_src *ms = &alu_srcs[i][s];
             switch (ms->kind) {
@@ -819,6 +861,7 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
                break;
             case SRC_ACCUM:
                sm[s] = init_vals[ms->idx];
+               zswz[s] = ms->accum_zero_swizzle;
                break;
             case SRC_EXT_SAME:
                sm[s] = ms->d1;
@@ -845,7 +888,7 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
             }
             }
          }
-         else_defs[i] = clone_alu_with_srcs(b, a1, sm);
+         else_defs[i] = clone_alu_with_srcs(b, a1, sm, zswz);
       }
    }
 
