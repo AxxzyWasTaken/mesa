@@ -204,13 +204,11 @@ agx_scratch_realloc(struct agx_scratch *scratch)
    struct agx_helper_header *hdr = map;
 
    uint64_t blocklist_gpu = buf->va->addr + blocklist_off;
-   struct agx_helper_block *blocklist_cpu =
+   struct agx_helper_block *blocklist_base =
       (struct agx_helper_block *)((uint8_t *)map + blocklist_off);
-
+   struct agx_helper_block *blocklist_cpu = blocklist_base;
 #ifdef SCRATCH_DEBUG
-   scratch->blocklist = blocklist_cpu;
-   scratch->data = (uint8_t *)map + blocks_off;
-   scratch->core_size = block_size_bytes * block_count * scratch->subgroups;
+   bool core_present[AGX_MAX_CORE_ID] = {0};
 #endif
 
    hdr->subgroups = scratch->subgroups;
@@ -229,7 +227,7 @@ agx_scratch_realloc(struct agx_scratch *scratch)
       assert(num_cores < expected_cores);
       num_cores++;
 #ifdef SCRATCH_DEBUG
-      scratch->core_present[core_id] = true;
+      core_present[core_id] = true;
 #endif
 
       hdr->cores[core_id].blocklist = blocklist_gpu;
@@ -267,6 +265,12 @@ agx_scratch_realloc(struct agx_scratch *scratch)
          agx_bo_unreference(scratch->dev, scratch->buf);
       }
    }
+#ifdef SCRATCH_DEBUG
+   scratch->blocklist = blocklist_base;
+   scratch->data = (uint8_t *)map + blocks_off;
+   scratch->core_size = block_size_bytes * block_count * scratch->subgroups;
+   memcpy(scratch->core_present, core_present, sizeof(core_present));
+#endif
    scratch->size_dwords = block_dwords * block_count;
    scratch->num_cores = expected_cores;
    scratch->buf = buf;

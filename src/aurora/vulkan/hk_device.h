@@ -1061,6 +1061,26 @@ hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
 }
 
 static inline bool
+hk_device_ensure_scratch_stages(struct hk_device *dev, bool vs, bool fs,
+                                bool cs)
+{
+   if (!vs && !fs && !cs)
+      return true;
+
+   const int64_t now_ns = os_time_get_nano();
+   bool ok = true;
+   simple_mtx_lock(&dev->scratch.lock);
+   if (vs && !agx_scratch_ensure(&dev->scratch.vs, now_ns))
+      ok = false;
+   if (ok && fs && !agx_scratch_ensure(&dev->scratch.fs, now_ns))
+      ok = false;
+   if (ok && cs && !agx_scratch_ensure(&dev->scratch.cs, now_ns))
+      ok = false;
+   simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
+}
+
+static inline bool
 hk_device_acquire_scratch_va(struct hk_device *dev, mesa_shader_stage stage,
                              uint64_t *va_out)
 {

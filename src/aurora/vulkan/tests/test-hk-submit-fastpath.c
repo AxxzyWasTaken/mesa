@@ -188,6 +188,9 @@ test_submit_flags(void)
    struct hk_cs s_cdm1 = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
    s_cdm0.ts_qresets.size = 1;
    s_cdm1.host_qcopies.size = 1;
+   s_vdm.scratch.vs.main = true;
+   s_vdm.scratch.fs.preamble = 16;
+   s_cdm1.scratch.cs.main = true;
    list_addtail(&s_cdm0.node, &sum_cb.control_streams);
    list_addtail(&s_vdm.node, &sum_cb.control_streams);
    list_addtail(&s_cdm1.node, &sum_cb.control_streams);
@@ -200,6 +203,12 @@ test_submit_flags(void)
    assert(!sum_cb.submit_summary.has_single_stream);
    assert(sum_cb.submit_summary.has_host_qreset);
    assert(sum_cb.submit_summary.has_host_qcopy);
+   assert(sum_cb.submit_summary.has_vs_scratch);
+   assert(sum_cb.submit_summary.has_fs_scratch);
+   assert(sum_cb.submit_summary.has_cs_scratch);
+   assert(!empty_cb.submit_summary.has_vs_scratch &&
+          !empty_cb.submit_summary.has_fs_scratch &&
+          !empty_cb.submit_summary.has_cs_scratch);
    assert(sum_cb.submit_summary.has_head_vdm_edge);
    assert(sum_cb.submit_summary.has_tail_vdm_edge);
    assert(sum_cb.submit_summary.req_mask[HK_SYNC_CDM] == BITFIELD_BIT(0));

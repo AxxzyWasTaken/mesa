@@ -6334,6 +6334,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
+   bool need_vs_scratch = false;
+   bool need_fs_scratch = false;
+   bool need_cs_scratch = false;
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
@@ -6368,6 +6371,12 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (s->has_fragment_rq)
                render_rq |= HK_RENDER_RQ_FRAGMENT;
          }
+         if (unlikely(s->has_vs_scratch))
+            need_vs_scratch = true;
+         if (unlikely(s->has_fs_scratch))
+            need_fs_scratch = true;
+         if (unlikely(s->has_cs_scratch))
+            need_cs_scratch = true;
       } else {
          list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
             recorded_sq_count[hk_sync_sq(cs)]++;
@@ -6383,6 +6392,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                   if (cs->gen1_native_fragment_rq)
                      render_rq |= HK_RENDER_RQ_FRAGMENT;
                }
+               if (unlikely(cs->scratch.vs.main || cs->scratch.vs.preamble))
+                  need_vs_scratch = true;
+               if (unlikely(cs->scratch.fs.main || cs->scratch.fs.preamble))
+                  need_fs_scratch = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_render_res
@@ -6410,6 +6423,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                if (dev->host_qreset_enabled &&
                    unlikely(cs->ts_qresets.size != 0))
                   has_host_qreset_candidates = true;
+               if (unlikely(cs->scratch.cs.main || cs->scratch.cs.preamble))
+                  need_cs_scratch = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_compute_res
@@ -7305,6 +7320,24 @@ check_ts_aliases:
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       syncs = syncs_heap;
+   }
+
+   /* Re-materialize any idle-trimmed AGX2 spill scratch BOs before queue
+    * replacement, pending pinning, timeline increments, or sync mutations so
+    * OOM stays clean and retryable (and AGX_DBG_SYNC never waits on an
+    * unsubmitted timeline point). */
+   if (unlikely(need_vs_scratch || need_fs_scratch || need_cs_scratch)) {
+      if (!hk_device_ensure_scratch_stages(dev, need_vs_scratch,
+                                           need_fs_scratch,
+                                           need_cs_scratch)) {
+         hk_queue_reset_submit_payload(queue);
+         if (host_job)
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+         free(strip_mask_heap);
+         free(syncs_heap);
+         *untouched = !bound;
+         return vk_error(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
    }
 
    /* Driver-owned buffers used by packed submissions have no application handle to
