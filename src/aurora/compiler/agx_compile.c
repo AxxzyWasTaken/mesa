@@ -15771,6 +15771,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
          nir_divergence_analysis(nir);
          has_loops = agx_nir_has_loop(nir);
          single_block = !has_loops && agx_nir_is_single_block(nir);
@@ -16094,6 +16095,15 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (has_loops) {
       agx_factor_loop_mac(nir);
 
+      bool fma_reassoc = false;
+      NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
+      if (fma_reassoc) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         pre_fuse_dirty = true;
+      }
+
       bool merged = false;
       NIR_PASS(merged, nir, agx_nir_opt_loop_accumulators);
       if (merged) {
@@ -16185,6 +16195,15 @@ pre_preamble:
       /* Don't clobber txf sampler */
       if (sizes[2] == 0)
          sizes[2]++;
+
+      bool trivial_bcsel = false;
+      NIR_PASS(trivial_bcsel, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
+      if (trivial_bcsel) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
 
       bool umm_prog = false;
       NIR_PASS(umm_prog, nir, agx_nir_opt_uniform_matmul, dma_key && dma_key->g17p_uniform_dma);
@@ -16338,6 +16357,14 @@ pre_preamble:
    if (!late_single_block) {
       NIR_PASS(pre_fuse_dirty, nir, nir_opt_peephole_select,
                &peephole_select_options);
+      bool trivial_bcsel = false;
+      NIR_PASS(trivial_bcsel, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
+      if (trivial_bcsel) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
       bool undef_folded = false;
       NIR_PASS(undef_folded, nir, nir_opt_undef);
       if (undef_folded) {
@@ -16371,6 +16398,7 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
          nir_divergence_analysis(nir);
       }
    }
@@ -29627,6 +29655,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    const bool post_has_loops = agx_nir_has_loop(nir);
+   if (post_has_loops) {
+      bool fma_reassoc = false;
+      NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
+      if (fma_reassoc) {
+         post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    if (is_agx3 && post_has_loops) {
       /* Hoist only what the register file can hold through the loop, matching
        * agx_ra_impl's shader-specific limits. Only static-split targets
@@ -29885,6 +29922,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(guarded, nir, agx_nir_guard_uniform_blend);
          if (!guarded)
             break;
+         nir_divergence_analysis(nir);
+      }
+   }
+
+   if (!nir->info.internal && !key->is_helper) {
+      bool paired_tex = false;
+      NIR_PASS(paired_tex, nir, agx_nir_opt_pair_cond_tex);
+      if (paired_tex) {
+         NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
    }

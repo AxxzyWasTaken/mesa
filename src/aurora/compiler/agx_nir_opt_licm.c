@@ -1451,6 +1451,306 @@ agx_nir_reassociate_loop_invariant_eq(nir_shader *shader)
    return progress;
 }
 
+#define AGX_MAX_REASSOC_FMA_HOISTS_PER_LOOP 16
+
+static bool
+fma_reassoc_allowed_for_shader(const nir_shader *shader, unsigned bit_size)
+{
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+
+   unsigned mode = shader->info.float_controls_execution_mode;
+   if (nir_is_rounding_mode_rtz(mode, bit_size) ||
+       nir_is_denorm_preserve(mode, bit_size) ||
+       nir_is_denorm_flush_to_zero(mode, bit_size))
+      return false;
+
+   return true;
+}
+
+static bool
+alu_allows_fma_reassoc(const nir_alu_instr *alu)
+{
+   return alu->def.num_components == 1 &&
+          (alu->fp_math_ctrl & (nir_fp_exact | nir_fp_preserve_sz_inf_nan)) == 0;
+}
+
+static bool
+src_invariant_for_preheader(const nir_alu_src *src, const nir_loop *loop,
+                            nir_block *pre)
+{
+   if (nir_src_is_const(src->src))
+      return true;
+   return def_outside_loop(src->src.ssa, loop) &&
+          nir_block_dominates(nir_def_block(src->src.ssa), pre);
+}
+
+static nir_def *
+materialize_scalar_in_preheader(nir_builder *b, const nir_alu_src *src,
+                                unsigned bit_size)
+{
+   if (nir_src_is_const(src->src)) {
+      uint64_t raw = nir_src_comp_as_uint(src->src, src->swizzle[0]);
+      return nir_imm_intN_t(b, raw, bit_size);
+   }
+   if (src->src.ssa->num_components == 1 && src->swizzle[0] == 0)
+      return src->src.ssa;
+   return nir_channel(b, src->src.ssa, src->swizzle[0]);
+}
+
+static bool
+reassociate_fma_in_block(nir_builder *b, nir_block *block, nir_loop *loop,
+                         unsigned *hoisted_in_loop)
+{
+   if (nir_block_is_unreachable(block))
+      return false;
+
+   bool progress = false;
+   nir_block *pre = nir_loop_predecessor_block(loop);
+
+   nir_foreach_instr_safe(instr, block) {
+      if (*hoisted_in_loop >= AGX_MAX_REASSOC_FMA_HOISTS_PER_LOOP)
+         break;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned bit_size = alu->def.bit_size;
+      if (!alu_allows_fma_reassoc(alu) ||
+          !fma_reassoc_allowed_for_shader(b->shader, bit_size))
+         continue;
+
+      /* Pattern A: fadd(invA, ffma(a, b, invC)) -> ffma(a, b, invA + invC) */
+      if (alu->op == nir_op_fadd) {
+         for (unsigned s = 0; s < 2; ++s) {
+            nir_alu_src *inner_src = &alu->src[s];
+            nir_alu_src *invA_src = &alu->src[1 - s];
+            if (!src_invariant_for_preheader(invA_src, loop, pre))
+               continue;
+
+            nir_def *inner_def = inner_src->src.ssa;
+            if (inner_def->num_components != 1 || inner_src->swizzle[0] != 0 ||
+                def_outside_loop(inner_def, loop) ||
+                !list_is_singular(&inner_def->uses))
+               continue;
+
+            nir_instr *inner_instr = nir_def_instr(inner_def);
+            if (inner_instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *inner = nir_instr_as_alu(inner_instr);
+            if (inner->op != nir_op_ffma || inner->def.bit_size != bit_size ||
+                !alu_allows_fma_reassoc(inner))
+               continue;
+
+            nir_alu_src *invC_src = &inner->src[2];
+            if (!src_invariant_for_preheader(invC_src, loop, pre))
+               continue;
+
+            /* Leave fully loop-invariant ffma for regular LICM. */
+            if (src_invariant_for_preheader(&inner->src[0], loop, pre) &&
+                src_invariant_for_preheader(&inner->src[1], loop, pre))
+               continue;
+
+            b->cursor = nir_after_block_before_jump(pre);
+            nir_def *va = materialize_scalar_in_preheader(b, invA_src, bit_size);
+            nir_def *vc = materialize_scalar_in_preheader(b, invC_src, bit_size);
+            nir_def *inv_sum = nir_fadd(b, va, vc);
+            (*hoisted_in_loop)++;
+
+            b->cursor = nir_before_instr(&alu->instr);
+            nir_alu_instr *new_fma = nir_alu_instr_create(b->shader, nir_op_ffma);
+            new_fma->src[0].src = nir_src_for_ssa(inner->src[0].src.ssa);
+            new_fma->src[0].swizzle[0] = inner->src[0].swizzle[0];
+            new_fma->src[1].src = nir_src_for_ssa(inner->src[1].src.ssa);
+            new_fma->src[1].swizzle[0] = inner->src[1].swizzle[0];
+            new_fma->src[2].src = nir_src_for_ssa(inv_sum);
+            new_fma->src[2].swizzle[0] = 0;
+            nir_def_init(&new_fma->instr, &new_fma->def, 1, bit_size);
+            nir_builder_instr_insert(b, &new_fma->instr);
+
+            nir_def_rewrite_uses(&alu->def, &new_fma->def);
+            nir_instr_remove(&alu->instr);
+            nir_instr_remove(&inner->instr);
+            progress = true;
+            break;
+         }
+         continue;
+      }
+
+      /* Pattern B:  ffma(fadd(X, invA), invB, invC) -> ffma(X, invB, ffma(invA, invB, invC))
+       * Pattern B2: fmul(fadd(X, invA), invB)       -> ffma(X, invB, fmul(invA, invB))
+       */
+      if (alu->op == nir_op_ffma || alu->op == nir_op_fmul) {
+         if (alu->op == nir_op_ffma &&
+             !src_invariant_for_preheader(&alu->src[2], loop, pre))
+            continue;
+
+         for (unsigned s = 0; s < 2; ++s) {
+            nir_alu_src *add_src = &alu->src[s];
+            nir_alu_src *invB_src = &alu->src[1 - s];
+            if (!src_invariant_for_preheader(invB_src, loop, pre))
+               continue;
+
+            nir_def *add_def = add_src->src.ssa;
+            if (add_def->num_components != 1 || add_src->swizzle[0] != 0 ||
+                def_outside_loop(add_def, loop) ||
+                !list_is_singular(&add_def->uses))
+               continue;
+
+            nir_instr *add_instr = nir_def_instr(add_def);
+            if (add_instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *add = nir_instr_as_alu(add_instr);
+            if (add->op != nir_op_fadd || add->def.bit_size != bit_size ||
+                !alu_allows_fma_reassoc(add))
+               continue;
+
+            bool inv0 = src_invariant_for_preheader(&add->src[0], loop, pre);
+            bool inv1 = src_invariant_for_preheader(&add->src[1], loop, pre);
+            if (inv0 == inv1)
+               continue;
+
+            unsigned inv_idx = inv0 ? 0 : 1;
+            unsigned var_idx = 1 - inv_idx;
+
+            /* Do not steal fadd from a single-use fuseable fmul: breaking
+             * fadd(fmul(a, b), invA) -> ffma leaves fmul unfused and saves
+             * zero instructions inside the loop while adding preheader ops. */
+            nir_def *var_def = add->src[var_idx].src.ssa;
+            if (nir_def_is_alu(var_def) &&
+                nir_def_as_alu(var_def)->op == nir_op_fmul &&
+                list_is_singular(&var_def->uses) &&
+                alu_allows_fma_reassoc(nir_def_as_alu(var_def)))
+               continue;
+
+            b->cursor = nir_after_block_before_jump(pre);
+            nir_def *va =
+               materialize_scalar_in_preheader(b, &add->src[inv_idx], bit_size);
+            nir_def *vb =
+               materialize_scalar_in_preheader(b, invB_src, bit_size);
+            nir_def *inv_bias;
+            if (alu->op == nir_op_ffma) {
+               nir_def *vc =
+                  materialize_scalar_in_preheader(b, &alu->src[2], bit_size);
+               inv_bias = nir_ffma(b, va, vb, vc);
+            } else {
+               inv_bias = nir_fmul(b, va, vb);
+            }
+            (*hoisted_in_loop)++;
+
+            b->cursor = nir_before_instr(&alu->instr);
+            nir_alu_instr *new_fma = nir_alu_instr_create(b->shader, nir_op_ffma);
+            new_fma->src[0].src = nir_src_for_ssa(add->src[var_idx].src.ssa);
+            new_fma->src[0].swizzle[0] = add->src[var_idx].swizzle[0];
+            new_fma->src[1].src = nir_src_for_ssa(invB_src->src.ssa);
+            new_fma->src[1].swizzle[0] = invB_src->swizzle[0];
+            new_fma->src[2].src = nir_src_for_ssa(inv_bias);
+            new_fma->src[2].swizzle[0] = 0;
+            nir_def_init(&new_fma->instr, &new_fma->def, 1, bit_size);
+            nir_builder_instr_insert(b, &new_fma->instr);
+
+            nir_def_rewrite_uses(&alu->def, &new_fma->def);
+            nir_instr_remove(&alu->instr);
+            nir_instr_remove(&add->instr);
+            progress = true;
+            break;
+         }
+      }
+   }
+
+   return progress;
+}
+
+static bool
+reassociate_fma_in_cf_list(nir_builder *b, struct exec_list *list,
+                           nir_loop *loop, unsigned *hoisted_in_loop)
+{
+   bool progress = false;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         if (loop)
+            progress |= reassociate_fma_in_block(b, nir_cf_node_as_block(node),
+                                                 loop, hoisted_in_loop);
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= reassociate_fma_in_cf_list(b, &nif->then_list, loop,
+                                                hoisted_in_loop);
+         progress |= reassociate_fma_in_cf_list(b, &nif->else_list, loop,
+                                                hoisted_in_loop);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *inner = nir_cf_node_as_loop(node);
+         bool has_nested = cf_list_has_loop(&inner->body) ||
+                           cf_list_has_loop(&inner->continue_list);
+         if (has_nested) {
+            /* Do not hoist new live-through values across nested inner loops;
+             * still optimize the innermost loops inside. */
+            unsigned nested_hoists = 0;
+            progress |= reassociate_fma_in_cf_list(b, &inner->body, NULL,
+                                                   &nested_hoists);
+            progress |= reassociate_fma_in_cf_list(b, &inner->continue_list,
+                                                   NULL, &nested_hoists);
+            break;
+         }
+         if (!loop_preheader_is_reachable(inner))
+            break;
+         unsigned inner_hoists = 0;
+         progress |=
+            reassociate_fma_in_cf_list(b, &inner->body, inner, &inner_hoists);
+         progress |= reassociate_fma_in_cf_list(b, &inner->continue_list, inner,
+                                                &inner_hoists);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   return progress;
+}
+
+/*
+ * Reassociate non-exact loop-body float add/FMA combinations so their
+ * loop-invariant terms combine in the loop preheader:
+ *
+ *    invA + ffma(a, b, invC)      -> ffma(a, b, invA + invC)
+ *    ffma(X + invA, invB, invC)   -> ffma(X, invB, ffma(invA, invB, invC))
+ *    (X + invA) * invB            -> ffma(X, invB, invA * invB)
+ *
+ * Each match eliminates one per-iteration fadd and lets CSE/preamble formation
+ * merge and hoist the preheader invariant term.
+ */
+bool
+agx_nir_reassociate_loop_invariant_fma(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble || !cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
+
+      nir_builder b = nir_builder_create(impl);
+      unsigned top_hoists = 0;
+      if (reassociate_fma_in_cf_list(&b, &impl->body, NULL, &top_hoists)) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return progress;
+}
+
 static bool
 loop_has_unreachable_block_in_no_exit_loop(nir_loop *loop)
 {
