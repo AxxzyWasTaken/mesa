@@ -460,12 +460,17 @@ fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
            api->lod_bias_source || api->long_texel_source);
 }
 
-bool
-hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
-                           struct hk_shader **fs_out)
+static bool
+hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
+                               struct hk_api_shader **vs_api_out,
+                               struct hk_api_shader **fs_api_out,
+                               struct hk_shader **vs_out,
+                               struct hk_shader **fs_out)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!gfx->shaders[MESA_SHADER_VERTEX] || !gfx->shaders[MESA_SHADER_FRAGMENT])
+   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *fs_api = gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (!vs_api || !fs_api)
       return false;
    if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -473,45 +478,66 @@ hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
        gfx->shaders[MESA_SHADER_TASK] || gfx->shaders[MESA_SHADER_MESH])
       return false;
 
-   /* Late-descriptor lazy-twin VS/FS shaders with unpromoted emulation sources
-    * are admitted and recorded as HK_LAZY_TWIN_SITE_FS2CS sites in
-    * hk_fs2cs_execute_pending() so submit-time patching upgrades the fused
-    * CDM dispatch if emulation activates after vkEndCommandBuffer(). */
-   if (unlikely((fs2cs_shader_has_late_lazy_source(
-                    gfx->shaders[MESA_SHADER_VERTEX]) &&
-                 !gfx->shaders[MESA_SHADER_VERTEX]->lazy_twin_ref) ||
-                (fs2cs_shader_has_late_lazy_source(
-                    gfx->shaders[MESA_SHADER_FRAGMENT]) &&
-                 !gfx->shaders[MESA_SHADER_FRAGMENT]->lazy_twin_ref)))
-      return false;
-
-   /* Refuse when a bound VS or FS still needs lazy twin promotion
-    * (hk_flush_gfx_state() promotes on the normal VDM draw path). */
+   /* If an emulation flag activated after vkCmdBindPipeline(), promote the
+    * bound VS/FS twin directly here (matching hk_flush_gfx_state()) instead of
+    * refusing FS2CS. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    const uint32_t vs_fs_mask =
       BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
-   if ((unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
-        p_atomic_read(&pdev->sparse_bda_residency)) ||
-       (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
-        p_atomic_read(&pdev->lod_bias_emulation)) ||
-       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
-        p_atomic_read(&pdev->long_texel_buffer)) ||
-       (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
-        p_atomic_read(&pdev->minmax_emulation)) ||
-       (unlikely(gfx->border_free_stages & vs_fs_mask) &&
-        p_atomic_read(&pdev->border_emulation)))
-      return false;
-   if (unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
+   bool needs_promote =
+      (unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
+       p_atomic_read(&pdev->sparse_bda_residency)) ||
+      (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
+       p_atomic_read(&pdev->lod_bias_emulation)) ||
+      (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
+       p_atomic_read(&pdev->long_texel_buffer)) ||
+      (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
+       p_atomic_read(&pdev->minmax_emulation)) ||
+      (unlikely(gfx->border_free_stages & vs_fs_mask) &&
+       p_atomic_read(&pdev->border_emulation));
+   if (!needs_promote && unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
        (hk_physical_device_min_lod_mask(pdev) & gfx->min_lod_unemulated_mask)) {
-      if (hk_api_shader_needs_min_lod_twin(pdev, gfx->shaders[MESA_SHADER_VERTEX]) ||
-          hk_api_shader_needs_min_lod_twin(pdev, gfx->shaders[MESA_SHADER_FRAGMENT]))
+      needs_promote =
+         hk_api_shader_needs_min_lod_twin(pdev, vs_api) ||
+         hk_api_shader_needs_min_lod_twin(pdev, fs_api);
+   }
+   if (unlikely(needs_promote)) {
+      struct hk_api_shader *vs_orig =
+         vs_api->tier0_origin ? vs_api->tier0_origin : vs_api;
+      struct hk_api_shader *fs_orig =
+         fs_api->tier0_origin ? fs_api->tier0_origin : fs_api;
+      struct hk_api_shader *vs_twin =
+         hk_resolve_emulation_twin(dev, vs_orig, false);
+      struct hk_api_shader *fs_twin =
+         vs_twin ? hk_resolve_emulation_twin(dev, fs_orig, false) : NULL;
+      if (!vs_twin || !fs_twin)
          return false;
+      if (!cmd->state.fs2cs.pending) {
+         if (vs_twin != vs_api)
+            hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, vs_twin);
+         if (fs_twin != fs_api)
+            hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_twin);
+         vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+         fs_api = gfx->shaders[MESA_SHADER_FRAGMENT];
+      } else {
+         vs_api = vs_twin;
+         fs_api = fs_twin;
+      }
    }
 
-   struct hk_shader *vs =
-      &gfx->shaders[MESA_SHADER_VERTEX]->variants[HK_VS_VARIANT_HW];
-   struct hk_shader *fs = hk_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT], 1);
+   /* Late-descriptor lazy-twin VS/FS shaders with unpromoted emulation sources
+    * are admitted and recorded as HK_LAZY_TWIN_SITE_FS2CS sites in
+    * hk_fs2cs_execute_pending() so submit-time patching upgrades the fused
+    * CDM dispatch if emulation activates after vkEndCommandBuffer(). */
+   if (unlikely((fs2cs_shader_has_late_lazy_source(vs_api) &&
+                 !vs_api->lazy_twin_ref) ||
+                (fs2cs_shader_has_late_lazy_source(fs_api) &&
+                 !fs_api->lazy_twin_ref)))
+      return false;
+
+   struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = hk_fs_variant(fs_api, 1);
    if (!vs || !fs || !vs->fs2cs_nir || !fs->fs2cs_nir)
       return false;
 
@@ -519,9 +545,20 @@ hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
    if (pbe_set >= HK_MAX_SETS)
       return false;
 
+   if (vs_api_out)
+      *vs_api_out = vs_api;
+   if (fs_api_out)
+      *fs_api_out = fs_api;
    *vs_out = vs;
    *fs_out = fs;
    return true;
+}
+
+bool
+hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
+                           struct hk_shader **fs_out)
+{
+   return hk_fs2cs_resolve_bound_shaders(cmd, NULL, NULL, vs_out, fs_out);
 }
 
 bool
@@ -908,8 +945,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
 
+   struct hk_api_shader *vs_api = NULL, *fs_api = NULL;
    struct hk_shader *vs = NULL, *fs = NULL;
-   if (!hk_fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
+   if (!hk_fs2cs_resolve_bound_shaders(cmd, &vs_api, &fs_api, &vs, &fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
       return false;
    }
@@ -1210,8 +1248,6 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
     * either bound shader carries an unpromoted late-descriptor lazy-twin
     * source, snapshot the full root table so submit-time patching can rebuild
     * constants and uniform DMA ranges for the promoted twin. */
-   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
-   struct hk_api_shader *fs_api = gfx->shaders[MESA_SHADER_FRAGMENT];
    const bool needs_lazy_site =
       fs2cs_shader_has_late_lazy_source(vs_api) ||
       fs2cs_shader_has_late_lazy_source(fs_api);

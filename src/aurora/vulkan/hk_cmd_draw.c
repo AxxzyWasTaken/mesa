@@ -10818,7 +10818,6 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
-   hk_fs2cs_flush_pending(cmd);
    hk_cmd_mark_gfx_used(cmd);
 
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
@@ -10943,6 +10942,8 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
        (stage != MESA_SHADER_GEOMETRY ||
         cmd->state.gfx.folded_gs == new_folded_gs))
       return;
+
+   hk_fs2cs_flush_pending(cmd);
 
    const uint32_t stage_bit = BITFIELD_BIT(stage);
    const struct hk_api_shader *src_shader = upgraded_tier1 ? tier0_orig : shader;
