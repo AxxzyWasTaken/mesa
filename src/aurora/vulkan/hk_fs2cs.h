@@ -43,6 +43,8 @@ enum hk_fs2cs_topology {
    HK_FS2CS_TOPO_TRI_FAN = 2,
 };
 
+#define HK_FS2CS_MAX_COALESCED_BATCH 512u
+
 #define HK_FS2CS_MAX_RTS 4
 
 enum hk_fs2cs_rt_base_type {

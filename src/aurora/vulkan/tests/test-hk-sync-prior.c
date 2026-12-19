@@ -557,10 +557,12 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+static bool test_fs2cs_enabled = false;
+
 bool
 hk_fs2cs_enabled(void)
 {
-   return false;
+   return test_fs2cs_enabled;
 }
 
 void
@@ -9554,6 +9556,134 @@ test_robust_index_pre_gfx_sync(void)
 }
 
 static void
+test_m5_fs2cs_compute_coalesce(void)
+{
+   test_fs2cs_enabled = true;
+   /* 1. COMPUTE -> barrier(COMPUTE -> GFX) -> empty primary render pass on M5:
+    *    hk_sync_stream_created() and hk_sync_first_render_stream() defer
+    *    closing the plain compute stream so FS2CS can coalesce into it. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *vdm = test_alloc(sizeof(*vdm));
+      vdm->type = HK_CS_VDM;
+      vdm->g17p_pass_begins = true;
+      list_addtail(&vdm->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm;
+      hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+
+      T("M5 compute->FS2CS: hk_sync_stream_created defers closing compute cs",
+        cmd->current_cs.cs == cs && vdm->sync.dep[HK_SYNC_CDM].cut == cs);
+
+      hk_sync_first_render_stream(cmd, vdm);
+      T("M5 compute->FS2CS: hk_sync_first_render_stream keeps compute cs open",
+        cmd->current_cs.cs == cs);
+
+      T("M5 compute->FS2CS: hk_sync_can_reuse_fs2cs_cs admits compute cs",
+        hk_sync_can_reuse_fs2cs_cs(cmd, vdm, cs));
+
+      hk_sync_replace_render_into_cs(cmd, vdm, cs, HK_SYNC_GFX);
+      T("M5 compute->FS2CS: replace_render_into_cs unions GFX into compute cs",
+        (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) ==
+           (HK_SYNC_GFX | HK_SYNC_COMPUTE));
+   }
+
+   /* 2. FS2CS -> barrier(GFX -> COMPUTE) -> plain COMPUTE on M5:
+    *    hk_sync_check_cs() keeps the FS2CS stream open and unions COMPUTE. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      hk_sync_check_cs(cmd);
+      T("M5 FS2CS->compute: hk_sync_check_cs keeps FS2CS stream open",
+        cmd->current_cs.cs == cs &&
+        (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM)) ==
+           (HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM));
+   }
+
+   /* 3. FS2CS -> non-compute CDM work (XFER, ALL/query-copy, QRESET, AS build)
+    *    on M5: hk_sync_check_cs() must still split the FS2CS stream. */
+   const uint16_t split_kinds[] = {
+      HK_SYNC_XFER,
+      HK_SYNC_ALL,
+      HK_SYNC_QRESET,
+      HK_SYNC_STAMP,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(split_kinds); ++i) {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+
+      cmd->sync.kind_override = split_kinds[i];
+      hk_sync_check_cs(cmd);
+      cmd->sync.kind_override = 0;
+      T("M5 FS2CS->non-compute kind closes FS2CS stream",
+        cmd->current_cs.cs == NULL);
+   }
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+
+      cmd->state.as_build_recording = true;
+      hk_sync_check_cs(cmd);
+      cmd->state.as_build_recording = false;
+      T("M5 FS2CS->AS build recording closes FS2CS stream",
+        cmd->current_cs.cs == NULL);
+   }
+
+   /* 4. Unsafe open compute streams (as_build, m5_native_rq,
+    *    cdm_barrier_split, query_access, timestamp) must NOT defer closing
+    *    ahead of a render. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+      if (mode == 0)
+         cs->as_build = true;
+      else if (mode == 1)
+         cs->m5_native_rq = true;
+      else if (mode == 2)
+         cs->cdm_barrier_split = true;
+      else if (mode == 3)
+         cs->query_access = true;
+      else
+         cs->timestamp.end.handle = 1;
+
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *vdm = test_alloc(sizeof(*vdm));
+      vdm->type = HK_CS_VDM;
+      vdm->g17p_pass_begins = true;
+      list_addtail(&vdm->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm;
+      hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+
+      T("M5 unsafe compute stream closes immediately before render",
+        cmd->current_cs.cs == NULL);
+   }
+   test_fs2cs_enabled = false;
+}
+
+static void
 test_alias_bit_exact_va_bloom(void)
 {
    /* 1. Non-overlapping ALIAS_BIT placed images in the same VkDeviceMemory get
@@ -11948,6 +12078,7 @@ main(void)
    test_robust_index_pre_gfx_sync();
    test_pre_gfx_wait_all_clears_narrowing();
    test_alias_bit_exact_va_bloom();
+   test_m5_fs2cs_compute_coalesce();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

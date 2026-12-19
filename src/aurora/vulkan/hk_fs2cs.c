@@ -25,8 +25,6 @@
 #include "util/u_math.h"
 #include "vk_format.h"
 
-#define HK_FS2CS_MAX_COALESCED_BATCH 512
-
 static int hk_fs2cs_env_cache = -1;
 static int hk_fs2cs_stats_env_cache = -1;
 static int hk_fs2cs_allow_txd_cache = -1;
@@ -1241,9 +1239,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
 
    struct hk_cs *open_cs = cmd->current_cs.cs;
    const bool can_coalesce =
-      open_cs && open_cs->type == HK_CS_CDM &&
-      (open_cs->sync.kind & HK_SYNC_GFX) && !open_cs->g18_dispatch_sealed &&
-      open_cs->stats.cmds < HK_FS2CS_MAX_COALESCED_BATCH &&
+      hk_fs2cs_cs_coalesceable(open_cs) &&
       hk_sync_can_reuse_fs2cs_cs(cmd, vdm_cs, open_cs);
 
    if (can_coalesce) {
