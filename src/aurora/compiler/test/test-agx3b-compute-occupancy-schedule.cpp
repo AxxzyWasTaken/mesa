@@ -2024,3 +2024,81 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3bFlatVertexOverlapsWithinOccupancyStep
    int peak_hi = 0;
    EXPECT_EQ(run_vertex(90, &peak_hi), 1u);
 }
+
+/* AGX3B occupancy lifting steps beyond 2 tiers while each trial remains clean,
+ * and allows bounded scoreboard wait-carrier slack (1 per 512 native
+ * instructions, clamped to [2, 32]) only when spills, scratch, loop drains and
+ * control-flow drains do not regress. */
+TEST_F(Agx3bComputeOccupancySchedule, MultiStepOccupancyAndCarrierSlackGate)
+{
+   EXPECT_EQ(agx_occupancy_lift_max_steps(true), 6u);
+   EXPECT_EQ(agx_occupancy_lift_max_steps(false), 2u);
+
+   struct agx_shader_info base = {};
+   struct agx_shader_info cand = {};
+   base.stats.native = 256;
+   base.stats.cf_drains = 1;
+   cand.stats.cf_drains = 1;
+
+   /* Minimum floor of 2 carriers on small clean lifts. */
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                576, 704),
+             2u);
+
+   /* Proportional scaling (1 carrier per 512 native instructions). */
+   base.stats.native = 4096;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                576, 704),
+             8u);
+
+   /* Hard cap at 32 carriers on very large shaders. */
+   base.stats.native = 30000;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                576, 704),
+             32u);
+
+   /* Reject non-AGX3B, target == 0, spilling base, or non-increasing threads. */
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(false, 144, false, &base, &cand,
+                                                576, 704),
+             0u);
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 0, false, &base, &cand,
+                                                576, 704),
+             0u);
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, true, &base, &cand,
+                                                576, 704),
+             0u);
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &cand,
+                                                704, 704),
+             0u);
+
+   /* Reject candidate spills, scratch, loop drains, or extra cf_drains. */
+   struct agx_shader_info bad = cand;
+   bad.stats.spills = 1;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.stats.fills = 1;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.scratch_size = 16;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.stats.loop_cf_drains = 1;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+
+   bad = cand;
+   bad.stats.cf_drains = 2;
+   EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
+                                                576, 704),
+             0u);
+}
