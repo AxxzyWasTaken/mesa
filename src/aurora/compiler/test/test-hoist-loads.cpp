@@ -2841,3 +2841,84 @@ TEST_F(HoistLoads, Agx3BFsSpillRaHoistBetterGate)
    bad.stats.carriers = base.stats.carriers + 1;
    EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad, 16));
 }
+
+TEST_F(HoistLoads, Agx3BComputeSpillRaCapHoist)
+{
+   /* Verify per-block RA-capped load hoisting on spilling AGX3B compute
+    * shaders (AGX_HOIST_RA_CAP_TIER_SAFE): a peak block stays capped while a
+    * non-peak block still hoists loads to its start. */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->m5_hoist_ra_cap = 8;
+
+   agx_block *peak_blk = agx_start_block(b->shader);
+   agx_block *nonpeak_blk = agx_test_block(b->shader);
+   agx_block_add_successor(peak_blk, nonpeak_blk);
+
+   agx_index x0 = agx_mov_imm(b, 32, 1);
+   agx_index x1 = agx_mov_imm(b, 32, 2);
+   agx_index x2 = agx_mov_imm(b, 32, 3);
+   agx_index x3 = agx_mov_imm(b, 32, 4);
+   agx_index x4 = agx_mov_imm(b, 32, 5);
+   agx_index s0 = agx_fadd(b, x0, x1);
+   agx_index s1 = agx_fadd(b, x2, x3);
+   agx_index s2 = agx_fadd(b, s0, s1);
+   agx_index s3 = agx_fadd(b, s2, x4);
+   agx_index v0 = load(b, agx_immediate(0), false);
+   agx_unit_test(b, s3);
+   agx_unit_test(b, v0);
+
+   agx_builder nb = agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+   agx_index y0 = agx_mov_imm(&nb, 32, 7);
+   agx_index v1 = load(&nb, agx_immediate(4), false);
+   agx_unit_test(&nb, y0);
+   agx_unit_test(&nb, v1);
+
+   EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+   unsigned peak_pos = ~0u, nonpeak_pos = ~0u, idx = 0;
+   agx_foreach_instr_in_block(peak_blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         peak_pos = idx;
+      idx++;
+   }
+   idx = 0;
+   agx_foreach_instr_in_block(nonpeak_blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         nonpeak_pos = idx;
+      idx++;
+   }
+
+   EXPECT_GT(peak_pos, 0u);
+   EXPECT_EQ(nonpeak_pos, 0u);
+   agx_validate(b->shader, "agx3b compute per-block hoist ra cap");
+
+   /* Also verify agx3c_fs_spill_ra_hoist_better() guards compute shared_loads
+    * regressions while accepting strict compute spill reductions. */
+   agx_shader_info base = {};
+   base.nr_gprs = 191;
+   base.device_loads = 64;
+   base.shared_loads = 16;
+   base.stats.spills = 40;
+   base.stats.fills = 48;
+   base.stats.scratch = 120;
+   base.stats.carriers = 20;
+   base.stats.instrs = 16000;
+   base.stats.native = 16500;
+
+   agx_shader_info cand = base;
+   cand.stats.spills = 32;
+   cand.stats.fills = 38;
+   cand.stats.scratch = 108;
+   EXPECT_TRUE(agx3c_fs_spill_ra_hoist_better(&base, &cand, 16));
+
+   agx_shader_info bad_shared = cand;
+   bad_shared.shared_loads = base.shared_loads + 1;
+   EXPECT_FALSE(agx3c_fs_spill_ra_hoist_better(&base, &bad_shared, 16));
+}
