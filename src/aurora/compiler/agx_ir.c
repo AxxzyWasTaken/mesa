@@ -67,7 +67,8 @@ agx_reconverged_mrt_tail(agx_context *ctx)
     * agx_block::divergent here: after-blocks are conservatively allocated
     * before emit_if decrements the nesting counter.
     */
-   if (ctx->indexed_nir_blocks[nir_tail->index] != tail ||
+   if (nir_tail->index >= ctx->num_indexed_nir_blocks ||
+       ctx->indexed_nir_blocks[nir_tail->index] != tail ||
        agx_num_successors(tail) != 0)
       return NULL;
 

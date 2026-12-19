@@ -20807,7 +20807,7 @@ agx_clone_instr(agx_context *dst_ctx, const agx_instr *I,
    return ni;
 }
 
-static agx_context *
+agx_context *
 agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
                       struct agx_shader_key *key, struct agx_shader_info *out)
 {
@@ -20835,7 +20835,10 @@ agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
    dst->key = key;
    dst->out = out;
    dst->allocated_vec = _mesa_hash_table_u64_create(dst);
+   /* Remapped below: agx_reconverged_mrt_tail() finds the reconverged
+    * fragment tail through this table after instruction selection. */
    dst->indexed_nir_blocks = NULL;
+   dst->num_indexed_nir_blocks = 0;
    dst->folded_norm_bcsels = NULL;
    dst->current_block = NULL;
    dst->break_block = NULL;
@@ -20893,6 +20896,21 @@ agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
          if (unlikely(!ni))
             goto fail;
          list_addtail(&ni->link, &nb->instructions);
+      }
+   }
+
+   if (src->indexed_nir_blocks && src->num_indexed_nir_blocks) {
+      dst->indexed_nir_blocks =
+         rzalloc_array(dst, agx_block *, src->num_indexed_nir_blocks);
+      if (unlikely(!dst->indexed_nir_blocks))
+         goto fail;
+      dst->num_indexed_nir_blocks = src->num_indexed_nir_blocks;
+      for (unsigned i = 0; i < src->num_indexed_nir_blocks; ++i) {
+         const agx_block *ob = src->indexed_nir_blocks[i];
+         if (ob) {
+            assert(ob->index < max_idx && bmap[ob->index] != NULL);
+            dst->indexed_nir_blocks[i] = bmap[ob->index];
+         }
       }
    }
 
@@ -21085,6 +21103,7 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
    ctx->stage = nir->info.stage;
    ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
    ctx->indexed_nir_blocks = rzalloc_array(ctx, agx_block *, impl->num_blocks);
+   ctx->num_indexed_nir_blocks = impl->num_blocks;
    list_inithead(&ctx->blocks);
 
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {

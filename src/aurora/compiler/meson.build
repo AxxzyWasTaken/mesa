@@ -956,6 +956,7 @@ if with_tests
          'test/test-uniform-remat.cpp',
          'test/test-lower-pseudo.cpp',
          'test/test-lower-parallel-copy.cpp',
+         'test/test-clone-pre-ilp.cpp',
          'test/test-lower-spill.cpp',
          'test/test-repair-ssa.cpp',
          'test/test-preamble-image-payload.cpp',
