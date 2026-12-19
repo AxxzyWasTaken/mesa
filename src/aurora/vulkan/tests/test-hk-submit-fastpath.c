@@ -179,6 +179,41 @@ test_submit_flags(void)
    agg = hk_submit_aggregate_flags(&sub3, &err);
    assert(err == &err_cb.vk);
    assert(agg == 0);
+
+   /* Precomputed submit_summary fields match the streams and sync state. */
+   struct hk_cmd_buffer sum_cb;
+   init_cmd(&sum_cb, &dev);
+   struct hk_cs s_cdm0 = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
+   struct hk_cs s_vdm = {.type = HK_CS_VDM, .stats = {.cmds = 1}};
+   struct hk_cs s_cdm1 = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
+   s_cdm0.ts_qresets.size = 1;
+   s_cdm1.host_qcopies.size = 1;
+   list_addtail(&s_cdm0.node, &sum_cb.control_streams);
+   list_addtail(&s_vdm.node, &sum_cb.control_streams);
+   list_addtail(&s_cdm1.node, &sum_cb.control_streams);
+   sum_cb.sync.req[0][HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   sum_cb.sync.att_barrier_vdm = &s_vdm;
+   sum_cb.sync.last[0][HK_SYNC_VDM] = &s_vdm;
+   hk_cmd_buffer_finalize_submit_flags(&sum_cb);
+   assert(sum_cb.submit_summary.sq_count[HK_SYNC_VDM] == 1);
+   assert(sum_cb.submit_summary.sq_count[HK_SYNC_CDM] == 2);
+   assert(!sum_cb.submit_summary.has_single_stream);
+   assert(sum_cb.submit_summary.has_host_qreset);
+   assert(sum_cb.submit_summary.has_host_qcopy);
+   assert(sum_cb.submit_summary.has_head_vdm_edge);
+   assert(sum_cb.submit_summary.has_tail_vdm_edge);
+   assert(sum_cb.submit_summary.req_mask[HK_SYNC_CDM] == BITFIELD_BIT(0));
+   assert(sum_cb.submit_summary.req_mask[HK_SYNC_VDM] == HK_SYNC_GFX_FRAG);
+   assert(sum_cb.submit_summary.last_mask[HK_SYNC_VDM] == BITFIELD_BIT(0));
+   assert(sum_cb.submit_summary.last_mask[HK_SYNC_CDM] == 0);
+   assert(sum_cb.submit_summary.est_payload_bytes > 0);
+   assert(empty_cb.submit_summary.sq_count[HK_SYNC_VDM] == 0 &&
+          empty_cb.submit_summary.sq_count[HK_SYNC_CDM] == 0 &&
+          !empty_cb.submit_summary.has_head_vdm_edge &&
+          !empty_cb.submit_summary.has_tail_vdm_edge);
+   assert(cdm_cb.submit_summary.has_single_stream &&
+          !cdm_cb.submit_summary.has_head_vdm_edge &&
+          !cdm_cb.submit_summary.has_tail_vdm_edge);
 }
 
 static void

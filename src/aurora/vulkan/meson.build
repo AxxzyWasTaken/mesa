@@ -1433,6 +1433,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_constant_data_store', executable('hk_constant_data_store_test',
+    files('tests/test-hk-constant-data-store.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps, idep_vtn], link_with : [libhk, libasahi_lib, libasahi_compiler],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_rq_keep_loops', executable('hk_rq_keep_loops_test',
     files('tests/test-hk-rq-keep-loops.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2078,6 +2084,24 @@ if with_tests
     files('tests/agx3b_vulkan_gpl_fast_link.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_inline_blend_async = executable(
+    'brl-vulkan-inline-blend-async',
+    files('tests/brl_vulkan_inline_blend_async.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  brl_vulkan_inline_blend_mrt_effects = executable(
+    'brl-vulkan-inline-blend-mrt-effects',
+    files('tests/brl_vulkan_inline_blend_mrt_effects.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan'), cc.find_library('m')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )

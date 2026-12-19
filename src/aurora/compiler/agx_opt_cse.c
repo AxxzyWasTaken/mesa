@@ -245,7 +245,6 @@ cse_block_pressure(agx_context *ctx, agx_block *block, unsigned position,
 {
    unsigned peak = 0, count = agx_reserved_registers(ctx);
 
-   memset(live, 0, BITSET_BYTES(ctx->alloc));
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
       BITSET_SET(live, v);
       count += sizes[v];
@@ -279,6 +278,15 @@ cse_block_pressure(agx_context *ctx, agx_block *block, unsigned position,
       peak = MAX2(peak, here);
    }
 
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+      BITSET_CLEAR(live, v);
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op != AGX_OPCODE_PHI) {
+         agx_foreach_ssa_src(I, s)
+            BITSET_CLEAR(live, I->src[s].value);
+      }
+   }
+
    return peak;
 }
 
@@ -292,11 +300,9 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
    bool changed = false;
    struct set *instr_set = _mesa_set_create(NULL, hash_instr, instrs_equal);
    agx_index *replacement = calloc(ctx->alloc, sizeof(*replacement));
-   unsigned replacement_start = ctx->alloc;
-   unsigned replacement_end = 0;
+   struct util_dynarray touched_repl = UTIL_DYNARRAY_INIT;
    unsigned *last = NULL;
-   unsigned last_start = ctx->alloc;
-   unsigned last_end = 0;
+   struct util_dynarray touched_last = UTIL_DYNARRAY_INIT;
    BITSET_WORD *pinned = NULL;
    if (require_overlap) {
       last = calloc(ctx->alloc, sizeof(*last));
@@ -321,7 +327,12 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
    unsigned peak = 0;
    if (mode == CSE_BOUNDED) {
       sizes = calloc(ctx->alloc, sizeof(*sizes));
-      live = ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);
+      if (ctx->alloc <= 4096) {
+         memset(stack_live, 0, BITSET_BYTES(ctx->alloc));
+         live = stack_live;
+      } else {
+         live = BITSET_CALLOC(ctx->alloc);
+      }
       block_offsets = malloc((ctx->num_blocks + 1) * sizeof(*block_offsets));
       unsigned total = 0;
       unsigned b = 0;
@@ -357,12 +368,9 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
 
    unsigned block_idx = 0;
    agx_foreach_block(ctx, block) {
-      if (replacement_start < replacement_end) {
-         memset(replacement + replacement_start, 0,
-                sizeof(*replacement) * (replacement_end - replacement_start));
-      }
-      replacement_start = ctx->alloc;
-      replacement_end = 0;
+      util_dynarray_foreach(&touched_repl, unsigned, v)
+         replacement[*v] = agx_null();
+      util_dynarray_clear(&touched_repl);
       _mesa_set_clear(instr_set, NULL);
       unsigned *pressure =
          mode == CSE_BOUNDED ? all_pressure + block_offsets[block_idx] : NULL;
@@ -370,29 +378,26 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
 
       bool has_live_out = false;
       if (require_overlap) {
-         if (last_start < last_end) {
-            memset(last + last_start, 0,
-                   sizeof(*last) * (last_end - last_start));
-         }
-         last_start = ctx->alloc;
-         last_end = 0;
+         util_dynarray_foreach(&touched_last, unsigned, v)
+            last[*v] = 0;
+         util_dynarray_clear(&touched_last);
          unsigned position = 0;
          agx_foreach_instr_in_block(block, I) {
             ++position;
             if (I->op != AGX_OPCODE_PHI) {
                agx_foreach_ssa_src(I, s) {
                   const unsigned v = I->src[s].value;
+                  if (last[v] == 0)
+                     util_dynarray_append(&touched_last, v);
                   last[v] = position;
-                  last_start = MIN2(last_start, v);
-                  last_end = MAX2(last_end, v + 1);
                }
             }
          }
          U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
             has_live_out = true;
+            if (last[v] == 0)
+               util_dynarray_append(&touched_last, v);
             last[v] = position;
-            last_start = MIN2(last_start, v);
-            last_end = MAX2(last_end, v + 1);
          }
       }
 
@@ -464,9 +469,9 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
                         pressure[p] += sizes[a];
                   }
                   if (last[b] > last[a]) {
+                     if (last[a] == 0)
+                        util_dynarray_append(&touched_last, a);
                      last[a] = last[b];
-                     last_start = MIN2(last_start, a);
-                     last_end = MAX2(last_end, a + 1);
                   }
                }
             }
@@ -474,14 +479,16 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
             changed = true;
             agx_foreach_dest(instr, d) {
                const unsigned dest = instr->dest[d].value;
+               if (agx_is_null(replacement[dest]))
+                  util_dynarray_append(&touched_repl, dest);
                replacement[dest] = match->dest[d];
-               replacement_start = MIN2(replacement_start, dest);
-               replacement_end = MAX2(replacement_end, dest + 1);
             }
          }
       }
    }
 
+   util_dynarray_fini(&touched_last);
+   util_dynarray_fini(&touched_repl);
    free(pinned);
    free(last);
    free(sizes);

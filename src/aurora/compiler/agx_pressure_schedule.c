@@ -35,8 +35,10 @@ struct sched_ctx {
    uint8_t *def_size;
    int32_t *use_head;
    struct util_dynarray *use_pool;
-   unsigned touched_start;
-   unsigned touched_end;
+   struct util_dynarray *touched_defs;
+   struct util_dynarray *touched_uses;
+   BITSET_WORD *defined_in_dag;
+   BITSET_WORD *live_after_dag;
 };
 
 struct sched_node {
@@ -143,8 +145,7 @@ add_uniform_dependencies(struct util_dynarray *nodes, void *memctx)
 
 struct sched_dag_state {
    struct sched_node **last_write;
-   unsigned start;
-   unsigned end;
+   struct util_dynarray touched_writes;
 
    /* Allocations of the last ilp_schedule_block() call */
    void *scratch;
@@ -185,12 +186,12 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
 
    if (!state->last_write) {
       state->last_write = calloc(ctx->alloc, sizeof(*state->last_write));
-   } else if (state->start < state->end) {
-      memset(state->last_write + state->start, 0,
-             (state->end - state->start) * sizeof(*state->last_write));
+      util_dynarray_init(&state->touched_writes, NULL);
+   } else {
+      util_dynarray_foreach(&state->touched_writes, unsigned, v)
+         state->last_write[*v] = NULL;
+      util_dynarray_clear(&state->touched_writes);
    }
-   state->start = ctx->alloc;
-   state->end = 0;
    struct sched_node **last_write = state->last_write;
    struct sched_node *coverage = NULL;
    struct sched_node *preload = NULL;
@@ -258,9 +259,9 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
       agx_foreach_ssa_dest(I, d) {
          assert(I->dest[d].value < ctx->alloc);
          const unsigned dest = I->dest[d].value;
+         if (!last_write[dest])
+            util_dynarray_append(&state->touched_writes, dest);
          last_write[dest] = node;
-         state->start = MIN2(state->start, dest);
-         state->end = MAX2(state->end, dest + 1);
       }
 
       /* Classify the instruction and add dependencies according to the class */
@@ -556,6 +557,17 @@ restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
 }
 
 static void
+clear_block_live(BITSET_WORD *live, const agx_block *block)
+{
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+      BITSET_CLEAR(live, v);
+   agx_foreach_instr_in_block(block, I) {
+      agx_foreach_ssa_src(I, s)
+         BITSET_CLEAR(live, I->src[s].value);
+   }
+}
+
+static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
                         signed spill_budget, bool lifo_collect,
@@ -575,7 +587,6 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    int64_t orig_excess = 0;
    signed live_out_halves = 0;
 
-   memset(s->live, 0, BITSET_BYTES(ctx->alloc));
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
       BITSET_SET(s->live, v);
       live_out_halves += s->def_size[v];
@@ -589,18 +600,17 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       sched_liveness_update_dense(s->live, I);
    }
 
-   memset(s->live, 0, BITSET_BYTES(ctx->alloc));
+   clear_block_live(s->live, block);
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_SET(s->live, v);
 
    /* Initialize per-node deltas and incremental def/use tables */
-   if (s->touched_start < s->touched_end) {
-      const unsigned span = s->touched_end - s->touched_start;
-      memset(s->def_node + s->touched_start, 0, span * sizeof(*s->def_node));
-      memset(s->use_head + s->touched_start, -1, span * sizeof(*s->use_head));
-   }
-   s->touched_start = ctx->alloc;
-   s->touched_end = 0;
+   util_dynarray_foreach(s->touched_defs, unsigned, v)
+      s->def_node[*v] = NULL;
+   util_dynarray_clear(s->touched_defs);
+   util_dynarray_foreach(s->touched_uses, unsigned, v)
+      s->use_head[*v] = -1;
+   util_dynarray_clear(s->touched_uses);
    util_dynarray_clear(s->use_pool);
 
    util_dynarray_foreach(all_nodes, struct sched_node *, np) {
@@ -611,10 +621,10 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       agx_foreach_ssa_dest(I, d) {
          const unsigned v = I->dest[d].value;
          const uint8_t sz = agx_index_size_16(I->dest[d]);
+         if (!s->def_node[v])
+            util_dynarray_append(s->touched_defs, v);
          s->def_node[v] = node;
          s->def_size[v] = sz;
-         s->touched_start = MIN2(s->touched_start, v);
-         s->touched_end = MAX2(s->touched_end, v + 1);
          if (BITSET_TEST(s->live, v))
             delta -= sz;
       }
@@ -640,9 +650,9 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             .size16 = sz,
          };
          util_dynarray_append(s->use_pool, entry);
+         if (s->use_head[v] < 0)
+            util_dynarray_append(s->touched_uses, v);
          s->use_head[v] = entry_idx;
-         s->touched_start = MIN2(s->touched_start, v);
-         s->touched_end = MAX2(s->touched_end, v + 1);
          if (!BITSET_TEST(s->live, v))
             delta += sz;
       }
@@ -660,8 +670,12 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
        * A pure subtree whose descendants kill more live-in halves than its
        * output size shrinks pressure when placed at the top of the block
        * (scheduled last in bottom-up order). */
-      BITSET_WORD *defined_in_dag = BITSET_CALLOC(ctx->alloc);
-      BITSET_WORD *live_after_dag = BITSET_CALLOC(ctx->alloc);
+      if (!s->defined_in_dag)
+         s->defined_in_dag = BITSET_CALLOC(ctx->alloc);
+      if (!s->live_after_dag)
+         s->live_after_dag = BITSET_CALLOC(ctx->alloc);
+      BITSET_WORD *defined_in_dag = s->defined_in_dag;
+      BITSET_WORD *live_after_dag = s->live_after_dag;
       uint16_t *kill_in = calloc(nr_dag, sizeof(*kill_in));
       if (defined_in_dag && live_after_dag && kill_in) {
          U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
@@ -716,9 +730,13 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                nu->defers_live_in = kill_in[u] > dsz;
             }
          }
+         util_dynarray_foreach(all_nodes, struct sched_node *, np) {
+            const agx_instr *I = (*np)->instr;
+            agx_foreach_ssa_dest(I, d)
+               BITSET_CLEAR(defined_in_dag, I->dest[d].value);
+         }
+         clear_block_live(live_after_dag, block);
       }
-      free(defined_in_dag);
-      free(live_after_dag);
       free(kill_in);
    }
 
@@ -737,6 +755,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       schedule[nr_ins++] = node;
       sched_apply_instr(s, node->instr);
    }
+
+   clear_block_live(s->live, block);
 
    if (out_peak)
       *out_peak = live_out_halves + MIN2(orig_max_pressure, max_pressure);
@@ -768,7 +788,6 @@ static int64_t
 block_remat_excess(const agx_context *ctx, const agx_block *block,
                    const uint8_t *weight16, signed budget, BITSET_WORD *live)
 {
-   memset(live, 0, BITSET_BYTES(ctx->alloc));
    signed cur = 0;
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
       BITSET_SET(live, v);
@@ -793,6 +812,7 @@ block_remat_excess(const agx_context *ctx, const agx_block *block,
       if (cur > budget)
          excess += (int64_t)(cur - budget);
    }
+   clear_block_live(live, block);
    return excess;
 }
 
@@ -868,8 +888,13 @@ agx_pressure_schedule(agx_context *ctx)
 
    agx_compute_liveness(ctx);
    BITSET_DECLARE(stack_live, 4096);
-   BITSET_WORD *live =
-      ctx->alloc <= 4096 ? stack_live : BITSET_CALLOC(ctx->alloc);
+   BITSET_WORD *live;
+   if (ctx->alloc <= 4096) {
+      memset(stack_live, 0, BITSET_BYTES(ctx->alloc));
+      live = stack_live;
+   } else {
+      live = BITSET_CALLOC(ctx->alloc);
+   }
    struct sched_node **def_node = calloc(ctx->alloc, sizeof(*def_node));
    uint8_t *def_size = calloc(ctx->alloc, sizeof(*def_size));
    agx_foreach_instr_global(ctx, I) {
@@ -880,6 +905,8 @@ agx_pressure_schedule(agx_context *ctx)
    memset(use_head, -1, ctx->alloc * sizeof(*use_head));
    struct util_dynarray use_pool = UTIL_DYNARRAY_INIT;
    struct util_dynarray all_nodes = UTIL_DYNARRAY_INIT;
+   struct util_dynarray touched_defs = UTIL_DYNARRAY_INIT;
+   struct util_dynarray touched_uses = UTIL_DYNARRAY_INIT;
 
    struct sched_ctx sctx = {
       .live = live,
@@ -887,8 +914,8 @@ agx_pressure_schedule(agx_context *ctx)
       .def_size = def_size,
       .use_head = use_head,
       .use_pool = &use_pool,
-      .touched_start = ctx->alloc,
-      .touched_end = 0,
+      .touched_defs = &touched_defs,
+      .touched_uses = &touched_uses,
    };
 
    const bool is_agx3 =
@@ -1218,6 +1245,10 @@ agx_pressure_schedule(agx_context *ctx)
          I->src[s].kill = false;
    }
 
+   free(sctx.live_after_dag);
+   free(sctx.defined_in_dag);
+   util_dynarray_fini(&touched_uses);
+   util_dynarray_fini(&touched_defs);
    util_dynarray_fini(&all_nodes);
    util_dynarray_fini(&use_pool);
    free(use_head);
@@ -1225,6 +1256,8 @@ agx_pressure_schedule(agx_context *ctx)
    free(def_node);
    if (live != stack_live)
       free(live);
+   if (dag_state.last_write)
+      util_dynarray_fini(&dag_state.touched_writes);
    free(dag_state.last_write);
    ralloc_free(memctx);
 }
@@ -6458,6 +6491,8 @@ agx_ilp_schedule(agx_context *ctx)
          I->src[s].kill = false;
    }
 
+   if (dag_state.last_write)
+      util_dynarray_fini(&dag_state.touched_writes);
    free(dag_state.last_write);
    ralloc_free(memctx);
 }

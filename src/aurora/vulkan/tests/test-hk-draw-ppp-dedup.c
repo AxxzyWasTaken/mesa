@@ -298,13 +298,14 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    CHECK(!hk_ppp_record_cache_lookup(&f->cmd, cull_rec.bytes, cull_rec.length,
                                      &cull_va));
 
-   /* 4-entry M5 pack memo keeps 4 alternating materials hot with 0 misses. */
-   for (unsigned i = 0; i < 4; ++i) {
+   /* 16-entry hash-indexed M5 pack memo keeps alternating materials hot and
+    * patches fragment_program in place when only the FS VA changes. */
+   for (unsigned i = 0; i < 5; ++i) {
       CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]) == NULL);
       hk_m5_ppp_pack_memo_insert(&f->cmd, &fields[i], &cores[i]);
    }
    for (unsigned pass = 0; pass < 3; ++pass) {
-      for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned i = 0; i < 5; ++i) {
          const struct agx_ppp_hal300_graphics_core *hit =
             hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
          CHECK(hit != NULL);
@@ -312,11 +313,17 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
       }
    }
 
-   /* 5th distinct material evicts slot 0 while keeping slots 1..3 warm. */
-   hk_m5_ppp_pack_memo_insert(&f->cmd, &fields[4], &cores[4]);
-   CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[0]) == NULL);
-   for (unsigned i = 1; i <= 4; ++i)
-      CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]) != NULL);
+   /* Changing only fragment_program hits the normalized memo entry and
+    * produces the exact same bytes as a fresh full pack. */
+   struct agx_ppp_hal300_graphics_fields repatched_f = fields[0];
+   repatched_f.fragment_program = UINT64_C(0x100024600);
+   struct agx_ppp_hal300_graphics_core expected_repatched, got_repatched;
+   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17S, &repatched_f,
+                                           &expected_repatched));
+   CHECK(hk_m5_ppp_pack_memo_get_or_pack(&f->cmd, AGX_CHIP_G17S, &repatched_f,
+                                         &got_repatched));
+   CHECK(memcmp(&got_repatched, &expected_repatched,
+                sizeof(expected_repatched)) == 0);
 
    /* Command-buffer reset clears BO-backed PPP record cache while keeping the
     * pure-function M5 pack memo warm across resets. */
@@ -328,8 +335,7 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    f->cmd.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
    hk_reset_cmd_buffer_quiesced(&f->cmd, 0, true);
    CHECK(!f->cmd.used_ppp_record_cache);
-   CHECK(hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[0]) == NULL);
-   for (unsigned i = 1; i <= 4; ++i) {
+   for (unsigned i = 0; i < 5; ++i) {
       const struct agx_ppp_hal300_graphics_core *hit =
          hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
       CHECK(hit != NULL && memcmp(hit, &cores[i], sizeof(cores[i])) == 0);

@@ -93,11 +93,11 @@ fixture_fini(struct fixture *f)
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
 }
 
-/* 1. Verify HK_G17P_LAUNCH_SLOTS == 32 and VS-mixed FS slot distribution. */
+/* 1. Verify HK_G17P_LAUNCH_SLOTS == 64 and VS-mixed FS slot distribution. */
 static void
 test_launch_slot_hash_distribution(void)
 {
-   static_assert(HK_G17P_LAUNCH_SLOTS == 32, "expected 32 launch slots");
+   static_assert(HK_G17P_LAUNCH_SLOTS == 64, "expected 64 launch slots");
 
    /* One shared linked FS paired with 16 distinct hardware VS variants across
     * common allocation strides must spread across distinct slots instead of
@@ -112,30 +112,30 @@ test_launch_slot_hash_distribution(void)
       4096,
    };
    for (unsigned s = 0; s < ARRAY_SIZE(strides); ++s) {
-      uint32_t seen = 0;
+      uint64_t seen = 0;
       for (unsigned i = 0; i < 16; ++i) {
          const struct hk_shader *vs =
             (const struct hk_shader *)(uintptr_t)(0x7f5500000000ULL +
                                                   i * strides[s]);
          const unsigned slot = hk_g17p_launch_slot_index(shared_fs, vs);
          assert(slot < HK_G17P_LAUNCH_SLOTS);
-         seen |= BITFIELD_BIT(slot);
+         seen |= BITFIELD64_BIT(slot);
       }
       /* At least 10 distinct slots out of 16 draws with the same FS! */
-      assert(util_bitcount(seen) >= 10);
+      assert(util_bitcount64(seen) >= 10);
    }
 
    /* VS stage (hw_vs == NULL): 16 distinct linked_vs pointers also spread well. */
-   uint32_t vs_seen = 0;
+   uint64_t vs_seen = 0;
    for (unsigned i = 0; i < 16; ++i) {
       const struct hk_linked_shader *lvs =
          (const struct hk_linked_shader *)(uintptr_t)(0x7f8800000000ULL +
                                                       i * 192ULL);
       const unsigned slot = hk_g17p_launch_slot_index(lvs, NULL);
       assert(slot < HK_G17P_LAUNCH_SLOTS);
-      vs_seen |= BITFIELD_BIT(slot);
+      vs_seen |= BITFIELD64_BIT(slot);
    }
-   assert(util_bitcount(vs_seen) >= 10);
+   assert(util_bitcount64(vs_seen) >= 10);
 
    printf("PASS test_launch_slot_hash_distribution\n");
 }

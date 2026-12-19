@@ -542,6 +542,7 @@ agx_batch_init(struct agx_context *ctx,
    memset(batch->bo_list.recent_range_idx, 0,
           sizeof(batch->bo_list.recent_range_idx));
    batch->bo_list.recent_range_next = 0;
+   batch->seq = p_atomic_inc_return(&agx_screen(ctx->base.screen)->batch_seq);
    batch->submitted_has_vdm = false;
    batch->submitted_has_cdm = false;
    batch->has_vdm_end_ts = false;
@@ -1629,8 +1630,10 @@ agx_batch_compute_barriers(struct agx_context *ctx, struct agx_batch *batch,
 
    const struct agx_barrier_state state =
       entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
-   /* Keep the existing cross-ioctl ordering on non-native queues. */
-   const bool exact = agx_chip_native_agx3(dev->chip);
+   /* Keep the existing cross-ioctl ordering on non-native queues without
+    * explicit M5 render-resource tracking. */
+   const bool exact =
+      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev);
    bool need_vdm = !exact, need_cdm = !exact;
    unsigned i;
    foreach_submitted(ctx, i) {

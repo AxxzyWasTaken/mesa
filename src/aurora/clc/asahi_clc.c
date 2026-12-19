@@ -349,6 +349,8 @@ target_supports_program(const char *target, const nir_function *func)
 {
    if (!strcmp(func->name, "libagx_ax03_decode_y") ||
        !strcmp(func->name, "libagx_ax03_decode_uv") ||
+       !strcmp(func->name, "libagx_ax12_decode_y") ||
+       !strcmp(func->name, "libagx_ax12_decode_uv") ||
        !strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
        !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");

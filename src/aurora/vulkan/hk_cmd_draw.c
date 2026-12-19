@@ -4082,7 +4082,8 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * are absent, via hk_drm_m5_zls_pixels()) satisfies validate_m5_reference_depth
  * and leaves all three partial-render programs without that plane. Not
  * eligible: CLEAR load ops (the clear itself changes the attachment),
- * resolves, suspended/resumed passes and passes recorded in secondaries.
+ * resolves and passes recorded in secondaries. Suspended/resumed passes are
+ * judged per command buffer (hk_g17p_zls_portion_loads()).
  * Depth/stencil input-attachment reads always read from memory rather than
  * on-chip tile storage (hk_barrier_classify_ex() splits on depth/stencil
  * barriers and hk_local_read_descriptors_match() admits only color views), so an untouched elidable attachment leaves memory
@@ -4125,6 +4126,24 @@ hk_g17p_zls_attachment_none(const VkRenderingAttachmentInfo *att)
           (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
            att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
            att->resolveMode == VK_RESOLVE_MODE_NONE);
+}
+
+/* A suspended or resumed pass continues in another command buffer, whose use
+ * of the attachment this one cannot see. Its own portion still leaves memory
+ * as it was when it loads the aspect from memory (LOAD, or the forced reload of
+ * a resumed pass) and then neither changes it nor resolves it: drop the store,
+ * and the plane too if no draw used it. Memory then holds what the portion
+ * loaded, which is what the next portion reloads. A portion that does not load
+ * the aspect keeps everything: a clear must reach memory, and render packing
+ * can only restore a dropped plane whose full ZLS word loads it
+ * (zls_control_compatible()); it ORs the members' stores
+ * (hk_render_pack_add()). */
+static bool
+hk_g17p_zls_portion_loads(const VkRenderingAttachmentInfo *att, bool resuming)
+{
+   return att && att->imageView &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE &&
+          (resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
 }
 
 static inline void
@@ -4176,6 +4195,13 @@ hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
    cmd->state.gfx.render.g17p_zls_written |= aspects;
 }
 
+/* The first stream of the pass this command buffer recorded. */
+static const void *
+hk_zls_portion_cs(const struct hk_rendering_state *render)
+{
+   return render->zls_first_cs ? render->zls_first_cs : render->zls_resume_cs;
+}
+
 /* Drop each untouched plane independently. Using stencil must not let an
  * intermediate stream store uninitialized depth from a NONE/NONE attachment,
  * and using depth must not do the same to an untouched stencil attachment.
@@ -4184,11 +4210,12 @@ static void
 hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   if (!aspects || !render->zls_first_cs)
+   const void *first = hk_zls_portion_cs(render);
+   if (!aspects || !first)
       return;
    bool found = false;
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs == render->zls_first_cs)
+      if (cs == first)
          found = true;
       if (!found || cs->type != HK_CS_VDM)
          continue;
@@ -4232,11 +4259,12 @@ static void
 hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   if (!aspects || !render->zls_first_cs)
+   const void *first = hk_zls_portion_cs(render);
+   if (!aspects || !first)
       return;
    bool found = false;
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs == render->zls_first_cs)
+      if (cs == first)
          found = true;
       if (!found || cs->type != HK_CS_VDM)
          continue;
@@ -7942,7 +7970,18 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_render_sync_atts(render, pRenderingInfo, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
-   if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
+   const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
+   if (ds_precise && (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                       VK_RENDERING_RESUMING_BIT))) {
+      if (z_layout && hk_g17p_zls_portion_loads(attach_z, resuming)) {
+         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (s_layout && hk_g17p_zls_portion_loads(attach_s, resuming)) {
+         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+   } else if (ds_precise) {
       if (z_layout) {
          if (hk_g17p_zls_attachment_elidable(attach_z)) {
             render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -8598,13 +8637,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    void *const resume_current = cs ? cs->current : NULL;
    void *const end_before = cs ? cs->end : NULL;
 
-   /* Apply after the final control word, including already closed streams. A
-    * suspended pass may still resume and touch/write depth or stencil in a
-    * later command buffer, so keep its planes intact until the pass ends. */
+   /* Apply after the final control word, including already closed streams.
+    * A suspending pass only has portion-eligible aspects in its masks
+    * (hk_g17p_zls_portion_loads()). */
    const bool suspending_pass =
       (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
    const VkImageAspectFlags zls_elided =
-      suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
+      render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
    if (!cs && !suspending_pass && render->agx2_resolve_mask &&
        render->zls_first_cs && !vk_command_buffer_has_error(&cmd->vk)) {
@@ -8658,9 +8697,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    /* Apply after the final control word, including already closed streams. */
    const VkImageAspectFlags zls_elided_store =
-      suspending_pass ? 0
-                      : render->g17p_zls_elide_store_mask &
-                           render->g17p_zls_touched & ~render->g17p_zls_written;
+      render->g17p_zls_elide_store_mask & render->g17p_zls_touched &
+      ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
 
@@ -10756,6 +10794,15 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    hk_cmd_mark_gfx_used(cmd);
 
+   assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
+
+   /* Fast path for unbinding an already-unbound non-fragment stage (the 5
+    * inactive stages on every graphics pipeline bind). */
+   if (!shader && stage != MESA_SHADER_FRAGMENT &&
+       cmd->state.gfx.shaders[stage] == NULL &&
+       (stage != MESA_SHADER_GEOMETRY || !cmd->state.gfx.folded_gs))
+      return;
+
    bool new_folded_gs = cmd->state.gfx.folded_gs;
    if (stage == MESA_SHADER_GEOMETRY) {
       if (shader && shader->folded_passthrough_gs) {
@@ -10775,93 +10822,100 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       shader = dev->null_fs;
    }
 
-   /* An M5 shader compiled without sparse-buffer guards is replaced by its
-    * guarded twin once the device has created a sparse-residency buffer. */
-   if (shader && unlikely(shader->sparse_bda_source) &&
-       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
-      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (shader &&
+       unlikely(shader->sparse_bda_source || shader->lod_bias_source ||
+                shader->min_lod_source || shader->minmax_source ||
+                shader->border_source)) {
+      struct hk_physical_device *phys = hk_device_physical(dev);
+
+      /* An M5 shader compiled without sparse-buffer guards is replaced by its
+       * guarded twin once the device has created a sparse-residency buffer. */
+      if (unlikely(shader->sparse_bda_source) &&
+          p_atomic_read(&phys->sparse_bda_residency)) {
+         struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A Gen4-sampler shader compiled without software LOD-bias lowering is
+       * replaced by its biased twin once the device creates a non-zero
+       * mipLodBias sampler. */
+      if (unlikely(shader->lod_bias_source) &&
+          p_atomic_read(&phys->lod_bias_emulation)) {
+         struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A shader with un-emulated image-view minLod candidate classes is
+       * replaced by its emulating twin once the device creates a matching view
+       * with minLod > base. */
+      if (unlikely(shader->min_lod_source) &&
+          hk_api_shader_needs_min_lod_twin(phys, shader)) {
+         struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
+       * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
+      if (unlikely(shader->minmax_source) &&
+          p_atomic_read(&phys->minmax_emulation)) {
+         struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* A shader compiled without custom-border emulation is replaced by its
+       * emulating twin once the device has created a sampler that needs it. */
+      if (unlikely(shader->border_source) &&
+          p_atomic_read(&phys->border_emulation)) {
+         struct hk_api_shader *twin = hk_border_twin(dev, shader);
+         if (twin)
+            shader = twin;
+         else
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
-   /* A Gen4-sampler shader compiled without software LOD-bias lowering is
-    * replaced by its biased twin once the device creates a non-zero
-    * mipLodBias sampler. */
-   if (shader && unlikely(shader->lod_bias_source) &&
-       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
-      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   /* A shader with un-emulated image-view minLod candidate classes is replaced
-    * by its emulating twin once the device creates a matching view with
-    * minLod > base. */
-   if (shader && unlikely(shader->min_lod_source) &&
-       hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), shader)) {
-      struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
-    * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
-   if (shader && unlikely(shader->minmax_source) &&
-       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
-      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   /* A shader compiled without custom-border emulation is replaced by its
-    * emulating twin once the device has created a sampler that needs it. */
-   if (shader && unlikely(shader->border_source) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
-      struct hk_api_shader *twin = hk_border_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
    if (cmd->state.gfx.shaders[stage] == shader &&
        (stage != MESA_SHADER_GEOMETRY ||
         cmd->state.gfx.folded_gs == new_folded_gs))
       return;
 
+   const uint32_t stage_bit = BITFIELD_BIT(stage);
    if (shader && shader->border_source)
-      cmd->state.gfx.border_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.border_free_stages |= stage_bit;
    else
-      cmd->state.gfx.border_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.border_free_stages &= ~stage_bit;
 
    if (shader && shader->minmax_source)
-      cmd->state.gfx.minmax_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.minmax_free_stages |= stage_bit;
    else
-      cmd->state.gfx.minmax_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.minmax_free_stages &= ~stage_bit;
 
    if (shader && shader->min_lod_source)
-      cmd->state.gfx.min_lod_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.min_lod_free_stages |= stage_bit;
    else
-      cmd->state.gfx.min_lod_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.min_lod_free_stages &= ~stage_bit;
 
    if (shader && shader->sparse_bda_source)
-      cmd->state.gfx.sparse_bda_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.sparse_bda_free_stages |= stage_bit;
    else
-      cmd->state.gfx.sparse_bda_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.sparse_bda_free_stages &= ~stage_bit;
 
    if (shader && shader->lod_bias_source)
-      cmd->state.gfx.lod_bias_free_stages |= BITFIELD_BIT(stage);
+      cmd->state.gfx.lod_bias_free_stages |= stage_bit;
    else
-      cmd->state.gfx.lod_bias_free_stages &= ~BITFIELD_BIT(stage);
+      cmd->state.gfx.lod_bias_free_stages &= ~stage_bit;
 
    /* Any direct stage replacement (shader objects, meta restore, or an
     * internal passthrough GS) invalidates the common runtime's redundant
@@ -10887,25 +10941,46 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
     * continuation (hk_m5_ordered_refusal()), the union of un-emulated
     * minLod candidate classes across stages with min_lod_source, or accesses
     * storage images. */
-   bool writes = false;
-   bool uses_storage = false;
-   uint32_t min_lod_unemulated = 0;
-   for (unsigned s = 0; s < ARRAY_SIZE(cmd->state.gfx.shaders); ++s) {
-      struct hk_api_shader *api = cmd->state.gfx.shaders[s];
-      if (!api)
-         continue;
-      if (api->min_lod_source)
-         min_lod_unemulated |=
-            api->min_lod_candidate_mask & ~api->min_lod_emulated_mask;
-      hk_foreach_variant(api, v) {
-         writes |= v->info.writes_external_memory;
-         uses_storage |= hk_shader_uses_storage_images(v);
+   bool stage_writes = false;
+   bool stage_uses_storage = false;
+   if (shader) {
+      if (likely(shader->variant_flags_valid)) {
+         stage_writes =
+            p_atomic_read_relaxed(&shader->any_variant_writes_external_memory);
+         stage_uses_storage =
+            p_atomic_read_relaxed(&shader->any_variant_uses_storage_images);
+      } else {
+         hk_foreach_variant(shader, v) {
+            stage_writes |= v->info.writes_external_memory;
+            stage_uses_storage |= hk_shader_uses_storage_images(v);
+         }
       }
    }
-   cmd->state.gfx.shaders_write_memory = writes;
-   cmd->state.gfx.shaders_use_storage_images = uses_storage;
+   if (stage_writes)
+      cmd->state.gfx.shaders_write_memory_mask |= stage_bit;
+   else
+      cmd->state.gfx.shaders_write_memory_mask &= ~stage_bit;
+   if (stage_uses_storage)
+      cmd->state.gfx.shaders_use_storage_images_mask |= stage_bit;
+   else
+      cmd->state.gfx.shaders_use_storage_images_mask &= ~stage_bit;
+
+   cmd->state.gfx.shaders_write_memory =
+      cmd->state.gfx.shaders_write_memory_mask != 0;
+   cmd->state.gfx.shaders_use_storage_images =
+      cmd->state.gfx.shaders_use_storage_images_mask != 0;
+
+   uint32_t min_lod_unemulated = 0;
+   if (unlikely(cmd->state.gfx.min_lod_free_stages)) {
+      u_foreach_bit(s, cmd->state.gfx.min_lod_free_stages) {
+         struct hk_api_shader *api = cmd->state.gfx.shaders[s];
+         if (api && api->min_lod_source)
+            min_lod_unemulated |=
+               api->min_lod_candidate_mask & ~api->min_lod_emulated_mask;
+      }
+   }
    cmd->state.gfx.min_lod_unemulated_mask = min_lod_unemulated;
-   cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(stage);
+   cmd->state.gfx.shaders_dirty |= stage_bit;
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
 
@@ -11101,28 +11176,37 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
    struct hk_shader *fs = hk_bound_fs(cmd);
 
    /* A new VS/FS pair or sample-count variant may change interpolation. This
-    * assignment does not depend on the fast linked shaders.
+    * assignment does not depend on the fast linked shaders. Skip both
+    * agx_assign_uvs() and the root uvs_index[] scan when the hardware VS and
+    * fragment interpolation masks match what is already installed.
     */
-   gfx->g17p_smooth_memo.valid = false;
-   agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
-                  fs->info.fs.interp.flat | BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
-                  fs->info.fs.interp.linear);
+   if (gfx->linked_varyings_vs != hw_vs ||
+       gfx->linked_varyings_flat != fs->info.fs.interp.flat ||
+       gfx->linked_varyings_linear != fs->info.fs.interp.linear) {
+      agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
+                     fs->info.fs.interp.flat |
+                        BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
+                     fs->info.fs.interp.linear);
+      gfx->linked_varyings_vs = hw_vs;
+      gfx->linked_varyings_flat = fs->info.fs.interp.flat;
+      gfx->linked_varyings_linear = fs->info.fs.interp.linear;
 
-   /* The root holds one byte per varying slot while agx_varyings_vs::slots
-    * holds unsigned ints, so the table has to be narrowed element by element;
-    * a byte copy of the first VARYING_SLOT_MAX bytes of the unsigned array
-    * left every slot past POS at the wrong UVS index for any vertex stage
-    * that reads its varying placement from the root (shader objects,
-    * graphics pipeline libraries). */
-   bool uvs_index_changed = false;
-   for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
-      assert(gfx->linked_varyings.slots[i] <= UINT8_MAX);
-      const uint8_t slot = gfx->linked_varyings.slots[i];
-      uvs_index_changed |= desc->root.draw.uvs_index[i] != slot;
-      desc->root.draw.uvs_index[i] = slot;
+      /* The root holds one byte per varying slot while agx_varyings_vs::slots
+       * holds unsigned ints, so the table has to be narrowed element by element;
+       * a byte copy of the first VARYING_SLOT_MAX bytes of the unsigned array
+       * left every slot past POS at the wrong UVS index for any vertex stage
+       * that reads its varying placement from the root (shader objects,
+       * graphics pipeline libraries). */
+      bool uvs_index_changed = false;
+      for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
+         assert(gfx->linked_varyings.slots[i] <= UINT8_MAX);
+         const uint8_t slot = gfx->linked_varyings.slots[i];
+         uvs_index_changed |= desc->root.draw.uvs_index[i] != slot;
+         desc->root.draw.uvs_index[i] = slot;
+      }
+      if (uvs_index_changed)
+         hk_root_mark_dirty(desc);
    }
-   if (uvs_index_changed)
-      hk_root_mark_dirty(desc);
 
    /* Shader replacement changes the logical root only if the selected
     * immutable data address actually changes.  In particular, equivalent
@@ -11774,8 +11858,10 @@ hk_g17p_mono_own_layout(const struct hk_shader *shader,
  * without it rather than failing, so check the bytes. */
 static const char *
 hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
-                          const struct agx_shader_part *part)
+                          const struct agx_shader_part *part,
+                          const char **check)
 {
+   *check = "pixel protocol";
    const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
    const size_t n = part->info.main_size;
    bool has_gate = false;
@@ -11811,11 +11897,16 @@ hk_g17p_mono_part_refusal(enum agx_chip chip, const struct hk_shader *shader,
          (code[n - 6] & 0x02) && code[n - 5] == 0x00;
    }
    if (!has_gate || !final_release)
-      return "pixel protocol not proven";
+      return !has_gate && !final_release ? "no pixel entry or final release"
+             : !has_gate                 ? "no pixel entry"
+                                         : "no final pixel release";
 
    const bool own_layout = hk_g17p_mono_own_layout(shader, part);
-   if (own_layout && !hk_g17p_native_cprog_qualified(&part->info))
+   if (own_layout && !hk_g17p_native_cprog_qualified(&part->info)) {
+      *check = "constant program";
       return "constant program outside the native protocol";
+   }
+   *check = "layout";
    return hk_g17p_mono_layout_mismatch(&shader->b, part, own_layout);
 }
 
@@ -12556,21 +12647,59 @@ hk_mono_part_from_blob(const uint8_t *data, size_t size,
    return part;
 }
 
+/* What an inline-blend compile cost and, for a refusal, which check refused
+ * it. The key prefix names the disk cache entry. */
+static void
+hk_g17p_mono_log(struct hk_device *dev, const struct hk_shader *shader,
+                 const struct agx_fs_epilog_key *ekey, const char *outcome,
+                 const char *check, const char *why, const char *detail,
+                 unsigned compiles, int64_t compile_ns, const uint8_t *disk_key)
+{
+   if (likely(!(dev->dev.debug & AGX_DBG_PERF)))
+      return;
+
+   uint8_t rts = 0, masked = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(ekey->rt_formats); ++rt) {
+      if (ekey->rt_formats[rt] != PIPE_FORMAT_NONE)
+         rts |= BITFIELD_BIT(rt);
+      if (ekey->blend.rt[rt].colormask)
+         masked |= BITFIELD_BIT(rt);
+   }
+   perf_debug_dev(&dev->dev,
+                  "inline-blend program %s%s%s%s%s%s%s: %u compile(s) %.1f ms, "
+                  "key %02x%02x%02x%02x, fs %p, rts %#x colormask %#x "
+                  "exports %#x z%u s%u samples %u",
+                  outcome, check ? " by " : "", check ? check : "",
+                  why ? ": " : "", why ? why : "",
+                  detail && detail[0] ? ": " : "", detail ? detail : "",
+                  compiles, compile_ns / 1e6, disk_key ? disk_key[0] : 0,
+                  disk_key ? disk_key[1] : 0, disk_key ? disk_key[2] : 0,
+                  disk_key ? disk_key[3] : 0, (const void *)shader, rts, masked,
+                  ekey->link.loc_written, ekey->link.write_z,
+                  ekey->link.write_s, ekey->nr_samples);
+}
+
 static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
                            const BITSET_WORD *partitions, bool uniform_blend,
-                           struct hk_g16_host_prog *host)
+                           struct hk_g16_host_prog *host,
+                           bool *defer_compile)
 {
    /* A refusal of these inputs is final: remember it with the programs. */
-#define HK_MONO_REFUSE(why)                                                    \
+#define HK_MONO_REFUSE(reason)                                                 \
    do {                                                                        \
+      why = (reason);                                                          \
       if (shader->info.fs.m5_inline_sample_shading)                             \
          mesa_loge("M5 inline sample shading: %s", why);                        \
       final_refusal = true;                                                    \
       goto fail;                                                               \
    } while (0)
-#define HK_MONO_FAIL(why) goto fail
+#define HK_MONO_FAIL(reason)                                                   \
+   do {                                                                        \
+      why = (reason);                                                          \
+      goto fail;                                                               \
+   } while (0)
    static const char refused_marker[8] = "hkmonoN";
 
    void *mem = ralloc_context(NULL);
@@ -12579,6 +12708,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    nir_builder eb = {0};
    cache_key disk_key;
    bool disk = false, final_refusal = false;
+   /* The refusal, the check that made it, and the compiles it cost. */
+   const char *why = NULL, *check = "inputs";
+   bool backend_refused = false;
+   unsigned compiles = 0;
+   int64_t compile_ns = 0;
 
    if (!mem)
       return NULL;
@@ -12615,23 +12749,38 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                         : hk_mono_part_from_blob(data, size,
                                                  host_eval ? host : NULL);
          free(data);
-         if (refused)
+         if (refused) {
+            check = "cache";
             HK_MONO_FAIL("refused before");
+         }
          if (part) {
             struct agx_shader_part expected = shader->b;
             if (inline_samples && ekey->native_spills)
                expected.info.push_count = MAX2(expected.info.push_count,
                                                ekey->emrt_heap_base + 4);
-            if (uniform_blend
-                   ? !hk_uniform_blend_part(shader, part)
-                   : inline_samples
-                   ? hk_g17p_mono_layout_mismatch(&expected, part, false) != NULL
-                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part) != NULL)
-               HK_MONO_FAIL("cached program");
+            const char *cached_why =
+               uniform_blend
+                  ? (hk_uniform_blend_part(shader, part) ? NULL
+                                                         : "uniform blend launch")
+               : inline_samples
+                  ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+                  : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part,
+                                              &check);
+            if (cached_why) {
+               check = "cached program";
+               HK_MONO_FAIL(cached_why);
+            }
             ralloc_free(mem);
             return part;
          }
       }
+   }
+
+   /* Neither cached nor refused before: the caller compiles it later. */
+   if (defer_compile) {
+      *defer_compile = true;
+      ralloc_free(mem);
+      return NULL;
    }
 
    /* Build the epilog first so trivial non-ALU epilogs can reuse the
@@ -12861,6 +13010,19 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
    }
+   /* On AGX3B the packer ends a complete fragment program with the final
+    * pixel release of its last tile operation or depth/stencil transaction
+    * (g17p_final_release in agx3_pack_binary.c). A program with neither has
+    * none, so hk_g17p_mono_part_refusal() refuses it after the compile: a
+    * fragment shader drawn with no colour written and no depth or stencil
+    * exported. The backend adds none of these intrinsics. */
+   if (!uniform_blend && !inline_samples &&
+       shader->g17p_mono_key.dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_store_local_pixel_agx) &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_load_local_pixel_agx) &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_store_zs_agx) &&
+       !hk_g17p_count_intrinsics(nir, nir_intrinsic_zs_transaction_agx))
+      HK_MONO_REFUSE("no tile or depth/stencil access to release");
    bool early_z_candidate = false, early_z_hoisted = false;
    unsigned early_z_slice = 0, early_z_total = 0, early_z_tex = 0;
    const char *early_z_skip_why = NULL;
@@ -12943,7 +13105,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    if (inline_samples && ekey->native_spills)
       expected.info.push_count = MAX2(expected.info.push_count,
                                       ekey->emrt_heap_base + 4);
-   const char *why;
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)
@@ -12951,6 +13112,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       /* agx_compile_shader_nir frees nothing it did not allocate. */
       const bool preamble_newly_enabled =
          !key.no_preamble && shader->g17p_mono_key.no_preamble;
+      const int64_t compile_start = os_time_get_nano();
       const bool compiled = use_postopt
          ? agx_compile_shader_nir_postopt(nir, &key, part)
          : preopt
@@ -12958,15 +13120,28 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                                                   epilog_has_alu,
                                                   preamble_newly_enabled)
             : agx_compile_shader_nir(nir, &key, part);
+      compile_ns += os_time_get_nano() - compile_start;
+      compiles++;
       nir = NULL; /* consumed */
+      backend_refused = !compiled;
+      check = !compiled        ? "backend"
+              : uniform_blend  ? "uniform blend launch"
+              : inline_samples ? "layout"
+                               : NULL;
       why = !compiled ? "backend refused the monolithic program"
             : uniform_blend
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
             : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader, part);
+                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
+                                                         part, &check);
       if (!why || !without)
          break;
+
+      hk_g17p_mono_log(dev, shader, ekey,
+                       "with its own constant program refused", check, why,
+                       backend_refused ? agx_last_compile_refusal() : NULL,
+                       compiles, compile_ns, disk ? disk_key : NULL);
 
       free(part->binary);
       ralloc_free(part);
@@ -12995,12 +13170,18 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       !shader->b.info.reads_tib;
    part->info.color_rts_written = epilog_res.color_rts_written;
 
+   hk_g17p_mono_log(dev, shader, ekey, "compiled", NULL, NULL, NULL, compiles,
+                    compile_ns, disk ? disk_key : NULL);
    if (disk)
       hk_part_disk_put(dev, disk_key, part, host_eval ? host : NULL);
    ralloc_free(mem);
    return part;
 
 fail:
+   hk_g17p_mono_log(dev, shader, ekey, final_refusal ? "refused" : "failed",
+                    check, why,
+                    backend_refused ? agx_last_compile_refusal() : NULL,
+                    compiles, compile_ns, disk ? disk_key : NULL);
    if (disk && final_refusal)
       disk_cache_put(dev->vk.physical->disk_cache, disk_key, refused_marker,
                      sizeof(refused_marker), NULL);
@@ -13388,10 +13569,206 @@ hk_fs_partial_mrt_opaque_eligible(const struct hk_linked_shader *linked,
    return true;
 }
 
+/* A G17P epilog selects each written target's pixel classes from its
+ * position among all of the framebuffer's colour targets. */
+static void
+hk_fs_tile_partitions(const struct hk_device *dev,
+                      const struct agx_fs_epilog_key *epilog,
+                      BITSET_WORD *partitions)
+{
+   const unsigned words = BITSET_WORDS(AGX_G17P_MAX_BYTES_PER_SAMPLE);
+   memset(partitions, 0, words * sizeof(BITSET_WORD));
+   if (!agx_chip_agx3_path(dev->dev.chip))
+      return;
+
+   struct agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(epilog);
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt) {
+      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt])
+         BITSET_SET(partitions, tib._offset_B[rt]);
+   }
+   if (__bitset_count(partitions, words) < 2)
+      memset(partitions, 0, words * sizeof(BITSET_WORD));
+}
+
+static bool
+hk_fs_mono_uniform_blend(const struct hk_device *dev,
+                         const struct hk_shader *shader,
+                         const struct hk_fast_link_key_fs *key)
+{
+   const bool agx2 =
+      agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
+   return (agx2 || agx_chip_g17_m5(dev->dev.chip) ||
+           agx_dev_native_graphics_preamble(&dev->dev)) &&
+          !shader->info.fs.m5_inline_sample_shading &&
+          !shader->g17p_mono_preoptimized &&
+          hk_uniform_blend_key(&key->epilog);
+}
+
+/* Whether the key may draw with an inline-blend program, given no prolog. */
+static bool
+hk_fs_mono_eligible(const struct hk_device *dev, const struct hk_shader *shader,
+                    const struct hk_fast_link_key_fs *key, bool uniform_blend)
+{
+   return (uniform_blend || shader->info.fs.m5_inline_sample_shading ||
+           (agx_chip_agx3_path(dev->dev.chip) &&
+            (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
+          key->nr_samples_shaded == 0 && shader->g17p_mono_nir;
+}
+
+/* Link an inline-blend program (consumed) for the key. Not published. */
+static struct hk_linked_shader *
+hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
+                const struct hk_fast_link_key_fs *key,
+                struct agx_shader_part *mono, bool uniform_blend,
+                const struct hk_g16_host_prog *host)
+{
+   const bool agx2 =
+      agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
+
+   /* An M5 uniform-colour blend variant links with its own launch
+    * source. Any other program with its own constant program brings
+    * its own uniform layout; link it as the main of a shader
+    * describing that layout. */
+   const bool m5_blend = uniform_blend && !agx2;
+   const bool own_layout =
+      !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
+   struct hk_shader *layout =
+      own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
+   struct hk_linked_shader *mono_linked = NULL;
+   if (m5_blend)
+      mono_linked = hk_fast_link_fragment_variant(dev, shader, mono,
+                                                  &key->epilog);
+   else if (layout)
+      mono_linked = hk_fast_link_part(dev, true, layout, NULL, NULL,
+                                      NULL, 0, NULL);
+   else if (!own_layout)
+      mono_linked = hk_fast_link_part(dev, true, shader, mono, NULL,
+                                      NULL, 0, NULL);
+   /* The API shader's info describes the uniforms read only when the
+    * program runs with its layout and reads no others. */
+   const bool unrecorded_reads =
+      !m5_blend && !own_layout &&
+      !hk_g17p_inline_blend_reads_recorded(&shader->b.info, &mono->info);
+   free(mono->binary);
+   ralloc_free(mono);
+   if (!mono_linked) {
+      hk_g17p_layout_shader_destroy(dev, layout);
+      return NULL;
+   }
+
+   mono_linked->g17p_layout = layout;
+   mono_linked->g17p_unrecorded_reads = unrecorded_reads;
+   mono_linked->g17p_blend_constant_base = key->epilog.blend_constant_base;
+   mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
+   mono_linked->g17p_prolog_uses_root =
+      key->prolog.statistics || key->prolog.line_stipple;
+   mono_linked->g16_host = *host;
+   mono_linked->fs_color_written =
+      hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
+   mono_linked->partial_mrt_opaque_eligible = hk_fs_partial_mrt_opaque_eligible(
+      mono_linked, &mono_linked->partial_mrt_written_mask);
+   return mono_linked;
+}
+
+/* An inline-blend compile queued for a split variant (hk_fs_mono_queue_compile()).
+ * Owned by that variant, which outlives it: the shader drains its jobs
+ * before destroying any variant (hk_fs_mono_drain()). */
+struct hk_fs_mono_job {
+   struct util_queue_fence fence;
+   struct hk_device *dev;
+   struct hk_shader *shader;
+   struct hk_linked_shader *split;
+   bool uniform_blend;
+};
+
+static void
+hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
+{
+   struct hk_fs_mono_job *job = data;
+   struct hk_device *dev = job->dev;
+   struct hk_shader *shader = job->shader;
+   /* The key is immutable once published. */
+   const struct hk_fast_link_key_fs *key = &job->split->fast_key.fs;
+
+   BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+   hk_fs_tile_partitions(dev, &key->epilog, partitions);
+
+   /* The compile reads only what the shader holds since its creation, so it
+    * runs without the shader's lock; draws of the shader keep linking. A
+    * refusal keeps the split variant (and is cached as before). */
+   struct hk_g16_host_prog host;
+   struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
+      dev, shader, &key->epilog, partitions, job->uniform_blend, &host, NULL);
+   if (!mono)
+      return;
+
+   simple_mtx_lock(&shader->linked.lock);
+   struct hk_linked_shader *mono_linked =
+      hk_fs_mono_link(dev, shader, key, mono, job->uniform_blend, &host);
+   if (mono_linked)
+      hk_shader_fast_link_replace_locked(shader, job->split, mono_linked);
+   simple_mtx_unlock(&shader->linked.lock);
+}
+
+/* Compile the key's inline-blend program in the background. The split
+ * variant was just published for the key, so no later lookup queues it
+ * again. */
+static void
+hk_fs_mono_queue_compile(struct hk_device *dev, struct hk_shader *shader,
+                         struct hk_linked_shader *split, bool uniform_blend)
+{
+   simple_mtx_assert_locked(&shader->linked.lock);
+   struct hk_fs_mono_job *job = rzalloc(split, struct hk_fs_mono_job);
+   if (!job)
+      return;
+
+   util_queue_fence_init(&job->fence);
+   job->dev = dev;
+   job->shader = shader;
+   job->split = split;
+   job->uniform_blend = uniform_blend;
+   split->mono_job = job;
+   util_queue_add_job(&dev->fs_mono_queue, job, &job->fence,
+                      hk_fs_mono_job_run, NULL, 0);
+}
+
+void
+hk_fs_mono_drain(struct hk_device *dev, struct hk_shader *shader)
+{
+   /* Only draws of this shader queue jobs, and none are left. A running job
+    * still replaces a variant under the lock, so collect the jobs under it
+    * and wait without it. Jobs belong to variants freed after this. */
+   struct util_dynarray jobs = UTIL_DYNARRAY_INIT;
+   simple_mtx_lock(&shader->linked.lock);
+   if (shader->linked.ht) {
+      hash_table_foreach(shader->linked.ht, entry) {
+         struct hk_linked_shader *linked = entry->data;
+         if (linked->mono_job)
+            util_dynarray_append(&jobs, linked->mono_job);
+      }
+   }
+   util_dynarray_foreach(&shader->linked.retired, struct hk_linked_shader *, l) {
+      if ((*l)->mono_job)
+         util_dynarray_append(&jobs, (*l)->mono_job);
+   }
+   simple_mtx_unlock(&shader->linked.lock);
+
+   util_dynarray_foreach(&jobs, struct hk_fs_mono_job *, job) {
+      /* Once the device's queue is gone, every job is signalled. */
+      if (dev->fs_mono_queue_ok)
+         util_queue_drop_job(&dev->fs_mono_queue, &(*job)->fence);
+      else
+         util_queue_fence_wait(&(*job)->fence);
+      util_queue_fence_destroy(&(*job)->fence);
+   }
+   util_dynarray_fini(&jobs);
+}
+
 static struct hk_linked_shader *
 hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                              struct hk_fast_link_key_fs *key,
-                             uint32_t key_hash, bool promote_fast)
+                             uint32_t key_hash, bool promote_fast,
+                             bool defer_mono)
 {
    /* TODO: prolog without fs needs to work too... */
    bool needs_prolog = key->prolog.statistics || key->prolog.run_zs_tests ||
@@ -13420,19 +13797,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     */
    bool epilog_stop = (key->nr_samples_shaded == 0);
 
-   /* A G17P epilog selects each written target's pixel classes from its
-    * position among all of the framebuffer's colour targets. */
-   BITSET_DECLARE(g17p_tile_partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE) = {0};
-   if (agx_chip_agx3_path(dev->dev.chip)) {
-      struct agx_tilebuffer_layout tib =
-         agx_fs_epilog_tilebuffer_layout(&key->epilog);
-      for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt) {
-         if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt])
-            BITSET_SET(g17p_tile_partitions, tib._offset_B[rt]);
-      }
-      if (BITSET_COUNT(g17p_tile_partitions) < 2)
-         BITSET_ZERO(g17p_tile_partitions);
-   }
+   BITSET_DECLARE(g17p_tile_partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+   hk_fs_tile_partitions(dev, &key->epilog, g17p_tile_partitions);
 
    /* On-chip tile-memory local_read: compile a monolithic fragment program
     * reading eligible color input attachments directly from the tilebuffer.
@@ -13469,73 +13835,30 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    }
 
    /* Inline blend: try one monolithic fragment program first;
-    * any refusal falls through to the split link below, unchanged. */
-   const bool agx2 =
-      agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
-   const bool uniform_blend =
-      (agx2 || agx_chip_g17_m5(dev->dev.chip) ||
-       agx_dev_native_graphics_preamble(&dev->dev)) &&
-      !shader->info.fs.m5_inline_sample_shading &&
-      !shader->g17p_mono_preoptimized &&
-      hk_uniform_blend_key(&key->epilog);
-   if ((uniform_blend || shader->info.fs.m5_inline_sample_shading ||
-        (agx_chip_agx3_path(dev->dev.chip) &&
-         (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
-       !prolog && key->nr_samples_shaded == 0 && shader->g17p_mono_nir) {
+    * any refusal falls through to the split link below, unchanged.
+    *
+    * A draw takes the program only from the cache. If it must be compiled,
+    * the draw links the split program and the compile is queued
+    * (hk_fs_mono_queue_compile()); its program replaces the split one for
+    * later lookups. Pre-linking at pipeline creation compiles it here. M5
+    * inline sample shading has no split program, so its draws compile it. */
+   const bool uniform_blend = hk_fs_mono_uniform_blend(dev, shader, key);
+   bool queue_mono = false;
+   if (hk_fs_mono_eligible(dev, shader, key, uniform_blend) && !prolog) {
+      const bool defer = defer_mono && dev->fs_mono_queue_ok &&
+                         !shader->info.fs.m5_inline_sample_shading;
       struct hk_g16_host_prog host;
       struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
-         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host);
-      if (mono) {
-         /* An M5 uniform-colour blend variant links with its own launch
-          * source. Any other program with its own constant program brings
-          * its own uniform layout; link it as the main of a shader
-          * describing that layout. */
-         const bool m5_blend = uniform_blend && !agx2;
-         const bool own_layout =
-            !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
-         struct hk_shader *layout =
-            own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
-         struct hk_linked_shader *mono_linked = NULL;
-         if (m5_blend)
-            mono_linked = hk_fast_link_fragment_variant(dev, shader, mono,
-                                                        &key->epilog);
-         else if (layout)
-            mono_linked = hk_fast_link_part(dev, true, layout, NULL, NULL,
-                                            NULL, 0, NULL);
-         else if (!own_layout)
-            mono_linked = hk_fast_link_part(dev, true, shader, mono, NULL,
-                                            NULL, 0, NULL);
-         /* The API shader's info describes the uniforms read only when the
-          * program runs with its layout and reads no others. */
-         const bool unrecorded_reads =
-            !m5_blend && !own_layout &&
-            !hk_g17p_inline_blend_reads_recorded(&shader->b.info,
-                                                 &mono->info);
-         free(mono->binary);
-         ralloc_free(mono);
-         if (mono_linked) {
-            mono_linked->g17p_layout = layout;
-            mono_linked->g17p_unrecorded_reads = unrecorded_reads;
-         } else {
-            hk_g17p_layout_shader_destroy(dev, layout);
-         }
-         if (mono_linked) {
-            mono_linked->g17p_blend_constant_base =
-               key->epilog.blend_constant_base;
-            mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
-            mono_linked->g17p_prolog_uses_root =
-               key->prolog.statistics || key->prolog.line_stipple;
-            mono_linked->g16_host = host;
-            mono_linked->fs_color_written =
-               hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
-            mono_linked->partial_mrt_opaque_eligible =
-               hk_fs_partial_mrt_opaque_eligible(
-                  mono_linked, &mono_linked->partial_mrt_written_mask);
-            hk_shader_fast_link_publish_locked_hashed(shader, mono_linked, key,
-                                                      sizeof(*key), key_hash,
-                                                      promote_fast);
-            return mono_linked;
-         }
+         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host,
+         defer ? &queue_mono : NULL);
+      struct hk_linked_shader *mono_linked =
+         mono ? hk_fs_mono_link(dev, shader, key, mono, uniform_blend, &host)
+              : NULL;
+      if (mono_linked) {
+         hk_shader_fast_link_publish_locked_hashed(shader, mono_linked, key,
+                                                   sizeof(*key), key_hash,
+                                                   promote_fast);
+         return mono_linked;
       }
    }
 
@@ -13604,15 +13927,20 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
       hk_fs_partial_mrt_opaque_eligible(linked,
                                         &linked->partial_mrt_written_mask);
 
-   hk_shader_fast_link_publish_locked_hashed(shader, linked, key, sizeof(*key),
-                                             key_hash, promote_fast);
+   /* The job replaces the variant in the table, and the shader drains the
+    * jobs of the variants it finds there. */
+   if (hk_shader_fast_link_publish_locked_hashed(shader, linked, key,
+                                                 sizeof(*key), key_hash,
+                                                 promote_fast) &&
+       queue_mono)
+      hk_fs_mono_queue_compile(dev, shader, linked, uniform_blend);
    return linked;
 }
 
 static __attribute__((noinline)) struct hk_linked_shader *
 hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
                         void *key, uint32_t key_hash, bool key_hash_valid,
-                        bool promote_fast)
+                        bool promote_fast, bool defer_mono)
 {
    const size_t key_size = hk_fast_link_key_size(shader->info.stage);
    if (!key_hash_valid)
@@ -13639,7 +13967,7 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
                                                promote_fast);
       else if (shader->info.stage == MESA_SHADER_FRAGMENT)
          linked = hk_get_fast_linked_locked_fs(dev, shader, key, key_hash,
-                                               promote_fast);
+                                               promote_fast, defer_mono);
       else
          UNREACHABLE("invalid stage");
    }
@@ -13666,8 +13994,9 @@ hk_prelink_fast_linked(struct hk_device *dev, struct hk_shader *shader,
                                                   &key_hash, &key_hash_valid))
       return;
 
+   /* Pipeline creation is the place to compile: no draw waits on it. */
    (void)hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                 false);
+                                 false, false);
 }
 
 /*
@@ -13687,7 +14016,7 @@ hk_get_fast_linked(struct hk_device *dev, struct hk_shader *shader, void *key)
       return linked;
 
    return hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                  true);
+                                  true, true);
 }
 
 static __attribute__((hot)) bool
@@ -13721,7 +14050,7 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
    if (unlikely(!new)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       new = hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                    true);
+                                    true, true);
       if (!new) {
          mesa_loge("failed to compile or link required %s shader parts",
                    _mesa_shader_stage_to_string(stage));
@@ -16354,17 +16683,10 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   const struct agx_ppp_hal300_graphics_core *packed =
-      hk_m5_ppp_pack_memo_lookup(cmd, fields);
    struct agx_ppp_hal300_graphics_core state;
-   if (packed) {
-      state = *packed;
-   } else {
-      if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, fields, &state)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return false;
-      }
-      hk_m5_ppp_pack_memo_insert(cmd, fields, &state);
+   if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, fields, &state)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
    }
 
    unsigned changed = 0;
@@ -16971,18 +17293,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          }
       }
 
-      const struct agx_ppp_hal300_graphics_core *packed =
-         hk_m5_ppp_pack_memo_lookup(cmd, &fields);
       struct agx_ppp_hal300_graphics_core state;
-      if (packed) {
-         state = *packed;
-      } else {
-         if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, &fields,
-                                                &state)) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
-         }
-         hk_m5_ppp_pack_memo_insert(cmd, &fields, &state);
+      if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, &fields,
+                                           &state)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
       }
       if (linked->variant_source &&
           (agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {
@@ -18883,12 +19198,14 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
             memo->format = hk_format_to_pipe_format(attr.format);
             memo->interchange_align = util_format_get_blocksize(
                agx_vbo_internal_format(memo->format));
+            assert(util_is_power_of_two_nonzero(memo->interchange_align));
+            memo->interchange_shift = util_logbase2(memo->interchange_align);
          }
          clamp = agx_calculate_vbo_clamp(
             vb.addr, memo->format, vb.range,
             dyn->vi_binding_strides[attr.binding], attr.offset, &base);
          stride =
-            dyn->vi_binding_strides[attr.binding] / memo->interchange_align;
+            dyn->vi_binding_strides[attr.binding] >> memo->interchange_shift;
       } else {
          base = AGX_ZERO_PAGE_ADDRESS;
          clamp = 0;
@@ -19932,6 +20249,8 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
       BITSET_WORD w = dyn->dirty[i];
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_CULL_MODE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
@@ -19940,8 +20259,12 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
       if (w)
@@ -20545,6 +20868,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog)));
 
       if (vb_admit && !hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
+          !(unlikely(m5_any_dyn_dirty && IS_DIRTY(DS_STENCIL_WRITE_MASK)) &&
+            hk_g17p_fs_may_read_only_early_reject(dev, fs)) &&
           hk_stat_enabled(hk_pipeline_stat_addr(
              cmd,
              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)) ==
@@ -20552,6 +20877,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           hk_line_stipple_active(cmd) ==
              gfx->fast_link_fs.key.prolog.line_stipple) {
          struct hk_descriptor_state *desc = &gfx->descriptors;
+         if (unlikely(m5_any_dyn_dirty && IS_DIRTY(CB_BLEND_CONSTANTS)) &&
+             memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                    sizeof(dyn->cb.blend_constants)) != 0) {
+            memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                   sizeof(dyn->cb.blend_constants));
+            hk_root_mark_dirty(desc);
+         }
          if (vb_dirty) {
             hk_flush_vertex_attribs_root(cmd, sw_vs);
             gfx->dirty &= ~HK_DIRTY_VB;
@@ -20570,7 +20902,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
             ppp_fields.back_stencil_reference =
                stencil_active ? (dyn->ds.stencil.back.reference & 0xffu) : 0;
-            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK)) {
+            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK) ||
+                IS_DIRTY(DS_STENCIL_WRITE_MASK)) {
                struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
                struct vk_stencil_test_face_state bs_st = dyn->ds.stencil.back;
                fs_st.compare_mask &= 0xffu;
@@ -28995,7 +29328,7 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                           site->vs.uvs_linear)
                   : twin_vs->only_linked)
             : hk_get_fast_linked_slow(dev, twin_vs, &vs_key, 0,
-                                      false, NULL);
+                                      false, false, true);
       if (!linked_vs || !linked_vs->b.bo || !linked_vs->b.bo->va)
          return false;
 
@@ -29093,7 +29426,7 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
 
    struct hk_fast_link_key_fs fs_key = site->fs.link_key;
    struct hk_linked_shader *linked_fs = hk_get_fast_linked_slow(
-      dev, twin_fs, &fs_key, 0, false, NULL);
+      dev, twin_fs, &fs_key, 0, false, false, true);
    if (!linked_fs || !linked_fs->b.bo || !linked_fs->b.bo->va)
       return false;
 

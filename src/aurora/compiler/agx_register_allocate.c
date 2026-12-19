@@ -115,6 +115,8 @@ struct ra_ctx {
    agx_instr *instr;
    uint16_t *ssa_to_reg;
    uint16_t *pred_ssa_to_reg;
+   struct util_dynarray *touched_ssa;
+   struct util_dynarray *touched_async;
    uint8_t *ncomps;
    uint8_t *ncomps_unrounded;
    enum agx_size *sizes;
@@ -906,12 +908,24 @@ set_ssa_to_reg(struct ra_ctx *rctx, unsigned ssa, unsigned reg)
    enum ra_class cls = rctx->classes[ssa];
    *(rctx->count[cls]) = MAX2(*(rctx->count[cls]), reg + rctx->ncomps[ssa]);
 
+   if (rctx->touched_ssa)
+      util_dynarray_append(rctx->touched_ssa, ssa);
    rctx->ssa_to_reg[ssa] = reg;
 
    if (cls == RA_GPR) {
       rctx->reg_to_ssa[reg] = ssa;
       for (unsigned k = 1; k < rctx->ncomps[ssa]; ++k)
          rctx->reg_to_ssa[reg + k] = UINT32_MAX;
+   }
+}
+
+static inline void
+mark_pending_async(struct ra_ctx *rctx, unsigned ssa)
+{
+   if (!BITSET_TEST(rctx->pending_async, ssa)) {
+      BITSET_SET(rctx->pending_async, ssa);
+      if (rctx->touched_async)
+         util_dynarray_append(rctx->touched_async, ssa);
    }
 }
 
@@ -2895,6 +2909,8 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    BITSET_DECLARE(used, AGX_NUM_REGS);
    memcpy(used, rctx->used_regs[RA_GPR], sizeof(used));
    model.used_regs[RA_GPR] = used;
+   model.touched_ssa = NULL;
+   model.touched_async = NULL;
    model.ssa_to_reg = mem_dup(rctx->ssa_to_reg,
                              rctx->shader->alloc * sizeof(uint16_t));
    model.visited = mem_dup(rctx->visited,
@@ -3074,6 +3090,8 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    BITSET_DECLARE(used, AGX_NUM_REGS);
    memcpy(used, rctx->used_regs[RA_GPR], sizeof(used));
    model.used_regs[RA_GPR] = used;
+   model.touched_ssa = NULL;
+   model.touched_async = NULL;
    model.ssa_to_reg = mem_dup(rctx->ssa_to_reg,
                              rctx->shader->alloc * sizeof(uint16_t));
    model.visited = mem_dup(rctx->visited,
@@ -3171,14 +3189,29 @@ agx_ra_assign_local(struct ra_ctx *rctx)
              BITSET_WORDS(rctx->bound[RA_MEM]) * sizeof(BITSET_WORD));
    }
    if (rctx->pending_async) {
-      memset(rctx->pending_async, 0,
-             BITSET_WORDS(rctx->shader->alloc) * sizeof(BITSET_WORD));
+      if (rctx->touched_async) {
+         util_dynarray_foreach(rctx->touched_async, unsigned, v)
+            BITSET_CLEAR(rctx->pending_async, *v);
+         util_dynarray_clear(rctx->touched_async);
+      } else {
+         memset(rctx->pending_async, 0,
+                BITSET_WORDS(rctx->shader->alloc) * sizeof(BITSET_WORD));
+      }
    }
    uint16_t *ssa_to_reg = rctx->ssa_to_reg;
 
    agx_block *block = rctx->block;
-   if (block != agx_start_block(rctx->shader))
-      memset(ssa_to_reg, 0, rctx->shader->alloc * sizeof(uint16_t));
+   if (block != agx_start_block(rctx->shader)) {
+      if (rctx->touched_ssa) {
+         util_dynarray_foreach(rctx->touched_ssa, unsigned, v)
+            ssa_to_reg[*v] = 0;
+         util_dynarray_clear(rctx->touched_ssa);
+      } else {
+         memset(ssa_to_reg, 0, rctx->shader->alloc * sizeof(uint16_t));
+      }
+   } else if (rctx->touched_ssa) {
+      util_dynarray_clear(rctx->touched_ssa);
+   }
    rctx->used_regs[RA_GPR] = used_regs_gpr;
    rctx->used_regs[RA_MEM] = used_regs_mem;
    bool recorded_header_phis = false;
@@ -3343,7 +3376,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                   kill_source(rctx, I, src);
             }
             if (rctx->pending_async && agx_op_is_async_load(I->op))
-               BITSET_SET(rctx->pending_async, I->dest[0].value);
+               mark_pending_async(rctx, I->dest[0].value);
             agx_set_sources(rctx, I);
             agx_set_dests(rctx, I);
             continue;
@@ -3545,14 +3578,14 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          if (agx_op_is_async_load(I->op)) {
             agx_foreach_ssa_dest(I, d) {
                if (!I->dest[d].memory)
-                  BITSET_SET(rctx->pending_async, I->dest[d].value);
+                  mark_pending_async(rctx, I->dest[d].value);
             }
          } else if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs >= 1 &&
                     I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
                     BITSET_TEST(rctx->pending_async, I->src[0].value)) {
             agx_foreach_ssa_dest(I, d) {
                if (!I->dest[d].memory)
-                  BITSET_SET(rctx->pending_async, I->dest[d].value);
+                  mark_pending_async(rctx, I->dest[d].value);
             }
          }
       }
@@ -5642,6 +5675,16 @@ agx_ra(agx_context *ctx)
          (is_agx3b && log2_any && max_regs > 192) || high_any != 0)
       : (low_any || tex_any || log2_any || high_any);
 
+   /* Heap-allocate the dynarray headers before setjmp so cleanup: reads only
+    * pointer values that never change after setjmp (survives longjmp cleanly). */
+   struct util_dynarray *touched_ra = malloc(2 * sizeof(*touched_ra));
+   if (touched_ra) {
+      util_dynarray_init(&touched_ra[0], NULL);
+      util_dynarray_init(&touched_ra[1], NULL);
+   }
+   struct util_dynarray *touched_ssa = touched_ra ? &touched_ra[0] : NULL;
+   struct util_dynarray *touched_async = touched_ra ? &touched_ra[1] : NULL;
+
    /* Everything assign_local reads below was allocated above, and nothing the
     * cleanup reads is changed after this point, so it survives a longjmp. */
    jmp_buf ra_abort;
@@ -5675,6 +5718,8 @@ agx_ra(agx_context *ctx)
          .block = block,
          .ssa_to_reg = ssa_to_reg,
          .pred_ssa_to_reg = pred_ssa_to_reg,
+         .touched_ssa = touched_ssa,
+         .touched_async = touched_async,
          .dest_read = dest_read,
          .src_to_collect_phi = src_to_collect_phi,
          .early_scalar_export = early_scalar_export,
@@ -5869,6 +5914,11 @@ cleanup:
       block->nr_live_out_regs = 0;
    }
 
+   if (touched_ra) {
+      util_dynarray_fini(&touched_ra[1]);
+      util_dynarray_fini(&touched_ra[0]);
+      free(touched_ra);
+   }
    free(pred_ssa_to_reg);
    free(rmw_phi);
    free(loop_last);
