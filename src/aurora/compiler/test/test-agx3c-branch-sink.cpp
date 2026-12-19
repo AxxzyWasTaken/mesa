@@ -706,4 +706,46 @@ TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePostIfUse)
    ralloc_free(b.shader);
 }
 
+
+TEST(Agx3cBranchSink, Agx2LateOptimizeSinksConditionalBufferLoad)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_late_sink_cond_load");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+   /* Non-reorderable buffer load consumed exclusively inside the then-arm. */
+   nir_def *val = make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                                   (gl_access_qualifier)0);
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      nir_def *scaled = nir_fmul(&b, val, nir_imm_float(&b, 2.0f));
+      make_store_global(&b, scaled, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_GE(count_ifs(b.shader), 1u);
+   EXPECT_EQ(count_load_agx_inside_if(b.shader), 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 } /* namespace */
