@@ -248,7 +248,7 @@ m5_isel_mask_encodes(const agx_context *ctx, const agx_instr *I, unsigned mask,
       sources[1] = tmp;
       candidate.icond = rev;
    }
-   if (!agx3_m5_isel_native_uniform(ctx, &candidate))
+   if (!agx3c_isel_native_uniform(ctx, &candidate))
       return false;
    if (swap_out)
       *swap_out = swap_cmp;
@@ -380,7 +380,7 @@ m5_fcmpsel_mask_encodes(const agx_context *ctx, const agx_instr *I,
     * unordered select into a tied min/max, which treats NaN differently. */
    return agx_fcmpsel_is_tied_minmax(&candidate) ==
              agx_fcmpsel_is_tied_minmax(I) &&
-          agx3_m5_fcmpsel_native_uniform(ctx, &candidate);
+          agx3c_fcmpsel_native_uniform(ctx, &candidate);
 }
 
 static unsigned
@@ -544,7 +544,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    /* M5 floating-point operations read an aligned f32 uniform exactly where
     * the native uniform-operand encoder admits it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size))
+       agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
 
    return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
@@ -1031,7 +1031,7 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
 
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
            I->op == AGX_OPCODE_FFMA) &&
-          agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size);
+          agx3c_float_accepts_uniform(ctx, I, s, uniform, size);
 }
 
 static bool

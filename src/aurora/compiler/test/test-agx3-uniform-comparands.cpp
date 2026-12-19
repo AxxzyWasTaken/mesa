@@ -1915,7 +1915,7 @@ TEST_F(AGX3UniformComparands, M5WidenHalfFloatSelectChain)
       agx_foreach_instr_global(b->shader, I) {
          if (I->op == AGX_OPCODE_FCMPSEL) {
             EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
-            EXPECT_TRUE(agx3_m5_fcmpsel_native_uniform(b->shader, I));
+            EXPECT_TRUE(agx3c_fcmpsel_native_uniform(b->shader, I));
             ++wide_fsel;
          } else if (I->op == AGX_OPCODE_ICMPSEL) {
             EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
