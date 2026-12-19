@@ -532,9 +532,11 @@ static void
 check_rt_library_overflow_and_nulls(void)
 {
    /* Positive control: valid library creation and linking succeed. */
+   const unsigned live_before = live_nir;
    VkRayTracingPipelineCreateInfoKHR lib_ci = info(LIB);
    VkPipeline real_lib = VK_NULL_HANDLE;
    CHECK(create(VK_NULL_HANDLE, &lib_ci, &real_lib) == VK_SUCCESS);
+   CHECK(live_nir == live_before + 1);
 
    VkPipelineLibraryCreateInfoKHR valid_libs = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
@@ -550,7 +552,22 @@ check_rt_library_overflow_and_nulls(void)
 
    VkPipeline linked = VK_NULL_HANDLE;
    CHECK(create(VK_NULL_HANDLE, &link_ci, &linked) == VK_SUCCESS);
+   /* Executable pipelines drop their reference to imported library NIR
+    * immediately after linking, while the source library retains its NIR. */
+   struct hk_ray_tracing_pipeline *linked_obj =
+      hk_ray_tracing_pipeline_from_handle(linked);
+   CHECK(linked_obj->stage_count == 1 && linked_obj->stages[0]->nir == NULL);
+   CHECK(hk_ray_tracing_pipeline_from_handle(real_lib)->stages[0]->ref_cnt == 1);
+   CHECK(hk_ray_tracing_pipeline_from_handle(real_lib)->stages[0]->nir != NULL);
    destroy(linked);
+
+   /* Standalone executable pipeline releases its stage NIR before returning. */
+   VkRayTracingPipelineCreateInfoKHR standalone_ci = info(0);
+   VkPipeline standalone = VK_NULL_HANDLE;
+   CHECK(create(VK_NULL_HANDLE, &standalone_ci, &standalone) == VK_SUCCESS);
+   CHECK(hk_ray_tracing_pipeline_from_handle(standalone)->stages[0]->nir == NULL);
+   CHECK(live_nir == live_before + 1); /* only real_lib still holds NIR */
+   destroy(standalone);
 
    /* Negative control A: 32-bit stage_count / group_count overflow across
     * linked libraries must fail cleanly instead of wrapping calloc to 0 and
@@ -980,8 +997,16 @@ main(int argc, char **argv)
                   p->kernels[0].raygen_handle_index);
          CHECK(!memcmp(r->groups, p->groups,
                        p->group_count * sizeof(p->groups[0])));
-         CHECK(r->stages[0]->nir->info.stage ==
-               vk_to_mesa_shader_stage(stages[st]));
+         CHECK(r->stages[0]->stage == vk_to_mesa_shader_stage(stages[st]));
+         if (library) {
+            CHECK(p->stages[0]->nir != NULL);
+            CHECK(r->stages[0]->nir != NULL &&
+                  r->stages[0]->nir->info.stage ==
+                     vk_to_mesa_shader_stage(stages[st]));
+         } else {
+            CHECK(p->stages[0]->nir == NULL);
+            CHECK(r->stages[0]->nir == NULL);
+         }
          /* A restored library can still supply NIR to a subsequent executable. */
          if (library) {
             VkPipelineLibraryCreateInfoKHR libs = {

@@ -82,13 +82,25 @@
 /* ------------------------------------------------------------------------ */
 
 static struct hk_rt_stage_nir *
-hk_rt_stage_nir_create(nir_shader *nir)
+hk_rt_stage_nir_create_meta(mesa_shader_stage stage_type)
 {
    struct hk_rt_stage_nir *stage = calloc(1, sizeof(*stage));
    if (!stage)
       return NULL;
 
    stage->ref_cnt = 1;
+   stage->stage = stage_type;
+   return stage;
+}
+
+static struct hk_rt_stage_nir *
+hk_rt_stage_nir_create(nir_shader *nir)
+{
+   struct hk_rt_stage_nir *stage =
+      hk_rt_stage_nir_create_meta(nir->info.stage);
+   if (!stage)
+      return NULL;
+
    stage->nir = nir;
    return stage;
 }
@@ -110,6 +122,39 @@ hk_rt_stage_nir_unref(struct hk_rt_stage_nir *stage)
    if (p_atomic_dec_zero(&stage->ref_cnt)) {
       ralloc_free(stage->nir);
       free(stage);
+   }
+}
+
+/* Executable RT pipelines never merge into another pipeline once compiled.
+ * Release retained stage NIR immediately so host RAM does not pin every
+ * stage's IR tree for the pipeline's lifetime, preserving only stage metadata
+ * for stack-size queries and executable binary export. Imported library stages
+ * are unreferenced and replaced with a metadata-only shell so destroying the
+ * source library frees its NIR promptly while live libraries keep theirs. */
+static void
+hk_rt_pipeline_release_stage_nir(struct hk_ray_tracing_pipeline *pipeline)
+{
+   if (!pipeline->stages)
+      return;
+
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      struct hk_rt_stage_nir *s = pipeline->stages[i];
+      if (!s || !s->nir)
+         continue;
+
+      if (p_atomic_read(&s->ref_cnt) == 1) {
+         ralloc_free(s->nir);
+         s->nir = NULL;
+      } else {
+         struct hk_rt_stage_nir *meta = hk_rt_stage_nir_create_meta(s->stage);
+         if (meta) {
+            meta->bcsel_exp = s->bcsel_exp;
+            meta->used_hit_fields = s->used_hit_fields;
+            meta->used_hit_fields_valid = s->used_hit_fields_valid;
+            pipeline->stages[i] = meta;
+            hk_rt_stage_nir_unref(s);
+         }
+      }
    }
 }
 
@@ -5106,7 +5151,7 @@ hk_compile_ray_tracing_pipeline(
  * megakernel (or, on G17P and M5, per-raygen kernels) and retained library NIR
  * have a different layout and lifetime. */
 #define HK_RT_BINARY_MAGIC   0x42524b48u
-#define HK_RT_BINARY_VERSION 1u
+#define HK_RT_BINARY_VERSION 2u
 
 /* What an RT binary carries after the stage NIR. */
 enum hk_rt_binary_executable {
@@ -5336,15 +5381,23 @@ hk_rt_binary_serialize(struct hk_device *dev,
    blob_write_bytes(blob, pipeline->groups,
                     pipeline->group_count * sizeof(pipeline->groups[0]));
    for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
-      struct blob nir;
-      blob_init(&nir);
-      nir_serialize(&nir, pipeline->stages[i]->nir, false);
-      blob_write_uint32(blob, nir.size);
-      blob_write_bytes(blob, nir.data, nir.size);
-      bool ok = !nir.out_of_memory && nir.size <= UINT32_MAX;
-      blob_finish(&nir);
-      if (!ok)
+      if (!pipeline->stages || !pipeline->stages[i])
          return false;
+      if (is_library) {
+         if (!pipeline->stages[i]->nir)
+            return false;
+         struct blob nir;
+         blob_init(&nir);
+         nir_serialize(&nir, pipeline->stages[i]->nir, false);
+         blob_write_uint32(blob, nir.size);
+         blob_write_bytes(blob, nir.data, nir.size);
+         bool ok = !nir.out_of_memory && nir.size <= UINT32_MAX;
+         blob_finish(&nir);
+         if (!ok)
+            return false;
+      } else {
+         blob_write_uint32(blob, (uint32_t)pipeline->stages[i]->stage);
+      }
    }
    if (kind == HK_RT_BINARY_MEGAKERNEL &&
        !pipeline->shader->vk.ops->serialize(&dev->vk, &pipeline->shader->vk,
@@ -5559,9 +5612,9 @@ hk_rt_loaded_groups_valid(const struct hk_ray_tracing_pipeline *pipeline)
    if (!stages)
       return false;
    for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
-      /* The stored NIR names its own stage; only the six ray tracing stages
-       * belong in the pipeline, and the conversion needs a valid enum. */
-      const mesa_shader_stage stage = pipeline->stages[i]->nir->info.stage;
+      /* Only the six ray tracing stages belong in the pipeline, and the
+       * conversion needs a valid enum. */
+      const mesa_shader_stage stage = pipeline->stages[i]->stage;
       if (!mesa_shader_stage_is_rt(stage)) {
          free(stages);
          return false;
@@ -5627,22 +5680,35 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
    if (blob.overrun)
       goto done;
    for (uint32_t i = 0; i < stages; ++i) {
-      uint32_t bytes = blob_read_uint32(&blob);
-      const void *nir_data = blob_read_bytes(&blob, bytes);
-      if (blob.overrun)
-         goto done;
-      struct blob_reader nir_blob;
-      blob_reader_init(&nir_blob, nir_data, bytes);
-      nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &nir_blob);
-      if (!nir || nir_blob.overrun || nir_blob.current != nir_blob.end) {
-         ralloc_free(nir);
-         goto done;
-      }
-      pipeline->stages[i] = hk_rt_stage_nir_create(nir);
-      if (!pipeline->stages[i]) {
-         ralloc_free(nir);
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
-         goto done;
+      if (executable == HK_RT_BINARY_LIBRARY) {
+         uint32_t bytes = blob_read_uint32(&blob);
+         const void *nir_data = blob_read_bytes(&blob, bytes);
+         if (blob.overrun)
+            goto done;
+         struct blob_reader nir_blob;
+         blob_reader_init(&nir_blob, nir_data, bytes);
+         nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &nir_blob);
+         if (!nir || nir_blob.overrun || nir_blob.current != nir_blob.end) {
+            ralloc_free(nir);
+            goto done;
+         }
+         pipeline->stages[i] = hk_rt_stage_nir_create(nir);
+         if (!pipeline->stages[i]) {
+            ralloc_free(nir);
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            goto done;
+         }
+      } else {
+         const uint32_t stage_val = blob_read_uint32(&blob);
+         if (blob.overrun ||
+             !mesa_shader_stage_is_rt((mesa_shader_stage)stage_val))
+            goto done;
+         pipeline->stages[i] =
+            hk_rt_stage_nir_create_meta((mesa_shader_stage)stage_val);
+         if (!pipeline->stages[i]) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            goto done;
+         }
       }
    }
    if (!hk_rt_loaded_groups_valid(pipeline))
@@ -5665,8 +5731,7 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
       for (uint32_t i = 0; i < pipeline->group_count; ++i) {
          const struct hk_ray_tracing_group *g = &pipeline->groups[i];
          if (g->recursive_index != VK_SHADER_UNUSED_KHR &&
-             pipeline->stages[g->recursive_index]->nir->info.stage ==
-                MESA_SHADER_RAYGEN)
+             pipeline->stages[g->recursive_index]->stage == MESA_SHADER_RAYGEN)
             expected_raygen++;
       }
       const uint32_t kernel_count = blob_read_uint32(&blob);
@@ -5968,6 +6033,8 @@ hk_create_ray_tracing_pipeline(
                                                pAllocator);
       if (result != VK_SUCCESS)
          goto fail;
+
+      hk_rt_pipeline_release_stage_nir(pipeline);
    }
 
    if (cache)
@@ -6113,9 +6180,8 @@ hk_GetRayTracingShaderGroupStackSizeKHR(VkDevice _device, VkPipeline _pipeline,
 
    if (g->recursive_index != VK_SHADER_UNUSED_KHR &&
        g->recursive_index < pipeline->stage_count && pipeline->stages &&
-       pipeline->stages[g->recursive_index] &&
-       pipeline->stages[g->recursive_index]->nir) {
-      switch (pipeline->stages[g->recursive_index]->nir->info.stage) {
+       pipeline->stages[g->recursive_index]) {
+      switch (pipeline->stages[g->recursive_index]->stage) {
       case MESA_SHADER_RAYGEN:
          recursive_size = pipeline->stack_sizes.raygen;
          break;

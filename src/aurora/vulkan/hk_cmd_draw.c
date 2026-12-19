@@ -9597,11 +9597,10 @@ hk_device_resize_idle_heap_slot_locked(struct hk_device *dev, uint8_t slot)
 }
 
 /*
- * Allocating the geometry heap is a 128 MB agx_bo_create(), measured at 15.5 ms
- * on G17P: the kernel has to find and zero the pages.  Every consumer of the
- * heap is reached from a draw, so pre-warming slot 0 on pipeline creation
- * avoids stalling in the middle of the first draw that needs it. Additional
- * ring slots are allocated lazily when selected.
+ * Allocate geometry heap slot 0 on demand (lazily reached on the first draw
+ * that needs the geometry/tessellation heap, or as slot-0 fallback on ring
+ * allocation OOM). Avoids pinning a 128 MiB BO when GS/tess pipelines are
+ * created or deserialized but never drawn.
  */
 VkResult
 hk_device_ensure_geometry_heap(struct hk_device *dev)

@@ -661,6 +661,52 @@ hk_CreateCommandPool(VkDevice _device,
 }
 
 static void
+hk_cmd_pool_trim_warm(struct hk_cmd_pool *pool)
+{
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+
+   for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
+      while (pool->num_free_bos[type] > HK_CMD_POOL_RESET_WARM_BO_MAX) {
+         struct hk_cmd_bo *old =
+            list_last_entry(&pool->free_bos[type], struct hk_cmd_bo, link);
+         list_del(&old->link);
+         pool->num_free_bos[type]--;
+         hk_cmd_bo_destroy(dev, &pool->vk.alloc, old);
+      }
+
+      for (unsigned bucket = 0; bucket < HK_CMD_SPAN_BUCKET_COUNT; ++bucket) {
+         const unsigned warm_spans =
+            bucket == HK_CMD_SPAN_BUCKET_STREAM
+               ? HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX
+               : HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX;
+         while (pool->num_free_spans[type][bucket] > warm_spans) {
+            struct hk_cmd_bo *old = list_last_entry(
+               &pool->free_spans[type][bucket], struct hk_cmd_bo, link);
+            list_del(&old->link);
+            pool->num_free_spans[type][bucket]--;
+            hk_cmd_bo_destroy(dev, &pool->vk.alloc, old);
+         }
+      }
+   }
+
+   while (pool->num_free_ioto_spans > HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX) {
+      struct hk_vdm_allocation *old = list_last_entry(
+         &pool->free_ioto_spans, struct hk_vdm_allocation, link);
+      list_del(&old->link);
+      pool->num_free_ioto_spans--;
+      hk_device_free_span(dev, old);
+   }
+
+   while (pool->num_free_vdm_spans > HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX) {
+      struct hk_vdm_allocation *old = list_last_entry(
+         &pool->free_vdm_spans, struct hk_vdm_allocation, link);
+      list_del(&old->link);
+      pool->num_free_vdm_spans--;
+      hk_device_free_span(dev, old);
+   }
+}
+
+static void
 hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
 {
    struct hk_device *dev = hk_cmd_pool_device(pool);
@@ -841,6 +887,7 @@ hk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
          hk_reset_cmd_buffer_quiesced(cmd, cb_flags, true);
       }
       assert(list_is_empty(&pool->dirty_cmds));
+      hk_cmd_pool_trim_warm(pool);
       return VK_SUCCESS;
    }
 

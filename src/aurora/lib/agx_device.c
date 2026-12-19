@@ -1848,6 +1848,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    simple_mtx_init(&dev->bo_map_lock, mtx_plain);
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
 
+   uint64_t total_ram_B = 0;
+   if (os_get_total_physical_memory(&total_ram_B))
+      dev->total_ram_B = total_ram_B;
+
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    list_inithead(&dev->bo_cache.lru);
    initialized |= AGX_INIT_BO_MAP;
