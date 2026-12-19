@@ -234,6 +234,12 @@ bool hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
 void hk_fs2cs_normalize_clear_color(enum pipe_format fmt, const uint32_t in[4],
                                     uint32_t out[4]);
 
+/* Check whether an attachment's layout, image usage, and active pipeline/
+ * dynamic feedback-loop mask permit FS2CS without a color feedback-loop hazard. */
+bool hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
+                                   VkImageUsageFlags image_usage,
+                                   VkImageAspectFlags feedback_loops);
+
 /* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t count, uint32_t instance_count,
