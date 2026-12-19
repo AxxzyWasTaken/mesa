@@ -4501,3 +4501,44 @@ TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)
       }
    }
 }
+
+TEST_F(Optimizer, BackwardIgnoresNonSsaPhiSources)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+
+   /* SSA %0 is produced by fadd and has a single use (saturating fmov). */
+   b->cursor = agx_after_block(b0);
+   agx_index v0 = agx_fadd(b, wx, wy);
+   ASSERT_EQ(v0.value, 0u);
+   agx_index sat = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fmov_to(b, sat, v0)->saturate = true;
+   agx_unit_test(b, sat);
+
+   /* Non-SSA phi sources (immediate 0 colliding with SSA %0, and immediate 255
+    * exceeding ctx->alloc) must be ignored by agx_optimizer_backward() so they
+    * neither write out-of-bounds nor falsely mark SSA %0 as multi-use. */
+   b->cursor = agx_after_block(b1);
+   agx_instr *phi0 = agx_phi_to(b, agx_temp(b->shader, AGX_SIZE_32), 1);
+   phi0->src[0] = agx_immediate(0);
+   agx_instr *phi1 = agx_phi_to(b, agx_temp(b->shader, AGX_SIZE_32), 1);
+   phi1->src[0] = agx_immediate(255);
+   agx_unit_test(b, phi0->dest[0]);
+   agx_unit_test(b, phi1->dest[0]);
+
+   agx_optimizer_backward(b->shader);
+
+   bool folded_sat = false;
+   unsigned fmov_count = 0;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_FADD && I->saturate)
+         folded_sat = true;
+      if (I->op == AGX_OPCODE_FADD && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+          I->src[1].value == 0)
+         fmov_count++;
+   }
+   EXPECT_TRUE(folded_sat);
+   EXPECT_EQ(fmov_count, 0u);
+}

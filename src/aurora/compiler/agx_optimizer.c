@@ -2877,7 +2877,18 @@ agx_optimizer_signext(agx_context *ctx, agx_instr **defs, agx_instr *I)
 void
 agx_optimizer_forward(agx_context *ctx)
 {
-   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
+   if (!ctx->alloc)
+      return;
+
+   agx_instr *stack_defs[1024];
+   agx_instr **defs =
+      ctx->alloc <= ARRAY_SIZE(stack_defs)
+         ? stack_defs
+         : calloc(ctx->alloc, sizeof(*defs));
+   if (!defs)
+      return;
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
 
    agx_foreach_instr_global_safe(ctx, I) {
       struct agx_opcode_info info = agx_opcodes_info[I->op];
@@ -2966,6 +2977,7 @@ agx_optimizer_forward(agx_context *ctx)
     * single forward pass above, leaving scalarized vector loop phis with
     * `split -> mov -> phi` chains. Propagate plain register moves into those
     * phi edges now that defs[] is complete. */
+   if (!list_is_singular(&ctx->blocks)) {
    agx_foreach_block(ctx, block) {
       if (!block->loop_header)
          continue;
@@ -2989,8 +3001,10 @@ agx_optimizer_forward(agx_context *ctx)
          }
       }
    }
+   }
 
-   free(defs);
+   if (defs != stack_defs)
+      free(defs);
 }
 
 static void
@@ -3007,8 +3021,28 @@ record_use(agx_instr **uses, BITSET_WORD *multiple, agx_instr *I, unsigned src)
 void
 agx_optimizer_backward(agx_context *ctx)
 {
-   agx_instr **uses = calloc(ctx->alloc, sizeof(*uses));
-   BITSET_WORD *multiple = BITSET_CALLOC(ctx->alloc);
+   if (!ctx->alloc)
+      return;
+
+   agx_instr *stack_uses[1024];
+   BITSET_DECLARE(stack_multiple, 1024);
+   agx_instr **uses =
+      ctx->alloc <= ARRAY_SIZE(stack_uses)
+         ? stack_uses
+         : calloc(ctx->alloc, sizeof(*uses));
+   BITSET_WORD *multiple =
+      ctx->alloc <= 1024 ? stack_multiple : BITSET_CALLOC(ctx->alloc);
+   if (!uses || !multiple) {
+      if (uses != stack_uses)
+         free(uses);
+      if (multiple != stack_multiple)
+         free(multiple);
+      return;
+   }
+   if (uses == stack_uses)
+      memset(stack_uses, 0, ctx->alloc * sizeof(*uses));
+   if (multiple == stack_multiple)
+      memset(stack_multiple, 0, BITSET_BYTES(ctx->alloc));
 
    agx_foreach_block_rev(ctx, block) {
       /* Phi sources are logically read at the end of predecessor, so process
@@ -3019,7 +3053,8 @@ agx_optimizer_backward(agx_context *ctx)
          unsigned s = agx_predecessor_index(succ, block);
 
          agx_foreach_phi_in_block(succ, phi) {
-            record_use(uses, multiple, phi, s);
+            if (phi->src[s].type == AGX_INDEX_NORMAL)
+               record_use(uses, multiple, phi, s);
          }
       }
 
@@ -3064,8 +3099,10 @@ agx_optimizer_backward(agx_context *ctx)
       }
    }
 
-   free(uses);
-   free(multiple);
+   if (uses != stack_uses)
+      free(uses);
+   if (multiple != stack_multiple)
+      free(multiple);
 }
 
 static bool
