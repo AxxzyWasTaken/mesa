@@ -135,16 +135,41 @@ agx3b_avoids_half_float_uniform_in_loop(const agx_context *ctx,
    }
 }
 
+static bool
+shader_has_mov_imm(const agx_context *ctx)
+{
+   if (!ctx->alloc)
+      return false;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM)
+         return true;
+   }
+   return false;
+}
+
 static uint8_t *
-build_loop_depth_map(agx_context *ctx, void *memctx, unsigned *nr_blocks_out)
+build_loop_depth_map(agx_context *ctx, void *memctx, uint8_t *stack_depth,
+                     unsigned stack_cap, unsigned *nr_blocks_out)
 {
    unsigned nr_blocks = 0;
    agx_foreach_block(ctx, block)
       nr_blocks = MAX2(nr_blocks, block->index + 1);
    *nr_blocks_out = nr_blocks;
 
-   uint8_t *loop_depth = rzalloc_array(memctx, uint8_t, MAX2(nr_blocks, 1u));
-   unsigned *max_back = rzalloc_array(memctx, unsigned, MAX2(nr_blocks, 1u));
+   const unsigned sz = MAX2(nr_blocks, 1u);
+   uint8_t *loop_depth = sz <= stack_cap
+                            ? stack_depth
+                            : rzalloc_array(memctx, uint8_t, sz);
+   if (loop_depth == stack_depth)
+      memset(stack_depth, 0, sz * sizeof(*loop_depth));
+
+   unsigned stack_back[128];
+   unsigned *max_back = sz <= ARRAY_SIZE(stack_back)
+                           ? stack_back
+                           : rzalloc_array(memctx, unsigned, sz);
+   if (max_back == stack_back)
+      memset(stack_back, 0, sz * sizeof(*max_back));
    agx_foreach_block(ctx, block) {
       agx_foreach_successor(block, succ) {
          if (succ->loop_header && succ->index <= block->index)
@@ -893,10 +918,20 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
    struct hash_table_u64 *constants = _mesa_hash_table_u64_create(memctx);
 
    /* Map from SSA indices to immediate values */
-   uint64_t *values = rzalloc_array(memctx, uint64_t, ctx->alloc);
+   uint64_t stack_values[1024];
+   uint64_t *values = ctx->alloc <= ARRAY_SIZE(stack_values)
+                         ? stack_values
+                         : rzalloc_array(memctx, uint64_t, ctx->alloc);
+   if (values == stack_values)
+      memset(stack_values, 0, ctx->alloc * sizeof(*values));
 
    /* Set of SSA indices that map to immediate values */
-   BITSET_WORD *is_immediate = BITSET_RZALLOC(memctx, ctx->alloc);
+   BITSET_DECLARE(stack_is_immediate, 1024);
+   BITSET_WORD *is_immediate = ctx->alloc <= 1024
+                                  ? stack_is_immediate
+                                  : BITSET_RZALLOC(memctx, ctx->alloc);
+   if (is_immediate == stack_is_immediate)
+      memset(stack_is_immediate, 0, BITSET_BYTES(ctx->alloc));
 
    /* AGX3B image writes can address a four-half-aligned PBE heap across
     * the full file. Reserve its pointer and eight blend halves for a
@@ -927,7 +962,10 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
    const unsigned push_before = ctx->out->push_count;
 
    unsigned nr_blocks = 0;
-   uint8_t *loop_depth = build_loop_depth_map(ctx, memctx, &nr_blocks);
+   uint8_t stack_loop_depth[128];
+   uint8_t *loop_depth =
+      build_loop_depth_map(ctx, memctx, stack_loop_depth,
+                           ARRAY_SIZE(stack_loop_depth), &nr_blocks);
 
    /* Gather constant definitions and use */
    agx_foreach_block(ctx, block) {
@@ -1071,8 +1109,12 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
     */
    qsort(flat, flat_count, sizeof(*flat), priority_compare);
 
-   /* Promote as many constants as we can */
+   /* Promote as many constants as we can. Track 16-bit alignment padding holes
+    * left inside rodata when aligning wider constants so subsequent 16-bit
+    * constants pack into them instead of wasting uniform slots and rodata. */
    bool has_rodata = late_m5_float && ctx->out->rodata.size_16;
+   uint16_t half_holes[32];
+   unsigned hole_head = 0, hole_tail = 0;
    for (unsigned i = 0; i < flat_count; ++i) {
       struct constant_info *info = flat[i];
       assert(info->weighted_uses > 0);
@@ -1098,12 +1140,23 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             continue;
       }
 
+      if (has_rodata && info->align_16 == 1 && hole_head < hole_tail) {
+         unsigned uniform = half_holes[hole_head++];
+         info->uniform = uniform;
+         info->promoted = true;
+         unsigned uniform_offs = uniform - ctx->out->rodata.base_uniform;
+         assert(uniform_offs < ARRAY_SIZE(ctx->rodata));
+         memcpy(&ctx->rodata[uniform_offs], &info->value, 2);
+         continue;
+      }
+
       /* Try to assign a uniform */
       /* Native Ioto publishes 32-bit uniform words. Align the beginning of
        * the constant range even when its first constant is only 16 bits. */
       unsigned range_align = ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
                              !has_rodata ? MAX2(info->align_16, 2) : info->align_16;
-      unsigned uniform = ALIGN_POT(ctx->out->push_count, range_align);
+      unsigned prev_count = ctx->out->push_count;
+      unsigned uniform = ALIGN_POT(prev_count, range_align);
       unsigned new_count = uniform + info->align_16;
       if (new_count > max_uniforms)
          continue;
@@ -1115,6 +1168,10 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
       if (!has_rodata) {
          ctx->out->rodata.base_uniform = uniform;
          has_rodata = true;
+      } else {
+         for (unsigned h = prev_count;
+              h < uniform && hole_tail < ARRAY_SIZE(half_holes); ++h)
+            half_holes[hole_tail++] = (uint16_t)h;
       }
 
       info->uniform = uniform;
@@ -1396,7 +1453,7 @@ agx_opt_promote_constants(agx_context *ctx)
    /* We do not promote constants in preambles since it's pointless and wastes
     * uniform slots.
     */
-   if (ctx->is_preamble)
+   if (ctx->is_preamble || !shader_has_mov_imm(ctx))
       return;
 
    void *memctx = ralloc_context(NULL);
@@ -1421,7 +1478,8 @@ agx_opt_promote_m5_float_constants(agx_context *ctx)
         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        ctx->key->g17p_rodata_hint ||
        (rodata->size_16 &&
-        ctx->out->push_count != rodata->base_uniform + rodata->size_16))
+        ctx->out->push_count != rodata->base_uniform + rodata->size_16) ||
+       !shader_has_mov_imm(ctx))
       return;
 
    void *memctx = ralloc_context(NULL);
