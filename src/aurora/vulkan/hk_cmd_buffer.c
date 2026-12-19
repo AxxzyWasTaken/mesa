@@ -1154,6 +1154,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_tess_batch_reset(cmd);
 
    hk_ioto_arena_finish(cmd);
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
    util_dynarray_clear(&cmd->meta_push_saves);
    cmd->rt_stack_replay_size = 0;
@@ -1171,6 +1172,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       list_del(&cmd->dirty_link);
    hk_device_quiesce_lost_submissions(hk_cmd_pool_device(pool));
    hk_free_resettable_cmd_buffer(cmd, false);
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
    util_dynarray_fini(&cmd->lazy_twin_sites);
@@ -1290,6 +1292,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
 
    vk_command_buffer_reset(&cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, already_reaped);
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+      hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
    memset(&cmd->tiled_upload_pending, 0, sizeof(cmd->tiled_upload_pending));
 

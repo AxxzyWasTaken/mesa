@@ -43,6 +43,24 @@ hk_descriptor_table_resize_free_table(struct hk_device *dev,
    }
 
    table->replay_free_table = new_replay_free_table;
+
+   const size_t new_bitmap_words = DIV_ROUND_UP((size_t)new_alloc, 64u);
+   uint64_t *new_free_bitmap =
+      vk_realloc(&dev->vk.alloc, table->free_bitmap,
+                 new_bitmap_words * sizeof(uint64_t), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (new_free_bitmap == NULL) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "Failed to allocate image descriptor free bitmap");
+   }
+
+   if (new_bitmap_words > table->free_bitmap_words) {
+      memset(new_free_bitmap + table->free_bitmap_words, 0,
+             (new_bitmap_words - table->free_bitmap_words) * sizeof(uint64_t));
+      table->free_bitmap_words = (uint32_t)new_bitmap_words;
+   }
+
+   table->free_bitmap = new_free_bitmap;
    return VK_SUCCESS;
 }
 
@@ -274,6 +292,7 @@ hk_descriptor_table_finish(struct hk_device *dev,
    agx_bo_unreference(&dev->dev, table->bo);
    vk_free(&dev->vk.alloc, table->free_table);
    vk_free(&dev->vk.alloc, table->replay_free_table);
+   vk_free(&dev->vk.alloc, table->free_bitmap);
    if (table->mutex_initialized)
       simple_mtx_destroy(&table->mutex);
    memset(table, 0, sizeof(*table));
@@ -281,19 +300,34 @@ hk_descriptor_table_finish(struct hk_device *dev,
 
 #define HK_IMAGE_DESC_INVALID
 
-static bool
+static inline bool
 hk_descriptor_table_is_freed_locked(const struct hk_descriptor_table *table,
                                     uint32_t index)
 {
-   for (uint32_t i = 0; i < table->free_count; i++) {
-      if (table->free_table[i] == index)
-         return true;
-   }
-   for (uint32_t i = 0; i < table->replay_free_count; i++) {
-      if (table->replay_free_table[i] == index)
-         return true;
-   }
-   return false;
+   const uint32_t word = index >> 6;
+   if (!table->free_bitmap || word >= table->free_bitmap_words)
+      return false;
+   return (table->free_bitmap[word] & (UINT64_C(1) << (index & 63u))) != 0;
+}
+
+static inline void
+hk_descriptor_table_mark_freed_locked(struct hk_descriptor_table *table,
+                                      uint32_t index)
+{
+   const uint32_t word = index >> 6;
+   assert(table->free_bitmap && word < table->free_bitmap_words);
+   if (table->free_bitmap && word < table->free_bitmap_words)
+      table->free_bitmap[word] |= UINT64_C(1) << (index & 63u);
+}
+
+static inline void
+hk_descriptor_table_clear_freed_locked(struct hk_descriptor_table *table,
+                                       uint32_t index)
+{
+   const uint32_t word = index >> 6;
+   assert(table->free_bitmap && word < table->free_bitmap_words);
+   if (table->free_bitmap && word < table->free_bitmap_words)
+      table->free_bitmap[word] &= ~(UINT64_C(1) << (index & 63u));
 }
 
 static VkResult
@@ -306,7 +340,9 @@ hk_descriptor_table_alloc_locked(struct hk_device *dev,
    if (table->free_count > 0) {
       if (!table->free_table)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
-      *index_out = table->free_table[--table->free_count];
+      const uint32_t index = table->free_table[--table->free_count];
+      hk_descriptor_table_clear_freed_locked(table, index);
+      *index_out = index;
       return VK_SUCCESS;
    }
 
@@ -418,35 +454,44 @@ hk_descriptor_table_add_at(struct hk_device *dev,
    } else if (index < table->next_desc) {
       /* Handed out before: only a freed entry can be taken again, normally
        * the one the captured object freed. */
-      uint32_t i;
-      for (i = 0; i < table->replay_free_count; i++) {
-         if (table->replay_free_table[i] == index)
-            break;
-      }
-      if (i < table->replay_free_count) {
-         table->replay_free_table[i] =
-            table->replay_free_table[--table->replay_free_count];
+      if (!hk_descriptor_table_is_freed_locked(table, index)) {
+         result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
       } else {
-         for (i = 0; i < table->free_count; i++) {
-            if (table->free_table[i] == index)
+         uint32_t i;
+         for (i = 0; i < table->replay_free_count; i++) {
+            if (table->replay_free_table[i] == index)
                break;
          }
-         if (i == table->free_count)
-            result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
-         else
-            table->free_table[i] = table->free_table[--table->free_count];
+         if (i < table->replay_free_count) {
+            table->replay_free_table[i] =
+               table->replay_free_table[--table->replay_free_count];
+            hk_descriptor_table_clear_freed_locked(table, index);
+         } else {
+            for (i = 0; i < table->free_count; i++) {
+               if (table->free_table[i] == index)
+                  break;
+            }
+            if (i == table->free_count)
+               result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
+            else {
+               table->free_table[i] = table->free_table[--table->free_count];
+               hk_descriptor_table_clear_freed_locked(table, index);
+            }
+         }
       }
    } else {
       result = hk_descriptor_table_ensure_locked(dev, table, index + 1);
       if (result == VK_SUCCESS) {
          const uint32_t skip = index - table->next_desc;
-         if (skip > 0 && (!table->free_table ||
+         if (skip > 0 && (!table->free_table || !table->free_bitmap ||
                           skip > table->alloc - table->free_count)) {
             result = VK_ERROR_OUT_OF_HOST_MEMORY;
          } else {
             /* The entries skipped over stay free for later allocations. */
-            for (uint32_t i = table->next_desc; i < index; i++)
+            for (uint32_t i = table->next_desc; i < index; i++) {
                table->free_table[table->free_count++] = i;
+               hk_descriptor_table_mark_freed_locked(table, i);
+            }
             table->next_desc = index + 1;
          }
       }
@@ -518,6 +563,7 @@ hk_descriptor_table_add_replay(struct hk_device *dev,
             result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          } else {
             table->replay_free_count--;
+            hk_descriptor_table_clear_freed_locked(table, index);
             *index_out = index;
             memcpy(map, desc_data, table->desc_size);
             result = VK_SUCCESS;
@@ -542,7 +588,8 @@ hk_descriptor_table_remove_replay(struct hk_device *dev,
    simple_mtx_lock(&table->mutex);
 
    if (index >= table->next_desc || index >= table->alloc ||
-       !table->replay_free_table || table->replay_free_count >= table->alloc ||
+       !table->replay_free_table || !table->free_bitmap ||
+       table->replay_free_count >= table->alloc ||
        hk_descriptor_table_is_freed_locked(table, index)) {
       simple_mtx_unlock(&table->mutex);
       return;
@@ -552,6 +599,7 @@ hk_descriptor_table_remove_replay(struct hk_device *dev,
    if (entry)
       memset(entry, 0, table->desc_size);
    table->replay_free_table[table->replay_free_count++] = index;
+   hk_descriptor_table_mark_freed_locked(table, index);
 
    simple_mtx_unlock(&table->mutex);
 }
@@ -566,7 +614,8 @@ hk_descriptor_table_remove(struct hk_device *dev,
    simple_mtx_lock(&table->mutex);
 
    if (index >= table->next_desc || index >= table->alloc ||
-       !table->free_table || table->free_count >= table->alloc ||
+       !table->free_table || !table->free_bitmap ||
+       table->free_count >= table->alloc ||
        hk_descriptor_table_is_freed_locked(table, index)) {
       simple_mtx_unlock(&table->mutex);
       return;
@@ -576,6 +625,7 @@ hk_descriptor_table_remove(struct hk_device *dev,
    if (entry)
       memset(entry, 0, table->desc_size);
    table->free_table[table->free_count++] = index;
+   hk_descriptor_table_mark_freed_locked(table, index);
 
    simple_mtx_unlock(&table->mutex);
 }

@@ -1979,6 +1979,90 @@ test_fused_packet_reuse(bool negctl)
    T("reused packet holds no compute-pair record", cs->compute_pair == NULL);
 }
 
+static void
+test_compute_pair_arena(void)
+{
+   struct hk_cmd_buffer *cmd = test_alloc(sizeof(*cmd));
+   struct hk_cs *cs = test_alloc(sizeof(*cs));
+   cs->cmd = cmd;
+
+   T("compute-pair arena starts empty (lazy allocation)",
+     cmd->compute_pair_arena.head == NULL &&
+     cmd->compute_pair_arena.current == NULL);
+
+   /* Multi-chunk allocation must keep earlier pointers stable and preserve
+    * written payloads across chunk boundaries. */
+   enum { COUNT = HK_COMPUTE_PAIR_ARENA_CHUNK_SLOTS * 3u + 5u };
+   struct hk_compute_pair_dispatch *ptrs[COUNT];
+   for (unsigned i = 0; i < COUNT; ++i) {
+      ptrs[i] = hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+      T("compute-pair arena alloc returns non-null", ptrs[i] != NULL);
+      memset(ptrs[i], 0, sizeof(*ptrs[i]));
+      ptrs[i]->groups[0] = 0x1000u + i;
+      ptrs[i]->root_va = UINT64_C(0xabc0000) + i * 64u;
+   }
+
+   struct hk_compute_pair_arena_chunk *first_chunk = cmd->compute_pair_arena.head;
+   unsigned chunk_count = 0;
+   for (struct hk_compute_pair_arena_chunk *c = first_chunk; c; c = c->next)
+      chunk_count++;
+   T("compute-pair arena grew to 4 chunks", chunk_count == 4u);
+
+   bool stable = true;
+   for (unsigned i = 0; i < COUNT; ++i) {
+      if (ptrs[i]->groups[0] != 0x1000u + i ||
+          ptrs[i]->root_va != UINT64_C(0xabc0000) + i * 64u) {
+         stable = false;
+         break;
+      }
+   }
+   T("compute-pair arena pointers and payloads stay stable across chunk growth",
+     stable);
+
+   /* Tail-slot invalidation reclaims the last slot in place without growing. */
+   cs->compute_pair = ptrs[COUNT - 1];
+   const uint32_t used_before = cmd->compute_pair_arena.current->used;
+   hk_cs_invalidate_compute_pair(cs);
+   T("tail invalidation clears cs->compute_pair and decrements chunk used",
+     cs->compute_pair == NULL &&
+     cmd->compute_pair_arena.current->used == used_before - 1u);
+   struct hk_compute_pair_dispatch *reused =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("next allocation reuses reclaimed tail slot", reused == ptrs[COUNT - 1]);
+
+   /* Non-tail invalidation leaves current->used intact and clears cs->compute_pair. */
+   cs->compute_pair = ptrs[0];
+   hk_cs_invalidate_compute_pair(cs);
+   T("non-tail invalidation leaves arena tail untouched",
+     cs->compute_pair == NULL &&
+     cmd->compute_pair_arena.current->used == used_before);
+
+   /* Normal reset retains chunk 0 warm and releases overflow chunks. */
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
+   T("normal reset retains first chunk warm and frees overflow chunks",
+     cmd->compute_pair_arena.head == first_chunk &&
+     cmd->compute_pair_arena.current == first_chunk &&
+     first_chunk->next == NULL && first_chunk->used == 0);
+
+   struct hk_compute_pair_dispatch *warm =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("post-reset alloc reuses warm slot 0 without malloc",
+     warm == &first_chunk->entries[0]);
+
+   /* Full release (RELEASE_RESOURCES_BIT / destroy) frees all chunks. */
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
+   T("full reset frees all chunks",
+     cmd->compute_pair_arena.head == NULL &&
+     cmd->compute_pair_arena.current == NULL);
+
+   /* Fresh allocation after full release succeeds cleanly. */
+   struct hk_compute_pair_dispatch *fresh =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
+   T("alloc after full release allocates a fresh chunk",
+     fresh != NULL && cmd->compute_pair_arena.head != NULL);
+   hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
+}
+
 /* The buffers a packed submission pins: each once, none for NULL. */
 static void
 test_pack_add_bo(void)
@@ -3435,6 +3519,7 @@ main(int argc, char **argv)
    test_run_member_invalid_stream_ptrs();
    test_pack_null_guards();
    test_empty_cb_bridging();
+   test_compute_pair_arena();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
