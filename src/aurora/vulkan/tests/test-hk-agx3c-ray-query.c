@@ -797,6 +797,148 @@ check_direction_and_aabb_specialization(const struct hk_m5_rt_hw_config *hw,
    return true;
 }
 
+/* Verify triangle-only SkipAABBs + cand_in_scs recognition for early-continue
+ * proceed loops (`if (cand_type != TRIANGLE) continue; ...`), loop-carried
+ * phis, and pure instructions (e.g. phi load_const) before `break` in the
+ * proceed-exit block:
+ *   mode 0: early-continue `cand_type != 0` with loop-carried hit counter +
+ *           exit-block phi constant (`opaque_hit` pattern)
+ *   mode 1: early-continue `cand_type == 1` (AABB) with loop-carried hit counter
+ *   mode 2: empty-else `cand_type == 0` with loop-carried hit counter
+ *   mode 3 (negative): loop-carried counter incremented BEFORE `continue`
+ *   mode 4 (negative): global store inside the AABB `continue` arm */
+static bool
+check_triangle_only_early_continue(const struct hk_m5_rt_hw_config *hw,
+                                   unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_tri_early_continue");
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q = new_query(&b, "q");
+   nir_variable *hits_var = nir_local_variable_create(b.impl, glsl_uint_type(), "hits");
+   nir_variable *opaque_var = nir_local_variable_create(b.impl, glsl_bool_type(), "opaque");
+   nir_store_var(&b, hits_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, opaque_var, nir_imm_false(&b), 1);
+
+   nir_rq_initialize(&b, q, as, nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f), nir_imm_float(&b, 0.01f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f), nir_imm_float(&b, 100.0f));
+
+   nir_loop *loop = nir_push_loop(&b);
+   if (mode != 2)
+      nir_loop_add_continue_construct(loop);
+   {
+      nir_push_if(&b, nir_rq_proceed(&b, 1, q));
+      {
+         if (mode == 3) {
+            nir_store_var(&b, hits_var,
+                          nir_iadd_imm(&b, nir_load_var(&b, hits_var), 1), 1);
+         }
+         nir_def *ctype = nir_rq_load(&b, 1, 32, q, .committed = false,
+                                      .ray_query_value = nir_ray_query_value_intersection_type);
+         if (mode == 2) {
+            nir_push_if(&b, nir_ieq_imm(&b, ctype, 0));
+            {
+               nir_def *t = nir_rq_load(&b, 1, 32, q, .committed = false,
+                                        .ray_query_value = nir_ray_query_value_intersection_t);
+               nir_store_var(&b, hits_var,
+                             nir_iadd_imm(&b, nir_load_var(&b, hits_var), 1), 1);
+               nir_store_global(&b, t, nir_imm_int64(&b, 0x200000010ull), .align_mul = 4);
+               nir_rq_confirm_intersection(&b, q);
+            }
+            nir_pop_if(&b, NULL);
+         } else {
+            nir_def *is_aabb = (mode == 1) ? nir_ieq_imm(&b, ctype, 1)
+                                           : nir_ine_imm(&b, ctype, 0);
+            nir_push_if(&b, is_aabb);
+            {
+               if (mode == 4) {
+                  nir_store_global(&b, nir_imm_int(&b, 1),
+                                   nir_imm_int64(&b, 0x200000020ull), .align_mul = 4);
+               }
+               nir_jump(&b, nir_jump_continue);
+            }
+            nir_pop_if(&b, NULL);
+
+            nir_def *t = nir_rq_load(&b, 1, 32, q, .committed = false,
+                                     .ray_query_value = nir_ray_query_value_intersection_t);
+            nir_store_var(&b, hits_var,
+                          nir_iadd_imm(&b, nir_load_var(&b, hits_var), 1), 1);
+            nir_store_global(&b, t, nir_imm_int64(&b, 0x200000010ull), .align_mul = 4);
+            nir_rq_confirm_intersection(&b, q);
+            if (mode == 0) {
+               nir_push_if(&b, nir_flt_imm(&b, t, 5.0f));
+               {
+                  nir_store_var(&b, opaque_var, nir_imm_true(&b), 1);
+                  nir_rq_terminate(&b, q);
+                  nir_jump(&b, nir_jump_break);
+               }
+               nir_pop_if(&b, NULL);
+            }
+         }
+      }
+      nir_push_else(&b, NULL);
+      {
+         /* Mirrors spirv_to_nir placing a constant for the post-loop phi
+          * right before `break` in the proceed-exit block. */
+         nir_store_var(&b, opaque_var, nir_imm_false(&b), 1);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   if (mode != 2)
+      nir_push_continue(&b, loop);
+   nir_pop_loop(&b, loop);
+
+   nir_def *res = nir_bcsel(&b, nir_load_var(&b, opaque_var),
+                            nir_imm_int(&b, 0), nir_load_var(&b, hits_var));
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   /* Match spirv_to_nir's continue-construct lowering + SSA conversion. */
+   NIR_PASS(_, b.shader, nir_lower_continue_constructs);
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "before early-continue lowering");
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after early-continue lowering");
+
+   bool saw_skip_aabb = false;
+   unsigned full_cand_loads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4) {
+            nir_scalar f = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
+            if (nir_scalar_is_const(f) &&
+                (nir_scalar_as_uint(f) & SpvRayFlagsSkipAABBsKHRMask))
+               saw_skip_aabb = true;
+         }
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             intr->def.num_components == 4 &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            full_cand_loads++;
+         }
+      }
+   }
+
+   const bool expect_tri_only = (mode <= 2);
+   CHECK(saw_skip_aabb == expect_tri_only);
+   if (expect_tri_only)
+      CHECK(full_cand_loads == 0);
+   else
+      CHECK(full_cand_loads > 0);
+   ralloc_free(b.shader);
+   return true;
+}
+
 /* A loop that does anything for an AABB candidate keeps AABBs enabled. */
 static bool
 check_aabb_side_effect(const struct hk_m5_rt_hw_config *hw)
@@ -4113,6 +4255,11 @@ main(void)
              check_candidate_elision(&hw, 4) &&
              check_direction_and_aabb_specialization(&hw, true) &&
              check_direction_and_aabb_specialization(&hw, false) &&
+             check_triangle_only_early_continue(&hw, 0) &&
+             check_triangle_only_early_continue(&hw, 1) &&
+             check_triangle_only_early_continue(&hw, 2) &&
+             check_triangle_only_early_continue(&hw, 3) &&
+             check_triangle_only_early_continue(&hw, 4) &&
              check_coalesced_per_site(&hw) &&
              check_aabb_side_effect(&hw) &&
              check_resume_keeps_committed_t(&hw) &&

@@ -3772,11 +3772,87 @@ m5_match_rotated_proceed_loop(nir_intrinsic_instr *proceed,
 }
 
 static bool
-m5_body_is_triangle_only(nir_block *body_first, nir_if *tri_if, nir_variable *var)
+cf_list_is_single_continue(struct exec_list *list, nir_variable *var,
+                           nir_block **blk_out)
+{
+   if (exec_list_length(list) != 1)
+      return false;
+   nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head(list), node);
+   if (n->type != nir_cf_node_block)
+      return false;
+   nir_block *b = nir_cf_node_as_block(n);
+   nir_instr *last = nir_block_last_instr(b);
+   if (!last || last->type != nir_instr_type_jump ||
+       nir_instr_as_jump(last)->type != nir_jump_continue)
+      return false;
+   nir_foreach_instr(instr, b) {
+      if (instr == last)
+         continue;
+      if (!instr_is_pure_between_init_and_proceed(instr, var))
+         return false;
+   }
+   if (blk_out)
+      *blk_out = b;
+   return true;
+}
+
+static bool
+phi_src_for_pred(nir_phi_instr *phi, nir_block *pred, nir_def **def_out)
+{
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred) {
+         *def_out = src->src.ssa;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Verify that every loop-header phi receives its own value back across an AABB
+ * candidate iteration (either directly from an early-continue block or through
+ * the merge block immediately after the triangle guard if). */
+static nir_def *
+chase_scalar_movs(nir_def *def)
+{
+   while (def && nir_def_instr(def)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+      if (alu->op != nir_op_mov || alu->def.num_components != 1 ||
+          alu->src[0].src.ssa->num_components != 1)
+         break;
+      def = alu->src[0].src.ssa;
+   }
+   return def;
+}
+
+static bool
+m5_header_phis_preserved_for_aabb(nir_block *hdr, nir_block *aabb_blk,
+                                  nir_block *merge_blk, nir_block *latch_blk)
+{
+   nir_foreach_phi(phi, hdr) {
+      nir_def *val = NULL;
+      if (!phi_src_for_pred(phi, latch_blk, &val))
+         return false;
+      val = chase_scalar_movs(val);
+      nir_instr *val_instr = nir_def_instr(val);
+      if (merge_blk && val_instr->type == nir_instr_type_phi &&
+          val_instr->block == merge_blk) {
+         if (!phi_src_for_pred(nir_instr_as_phi(val_instr), aabb_blk, &val))
+            return false;
+         val = chase_scalar_movs(val);
+      }
+      if (val != &phi->def)
+         return false;
+   }
+   return true;
+}
+
+static bool
+m5_match_triangle_guard_if(nir_block *body_first, nir_if *tri_if,
+                           nir_variable *var, struct exec_list **aabb_list_out)
 {
    nir_def *type_def = NULL;
    nir_def *cmp_def = NULL;
-   bool cmp_eq_zero = false;
+   bool cmp_is_tri = false;
    nir_foreach_instr(instr, body_first) {
       if (instr->type == nir_instr_type_intrinsic) {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -3792,14 +3868,20 @@ m5_body_is_triangle_only(nir_block *body_first, nir_if *tri_if, nir_variable *va
       }
       if (instr->type == nir_instr_type_alu && type_def) {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) &&
-             ((alu->src[0].src.ssa == type_def && nir_src_is_const(alu->src[1].src) &&
-               nir_src_as_uint(alu->src[1].src) == 0) ||
-              (alu->src[1].src.ssa == type_def && nir_src_is_const(alu->src[0].src) &&
-               nir_src_as_uint(alu->src[0].src) == 0))) {
-            cmp_def = &alu->def;
-            cmp_eq_zero = (alu->op == nir_op_ieq);
-            continue;
+         if (alu->op == nir_op_ieq || alu->op == nir_op_ine) {
+            int imm_idx = -1;
+            if (alu->src[0].src.ssa == type_def && nir_src_is_const(alu->src[1].src))
+               imm_idx = 1;
+            else if (alu->src[1].src.ssa == type_def && nir_src_is_const(alu->src[0].src))
+               imm_idx = 0;
+            if (imm_idx >= 0) {
+               uint64_t c = nir_src_as_uint(alu->src[imm_idx].src);
+               if (c == 0 || c == 1) {
+                  cmp_def = &alu->def;
+                  cmp_is_tri = (alu->op == nir_op_ieq) == (c == 0);
+                  continue;
+               }
+            }
          }
       }
       if (!instr_is_pure_between_init_and_proceed(instr, var))
@@ -3807,7 +3889,16 @@ m5_body_is_triangle_only(nir_block *body_first, nir_if *tri_if, nir_variable *va
    }
    if (!cmp_def || tri_if->condition.ssa != cmp_def)
       return false;
-   struct exec_list *aabb_list = cmp_eq_zero ? &tri_if->else_list : &tri_if->then_list;
+   *aabb_list_out = cmp_is_tri ? &tri_if->else_list : &tri_if->then_list;
+   return true;
+}
+
+static bool
+m5_body_is_triangle_only(nir_block *body_first, nir_if *tri_if, nir_variable *var)
+{
+   struct exec_list *aabb_list = NULL;
+   if (!m5_match_triangle_guard_if(body_first, tri_if, var, &aabb_list))
+      return false;
    return cf_list_is_empty_blocks(aabb_list);
 }
 
@@ -3898,8 +3989,9 @@ is_empty_proceed_loop(nir_intrinsic_instr *proceed)
 
 /* Return true if a rq_proceed loop body has zero observable effect when
  * rq_load(var, candidate, intersection_type) != 0 (i.e. AABB candidate):
- * matches both `while (proceed) { if (cand_type == TRIANGLE) { ... } }` and
- * rotated `if (p0) { do { if (cand_type == TRIANGLE) { ... } } while (p1); }`. */
+ * matches `while (proceed) { if (cand_type == TRIANGLE) { ... } }`,
+ * early-continue `while (proceed) { if (cand_type != TRIANGLE) continue; ... }`,
+ * and rotated `if (p0) { do { if (cand_type == TRIANGLE) { ... } } while (p1); }`. */
 static bool
 is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
 {
@@ -3933,7 +4025,8 @@ is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
    nir_def *cond_def = &proceed->def;
    bool invert = false;
    nir_foreach_instr(instr, blk) {
-      if (instr == &proceed->instr || instr->type == nir_instr_type_deref)
+      if (instr == &proceed->instr || instr->type == nir_instr_type_deref ||
+          instr->type == nir_instr_type_phi)
          continue;
       if (instr->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -3960,11 +4053,16 @@ is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
    if (exit_n->type != nir_cf_node_block)
       return false;
    nir_block *exit_b = nir_cf_node_as_block(exit_n);
-   if (exec_list_length(&exit_b->instr_list) != 1)
+   nir_instr *j = nir_block_last_instr(exit_b);
+   if (!j || j->type != nir_instr_type_jump ||
+       nir_instr_as_jump(j)->type != nir_jump_break)
       return false;
-   nir_instr *j = nir_block_first_instr(exit_b);
-   if (j->type != nir_instr_type_jump || nir_instr_as_jump(j)->type != nir_jump_break)
-      return false;
+   nir_foreach_instr(instr, exit_b) {
+      if (instr == j)
+         continue;
+      if (!instr_is_pure_between_init_and_proceed(instr, var))
+         return false;
+   }
 
    /* Body sits either after `if (!proceed) break;` or inside `cont_list`. */
    nir_cf_node *body_first = NULL;
@@ -3983,14 +4081,45 @@ is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
    nir_cf_node *guard_n = nir_cf_node_next(body_first);
    if (!guard_n || guard_n->type != nir_cf_node_if)
       return false;
-   for (nir_cf_node *after = nir_cf_node_next(guard_n); after; after = nir_cf_node_next(after)) {
+
+   struct exec_list *aabb_list = NULL;
+   if (!m5_match_triangle_guard_if(nir_cf_node_as_block(body_first),
+                                   nir_cf_node_as_if(guard_n), var, &aabb_list))
+      return false;
+
+   /* Early-continue form: `if (cand_type != TRIANGLE) continue; <rest>`.
+    * Since !nir_loop_has_continue_construct(loop), continue jumps directly to
+    * the loop header `blk`; verify every header phi stays unchanged on that
+    * edge. Any CF nodes after `guard_n` execute only for triangle candidates. */
+   nir_block *cont_blk = NULL;
+   if (cf_list_is_single_continue(aabb_list, var, &cont_blk))
+      return m5_header_phis_preserved_for_aabb(blk, cont_blk, NULL, cont_blk);
+
+   if (!cf_list_is_empty_blocks(aabb_list))
+      return false;
+
+   /* Empty-else form: `if (cand_type == TRIANGLE) { ... }`. The merge block
+    * immediately after `guard_n` may hold phis selecting between the triangle
+    * and empty AABB arms; any further trailing blocks must be empty, and every
+    * header phi must receive its own value back along the AABB arm. */
+   nir_cf_node *after_guard = nir_cf_node_next(guard_n);
+   if (!after_guard || after_guard->type != nir_cf_node_block)
+      return false;
+   nir_block *merge_blk = nir_cf_node_as_block(after_guard);
+   nir_foreach_instr(instr, merge_blk) {
+      if (instr->type != nir_instr_type_phi)
+         return false;
+   }
+   for (nir_cf_node *after = nir_cf_node_next(after_guard); after; after = nir_cf_node_next(after)) {
       if (after->type != nir_cf_node_block ||
           !exec_list_is_empty(&nir_cf_node_as_block(after)->instr_list))
          return false;
    }
 
-   return m5_body_is_triangle_only(nir_cf_node_as_block(body_first),
-                                   nir_cf_node_as_if(guard_n), var);
+   nir_block *aabb_blk = nir_cf_node_as_block(
+      exec_node_data(nir_cf_node, exec_list_get_tail(aabb_list), node));
+   nir_block *latch_blk = nir_loop_last_block(loop);
+   return m5_header_phis_preserved_for_aabb(blk, aabb_blk, merge_blk, latch_blk);
 }
 
 static struct m5_rq_usage
