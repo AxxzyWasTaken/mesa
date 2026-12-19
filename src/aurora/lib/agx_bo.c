@@ -7,6 +7,7 @@
 #include "agx_bo.h"
 #include <inttypes.h>
 #include <stdlib.h>
+#include "util/cache_ops.h"
 #include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
@@ -936,6 +937,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          return NULL;
       }
       memset(map, 0, bo->size);
+      if ((flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
+         util_flush_range(map, bo->size);
    }
 
    agx_bo_trace(dev,

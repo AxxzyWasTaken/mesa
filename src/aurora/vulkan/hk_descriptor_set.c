@@ -2693,8 +2693,11 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
          calloc(layout->binding_count, sizeof(*set->storage_backings));
    }
 
+   /* Linear native-AGX3 pools are zeroed (and cache-cleaned) upfront by
+    * AGX_BO_ZERO_ON_REUSE and in bulk on hk_ResetDescriptorPool(), so
+    * per-set allocation avoids redundant memset/DC CVAC/DSB ISH churn. */
    const bool zero_whole_set =
-      set->size > 0 && agx_chip_native_agx3(dev->dev.chip);
+      set->size > 0 && !pool->linear && agx_chip_native_agx3(dev->dev.chip);
    if (zero_whole_set)
       memset(set->mapped_ptr, 0, set->size);
 
@@ -2798,8 +2801,23 @@ hk_AllocateDescriptorSets(VkDevice device,
          if (rolled)
             hk_descriptor_set_destroy(dev, pool, rolled, false);
       }
-      if (pool->linear)
+      if (pool->linear) {
+         if (pool->linear_offset > saved_linear_offset && pool->mapped_ptr &&
+             agx_chip_native_agx3(dev->dev.chip)) {
+            const uint64_t end =
+               pool->bo ? MIN2(pool->linear_offset, pool->bo->size) : 0;
+            if (end > saved_linear_offset) {
+               const size_t span = (size_t)(end - saved_linear_offset);
+               void *start = (uint8_t *)pool->mapped_ptr + saved_linear_offset;
+               memset(start, 0, span);
+               if (pool->cpu_cached && util_has_cache_ops()) {
+                  util_flush_range_no_fence(start, span);
+                  util_post_flush_fence();
+               }
+            }
+         }
          pool->linear_offset = saved_linear_offset;
+      }
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
@@ -2852,6 +2870,18 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
 
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
       hk_descriptor_set_destroy(dev, pool, set, true);
+   if (pool->linear && pool->linear_offset > 0 && pool->mapped_ptr &&
+       agx_chip_native_agx3(dev->dev.chip)) {
+      const size_t used =
+         pool->bo ? (size_t)MIN2(pool->linear_offset, pool->bo->size) : 0;
+      if (used > 0) {
+         memset(pool->mapped_ptr, 0, used);
+         if (pool->cpu_cached && util_has_cache_ops()) {
+            util_flush_range_no_fence(pool->mapped_ptr, used);
+            util_post_flush_fence();
+         }
+      }
+   }
    pool->linear_offset = 0;
 
    return VK_SUCCESS;
