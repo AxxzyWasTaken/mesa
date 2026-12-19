@@ -10123,7 +10123,11 @@ hk_g18_prepare_precomp_launch(
 /* Allocates the root of the stream a G18 indirect launch runs and seeds it
  * with the no-op fallback launch, which libagx_g18_indirect_launch overwrites
  * on the GPU, followed by the zeroed bytes the hardware reads past the end of
- * a stream. */
+ * a stream.
+ *
+ * The stream's current pointer ends at the launch, so the exact-extent clean
+ * in hk_cmd_bo_clean_unlinked_streams() never reaches the zeroed bytes. Clean
+ * them here when command memory is CPU-cached; publication fences. */
 struct agx_ptr
 hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd, const void *noop_tmpl,
                              size_t tmpl_size)
@@ -10136,8 +10140,13 @@ hk_g18_indirect_stream_alloc(struct hk_cmd_buffer *cmd, const void *noop_tmpl,
    if (!root.cpu)
       return root;
 
+   uint8_t *padding = (uint8_t *)root.cpu + tmpl_size;
    memcpy(root.cpu, noop_tmpl, tmpl_size);
-   memset((uint8_t *)root.cpu + tmpl_size, 0, HK_CS_SPACE_PADDING);
+   memset(padding, 0, HK_CS_SPACE_PADDING);
+   if (hk_g17p_cached_cmd_memory(&dev->dev)) {
+      util_flush_range_no_fence(padding, HK_CS_SPACE_PADDING);
+      cmd->uploader.streams.needs_clean = true;
+   }
    return root;
 }
 

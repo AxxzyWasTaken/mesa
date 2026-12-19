@@ -90,6 +90,27 @@ any_flush_in(const void *base, size_t len)
    return false;
 }
 
+/* Whether the recorded flushes together cover every byte of [base, base+len). */
+static bool
+flushes_cover(const void *base, size_t len)
+{
+   uintptr_t lo = (uintptr_t)base;
+   const uintptr_t hi = lo + len;
+   bool advanced = true;
+   while (lo < hi && advanced) {
+      advanced = false;
+      for (unsigned i = 0; i < flush_count && i < MAX_FLUSHES; ++i) {
+         const uintptr_t s = (uintptr_t)flushes[i].start;
+         const uintptr_t e = s + flushes[i].size;
+         if (s <= lo && lo < e) {
+            lo = e;
+            advanced = true;
+         }
+      }
+   }
+   return lo >= hi;
+}
+
 /* Mock agx_bo backend backed by host RAM (no DRM fd needed). */
 struct fake_bo {
    struct agx_bo bo;
@@ -1132,6 +1153,51 @@ test_chunk_only_linked_stream_flush_bounds(void)
    printf("PASS test_chunk_only_linked_stream_flush_bounds\n");
 }
 
+/* 12. A G18 indirect launch seeds its stream with a 48-byte no-op launch and
+ *     HK_CS_SPACE_PADDING zeroed read-ahead bytes, but advances the stream's
+ *     current pointer over the launch alone. Exact-extent publication stops at
+ *     current, so every byte the seed dirtied must still be clean, behind one
+ *     fence, once hk_cmd_buffer_publish_cached_uploads() returns. */
+static void
+test_g18_indirect_stream_padding_cleaned(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+
+   uint32_t noop_tmpl[12];
+   memset(noop_tmpl, 0x5a, sizeof(noop_tmpl));
+
+   /* The stream as hk_g18_emit_indirect_launch() leaves it: a seeded root,
+    * sealed after its one launch. */
+   reset_flushes();
+   struct agx_ptr root =
+      hk_g18_indirect_stream_alloc(&f.cmd, noop_tmpl, sizeof(noop_tmpl));
+   assert(f.cmd.uploader.streams.needs_clean);
+   assert(root.cpu != NULL && root.gpu != 0);
+   assert(memcmp(root.cpu, noop_tmpl, sizeof(noop_tmpl)) == 0);
+   struct hk_cmd_bo *bo = f.cmd.uploader.streams.current_bo;
+   assert(bo && bo->stream_only && !bo->stream_linked);
+   struct hk_cs *cs = hk_cs_create_at(&f.cmd, true, root);
+   assert(cs != NULL);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   cs->current = (uint8_t *)cs->current + sizeof(noop_tmpl);
+   cs->stats.cmds = 1;
+   cs->g18_dispatch_sealed = true;
+   assert(fence_count == 0);
+
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flushes_cover(root.cpu, sizeof(noop_tmpl) + HK_CS_SPACE_PADDING));
+   /* The stream BO stays on the exact-extent path. */
+   assert(!find_flush(bo->map, bo->size));
+   assert(!f.cmd.uploader.streams.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_g18_indirect_stream_padding_cleaned\n");
+}
+
 int
 main(void)
 {
@@ -1146,5 +1212,6 @@ main(void)
    test_agx2_stream_spans();
    test_skip_draw_gap_deferred_compute_root();
    test_chunk_only_linked_stream_flush_bounds();
+   test_g18_indirect_stream_padding_cleaned();
    return 0;
 }
