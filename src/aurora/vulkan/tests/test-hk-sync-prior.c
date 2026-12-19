@@ -454,8 +454,8 @@ test_timestamp_execution_scopes(void)
 
    }
 
-   /* Unqualified targets (AGX2 and future G18G) retain the original same-CDM
-    * timestamp prefix even if exact-prior barriers are advertised. */
+   /* Admitted AGX2 and G18G targets also use queue-ordered CDM stamps when
+    * exact-prior barriers are advertised without multi-channel compute. */
    for (unsigned chip = 0; chip < 2; ++chip) {
       const enum agx_chip target = chip ? AGX_CHIP_G18G : AGX_CHIP_G13G;
       struct hk_queue *queue = new_queue(true);
@@ -466,8 +466,8 @@ test_timestamp_execution_scopes(void)
       struct hk_cs *timed = add(second, true);
       end_timestamp(second, 0);
       T("other target timestamp resolves", submit(queue, second));
-      T("unqualified target retains the original timestamp prefix",
-        timed->sync.resolved.prior[HK_SYNC_CDM] == 1);
+      T("admitted target drops redundant same-CDM timestamp prefix",
+        timed->sync.resolved.prior[HK_SYNC_CDM] == 0);
    }
 }
 /* A timestamp-only command (HK_SYNC_STAMP) waits like work of every class

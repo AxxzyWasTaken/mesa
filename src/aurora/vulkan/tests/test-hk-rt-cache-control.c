@@ -1543,7 +1543,7 @@ test_g17p_per_raygen_specialization(void)
       destroy(p);
    }
 
-   /* Legacy G13G retains single megakernel even with multiple raygen groups. */
+   /* Admitted AGX2 (G13G) also uses per-raygen kernels when multiple raygen groups exist. */
    dev.dev.chip = AGX_CHIP_G13G;
    {
       VkRayTracingPipelineCreateInfoKHR ci = info(0);
@@ -1556,8 +1556,8 @@ test_g17p_per_raygen_specialization(void)
       VkPipeline p;
       unsigned b = backends;
       CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
-      CHECK(backends == b + 1);
-      CHECK(rt(p)->shader != NULL && rt(p)->kernel_count == 0);
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
       destroy(p);
    }
 

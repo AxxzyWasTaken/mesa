@@ -1832,11 +1832,11 @@ check_host_qcopy(void)
    adev.debug = 0;
 
    adev.chip = AGX_CHIP_G13G;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev, true));
    adev.chip = AGX_CHIP_G14G;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev, true));
    adev.chip = AGX_CHIP_G18G;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev, true));
    adev.chip = AGX_CHIP_G17P;
 
    /* M5 precompiled query-copy dispatches populate cs->compute_resources; a

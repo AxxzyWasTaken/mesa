@@ -627,7 +627,7 @@ hk_queue_host_qcopy_supported(const struct agx_device *dev,
                               bool host_qcopy_enabled)
 {
    return host_qcopy_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_SYNC) && agx_chip_agx3bc_path(dev->chip);
+          !(dev->debug & AGX_DBG_SYNC) && agx_chip_is_admitted(dev->chip);
 }
 
 /* Whether a device may elide pure VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool
