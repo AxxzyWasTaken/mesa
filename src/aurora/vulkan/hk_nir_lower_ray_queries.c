@@ -371,9 +371,11 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       return nir_iand_imm(b,
                           nir_load_global(b, 1, 32,
-                                                nir_iadd_imm(b, instance_node_addr,
-                                                             offsetof(struct hk_bvh_instance_node,
-                                                                      custom_instance_and_mask))),
+                                          nir_iadd_imm(b, instance_node_addr,
+                                                       offsetof(struct hk_bvh_instance_node,
+                                                                custom_instance_and_mask)),
+                                          .align_mul = 4,
+                                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
                           0xFFFFFF);
    }
    case nir_ray_query_value_intersection_instance_address:
@@ -382,7 +384,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
       nir_def *instance_node_addr = rq_load_var(b, index, intersection->instance_addr);
       return nir_load_global(
          b, 1, 32,
-         nir_iadd_imm(b, instance_node_addr, offsetof(struct hk_bvh_instance_node, instance_id)));
+         nir_iadd_imm(b, instance_node_addr, offsetof(struct hk_bvh_instance_node, instance_id)),
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
    case nir_ray_query_value_intersection_instance_sbt_index:
       return nir_iand_imm(b, rq_load_var(b, index, intersection->sbt_offset_and_flags), 0xFFFFFF);
@@ -405,7 +408,8 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
          rows[r] = nir_load_global(
             b, 4, 32,
             nir_iadd_imm(b, instance_node_addr,
-                         offsetof(struct hk_bvh_instance_node, otw_matrix) + r * 16));
+                         offsetof(struct hk_bvh_instance_node, otw_matrix) + r * 16),
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
       return nir_vec3(b, nir_channel(b, rows[0], column), nir_channel(b, rows[1], column),
                       nir_channel(b, rows[2], column));

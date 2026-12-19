@@ -56,7 +56,9 @@ hk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data, 
          out[i] = nir_vec4(b, node_data[row / 4 + 0], node_data[row / 4 + 1],
                            node_data[row / 4 + 2], node_data[row / 4 + 3]);
       } else {
-         out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, row));
+         out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, row),
+                                  .align_mul = 4,
+                                  .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       }
    }
 }
@@ -64,7 +66,9 @@ hk_load_wto_matrix(nir_builder *b, nir_def *instance_addr, nir_def **node_data, 
 nir_def *
 hk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index)
 {
-   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, index * 3 * sizeof(float)));
+   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, index * 3 * sizeof(float)),
+                          .align_mul = 4,
+                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 }
 
 nir_def *
@@ -92,9 +96,11 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
    /* Every internal box node is 64-byte aligned (one cache line). Load the
     * first two 16-byte chunks and test child 0 before fetching the remaining
     * chunks so child 0's bound registers are released early. */
-   nir_def *w0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 16);
+   nir_def *w0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 16,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    nir_def *w1 =
-      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 16);
+      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 16,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    nir_def *b0_min = nir_channels(b, w0, 0x7);
    nir_def *b0_max =
       nir_vec3(b, nir_channel(b, w0, 3), nir_channel(b, w1, 0),
@@ -110,9 +116,11 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
          nmax = b0_max;
       } else {
          nir_def *w2 = nir_load_global(
-            b, 4, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 16);
+            b, 4, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 16,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          children = nir_load_global(
-            b, 2, 32, nir_iadd_imm(b, node_addr, 48), .align_mul = 16);
+            b, 2, 32, nir_iadd_imm(b, node_addr, 48), .align_mul = 16,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          nmin = nir_vec3(b, nir_channel(b, w1, 2), nir_channel(b, w1, 3),
                          nir_channel(b, w2, 0));
          nmax = nir_channels(b, w2, 0xe);
@@ -232,11 +240,14 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
 
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
 
-   nir_def *c0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 4);
+   nir_def *c0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 4,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    nir_def *c1 =
-      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4);
+      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    nir_def *c2 =
-      nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 4);
+      nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 4,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
    nir_def *node_coords[3] = {
       nir_channels(b, c0, 0x7),
@@ -435,7 +446,8 @@ hk_build_triangle_case(nir_builder *b, const struct hk_ray_traversal_args *args,
             b, 2, 32,
             nir_iadd_imm(b, node_addr,
                          offsetof(struct hk_bvh_triangle_node, primitive_id)),
-            .align_mul = 4);
+            .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          intersection.base.node_addr = node_addr;
          intersection.base.primitive_id = nir_channel(b, meta, 0);
          intersection.base.geometry_id_and_flags = nir_channel(b, meta, 1);
@@ -470,7 +482,8 @@ hk_build_aabb_case(nir_builder *b, const struct hk_ray_traversal_args *args,
       b, 2, 32,
       nir_iadd_imm(b, node_addr,
                    offsetof(struct hk_bvh_aabb_node, primitive_id)),
-      .align_mul = 4);
+      .align_mul = 4,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    struct hk_leaf_intersection intersection;
    intersection.node_addr = node_addr;
    intersection.primitive_id = nir_channel(b, meta, 0);
@@ -605,7 +618,8 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
             {
                /* instance */
                nir_def *inst_hdr =
-                  nir_load_global(b, 4, 32, node_addr, .align_mul = 4);
+                  nir_load_global(b, 4, 32, node_addr, .align_mul = 4,
+                                  .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                nir_def *instance_and_mask = nir_channel(b, inst_hdr, 2);
                nir_push_if(b, nir_ult(b, nir_iand(b, instance_and_mask, args->cull_mask),
                                       nir_imm_int(b, 1 << 24)));
