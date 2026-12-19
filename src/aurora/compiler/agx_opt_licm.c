@@ -3104,8 +3104,7 @@ agx_opt_sink_immediates(agx_context *ctx)
    }
 
    const bool allow_sr_remat =
-      !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
-      agx_isa_is_agx3(ctx->key->dev.encoding);
+      !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE && ctx->key;
    bool uniforms_written = false;
    if (allow_sr_remat) {
       agx_foreach_instr_global(ctx, I) {
@@ -3408,7 +3407,9 @@ agx_opt_sink_immediates(agx_context *ctx)
                      agx_index *cur_clone =
                         calloc(orig_alloc, sizeof(*cur_clone));
                      bool *kept_orig = calloc(orig_alloc, sizeof(*kept_orig));
-                     if (cur_clone && kept_orig) {
+                     uint32_t *touched_clones =
+                        malloc(orig_alloc * sizeof(*touched_clones));
+                     if (cur_clone && kept_orig && touched_clones) {
                         agx_foreach_block(ctx, block) {
                            unsigned touched_cnt = 0;
                            agx_foreach_instr_in_block(block, I) {
@@ -3433,7 +3434,7 @@ agx_opt_sink_immediates(agx_context *ctx)
                                     cur_clone[v] = emit_remat_clone(
                                        ctx, &b, def_instr[v], remat_sr_def[v],
                                        remat_sr_idx[v]);
-                                    touched_cnt++;
+                                    touched_clones[touched_cnt++] = v;
                                  }
                                  I->src[s] = agx_replace_index(I->src[s],
                                                                cur_clone[v]);
@@ -3465,7 +3466,7 @@ agx_opt_sink_immediates(agx_context *ctx)
                                           cur_clone[v] = emit_remat_clone(
                                              ctx, &b, def_instr[v],
                                              remat_sr_def[v], remat_sr_idx[v]);
-                                          touched_cnt++;
+                                          touched_clones[touched_cnt++] = v;
                                        }
                                        phi->src[pred_idx] =
                                           agx_replace_index(op, cur_clone[v]);
@@ -3477,8 +3478,8 @@ agx_opt_sink_immediates(agx_context *ctx)
 
                            if (touched_cnt) {
                               progress = true;
-                              memset(cur_clone, 0,
-                                     orig_alloc * sizeof(*cur_clone));
+                              for (unsigned ti = 0; ti < touched_cnt; ++ti)
+                                 cur_clone[touched_clones[ti]] = agx_null();
                            }
                         }
 
@@ -3502,6 +3503,7 @@ agx_opt_sink_immediates(agx_context *ctx)
                            }
                         }
                      }
+                     free(touched_clones);
                      free(kept_orig);
                      free(cur_clone);
                   }
