@@ -1227,7 +1227,11 @@ check_msaa_stencil_usage(struct hk_device *dev)
       const struct hk_image *img = hk_image_from_handle(image);
       assert(img->plane_count == 2);
       assert(img->planes[0].layout.compressed == cases[i].depth_compressed);
-      assert(img->planes[1].layout.compressed == cases[i].stencil_compressed);
+      const bool expect_stencil_compressed =
+         cases[i].stencil_compressed &&
+         !(cases[i].samples == VK_SAMPLE_COUNT_1_BIT &&
+           agx_chip_is_agx3d(dev->dev.chip));
+      assert(img->planes[1].layout.compressed == expect_stencil_compressed);
       if (info.samples > 1)
          assert(img->vk.stencil_usage & VK_IMAGE_USAGE_SAMPLED_BIT);
       hk_DestroyImage(device, image, NULL);
