@@ -317,6 +317,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = agx_chip_has_conditional_rendering(dev->chip),
       .EXT_color_write_enable = true,
+      .EXT_conservative_rasterization = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
@@ -898,7 +899,7 @@ hk_get_device_features(
       .extendedDynamicState3ColorBlendEquation = true,
       .extendedDynamicState3ColorWriteMask = true,
       .extendedDynamicState3RasterizationStream = true,
-      .extendedDynamicState3ConservativeRasterizationMode = false,
+      .extendedDynamicState3ConservativeRasterizationMode = true,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
       .extendedDynamicState3SampleLocationsEnable = true,
@@ -1872,6 +1873,17 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_EXT_legacy_vertex_attributes: an unaligned attribute is fetched a
        * byte at a time (agx_nir_lower_vbo()). */
       .nativeUnalignedPerformance = false,
+
+      /* VK_EXT_conservative_rasterization */
+      .primitiveOverestimationSize = 0.5f,
+      .maxExtraPrimitiveOverestimationSize = 0.0f,
+      .extraPrimitiveOverestimationSizeGranularity = 0.0f,
+      .primitiveUnderestimation = false,
+      .conservativePointAndLineRasterization = false,
+      .degenerateTrianglesRasterized = false,
+      .degenerateLinesRasterized = false,
+      .fullyCoveredFragmentShaderInputVariable = false,
+      .conservativeRasterizationPostDepthCoverage = false,
 
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = 8,

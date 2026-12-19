@@ -621,6 +621,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    if (dyn->rs.rasterizer_discard_enable ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
+       dyn->rs.conservative_mode !=
+          VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
        dyn->cb.logic_op_enable ||
        dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
