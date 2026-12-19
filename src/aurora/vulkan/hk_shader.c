@@ -10378,6 +10378,7 @@ hk_nir_share_bound_limits(nir_shader *nir)
 }
 
 struct lower_ycbcr_state {
+   bool select_border_sampler;
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
 };
@@ -11500,6 +11501,11 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                nir_instr *orig_instr =
                   nir_instr_clone(b->shader, &group[i]->instr);
                nir_builder_instr_insert(b, orig_instr);
+               /* G17S chooses the immutable heap index before issuing the
+                * original sample. Never mark the clamp-to-zero companion. */
+               if (layouts->select_border_sampler)
+                  nir_instr_as_tex(orig_instr)->backend_flags |=
+                     HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
                orig[i] = &nir_instr_as_tex(orig_instr)->def;
             }
 
@@ -11620,8 +11626,9 @@ agx_nir_lower_custom_border(nir_shader *nir,
 static bool
 hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
                           bool has_unbiased_sampler,
-                          unsigned descriptor_generation)
+                          enum agx_chip chip)
 {
+   const unsigned descriptor_generation = agx_chip_descriptor_generation(chip);
    const int s = nir_tex_instr_src_index(tex_0, nir_tex_src_sampler_handle);
    if (s < 0)
       return false;
@@ -11634,8 +11641,9 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
    nir_scalar mask = nir_scalar_chase_alu_src(index, 1);
    nir_scalar c = nir_scalar_chase_alu_src(index, 0);
    const uint32_t expected_mask =
-      descriptor_generation == 9 ? HK_BORDER_INDEX_MASK
-                                 : HK_BORDER_IS_INT_BIT - 1;
+      (descriptor_generation == 9 || chip == AGX_CHIP_G17S)
+         ? HK_BORDER_INDEX_MASK
+         : HK_BORDER_IS_INT_BIT - 1;
    if (!nir_scalar_is_const(mask) ||
        nir_scalar_as_uint(mask) != expected_mask)
       return false;
@@ -11673,7 +11681,7 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
 static bool
 hk_find_border_emulation(nir_shader *nir, struct util_dynarray *ifs,
                          bool has_unbiased_sampler,
-                         unsigned descriptor_generation)
+                         enum agx_chip chip)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -11694,7 +11702,7 @@ hk_find_border_emulation(nir_shader *nir, struct util_dynarray *ifs,
             if (!in_then ||
                 !hk_is_border_emulation_if(nif, nir_instr_as_tex(instr),
                                            has_unbiased_sampler,
-                                           descriptor_generation)) {
+                                           chip)) {
                return false;
             }
 
@@ -11706,6 +11714,28 @@ hk_find_border_emulation(nir_shader *nir, struct util_dynarray *ifs,
          }
       }
    }
+   return true;
+}
+
+/* Preserve both choices through serialization for late descriptor updates.
+ * Only an actually pruned shader may unconditionally select native black.
+ * A negative clamp field (including -1) never names an alternate sampler. */
+static bool
+hk_resolve_border_sampler(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_hk_border_sampler_agx)
+      return false;
+
+   nir_def *index = intr->src[0].ssa;
+   if (*(const bool *)data) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *flags = intr->src[1].ssa;
+      nir_def *use_white = nir_ieq_imm(
+         b, nir_iand_imm(b, flags, 0x8000 | HK_BORDER_CLAMP_1_ALT_BIT),
+         HK_BORDER_CLAMP_1_ALT_BIT);
+      index = nir_bcsel(b, use_white, intr->src[2].ssa, index);
+   }
+   nir_def_replace(&intr->def, index);
    return true;
 }
 
@@ -13264,7 +13294,6 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    if (hk_shader_reads_texel_buffers(nir))
       BITSET_SET(nir->info.texture_buffers, 0);
 
-   bool lowered_tex = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* hk_nir_lower_robust_image_access() leaves formatless loads to this
        * pass. */
@@ -13279,7 +13308,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
          tex_gen |= AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
       const bool sparse_texel_residency =
          lower_sparse_texel && dev->vk.enabled_features.sparseResidencyBuffer;
-      NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_with_buffer_metadata,
+      NIR_PASS(_, nir, agx_nir_lower_texture_with_buffer_metadata,
                tex_gen, lower_agx3_robust_fetches, dev->dev.sparse_ro_offset,
                sparse_texel_residency);
    } else {
@@ -13290,7 +13319,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                   (void *)dev);
       }
 
-      NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_for_generation,
+      NIR_PASS(_, nir, agx_nir_lower_texture_for_generation,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
    if (agx_chip_agx3_path(dev->dev.chip) &&
@@ -13677,6 +13706,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                support_lod_bias);
 
    const struct lower_ycbcr_state layouts = {
+      .select_border_sampler = dev->dev.chip == AGX_CHIP_G17S,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
@@ -13712,6 +13742,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       ((features & HK_FEAT_CUSTOM_BORDER) ||
        agx_chip_native_agx3(dev->dev.chip)) &&
       !HK_PERF(dev, NOBORDER);
+   bool lowered_border = false;
    if (lower_custom_border) {
       if (agx_nir_has_loop(nir) &&
           hk_nir_has_border_tex_in_loop(nir, &layouts)) {
@@ -13724,9 +13755,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             lowered_complex = true;
          }
       }
-      bool lowered_border = false;
       NIR_PASS(lowered_border, nir, agx_nir_lower_custom_border, &layouts,
-               agx_chip_native_agx3(dev->dev.chip));
+               agx_chip_native_agx3(dev->dev.chip) &&
+                  dev->dev.chip != AGX_CHIP_G17S);
       if (lowered_border) {
          NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
          lowered_complex = true;
@@ -13774,7 +13805,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             hk_coherent_images_in_memory(&dev->dev),
             agx_chip_g17_m5(dev->dev.chip),
             agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
-            gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev));
+            gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
+            dev->dev.chip == AGX_CHIP_G17S);
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
@@ -13818,7 +13850,16 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                rs->storage_buffers !=
                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
    }
-   if (!nir->info.internal &&
+   /* Merging clamp-to-0 samples before variant selection may prevent
+    * hk_find_border_emulation from recognizing the enclosing branches.
+    * Defer to agx_optimize_nir while the native path is still available.
+    * Only a profitability hint, later promotion remains unconditional.
+    */
+   const bool defer_border_merge =
+      lowered_border && nir->info.stage == MESA_SHADER_FRAGMENT &&
+      dev->dev.chip == AGX_CHIP_G17S &&
+      !p_atomic_read(&hk_device_physical(dev)->border_emulation);
+   if (!defer_border_merge && !nir->info.internal &&
        agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
       bool tail_merged = false;
       NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
@@ -17903,6 +17944,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_xfb_info *xfb_info, unsigned set_count,
                uint8_t static_set_mask)
 {
+   if (dev->dev.chip == AGX_CHIP_G17S) {
+      bool full = true;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_resolve_border_sampler,
+               nir_metadata_control_flow, &full);
+   }
+
    nir_shader *alternate = NULL;
    if (sw_stage == MESA_SHADER_FRAGMENT && key && key->fs.dynamic_tests &&
        hk_native_fs_samples(dev->dev.chip, &key->fs) == 1 &&
@@ -20804,6 +20851,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    void *border_nir = NULL;
    size_t border_nir_size = 0;
    bool need_border_source = false;
+   bool lr_pruned = false;
    bool border_emulating = false;
    const bool late_sampled =
       !twin_of &&
@@ -20820,8 +20868,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct util_dynarray ifs;
       util_dynarray_init(&ifs, NULL);
       const bool unbiased = agx_chip_sampler_has_lod_bias(dev->dev.chip);
-      const unsigned desc_gen = agx_chip_descriptor_generation(dev->dev.chip);
-      if (hk_find_border_emulation(nir, &ifs, unbiased, desc_gen) &&
+      if (hk_find_border_emulation(nir, &ifs, unbiased, dev->dev.chip) &&
           ifs.size) {
          const bool keep_border =
             twin_of ? twin_keep_border
@@ -20846,13 +20893,30 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          }
       }
       util_dynarray_fini(&ifs);
-      if (lr_nir && !border_emulating) {
+      if (lr_nir && !border_emulating &&
+          (dev->dev.chip != AGX_CHIP_G17S || need_border_source)) {
          struct util_dynarray lr_ifs;
          util_dynarray_init(&lr_ifs, NULL);
-         if (hk_find_border_emulation(lr_nir, &lr_ifs, unbiased, desc_gen) &&
-             lr_ifs.size)
+         if (hk_find_border_emulation(lr_nir, &lr_ifs, unbiased, dev->dev.chip) &&
+             lr_ifs.size) {
             hk_drop_border_emulation(&lr_ifs);
+            lr_pruned = true;
+         }
          util_dynarray_fini(&lr_ifs);
+      }
+   }
+
+   /* Local-read variants can bypass hk_compile_nir. Resolve both after
+    * saving the unspecialized NIR for any future border twin. An unproven
+    * branch shape must retain the complete sampler choice. */
+   if (dev->dev.chip == AGX_CHIP_G17S) {
+      bool full = !need_border_source;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_resolve_border_sampler,
+               nir_metadata_control_flow, &full);
+      if (lr_nir) {
+         bool lr_full = !lr_pruned;
+         NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass, hk_resolve_border_sampler,
+                  nir_metadata_control_flow, &lr_full);
       }
    }
 
