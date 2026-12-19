@@ -7995,6 +7995,12 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->sync.read_img_bloom |= gfx_bloom;
       }
    }
+   if (unlikely(cmd->sync.frag_img_barrier_count)) {
+      if (!fs || cmd->in_meta || cs->sync.read_img_bloom == UINT64_MAX)
+         hk_sync_frag_images(cmd, cs, UINT64_MAX);
+      else if (cs->sync.read_img_bloom & cmd->sync.frag_img_barrier_bloom)
+         hk_sync_frag_images(cmd, cs, cs->sync.read_img_bloom);
+   }
 
    if (hk_ta_gfx_mem_gate_enabled()) {
       if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
