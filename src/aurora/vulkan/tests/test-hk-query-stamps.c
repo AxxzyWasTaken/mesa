@@ -5520,6 +5520,15 @@ check_host_ts_alias_and_hazards(void)
       assert(ring_out[0][1] == 1 && ring_out[0][0] == stamp_f0);
       assert(ring_out[1][1] == 1 && ring_out[1][0] == stamp_f0);
       assert(ring_out[2][1] == 0 && ring_out[3][1] == 0);
+      /* If the background worker popped f0 before hk_GetQueryPoolResults()
+       * flushed it inline, f0's output is already visible while the worker's
+       * post-op inflight decrement may still be completing. Wait briefly for
+       * inflight to settle to 1 (f1 remains blocked on pt 14). */
+      const int64_t settle_dl = os_time_get_nano() + INT64_C(2000000000);
+      while (p_atomic_read(&q_sig.host_qcopy.inflight) > 1 &&
+             os_time_get_nano() < settle_dl) {
+         thrd_yield();
+      }
       assert(p_atomic_read(&q_sig.host_qcopy.inflight) == 1);
 
       __atomic_store_n(&alias_slots[2], stamp_f1, __ATOMIC_RELEASE);
@@ -6233,17 +6242,30 @@ main(int argc, char **argv)
       }
       assert(hdev.query_stamps.gpu_access_count == 80);
 
-      /* Re-noting entry 0 (far past the old 64-entry scan window) hits the
-       * 2-way hint table in O(1) and updates its point in place. */
+      /* Pick an entry strictly past the old 64-entry scan window (idx < 16)
+       * that remains resident in the 2-way hint table regardless of stack ASLR
+       * on &hq, and verify O(1) in-place deduplication. */
+      uint32_t probe_idx = UINT32_MAX;
+      for (size_t s = 0; s < ARRAY_SIZE(hdev.query_stamps.gpu_access_hint); ++s) {
+         const uint32_t raw = hdev.query_stamps.gpu_access_hint[s];
+         if (raw >= 1u && raw <= 16u) {
+            probe_idx = raw - 1u;
+            break;
+         }
+      }
+      assert(probe_idx < 16u);
+      const uint32_t probe_handle = 100u + probe_idx;
+      const uint32_t other_handle = 100u + (probe_idx == 0u ? 1u : 0u);
+
       struct hk_cs dup_cs;
       init_cdm_cs(&dup_cs);
-      hk_cs_note_query_range(&dup_cs, 100u, 0, 8);
+      hk_cs_note_query_range(&dup_cs, probe_handle, 0, 8);
       hk_query_stamps_note_cs(&hdev, &hq, 25, &dup_cs);
       util_dynarray_fini(&dup_cs.query_access_ranges);
       assert(hdev.query_stamps.gpu_access_count == 80);
 
-      /* Advance signalled_value past point 10 and trigger prune: entry 0
-       * (point 25) survives while stale hint indices remain safe. */
+      /* Advance signalled_value past point 10 and trigger prune: the re-noted
+       * entry (point 25) survives while stale hint indices remain safe. */
       p_atomic_set(&hq.drm.signalled_value, 15);
       hdev.query_stamps.gpu_access_prune_threshold = 1;
       struct hk_cs post_cs;
@@ -6253,22 +6275,22 @@ main(int argc, char **argv)
       util_dynarray_fini(&post_cs.query_access_ranges);
       assert(hdev.query_stamps.gpu_access_count == 2);
 
-      /* Entry 0 (handle 100, point 25) still conflicts with host reset while
-       * pruned entry 1 (handle 101, point 10) does not. */
-      struct hk_query_pool p100 = {
+      /* Re-noted entry (point 25) still conflicts with host reset while pruned
+       * peer entry (point 10) does not. */
+      struct hk_query_pool p_live = {
          .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
-         .handle = 100u,
+         .handle = probe_handle,
          .query_stride = sizeof(uint64_t),
       };
-      struct hk_query_pool p101 = {
+      struct hk_query_pool p_pruned = {
          .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
-         .handle = 101u,
+         .handle = other_handle,
          .query_stride = sizeof(uint64_t),
       };
-      struct hk_ts_query_reset r100 = {.pool = &p100, .first_query = 0, .query_count = 1};
-      struct hk_ts_query_reset r101 = {.pool = &p101, .first_query = 0, .query_count = 1};
-      assert(hk_query_stamps_host_reset_conflict(&hdev, &r100, 1, NULL));
-      assert(!hk_query_stamps_host_reset_conflict(&hdev, &r101, 1, NULL));
+      struct hk_ts_query_reset r_live = {.pool = &p_live, .first_query = 0, .query_count = 1};
+      struct hk_ts_query_reset r_pruned = {.pool = &p_pruned, .first_query = 0, .query_count = 1};
+      assert(hk_query_stamps_host_reset_conflict(&hdev, &r_live, 1, NULL));
+      assert(!hk_query_stamps_host_reset_conflict(&hdev, &r_pruned, 1, NULL));
 
       hk_query_stamps_finish(&hdev);
    }
