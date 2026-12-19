@@ -408,15 +408,17 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
    struct hk_cs *wait[HK_SYNC_NUM_SQ] = {0};
    struct hk_cs *frag = NULL;
    const bool check_att = st->att_barrier_vdm && !att_wait;
-   uint64_t pass_att_bloom = 0;
+   uint64_t pass_sr_bloom = 0;
+   uint64_t pass_tr_bloom = 0;
    if (check_att) {
       for (unsigned i = 0; i < st->pass_fp_count; ++i) {
          if (!st->pass_fp[i].va_exact || !st->pass_fp[i].war_eligible)
             continue;
          const uint64_t fp_bloom = hk_sync_image_bloom(st->pass_fp[i].va_start);
-         if (st->pass_fp[i].shader_read_layout ||
-             (st->att_transition_bloom & fp_bloom))
-            pass_att_bloom |= fp_bloom;
+         if (st->pass_fp[i].shader_read_layout)
+            pass_sr_bloom |= fp_bloom;
+         if (st->att_transition_vdm && (st->att_transition_bloom & fp_bloom))
+            pass_tr_bloom |= fp_bloom;
       }
    }
    util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record, rec) {
@@ -431,7 +433,11 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
       if (!need_tile && !need_att)
          continue;
       if (need_att) {
-         if (rec->last->sync.read_img_bloom & pass_att_bloom) {
+         uint64_t war_bloom = pass_sr_bloom;
+         if (pass_tr_bloom &&
+             rec->last->sync.seq <= st->att_transition_vdm->sync.seq)
+            war_bloom |= pass_tr_bloom;
+         if (rec->last->sync.read_img_bloom & war_bloom) {
             att_wait = hk_sync_later(att_wait, rec->last);
          } else {
             for (unsigned i = 0; i < st->pass_fp_count; ++i) {
@@ -1801,6 +1807,11 @@ hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd)
       dep_max(&st->req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM], &vdep);
    }
    st->att_barrier_vdm = NULL;
+   if (cut && (!st->att_transition_vdm ||
+               cut->sync.seq >= st->att_transition_vdm->sync.seq)) {
+      st->att_transition_bloom = 0;
+      st->att_transition_vdm = NULL;
+   }
    frag_img_barriers_clear(st);
    st->epoch++;
 }
@@ -1945,13 +1956,20 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
          dep_max(&cmd->sync.req[d][sq], &dep[sq]);
    }
    if ((dst_kinds & (HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
-       (cmd->sync.att_barrier_vdm || cmd->sync.frag_img_barrier_count)) {
+       (cmd->sync.att_barrier_vdm || cmd->sync.att_transition_vdm ||
+        cmd->sync.frag_img_barrier_count)) {
       struct hk_cs *frag_cut =
          cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut;
-      if ((dst_kinds & HK_SYNC_GFX_FRAG) && frag_cut &&
-          cmd->sync.att_barrier_vdm &&
-          frag_cut->sync.seq >= cmd->sync.att_barrier_vdm->sync.seq)
-         cmd->sync.att_barrier_vdm = NULL;
+      if ((dst_kinds & HK_SYNC_GFX_FRAG) && frag_cut) {
+         if (cmd->sync.att_barrier_vdm &&
+             frag_cut->sync.seq >= cmd->sync.att_barrier_vdm->sync.seq)
+            cmd->sync.att_barrier_vdm = NULL;
+         if (cmd->sync.att_transition_vdm &&
+             frag_cut->sync.seq >= cmd->sync.att_transition_vdm->sync.seq) {
+            cmd->sync.att_transition_bloom = 0;
+            cmd->sync.att_transition_vdm = NULL;
+         }
+      }
       frag_img_barriers_prune(&cmd->sync);
    }
    if ((dst_kinds & HK_SYNC_GFX_IMG) &&
@@ -2840,9 +2858,19 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
       (narrow_att && !cmd->state.uses_events) ? &frag_img_has_vtx : NULL);
    if (narrow_att) {
       const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
-      if ((src_for_dst[frag_k] & HK_SYNC_GFX) && !vdm_bloom_for_dst[frag_k])
+      if ((src_for_dst[frag_k] & HK_SYNC_GFX) && !vdm_bloom_for_dst[frag_k]) {
          cmd->sync.att_transition_bloom = 0;
-      cmd->sync.att_transition_bloom |= att_transition_bloom;
+         cmd->sync.att_transition_vdm = NULL;
+      }
+      if (att_transition_bloom) {
+         struct hk_cs *t_vdm = hk_sync_later(cmd->sync.last_any[HK_SYNC_VDM],
+                                             cmd->sync.att_barrier_vdm);
+         if (t_vdm) {
+            cmd->sync.att_transition_bloom |= att_transition_bloom;
+            cmd->sync.att_transition_vdm =
+               hk_sync_later(cmd->sync.att_transition_vdm, t_vdm);
+         }
+      }
    }
 
    /* Snapshot pre-barrier requirements so independent barriers batched into
@@ -4918,6 +4946,9 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    replace_pointer(&st->stamp_copy_after[sq], cs, prev);
    replace_pointer(&st->pass_vdm, cs, NULL);
    replace_pointer(&st->att_barrier_vdm, cs, prev);
+   replace_pointer(&st->att_transition_vdm, cs, prev);
+   if (!st->att_transition_vdm)
+      st->att_transition_bloom = 0;
    if (sq == HK_SYNC_VDM)
       frag_img_barriers_replace_stream(st, cs, prev);
    if (st->last_non_exact_gfx_vdm == cs) {
@@ -5360,6 +5391,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    replace_pointer(&st->pass_heap_last[sq], from, into);
    if (sq == HK_SYNC_VDM) {
       replace_pointer(&st->att_barrier_vdm, from, into);
+      replace_pointer(&st->att_transition_vdm, from, into);
       frag_img_barriers_replace_stream(st, from, into);
       replace_pointer(&st->last_non_exact_gfx_vdm, from, into);
    }

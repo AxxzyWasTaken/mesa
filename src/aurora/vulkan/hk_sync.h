@@ -997,6 +997,11 @@ struct hk_sync_state {
     * against read_img_bloom for those images even in attachment-optimal
     * layouts. */
    uint64_t att_transition_bloom;
+   /* Latest VDM stream present when att_transition_bloom was last populated.
+    * Layout transitions only order WAR against renders at or before this
+    * watermark (rec->last->sync.seq <= att_transition_vdm->sync.seq); renders
+    * recorded after the transition cannot be ordered before it. */
+   struct hk_cs *att_transition_vdm;
    /* Watermark of the latest graphics VDM stream whose writes or footprints
     * are not att_exact (HK_SYNC_GFX_MEM, inexact footprint, out-of-pass VDM,
     * in-pass query, or folded resolve), for O(1) must_vdm resolution. */

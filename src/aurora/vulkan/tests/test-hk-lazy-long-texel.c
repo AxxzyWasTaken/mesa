@@ -973,10 +973,24 @@ check_fs2cs_and_graphics_rebind(void)
    CHECK(out_vs == &vs->variants[HK_VS_VARIANT_HW] &&
          out_fs == &fs_uab->variants[0]);
 
-   /* Once long_texel_buffer flips to 1, rebinding promotes the bound shader
-    * to its long-texel twin, clearing long_texel_free_stages, and FS2CS
-    * admits the promoted shader. */
+   /* No-op stage unbinds (inactive stages) and identical shader rebinds must
+    * not flush a deferred FS2CS draw. */
+   cmd->state.fs2cs.pending = true;
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, NULL);
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_TESS_CTRL, NULL);
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_uab);
+   CHECK(cmd->state.fs2cs.pending);
+   cmd->state.fs2cs.pending = false;
+
+   /* Once long_texel_buffer flips to 1 WITHOUT rebinding, FS2CS promotes the
+    * bound shader directly via hk_resolve_emulation_twin() instead of refusing. */
    p_atomic_set(&pdev->long_texel_buffer, 1);
+   CHECK(hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+   CHECK(cmd->state.gfx.long_texel_free_stages == 0);
+   CHECK(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->long_texel_lowered);
+   CHECK(out_fs == &cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->variants[0]);
+
+   /* Rebinding fs_static at long_texel_buffer == 1 also promotes cleanly. */
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_static);
    CHECK(cmd->state.gfx.long_texel_free_stages == 0);
    CHECK(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->long_texel_lowered);
