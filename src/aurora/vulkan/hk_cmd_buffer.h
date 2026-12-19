@@ -3797,13 +3797,85 @@ static inline void hk_cmd_buffer_move_lazy_twin_sites(
  * merges inline, so the link path, which allocates from a's command buffer,
  * is never taken for it.
  */
+/* Chunked linear arena for hk_compute_pair_dispatch records owned by a
+ * command buffer. Fixed-size chunks keep cs->compute_pair pointers stable
+ * across growth; normal resets rewind and retain the first chunk warm, while
+ * RELEASE_RESOURCES_BIT and command-buffer destruction free all chunks. */
+#define HK_COMPUTE_PAIR_ARENA_CHUNK_SLOTS 16u
+
+struct hk_compute_pair_arena_chunk {
+   struct hk_compute_pair_arena_chunk *next;
+   uint32_t used;
+   struct hk_compute_pair_dispatch entries[HK_COMPUTE_PAIR_ARENA_CHUNK_SLOTS];
+};
+
+struct hk_compute_pair_arena {
+   struct hk_compute_pair_arena_chunk *head;
+   struct hk_compute_pair_arena_chunk *current;
+};
+
+static inline struct hk_compute_pair_dispatch *
+hk_compute_pair_arena_alloc(struct hk_compute_pair_arena *arena)
+{
+   if (!arena)
+      return NULL;
+
+   struct hk_compute_pair_arena_chunk *chunk = arena->current;
+   if (!chunk || chunk->used >= HK_COMPUTE_PAIR_ARENA_CHUNK_SLOTS) {
+      struct hk_compute_pair_arena_chunk *next = malloc(sizeof(*next));
+      if (!next)
+         return NULL;
+      next->next = NULL;
+      next->used = 0;
+      if (chunk)
+         chunk->next = next;
+      else
+         arena->head = next;
+      arena->current = next;
+      chunk = next;
+   }
+
+   return &chunk->entries[chunk->used++];
+}
+
+static inline void
+hk_compute_pair_arena_reset(struct hk_compute_pair_arena *arena,
+                            bool release_all)
+{
+   if (!arena || !arena->head)
+      return;
+
+   struct hk_compute_pair_arena_chunk *chunk;
+   if (release_all) {
+      chunk = arena->head;
+      arena->head = NULL;
+      arena->current = NULL;
+   } else {
+      chunk = arena->head->next;
+      arena->head->next = NULL;
+      arena->head->used = 0;
+      arena->current = arena->head;
+   }
+
+   while (chunk) {
+      struct hk_compute_pair_arena_chunk *next = chunk->next;
+      free(chunk);
+      chunk = next;
+   }
+}
+
+static inline void
+hk_compute_pair_arena_reclaim_last(struct hk_cmd_buffer *cmd,
+                                   const struct hk_compute_pair_dispatch *record);
+
 static inline void
 hk_cs_invalidate_compute_pair(struct hk_cs *cs)
 {
    if (!cs || !cs->compute_pair)
       return;
    hk_compute_pair_producer_unref(cs->compute_pair->producer);
-   free(cs->compute_pair);
+   if (cs->cmd)
+      hk_compute_pair_arena_reclaim_last(cs->cmd, cs->compute_pair);
    cs->compute_pair = NULL;
 }
 
@@ -5046,6 +5118,10 @@ struct hk_cmd_buffer {
     * reference. */
    struct hk_ioto_arena ioto;
 
+   /* Chunked linear arena backing cs->compute_pair records for this recording
+    * (lazy on first compute-pair dispatch; first chunk stays warm on reset). */
+   struct hk_compute_pair_arena compute_pair_arena;
+
    /* With hk_device::host_alias.dynamic: the application dependencies
     * recorded without memory scope (struct hk_alias_site), written once an
     * import may alias (hk_cdm_alias_scope()). alias_patched (atomic) once
@@ -5080,6 +5156,9 @@ struct hk_cmd_buffer {
       bool has_host_qreset;
       bool has_vertex_rq;
       bool has_fragment_rq;
+      bool has_vs_scratch;
+      bool has_fs_scratch;
+      bool has_cs_scratch;
       bool has_head_vdm_edge;
       bool has_tail_vdm_edge;
       bool has_single_stream;
@@ -5109,6 +5188,17 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_patched_long_texel;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
+
+static inline void
+hk_compute_pair_arena_reclaim_last(struct hk_cmd_buffer *cmd,
+                                   const struct hk_compute_pair_dispatch *record)
+{
+   if (!cmd || !record)
+      return;
+   struct hk_compute_pair_arena_chunk *cur = cmd->compute_pair_arena.current;
+   if (cur && cur->used > 0 && record == &cur->entries[cur->used - 1])
+      cur->used--;
+}
 
 /* A patch site: the stream word of a barrier record an application
  * dependency was recorded with, without memory scope, because no host import

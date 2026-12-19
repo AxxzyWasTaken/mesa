@@ -409,9 +409,14 @@ struct poly_geometry_params {
    uint32_t per_vertex_stride_B;
    uint64_t per_vertex_buffer;
    uint64_t per_vertex_outputs;
+
+   /* Half-pixel overestimation in NDC (1 / |viewport.width|, 1 / |viewport.height|)
+    * for VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. */
+   float conservative_ndc_half_x;
+   float conservative_ndc_half_y;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 92 * 4,
-              "struct poly_geometry_params must be 92 words");
+static_assert(sizeof(struct poly_geometry_params) == 94 * 4,
+              "struct poly_geometry_params must be 94 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,

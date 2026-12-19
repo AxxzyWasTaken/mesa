@@ -837,7 +837,7 @@ hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
    return n;
 }
 
-static void
+static bool
 asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
                        bool no_query_access,
                        struct drm_asahi_cmd_compute *cmd)
@@ -874,10 +874,14 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    }
 
    if (cs->scratch.cs.main || cs->scratch.cs.preamble) {
-      cmd->helper.data = dev->scratch.cs.buf->va->addr;
+      uint64_t scratch_va = 0;
+      if (!hk_device_acquire_scratch_va(dev, MESA_SHADER_COMPUTE, &scratch_va))
+         return false;
+      cmd->helper.data = scratch_va;
       cmd->helper.cfg = cs->scratch.cs.preamble ? (1 << 16) : 0;
       cmd->helper.binary = agx_helper_program(&dev->bg_eot);
    }
+   return true;
 }
 
 /* Fill a compute command of the submission at queue->drm.timeline_value and
@@ -885,14 +889,17 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
  * decided by the query words the stream touches, against the stamps still
  * pending on the device (renders and compute commands earlier in this
  * submission included), not by query_access. */
-static void
+static bool
 hk_queue_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
                           struct hk_cs *cs, struct drm_asahi_cmd_compute *cmd)
 {
    const uint64_t point = queue->drm.timeline_value;
-   asahi_fill_cdm_command(dev, cs,
-                          !hk_query_stamps_conflict(dev, queue, point, cs), cmd);
+   if (!asahi_fill_cdm_command(dev, cs,
+                               !hk_query_stamps_conflict(dev, queue, point, cs),
+                               cmd))
+      return false;
    hk_query_stamps_note_cs(dev, queue, point, cs);
+   return true;
 }
 
 static void
@@ -1039,7 +1046,7 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
    }
 }
 
-static void
+static bool
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_render *c)
 {
@@ -1222,14 +1229,20 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
+      uint64_t scratch_va = 0;
+      if (!hk_device_acquire_scratch_va(dev, MESA_SHADER_VERTEX, &scratch_va))
+         return false;
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
-      c->vertex_helper.data = dev->scratch.vs.buf->va->addr;
+      c->vertex_helper.data = scratch_va;
       c->vertex_helper.cfg = cs->scratch.vs.preamble ? (1 << 16) : 0;
       c->vertex_helper.binary = agx_helper_program(&dev->bg_eot);
    }
 
    if (cs->scratch.fs.main || cs->scratch.fs.preamble) {
-      c->fragment_helper.data = dev->scratch.fs.buf->va->addr;
+      uint64_t scratch_va = 0;
+      if (!hk_device_acquire_scratch_va(dev, MESA_SHADER_FRAGMENT, &scratch_va))
+         return false;
+      c->fragment_helper.data = scratch_va;
       c->fragment_helper.cfg = cs->scratch.fs.preamble ? (1 << 16) : 0;
       c->fragment_helper.binary = agx_helper_program(&dev->bg_eot);
    }
@@ -1260,6 +1273,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
          slots[i]->offset = cs->oq_stamp[i].offset_B;
       }
    }
+   return true;
 }
 
 static void
@@ -5575,7 +5589,14 @@ hk_queue_emit_deferred_heap_reset(
                                  dcs->compute_resources.size);
    }
    struct drm_asahi_cmd_compute_with_prior cmd = {0};
-   hk_queue_fill_cdm_command(dev, queue, dcs, &cmd.legacy);
+   if (!hk_queue_fill_cdm_command(dev, queue, dcs, &cmd.legacy)) {
+      hk_queue_reset_submit_payload(queue);
+      if (unlikely(anatomy))
+         hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      hk_cmd_pending_end(dev, pending, queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
    if (unlikely(anatomy))
       hk_frame_anatomy_compute(anatomy, dev, dcs, &cmd.legacy, di,
                                nr_vdm + *nr_cdm, payload->size);
@@ -6313,6 +6334,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
+   bool need_vs_scratch = false;
+   bool need_fs_scratch = false;
+   bool need_cs_scratch = false;
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
       hk_queue_legacy_render_rq(dev);
@@ -6347,6 +6371,12 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (s->has_fragment_rq)
                render_rq |= HK_RENDER_RQ_FRAGMENT;
          }
+         if (unlikely(s->has_vs_scratch))
+            need_vs_scratch = true;
+         if (unlikely(s->has_fs_scratch))
+            need_fs_scratch = true;
+         if (unlikely(s->has_cs_scratch))
+            need_cs_scratch = true;
       } else {
          list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
             recorded_sq_count[hk_sync_sq(cs)]++;
@@ -6362,6 +6392,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                   if (cs->gen1_native_fragment_rq)
                      render_rq |= HK_RENDER_RQ_FRAGMENT;
                }
+               if (unlikely(cs->scratch.vs.main || cs->scratch.vs.preamble))
+                  need_vs_scratch = true;
+               if (unlikely(cs->scratch.fs.main || cs->scratch.fs.preamble))
+                  need_fs_scratch = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_render_res
@@ -6389,6 +6423,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                if (dev->host_qreset_enabled &&
                    unlikely(cs->ts_qresets.size != 0))
                   has_host_qreset_candidates = true;
+               if (unlikely(cs->scratch.cs.main || cs->scratch.cs.preamble))
+                  need_cs_scratch = true;
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   (has_g18_compute_res
@@ -7286,6 +7322,24 @@ check_ts_aliases:
       syncs = syncs_heap;
    }
 
+   /* Re-materialize any idle-trimmed AGX2 spill scratch BOs before queue
+    * replacement, pending pinning, timeline increments, or sync mutations so
+    * OOM stays clean and retryable (and AGX_DBG_SYNC never waits on an
+    * unsubmitted timeline point). */
+   if (unlikely(need_vs_scratch || need_fs_scratch || need_cs_scratch)) {
+      if (!hk_device_ensure_scratch_stages(dev, need_vs_scratch,
+                                           need_fs_scratch,
+                                           need_cs_scratch)) {
+         hk_queue_reset_submit_payload(queue);
+         if (host_job)
+            hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+         free(strip_mask_heap);
+         free(syncs_heap);
+         *untouched = !bound;
+         return vk_error(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+   }
+
    /* Driver-owned buffers used by packed submissions have no application handle to
     * keep them alive: the BO cache would hand them out again without waiting
     * for the GPU. Application recordings follow Vulkan lifetime rules while
@@ -8049,7 +8103,19 @@ check_ts_aliases:
                                          cs->compute_resources.size);
             }
             struct drm_asahi_cmd_compute_with_prior cmd = {0};
-            hk_queue_fill_cdm_command(dev, queue, cs, &cmd.legacy);
+            if (!hk_queue_fill_cdm_command(dev, queue, cs, &cmd.legacy)) {
+               hk_queue_reset_submit_payload(queue);
+               if (unlikely(anatomy))
+                  hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               hk_cmd_pending_end(dev, pending, queue,
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               if (host_job)
+                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               free(strip_mask_heap);
+               free(syncs_heap);
+               return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
             if (unlikely(cs->rt_stack_replay)) {
                assert(rt_stacks && rt_replay_idx < rt_stacks->count);
                cmd.legacy.cdm_ctrl_stream_base =
@@ -8183,7 +8249,19 @@ check_ts_aliases:
                                          cs->render_resources.size);
             }
             struct drm_asahi_cmd_render_with_prior cmd;
-            asahi_fill_vdm_command(dev, cs, &cmd.legacy);
+            if (!asahi_fill_vdm_command(dev, cs, &cmd.legacy)) {
+               hk_queue_reset_submit_payload(queue);
+               if (unlikely(anatomy))
+                  hk_frame_anatomy_end_submit(anatomy, dev, queue,
+                                              VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               hk_cmd_pending_end(dev, pending, queue,
+                                  VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               if (host_job)
+                  hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+               free(strip_mask_heap);
+               free(syncs_heap);
+               return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
             cmd.prior_vdm = 0;
             cmd.prior_cdm = 0;
             if (ts_carrier && cs == uts_cs) {

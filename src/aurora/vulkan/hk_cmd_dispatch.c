@@ -222,15 +222,71 @@ hk_m5_loader_matches(const struct hk_m5_compute_loader *l,
    return true;
 }
 
+/* Per-thread scratch for composing G17P/M5 compute Ioto programs and
+ * templates without bloating the recording stack (~12-14 KiB) or hitting
+ * malloc/free on every cache miss or lazy-twin patch. Uses the same
+ * tss_t + _Thread_local pattern as hk_g18_cs_cache_get() so initial-exec TLS
+ * stays tiny and exiting threads release their scratch automatically. */
+union hk_dispatch_composer_scratch {
+   struct agx3_g17p_graphics_program_template m5_template;
+   struct agx3_g17p_compute_program g17p_program;
+};
+
+static tss_t hk_dispatch_composer_scratch_key;
+static once_flag hk_dispatch_composer_scratch_once = ONCE_FLAG_INIT;
+static bool hk_dispatch_composer_scratch_key_valid;
+static _Thread_local union hk_dispatch_composer_scratch *
+   hk_dispatch_composer_scratch_tls;
+
+static void
+hk_dispatch_composer_scratch_key_init(void)
+{
+   hk_dispatch_composer_scratch_key_valid =
+      tss_create(&hk_dispatch_composer_scratch_key, free) == thrd_success;
+}
+
+static union hk_dispatch_composer_scratch *
+hk_dispatch_composer_scratch_get(bool *heap_fallback)
+{
+   *heap_fallback = false;
+   union hk_dispatch_composer_scratch *scratch =
+      hk_dispatch_composer_scratch_tls;
+   if (likely(scratch))
+      return scratch;
+
+   call_once(&hk_dispatch_composer_scratch_once,
+             hk_dispatch_composer_scratch_key_init);
+   if (hk_dispatch_composer_scratch_key_valid) {
+      scratch = calloc(1, sizeof(*scratch));
+      if (!scratch)
+         return NULL;
+      if (tss_set(hk_dispatch_composer_scratch_key, scratch) == thrd_success) {
+         hk_dispatch_composer_scratch_tls = scratch;
+         return scratch;
+      }
+      *heap_fallback = true;
+      return scratch;
+   }
+
+   scratch = calloc(1, sizeof(*scratch));
+   if (scratch)
+      *heap_fallback = true;
+   return scratch;
+}
+
 static struct hk_m5_compute_loader *
 hk_m5_loader_create(struct hk_device *dev,
                      const struct agx3_g17p_graphics_program_desc *d)
 {
    if (d->uniform_range_count > HK_G17P_COMPUTE_MAX_RANGES)
       return NULL;
-   struct agx3_g17p_graphics_program_template *t = calloc(1, sizeof(*t));
-   if (!t)
+   bool heap_fallback = false;
+   union hk_dispatch_composer_scratch *scratch =
+      hk_dispatch_composer_scratch_get(&heap_fallback);
+   if (!scratch)
       return NULL;
+   struct agx3_g17p_graphics_program_template *t = &scratch->m5_template;
+   memset(t, 0, sizeof(*t));
    struct agx3_g17p_graphics_program_desc desc = *d;
    hk_m5_compute_program_desc_set_device(dev, &desc);
    struct hk_m5_compute_loader *l = NULL;
@@ -253,7 +309,8 @@ hk_m5_loader_create(struct hk_device *dev,
    l->length = t->program.length;
    memcpy(l->bytes, t->program.bytes, l->length);
 out:
-   free(t);
+   if (unlikely(heap_fallback))
+      free(scratch);
    return l;
 }
 
@@ -380,9 +437,12 @@ hk_g17p_loader_create(struct hk_device *dev,
    composed.patchable = independent;
 
    /* The composer's output object is too large for the recording stack. */
-   struct agx3_g17p_compute_program *program = malloc(sizeof(*program));
-   if (!program)
+   bool heap_fallback = false;
+   union hk_dispatch_composer_scratch *scratch =
+      hk_dispatch_composer_scratch_get(&heap_fallback);
+   if (!scratch)
       return NULL;
+   struct agx3_g17p_compute_program *program = &scratch->g17p_program;
 
    struct hk_g17p_loader *l = NULL;
    if (!agx3_g17p_compute_program_generate(dev->dev.chip, &composed,
@@ -426,7 +486,8 @@ hk_g17p_loader_create(struct hk_device *dev,
    }
 
 out:
-   free(program);
+   if (unlikely(heap_fallback))
+      free(scratch);
    return l;
 }
 
@@ -5470,7 +5531,7 @@ hk_record_compute_pair(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       memcpy(record.pack_loop_params, pack_loop_params,
              sizeof(record.pack_loop_params));
 
-   cs->compute_pair = malloc(sizeof(record));
+   cs->compute_pair = hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
    if (!cs->compute_pair)
       return;
    if (is_producer)
@@ -5561,7 +5622,7 @@ hk_record_canny_pair(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    record.printf_buffer_address = desc->root.printf_buffer_address;
    record.overlap_safe = hk_compute_shader_overlap_safe(selected, desc);
 
-   cs->compute_pair = malloc(sizeof(record));
+   cs->compute_pair = hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
    if (!cs->compute_pair)
       return;
    if (record.info.role == HK_COMPUTE_PAIR_SOBEL3X3)
@@ -6626,9 +6687,11 @@ hk_record_copy4_pair(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         !desc->uploaded_root.gpu || !selected || selected->data_size != 0))
       return;
 
-   struct hk_compute_pair_dispatch *record = calloc(1, sizeof(*record));
+   struct hk_compute_pair_dispatch *record =
+      hk_compute_pair_arena_alloc(&cmd->compute_pair_arena);
    if (!record)
       return;
+   memset(record, 0, sizeof(*record));
    record->info.role = cert->role;
    if (cert->role == HK_COMPUTE_PAIR_PAD4) {
       record->extra.pad4 = cert->extra.pad4;
@@ -9773,23 +9836,29 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          return false;
       desc.program_va = dev->dev.shader_base + 0x10000;
 
-      struct agx3_g17p_compute_program *program = malloc(sizeof(*program));
-      if (!program)
+      bool heap_fallback = false;
+      union hk_dispatch_composer_scratch *scratch =
+         hk_dispatch_composer_scratch_get(&heap_fallback);
+      if (!scratch)
          return false;
+      struct agx3_g17p_compute_program *program = &scratch->g17p_program;
       const bool gen_ok =
          agx3_g17p_compute_program_generate(dev->dev.chip, &desc, program);
       if (!gen_ok) {
-         free(program);
+         if (unlikely(heap_fallback))
+            free(scratch);
          return false;
       }
       struct agx_ptr ioto = hk_lazy_twin_patch_alloc_bytes(
          alloc, program->length, AGX_IOTO_PROGRAM_ALIGNMENT);
       if (!ioto.cpu) {
-         free(program);
+         if (unlikely(heap_fallback))
+            free(scratch);
          return false;
       }
       memcpy(ioto.cpu, program->bytes, program->length);
-      free(program);
+      if (unlikely(heap_fallback))
+         free(scratch);
 
       const struct agx3_g17p_native_compute_program_desc bind_desc = {
          .chip = dev->dev.chip,
