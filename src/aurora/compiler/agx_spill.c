@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "util/bitset.h"
+#include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/sparse_bitset.h"
 #include "util/u_dynarray.h"
@@ -246,6 +247,7 @@ struct spill_ctx {
     * result or one component of it, and that component. NULL for other nodes.
     */
    agx_instr **repeat;
+   struct hash_table **split_origins;
    uint8_t *repeat_comp;
    uint32_t *last_use_blk;
    uint32_t *def_blk;
@@ -1209,6 +1211,13 @@ reload_by_repeat(agx_builder *b, struct spill_ctx *ctx, unsigned node,
          repeat_replace_src(emitted, remat_ids[r], remat_tmps[r]);
       for (unsigned prev = 0; prev < t; ++prev)
          repeat_replace_src(emitted, plan->tree[prev], vals[prev]);
+
+      if (ctx->split_origins && emitted->op == AGX_OPCODE_SPLIT &&
+          emitted->nr_dests == 2 && vals[t].size == AGX_SIZE_16) {
+         if (!*ctx->split_origins)
+            *ctx->split_origins = _mesa_pointer_hash_table_create(ctx->memctx);
+         _mesa_hash_table_insert(*ctx->split_origins, emitted, ctx->repeat[tn]);
+      }
 
       if (emitted->op == AGX_OPCODE_DEVICE_LOAD) {
          int16_t toff;
@@ -5275,6 +5284,85 @@ split_padded_load(agx_block *block, agx_instr *I)
    }
 }
 
+/* A repeated split recreates just the requested component. When two
+ * neighboring repeats reconstruct opposite halves of the same original SSA
+ * word, keep both halves at the first split. SSA repair still sees both
+ * definitions and spill DCE can drop the second word's entire reload DAG.
+ * Use the original split identity, never address equality. */
+static void
+join_repeat_halves(agx_context *ctx, unsigned k, unsigned n,
+                   struct hash_table *origins, const uint8_t *channels,
+                   const enum agx_size *sizes)
+{
+   /* Bound the live-range extension to nearby reconstructions. The block
+    * budget below checks pressure independently of this search limit. */
+   enum { MAX_SPLIT_DISTANCE = 24 };
+   agx_foreach_block(ctx, block) {
+      agx_instr *prev = NULL, *orig = NULL;
+      unsigned pos = 0, last = 0;
+      agx_foreach_instr_in_block_safe(block, I) {
+         ++pos;
+         if (I->op != AGX_OPCODE_SPLIT || I->nr_dests != 2 ||
+             I->src[0].type != AGX_INDEX_NORMAL ||
+             I->src[0].value < n || I->src[0].size != AGX_SIZE_32 ||
+             agx_channels(I->src[0]) != 1)
+            continue;
+
+         unsigned d = agx_is_null(I->dest[0]);
+         agx_index v = I->dest[d];
+         if (v.type != AGX_INDEX_NORMAL || v.memory ||
+             v.size != AGX_SIZE_16 || !agx_is_null(I->dest[d ^ 1]))
+            continue;
+
+         struct hash_entry *entry = _mesa_hash_table_search(origins, I);
+         if (!entry)
+            continue;
+         if (prev && entry->data == orig && pos - last <= MAX_SPLIT_DISTANCE &&
+             agx_is_null(prev->dest[d])) {
+            /* Charge every live-in and every definition simultaneously.
+             * Only extend a range in a block with ample room. */
+            unsigned demand = 0;
+            U_SPARSE_BITSET_FOREACH_SET(&block->live_in, j) {
+               if (j >= n) {
+                  demand = k;
+                  break;
+               }
+               demand += util_next_power_of_two(channels[j]) *
+                         agx_size_align_16(sizes[j]);
+            }
+            agx_foreach_instr_in_block(block, J) {
+               agx_foreach_ssa_dest(J, a)
+                  demand += util_next_power_of_two(agx_channels(J->dest[a])) *
+                            agx_size_align_16(J->dest[a].size);
+               if (demand >= k)
+                  break;
+            }
+            if (demand >= k)
+               break;
+
+            bool touched = false;
+            agx_foreach_instr_in_block_from(block, J, prev) {
+               if (J == I)
+                  break;
+               agx_foreach_ssa_dest(J, a)
+                  touched |= J->dest[a].value == v.value;
+               agx_foreach_ssa_src(J, a)
+                  touched |= J->src[a].value == v.value;
+            }
+            if (!touched) {
+               prev->dest[d] = v;
+               agx_remove_instruction(I);
+               prev = NULL;
+               continue;
+            }
+         }
+         prev = I;
+         orig = entry->data;
+         last = pos;
+      }
+   }
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
@@ -5321,6 +5409,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    enum agx_size *sizes = rzalloc_array(memctx, enum agx_size, ctx->alloc);
    agx_instr **remat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    agx_instr **uniform_vec = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   struct hash_table *origins = NULL;
+   bool join_halves = ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
+                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                      !agx_is_g18g(&ctx->key->dev);
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
@@ -5743,6 +5835,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .size = sizes,
          .remat = remat,
          .repeat = repeat,
+         .split_origins = join_halves ? &origins : NULL,
          .repeat_comp = repeat_comp,
          .last_use_blk = last_use_blk,
          .def_blk = def_blk,
@@ -5807,6 +5900,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .size = sizes,
          .remat = remat,
          .repeat = repeat,
+         .split_origins = join_halves ? &origins : NULL,
          .repeat_comp = repeat_comp,
          .used_in_loop = used_in_loop,
          .pred_W = pred_W,
@@ -5839,6 +5933,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                                n);
       store_multiply_spilled_at_definition(ctx, n);
    }
+
+   if (origins && ctx->spilled_by_load)
+      join_repeat_halves(ctx, k, n, origins, channels, sizes);
 
    ralloc_free(memctx);
 

@@ -602,6 +602,14 @@ fold_d3d_float_to_int = [
      ('f2u32_sat', a)),
 ]
 
+# Array layer lowering rounds and bounds the float before packing the layer.
+# Every unsigned 16-bit value is exactly representable in binary32 and the
+# upper clamp is redundant. Keep the integer directly when packing it back.
+fold_u16_layer = [
+    ((pack, ('f2u32', ('fmin_agx', ('u2f32', 'a@16'), 0x477fff00))), a)
+    for pack in ('unpack_32_2x16_split_x', 'u2u16')
+]
+
 fold_selected_f2i32 = [
     (('bcsel@32(agx_selected_f2i32_controls_match)', 'a@1',
       ('f2i32(is_used_once)', 'b@32'), ('f2i32(is_used_once)', 'c@32')),
@@ -1030,6 +1038,7 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                 (('imul@32', sign, ('ushr', ('iabs', 'a@32'), k)), repl),
             ]
 
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_u16_layer", fold_u16_layer).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
                                       fuse_extr + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +

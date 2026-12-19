@@ -800,6 +800,76 @@ TEST_F(SpillRepeatPair, JoinEdgeComputesValueAgain)
    EXPECT_EQ(left_ffma, 1u);
 }
 
+/* Two halves live through a busy loop. Only a shared split may be
+ * reconstructed with a single read on the exit path. */
+class SpillWord : public SpillRepeatPair, public testing::WithParamInterface<bool> {};
+
+TEST_P(SpillWord, JoinWordOnLoopExit)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(header, exit);
+   agx_block_add_successor(body, header);
+
+   b->cursor = agx_after_block(entry);
+   auto split_word = [&](unsigned offset) {
+      agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_device_load_to(b, word, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(offset), AGX_FORMAT_I32, 1, 0,
+                                      false);
+      ld->memory_can_reorder = true;
+      return agx_split(b, 2, word);
+   };
+   bool same = GetParam();
+   agx_instr *sp = split_word(0);
+   agx_index lo = sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+   if (!same) {
+      sp->dest[1] = agx_null();
+      sp = split_word(4);
+      sp->dest[0] = agx_null();
+   }
+   agx_index hi = sp->dest[1] = agx_temp(b->shader, AGX_SIZE_16);
+   agx_unit_test(b, lo);
+   agx_unit_test(b, hi);
+
+   b->cursor = agx_after_block(body);
+   agx_index values[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+      values[i] = leaf(4 + i);
+   for (agx_index value : values)
+      agx_unit_test(b, value);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, hi);
+   agx_unit_test(b, lo);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 40, false);
+   agx_compute_liveness(b->shader);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 40u);
+   EXPECT_EQ(count().stores, 0u);
+   EXPECT_EQ(count().fills, 0u);
+
+   unsigned loads = 0, splits = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      loads += I->op == AGX_OPCODE_DEVICE_LOAD;
+      if (I->op == AGX_OPCODE_SPLIT) {
+         ++splits;
+         EXPECT_EQ(!agx_is_null(I->dest[0]) && !agx_is_null(I->dest[1]), same);
+      }
+   }
+   EXPECT_EQ(loads, same ? 1u : 2u);
+   EXPECT_EQ(splits, same ? 1u : 2u);
+}
+
+INSTANTIATE_TEST_SUITE_P(Spill, SpillWord, testing::Bool());
+
 /* Before AGX3 nothing is repeated, pairs included */
 TEST_F(SpillRepeatPair, Agx2IsFilled)
 {
