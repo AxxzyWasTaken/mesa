@@ -378,6 +378,22 @@ format_channel_mask(enum pipe_format fmt)
    return mask;
 }
 
+bool
+hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
+                              VkImageUsageFlags image_usage,
+                              bool att_feedback_loop,
+                              VkImageAspectFlags feedback_loops)
+{
+   if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+      return false;
+   if (layout == VK_IMAGE_LAYOUT_GENERAL &&
+       (feedback_loops & VK_IMAGE_ASPECT_COLOR_BIT) &&
+       (att_feedback_loop ||
+        (image_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)))
+      return false;
+   return true;
+}
+
 void
 hk_fs2cs_normalize_clear_color(enum pipe_format fmt, const uint32_t in[4],
                                uint32_t out[4])
@@ -546,8 +562,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   if ((dyn->feedback_loops & VK_IMAGE_ASPECT_COLOR_BIT) ||
-       dyn->rs.rasterizer_discard_enable ||
+   if (dyn->rs.rasterizer_discard_enable ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
        dyn->cb.logic_op_enable ||
@@ -574,8 +589,10 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const struct hk_attachment *att = &render->color_att[i];
       if (!att->iview || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
           att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
-          att->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
-          att->layout == VK_IMAGE_LAYOUT_GENERAL ||
+          !hk_fs2cs_attachment_layout_ok(att->layout,
+                                         att->iview->vk.image->usage,
+                                         att->feedback_loop,
+                                         dyn->feedback_loops) ||
           (att->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
            att->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
            att->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)) {

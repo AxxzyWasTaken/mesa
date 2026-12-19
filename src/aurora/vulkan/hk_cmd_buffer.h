@@ -1221,6 +1221,7 @@ struct hk_attachment {
    struct hk_image_view *resolve_iview;
 
    bool clear;
+   bool feedback_loop;
    bool g17p_uncompressed_eot;
    bool g17p_uncompressed_resolve_eot;
    uint32_t clear_colour[4];

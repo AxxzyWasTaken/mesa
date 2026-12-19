@@ -1699,6 +1699,58 @@ check_m5_indexed_read_abi(void)
    ralloc_free(vs);
 }
 
+static void
+check_attachment_layout_feedback_guard(void)
+{
+   const VkImageUsageFlags rt_only =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageUsageFlags rt_fbl =
+      rt_only | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+
+   /* Ordinary COLOR_ATTACHMENT_OPTIMAL is always admitted. */
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, rt_only, false, 0));
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, rt_fbl, true,
+      VK_IMAGE_ASPECT_COLOR_BIT));
+
+   /* VK_KHR_unified_image_layouts (e.g. VKD3D-Proton): GENERAL layout without
+    * VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT or per-attachment
+    * VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable is admitted even when
+    * the pipeline sets VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT. */
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_only, false, 0));
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_only, false, VK_IMAGE_ASPECT_COLOR_BIT));
+
+   /* GENERAL layout with feedbackLoopEnable or FEEDBACK_LOOP_BIT_EXT is
+    * admitted when color feedback loops are not enabled on the pipeline/
+    * dynamic state. */
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_fbl, false, 0));
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_fbl, true, VK_IMAGE_ASPECT_DEPTH_BIT));
+   CHECK(hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_only, true, 0));
+
+   /* GENERAL layout with active color feedback loop and either per-attachment
+    * feedbackLoopEnable (even without FEEDBACK_LOOP_BIT_EXT) or image
+    * FEEDBACK_LOOP_BIT_EXT must be refused. */
+   CHECK(!hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_only, true, VK_IMAGE_ASPECT_COLOR_BIT));
+   CHECK(!hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_fbl, false, VK_IMAGE_ASPECT_COLOR_BIT));
+   CHECK(!hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_GENERAL, rt_fbl, true, VK_IMAGE_ASPECT_COLOR_BIT));
+
+   /* Explicit ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT is always refused. */
+   CHECK(!hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, rt_only, false, 0));
+   CHECK(!hk_fs2cs_attachment_layout_ok(
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, rt_fbl, true,
+      VK_IMAGE_ASPECT_COLOR_BIT));
+}
+
 int
 main(void)
 {
@@ -1718,6 +1770,7 @@ main(void)
    check_blend_and_partial_writemask();
    check_clear_color_normalization();
    check_m5_indexed_read_abi();
+   check_attachment_layout_feedback_guard();
 
    glsl_type_singleton_decref();
    return 0;

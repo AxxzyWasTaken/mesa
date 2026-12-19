@@ -425,6 +425,8 @@ hk_attachment_init(struct hk_attachment *att,
    }
 
    VK_FROM_HANDLE(hk_image_view, iview, info->imageView);
+   const VkAttachmentFeedbackLoopInfoEXT *loop = vk_find_struct_const(
+      info->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
    *att = (struct hk_attachment){
       .flags = vk_get_rendering_attachment_flags(info),
       .vk_format = iview->vk.format,
@@ -432,6 +434,7 @@ hk_attachment_init(struct hk_attachment *att,
       .load_op = info->loadOp,
       .store_op = info->storeOp,
       .layout = info->imageLayout,
+      .feedback_loop = loop && loop->feedbackLoopEnable,
    };
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
