@@ -1020,8 +1020,9 @@ TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads
       return b.shader;
    };
 
-   /* Without optional_spills (no sampled_cap_dense), raw demand stays above
-    * 128 halves (<= 768 threads). */
+   /* Without optional_spills (no sampled_cap_dense), the near-occupancy-cliff
+    * NIR sink lifts the shader from 768 to 832 threads (<= 128 halves) with
+    * zero spills, while still remaining above 112 halves (896 threads). */
    {
       nir_shader *nir = build_nir();
       ASSERT_NE(nir, nullptr);
@@ -1036,7 +1037,9 @@ TEST(SampledComputeRegisterCap, DenseTextureShaderRematTierLiftReaches832Threads
       agx_shader_part part = {};
       ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
          << agx_last_compile_refusal();
-      EXPECT_GT(part.info.nr_gprs, 128u);
+      EXPECT_GT(part.info.nr_gprs, 112u);
+      EXPECT_LE(part.info.nr_gprs, 128u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
       free(part.binary);
       ralloc_free(nir);
    }
@@ -1947,6 +1950,105 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
    free(g18g_opt.binary);
    free(notex_base.binary);
    free(notex_opt.binary);
+
+   glsl_type_singleton_decref();
+}
+
+TEST(SampledComputeRegisterCap, Agx3NonTextureComputeRematLiftsTierZeroLoads)
+{
+   /* Non-texture AGX3 compute shader whose non-constant live demand sits
+    * slightly above the 104-half (1024-thread) tier due to source-free
+    * system-value ALU and source-covered pure ALU. With AGX3 remat-only
+    * headroom + repeat enabled (and zero device_load eviction in remat_only),
+    * both AGX3B and AGX3C must lift cleanly to 1024 threads with zero spills
+    * and zero scratch. */
+   glsl_type_singleton_init_or_ref();
+
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C},
+   };
+
+   for (const auto &t : targets) {
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                        "agx3_ssbo_remat_lift");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *addr = nir_pack_64_2x32_split(
+         &b, nir_load_preamble(&b, 1, 32, .base = 0),
+         nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, gid, 2));
+      nir_def *base = nir_load_global(&b, 1, 32, nir_iadd(&b, addr, off),
+                                      .align_mul = 4);
+      nir_def *delta =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, nir_iadd(&b, addr, off), 4),
+                         .align_mul = 4);
+
+      /* System-value + preamble pure ALU trees and source-covered pure ALU
+       * live across the high-pressure chain below. */
+      nir_def *sr_alu[6];
+      for (unsigned i = 0; i < ARRAY_SIZE(sr_alu); ++i) {
+         nir_def *u = nir_load_preamble(&b, 1, 32, .base = (int)(8 + 2 * i));
+         sr_alu[i] = nir_iadd(&b, gid, u);
+      }
+      nir_def *src_alu[6];
+      for (unsigned i = 0; i < ARRAY_SIZE(src_alu); ++i) {
+         nir_def *u = nir_load_preamble(&b, 1, 32, .base = (int)(24 + 2 * i));
+         src_alu[i] = nir_fmul(&b, base, u);
+      }
+
+      /* 44 live non-rematerializable floats (88h) + 12 ALU values (24h) = 112h
+       * peak without remat (> 104h, 896 threads). */
+      nir_def *vals[44];
+      nir_def *prev = nir_fadd(&b, base, delta);
+      for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i) {
+         prev = nir_fadd(&b, prev, delta);
+         vals[i] = prev;
+      }
+
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (int i = (int)ARRAY_SIZE(vals) - 1; i >= 0; --i)
+         acc = nir_fadd(&b, nir_fmul_imm(&b, acc, 1.25f), vals[i]);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(src_alu); ++i)
+         acc = nir_fadd(&b, nir_fmul_imm(&b, acc, 1.5f), src_alu[i]);
+      nir_def *iacc = nir_f2u32(&b, acc);
+      for (unsigned i = 0; i < ARRAY_SIZE(sr_alu); ++i)
+         iacc = nir_iadd(&b, iacc, sr_alu[i]);
+      iacc = nir_iadd(&b, iacc, nir_f2u32(&b, base));
+
+      nir_store_global(&b, iacc, nir_iadd(&b, addr, off), .align_mul = 4);
+      agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = t.enc;
+      key.dev.chip = t.chip;
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_LE(part.info.nr_gprs, 104u);
+      EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+                1024u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      EXPECT_LE(part.info.device_loads, 2u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 
    glsl_type_singleton_decref();
 }
