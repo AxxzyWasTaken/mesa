@@ -1009,9 +1009,16 @@ hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
    return (dev_min_lod_mask & unemulated) != 0;
 }
 
+#define hk_physical_device_min_lod_mask_relaxed(pdev) \
+   (__atomic_load_n(&(pdev)->min_lod_emulation_mask, __ATOMIC_RELAXED))
+
 #define hk_api_shader_needs_min_lod_twin(pdev, obj) \
    hk_api_shader_needs_min_lod_twin_for_mask(       \
       (obj), hk_physical_device_min_lod_mask(pdev))
+
+#define hk_api_shader_needs_min_lod_twin_relaxed(pdev, obj) \
+   hk_api_shader_needs_min_lod_twin_for_mask(               \
+      (obj), hk_physical_device_min_lod_mask_relaxed(pdev))
 
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
  * built on first use (and refreshed if new active classes appear).

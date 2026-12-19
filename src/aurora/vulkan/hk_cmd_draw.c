@@ -10851,6 +10851,79 @@ hk_cmd_bind_mesh_spill(struct hk_cmd_buffer *cmd, uint32_t spill_B)
    }
 }
 
+static ATTRIBUTE_NOINLINE struct hk_api_shader *
+hk_bind_graphics_shader_promote_late_emulation_slow(
+   struct hk_cmd_buffer *cmd, struct hk_api_shader *shader)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *phys = hk_device_physical(dev);
+
+   /* An M5 shader compiled without sparse-buffer guards is replaced by its
+    * guarded twin once the device has created a sparse-residency buffer. */
+   if (shader->sparse_bda_source && p_atomic_read(&phys->sparse_bda_residency)) {
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* A Gen4-sampler shader compiled without software LOD-bias lowering is
+    * replaced by its biased twin once the device creates a non-zero
+    * mipLodBias sampler. */
+   if (shader->lod_bias_source && p_atomic_read(&phys->lod_bias_emulation)) {
+      struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* An AGX3 shader compiled without long-texel-buffer lowering is replaced
+    * by its long-texel twin once the device creates a > 2^28-element texel
+    * buffer view. */
+   if (shader->long_texel_source && p_atomic_read(&phys->long_texel_buffer)) {
+      struct hk_api_shader *twin = hk_long_texel_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* A shader with un-emulated image-view minLod candidate classes is
+    * replaced by its emulating twin once the device creates a matching view
+    * with minLod > base. */
+   if (shader->min_lod_source && hk_api_shader_needs_min_lod_twin(phys, shader)) {
+      struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
+    * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
+   if (shader->minmax_source && p_atomic_read(&phys->minmax_emulation)) {
+      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* A shader compiled without custom-border emulation is replaced by its
+    * emulating twin once the device has created a sampler that needs it. */
+   if (shader->border_source && p_atomic_read(&phys->border_emulation)) {
+      struct hk_api_shader *twin = hk_border_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   return shader;
+}
+
 void
 hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
                             const mesa_shader_stage stage,
@@ -10893,79 +10966,23 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       shader = shader->tier0_origin;
    struct hk_api_shader *tier0_orig = shader;
 
-   if (shader &&
-       unlikely(shader->sparse_bda_source || shader->lod_bias_source ||
-                shader->long_texel_source || shader->min_lod_source ||
-                shader->minmax_source || shader->border_source)) {
-      struct hk_physical_device *phys = hk_device_physical(dev);
-
-      /* An M5 shader compiled without sparse-buffer guards is replaced by its
-       * guarded twin once the device has created a sparse-residency buffer. */
-      if (unlikely(shader->sparse_bda_source) &&
-          p_atomic_read(&phys->sparse_bda_residency)) {
-         struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
-         if (twin)
-            shader = twin;
-         else
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      /* A Gen4-sampler shader compiled without software LOD-bias lowering is
-       * replaced by its biased twin once the device creates a non-zero
-       * mipLodBias sampler. */
-      if (unlikely(shader->lod_bias_source) &&
-          p_atomic_read(&phys->lod_bias_emulation)) {
-         struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
-         if (twin)
-            shader = twin;
-         else
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      /* An AGX3 shader compiled without long-texel-buffer lowering is replaced
-       * by its long-texel twin once the device creates a > 2^28-element texel
-       * buffer view. */
-      if (unlikely(shader->long_texel_source) &&
-          p_atomic_read(&phys->long_texel_buffer)) {
-         struct hk_api_shader *twin = hk_long_texel_twin(dev, shader);
-         if (twin)
-            shader = twin;
-         else
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      /* A shader with un-emulated image-view minLod candidate classes is
-       * replaced by its emulating twin once the device creates a matching view
-       * with minLod > base. */
-      if (unlikely(shader->min_lod_source) &&
-          hk_api_shader_needs_min_lod_twin(phys, shader)) {
-         struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
-         if (twin)
-            shader = twin;
-         else
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
-       * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
-      if (unlikely(shader->minmax_source) &&
-          p_atomic_read(&phys->minmax_emulation)) {
-         struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
-         if (twin)
-            shader = twin;
-         else
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-
-      /* A shader compiled without custom-border emulation is replaced by its
-       * emulating twin once the device has created a sampler that needs it. */
-      if (unlikely(shader->border_source) &&
-          p_atomic_read(&phys->border_emulation)) {
-         struct hk_api_shader *twin = hk_border_twin(dev, shader);
-         if (twin)
-            shader = twin;
-         else
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (shader) {
+      const struct hk_physical_device *phys = hk_device_physical(dev);
+      if (unlikely(
+             (shader->sparse_bda_source &&
+              p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
+             (shader->lod_bias_source &&
+              p_atomic_read_relaxed(&phys->lod_bias_emulation)) ||
+             (shader->long_texel_source &&
+              p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+             (shader->min_lod_source &&
+              hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
+             (shader->minmax_source &&
+              p_atomic_read_relaxed(&phys->minmax_emulation)) ||
+             (shader->border_source &&
+              p_atomic_read_relaxed(&phys->border_emulation)))) {
+         shader =
+            hk_bind_graphics_shader_promote_late_emulation_slow(cmd, shader);
       }
    }
 
@@ -16891,6 +16908,65 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static ATTRIBUTE_COLD ATTRIBUTE_NOINLINE void
+hk_m5_ppp_profile_error(struct hk_cmd_buffer *cmd,
+                        const struct hk_shader *hw_vs,
+                        const struct hk_shader *fs,
+                        const struct hk_linked_shader *linked,
+                        bool vertex_layout, bool psiz, bool bounded_viewport,
+                        bool color_varying, bool depth_format)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const VkViewport *vp = &dyn->vp.viewports[0];
+   const VkRect2D *scissor = &dyn->vp.scissors[0];
+
+   fprintf(stderr, "M5 PPP profile: uvs=%u osel=%#x provoking=%u object=%u "
+           "depth=%u stencil=%u varyings=%#llx cf=%u/%u/%u "
+           "viewport=%g,%g,%g,%g,%g,%g negative_one=%u "
+           "scissor=%d,%d,%u,%u area=%d,%d,%u,%u\n",
+           hw_vs ? hw_vs->info.uvs.size : 0,
+           hw_vs ? hw_vs->info.uvs.osel.opaque[0] : 0,
+           gfx->provoking, gfx->object_type,
+           render->depth_att.iview != NULL, render->stencil_att.iview != NULL,
+           (unsigned long long)gfx->varyings,
+           linked ? linked->b.cf.nr_bindings : 0,
+           linked ? linked->b.cf.nr_cf : 0,
+           linked ? linked->b.cf.reads_z : 0,
+           vp->x, vp->y, vp->width, vp->height, vp->minDepth, vp->maxDepth,
+           dyn->vp.depth_clip_negative_one_to_one,
+           scissor->offset.x, scissor->offset.y,
+           scissor->extent.width, scissor->extent.height,
+           render->area.offset.x, render->area.offset.y,
+           render->area.extent.width, render->area.extent.height);
+   fprintf(stderr, "M5 PPP flags: vertex_layout=%u psiz=%u bounded_viewport=%u "
+           "color=%u layers=%u viewmask=%u samples=%u pass=%u/%u "
+           "writes=%u discard=%u polygon=%u line=%g bias=%u/%g/%g/%g clamp=%u "
+           "clip=%u bounds=%u query=%u viewports=%u scissors=%u size=%u,%u\n",
+           vertex_layout, psiz, bounded_viewport,
+           render->color_att_count, render->layer_count, render->view_mask,
+           render->tilebuffer.nr_samples,
+           linked ? linked->b.fragment_control.opaque[0] >> 29 : 0,
+           AGX_PASS_TYPE_OPAQUE, fs ? fs->info.fs.writes_memory : 0,
+           hk_rast_discard(cmd), dyn->rs.polygon_mode, dyn->rs.line.width,
+           dyn->rs.depth_bias.enable, dyn->rs.depth_bias.constant_factor,
+           dyn->rs.depth_bias.slope_factor, dyn->rs.depth_bias.clamp,
+           dyn->rs.depth_clamp_enable,
+           vk_rasterization_state_depth_clip_enable(&dyn->rs),
+           dyn->ds.depth.bounds_test.enable, gfx->occlusion.mode,
+           dyn->vp.viewport_count, dyn->vp.scissor_count,
+           render->cr.width, render->cr.height);
+   fprintf(stderr, "M5 PPP color_valid=%u depth_valid=%u depth_format=%u "
+                   "depth_test=%u write=%u compare=%u counts=%#x/%#x\n",
+           color_varying, depth_format, render->depth_att.vk_format,
+           dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
+           dyn->ds.depth.compare_op, gfx->linked_varyings.counts_32.opaque[0],
+           gfx->linked_varyings.counts_16.opaque[0]);
+   mesa_loge("M5 draw exceeds the native color/depth PPP profile");
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
 static void
 hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
@@ -17077,8 +17153,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          !render->tilebuffer.sample_size_B && !render->depth_att.iview &&
          !render->stencil_att.iview && !gfx->occlusion.mode;
       const bool discard = hk_rast_discard(cmd) || vertex_only;
-      const VkViewport *vp = &dyn->vp.viewports[0];
-      const VkRect2D *scissor = &dyn->vp.scissors[0];
       const struct agx_unlinked_uvs_layout *uvs = hw_vs ? &hw_vs->info.uvs : NULL;
       const bool psiz = uvs && uvs->group_offs[UVS_LAYER_VIEWPORT] ==
                                  uvs->group_offs[UVS_PSIZ] + 1;
@@ -17188,17 +17262,26 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          gfx->descriptors.root.draw.force_never_in_shader
             ? VK_COMPARE_OP_ALWAYS : dyn->ds.depth.compare_op;
       const bool stencil_active = hk_stencil_test_enabled(cmd);
-      struct vk_stencil_test_face_state front_stencil_state = dyn->ds.stencil.front;
-      struct vk_stencil_test_face_state back_stencil_state = dyn->ds.stencil.back;
-      // S8 compares and writes only the low eight API mask bits.
-      front_stencil_state.compare_mask &= 0xffu;
-      front_stencil_state.write_mask &= 0xffu;
-      back_stencil_state.compare_mask &= 0xffu;
-      back_stencil_state.write_mask &= 0xffu;
-      const struct agx_fragment_stencil_packed front_stencil =
-         hk_pack_stencil_face(front_stencil_state, stencil_active);
-      const struct agx_fragment_stencil_packed back_stencil =
-         hk_pack_stencil_face(back_stencil_state, stencil_active);
+      uint32_t front_stencil_word, back_stencil_word;
+      if (stencil_active) {
+         struct vk_stencil_test_face_state front_stencil_state =
+            dyn->ds.stencil.front;
+         struct vk_stencil_test_face_state back_stencil_state =
+            dyn->ds.stencil.back;
+         // S8 compares and writes only the low eight API mask bits.
+         front_stencil_state.compare_mask &= 0xffu;
+         front_stencil_state.write_mask &= 0xffu;
+         back_stencil_state.compare_mask &= 0xffu;
+         back_stencil_state.write_mask &= 0xffu;
+         front_stencil_word =
+            hk_pack_stencil_face(front_stencil_state, true).opaque[0];
+         back_stencil_word =
+            hk_pack_stencil_face(back_stencil_state, true).opaque[0];
+      } else {
+         struct vk_stencil_test_face_state dummy = {0};
+         front_stencil_word = hk_pack_stencil_face(dummy, false).opaque[0];
+         back_stencil_word = front_stencil_word;
+      }
       const unsigned fragment_pass =
          linked ? gfx->effective_fragment_pass_type : 0;
       const bool has_zs_attachment =
@@ -17216,35 +17299,41 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
           render->tilebuffer.nr_samples == 8) && fs &&
          !gfx->descriptors.root.draw.force_never_in_shader;
 
-      const struct vk_properties *limits = &dev->vk.physical->properties;
-      const float max_viewport_height = limits->maxViewportDimensions[1];
-      /* HAL300 publishes full float32 viewport transforms. Validate against
-       * the device's API domain rather than the render target dimensions. */
-      bool bounded_viewport = dyn->vp.viewport_count > 0 &&
-         dyn->vp.viewport_count <= limits->maxViewports &&
-         dyn->vp.scissor_count == dyn->vp.viewport_count;
+      bool bounded_viewport = true;
       bool bounded_depth_range = true;
-      for (unsigned i = 0; bounded_viewport && i < dyn->vp.viewport_count; ++i) {
-         const VkViewport *v = &dyn->vp.viewports[i];
-         bounded_viewport &=
-            v->width > 0 && v->width <= limits->maxViewportDimensions[0] &&
-            /* Vulkan 1.1 permits zero height. Keep the degenerate transform:
-             * resize-time Zink draws still execute pre-raster shader work. */
-            v->height >= -max_viewport_height &&
-            v->height <= max_viewport_height &&
-            v->x >= limits->viewportBoundsRange[0] &&
-            v->x <= limits->viewportBoundsRange[1] &&
-            v->x + v->width >= limits->viewportBoundsRange[0] &&
-            v->x + v->width <= limits->viewportBoundsRange[1] &&
-            v->y >= limits->viewportBoundsRange[0] &&
-            v->y <= limits->viewportBoundsRange[1] &&
-            v->y + v->height >= limits->viewportBoundsRange[0] &&
-            v->y + v->height <= limits->viewportBoundsRange[1];
-         bounded_depth_range &= v->minDepth >= 0 && v->minDepth <= 1 &&
-                                v->maxDepth >= 0 && v->maxDepth <= 1;
+      if (!discard &&
+          !(cs->m5_ppp_emitted_valid && !cs->m5_ppp_emitted.rasterizer_discard &&
+            !IS_DIRTY(VP_VIEWPORTS) && !IS_DIRTY(VP_VIEWPORT_COUNT) &&
+            !IS_DIRTY(VP_SCISSOR_COUNT))) {
+         const struct vk_properties *limits = &dev->vk.physical->properties;
+         const float max_viewport_height = limits->maxViewportDimensions[1];
+         /* HAL300 publishes full float32 viewport transforms. Validate against
+          * the device's API domain rather than the render target dimensions. */
+         bounded_viewport = dyn->vp.viewport_count > 0 &&
+            dyn->vp.viewport_count <= limits->maxViewports &&
+            dyn->vp.scissor_count == dyn->vp.viewport_count;
+         for (unsigned i = 0; bounded_viewport && i < dyn->vp.viewport_count; ++i) {
+            const VkViewport *v = &dyn->vp.viewports[i];
+            bounded_viewport &=
+               v->width > 0 && v->width <= limits->maxViewportDimensions[0] &&
+               /* Vulkan 1.1 permits zero height. Keep the degenerate transform:
+                * resize-time Zink draws still execute pre-raster shader work. */
+               v->height >= -max_viewport_height &&
+               v->height <= max_viewport_height &&
+               v->x >= limits->viewportBoundsRange[0] &&
+               v->x <= limits->viewportBoundsRange[1] &&
+               v->x + v->width >= limits->viewportBoundsRange[0] &&
+               v->x + v->width <= limits->viewportBoundsRange[1] &&
+               v->y >= limits->viewportBoundsRange[0] &&
+               v->y <= limits->viewportBoundsRange[1] &&
+               v->y + v->height >= limits->viewportBoundsRange[0] &&
+               v->y + v->height <= limits->viewportBoundsRange[1];
+            bounded_depth_range &= v->minDepth >= 0 && v->minDepth <= 1 &&
+                                   v->maxDepth >= 0 && v->maxDepth <= 1;
+         }
       }
 
-      if (!hw_vs || !fs || !linked ||
+      if (unlikely(!hw_vs || !fs || !linked ||
           (!no_varyings && !system_varyings && !color_varying &&
            !general_varyings) ||
           (gfx->object_type != AGX_OBJECT_TYPE_TRIANGLE &&
@@ -17267,52 +17356,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
              (!has_zs_attachment || plain_ms_zs))) ||
           fragment_pass > AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
           (!discard && (dyn->ds.depth.bounds_test.enable ||
-          !bounded_viewport || !bounded_depth_range))) {
-         {
-            fprintf(stderr, "M5 PPP profile: uvs=%u osel=%#x provoking=%u object=%u "
-                    "depth=%u stencil=%u varyings=%#llx cf=%u/%u/%u "
-                    "viewport=%g,%g,%g,%g,%g,%g negative_one=%u "
-                    "scissor=%d,%d,%u,%u area=%d,%d,%u,%u\n",
-                    hw_vs ? hw_vs->info.uvs.size : 0,
-                    hw_vs ? hw_vs->info.uvs.osel.opaque[0] : 0,
-                    gfx->provoking, gfx->object_type,
-                    render->depth_att.iview != NULL, render->stencil_att.iview != NULL,
-                    (unsigned long long)gfx->varyings,
-                    linked ? linked->b.cf.nr_bindings : 0,
-                    linked ? linked->b.cf.nr_cf : 0,
-                    linked ? linked->b.cf.reads_z : 0,
-                    vp->x, vp->y, vp->width, vp->height, vp->minDepth, vp->maxDepth,
-                    dyn->vp.depth_clip_negative_one_to_one,
-                    scissor->offset.x, scissor->offset.y,
-                    scissor->extent.width, scissor->extent.height,
-                    render->area.offset.x, render->area.offset.y,
-                    render->area.extent.width, render->area.extent.height);
-            fprintf(stderr, "M5 PPP flags: vertex_layout=%u psiz=%u bounded_viewport=%u "
-                    "color=%u layers=%u viewmask=%u samples=%u pass=%u/%u "
-                    "writes=%u discard=%u polygon=%u line=%g bias=%u/%g/%g/%g clamp=%u "
-                    "clip=%u bounds=%u query=%u viewports=%u scissors=%u size=%u,%u\n",
-                    vertex_layout, psiz, bounded_viewport,
-                    render->color_att_count, render->layer_count, render->view_mask,
-                    render->tilebuffer.nr_samples,
-                    linked ? linked->b.fragment_control.opaque[0] >> 29 : 0,
-                    AGX_PASS_TYPE_OPAQUE, fs ? fs->info.fs.writes_memory : 0,
-                    hk_rast_discard(cmd), dyn->rs.polygon_mode, dyn->rs.line.width,
-                    dyn->rs.depth_bias.enable, dyn->rs.depth_bias.constant_factor,
-                    dyn->rs.depth_bias.slope_factor, dyn->rs.depth_bias.clamp,
-                    dyn->rs.depth_clamp_enable,
-                    vk_rasterization_state_depth_clip_enable(&dyn->rs),
-                    dyn->ds.depth.bounds_test.enable, gfx->occlusion.mode,
-                    dyn->vp.viewport_count, dyn->vp.scissor_count,
-                    render->cr.width, render->cr.height);
-            fprintf(stderr, "M5 PPP color_valid=%u depth_valid=%u depth_format=%u "
-                            "depth_test=%u write=%u compare=%u counts=%#x/%#x\n",
-                    color_varying, depth_format, render->depth_att.vk_format,
-                    dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
-                    dyn->ds.depth.compare_op, gfx->linked_varyings.counts_32.opaque[0],
-                    gfx->linked_varyings.counts_16.opaque[0]);
-         }
-         mesa_loge("M5 draw exceeds the native color/depth PPP profile");
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+          !bounded_viewport || !bounded_depth_range)))) {
+         hk_m5_ppp_profile_error(cmd, hw_vs, fs, linked, vertex_layout, psiz,
+                                 bounded_viewport, color_varying, depth_format);
          return;
       }
 
@@ -17413,102 +17459,32 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             ? dyn->ds.stencil.front.reference & 0xffu : 0;
       fields.back_stencil_reference = stencil_active
             ? dyn->ds.stencil.back.reference & 0xffu : 0;
-      fields.front_stencil = front_stencil.opaque[0];
-      fields.back_stencil = back_stencil.opaque[0];
+      fields.front_stencil = front_stencil_word;
+      fields.back_stencil = back_stencil_word;
       fields.visibility_mode = gfx->occlusion.mode;
       fields.visibility_index = gfx->occlusion.index;
-      /* The stream already latched this state (see hk_cs). */
+      /* The stream already latched this state (see hk_cs). Compare once with
+       * fragment_program matched to catch both exact match and program-only
+       * updates without copying fields on the stack. */
       if (cs->m5_ppp_emitted_valid) {
-         if (!memcmp(&cs->m5_ppp_emitted, &fields, sizeof(fields)))
-            return;
-
-         struct agx_ppp_hal300_graphics_fields probe = cs->m5_ppp_emitted;
-         probe.fragment_program = fields.fragment_program;
-         if (!memcmp(&probe, &fields, sizeof(fields))) {
-            hk_m5_emit_ppp_fragment_program(cmd, cs, out,
-                                            fields.fragment_program);
+         const uint64_t new_fp = fields.fragment_program;
+         fields.fragment_program = cs->m5_ppp_emitted.fragment_program;
+         if (!memcmp(&cs->m5_ppp_emitted, &fields, sizeof(fields))) {
+            if (new_fp != cs->m5_ppp_emitted.fragment_program)
+               hk_m5_emit_ppp_fragment_program(cmd, cs, out, new_fp);
             return;
          }
+         fields.fragment_program = new_fp;
       }
 
-      struct agx_ppp_hal300_graphics_core state;
-      if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, &fields,
-                                           &state)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return;
-      }
-      if (linked->variant_source &&
-          (agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {
+      if (unlikely(linked->variant_source) &&
+          unlikely(agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {
          fprintf(stderr, "M5 uniform blend PPP: spill=%u staging=%u root-reads=%u\n",
                  fields.fragment_ti_spill_B, fields.fragment_ti_staging_B,
                  fs->info.agx3_root_reads);
       }
 
-      /* Each record is a self-contained PPP update and the PPP keeps the
-       * others, so only the records that differ from what the stream latched
-       * are emitted. Every record the PPP processes stalls tiling for about
-       * 50 ns, close to half a microsecond per draw for the whole core. */
-      unsigned changed = 0;
-      for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
-         if (!cs->m5_ppp_emitted_valid ||
-             memcmp(cs->m5_ppp_emitted_state.bytes + state.offsets[i],
-                    state.bytes + state.offsets[i], state.lengths[i]))
-            changed |= BITFIELD_BIT(i);
-      }
-
-      if (changed) {
-         const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
-         uint64_t record_gpu[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {0};
-         unsigned missed = 0;
-         uint32_t total_miss = 0;
-         u_foreach_bit(i, changed) {
-            const bool skip_cache =
-               fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD;
-            if (skip_cache ||
-                !hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
-                                            state.lengths[i], &record_gpu[i])) {
-               missed |= BITFIELD_BIT(i);
-               total_miss += state.lengths[i];
-            }
-         }
-
-         if (missed) {
-            struct agx_ptr upload = hk_pool_vdm_alloc(cmd, total_miss, 64);
-            if (!upload.cpu)
-               return;
-            uint32_t off = 0;
-            u_foreach_bit(i, missed) {
-               const uint8_t *src = state.bytes + state.offsets[i];
-               const uint8_t len = state.lengths[i];
-               memcpy((uint8_t *)upload.cpu + off, src, len);
-               record_gpu[i] = upload.gpu + off;
-               if (unlikely(fs_late_lazy &&
-                            i == AGX_PPP_HAL300_PROGRAM_RECORD)) {
-                  hk_cmd_note_fs_lazy_twin_site(
-                     cmd, cs, HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
-                     (uint8_t *)upload.cpu + off, NULL);
-               } else {
-                  hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
-               }
-               off += len;
-            }
-         }
-
-         uint8_t *start = *out;
-         u_foreach_bit(i, changed) {
-            if (!hk_ppp_emit_state(dev->dev.chip, out, record_gpu[i],
-                                   state.lengths[i])) {
-               vk_command_buffer_set_error(&cmd->vk,
-                                           VK_ERROR_FEATURE_NOT_PRESENT);
-               return;
-            }
-         }
-         if (unlikely(dev->frame_anatomy))
-            cs->anatomy_ppp += (*out - start) / AGX_PPP_STATE_LENGTH;
-      }
-      cs->m5_ppp_emitted = fields;
-      cs->m5_ppp_emitted_state = state;
-      cs->m5_ppp_emitted_valid = true;
+      hk_m5_emit_ppp_fields(cmd, cs, out, &fields);
       return;
    }
 
@@ -22288,6 +22264,64 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static inline bool
+hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
+                                    const struct hk_graphics_state *gfx)
+{
+   return unlikely(
+      (gfx->sparse_bda_free_stages &&
+       p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
+      (gfx->lod_bias_free_stages &&
+       p_atomic_read_relaxed(&phys->lod_bias_emulation)) ||
+      (gfx->long_texel_free_stages &&
+       p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+      (gfx->min_lod_free_stages &&
+       (hk_physical_device_min_lod_mask_relaxed(phys) &
+        gfx->min_lod_unemulated_mask)) ||
+      (gfx->minmax_free_stages &&
+       p_atomic_read_relaxed(&phys->minmax_emulation)) ||
+      (gfx->border_free_stages &&
+       p_atomic_read_relaxed(&phys->border_emulation)));
+}
+
+static ATTRIBUTE_NOINLINE void
+hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *phys = hk_device_physical(dev);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (gfx->sparse_bda_free_stages && p_atomic_read(&phys->sparse_bda_residency)) {
+      u_foreach_bit(stage, gfx->sparse_bda_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (gfx->lod_bias_free_stages && p_atomic_read(&phys->lod_bias_emulation)) {
+      u_foreach_bit(stage, gfx->lod_bias_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (gfx->long_texel_free_stages && p_atomic_read(&phys->long_texel_buffer)) {
+      u_foreach_bit(stage, gfx->long_texel_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (gfx->min_lod_free_stages &&
+       (hk_physical_device_min_lod_mask(phys) & gfx->min_lod_unemulated_mask)) {
+      const uint32_t free_stages = gfx->min_lod_free_stages;
+      u_foreach_bit(stage, free_stages) {
+         struct hk_api_shader *s = gfx->shaders[stage];
+         if (s && hk_api_shader_needs_min_lod_twin(phys, s))
+            hk_cmd_bind_graphics_shader(cmd, stage, s);
+      }
+   }
+   if (gfx->minmax_free_stages && p_atomic_read(&phys->minmax_emulation)) {
+      u_foreach_bit(stage, gfx->minmax_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (gfx->border_free_stages && p_atomic_read(&phys->border_emulation)) {
+      u_foreach_bit(stage, gfx->border_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+}
+
 static __attribute__((hot)) struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    struct agx_draw *draw, bool *needs_idx_robust,
@@ -22325,41 +22359,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* The device may have created its first sparse-residency buffer, view with
     * minLod > base, or sampler that needs custom-border emulation since these
     * shaders were bound. */
-   if (unlikely(gfx->sparse_bda_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
-      u_foreach_bit(stage, gfx->sparse_bda_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->lod_bias_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
-      u_foreach_bit(stage, gfx->lod_bias_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->long_texel_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->long_texel_buffer)) {
-      u_foreach_bit(stage, gfx->long_texel_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->min_lod_free_stages) &&
-       (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
-        gfx->min_lod_unemulated_mask)) {
-      const uint32_t free_stages = gfx->min_lod_free_stages;
-      u_foreach_bit(stage, free_stages) {
-         struct hk_api_shader *s = gfx->shaders[stage];
-         if (s && hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), s))
-            hk_cmd_bind_graphics_shader(cmd, stage, s);
-      }
-   }
-   if (unlikely(gfx->minmax_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
-      u_foreach_bit(stage, gfx->minmax_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->border_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
-      u_foreach_bit(stage, gfx->border_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
+   if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
+      hk_flush_gfx_late_emulation_slow(cmd);
 
    if (gfx->shaders[MESA_SHADER_VERTEX] == NULL &&
        gfx->shaders[MESA_SHADER_MESH] == NULL) {
@@ -24797,24 +24798,21 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
     * custom-border emulation switches to its guarded/emulating twin in
     * hk_draw_impl() once the device needs it; the cached draw stands for the
     * old shader and must take that path. */
-   if (unlikely(fast->sparse_bda_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)))
-      return false;
-   if (unlikely(fast->lod_bias_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)))
-      return false;
-   if (unlikely(fast->long_texel_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->long_texel_buffer)))
-      return false;
-   if (unlikely(fast->min_lod_free_stages &&
-                (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
-                 fast->min_lod_unemulated_mask)))
-      return false;
-   if (unlikely(fast->border_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->border_emulation)))
-      return false;
-   if (unlikely(fast->minmax_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->minmax_emulation)))
+   const struct hk_physical_device *phys = hk_device_physical(dev);
+   if (unlikely(
+          (fast->sparse_bda_free_stages &&
+           p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
+          (fast->lod_bias_free_stages &&
+           p_atomic_read_relaxed(&phys->lod_bias_emulation)) ||
+          (fast->long_texel_free_stages &&
+           p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+          (fast->min_lod_free_stages &&
+           (hk_physical_device_min_lod_mask_relaxed(phys) &
+            fast->min_lod_unemulated_mask)) ||
+          (fast->border_free_stages &&
+           p_atomic_read_relaxed(&phys->border_emulation)) ||
+          (fast->minmax_free_stages &&
+           p_atomic_read_relaxed(&phys->minmax_emulation))))
       return false;
 
    if (fast->is_native_agx3) {
@@ -26476,41 +26474,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (unlikely(gfx->sparse_bda_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
-      u_foreach_bit(stage, gfx->sparse_bda_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->lod_bias_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
-      u_foreach_bit(stage, gfx->lod_bias_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->long_texel_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->long_texel_buffer)) {
-      u_foreach_bit(stage, gfx->long_texel_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->min_lod_free_stages) &&
-       (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
-        gfx->min_lod_unemulated_mask)) {
-      const uint32_t free_stages = gfx->min_lod_free_stages;
-      u_foreach_bit(stage, free_stages) {
-         struct hk_api_shader *s = gfx->shaders[stage];
-         if (s && hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), s))
-            hk_cmd_bind_graphics_shader(cmd, stage, s);
-      }
-   }
-   if (unlikely(gfx->minmax_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
-      u_foreach_bit(stage, gfx->minmax_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
-   if (unlikely(gfx->border_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
-      u_foreach_bit(stage, gfx->border_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
-   }
+   if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
+      hk_flush_gfx_late_emulation_slow(cmd);
    struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
    const bool sw_task = task_api && agx_chip_gen1_mesh(dev->dev.chip);
    if (!gfx->shaders[MESA_SHADER_MESH] ||
