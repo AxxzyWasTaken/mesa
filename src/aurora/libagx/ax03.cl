@@ -29,17 +29,15 @@
 
 struct ax_reader {
    global const uint *data;
-   uint w, end_w, end_mask, rb, w0, w1;
+   uint w, last_w, last_mask, rb, w0, w1;
 };
 
+/* Branchless bounded word load; requires end_B > 0 (last_w < data_words). */
 static inline uint
-ax_word_fast(global const uint *data, uint i, uint end_w, uint end_mask)
+ax_word_fast(global const uint *data, uint i, uint last_w, uint last_mask)
 {
-   if (i < end_w)
-      return data[i];
-   if (i == end_w)
-      return end_mask ? (data[i] & end_mask) : 0u;
-   return 0u;
+   uint v = data[min(i, last_w)];
+   return i < last_w ? v : (i == last_w ? (v & last_mask) : 0u);
 }
 
 static inline void
@@ -48,12 +46,12 @@ ax_rinit(struct ax_reader *r, global const uint *data, uint byte_addr,
 {
    uint tail = end_B & 3u;
    r->data = data;
-   r->end_w = end_B >> 2;
-   r->end_mask = tail ? ((1u << (tail * 8u)) - 1u) : 0u;
+   r->last_w = (end_B - 1u) >> 2;
+   r->last_mask = tail ? ((1u << (tail * 8u)) - 1u) : 0xffffffffu;
    r->w = byte_addr >> 2;
    r->rb = (byte_addr & 3u) * 8u;
-   r->w0 = ax_word_fast(data, r->w, r->end_w, r->end_mask);
-   r->w1 = ax_word_fast(data, r->w + 1u, r->end_w, r->end_mask);
+   r->w0 = ax_word_fast(data, r->w, r->last_w, r->last_mask);
+   r->w1 = ax_word_fast(data, r->w + 1u, r->last_w, r->last_mask);
 }
 
 /* Single-byte bounded read for 1-byte/2-byte constant blocks. */
@@ -65,20 +63,25 @@ ax_read_u8(global const uint *data, uint byte_addr, uint end_B)
    return (data[byte_addr >> 2] >> ((byte_addr & 3u) * 8u)) & 0xffu;
 }
 
-/* LSB-first, n <= 16. */
+/* LSB-first, n <= 16, with precomputed bitmask. */
 static inline uint
-ax_rget(struct ax_reader *r, uint n)
+ax_rget_m(struct ax_reader *r, uint n, uint mask)
 {
-   uint v = ((r->w0 >> r->rb) | ((r->w1 << 1) << (31u - r->rb))) &
-            ((1u << n) - 1u);
+   uint v = ((r->w0 >> r->rb) | ((r->w1 << 1) << (31u - r->rb))) & mask;
    r->rb += n;
    if (r->rb >= 32u) {
       r->rb -= 32u;
       r->w += 1u;
       r->w0 = r->w1;
-      r->w1 = ax_word_fast(r->data, r->w + 1u, r->end_w, r->end_mask);
+      r->w1 = ax_word_fast(r->data, r->w + 1u, r->last_w, r->last_mask);
    }
    return v;
+}
+
+static inline uint
+ax_rget(struct ax_reader *r, uint n)
+{
+   return ax_rget_m(r, n, (1u << n) - 1u);
 }
 
 static inline int
@@ -89,15 +92,29 @@ ax_sget(struct ax_reader *r, uint n)
    return (int)(raw ^ sg) - (int)sg;
 }
 
-/* Per-8-sample residual group width and bias (W >= 1). */
-static inline void
-ax_group_params(uint g, uint M, uint W, int B, bool zero, uint *w_out,
-                int *b_out)
+/* Precomputed per-8-sample residual group parameters (W >= 1). */
+struct ax_group {
+   uint w, mask, sg;
+   int sg_plus_b;
+};
+
+static inline struct ax_group
+ax_group_init(uint g, uint M, uint W, int B, bool zero)
 {
    uint red = (M >> (2u * g)) & 3u;
    uint w = zero ? 0u : (W > red ? W - red : 0u);
-   *w_out = w;
-   *b_out = w == W ? B : 0;
+   uint mask = (1u << w) - 1u;
+   uint sg = (1u << w) >> 1;
+   int b = w == W ? B : 0;
+   struct ax_group gr = {w, mask, sg, (int)sg + b};
+   return gr;
+}
+
+static inline int
+ax_sget_g(struct ax_reader *r, struct ax_group gr)
+{
+   uint raw = ax_rget_m(r, gr.w, gr.mask);
+   return (int)(raw ^ gr.sg) - gr.sg_plus_b;
 }
 
 /* Element index inside the 8x4 Morton pair for pixel (x, r). */
@@ -157,10 +174,279 @@ ax_mode0(short *s, short anchor)
       s[e] += anchor;
 }
 
+/* 8-bit modular predictor tree/mode0 for AX12 luma. */
+static void
+ax_tree_u8(uchar *s, uchar anchor)
+{
+   s[0] = s[7];
+   s[7] = anchor;
+   s[4] += s[7];
+   s[5] += s[7];
+   s[6] += s[7];
+   s[1] += s[4];
+   s[3] += s[6];
+   s[2] += s[3];
+   s[0] += s[1];
+   s[12] += s[7];
+   s[13] += s[7];
+   s[9] += s[12];
+   s[8] += s[9];
+   s[11] += s[12];
+   s[10] += s[11];
+   s[14] += s[12];
+   s[15] += s[13];
+   s[16] += s[7];
+   s[17] += s[16];
+   s[18] += s[7];
+   s[19] += s[18];
+   s[20] += s[17];
+   s[21] += s[20];
+   s[22] += s[19];
+   s[23] += s[22];
+   s[24] += s[7];
+   s[25] += s[24];
+   s[26] += s[24];
+   s[27] += s[24];
+   s[28] += s[25];
+   s[29] += s[28];
+   s[30] += s[27];
+   s[31] += s[30];
+}
+
+static inline void
+ax_mode0_u8(uchar *s, uchar anchor)
+{
+   s[0] = 0;
+   for (uint e = 0; e < 32; e++)
+      s[e] += anchor;
+}
+
+/* Packed Cb (low byte) / Cr (high byte) predictor helpers for AX12 chroma. */
+static inline ushort
+ax_add_lo(ushort a, ushort b)
+{
+   return (ushort)((a & 0xff00u) | ((a + b) & 0x00ffu));
+}
+
+static inline ushort
+ax_add_hi(ushort a, ushort b)
+{
+   return (ushort)(a + (b & 0xff00u));
+}
+
+static void
+ax_tree_uv_lo(ushort *uv, uint anchor)
+{
+   uv[0] = (ushort)((uv[0] & 0xff00u) | (uv[7] & 0x00ffu));
+   uv[7] = (ushort)((uv[7] & 0xff00u) | (anchor & 0x00ffu));
+   uv[4] = ax_add_lo(uv[4], uv[7]);
+   uv[5] = ax_add_lo(uv[5], uv[7]);
+   uv[6] = ax_add_lo(uv[6], uv[7]);
+   uv[1] = ax_add_lo(uv[1], uv[4]);
+   uv[3] = ax_add_lo(uv[3], uv[6]);
+   uv[2] = ax_add_lo(uv[2], uv[3]);
+   uv[0] = ax_add_lo(uv[0], uv[1]);
+   uv[12] = ax_add_lo(uv[12], uv[7]);
+   uv[13] = ax_add_lo(uv[13], uv[7]);
+   uv[9] = ax_add_lo(uv[9], uv[12]);
+   uv[8] = ax_add_lo(uv[8], uv[9]);
+   uv[11] = ax_add_lo(uv[11], uv[12]);
+   uv[10] = ax_add_lo(uv[10], uv[11]);
+   uv[14] = ax_add_lo(uv[14], uv[12]);
+   uv[15] = ax_add_lo(uv[15], uv[13]);
+   uv[16] = ax_add_lo(uv[16], uv[7]);
+   uv[17] = ax_add_lo(uv[17], uv[16]);
+   uv[18] = ax_add_lo(uv[18], uv[7]);
+   uv[19] = ax_add_lo(uv[19], uv[18]);
+   uv[20] = ax_add_lo(uv[20], uv[17]);
+   uv[21] = ax_add_lo(uv[21], uv[20]);
+   uv[22] = ax_add_lo(uv[22], uv[19]);
+   uv[23] = ax_add_lo(uv[23], uv[22]);
+   uv[24] = ax_add_lo(uv[24], uv[7]);
+   uv[25] = ax_add_lo(uv[25], uv[24]);
+   uv[26] = ax_add_lo(uv[26], uv[24]);
+   uv[27] = ax_add_lo(uv[27], uv[24]);
+   uv[28] = ax_add_lo(uv[28], uv[25]);
+   uv[29] = ax_add_lo(uv[29], uv[28]);
+   uv[30] = ax_add_lo(uv[30], uv[27]);
+   uv[31] = ax_add_lo(uv[31], uv[30]);
+}
+
+static void
+ax_tree_uv_hi(ushort *uv, uint anchor)
+{
+   uint a_hi = (anchor & 0xffu) << 8;
+   uv[0] = (ushort)((uv[0] & 0x00ffu) | (uv[7] & 0xff00u));
+   uv[7] = (ushort)((uv[7] & 0x00ffu) | a_hi);
+   uv[4] = ax_add_hi(uv[4], uv[7]);
+   uv[5] = ax_add_hi(uv[5], uv[7]);
+   uv[6] = ax_add_hi(uv[6], uv[7]);
+   uv[1] = ax_add_hi(uv[1], uv[4]);
+   uv[3] = ax_add_hi(uv[3], uv[6]);
+   uv[2] = ax_add_hi(uv[2], uv[3]);
+   uv[0] = ax_add_hi(uv[0], uv[1]);
+   uv[12] = ax_add_hi(uv[12], uv[7]);
+   uv[13] = ax_add_hi(uv[13], uv[7]);
+   uv[9] = ax_add_hi(uv[9], uv[12]);
+   uv[8] = ax_add_hi(uv[8], uv[9]);
+   uv[11] = ax_add_hi(uv[11], uv[12]);
+   uv[10] = ax_add_hi(uv[10], uv[11]);
+   uv[14] = ax_add_hi(uv[14], uv[12]);
+   uv[15] = ax_add_hi(uv[15], uv[13]);
+   uv[16] = ax_add_hi(uv[16], uv[7]);
+   uv[17] = ax_add_hi(uv[17], uv[16]);
+   uv[18] = ax_add_hi(uv[18], uv[7]);
+   uv[19] = ax_add_hi(uv[19], uv[18]);
+   uv[20] = ax_add_hi(uv[20], uv[17]);
+   uv[21] = ax_add_hi(uv[21], uv[20]);
+   uv[22] = ax_add_hi(uv[22], uv[19]);
+   uv[23] = ax_add_hi(uv[23], uv[22]);
+   uv[24] = ax_add_hi(uv[24], uv[7]);
+   uv[25] = ax_add_hi(uv[25], uv[24]);
+   uv[26] = ax_add_hi(uv[26], uv[24]);
+   uv[27] = ax_add_hi(uv[27], uv[24]);
+   uv[28] = ax_add_hi(uv[28], uv[25]);
+   uv[29] = ax_add_hi(uv[29], uv[28]);
+   uv[30] = ax_add_hi(uv[30], uv[27]);
+   uv[31] = ax_add_hi(uv[31], uv[30]);
+}
+
+static inline void
+ax_mode0_uv_lo(ushort *uv, uint anchor)
+{
+   ushort a = (ushort)(anchor & 0xffu);
+   uv[0] = (ushort)(uv[0] & 0xff00u);
+   for (uint e = 0; e < 32; e++)
+      uv[e] = ax_add_lo(uv[e], a);
+}
+
+static inline void
+ax_mode0_uv_hi(ushort *uv, uint anchor)
+{
+   ushort a_hi = (ushort)((anchor & 0xffu) << 8);
+   uv[0] = (ushort)(uv[0] & 0x00ffu);
+   for (uint e = 0; e < 32; e++)
+      uv[e] = (ushort)(uv[e] + a_hi);
+}
+
+static inline uint
+ax_add_u16_lo(uint a, uint b)
+{
+   return ((a + b) & 0xffffu) | (a & 0xffff0000u);
+}
+
+static inline uint
+ax_add_u16_hi(uint a, uint b)
+{
+   return a + (b & 0xffff0000u);
+}
+
+static void
+ax_tree_u16_lo(uint *uv, uint anchor)
+{
+   uint a = anchor & 0xffffu;
+   uv[0] = (uv[0] & 0xffff0000u) | (uv[7] & 0xffffu);
+   uv[7] = (uv[7] & 0xffff0000u) | a;
+   uv[4] = ax_add_u16_lo(uv[4], uv[7]);
+   uv[5] = ax_add_u16_lo(uv[5], uv[7]);
+   uv[6] = ax_add_u16_lo(uv[6], uv[7]);
+   uv[1] = ax_add_u16_lo(uv[1], uv[4]);
+   uv[3] = ax_add_u16_lo(uv[3], uv[6]);
+   uv[2] = ax_add_u16_lo(uv[2], uv[3]);
+   uv[0] = ax_add_u16_lo(uv[0], uv[1]);
+   uv[12] = ax_add_u16_lo(uv[12], uv[7]);
+   uv[13] = ax_add_u16_lo(uv[13], uv[7]);
+   uv[9] = ax_add_u16_lo(uv[9], uv[12]);
+   uv[8] = ax_add_u16_lo(uv[8], uv[9]);
+   uv[11] = ax_add_u16_lo(uv[11], uv[12]);
+   uv[10] = ax_add_u16_lo(uv[10], uv[11]);
+   uv[14] = ax_add_u16_lo(uv[14], uv[12]);
+   uv[15] = ax_add_u16_lo(uv[15], uv[13]);
+   uv[16] = ax_add_u16_lo(uv[16], uv[7]);
+   uv[17] = ax_add_u16_lo(uv[17], uv[16]);
+   uv[18] = ax_add_u16_lo(uv[18], uv[7]);
+   uv[19] = ax_add_u16_lo(uv[19], uv[18]);
+   uv[20] = ax_add_u16_lo(uv[20], uv[17]);
+   uv[21] = ax_add_u16_lo(uv[21], uv[20]);
+   uv[22] = ax_add_u16_lo(uv[22], uv[19]);
+   uv[23] = ax_add_u16_lo(uv[23], uv[22]);
+   uv[24] = ax_add_u16_lo(uv[24], uv[7]);
+   uv[25] = ax_add_u16_lo(uv[25], uv[24]);
+   uv[26] = ax_add_u16_lo(uv[26], uv[24]);
+   uv[27] = ax_add_u16_lo(uv[27], uv[24]);
+   uv[28] = ax_add_u16_lo(uv[28], uv[25]);
+   uv[29] = ax_add_u16_lo(uv[29], uv[28]);
+   uv[30] = ax_add_u16_lo(uv[30], uv[27]);
+   uv[31] = ax_add_u16_lo(uv[31], uv[30]);
+}
+
+static void
+ax_tree_u16_hi(uint *uv, uint anchor)
+{
+   uint a_hi = (anchor & 0xffffu) << 16;
+   uv[0] = (uv[0] & 0xffffu) | (uv[7] & 0xffff0000u);
+   uv[7] = (uv[7] & 0xffffu) | a_hi;
+   uv[4] = ax_add_u16_hi(uv[4], uv[7]);
+   uv[5] = ax_add_u16_hi(uv[5], uv[7]);
+   uv[6] = ax_add_u16_hi(uv[6], uv[7]);
+   uv[1] = ax_add_u16_hi(uv[1], uv[4]);
+   uv[3] = ax_add_u16_hi(uv[3], uv[6]);
+   uv[2] = ax_add_u16_hi(uv[2], uv[3]);
+   uv[0] = ax_add_u16_hi(uv[0], uv[1]);
+   uv[12] = ax_add_u16_hi(uv[12], uv[7]);
+   uv[13] = ax_add_u16_hi(uv[13], uv[7]);
+   uv[9] = ax_add_u16_hi(uv[9], uv[12]);
+   uv[8] = ax_add_u16_hi(uv[8], uv[9]);
+   uv[11] = ax_add_u16_hi(uv[11], uv[12]);
+   uv[10] = ax_add_u16_hi(uv[10], uv[11]);
+   uv[14] = ax_add_u16_hi(uv[14], uv[12]);
+   uv[15] = ax_add_u16_hi(uv[15], uv[13]);
+   uv[16] = ax_add_u16_hi(uv[16], uv[7]);
+   uv[17] = ax_add_u16_hi(uv[17], uv[16]);
+   uv[18] = ax_add_u16_hi(uv[18], uv[7]);
+   uv[19] = ax_add_u16_hi(uv[19], uv[18]);
+   uv[20] = ax_add_u16_hi(uv[20], uv[17]);
+   uv[21] = ax_add_u16_hi(uv[21], uv[20]);
+   uv[22] = ax_add_u16_hi(uv[22], uv[19]);
+   uv[23] = ax_add_u16_hi(uv[23], uv[22]);
+   uv[24] = ax_add_u16_hi(uv[24], uv[7]);
+   uv[25] = ax_add_u16_hi(uv[25], uv[24]);
+   uv[26] = ax_add_u16_hi(uv[26], uv[24]);
+   uv[27] = ax_add_u16_hi(uv[27], uv[24]);
+   uv[28] = ax_add_u16_hi(uv[28], uv[25]);
+   uv[29] = ax_add_u16_hi(uv[29], uv[28]);
+   uv[30] = ax_add_u16_hi(uv[30], uv[27]);
+   uv[31] = ax_add_u16_hi(uv[31], uv[30]);
+}
+
+static inline void
+ax_mode0_u16_lo(uint *uv, uint anchor)
+{
+   uint a = anchor & 0xffffu;
+   uv[0] &= 0xffff0000u;
+   for (uint e = 0; e < 32; e++)
+      uv[e] = ax_add_u16_lo(uv[e], a);
+}
+
+static inline void
+ax_mode0_u16_hi(uint *uv, uint anchor)
+{
+   uint a_hi = (anchor & 0xffffu) << 16;
+   uv[0] &= 0xffffu;
+   for (uint e = 0; e < 32; e++)
+      uv[e] += a_hi;
+}
+
 static inline uint
 ax03_px(short v)
 {
    return ((uint)(ushort)v & 1023u) << 6;
+}
+
+static inline uint
+ax03_px_uv(uint v)
+{
+   return ((v & 1023u) << 6) | (((v >> 16) & 1023u) << 22);
 }
 
 /* Compact Morton index in the power-of-two metadata grid: x then y bits.
@@ -353,9 +639,9 @@ ax03_decode_y(uint gid, global const uint *data, uint data_words,
 
 
    /* Fast path: zero (m == 0) or constant (m == 1) block without s[32]. */
-   if (m <= 1u) {
+   if (m <= 1u || end_B == 0u) {
       uint fill = 0u;
-      if (m == 1u) {
+      if (m == 1u && end_B != 0u) {
          struct ax_reader rd;
          ax_rinit(&rd, data, start_B, end_B);
          uint v = ax03_px((short)ax_rget(&rd, 10u));
@@ -379,14 +665,13 @@ ax03_decode_y(uint gid, global const uint *data, uint data_words,
       short anchor = (short)ax_rget(&rd, 10u);
       uint M = mapped ? ax_rget(&rd, 8u) : 0u;
       int B = biased ? ax_sget(&rd, W) : 0;
-      uint wg[4];
-      int bg[4];
-      for (uint g = 0; g < 4u; g++)
-         ax_group_params(g, M, W, B, false, &wg[g], &bg[g]);
+      struct ax_group gr = ax_group_init(0u, M, W, B, false);
       s[0] = 0;
       for (uint j = 0; j < 31u; j++) {
-         uint g = (j + 1u) >> 3;
-         s[j + 1u] = (short)(ax_sget(&rd, wg[g]) - bg[g]);
+         uint idx = j + 1u;
+         if ((idx & 7u) == 0u)
+            gr = ax_group_init(idx >> 3, M, W, B, false);
+         s[idx] = (short)ax_sget_g(&rd, gr);
       }
       if (m & 64u)
          ax_tree(s, anchor);
@@ -418,9 +703,9 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
 
 
    /* Fast path: zero (m == 0) or constant (m == 2) block without cb/cr[32]. */
-   if (m == 0u || m == 2u) {
+   if (m == 0u || m == 2u || end_B == 0u) {
       uint fill = 0u;
-      if (m == 2u) {
+      if (m == 2u && end_B != 0u) {
          struct ax_reader rd;
          ax_rinit(&rd, data, start_B, end_B);
          short a = (short)ax_rget(&rd, 10u);
@@ -434,54 +719,58 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
    struct ax_reader rd;
    ax_rinit(&rd, data, start_B, end_B);
 
-   short cb[32], cr[32];
+   uint uv[32];
    if (m == 79u) {
       for (uint e = 0; e < 32u; e++) {
-         cb[e] = (short)ax_rget(&rd, 10u);
-         cr[e] = (short)ax_rget(&rd, 10u);
+         uint b = ax_rget(&rd, 10u);
+         uint r = ax_rget(&rd, 10u);
+         uv[e] = b | (r << 16);
       }
    } else {
       uint fb = ax_rget(&rd, 5u), fr = ax_rget(&rd, 5u);
       uint Wb = ax_rget(&rd, 4u) + 1u, Wr = ax_rget(&rd, 4u) + 1u;
-      short ab = (short)ax_rget(&rd, 10u), ar = (short)ax_rget(&rd, 10u);
+      uint ab = ax_rget(&rd, 10u), ar = ax_rget(&rd, 10u);
       uint Mb = (fb & 4u) ? ax_rget(&rd, 8u) : 0u;
       uint Mr = (fr & 4u) ? ax_rget(&rd, 8u) : 0u;
       int Bb = (fb & 8u) ? ax_sget(&rd, Wb) : 0;
       int Br = (fr & 8u) ? ax_sget(&rd, Wr) : 0;
-      uint wb[4], wr[4];
-      int bb[4], br[4];
-      for (uint g = 0; g < 4u; g++) {
-         ax_group_params(g, Mb, Wb, Bb, (fb & 2u) != 0u, &wb[g], &bb[g]);
-         ax_group_params(g, Mr, Wr, Br, (fr & 2u) != 0u, &wr[g], &br[g]);
-      }
-      cb[0] = 0;
-      cr[0] = 0;
+      bool zb = (fb & 2u) != 0u;
+      bool zr = (fr & 2u) != 0u;
+      struct ax_group gb = ax_group_init(0u, Mb, Wb, Bb, zb);
+      struct ax_group gr = ax_group_init(0u, Mr, Wr, Br, zr);
+      uv[0] = 0u;
       for (uint j = 0; j < 31u; j++) {
-         uint g = (j + 1u) >> 3;
-         cb[j + 1u] = (short)(ax_sget(&rd, wb[g]) - bb[g]);
-         cr[j + 1u] = (short)(ax_sget(&rd, wr[g]) - br[g]);
+         uint idx = j + 1u;
+         if ((idx & 7u) == 0u) {
+            uint g = idx >> 3;
+            gb = ax_group_init(g, Mb, Wb, Bb, zb);
+            gr = ax_group_init(g, Mr, Wr, Br, zr);
+         }
+         uint b = (uint)ax_sget_g(&rd, gb) & 0xffffu;
+         uint r = (uint)ax_sget_g(&rd, gr) & 0xffffu;
+         uv[idx] = b | (r << 16);
       }
       if (fb & 1u)
-         ax_tree(cb, ab);
+         ax_tree_u16_lo(uv, ab);
       else
-         ax_mode0(cb, ab);
+         ax_mode0_u16_lo(uv, ab);
       if (fr & 1u)
-         ax_tree(cr, ar);
+         ax_tree_u16_hi(uv, ar);
       else
-         ax_mode0(cr, ar);
+         ax_mode0_u16_hi(uv, ar);
    }
 
    for (uint r = 0; r < 4u && y0 + r < out_h; r++) {
       uint4 lo = (uint4)(
-         ax03_px(cb[ax_elem(0u, r)]) | (ax03_px(cr[ax_elem(0u, r)]) << 16),
-         ax03_px(cb[ax_elem(1u, r)]) | (ax03_px(cr[ax_elem(1u, r)]) << 16),
-         ax03_px(cb[ax_elem(2u, r)]) | (ax03_px(cr[ax_elem(2u, r)]) << 16),
-         ax03_px(cb[ax_elem(3u, r)]) | (ax03_px(cr[ax_elem(3u, r)]) << 16));
+         ax03_px_uv(uv[ax_elem(0u, r)]),
+         ax03_px_uv(uv[ax_elem(1u, r)]),
+         ax03_px_uv(uv[ax_elem(2u, r)]),
+         ax03_px_uv(uv[ax_elem(3u, r)]));
       uint4 hi = (uint4)(
-         ax03_px(cb[ax_elem(4u, r)]) | (ax03_px(cr[ax_elem(4u, r)]) << 16),
-         ax03_px(cb[ax_elem(5u, r)]) | (ax03_px(cr[ax_elem(5u, r)]) << 16),
-         ax03_px(cb[ax_elem(6u, r)]) | (ax03_px(cr[ax_elem(6u, r)]) << 16),
-         ax03_px(cb[ax_elem(7u, r)]) | (ax03_px(cr[ax_elem(7u, r)]) << 16));
+         ax03_px_uv(uv[ax_elem(4u, r)]),
+         ax03_px_uv(uv[ax_elem(5u, r)]),
+         ax03_px_uv(uv[ax_elem(6u, r)]),
+         ax03_px_uv(uv[ax_elem(7u, r)]));
       ax_store_32B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w, lo, hi);
    }
 }
@@ -503,8 +792,8 @@ ax12_decode_y(uint gid, global const uint *data, uint data_words,
    uint len_m1 = m & 0x1fu;
 
    /* Fast path: zero (m == 0) or constant (L == 1, i.e. (m & 0x1f) == 0). */
-   if (len_m1 == 0u) {
-      uint a = m == 0u ? 0u : ax_read_u8(data, start_B, end_B);
+   if (len_m1 == 0u || end_B == 0u) {
+      uint a = (m != 0u && end_B != 0u) ? ax_read_u8(data, start_B, end_B) : 0u;
       ax_fill_8B(dst, dst_stride_B, x0, y0, out_w, out_h,
                  (uint2)(a * 0x01010101u));
       return;
@@ -512,53 +801,64 @@ ax12_decode_y(uint gid, global const uint *data, uint data_words,
 
    /* Fast path: raw uncompressed block (32 byte-aligned 8-bit samples). */
    if (len_m1 == 31u) {
-      for (uint r = 0; r < 4u && y0 + r < out_h; r++) {
-         uint p0 = ax_read_u8(data, start_B + ax_elem(0u, r), end_B) |
-                   (ax_read_u8(data, start_B + ax_elem(1u, r), end_B) << 8) |
-                   (ax_read_u8(data, start_B + ax_elem(2u, r), end_B) << 16) |
-                   (ax_read_u8(data, start_B + ax_elem(3u, r), end_B) << 24);
-         uint p1 = ax_read_u8(data, start_B + ax_elem(4u, r), end_B) |
-                   (ax_read_u8(data, start_B + ax_elem(5u, r), end_B) << 8) |
-                   (ax_read_u8(data, start_B + ax_elem(6u, r), end_B) << 16) |
-                   (ax_read_u8(data, start_B + ax_elem(7u, r), end_B) << 24);
-         ax_store_8B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w,
-                     (uint2)(p0, p1));
+      uint tail = end_B & 3u;
+      uint last_w = (end_B - 1u) >> 2;
+      uint last_mask = tail ? ((1u << (tail * 8u)) - 1u) : 0xffffffffu;
+      uint base_w = start_B >> 2;
+      uint sh = (start_B & 3u) * 8u;
+      uint prev = ax_word_fast(data, base_w, last_w, last_mask);
+      uint w[8];
+      for (uint i = 0; i < 8u; i++) {
+         uint next = ax_word_fast(data, base_w + i + 1u, last_w, last_mask);
+         w[i] = sh ? ((prev >> sh) | (next << (32u - sh))) : prev;
+         prev = next;
       }
+      uint2 rows[4] = {
+         (uint2)((w[0] & 0xffffu) | (w[1] << 16),
+                 (w[4] & 0xffffu) | (w[5] << 16)),
+         (uint2)((w[0] >> 16) | (w[1] & 0xffff0000u),
+                 (w[4] >> 16) | (w[5] & 0xffff0000u)),
+         (uint2)((w[2] & 0xffffu) | (w[3] << 16),
+                 (w[6] & 0xffffu) | (w[7] << 16)),
+         (uint2)((w[2] >> 16) | (w[3] & 0xffff0000u),
+                 (w[6] >> 16) | (w[7] & 0xffff0000u)),
+      };
+      for (uint r = 0; r < 4u && y0 + r < out_h; r++)
+         ax_store_8B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w, rows[r]);
       return;
    }
 
    struct ax_reader rd;
    ax_rinit(&rd, data, start_B, end_B);
 
-   short s[32];
+   uchar s[32];
    uint biased = ax_rget(&rd, 1u);
    uint W = ax_rget(&rd, 3u) + 1u;
-   short anchor = (short)ax_rget(&rd, 8u);
+   uchar anchor = (uchar)ax_rget(&rd, 8u);
    uint M = (m & 0x80u) ? ax_rget(&rd, 8u) : 0u;
    int B = biased ? ax_sget(&rd, W) : 0;
-   uint wg[4];
-   int bg[4];
-   for (uint g = 0; g < 4u; g++)
-      ax_group_params(g, M, W, B, false, &wg[g], &bg[g]);
+   struct ax_group gr = ax_group_init(0u, M, W, B, false);
    s[0] = 0;
    for (uint j = 0; j < 31u; j++) {
-      uint g = (j + 1u) >> 3;
-      s[j + 1u] = (short)(ax_sget(&rd, wg[g]) - bg[g]);
+      uint idx = j + 1u;
+      if ((idx & 7u) == 0u)
+         gr = ax_group_init(idx >> 3, M, W, B, false);
+      s[idx] = (uchar)ax_sget_g(&rd, gr);
    }
    if (m & 0x20u)
-      ax_tree(s, anchor);
+      ax_tree_u8(s, anchor);
    else
-      ax_mode0(s, anchor);
+      ax_mode0_u8(s, anchor);
 
    for (uint r = 0; r < 4u && y0 + r < out_h; r++) {
-      uint p0 = ((uint)(ushort)s[ax_elem(0u, r)] & 0xffu) |
-                (((uint)(ushort)s[ax_elem(1u, r)] & 0xffu) << 8) |
-                (((uint)(ushort)s[ax_elem(2u, r)] & 0xffu) << 16) |
-                (((uint)(ushort)s[ax_elem(3u, r)] & 0xffu) << 24);
-      uint p1 = ((uint)(ushort)s[ax_elem(4u, r)] & 0xffu) |
-                (((uint)(ushort)s[ax_elem(5u, r)] & 0xffu) << 8) |
-                (((uint)(ushort)s[ax_elem(6u, r)] & 0xffu) << 16) |
-                (((uint)(ushort)s[ax_elem(7u, r)] & 0xffu) << 24);
+      uint p0 = (uint)s[ax_elem(0u, r)] |
+                ((uint)s[ax_elem(1u, r)] << 8) |
+                ((uint)s[ax_elem(2u, r)] << 16) |
+                ((uint)s[ax_elem(3u, r)] << 24);
+      uint p1 = (uint)s[ax_elem(4u, r)] |
+                ((uint)s[ax_elem(5u, r)] << 8) |
+                ((uint)s[ax_elem(6u, r)] << 16) |
+                ((uint)s[ax_elem(7u, r)] << 24);
       ax_store_8B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w,
                   (uint2)(p0, p1));
    }
@@ -579,9 +879,9 @@ ax12_decode_uv(uint gid, global const uint *data, uint data_words,
    uint len_m1 = m & 0x3fu;
 
    /* Fast path: zero (m == 0) or constant (L == 2, i.e. (m & 0x3f) == 1). */
-   if (m == 0u || len_m1 == 1u) {
+   if (m == 0u || len_m1 == 1u || end_B == 0u) {
       uint fill = 0u;
-      if (m != 0u) {
+      if (m != 0u && end_B != 0u) {
          uint a = ax_read_u8(data, start_B, end_B);
          uint c = ax_read_u8(data, start_B + 1u, end_B);
          uint pair = a | (c << 8);
@@ -593,73 +893,74 @@ ax12_decode_uv(uint gid, global const uint *data, uint data_words,
 
    /* Fast path: raw uncompressed block (32 byte-aligned Cb/Cr pairs). */
    if (len_m1 == 63u) {
-      for (uint r = 0; r < 4u && y0 + r < out_h; r++) {
-         uint p[4];
-         for (uint i = 0; i < 4u; i++) {
-            uint a0 = start_B + 2u * ax_elem(2u * i + 0u, r);
-            uint a1 = start_B + 2u * ax_elem(2u * i + 1u, r);
-            uint t0 = ax_read_u8(data, a0, end_B) |
-                      (ax_read_u8(data, a0 + 1u, end_B) << 8);
-            uint t1 = ax_read_u8(data, a1, end_B) |
-                      (ax_read_u8(data, a1 + 1u, end_B) << 8);
-            p[i] = t0 | (t1 << 16);
-         }
-         ax_store_16B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w,
-                      (uint4)(p[0], p[1], p[2], p[3]));
+      uint tail = end_B & 3u;
+      uint last_w = (end_B - 1u) >> 2;
+      uint last_mask = tail ? ((1u << (tail * 8u)) - 1u) : 0xffffffffu;
+      uint base_w = start_B >> 2;
+      uint sh = (start_B & 3u) * 8u;
+      uint prev = ax_word_fast(data, base_w, last_w, last_mask);
+      uint w[16];
+      for (uint i = 0; i < 16u; i++) {
+         uint next = ax_word_fast(data, base_w + i + 1u, last_w, last_mask);
+         w[i] = sh ? ((prev >> sh) | (next << (32u - sh))) : prev;
+         prev = next;
       }
+      uint4 rows[4] = {
+         (uint4)(w[0], w[2], w[8], w[10]),
+         (uint4)(w[1], w[3], w[9], w[11]),
+         (uint4)(w[4], w[6], w[12], w[14]),
+         (uint4)(w[5], w[7], w[13], w[15]),
+      };
+      for (uint r = 0; r < 4u && y0 + r < out_h; r++)
+         ax_store_16B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w, rows[r]);
       return;
    }
 
    struct ax_reader rd;
    ax_rinit(&rd, data, start_B, end_B);
 
-   short cb[32], cr[32];
+   ushort uv[32];
    uint h = ax_rget(&rd, 8u);
    uint Wb = ax_rget(&rd, 3u) + 1u;
    uint Wr = ax_rget(&rd, 3u) + 1u;
-   short ab = (short)ax_rget(&rd, 8u);
-   short ar = (short)ax_rget(&rd, 8u);
+   uint ab = ax_rget(&rd, 8u);
+   uint ar = ax_rget(&rd, 8u);
    uint Mb = (h & 0x01u) ? ax_rget(&rd, 8u) : 0u;
    uint Mr = (h & 0x20u) ? ax_rget(&rd, 8u) : 0u;
    int Bb = (h & 0x02u) ? ax_sget(&rd, Wb) : 0;
    int Br = (h & 0x40u) ? ax_sget(&rd, Wr) : 0;
    bool zb = (h & 0x04u) || (m & 0x80u);
    bool zr = (h & 0x10u) != 0u;
-   uint wb[4], wr[4];
-   int bb[4], br[4];
-   for (uint g = 0; g < 4u; g++) {
-      ax_group_params(g, Mb, Wb, Bb, zb, &wb[g], &bb[g]);
-      ax_group_params(g, Mr, Wr, Br, zr, &wr[g], &br[g]);
-   }
-   cb[0] = 0;
-   cr[0] = 0;
+   struct ax_group gb = ax_group_init(0u, Mb, Wb, Bb, zb);
+   struct ax_group gr = ax_group_init(0u, Mr, Wr, Br, zr);
+   uv[0] = 0;
    for (uint j = 0; j < 31u; j++) {
-      uint g = (j + 1u) >> 3;
-      cb[j + 1u] = (short)(ax_sget(&rd, wb[g]) - bb[g]);
-      cr[j + 1u] = (short)(ax_sget(&rd, wr[g]) - br[g]);
+      uint idx = j + 1u;
+      if ((idx & 7u) == 0u) {
+         uint g = idx >> 3;
+         gb = ax_group_init(g, Mb, Wb, Bb, zb);
+         gr = ax_group_init(g, Mr, Wr, Br, zr);
+      }
+      uint b = (uint)ax_sget_g(&rd, gb) & 0xffu;
+      uint r = (uint)ax_sget_g(&rd, gr) & 0xffu;
+      uv[idx] = (ushort)(b | (r << 8));
    }
    if (m & 0x40u)
-      ax_tree(cb, ab);
+      ax_tree_uv_lo(uv, ab);
    else
-      ax_mode0(cb, ab);
+      ax_mode0_uv_lo(uv, ab);
    if (h & 0x08u)
-      ax_tree(cr, ar);
+      ax_tree_uv_hi(uv, ar);
    else
-      ax_mode0(cr, ar);
+      ax_mode0_uv_hi(uv, ar);
 
    for (uint r = 0; r < 4u && y0 + r < out_h; r++) {
-      uint p[4];
-      for (uint i = 0; i < 4u; i++) {
-         uint e0 = ax_elem(2u * i + 0u, r);
-         uint e1 = ax_elem(2u * i + 1u, r);
-         uint t0 = ((uint)(ushort)cb[e0] & 0xffu) |
-                   (((uint)(ushort)cr[e0] & 0xffu) << 8);
-         uint t1 = ((uint)(ushort)cb[e1] & 0xffu) |
-                   (((uint)(ushort)cr[e1] & 0xffu) << 8);
-         p[i] = t0 | (t1 << 16);
-      }
-      ax_store_16B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w,
-                   (uint4)(p[0], p[1], p[2], p[3]));
+      uint4 v4 = (uint4)(
+         (uint)uv[ax_elem(0u, r)] | ((uint)uv[ax_elem(1u, r)] << 16),
+         (uint)uv[ax_elem(2u, r)] | ((uint)uv[ax_elem(3u, r)] << 16),
+         (uint)uv[ax_elem(4u, r)] | ((uint)uv[ax_elem(5u, r)] << 16),
+         (uint)uv[ax_elem(6u, r)] | ((uint)uv[ax_elem(7u, r)] << 16));
+      ax_store_16B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w, v4);
    }
 }
 

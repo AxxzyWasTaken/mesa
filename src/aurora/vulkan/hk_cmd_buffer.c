@@ -2932,6 +2932,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
 
    const uint8_t *cached_ops = cmd->g17p_storage.barrier_ops.data;
    const size_t cached_op_count = cmd->g17p_storage.barrier_ops.size;
+   bool ax03_decoded = false;
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
@@ -2941,6 +2942,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       if (hk_ax03_barrier_acquires(cmd, bar)) {
          VK_FROM_HANDLE(hk_image, image, bar->image);
          hk_ax03_record_decode(cmd, image);
+         ax03_decoded = true;
          continue;
       }
 
@@ -2979,7 +2981,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
     * application transfer-to-shader dependency would order them. */
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
-   if (cs && dst_kinds &&
+   if (cs && (dst_kinds || ax03_decoded) &&
        hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
       hk_cdm_visibility_flush(dev, cs, alias_scope);

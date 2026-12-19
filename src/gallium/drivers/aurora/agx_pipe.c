@@ -1776,7 +1776,7 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          struct agx_batch *batch = agx_get_compute_batch(ctx);
          if (batch) {
             agx_batch_init_state(batch);
-            agx_decode_video_interchange(batch, rsrc);
+            agx_decode_video_interchange(batch, rsrc, AGX_BARRIER_ALL);
          }
       }
    }
@@ -2251,10 +2251,16 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 
    /* Imported AVD Interchange planes keep their shared dma-buf in
     * rsrc->interchange.src_bo while rsrc->bo is a private linear decode
-    * shadow. Leave rsrc->bo untouched instead of transitioning it.
+    * shadow. Skip transition_resource() on rsrc->bo, but still flush any
+    * pending decode/writer work and submit pending batches.
     */
-   if (rsrc->interchange.enabled)
+   if (rsrc->interchange.enabled) {
+      struct agx_context *ctx = agx_context(pctx);
+      agx_flush_writer(ctx, rsrc, "flush_resource");
+      agx_submit_pending(ctx);
+      ctx->batches.barrier_seqnum = ctx->batches.seqnum;
       return;
+   }
 
    /* flush_resource is used to prepare resources for sharing, so if this is not
     * already a shareabe resource, make it so

@@ -8376,7 +8376,8 @@ agx_upload_g17p_spilled_rt_table(struct agx_batch *batch, const void *pairs,
 }
 
 void
-agx_decode_video_interchange(struct agx_batch *batch, struct agx_resource *rsrc)
+agx_decode_video_interchange(struct agx_batch *batch, struct agx_resource *rsrc,
+                             enum agx_barrier barrier)
 {
    struct agx_interchange_video *iv = &rsrc->interchange;
    if (!iv->enabled)
@@ -8404,24 +8405,24 @@ agx_decode_video_interchange(struct agx_batch *batch, struct agx_resource *rsrc)
 
    if (iv->is_ax12) {
       if (iv->uv) {
-         libagx_ax12_decode_uv(batch, agx_1d(tiles * 8), AGX_BARRIER_ALL, data,
+         libagx_ax12_decode_uv(batch, agx_1d(tiles * 8), barrier, data,
                                meta, rsrc->bo->va->addr, data_words, meta_words,
                                stride_B, iv->cols, iv->rows, iv->meta_cols,
                                iv->meta_rows, iv->out_w, iv->out_h);
       } else {
-         libagx_ax12_decode_y(batch, agx_1d(tiles * 32), AGX_BARRIER_ALL, data,
+         libagx_ax12_decode_y(batch, agx_1d(tiles * 32), barrier, data,
                               meta, rsrc->bo->va->addr, data_words, meta_words,
                               stride_B, iv->cols, iv->rows, iv->meta_cols,
                               iv->meta_rows, iv->out_w, iv->out_h);
       }
    } else {
       if (iv->uv) {
-         libagx_ax03_decode_uv(batch, agx_1d(tiles * 8), AGX_BARRIER_ALL, data,
+         libagx_ax03_decode_uv(batch, agx_1d(tiles * 8), barrier, data,
                                meta, rsrc->bo->va->addr, data_words, meta_words,
                                stride_B, iv->cols, iv->rows, iv->meta_cols,
                                iv->meta_rows, iv->out_w, iv->out_h);
       } else {
-         libagx_ax03_decode_y(batch, agx_1d(tiles * 32), AGX_BARRIER_ALL, data,
+         libagx_ax03_decode_y(batch, agx_1d(tiles * 32), barrier, data,
                               meta, rsrc->bo->va->addr, data_words, meta_words,
                               stride_B, iv->cols, iv->rows, iv->meta_cols,
                               iv->meta_rows, iv->out_w, iv->out_h);
@@ -8490,10 +8491,37 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
    if (!descriptor_size)
       agx_native_descriptor_unsupported(dev, "texture heap geometry");
 
+   struct agx_resource *to_decode[PIPE_MAX_SAMPLERS];
+   unsigned nr_decode = 0;
+
    for (unsigned i = 0; i < MIN2(nr_textures, nr_active_textures); ++i) {
       struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
-      if (tex && tex->rsrc->interchange.enabled)
-         agx_decode_video_interchange(batch, tex->rsrc);
+      if (!tex || !tex->rsrc->interchange.enabled)
+         continue;
+      if (p_atomic_read(&tex->rsrc->interchange.last_decode_seq) == batch->seq)
+         continue;
+      bool seen = false;
+      for (unsigned k = 0; k < nr_decode; ++k) {
+         if (to_decode[k] == tex->rsrc) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      if (nr_decode < ARRAY_SIZE(to_decode))
+         to_decode[nr_decode++] = tex->rsrc;
+      else
+         agx_decode_video_interchange(batch, tex->rsrc, AGX_BARRIER_ALL);
+   }
+
+   for (unsigned k = 0; k < nr_decode; ++k) {
+      const enum agx_barrier barrier =
+         nr_decode == 1
+            ? AGX_BARRIER_ALL
+            : (k + 1 < nr_decode ? AGX_BARRIER_OVERLAP
+                                 : (AGX_BARRIER_ALL | AGX_BARRIER_OVERLAP));
+      agx_decode_video_interchange(batch, to_decode[k], barrier);
    }
 
    struct agx_ptr T_tex = agx_pool_alloc_aligned(
@@ -12719,6 +12747,7 @@ agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
  * its own command (agx_batch_submit()), as on the API compute path. */
 static void
 agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
+                          enum agx_barrier barrier,
                           const struct agx_precompiled_shader *cs,
                           const void *args, size_t arg_size)
 {
@@ -12842,6 +12871,15 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                                 grid)) {
       agx_native_descriptor_reject_batch(batch, "compute dispatch allocation");
       return;
+   }
+
+   if (barrier & AGX_BARRIER_OVERLAP) {
+      struct agx_cdm_dispatch *dispatch = util_dynarray_element(
+         &batch->cdm_dispatch, struct agx_cdm_dispatch,
+         util_dynarray_num_elements(&batch->cdm_dispatch,
+                                    struct agx_cdm_dispatch) - 1);
+      dispatch->overlap = true;
+      dispatch->overlap_end = (barrier & AGX_BARRIER_ALL) != 0;
    }
 
    /* The spill frame and threadgroup memory, as hk_m5_compute_resources()
@@ -13051,7 +13089,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       if (cs && (agx_m5_precomp_video_decode(program) ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
-         agx_launch_precomp_g17_m5(batch, grid, cs, args, arg_size);
+         agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
       else
          agx_native_descriptor_reject_batch(batch, "precompiled compute program");
       return;

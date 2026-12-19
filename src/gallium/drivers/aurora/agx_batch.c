@@ -371,10 +371,18 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
    const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
    const uint64_t cdm_base = batch->cdm.bo->va->addr;
 
+   uint16_t cur_vdm_barrier = vdm_barrier;
+   uint16_t cur_cdm_barrier = cdm_barrier;
+
    for (unsigned i = first; i < end; ++i) {
+      if (i > first &&
+          !(cdm_dispatch[i].overlap && cdm_dispatch[i - 1].overlap &&
+            !cdm_dispatch[i - 1].overlap_end)) {
+         cur_vdm_barrier = 0;
+         cur_cdm_barrier = nr_cdm + (i - first);
+      }
       struct drm_asahi_cmd_header header =
-         agx_cmd_header(true, i == first ? vdm_barrier : 0,
-                        i == first ? cdm_barrier : nr_cdm + (i - first));
+         agx_cmd_header(true, cur_vdm_barrier, cur_cdm_barrier);
       struct drm_asahi_cmd_compute one = *compute;
       one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
       one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
