@@ -3089,13 +3089,27 @@ test_linear_descriptor_pool_and_freelist(void)
    s1->update_seq = 9;
    s1->vs_img_bloom = 0x5678;
 
+   /* Native AGX3 linear pools zero + flush [0, linear_offset) once in bulk on
+    * vkResetDescriptorPool() and issue 0 flushes/fences on subsequent
+    * vkAllocateDescriptorSets() calls without immutable samplers. */
+   e->dev.dev.chip = AGX_CHIP_G17P;
+   linear_pool->cpu_cached = true;
+   memset(pool_mem, 0x5a, pool_bytes);
+   reset_flushes();
+
    /* Resetting returns linear_offset to 0 and moves both sets to free_sets. */
    assert(hk_ResetDescriptorPool(dev, linear_pool_h, 0) == VK_SUCCESS);
+   assert(flush_count == 1 && fence_count == 1);
+   assert(flushes[0].start == pool_mem && flushes[0].size == pool_bytes);
+   for (uint32_t b = 0; b < pool_bytes; ++b)
+      assert(pool_mem[b] == 0);
    assert(linear_pool->linear_offset == 0);
    assert(list_is_empty(&linear_pool->sets));
    assert(!list_is_empty(&linear_pool->free_sets));
 
-   /* Re-allocating reuses recycled set objects and zeroes stale metadata. */
+   /* Re-allocating reuses recycled set objects and zeroes stale metadata
+    * without per-set flushes or fences. */
+   reset_flushes();
    VkDescriptorSetLayout one_cs = hk_descriptor_set_layout_to_handle(cs_layout);
    VkDescriptorSet reused_h = VK_NULL_HANDLE;
    const VkDescriptorSetAllocateInfo alloc_one = {
@@ -3105,6 +3119,9 @@ test_linear_descriptor_pool_and_freelist(void)
       .pSetLayouts = &one_cs,
    };
    assert(hk_AllocateDescriptorSets(dev, &alloc_one, &reused_h) == VK_SUCCESS);
+   assert(flush_count == 0 && fence_count == 0);
+   linear_pool->cpu_cached = false;
+   e->dev.dev.chip = AGX_CHIP_G17C;
    struct hk_descriptor_set *reused = hk_descriptor_set_from_handle(reused_h);
    assert(reused == s0 || reused == s1);
    assert(reused->addr == va.addr);
