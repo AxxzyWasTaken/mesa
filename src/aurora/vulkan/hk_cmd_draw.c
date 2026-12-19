@@ -20404,6 +20404,8 @@ hk_dyn_g17p_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_FRONT_FACE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
@@ -20439,6 +20441,8 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
       BITSET_WORD w = dyn->dirty[i];
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_CULL_MODE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
@@ -20455,6 +20459,19 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
+      if (w)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+hk_dyn_only_restart_index_dirty(const struct vk_dynamic_graphics_state *dyn)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
+      BITSET_WORD w = dyn->dirty[i];
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
       if (w)
          return false;
    }
@@ -22732,11 +22749,10 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
 
-   vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
-
-   hk_cmd_mark_gfx_used(cmd);
    const struct hk_addr_range addr_range =
       hk_buffer_addr_range(buffer, offset, size, true);
+   const enum agx_index_size agx_size =
+      agx_translate_index_size(vk_index_type_to_bytes(indexType));
    const bool odd_u16_tail_zero =
       buffer != NULL && buffer->odd_u16_tail_zero &&
       indexType == VK_INDEX_TYPE_UINT16 &&
@@ -22744,9 +22760,22 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       (addr_range.range & 3) == 2 &&
       offset <= buffer->vk.size &&
       addr_range.range == buffer->vk.size - offset;
+   const struct hk_index_buffer_state *cur = &cmd->state.gfx.index;
+   if (cur->buffer.range != 0 &&
+       cur->buffer.addr == addr_range.addr &&
+       cur->buffer.range == addr_range.range &&
+       cur->size == agx_size &&
+       cur->odd_u16_tail_zero == odd_u16_tail_zero &&
+       cmd->vk.dynamic_graphics_state.ia.primitive_restart_index ==
+          vk_index_to_restart(indexType))
+      return;
+
+   vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
+
+   hk_cmd_mark_gfx_used(cmd);
    cmd->state.gfx.index = (struct hk_index_buffer_state){
       .buffer = addr_range,
-      .size = agx_translate_index_size(vk_index_type_to_bytes(indexType)),
+      .size = agx_size,
       .odd_u16_tail_zero = odd_u16_tail_zero,
    };
 }
@@ -24681,17 +24710,20 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const bool dyn_any_dirty = vk_dynamic_graphics_state_any_dirty(dyn);
    const bool dyn_moved =
-      dyn->generation != fast->dyn_generation ||
-      vk_dynamic_graphics_state_any_dirty(dyn);
+      dyn->generation != fast->dyn_generation || dyn_any_dirty;
+   const bool only_restart_index_dirty =
+      dyn_moved && !fast->restart_enable && !dyn->ia.primitive_restart_enable &&
+      dyn_any_dirty && hk_dyn_only_restart_index_dirty(dyn);
+   const bool dyn_moved_ok =
+      !dyn_moved || only_restart_index_dirty ||
+      (fast->is_native_agx3 && dyn_any_dirty && hk_dyn_g17p_fast_dirty(dyn));
 
    /* Flush pending push descriptors inline when descriptor rebind is armed so
     * push-descriptor root CBV updates stay on the fast direct-draw path. */
    if (unlikely(desc->push_dirty != 0)) {
-      if (!fast->desc_rebind_ready ||
-          (dyn_moved && (!fast->is_native_agx3 ||
-                         !vk_dynamic_graphics_state_any_dirty(dyn) ||
-                         !hk_dyn_g17p_fast_dirty(dyn))) ||
+      if (!fast->desc_rebind_ready || !dyn_moved_ok ||
           (desc->root_change.dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) ||
           cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
           gfx->root != fast->root || cmd->sync.epoch != fast->sync_epoch ||
@@ -24733,13 +24765,11 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       (!desc_rebind_launched_clean && (dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
    const bool desc_rebind_allowed =
       need_desc_rebind && fast->desc_rebind_ready &&
-      (!dyn_moved || fast->is_native_agx3) &&
+      (!dyn_moved || fast->is_native_agx3 || only_restart_index_dirty) &&
       !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST);
 
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
-                (dyn_moved && (!fast->is_native_agx3 ||
-                               !vk_dynamic_graphics_state_any_dirty(dyn) ||
-                               !hk_dyn_g17p_fast_dirty(dyn))) ||
+                !dyn_moved_ok ||
                 (need_desc_rebind && !desc_rebind_allowed) ||
                 gfx->root != fast->root ||
                 cmd->sync.epoch != fast->sync_epoch ||
@@ -24872,15 +24902,17 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       }
 
       if (indexed && dyn_moved &&
-          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)) {
+          (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+           BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))) {
          new_restart = dyn->ia.primitive_restart_enable;
-         if (new_restart != fast->restart_enable) {
+         if (new_restart || fast->restart_enable) {
             const uint32_t new_restart_index =
                new_restart ? dyn->ia.primitive_restart_index
                            : agx_primitive_restart_index(fast->index_size);
             if (new_restart_index != fast->restart_index)
                return false;
-            restart_changed = true;
+            if (new_restart != fast->restart_enable)
+               restart_changed = true;
          }
       }
 
@@ -25136,7 +25168,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                   gfx->g17p_bind_tail_memo.depth_bias_enable;
          }
       }
-      if (prepared->valid)
+      if (fast->is_native_agx3 && prepared->valid)
          prepared->dynamic_generation = dyn->generation;
       fast->dyn_generation = dyn->generation;
       if (dyn_moved)
@@ -25238,12 +25270,19 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   const enum agx_index_size new_index_size = gfx->index.size;
    if (unlikely(!fast->valid || !fast->indexed ||
-                gfx->index.size != fast->index_size))
+                new_index_size > AGX_INDEX_SIZE_U32))
+      return false;
+
+   const bool size_changed = new_index_size != fast->index_size;
+   if (unlikely(size_changed &&
+                (fast->restart_enable ||
+                 cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable)))
       return false;
 
    const struct hk_addr_range ib_buf = gfx->index.buffer;
-   const unsigned index_size_B = agx_index_size_to_B(fast->index_size);
+   const unsigned index_size_B = agx_index_size_to_B(new_index_size);
    const uint64_t range_B = ib_buf.range;
    const uint64_t offset_B = (uint64_t)firstIndex * index_size_B;
    const uint64_t count_B = (uint64_t)indexCount * index_size_B;
@@ -25251,11 +25290,12 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
       return false;
 
    const bool ib_changed =
+      size_changed ||
       ib_buf.addr != fast->index_buffer.addr ||
       ib_buf.range != fast->index_buffer.range;
    if (unlikely(ib_changed)) {
       const uint64_t limit = UINT64_C(1) << 48;
-      if (unlikely(!fast->is_native_agx3 || !ib_buf.addr ||
+      if (unlikely(!ib_buf.addr ||
                    ib_buf.addr == AGX_ZERO_PAGE_ADDRESS ||
                    (ib_buf.addr & (index_size_B - 1)) != 0 ||
                    ib_buf.addr >= limit || range_B > limit - ib_buf.addr))
@@ -25265,16 +25305,37 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (unlikely(cs != fast->cs))
       return false;
+
+   struct agx_draw m5_draw = {0};
+   uint32_t new_restart_index = fast->restart_index;
+   bool emit_restart = fast->emit_restart_record;
    if (fast->is_native_agx3) {
-      if (unlikely(!fast->emit_restart_record &&
-                   hk_g17p_restart_state_needed(false, cs->restart_index_set,
-                                                cs->restart_index,
-                                                fast->restart_index)))
+      if (unlikely(size_changed)) {
+         new_restart_index = agx_primitive_restart_index(new_index_size);
+         emit_restart =
+            emit_restart ||
+            hk_g17p_restart_state_needed(false, cs->restart_index_set,
+                                         cs->restart_index, new_restart_index);
+      } else if (unlikely(!emit_restart &&
+                          hk_g17p_restart_state_needed(
+                             false, cs->restart_index_set, cs->restart_index,
+                             fast->restart_index))) {
          return false;
-   } else if (unlikely(fast->restart_enable &&
-                       (!cs->restart_index_set ||
-                        cs->restart_index != fast->restart_index))) {
-      return false;
+      }
+   } else {
+      if (unlikely(fast->restart_enable &&
+                   (!cs->restart_index_set ||
+                    cs->restart_index != fast->restart_index)))
+         return false;
+      m5_draw = agx_draw_indexed(indexCount, instanceCount, firstIndex,
+                                 vertexOffset, 0, ib_buf.addr, ib_buf.range,
+                                 new_index_size, fast->restart_enable);
+      if (unlikely(ib_changed &&
+                   !agx_vdm_draw_supported(
+                      agx_vdm_index_list_record_chip(
+                         hk_cmd_buffer_device(cmd)->dev.chip),
+                      m5_draw, (enum agx_primitive)fast->topology)))
+         return false;
    }
 
    uint8_t *out;
@@ -25284,6 +25345,17 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
 
    if (unlikely(ib_changed))
       fast->index_buffer = ib_buf;
+   if (unlikely(size_changed)) {
+      fast->index_size = new_index_size;
+      if (fast->is_native_agx3) {
+         fast->restart_index = new_restart_index;
+         fast->draw_header_word =
+            (fast->draw_header_word & ~(UINT32_C(3) << 17)) |
+            ((uint32_t)new_index_size << 17);
+      } else {
+         fast->restart_index = agx_primitive_restart_index(new_index_size);
+      }
+   }
 
    if (fast->is_native_agx3) {
       const uint64_t ib = ib_buf.addr + offset_B;
@@ -25294,9 +25366,11 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
                                : (rem_B + (ib & 3) + 3) >> 2;
       uint32_t w[9];
       unsigned n = 0;
-      if (unlikely(fast->emit_restart_record)) {
+      if (unlikely(emit_restart)) {
          w[n++] = UINT32_C(0x40000001);
          w[n++] = fast->restart_index;
+         cs->restart_index = fast->restart_index;
+         cs->restart_index_set = true;
       }
       w[n++] = fast->draw_header_word | (uint32_t)((ib >> 32) & 0xff);
       w[n++] = (uint32_t)ib;
@@ -25308,14 +25382,11 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
       memcpy(out, w, n * sizeof(uint32_t));
       out += n * sizeof(uint32_t);
    } else {
-      struct agx_draw draw = agx_draw_indexed(
-         indexCount, instanceCount, firstIndex, vertexOffset, 0,
-         fast->index_buffer.addr, fast->index_buffer.range, fast->index_size,
-         fast->restart_enable);
+      m5_draw.restart = fast->restart_enable;
       out = (uint8_t *)agx_vdm_draw(
          (uint32_t *)out,
          agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip),
-         draw, (enum agx_primitive)fast->topology, fast->restart_index);
+         m5_draw, (enum agx_primitive)fast->topology, fast->restart_index);
    }
 
    hk_agx3_fast_direct_draw_finish(cmd, fast->cs, out, indexCount,
