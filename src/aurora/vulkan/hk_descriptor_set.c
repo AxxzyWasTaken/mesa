@@ -199,8 +199,8 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
       const uintptr_t cur_end = cur_start + batch->size;
       const uintptr_t new_start = (uintptr_t)ptr;
       const uintptr_t new_end = new_start + size;
-      if (new_start <= ALIGN_POT(cur_end, 64u) &&
-          cur_start <= ALIGN_POT(new_end, 64u)) {
+      if (new_start <= ALIGN_POT(cur_end, (uintptr_t)64) &&
+          cur_start <= ALIGN_POT(new_end, (uintptr_t)64)) {
          const uintptr_t merged_start = MIN2(cur_start, new_start);
          const uintptr_t merged_end = MAX2(cur_end, new_end);
          batch->start = (uint8_t *)merged_start;
