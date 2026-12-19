@@ -21,13 +21,35 @@
  * budgets, that lets the kernel's cgroup OOM kill arrive before bo_alloc()
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
-#define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE          (256ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_16G      (128ull * 1024 * 1024)
+#define AGX_BO_CACHE_MAX_SIZE_8G       (64ull * 1024 * 1024)
+#define AGX_BO_CACHE_TIGHT_THRESHOLD   (1024ull * 1024)
+
+static size_t
+agx_bo_cache_max_size(const struct agx_device *dev)
+{
+   /* When the backend cannot advise the kernel that cached BOs are purgeable
+    * under memory pressure, scale the cache ceiling conservatively with system
+    * RAM so 8-16 GiB machines do not pin 256 MiB of idle shmem pages. */
+   if ((!dev->ops.bo_madvise || dev->bo_cache.madvise < 0) &&
+       dev->total_ram_B > 0) {
+      if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024)
+         return AGX_BO_CACHE_MAX_SIZE_8G;
+      if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
+         return AGX_BO_CACHE_MAX_SIZE_16G;
+   }
+   return AGX_BO_CACHE_MAX_SIZE;
+}
 
 static bool
-agx_bo_cache_eligible(size_t size, uint32_t flags)
+agx_bo_cache_eligible(const struct agx_device *dev, size_t size, uint32_t flags)
 {
+   const size_t max_cache = agx_bo_cache_max_size(dev);
+   /* Cap any single cached BO at a quarter of the cache ceiling so one large
+    * allocation cannot evict the entire working set or monopolize the cache. */
    return !(flags & (AGX_BO_SHARED | AGX_BO_NO_CACHE | AGX_BO_HOST_PTR)) &&
-          size <= AGX_BO_CACHE_MAX_SIZE;
+          size <= max_cache / 4;
 }
 
 /* Helper to calculate the bucket index of a BO */
@@ -174,14 +196,19 @@ agx_bo_cache_advise_willneed(struct agx_device *dev, struct agx_bo *bo)
    return retained;
 }
 
-/* Whether a cached BO can serve this request. Never hand out more than 2x
- * oversized BOs. */
+/* Whether a cached BO can serve this request. Keep <= 2x oversize reuse for
+ * sub-MiB bucketed BOs, and tighten >= 1 MiB reuse to <= 1.25x so multi-MiB
+ * allocations do not waste up to 100% of their size in internal fragmentation. */
 static bool
 agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
                         uint32_t flags)
 {
-   return entry->size >= size && entry->flags == flags &&
-          entry->size <= 2 * size && align <= entry->align;
+   if (entry->size < size || entry->flags != flags || align > entry->align)
+      return false;
+
+   const size_t max_size =
+      size >= AGX_BO_CACHE_TIGHT_THRESHOLD ? size + (size >> 2) : 2 * size;
+   return entry->size <= max_size;
 }
 
 static void
@@ -194,7 +221,7 @@ struct agx_bo *
 agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
                    uint32_t flags, const bool dontwait)
 {
-   if (!agx_bo_cache_eligible(size, flags))
+   if (!agx_bo_cache_eligible(dev, size, flags))
       return NULL;
 
    struct list_head purged;
@@ -262,7 +289,7 @@ agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
    size = ALIGN_POT(size, AIL_PAGESIZE);
    align = MAX2(align, AIL_PAGESIZE);
 
-   if (!agx_bo_cache_eligible(size, flags))
+   if (!agx_bo_cache_eligible(dev, size, flags))
       return false;
 
    const unsigned first_bucket = agx_bucket_index(size);
@@ -464,7 +491,7 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
 static bool
 agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
 {
-   if (!agx_bo_cache_eligible(bo->size, bo->flags)) {
+   if (!agx_bo_cache_eligible(dev, bo->size, bo->flags)) {
       return false;
    }
 
@@ -474,11 +501,11 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
    simple_mtx_lock(&dev->bo_cache.lock);
 
    /* Prefer the newly freed BO to older cache entries. Refusing it when
-    * the cache is full makes a repeated large allocation miss forever:
-    * even one small cached BO prevents a 256 MiB BO from being retained.
+    * the cache is full makes a repeated large allocation miss forever.
     * Evict only zero-reference BOs, under the same locks as stale eviction,
-    * and keep the existing total-byte limit. */
-   while (dev->bo_cache.size > AGX_BO_CACHE_MAX_SIZE - bo->size) {
+    * and keep the total-byte limit bounded by agx_bo_cache_max_size(). */
+   const size_t max_cache = agx_bo_cache_max_size(dev);
+   while (dev->bo_cache.size > max_cache - bo->size) {
       struct agx_bo *entry =
          list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
       agx_bo_cache_remove_locked(dev, entry);

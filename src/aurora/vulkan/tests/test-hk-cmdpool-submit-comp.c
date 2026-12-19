@@ -401,6 +401,82 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) == 0);
    hk_device_finish_cmd_bos(&dev);
    finish_mock_device(&dev);
+
+   /* RAM-scaled caps on <= 8 GiB and <= 16 GiB native devices keep idle
+    * dev->cmd_bos and per-pool BO caches proportional to system memory. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.dev.total_ram_B = 8ull * 1024 * 1024 * 1024;
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX / 4u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX / 4u);
+   assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   dev.dev.total_ram_B = 16ull * 1024 * 1024 * 1024;
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX / 2u);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX / 2u);
+   assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   dev.dev.total_ram_B = 32ull * 1024 * 1024 * 1024;
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX);
+   finish_mock_device(&dev);
+
+   /* hk_ResetCommandPool(pool, 0) trims peak-frame local BO caches down to
+    * HK_CMD_POOL_RESET_WARM_BO_MAX, retaining the hottest LIFO-head BOs and
+    * releasing the cold tail instead of pinning peak memory indefinitely. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   hk_device_init_cmd_bos(&dev);
+   dev.num_cmd_pools = 1;
+   struct hk_cmd_pool warm_pool;
+   init_mock_pool(&warm_pool, &dev);
+   vk_object_base_init(&dev.vk, &warm_pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&warm_pool.vk.command_buffers);
+   list_inithead(&warm_pool.vk.free_command_buffers[0]);
+   list_inithead(&warm_pool.vk.free_command_buffers[1]);
+
+   const unsigned spike = HK_CMD_POOL_RESET_WARM_BO_MAX + 8;
+   struct agx_bo *spike_backings = calloc(spike, sizeof(*spike_backings));
+   assert(spike_backings);
+   list_inithead(&bos);
+   for (unsigned i = 0; i < spike; ++i) {
+      spike_backings[i].refcnt = 2;
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &spike_backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&warm_pool, HK_CMD_BO_MAIN, &bos);
+   assert(warm_pool.num_free_bos[HK_CMD_BO_MAIN] == spike);
+
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&warm_pool), 0) ==
+          VK_SUCCESS);
+   assert(warm_pool.num_free_bos[HK_CMD_BO_MAIN] ==
+          HK_CMD_POOL_RESET_WARM_BO_MAX);
+   /* Coldest 8 BOs (indices 0..7) were destroyed; hottest 4 (8..11) stay warm. */
+   for (unsigned i = 0; i < spike; ++i)
+      assert(spike_backings[i].refcnt == (i < 8 ? 1 : 2));
+
+   hk_TrimCommandPool(hk_device_to_handle(&dev),
+                      hk_cmd_pool_to_handle(&warm_pool), 0);
+   assert(warm_pool.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   for (unsigned i = 0; i < spike; ++i)
+      assert(spike_backings[i].refcnt == 1);
+   free(spike_backings);
+   vk_object_base_finish(&warm_pool.vk.base);
+   hk_device_finish_cmd_bos(&dev);
+   finish_mock_device(&dev);
 }
 
 static void

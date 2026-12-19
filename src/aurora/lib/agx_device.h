@@ -226,6 +226,9 @@ struct agx_device {
    /* Device handle */
    int fd;
 
+   /* Host physical RAM in bytes (0 when unknown, e.g., unit-test mocks). */
+   uint64_t total_ram_B;
+
    /* VM handle */
    uint32_t vm_id;
 

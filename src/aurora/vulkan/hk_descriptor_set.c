@@ -2284,6 +2284,12 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
    vk_object_free(&dev->vk, pAllocator, pool);
 }
 
+static inline uint64_t
+hk_sat_add_u64(uint64_t a, uint64_t b)
+{
+   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateDescriptorPool(VkDevice _device,
                         const VkDescriptorPoolCreateInfo *pCreateInfo,
@@ -2328,61 +2334,111 @@ hk_CreateDescriptorPool(VkDevice _device,
    const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
       vk_find_struct_const(pCreateInfo->pNext,
                            MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
+   const VkDescriptorPoolInlineUniformBlockCreateInfo *iub_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO);
 
+   /* Size the backing BO using each descriptor type's actual stride plus an
+    * exact upper bound on worst-case inter-binding alignment padding rather
+    * than padding every single descriptor slot to the pool-wide max_align.
+    *
+    * Within any set, aligning a binding to 2^(bit+1) can pay step = 2^bit
+    * bytes only after a preceding binding whose stride is not a multiple of
+    * 2^(bit+1), and at most once per binding requiring alignment >= 2^(bit+1).
+    * Summing MIN2(misalign_bindings[bit], align_bindings[bit]) * 2^bit across
+    * every power-of-two step up to max_align guarantees zero underallocation
+    * for any valid binding layout or allocation order from the pool. */
+   uint64_t bo_size = 0;
    uint32_t max_align = 0;
+   uint64_t misalign_bindings[7] = {0};
+   uint64_t align_bindings[7] = {0};
+   uint64_t iub_bytes = 0;
+   static_assert((2u << (ARRAY_SIZE(align_bindings) - 1)) >=
+                    HK_MIN_UBO_ALIGNMENT,
+                 "alignment bit table must cover HK_MIN_UBO_ALIGNMENT");
+
    const uint32_t pool_size_count =
       pCreateInfo->pPoolSizes ? pCreateInfo->poolSizeCount : 0;
    for (unsigned i = 0; i < pool_size_count; ++i) {
+      const VkDescriptorType type = pCreateInfo->pPoolSizes[i].type;
       const VkMutableDescriptorTypeListEXT *type_list = NULL;
-      if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+      if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
           mutable_info && mutable_info->pMutableDescriptorTypeLists &&
           i < mutable_info->mutableDescriptorTypeListCount)
          type_list = &mutable_info->pMutableDescriptorTypeLists[i];
 
       uint32_t stride = 0, alignment = 0;
-      if (!hk_descriptor_stride_align_for_type(
-             pdev, pCreateInfo->pPoolSizes[i].type, type_list, &stride,
-             &alignment)) {
+      if (!hk_descriptor_stride_align_for_type(pdev, type, type_list, &stride,
+                                               &alignment)) {
          *pDescriptorPool = VK_NULL_HANDLE;
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
       }
       max_align = MAX2(max_align, alignment);
-   }
 
-   uint64_t bo_size = 0;
-   for (unsigned i = 0; i < pool_size_count; ++i) {
-      const VkMutableDescriptorTypeListEXT *type_list = NULL;
-      if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
-          mutable_info && mutable_info->pMutableDescriptorTypeLists &&
-          i < mutable_info->mutableDescriptorTypeListCount)
-         type_list = &mutable_info->pMutableDescriptorTypeLists[i];
+      const uint64_t count = pCreateInfo->pPoolSizes[i].descriptorCount;
+      if (stride == 0 || count == 0)
+         continue;
 
-      uint32_t stride = 0, alignment = 0;
-      if (!hk_descriptor_stride_align_for_type(
-             pdev, pCreateInfo->pPoolSizes[i].type, type_list, &stride,
-             &alignment)) {
-         *pDescriptorPool = VK_NULL_HANDLE;
-         hk_destroy_descriptor_pool(dev, pAllocator, pool);
-         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
-      }
-      const uint64_t entry_size =
-         (uint64_t)MAX2(stride, max_align) *
-         pCreateInfo->pPoolSizes[i].descriptorCount;
+      const uint64_t entry_size = (uint64_t)stride * count;
       if (entry_size > UINT64_MAX - bo_size) {
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
       bo_size += entry_size;
+
+      if (type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         iub_bytes = hk_sat_add_u64(iub_bytes, count);
+         continue;
+      }
+
+      for (unsigned bit = 0; bit < ARRAY_SIZE(align_bindings); ++bit) {
+         const uint32_t target_align = 2u << bit;
+         if (alignment >= target_align)
+            align_bindings[bit] = hk_sat_add_u64(align_bindings[bit], count);
+         /* A mutable binding in a layout may declare a smaller subset of types
+          * than the pool's type_list, so treat mutable bindings as potentially
+          * misaligning any target alignment. */
+         if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ||
+             (stride & (target_align - 1u)) != 0)
+            misalign_bindings[bit] =
+               hk_sat_add_u64(misalign_bindings[bit], count);
+      }
+   }
+
+   if (iub_bytes > 0) {
+      const uint64_t iub_max_bindings =
+         iub_info ? (uint64_t)iub_info->maxInlineUniformBlockBindings
+                  : (iub_bytes / 4u) + ((iub_bytes % 4u) != 0);
+      for (unsigned bit = 0; bit < ARRAY_SIZE(align_bindings); ++bit) {
+         const uint32_t target_align = 2u << bit;
+         if (HK_MIN_UBO_ALIGNMENT >= target_align)
+            align_bindings[bit] =
+               hk_sat_add_u64(align_bindings[bit], iub_max_bindings);
+         misalign_bindings[bit] =
+            hk_sat_add_u64(misalign_bindings[bit], iub_max_bindings);
+      }
+   }
+
+   for (unsigned bit = 0; bit < ARRAY_SIZE(align_bindings); ++bit) {
+      const uint64_t step = UINT64_C(1) << bit;
+      if (2 * step > max_align)
+         break;
+      const uint64_t transitions =
+         MIN2(misalign_bindings[bit], align_bindings[bit]);
+      uint64_t pad = 0;
+      if (__builtin_mul_overflow(transitions, step, &pad) ||
+          pad > UINT64_MAX - bo_size) {
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+      bo_size += pad;
    }
 
    /* Individual descriptor sets are aligned to the min UBO alignment to
     * ensure that we don't end up with unaligned data access in any shaders.
-    * This means that each descriptor buffer allocated may burn up to 16B of
-    * extra space to get the right alignment.  (Technically, it's at most 28B
-    * because we're always going to start at least 4B aligned but we're being
-    * conservative here.)  Allocate enough extra space that we can chop it
-    * into maxSets pieces and align each one of them to 32B.
+    * Allocate enough extra space that we can chop it into maxSets pieces and
+    * align each one of them to HK_MIN_UBO_ALIGNMENT.
     */
    const uint64_t set_align_pad =
       (uint64_t)HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;

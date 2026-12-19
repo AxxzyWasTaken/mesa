@@ -562,24 +562,24 @@ test_budget_admission(struct hk_device *dev)
 
    /* Reusable BOs count in full: a matching request takes one without
     * allocating, any other request frees them before admission. */
-   cache_bo(dev, 128 * MIB);
+   cache_bo(dev, 64 * MIB);
    fake_available = reserve;
-   check_budget(dev, "8 GiB RAM, at the reserve, 128 MiB cached", 128 * MIB);
-   cache_bo(dev, 128 * MIB);
+   check_budget(dev, "8 GiB RAM, at the reserve, 64 MiB cached", 64 * MIB);
+   cache_bo(dev, 64 * MIB);
    fake_available = reserve + 64 * MIB;
-   check_budget(dev, "8 GiB RAM, 64 MiB above the reserve, 128 MiB cached",
-                128 * MIB + vk_physical_device_heap_budget(64 * MIB, pct,
-                                                           heap->size, 0));
+   check_budget(dev, "8 GiB RAM, 64 MiB above the reserve, 64 MiB cached",
+                64 * MIB + vk_physical_device_heap_budget(64 * MIB, pct,
+                                                          heap->size, 0));
 
    /* Below the reserve, freeing the cache first makes up the shortfall.
     * Exactly the rest is admitted. */
-   cache_bo(dev, 128 * MIB);
-   fake_available = reserve - 96 * MIB;
-   check_budget(dev, "8 GiB RAM, 96 MiB below the reserve, 128 MiB cached",
-                32 * MIB);
-   cache_bo(dev, 128 * MIB);
-   fake_available = reserve - 96 * MIB;
-   assert(alloc(dev, 33 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   cache_bo(dev, 64 * MIB);
+   fake_available = reserve - 48 * MIB;
+   check_budget(dev, "8 GiB RAM, 48 MiB below the reserve, 64 MiB cached",
+                16 * MIB);
+   cache_bo(dev, 64 * MIB);
+   fake_available = reserve - 48 * MIB;
+   assert(alloc(dev, 17 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    agx_bo_cache_evict_all(&dev->dev);
 
    /* Usage above the reserve stays in the budget, counted once. */
@@ -947,7 +947,7 @@ main(void)
     * refused. */
    fake_available = 64 * 1024 * MIB;
    unsigned binds_before = bind_calls;
-   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    assert(bind_calls == binds_before);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    fake_available = 1024 * MIB;
@@ -955,7 +955,7 @@ main(void)
    /* A cache hit does not read /proc/meminfo; a miss reads it once. */
    meminfo_reads = 0;
    binds_before = bind_calls;
-   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    assert(bo_calls == before && bind_calls == binds_before);
    assert(!meminfo_reads);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
@@ -970,9 +970,9 @@ main(void)
    /* When freeing the idle cached BOs gives back enough memory, the retry
     * after eviction admits the allocation instead of failing it. */
    fake_available = 64 * 1024 * MIB;
-   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
-   assert(dev->dev.bo_cache.size == 128 * MIB);
+   assert(dev->dev.bo_cache.size == 64 * MIB);
    fake_available = 512 * MIB + 1024 * MIB - 1;
    free_returns_available = true;
    meminfo_reads = 0;
@@ -995,8 +995,11 @@ main(void)
     * pinned. */
    passing = 1024;
    limited = true;
-   assert(alloc(dev, 256 * MIB, &memory) == VK_SUCCESS);
-   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   VkDeviceMemory cached_chunks[4];
+   for (unsigned i = 0; i < 4; ++i)
+      assert(alloc(dev, 64 * MIB, &cached_chunks[i]) == VK_SUCCESS);
+   for (unsigned i = 0; i < 4; ++i)
+      hk_FreeMemory(hk_device_to_handle(dev), cached_chunks[i], &allocator);
    assert(dev->dev.bo_cache.size == 256 * MIB);
    before = bo_calls;
    kernel_oom_attempts = 0;
@@ -1010,8 +1013,10 @@ main(void)
    assert(!pinned);
    /* Capture/replay memory is left to the kernel as well, and a refusal
     * evicts the BO cache and tries once more. */
-   assert(alloc(dev, 256 * MIB, &memory) == VK_SUCCESS);
-   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   for (unsigned i = 0; i < 4; ++i)
+      assert(alloc(dev, 64 * MIB, &cached_chunks[i]) == VK_SUCCESS);
+   for (unsigned i = 0; i < 4; ++i)
+      hk_FreeMemory(hk_device_to_handle(dev), cached_chunks[i], &allocator);
    assert(dev->dev.bo_cache.size == 256 * MIB);
    before = bo_calls;
    kernel_oom_attempts = 0;
@@ -1029,9 +1034,9 @@ main(void)
    /* Capture/replay memory never comes from the cache and never goes back
     * to it, but a refusal still evicts the cache and asks once more. */
    fake_available = 64 * 1024 * MIB;
-   assert(alloc(dev, 128 * MIB, &memory) == VK_SUCCESS);
+   assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
-   assert(dev->dev.bo_cache.size == 128 * MIB);
+   assert(dev->dev.bo_cache.size == 64 * MIB);
    fake_available = 512 * MIB + 1024 * MIB - 1;
    free_returns_available = true;
    meminfo_reads = 0;

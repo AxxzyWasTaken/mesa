@@ -24,6 +24,14 @@
 #define HK_CMD_DEVICE_ROOT_BO_MAX 64u
 #define HK_CMD_DEVICE_USC_BO_MAX 32u
 
+/* Warm watermarks retained per command pool across hk_ResetCommandPool(..., 0)
+ * so steady-state recording hits lock-free local memory without pinning peak-
+ * frame spikes indefinitely (at most 4 * 128 KiB = 512 KiB per BO type,
+ * <= 1.5 MiB total per pool). */
+#define HK_CMD_POOL_RESET_WARM_BO_MAX          4u
+#define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX 16u
+#define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX 4u
+
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
  * uploader costs it five VM binds, five mmaps and 640 KiB of first touches.
@@ -62,14 +70,30 @@ hk_cmd_span_bucket_for_size(uint32_t size)
  * bounded while letting native pools retain both MAIN and ROOT BOs up to
  * HK_G17P_CMD_POOL_MAIN_BO_MAX without bouncing through agx_bo_cache.
  */
+/* Scale idle command-BO cache caps conservatively on <= 16 GiB systems so
+ * pinned command memory stays proportional to unified system RAM. */
+static inline unsigned
+hk_cmd_ram_scale_cap(const struct agx_device *dev, unsigned cap)
+{
+   if (dev->total_ram_B > 0) {
+      if (dev->total_ram_B <= 8ull * 1024 * 1024 * 1024)
+         return MAX2(cap / 4u, 1u);
+      if (dev->total_ram_B <= 16ull * 1024 * 1024 * 1024)
+         return MAX2(cap / 2u, 1u);
+   }
+   return cap;
+}
+
 static inline unsigned
 hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
                          enum hk_cmd_bo_type type)
 {
-   return !dev->is_virtio &&
-             (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT)
-             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
-             : HK_CMD_POOL_BO_MAX;
+   const unsigned base =
+      !dev->is_virtio &&
+         (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT)
+         ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+         : HK_CMD_POOL_BO_MAX;
+   return hk_cmd_ram_scale_cap(dev, base);
 }
 
 static inline unsigned
@@ -134,16 +158,21 @@ hk_cmd_device_bo_cache_max(const struct agx_device *dev,
    if (dev->is_virtio)
       return 0;
 
+   unsigned base = 0;
    switch (type) {
    case HK_CMD_BO_MAIN:
-      return HK_CMD_DEVICE_MAIN_BO_MAX;
+      base = HK_CMD_DEVICE_MAIN_BO_MAX;
+      break;
    case HK_CMD_BO_ROOT:
-      return HK_CMD_DEVICE_ROOT_BO_MAX;
+      base = HK_CMD_DEVICE_ROOT_BO_MAX;
+      break;
    case HK_CMD_BO_USC:
-      return HK_CMD_DEVICE_USC_BO_MAX;
+      base = HK_CMD_DEVICE_USC_BO_MAX;
+      break;
    default:
       return 0;
    }
+   return hk_cmd_ram_scale_cap(dev, base);
 }
 
 /* Recyclable command buffer BO, used for both push buffers and upload */
