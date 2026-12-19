@@ -2977,8 +2977,7 @@ hk_cs_is_pure_ts_qreset_common(const struct hk_cs *cs, unsigned expected_count)
        cs->pending_indirect.size != 0 || cs->as_build ||
        cs->gen1_native_rq || cs->m5_native_rq || cs->uses_global_atomics ||
        cs->cdm_barrier_split || cs->calls_stream || cs->stream_linked ||
-       cs->sync.heap_reset_only || cs->g18_dispatch_sealed ||
-       cs->compute_resources.size != 0)
+       cs->sync.heap_reset_only || cs->g18_dispatch_sealed)
       return false;
 
    return true;

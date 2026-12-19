@@ -3606,6 +3606,16 @@ check_host_qreset_stream_and_index(void)
       T("pure ts_qreset cs recognized", hk_cs_is_pure_ts_qreset(&cs_reset));
       T("render cs not pure ts_qreset", !hk_cs_is_pure_ts_qreset(&cs_render));
 
+      /* M5/Gen1 precompiled query-reset dispatches populate cs->compute_resources;
+       * a pure timestamp-reset CDM stream must still qualify for host_qreset
+       * elision (the GPU stream and its resource list are never submitted). */
+      cs_reset.compute_resources = UTIL_DYNARRAY_INIT;
+      struct drm_asahi_compute_program dummy_prog = {.threads = 32};
+      util_dynarray_append(&cs_reset.compute_resources, dummy_prog);
+      T("pure ts_qreset cs with compute_resources recognized",
+        hk_cs_is_pure_ts_qreset(&cs_reset));
+      util_dynarray_fini(&cs_reset.compute_resources);
+
       bool strip_mask[2] = {false, false};
       unsigned reset_cnt = 0, fb_cnt = 0;
       struct hk_cmd_buffer *cmds[1] = {cb};
