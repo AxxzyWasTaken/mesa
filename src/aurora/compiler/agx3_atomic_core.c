@@ -137,7 +137,6 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
    const unsigned value_halves = desc.op == AGX3_ATOMIC_CMPXCHG ? 4u : 2u;
 
    if (!agx_isa_is_agx3(enc) || !op_ok(desc.op) ||
-       (desc.op == AGX3_ATOMIC_FADD && enc != AGX_ISA_ENCODING_AGX3B) ||
        (desc.value & 1u) != 0 ||
        (unsigned)desc.value + value_halves > file_halves ||
        desc.index_shift > 4 || desc.byte_offset < -32768 ||
