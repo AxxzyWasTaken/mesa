@@ -9020,17 +9020,36 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * modifier beside it -- mediump c - x and x - c, e.g. dEQP's trig range
        * reduction. Make the immediate an exact half register; a modifier is
        * made explicit below, and the add becomes a register HADD. */
-      const bool signed_zero =
-         add_imm >= 0 && (I->src[add_imm].value & 0x7f) == 0;
-      if (half_add_candidate && add_imm >= 0 && !one_minus && !signed_zero &&
+      const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+      const bool native_negzero_half =
+         add_imm >= 0 && I->src[add_imm].value == UINT8_C(0x80) &&
+         !I->src[add_imm].abs && !I->src[add_imm].neg &&
+         I->src[add_imm ^ 1].type != AGX_INDEX_IMMEDIATE &&
+         I->src[add_imm ^ 1].size == AGX_SIZE_16 &&
+         (enc == AGX_ISA_ENCODING_AGX3C ||
+          (enc == AGX_ISA_ENCODING_AGX3B && !I->saturate &&
+           !I->src[add_imm ^ 1].abs && I->src[add_imm ^ 1].neg));
+      if (half_add_candidate && add_imm >= 0 && !one_minus &&
+          !native_negzero_half &&
           I->src[add_imm ^ 1].type != AGX_INDEX_IMMEDIATE &&
           I->src[add_imm ^ 1].size == AGX_SIZE_16) {
-         float value = agx_minifloat_decode(I->src[add_imm].value);
-         if (I->src[add_imm].abs)
-            value = fabsf(value);
-         if (I->src[add_imm].neg)
-            value = -value;
-         I->src[add_imm] = agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+         uint16_t half_bits;
+         if ((I->src[add_imm].value & 0x7f) == 0) {
+            bool neg = (I->src[add_imm].value & 0x80) != 0;
+            if (I->src[add_imm].abs)
+               neg = false;
+            if (I->src[add_imm].neg)
+               neg = !neg;
+            half_bits = neg ? UINT16_C(0x8000) : UINT16_C(0x0000);
+         } else {
+            float value = agx_minifloat_decode(I->src[add_imm].value);
+            if (I->src[add_imm].abs)
+               value = fabsf(value);
+            if (I->src[add_imm].neg)
+               value = -value;
+            half_bits = _mesa_float_to_half(value);
+         }
+         I->src[add_imm] = agx_mov_imm(&b, 16, half_bits);
       }
       const bool half_add =
          half_add_candidate &&
