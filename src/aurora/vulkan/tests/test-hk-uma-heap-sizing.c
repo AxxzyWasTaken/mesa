@@ -5,6 +5,7 @@
 
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
+#include "hk_memory_budget.h"
 #include "hk_physical_device.h"
 #include "util/os_time.h"
 
@@ -23,6 +24,15 @@ __typeof__(drmIoctl) __wrap_drmIoctl;
 __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
+__typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
+
+bool
+__wrap_hk_get_cgroup_memory_available(const char *proc_cgroup,
+                                      const char *proc_mountinfo,
+                                      uint64_t *available)
+{
+   return false;
+}
 
 static uint64_t fake_total_ram_B = MIB(63742);
 static uint64_t fake_avail_ram_B = MIB(48000);

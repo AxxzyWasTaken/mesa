@@ -2721,7 +2721,8 @@ if with_tests
       '-Wl,--wrap=os_time_get_nano',
       '-Wl,--wrap=drmIoctl',
       '-Wl,--wrap=os_get_available_system_memory',
-      '-Wl,--wrap=os_get_total_physical_memory']),
+      '-Wl,--wrap=os_get_total_physical_memory',
+      '-Wl,--wrap=hk_get_cgroup_memory_available']),
     timeout : 30, suite : ['asahi'])
 
   test('hk_agx3c_rt_overlap', executable('hk_agx3c_rt_overlap_test',
