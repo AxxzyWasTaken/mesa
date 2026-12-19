@@ -8018,7 +8018,14 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                          * Do not sink into an unrelated loop at shallower
                          * depth. */
                         bool allow_outer_loop_sink = false;
-                        if (m5_compute_remat && nr_ssa_srcs <= 1 &&
+                        const bool agx3b_outer_sink =
+                           ctx->key &&
+                           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                           ctx->stage == MESA_SHADER_COMPUTE &&
+                           !ctx->is_preamble &&
+                           (trial_extended_remat || !spill_mode);
+                        if ((m5_compute_remat || agx3b_outer_sink) &&
+                            nr_ssa_srcs <= 1 &&
                             loop_depth[bi] > 0 &&
                             inner_loop_hi[bi] < nr_blocks) {
                            unsigned hi_idx;

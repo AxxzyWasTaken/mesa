@@ -5763,3 +5763,89 @@ TEST(M5CopySchedule, LiveWidthUnrelatedStreamsOverlapAndOptInDefault)
       ralloc_free(s.mem);
    }
 }
+
+/* AGX3B non-spilling compute shaders sink single-root pure ALU definitions
+ * into an outer loop enclosing a high-pressure inner loop, while already-
+ * spilling AGX3B compute shaders stay strictly gated on trial_extended_remat
+ * (compute_split_remat / occupancy_remat_cap). */
+TEST(M5CopySchedule, Agx3bOuterLoopAluSinkNonSpillingAndTrialGated)
+{
+   auto run_case = [](unsigned nr_inner_loads, bool split_trial) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      static struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+      b->shader->compute_split_remat = split_trial;
+      struct agx_shader_info info = {};
+      b->shader->out = &info;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *outer_hdr = agx_test_block(b->shader);
+      agx_block *inner_hdr = agx_test_block(b->shader);
+      agx_block *outer_latch = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      outer_hdr->loop_header = true;
+      inner_hdr->loop_header = true;
+
+      agx_block_add_successor(entry, outer_hdr);
+      agx_block_add_successor(outer_hdr, inner_hdr);
+      agx_block_add_successor(inner_hdr, inner_hdr);
+      agx_block_add_successor(inner_hdr, outer_latch);
+      agx_block_add_successor(outer_latch, outer_hdr);
+      agx_block_add_successor(outer_latch, exit_blk);
+
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(entry));
+      agx_index base = agx_preload(&eb, agx_register(0, AGX_SIZE_64));
+      agx_index x = agx_preload(&eb, agx_register(4, AGX_SIZE_32));
+      agx_index derived0 = agx_fadd(&eb, x, agx_uniform(4, AGX_SIZE_32));
+      agx_index derived1 = agx_fadd(&eb, x, agx_uniform(6, AGX_SIZE_32));
+
+      agx_builder ib = agx_init_builder(b->shader, agx_after_block(inner_hdr));
+      std::vector<agx_index> vals;
+      vals.reserve(nr_inner_loads);
+      for (unsigned i = 0; i < nr_inner_loads; ++i) {
+         vals.push_back(agx_device_load(&ib, base, agx_immediate(i * 4),
+                                        AGX_FORMAT_I32, 1, 0, false));
+      }
+      agx_index acc = vals[0];
+      for (unsigned i = 1; i < nr_inner_loads; ++i)
+         acc = agx_iadd(&ib, acc, vals[i], 0);
+      agx_device_store(&ib, acc, base, agx_immediate(512), AGX_FORMAT_I32, 1,
+                       0, false);
+
+      agx_builder lb =
+         agx_init_builder(b->shader, agx_after_block(outer_latch));
+      agx_index out = agx_fadd(&lb, agx_fadd(&lb, derived0, derived1), x);
+      agx_device_store(&lb, out, base, agx_immediate(516), AGX_FORMAT_I32, 1,
+                       0, false);
+
+      agx_builder xb = agx_init_builder(b->shader, agx_after_block(exit_blk));
+      agx_stop(&xb);
+
+      agx_compute_liveness(b->shader);
+      const bool changed = agx_remat_high_pressure_chains(b->shader);
+      bool sunk_to_outer = false;
+      agx_foreach_instr_in_block(outer_latch, I) {
+         if (I->op == AGX_OPCODE_FADD &&
+             I->src[1].type == AGX_INDEX_UNIFORM &&
+             (I->src[1].value == 4 || I->src[1].value == 6))
+            sunk_to_outer = true;
+      }
+      ralloc_free(mem);
+      return changed && sunk_to_outer;
+   };
+
+   /* Non-spilling AGX3B compute sitting at 106 halves (just above the 104-half
+    * 1024-thread occupancy tier): sinking derived0/derived1 drops peak <= 104h
+    * in the main pass. */
+   EXPECT_TRUE(run_case(23, false));
+
+   /* Spilling AGX3B compute (peak > 191h): gated off outside trial,
+    * enabled inside the cost-model-gated split trial. */
+   EXPECT_FALSE(run_case(50, false));
+   EXPECT_TRUE(run_case(50, true));
+}
