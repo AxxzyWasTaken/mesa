@@ -6734,7 +6734,10 @@ agx_hoist_loads(agx_context *ctx)
    BITSET_WORD *consumed_in_block =
       (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
 
-   const bool use_ra_cap = ctx->m5_hoist_ra_cap != 0 && agx3;
+   /* Never let load hoisting undo an explicit occupancy_remat_cap target. */
+   const unsigned eff_hoist_ra_cap =
+      ctx->m5_hoist_ra_cap ? ctx->m5_hoist_ra_cap : ctx->occupancy_remat_cap;
+   const bool use_ra_cap = eff_hoist_ra_cap != 0 && agx3;
    const bool nonloop_only = ctx->m5_dense_sample_cap != 0 && use_ra_cap;
    void *memctx = NULL;
    uint8_t *ra_size16 = NULL;
@@ -6769,8 +6772,8 @@ agx_hoist_loads(agx_context *ctx)
                ra_size16[I->dest[d].value] = util_next_power_of_two(sz);
             }
          }
-         if (ctx->m5_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER ||
-             ctx->m5_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE) {
+         if (eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER ||
+             eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE) {
             agx_foreach_block(ctx, block) {
                prog_ra_peak = MAX2(
                   prog_ra_peak,
@@ -6782,10 +6785,10 @@ agx_hoist_loads(agx_context *ctx)
                   MIN2(prog_ra_peak, 256)).max_registers;
             const signed raw_cap = MIN2(step_top, budget);
             const signed margin =
-               ctx->m5_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE ? 4 : 0;
+               eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE ? 4 : 0;
             ra_cap = raw_cap > margin ? raw_cap - margin : raw_cap;
          } else {
-            ra_cap = (signed)ctx->m5_hoist_ra_cap;
+            ra_cap = (signed)eff_hoist_ra_cap;
          }
       }
    }
