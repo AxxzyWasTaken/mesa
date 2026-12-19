@@ -356,8 +356,6 @@ hk_fs2cs_fs_eligible(const nir_shader *fs, const struct hk_shader *shader)
                    tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
                    tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
                   return false;
-               if (nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) >= 0)
-                  return false;
                int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
                if (coord_idx < 0)
                   coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -586,7 +584,20 @@ lower_fs_derivs_and_tex(nir_builder *b, nir_instr *instr, UNUSED void *data)
       nir_def *ddx = emit_quad_deriv(b, grad_coord, false);
       nir_def *ddy = emit_quad_deriv(b, grad_coord, true);
 
-      if (tex->op == nir_texop_txb) {
+      int lbm_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx);
+      if (lbm_idx >= 0) {
+         nir_def *packed = tex->src[lbm_idx].src.ssa;
+         nir_def *bias = nir_unpack_32_2x16_split_x(b, packed);
+         nir_def *min_lod = nir_unpack_32_2x16_split_y(b, packed);
+         if (bias->bit_size != ddx->bit_size)
+            bias = ddx->bit_size == 32 ? nir_f2f32(b, bias)
+                                       : nir_f2f16(b, bias);
+         nir_def *scale = nir_fexp2(b, bias);
+         ddx = nir_fmul(b, ddx, scale);
+         ddy = nir_fmul(b, ddy, scale);
+         nir_tex_instr_remove_src(tex, lbm_idx);
+         nir_tex_instr_add_src(tex, nir_tex_src_min_lod, min_lod);
+      } else if (tex->op == nir_texop_txb) {
          int bias_idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
          if (bias_idx >= 0) {
             nir_def *bias = tex->src[bias_idx].src.ssa;
@@ -976,7 +987,14 @@ fs2cs_try_lower_tex_to_uniform_txl(nir_builder *b, nir_tex_instr *tex,
       nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, rho2, nir_imm_float(b, 1e-30f))),
                    0.5f);
 
-   if (tex->op == nir_texop_txb) {
+   int lbm_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx);
+   if (lbm_idx >= 0) {
+      nir_def *packed = tex->src[lbm_idx].src.ssa;
+      nir_def *bias = nir_f2f32(b, nir_unpack_32_2x16_split_x(b, packed));
+      nir_def *min_lod = nir_f2f32(b, nir_unpack_32_2x16_split_y(b, packed));
+      lod = nir_fmax(b, nir_fadd(b, lod, bias), min_lod);
+      nir_tex_instr_remove_src(tex, lbm_idx);
+   } else if (tex->op == nir_texop_txb) {
       int bias_idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
       if (bias_idx >= 0) {
          nir_def *bias = tex->src[bias_idx].src.ssa;
@@ -985,6 +1003,14 @@ fs2cs_try_lower_tex_to_uniform_txl(nir_builder *b, nir_tex_instr *tex,
          lod = nir_fadd(b, lod, bias);
          nir_tex_instr_remove_src(tex, bias_idx);
       }
+   }
+   int min_idx = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
+   if (min_idx >= 0) {
+      nir_def *min_lod = tex->src[min_idx].src.ssa;
+      if (min_lod->bit_size != 32)
+         min_lod = nir_f2f32(b, min_lod);
+      lod = nir_fmax(b, lod, min_lod);
+      nir_tex_instr_remove_src(tex, min_idx);
    }
 
    nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_f2f16(b, lod));

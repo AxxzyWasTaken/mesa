@@ -268,7 +268,14 @@ bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           struct hk_shader *s,
                           const struct hk_root_descriptor_table *root_copy,
                           uint64_t root_gpu, uint32_t tiles_x,
-                          uint32_t tiles_y, uint32_t wg_sz);
+                          uint32_t tiles_y, uint32_t wg_sz, void **record_out);
+
+/* Lookup or compile a fused FS2CS compute shader for (vs, fs, key). */
+struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,
+                                          const struct hk_shader *vs,
+                                          const struct hk_shader *fs,
+                                          const struct hk_fs2cs_key *key,
+                                          bool *uses_txd_out);
 
 /* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader. */
 struct hk_shader *hk_fs2cs_compile_shader(struct hk_device *dev,

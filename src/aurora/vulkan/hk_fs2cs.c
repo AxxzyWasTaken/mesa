@@ -245,7 +245,7 @@ hk_fs2cs_cache_evict_shader(struct hk_device *dev, uint64_t shader_id)
    simple_mtx_unlock(&dev->fs2cs.lock);
 }
 
-static struct hk_shader *
+struct hk_shader *
 hk_fs2cs_get_or_compile(struct hk_device *dev, const struct hk_shader *vs,
                         const struct hk_shader *fs,
                         const struct hk_fs2cs_key *key, bool *uses_txd_out)
@@ -473,14 +473,16 @@ hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
        gfx->shaders[MESA_SHADER_TASK] || gfx->shaders[MESA_SHADER_MESH])
       return false;
 
-   /* Refuse late-descriptor lazy-twin VS/FS shaders with an unpromoted source:
-    * FS2CS emits a fused compute dispatch without recording an hk_lazy_twin_site,
-    * so submit-time patching could not upgrade it if emulation activates after
-    * vkEndCommandBuffer(). */
-   if (unlikely(fs2cs_shader_has_late_lazy_source(
-                   gfx->shaders[MESA_SHADER_VERTEX]) ||
-                fs2cs_shader_has_late_lazy_source(
-                   gfx->shaders[MESA_SHADER_FRAGMENT])))
+   /* Late-descriptor lazy-twin VS/FS shaders with unpromoted emulation sources
+    * are admitted and recorded as HK_LAZY_TWIN_SITE_FS2CS sites in
+    * hk_fs2cs_execute_pending() so submit-time patching upgrades the fused
+    * CDM dispatch if emulation activates after vkEndCommandBuffer(). */
+   if (unlikely((fs2cs_shader_has_late_lazy_source(
+                    gfx->shaders[MESA_SHADER_VERTEX]) &&
+                 !gfx->shaders[MESA_SHADER_VERTEX]->lazy_twin_ref) ||
+                (fs2cs_shader_has_late_lazy_source(
+                    gfx->shaders[MESA_SHADER_FRAGMENT]) &&
+                 !gfx->shaders[MESA_SHADER_FRAGMENT]->lazy_twin_ref)))
       return false;
 
    /* Refuse when a bound VS or FS still needs lazy twin promotion
@@ -1204,8 +1206,28 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
 
    /* Upload an immutable graphics root snapshot augmented with pbe_set and
-    * geometry_params without mutating cmd->state.gfx.descriptors.root. */
-   const size_t root_size = hk_shader_root_size(fs2cs_cs);
+    * geometry_params without mutating cmd->state.gfx.descriptors.root. When
+    * either bound shader carries an unpromoted late-descriptor lazy-twin
+    * source, snapshot the full root table so submit-time patching can rebuild
+    * constants and uniform DMA ranges for the promoted twin. */
+   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *fs_api = gfx->shaders[MESA_SHADER_FRAGMENT];
+   const bool needs_lazy_site =
+      fs2cs_shader_has_late_lazy_source(vs_api) ||
+      fs2cs_shader_has_late_lazy_source(fs_api);
+   struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
+   if (unlikely(needs_lazy_site)) {
+      vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
+      fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
+      if (!vs_ref || !fs_ref) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
+         return false;
+      }
+   }
+
+   const size_t root_size =
+      unlikely(needs_lazy_site) ? sizeof(struct hk_root_descriptor_table)
+                                : hk_shader_root_size(fs2cs_cs);
    struct agx_ptr root_alloc = hk_pool_alloc(cmd, root_size, 64);
    if (!root_alloc.gpu) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);
@@ -1241,6 +1263,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const bool can_coalesce =
       hk_fs2cs_cs_coalesceable(open_cs) &&
       hk_sync_can_reuse_fs2cs_cs(cmd, vdm_cs, open_cs);
+   struct hk_cs *target_cs = NULL;
+   void *dispatch_record = NULL;
 
    if (can_coalesce) {
       const bool alias_scope = hk_cmd_alias_scope(cmd);
@@ -1250,11 +1274,13 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       if (!hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
-                                root_alloc.gpu, tiles_x, tiles_y, wg_sz)) {
+                                root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                &dispatch_record)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);
          return false;
       }
 
+      target_cs = open_cs;
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
       for (unsigned i = 0; i < rt_count; ++i) {
@@ -1273,7 +1299,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
       if (!cdm_cs ||
           !hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
-                                root_alloc.gpu, tiles_x, tiles_y, wg_sz)) {
+                                root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                &dispatch_record)) {
          cmd->sync.kind_override = 0;
          if (cdm_cs && cdm_cs->stats.cmds == 0) {
             hk_sync_forget_stream(cmd, cdm_cs);
@@ -1287,6 +1314,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          return false;
       }
 
+      target_cs = cdm_cs;
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)
          cdm_cs->sync.alias_image_render = true;
@@ -1296,6 +1324,46 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          hk_sync_pass_fill(cmd, iv->vk.image, iv->vk.base_mip_level, l0, l0 + 1);
       }
       hk_sync_replace_render(cmd, vdm_cs, before_fills);
+   }
+
+   if (unlikely(needs_lazy_site && dispatch_record)) {
+      const uint32_t vs_min_lod =
+         (vs_api->late_desc_lazy_twin && vs_api->min_lod_source)
+            ? (vs_api->min_lod_candidate_mask & ~vs_api->min_lod_emulated_mask)
+            : 0;
+      const uint32_t fs_min_lod =
+         (fs_api->late_desc_lazy_twin && fs_api->min_lod_source)
+            ? (fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask)
+            : 0;
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_FS2CS,
+         .cs = target_cs,
+         .record = dispatch_record,
+         .needs_border =
+            (vs_api->late_desc_lazy_twin && vs_api->border_source != NULL) ||
+            (fs_api->late_desc_lazy_twin && fs_api->border_source != NULL),
+         .needs_minmax =
+            (vs_api->late_desc_lazy_twin && vs_api->minmax_source != NULL) ||
+            (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
+         .needs_lod_bias =
+            (vs_api->late_desc_lazy_twin && vs_api->lod_bias_source != NULL) ||
+            (fs_api->late_desc_lazy_twin && fs_api->lod_bias_source != NULL),
+         .needs_long_texel =
+            (vs_api->late_desc_lazy_twin && vs_api->long_texel_source != NULL) ||
+            (fs_api->late_desc_lazy_twin && fs_api->long_texel_source != NULL),
+         .min_lod_unemulated_mask = vs_min_lod | fs_min_lod,
+         .root_gpu = root_alloc.gpu,
+         .root_cpu = root_alloc.cpu,
+         .root_size = (uint32_t)root_size,
+         .fs2cs = {
+            .vs_ref = vs_ref,
+            .fs_ref = fs_ref,
+            .key = key,
+            .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
+            .local_size = {(uint16_t)wg_sz, (uint16_t)wg_sz, 1u},
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
    }
 
    /* Retire the unused VDM stream; leave cmd->current_cs.cs open so the next

@@ -3474,8 +3474,10 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct hk_shader *s,
                      const struct hk_root_descriptor_table *root_copy,
                      uint64_t root_gpu, uint32_t tiles_x, uint32_t tiles_y,
-                     uint32_t wg_sz)
+                     uint32_t wg_sz, void **record_out)
 {
+   if (record_out)
+      *record_out = NULL;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (!agx_chip_g17_m5(dev->dev.chip) || !cs || !s || !linked ||
@@ -3609,6 +3611,8 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink))
       return false;
 
+   if (record_out)
+      *record_out = sink.data;
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = NULL;
@@ -9594,99 +9598,24 @@ hk_lazy_twin_compute_local_size(const struct hk_lazy_twin_site *site,
    }
 }
 
-bool
-hk_patch_compute_lazy_twin_site(struct hk_device *dev,
-                                struct hk_lazy_twin_patch_alloc *alloc,
-                                const struct hk_lazy_twin_site *site,
-                                struct hk_api_shader *twin,
-                                struct hk_lazy_twin_staged_patch *out)
+static bool
+hk_patch_agx3_cdm_shader_lazy_twin_site(
+   struct hk_device *dev, struct hk_lazy_twin_patch_alloc *alloc,
+   const struct hk_lazy_twin_site *site, struct hk_shader *s,
+   uint64_t root_ptr, const struct hk_root_descriptor_table *root_cpu,
+   uint64_t texture_pointers_in, const uint32_t global_size[3],
+   const uint32_t local_size[3], bool indirect, bool g15_hal200_launch,
+   struct hk_lazy_twin_staged_patch *out)
 {
-   struct hk_shader *s = hk_only_variant(twin);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (!s || !linked || !linked->b.bo || !linked->b.bo->va)
       return false;
 
-   const struct hk_root_descriptor_table *root_cpu = NULL;
-   const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
-      alloc, site, s, MESA_SHADER_COMPUTE, &root_cpu);
-   if (!root_ptr)
-      return false;
-
-   out->dst = site->record;
-   out->cs = site->cs;
-   out->offset = 0;
-   out->extra_size = 0;
-   out->hw_stage = MESA_SHADER_COMPUTE;
-
-   if (site->kind == HK_LAZY_TWIN_SITE_AGX2_CDM) {
-      size_t usc_size = hk_agx2_vs_usc_max_size(s);
-      struct agx_ptr t = hk_lazy_twin_patch_alloc_bytes(alloc, usc_size, 64);
-      if (!t.cpu)
-         return false;
-
-      struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
-      agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), root_ptr);
-      agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
-      const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
-      hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
-
-      struct agx_cdm_launch_word_0_packed launch;
-      agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
-         cfg.texture_state_register_count = s->b.info.texture_state_count;
-         cfg.sampler_state_register_count = agx_translate_sampler_state_count(
-            s->b.info.sampler_state_count, false);
-         cfg.uniform_register_count = s->b.info.push_count;
-         cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
-      }
-
-      if (site->comp.cdm_mode == AGX_CDM_MODE_DIRECT) {
-         struct agx_grid grid = {
-            .mode = AGX_CDM_MODE_DIRECT,
-            .count = {site->comp.global_size[0], site->comp.global_size[1],
-                      site->comp.global_size[2]},
-         };
-         uint32_t local_size[3];
-         hk_lazy_twin_compute_local_size(site, s, false, local_size);
-         struct agx_workgroup wg =
-            agx_workgroup(local_size[0], local_size[1], local_size[2]);
-         uint32_t words[10] = {0};
-         uint32_t *end =
-            agx_cdm_launch(words, dev->dev.chip, grid, wg, launch, usc);
-         const size_t nbytes = (size_t)((uint8_t *)end - (uint8_t *)words);
-         assert(nbytes <= sizeof(out->bytes));
-         memcpy(out->bytes, words, nbytes);
-         out->size = (uint8_t)nbytes;
-      } else {
-         struct agx_cdm_launch_word_0_packed mode;
-         agx_pack(&mode, CDM_LAUNCH_WORD_0, cfg) {
-            cfg.mode = (enum agx_cdm_mode)site->comp.cdm_mode;
-         }
-         agx_merge(launch, mode, CDM_LAUNCH_WORD_0);
-         uint32_t words[2];
-         uint32_t *p = words;
-         agx_push_packed(p, launch, CDM_LAUNCH_WORD_0);
-         agx_push(p, CDM_LAUNCH_WORD_1, cfg) {
-            cfg.pipeline = usc;
-         }
-         memcpy(out->bytes, words, sizeof(words));
-         out->size = sizeof(words);
-      }
-
-      out->uses_sampler_heap = s->b.info.uses_sampler_heap;
-      out->has_scratch =
-         s->b.info.scratch_size > 0 || linked->b.scratch_size > 0;
-      out->has_preamble_scratch = s->b.info.preamble_scratch_size > 0;
-      out->max_scratch_size = MAX3(s->b.info.scratch_size, linked->b.scratch_size,
-                                   s->b.info.preamble_scratch_size);
-      return true;
-   }
-
    /* Native AGX3 (G15/G16/G17P) or M5 (G17G/S/C/D) direct or indirect CDM. */
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
-   const bool indirect = site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT;
    const uint64_t texture_pointers =
-      site->comp.texture_pointers
-         ? site->comp.texture_pointers
+      texture_pointers_in
+         ? texture_pointers_in
          : (s->info.agx3_indexed_sampler_valid
                ? dev->rodata.indexed_heap_pointers
                : 0);
@@ -9740,9 +9669,6 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
                                    HK_G17P_COMPUTE_MAX_RANGES, &count))
          return false;
    }
-
-   uint32_t local_size[3];
-   hk_lazy_twin_compute_local_size(site, s, indirect, local_size);
 
    struct agx3_compute_program launch;
    if (m5) {
@@ -9871,13 +9797,12 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
    if (!indirect) {
       const struct agx3_compute_direct_grid direct = {
          .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-         .size = {site->comp.global_size[0], site->comp.global_size[1],
-                  site->comp.global_size[2]},
+         .size = {global_size[0], global_size[1], global_size[2]},
          .local_size = {local_size[0], local_size[1], local_size[2]},
          .dimensions =
-            site->comp.global_size[2] != 1 || local_size[2] != 1 ? 3
-            : site->comp.global_size[1] != 1 || local_size[1] != 1 ? 2
-                                                                 : 1,
+            global_size[2] != 1 || local_size[2] != 1 ? 3
+            : global_size[1] != 1 || local_size[1] != 1 ? 2
+                                                        : 1,
       };
       uint8_t staged[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
       struct agx3_compute_dispatch_sink sink = {
@@ -9887,7 +9812,7 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
       const bool packed =
          m5 ? agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink)
             : hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
-                 &launch, &direct, 0, site->comp.g15_hal200_launch, &sink);
+                 &launch, &direct, 0, g15_hal200_launch, &sink);
       if (!packed || sink.length < AGX3_CDM_DIRECT_LAUNCH_SIZE)
          return false;
       memcpy(out->bytes, staged, AGX3_CDM_DIRECT_LAUNCH_SIZE);
@@ -9911,4 +9836,188 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
    }
 
    return true;
+}
+
+bool
+hk_patch_compute_lazy_twin_site(struct hk_device *dev,
+                                struct hk_lazy_twin_patch_alloc *alloc,
+                                const struct hk_lazy_twin_site *site,
+                                struct hk_api_shader *twin,
+                                struct hk_lazy_twin_staged_patch *out)
+{
+   struct hk_shader *s = hk_only_variant(twin);
+   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
+   if (!s || !linked || !linked->b.bo || !linked->b.bo->va)
+      return false;
+
+   const struct hk_root_descriptor_table *root_cpu = NULL;
+   const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
+      alloc, site, s, MESA_SHADER_COMPUTE, &root_cpu);
+   if (!root_ptr)
+      return false;
+
+   out->dst = site->record;
+   out->cs = site->cs;
+   out->offset = 0;
+   out->extra_size = 0;
+   out->hw_stage = MESA_SHADER_COMPUTE;
+
+   if (site->kind == HK_LAZY_TWIN_SITE_AGX2_CDM) {
+      size_t usc_size = hk_agx2_vs_usc_max_size(s);
+      struct agx_ptr t = hk_lazy_twin_patch_alloc_bytes(alloc, usc_size, 64);
+      if (!t.cpu)
+         return false;
+
+      struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+      agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), root_ptr);
+      agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+      const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+      hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+
+      struct agx_cdm_launch_word_0_packed launch;
+      agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+         cfg.texture_state_register_count = s->b.info.texture_state_count;
+         cfg.sampler_state_register_count = agx_translate_sampler_state_count(
+            s->b.info.sampler_state_count, false);
+         cfg.uniform_register_count = s->b.info.push_count;
+         cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+      }
+
+      if (site->comp.cdm_mode == AGX_CDM_MODE_DIRECT) {
+         struct agx_grid grid = {
+            .mode = AGX_CDM_MODE_DIRECT,
+            .count = {site->comp.global_size[0], site->comp.global_size[1],
+                      site->comp.global_size[2]},
+         };
+         uint32_t local_size[3];
+         hk_lazy_twin_compute_local_size(site, s, false, local_size);
+         struct agx_workgroup wg =
+            agx_workgroup(local_size[0], local_size[1], local_size[2]);
+         uint32_t words[10] = {0};
+         uint32_t *end =
+            agx_cdm_launch(words, dev->dev.chip, grid, wg, launch, usc);
+         const size_t nbytes = (size_t)((uint8_t *)end - (uint8_t *)words);
+         assert(nbytes <= sizeof(out->bytes));
+         memcpy(out->bytes, words, nbytes);
+         out->size = (uint8_t)nbytes;
+      } else {
+         struct agx_cdm_launch_word_0_packed mode;
+         agx_pack(&mode, CDM_LAUNCH_WORD_0, cfg) {
+            cfg.mode = (enum agx_cdm_mode)site->comp.cdm_mode;
+         }
+         agx_merge(launch, mode, CDM_LAUNCH_WORD_0);
+         uint32_t words[2];
+         uint32_t *p = words;
+         agx_push_packed(p, launch, CDM_LAUNCH_WORD_0);
+         agx_push(p, CDM_LAUNCH_WORD_1, cfg) {
+            cfg.pipeline = usc;
+         }
+         memcpy(out->bytes, words, sizeof(words));
+         out->size = sizeof(words);
+      }
+
+      out->uses_sampler_heap = s->b.info.uses_sampler_heap;
+      out->has_scratch =
+         s->b.info.scratch_size > 0 || linked->b.scratch_size > 0;
+      out->has_preamble_scratch = s->b.info.preamble_scratch_size > 0;
+      out->max_scratch_size = MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+                                   s->b.info.preamble_scratch_size);
+      return true;
+   }
+
+   const bool indirect = site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT;
+   uint32_t local_size[3];
+   hk_lazy_twin_compute_local_size(site, s, indirect, local_size);
+   return hk_patch_agx3_cdm_shader_lazy_twin_site(
+      dev, alloc, site, s, root_ptr, root_cpu, site->comp.texture_pointers,
+      site->comp.global_size, local_size, indirect,
+      site->comp.g15_hal200_launch, out);
+}
+
+bool
+hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
+                              struct hk_lazy_twin_patch_alloc *alloc,
+                              const struct hk_lazy_twin_site *site,
+                              struct hk_api_shader *vs_twin,
+                              struct hk_api_shader *fs_twin,
+                              struct hk_lazy_twin_staged_patch *out)
+{
+   struct hk_shader *vs_s =
+      vs_twin ? &vs_twin->variants[HK_VS_VARIANT_HW] : NULL;
+   struct hk_shader *fs_s = fs_twin ? hk_fs_variant(fs_twin, 1) : NULL;
+   if (!vs_s || !fs_s || !vs_s->fs2cs_nir || !fs_s->fs2cs_nir)
+      return false;
+
+   struct hk_fs2cs_key twin_key = site->fs2cs.key;
+   twin_key.vs_id = vs_s->fs2cs_id;
+   twin_key.fs_id = fs_s->fs2cs_id;
+   struct hk_shader *s =
+      hk_fs2cs_get_or_compile(dev, vs_s, fs_s, &twin_key, NULL);
+   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
+   if (!s || !linked || !linked->b.bo || !linked->b.bo->va ||
+       (twin_key.needs_dst_read && !s->info.agx3_indexed_sampler_valid))
+      return false;
+
+   if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16) ||
+       ((s->b.info.scratch_size || linked->b.scratch_size) &&
+        !hk_compute_launch_takes_scratch(&dev->dev)))
+      return false;
+
+   const struct hk_root_descriptor_table *root_cpu =
+      (const struct hk_root_descriptor_table *)site->root_cpu;
+   uint64_t root_ptr = site->root_gpu;
+   const bool need_root_copy =
+      vs_s->data_size != 0 || fs_s->data_size != 0 ||
+      (uint32_t)hk_shader_root_size(s) > site->root_size;
+   if (need_root_copy) {
+      if (!site->root_cpu || !site->root_size)
+         return false;
+      struct hk_root_descriptor_table copy;
+      memset(&copy, 0, sizeof(copy));
+      const uint32_t copy_size = MIN2(site->root_size, (uint32_t)sizeof(copy));
+      memcpy(&copy, site->root_cpu, copy_size);
+      if (vs_s->data_size) {
+         struct agx_ptr c = hk_lazy_twin_patch_alloc_bytes(
+            alloc, vs_s->data_size, HK_MIN_UBO_ALIGNMENT);
+         if (!c.cpu)
+            return false;
+         memcpy(c.cpu, vs_s->data_ptr, vs_s->data_size);
+         copy.draw.vs_constant_data_addr = c.gpu;
+      }
+      if (fs_s->data_size) {
+         struct agx_ptr c = hk_lazy_twin_patch_alloc_bytes(
+            alloc, fs_s->data_size, HK_MIN_UBO_ALIGNMENT);
+         if (!c.cpu)
+            return false;
+         memcpy(c.cpu, fs_s->data_ptr, fs_s->data_size);
+         copy.draw.fs_constant_data_addr = c.gpu;
+      }
+      const uint32_t upload_size =
+         MAX2(copy_size, (uint32_t)hk_shader_root_size(s));
+      const uint32_t clamped_size = MIN2(upload_size, (uint32_t)sizeof(copy));
+      struct agx_ptr dst = hk_lazy_twin_patch_alloc_bytes(alloc, clamped_size, 64);
+      if (!dst.cpu)
+         return false;
+      copy.root_desc_addr = dst.gpu;
+      memcpy(dst.cpu, &copy, clamped_size);
+      root_ptr = dst.gpu;
+      root_cpu = (const struct hk_root_descriptor_table *)dst.cpu;
+   }
+   if (!root_ptr)
+      return false;
+
+   out->dst = site->record;
+   out->cs = site->cs;
+   out->offset = 0;
+   out->extra_size = 0;
+   out->hw_stage = MESA_SHADER_COMPUTE;
+
+   const uint32_t local_size[3] = {
+      site->fs2cs.local_size[0],
+      site->fs2cs.local_size[1],
+      site->fs2cs.local_size[2],
+   };
+   return hk_patch_agx3_cdm_shader_lazy_twin_site(
+      dev, alloc, site, s, root_ptr, root_cpu, 0, site->fs2cs.global_size,
+      local_size, false, false, out);
 }

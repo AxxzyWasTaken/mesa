@@ -831,6 +831,8 @@ struct hk_api_shader {
     * dispatches record CB patch sites patched before submission if emulation
     * activates later. */
    bool late_desc_lazy_twin;
+   /* Optional heap-owned ref indirection for late-descriptor lazy-twin patch
+    * sites (and plain VS/FS partners of FS2CS lazy-twin sites). */
    struct hk_lazy_twin_ref *lazy_twin_ref;
 
    /* In-memory only: set on a freshly compiled emulation twin produced during
@@ -949,6 +951,31 @@ struct hk_api_shader {
 
    struct hk_shader variants[];
 };
+
+/* Return a heap-owned lazy-twin ref indirection for obj (or its tier0 owner),
+ * creating one atomically on demand if obj was not itself a late-descriptor
+ * lazy-twin shader (e.g. a plain VS paired with a late lazy-twin FS in FS2CS). */
+static inline struct hk_lazy_twin_ref *
+hk_api_shader_get_lazy_twin_ref(struct hk_api_shader *obj)
+{
+   if (!obj)
+      return NULL;
+   struct hk_api_shader *owner = obj->tier0_origin ? obj->tier0_origin : obj;
+   struct hk_lazy_twin_ref *ref =
+      __atomic_load_n(&owner->lazy_twin_ref, __ATOMIC_ACQUIRE);
+   if (ref)
+      return ref;
+   struct hk_lazy_twin_ref *created = hk_lazy_twin_ref_create(owner);
+   if (!created)
+      return NULL;
+   struct hk_lazy_twin_ref *expected = NULL;
+   if (!__atomic_compare_exchange_n(&owner->lazy_twin_ref, &expected, created,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      hk_lazy_twin_ref_unref(created);
+      return expected;
+   }
+   return created;
+}
 
 /* Serialize NIR that a shader keeps in a blob of its own, compressing when
  * smaller. Caller owns *out_data (free()). */

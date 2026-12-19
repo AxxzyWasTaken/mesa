@@ -1872,6 +1872,127 @@ check_cs_coalesceable_guards(void)
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
 }
 
+static void
+check_lod_bias_min_lod_lowering(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   struct agx_robustness vbo_rs = {0};
+
+   /* Uniform affine UV with nir_tex_src_lod_bias_min_agx -> uniform txl with
+    * fmax(lod + bias, min_lod) and no residual lod_bias_min_agx or min_lod. */
+   {
+      nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+      nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            b.cursor = nir_before_instr(&tex->instr);
+            tex->op = nir_texop_txb;
+            nir_tex_instr_add_src(
+               tex, nir_tex_src_lod_bias_min_agx,
+               nir_pack_32_2x16_split(&b, nir_imm_float16(&b, 0.5f),
+                                      nir_imm_float16(&b, 2.0f)));
+         }
+      }
+      nir_validate_shader(fs, "fs_lbm_uniform");
+
+      CHECK(hk_fs2cs_fs_eligible(fs, NULL));
+      struct hk_fs2cs_key key = {
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 1,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      bool uses_txd = true;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(!uses_txd);
+      nir_validate_shader(cs, "fs2cs_lbm_uniform");
+
+      bool saw_txl = false;
+      nir_foreach_function_impl(cimpl, cs) {
+         nir_foreach_block(block, cimpl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               CHECK(nir_tex_instr_src_index(t, nir_tex_src_lod_bias_min_agx) < 0);
+               if (t->op == nir_texop_txl) {
+                  saw_txl = true;
+                  CHECK(nir_tex_instr_src_index(t, nir_tex_src_min_lod) < 0);
+               }
+            }
+         }
+      }
+      CHECK(saw_txl);
+      ralloc_free(cs);
+      ralloc_free(fs);
+   }
+
+   /* Non-affine UV with nir_tex_src_lod_bias_min_agx -> txd with bias folded
+    * into ddx/ddy and fp16 nir_tex_src_min_lod preserved. */
+   {
+      nir_shader *fs = make_test_fs(TEST_FS_NON_AFFINE_TEX);
+      nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            b.cursor = nir_before_instr(&tex->instr);
+            tex->op = nir_texop_txb;
+            nir_tex_instr_add_src(
+               tex, nir_tex_src_lod_bias_min_agx,
+               nir_pack_32_2x16_split(&b, nir_imm_float16(&b, 0.25f),
+                                      nir_imm_float16(&b, 1.5f)));
+         }
+      }
+      nir_validate_shader(fs, "fs_lbm_txd");
+
+      CHECK(hk_fs2cs_fs_eligible(fs, NULL));
+      struct hk_fs2cs_key key = {
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 1,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      bool uses_txd = false;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(uses_txd);
+      nir_validate_shader(cs, "fs2cs_lbm_txd");
+
+      bool saw_txd_min = false;
+      nir_foreach_function_impl(cimpl, cs) {
+         nir_foreach_block(block, cimpl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               CHECK(nir_tex_instr_src_index(t, nir_tex_src_lod_bias_min_agx) < 0);
+               if (t->op == nir_texop_txd) {
+                  int m_idx = nir_tex_instr_src_index(t, nir_tex_src_min_lod);
+                  CHECK(m_idx >= 0);
+                  CHECK(t->src[m_idx].src.ssa->bit_size == 16);
+                  saw_txd_min = true;
+               }
+            }
+         }
+      }
+      CHECK(saw_txd_min);
+      ralloc_free(cs);
+      ralloc_free(fs);
+   }
+
+   ralloc_free(vs);
+}
+
 int
 main(void)
 {
@@ -1893,6 +2014,7 @@ main(void)
    check_m5_indexed_read_abi();
    check_attachment_layout_feedback_guard();
    check_cs_coalesceable_guards();
+   check_lod_bias_min_lod_lowering();
 
    glsl_type_singleton_decref();
    return 0;

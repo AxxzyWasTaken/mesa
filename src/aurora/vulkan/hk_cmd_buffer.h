@@ -5218,12 +5218,22 @@ enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
    HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
    HK_LAZY_TWIN_SITE_AGX2_CDM,
+   HK_LAZY_TWIN_SITE_FS2CS,
    HK_LAZY_TWIN_SITE_AGX3_VDM_VS,
    HK_LAZY_TWIN_SITE_AGX2_VDM_VS,
    HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
    HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
    HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
 };
+
+static inline bool
+hk_lazy_twin_site_is_cdm(enum hk_lazy_twin_site_kind kind)
+{
+   return kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
+          kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT ||
+          kind == HK_LAZY_TWIN_SITE_AGX2_CDM ||
+          kind == HK_LAZY_TWIN_SITE_FS2CS;
+}
 
 struct hk_lazy_twin_site {
    enum hk_lazy_twin_site_kind kind;
@@ -5290,6 +5300,13 @@ struct hk_lazy_twin_site {
          /* The site drew the first-provoking-fan form (gfx->first_fan). */
          bool first_fan;
       } fs;
+      struct {
+         struct hk_lazy_twin_ref *vs_ref;
+         struct hk_lazy_twin_ref *fs_ref;
+         struct hk_fs2cs_key key;
+         uint32_t global_size[3];
+         uint16_t local_size[3];
+      } fs2cs;
    };
 };
 
@@ -5349,9 +5366,7 @@ hk_cmd_buffer_retarget_lazy_twin_sites(struct hk_cmd_buffer *cmd,
 {
    util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
                          site) {
-      if (site->kind != HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT &&
-          site->kind != HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT &&
-          site->kind != HK_LAZY_TWIN_SITE_AGX2_CDM)
+      if (!hk_lazy_twin_site_is_cdm(site->kind))
          continue;
       if (site->cs == from_cs)
          site->cs = to_cs;
@@ -5367,9 +5382,7 @@ hk_cmd_buffer_move_lazy_twin_sites(struct hk_cmd_buffer *cmd,
 {
    util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
                          site) {
-      if (site->kind != HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT &&
-          site->kind != HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT &&
-          site->kind != HK_LAZY_TWIN_SITE_AGX2_CDM)
+      if (!hk_lazy_twin_site_is_cdm(site->kind))
          continue;
       if (site->cs == from_cs)
          site->cs = to_cs;
@@ -5390,6 +5403,12 @@ bool hk_patch_compute_lazy_twin_site(struct hk_device *dev,
                                      const struct hk_lazy_twin_site *site,
                                      struct hk_api_shader *twin,
                                      struct hk_lazy_twin_staged_patch *out);
+bool hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
+                                   struct hk_lazy_twin_patch_alloc *alloc,
+                                   const struct hk_lazy_twin_site *site,
+                                   struct hk_api_shader *vs_twin,
+                                   struct hk_api_shader *fs_twin,
+                                   struct hk_lazy_twin_staged_patch *out);
 bool hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                       struct hk_lazy_twin_patch_alloc *alloc,
                                       const struct hk_lazy_twin_site *site,

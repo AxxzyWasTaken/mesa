@@ -965,10 +965,13 @@ check_fs2cs_and_graphics_rebind(void)
          BITFIELD_BIT(MESA_SHADER_FRAGMENT));
    CHECK(hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
 
-   /* Late-descriptor lazy-twin FS at long_texel_buffer == 0: MUST be refused
-    * by FS2CS because FS2CS records no submit-time hk_lazy_twin_site. */
+   /* Late-descriptor lazy-twin FS at long_texel_buffer == 0: admitted into
+    * FS2CS because FS2CS records an HK_LAZY_TWIN_SITE_FS2CS for submit-time
+    * patching if long_texel_buffer activates after vkEndCommandBuffer(). */
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_uab);
-   CHECK(!hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+   CHECK(hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+   CHECK(out_vs == &vs->variants[HK_VS_VARIANT_HW] &&
+         out_fs == &fs_uab->variants[0]);
 
    /* Once long_texel_buffer flips to 1, rebinding promotes the bound shader
     * to its long-texel twin, clearing long_texel_free_stages, and FS2CS
