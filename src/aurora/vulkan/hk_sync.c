@@ -4528,7 +4528,7 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
 
-   if (agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
+   if (hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
        cmd->sync.pending_start_ts.handle && !cs->timestamp.start.handle &&
        !cs->timestamp.end.handle) {
       cs->timestamp.start = cmd->sync.pending_start_ts;
@@ -4688,7 +4688,7 @@ query_cs(struct hk_cmd_buffer *cmd, uint16_t scope)
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip))
+   if (cs && hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_timestamp_query = true;
    return cs;
 }
@@ -4835,7 +4835,7 @@ hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd)
       return;
 
    const bool g17p_start =
-      agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
+      hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
       cs->timestamp.start.handle;
    if (cs->timestamp.end.handle || g17p_start) {
       stamp_carrier_launch(cmd);
@@ -5481,7 +5481,7 @@ static inline bool
 cdm_stamp_queue_ordered(const struct hk_device *dev)
 {
    const uint64_t features = dev->dev.params.features;
-   return agx_chip_agx3bc_path(dev->dev.chip) &&
+   return agx_chip_is_admitted(dev->dev.chip) &&
           (features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) &&
           !(features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
 }
@@ -6471,7 +6471,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          /* A query reset or earlier dispatch may have left a reusable stream.
           * Consume the start stamp before recording work into it too, rather
           * than resolving it as an end stamp at the next timestamp write. */
-         if (agx_chip_agx3bc_path(hk_cmd_buffer_device(cmd)->dev.chip))
+         if (hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip))
             st->cs_check_pending = true;
          return;
       }

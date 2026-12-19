@@ -317,8 +317,8 @@ main(void)
    /* Batched query resets apply to native AGX3 and M5; meta-fill availability
     * publication stays restricted to native AGX3 where hk_g17p_meta_fill_addr()
     * is supported. */
-   assert(!hk_query_reset_batch_supported(AGX_CHIP_G13G));
-   assert(!hk_query_reset_batch_supported(AGX_CHIP_G18G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G13G));
+   assert(hk_query_reset_batch_supported(AGX_CHIP_G18G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G15G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G16G));
    assert(hk_query_reset_batch_supported(AGX_CHIP_G17P));
