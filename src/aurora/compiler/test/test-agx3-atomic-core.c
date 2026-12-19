@@ -313,13 +313,33 @@ test_device_bounds_and_operand_guards(void)
       assert(!agx3_atomic_encode_device(enc, &d, out, &len));
    }
 
-   /* Device FADD is only grounded on AGX3B. */
+   /* Device FADD is supported on both AGX3B and AGX3C (returning and
+    * non-returning, register and uniform base, immediate and register index). */
    struct agx3_device_atomic_desc fadd = valid_device_desc(AGX_ISA_ENCODING_AGX3C);
    fadd.op = AGX3_ATOMIC_FADD;
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
    fadd.returns_value = false;
    fadd.result = 0;
    fadd.slot = 0;
-   assert(!agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
+   fadd.base_kind = AGX3_ATOMIC_BASE_UNIFORM;
+   fadd.base = 4;
+   fadd.index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
+   fadd.index = 0;
+   fadd.index_kill = false;
+   fadd.index_shift = 0;
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+
+   fadd.returns_value = true;
+   fadd.result = 4;
+   fadd.slot = 2;
+   assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &fadd, out, &len));
+   assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
 }
 
 static void

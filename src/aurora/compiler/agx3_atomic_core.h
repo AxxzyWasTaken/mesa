@@ -9,8 +9,8 @@
  * AGX3c device atomics split value and return registers.  Threadgroup atomics
  * split them on both encodings.  G17P additionally grounds no-result
  * threadgroup atomics with immediate and register byte addresses.  The float
- * add selector was established on A18 Pro hardware for device memory.  The
- * one witnessed 64-bit form (Apple's G17P atomic_max on atomic_ulong, the
+ * add selector was established on A18 Pro and M5 Pro (G17S B1) hardware for
+ * device memory.  The one witnessed 64-bit form (Apple's G17P atomic_max on atomic_ulong, the
  * f90=3 min/max family) returns a changed flag rather than the old value on
  * hardware and is not encoded here, so the interface has no width selector.
  * G17G/G18G ground returned and no-result threadgroup atomics with immediate

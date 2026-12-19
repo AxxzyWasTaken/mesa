@@ -6800,7 +6800,7 @@ agx3_translate_device_atomic(const agx_instr *I,
       return false;
 
    d->exec_masked = exec_masked;
-   if (d->op == AGX3_ATOMIC_FADD && enc != AGX_ISA_ENCODING_AGX3B)
+   if (d->op == AGX3_ATOMIC_FADD && !agx_isa_is_agx3(enc))
       return false;
 
    const unsigned value_channels =

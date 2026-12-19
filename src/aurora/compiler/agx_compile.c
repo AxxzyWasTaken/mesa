@@ -15967,7 +15967,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * the stages where the packer admits those (SR 34/36). Skipping it keeps
     * atomics correct, at one atomic per lane instead of one per subgroup.
     */
-   NIR_PASS(addr_progress, nir, agx_nir_lower_atomics, byte_indices);
+   const unsigned fmode = nir->info.float_controls_execution_mode;
+   const bool m5_native_fadd = m5 && !g18_scans &&
+                               !nir_is_denorm_preserve(fmode, 32) &&
+                               !nir_is_rounding_mode_rtz(fmode, 32);
+   NIR_PASS(addr_progress, nir, agx_nir_lower_atomics,
+            byte_indices || m5_native_fadd);
 
    if (uniform_atomics) {
       bool uatom = false;
