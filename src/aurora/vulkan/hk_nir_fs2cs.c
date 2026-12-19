@@ -257,6 +257,9 @@ fs_intrinsic_allowed(const nir_intrinsic_instr *intr)
                      nir_src_as_uint(intr->src[1]);
       if (loc >= VARYING_SLOT_MAX)
          return false;
+      if (loc == VARYING_SLOT_PRIMITIVE_ID || loc == VARYING_SLOT_LAYER ||
+          loc == VARYING_SLOT_VIEWPORT)
+         return intr->def.num_components == 1 && intr->def.bit_size == 32;
       if (intr->def.bit_size != 16 && intr->def.bit_size != 32)
          return false;
       return true;
@@ -269,6 +272,9 @@ fs_intrinsic_allowed(const nir_intrinsic_instr *intr)
                      nir_src_as_uint(intr->src[0]);
       if (loc >= VARYING_SLOT_MAX)
          return false;
+      if (loc == VARYING_SLOT_PRIMITIVE_ID || loc == VARYING_SLOT_LAYER ||
+          loc == VARYING_SLOT_VIEWPORT)
+         return intr->def.num_components == 1 && intr->def.bit_size == 32;
       if (intr->def.bit_size != 16 && intr->def.bit_size != 32)
          return false;
       return true;
@@ -1089,6 +1095,7 @@ struct fs_lower_ctx {
    struct fs_input_req inputs[HK_FS2CS_MAX_FS_INPUTS];
    unsigned input_count;
    bool overflow;
+   bool uses_prim_id;
 
    nir_variable *fs_frag_coord;
    nir_variable *fs_front_facing;
@@ -1151,6 +1158,21 @@ lower_fs_io_and_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                nir_src_as_uint(intr->src[0]);
       }
 
+      /* Vulkan SPIR-V -> NIR represents fragment gl_PrimitiveID, gl_Layer, and
+       * gl_ViewportIndex as load_input(VARYING_SLOT_*) before backend lowering.
+       * FS2CS runs only on single-layer, single-viewport VS+FS draws (no GS or
+       * Mesh), so PrimitiveID is always the implicit rasterized primitive ID
+       * and Layer/ViewportIndex are always 0. */
+      if (loc == VARYING_SLOT_PRIMITIVE_ID) {
+         ctx->uses_prim_id = true;
+         nir_def_replace(&intr->def, nir_load_var(b, ctx->fs_prim_id));
+         return true;
+      }
+      if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT) {
+         nir_def_replace(&intr->def, nir_imm_int(b, 0));
+         return true;
+      }
+
       nir_variable *var = fs_get_input_var(b->shader, ctx, loc, interp);
       if (!var)
          return false;
@@ -1199,6 +1221,7 @@ lower_fs_io_and_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    case nir_intrinsic_load_primitive_id:
+      ctx->uses_prim_id = true;
       nir_def_replace(&intr->def, nir_load_var(b, ctx->fs_prim_id));
       return true;
 
@@ -2292,6 +2315,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                   z_all));
    } else if ((key->topology == HK_FS2CS_TOPO_TRI_STRIP ||
                key->topology == HK_FS2CS_TOPO_TRI_FAN) &&
+              !fs_ctx.uses_prim_id &&
               !BITSET_TEST(fs->info.system_values_read,
                            SYSTEM_VALUE_PRIMITIVE_ID)) {
       /* For a convex 4-vert strip/fan split along a shared diagonal with
