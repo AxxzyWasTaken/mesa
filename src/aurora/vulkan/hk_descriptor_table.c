@@ -34,15 +34,19 @@ hk_descriptor_table_resize_free_table(struct hk_device *dev,
 
    table->free_table = new_free_table;
 
-   uint32_t *new_replay_free_table =
-      vk_realloc(&dev->vk.alloc, table->replay_free_table, new_free_table_size,
-                 4, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (new_replay_free_table == NULL) {
-      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "Failed to allocate image descriptor free table");
-   }
+   /* Allocate replay_free_table lazily on first capture/replay removal so
+    * normal workloads do not reserve a multi-MiB shadow free list per table. */
+   if (table->replay_free_table != NULL) {
+      uint32_t *new_replay_free_table =
+         vk_realloc(&dev->vk.alloc, table->replay_free_table,
+                    new_free_table_size, 4, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (new_replay_free_table == NULL) {
+         return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "Failed to allocate image descriptor free table");
+      }
 
-   table->replay_free_table = new_replay_free_table;
+      table->replay_free_table = new_replay_free_table;
+   }
 
    const size_t new_bitmap_words = DIV_ROUND_UP((size_t)new_alloc, 64u);
    uint64_t *new_free_bitmap =
@@ -588,11 +592,25 @@ hk_descriptor_table_remove_replay(struct hk_device *dev,
    simple_mtx_lock(&table->mutex);
 
    if (index >= table->next_desc || index >= table->alloc ||
-       !table->replay_free_table || !table->free_bitmap ||
+       !table->free_bitmap ||
        table->replay_free_count >= table->alloc ||
        hk_descriptor_table_is_freed_locked(table, index)) {
       simple_mtx_unlock(&table->mutex);
       return;
+   }
+
+   if (table->replay_free_table == NULL) {
+      if ((size_t)table->alloc > SIZE_MAX / sizeof(uint32_t)) {
+         simple_mtx_unlock(&table->mutex);
+         return;
+      }
+      table->replay_free_table =
+         vk_alloc(&dev->vk.alloc, (size_t)table->alloc * sizeof(uint32_t), 4,
+                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (table->replay_free_table == NULL) {
+         simple_mtx_unlock(&table->mutex);
+         return;
+      }
    }
 
    void *entry = hk_descriptor_table_entry(table, index);

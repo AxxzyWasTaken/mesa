@@ -1208,12 +1208,14 @@ check_desc_table_free_bitmap_high_churn(void)
    hk_descriptor_table_remove(&f.dev, &table, 8191);
    hk_descriptor_table_remove_replay(&f.dev, &table, 8199);
    assert(table.free_count == jump_idx && table.replay_free_count == 0);
+   assert(table.replay_free_table == NULL);
 
    /* In-use slot at jump_idx rejects add_at() in O(1), then accepts once freed. */
    assert(hk_descriptor_table_add_at(&f.dev, &table, desc, sizeof(desc),
                                      jump_idx) ==
           VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
    hk_descriptor_table_remove_replay(&f.dev, &table, jump_idx);
+   assert(table.replay_free_table != NULL);
    assert(table.replay_free_count == 1);
    hk_descriptor_table_remove(&f.dev, &table, jump_idx);
    hk_descriptor_table_remove_replay(&f.dev, &table, jump_idx);
