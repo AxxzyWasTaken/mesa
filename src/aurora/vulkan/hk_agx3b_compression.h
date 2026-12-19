@@ -974,6 +974,16 @@ hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
       return false;
 
+   /* G18G (AGX3D) render admission rejects compressed D16_UNORM
+    * (Depth(ZlsFields)) and single-layer compressed stencil transfer
+    * (StencilTransfer on D32_SFLOAT_S8_UINT plane 1; multi-layer images can
+    * still be rendered one layer at a time). Keep D32_SFLOAT (including
+    * plane 0 of D32_SFLOAT_S8_UINT) compressed while leaving D16_UNORM and
+    * stencil plane 1 plain on G18G. */
+   if (agx_chip_is_agx3d(chip) &&
+       (info->format == VK_FORMAT_D16_UNORM || plane == 1))
+      return false;
+
    /* Read the chain as hk_g17p_compression_eligible() does. */
    for (const void *next = info->pNext; next;) {
       VkStructureType type;
