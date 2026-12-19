@@ -522,6 +522,7 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in)
 }
 
 static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
+static unsigned agx_remat_register_budget(agx_context *ctx);
 static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
                                   const uint8_t *ra_size16, void *memctx);
 static signed agx_prev_occupancy_tier_max(signed peak);
@@ -920,8 +921,10 @@ agx_pressure_schedule(agx_context *ctx)
 
    const bool is_agx3 =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+   const bool has_spill_budget = ctx->key && !ctx->is_preamble;
    const signed spill_budget =
-      is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx) : 0;
+      is_agx3 ? (signed)agx_ilp_effective_register_budget(ctx)
+              : (has_spill_budget ? (signed)agx_remat_register_budget(ctx) : 0);
 
    const unsigned nr_blocks = ctx->num_blocks;
    bool *block_has_matmad = is_agx3 && !ctx->is_preamble && nr_blocks
@@ -975,11 +978,11 @@ agx_pressure_schedule(agx_context *ctx)
       pressure_schedule_block(ctx, block, &sctx, &all_nodes, is_agx3,
                               spill_budget, false, false, &block_peak);
 
-      /* If an AGX3 block still exceeds the active register budget and would
-       * spill, retry with LIFO collect/texture-sample draining and independent
+      /* If a block still exceeds the active register budget and would spill,
+       * retry with LIFO collect/texture-sample draining and independent
        * non-coherent load reordering so pressure scheduling can shrink live
-       * load ranges before RA. */
-      if (is_agx3 && block_peak > spill_budget) {
+       * load ranges before RA. Non-spilling blocks skip these retries. */
+      if (has_spill_budget && block_peak > spill_budget) {
          util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, has_matmad);
@@ -987,7 +990,7 @@ agx_pressure_schedule(agx_context *ctx)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
                                     spill_budget, true, false, &block_peak);
       }
-      if (is_agx3 && !has_matmad && block_peak > spill_budget) {
+      if (has_spill_budget && !has_matmad && block_peak > spill_budget) {
          util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
@@ -1004,7 +1007,30 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      if (block_peak > spill_budget && ra_size16 && remat_size16) {
+      if (has_spill_budget && block_peak > spill_budget &&
+          (!ra_size16 || !remat_size16)) {
+         free(ra_size16);
+         free(remat_size16);
+         ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
+         remat_size16 = calloc(ctx->alloc, sizeof(*remat_size16));
+         if (ra_size16 && remat_size16) {
+            agx_foreach_instr_global(ctx, I) {
+               const bool is_remat =
+                  I->op == AGX_OPCODE_MOV_IMM ||
+                  (!native_uniforms && agx_can_rematerialize_uniform(ctx, I));
+               agx_foreach_ssa_dest(I, d) {
+                  const unsigned v = I->dest[d].value;
+                  const uint8_t w =
+                     util_next_power_of_two(agx_index_size_16(I->dest[d]));
+                  ra_size16[v] = w;
+                  remat_size16[v] = is_remat ? 0 : w;
+               }
+            }
+         }
+      }
+
+      if (has_spill_budget && block_peak > spill_budget &&
+          ra_size16 && remat_size16) {
          unsigned nr_orig = 0;
          agx_instr **orig_order = save_block_order(block, &nr_orig);
          if (orig_order) {

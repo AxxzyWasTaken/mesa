@@ -558,12 +558,11 @@ block_instr_order(agx_block *block)
    return order;
 }
 
-TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryAppliesToAgx2AndAgx3)
 {
    /* Wide independent non-coherent device loads consumed in reverse order
-    * cannot be sunk while loads stay serialized in the DAG. The retry with
-    * independent load reordering is gated to AGX3B/AGX3C so AGX2 preserves
-    * its baseline schedule verbatim. */
+    * cannot be sunk while loads stay serialized in the DAG. Spilling blocks
+    * retry with independent load reordering on AGX2 as well as AGX3B/AGX3C. */
    struct target_case {
       enum agx_isa_encoding encoding;
       enum agx_chip chip;
@@ -571,8 +570,8 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
       bool expect_reorder;
    };
    const target_case cases[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT, true},
@@ -626,12 +625,12 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleIndepLoadRetryGatedToAgx3)
    }
 }
 
-TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakGatedToAgx3)
+TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakAppliesToAgx2AndAgx3)
 {
    /* A block with an irreducible live-in peak above the register budget and
     * a separate grouped-def range hits the exact same peak under bottom-up
     * scheduling, but with lower integrated spill-budget excess. Equal-peak
-    * tie-breaking is gated to AGX3B/AGX3C so AGX2 keeps the original order. */
+    * tie-breaking applies to spilling AGX2 blocks as well as AGX3B/AGX3C. */
    struct target_case {
       enum agx_isa_encoding encoding;
       enum agx_chip chip;
@@ -639,8 +638,8 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakGatedToAg
       bool expect_tiebreak;
    };
    const target_case cases[] = {
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_FRAGMENT, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT, true},
@@ -2101,4 +2100,76 @@ TEST_F(Agx3bComputeOccupancySchedule, MultiStepOccupancyAndCarrierSlackGate)
    EXPECT_EQ(agx3b_occupancy_lift_carrier_slack(true, 144, false, &base, &bad,
                                                 576, 704),
              0u);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, Agx2SpillingBlockRetriesLoadReordering)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   ctx->stage = MESA_SHADER_COMPUTE;
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   key.has_scratch = true;
+   ctx->key = &key;
+
+   agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_index base = agx_mov_imm(b, 64, 0x10000);
+   agx_index out_base = agx_mov_imm(b, 64, 0x20000);
+
+   /* 36 independent vec4 device loads = 36 * 8 = 288 halves (> AGX_NUM_REGS).
+    * Without load reordering they all stay live together before the consumer
+    * chain; with AGX2 spill-budget recovery, agx_pressure_schedule() reorders
+    * independent loads next to their consumers so peak pressure drops well
+    * below AGX_NUM_REGS. */
+   constexpr unsigned N = 36;
+   agx_index loads[N];
+   for (unsigned i = 0; i < N; ++i) {
+      agx_index dst = agx_temp(ctx, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_device_load_to(b, dst, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                         BITFIELD_MASK(4), 0, 0);
+      loads[i] = dst;
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < N; ++i) {
+      agx_index ch[4] = {
+         agx_temp(ctx, AGX_SIZE_32),
+         agx_temp(ctx, AGX_SIZE_32),
+         agx_temp(ctx, AGX_SIZE_32),
+         agx_temp(ctx, AGX_SIZE_32),
+      };
+      agx_instr *sp = agx_split(b, 4, loads[i]);
+      for (unsigned k = 0; k < 4; ++k)
+         sp->dest[k] = ch[k];
+      acc = agx_fadd(b, acc, ch[0]);
+      acc = agx_fadd(b, acc, ch[1]);
+      acc = agx_fadd(b, acc, ch[2]);
+      acc = agx_fadd(b, acc, ch[3]);
+   }
+   agx_device_store(b, acc, out_base, agx_immediate(0), AGX_FORMAT_I32,
+                    BITFIELD_MASK(1), 0, 0);
+   agx_stop(b);
+
+   agx_pressure_schedule(ctx);
+
+   /* Verify that loads were interleaved with their consumers rather than all
+    * 36 loads remaining hoisted at the top of the block. */
+   unsigned max_consecutive_loads = 0;
+   unsigned cur_loads = 0;
+   agx_foreach_instr_in_block(blk, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         cur_loads++;
+         if (cur_loads > max_consecutive_loads)
+            max_consecutive_loads = cur_loads;
+      } else if (I->op == AGX_OPCODE_FADD) {
+         cur_loads = 0;
+      }
+   }
+   EXPECT_LT(max_consecutive_loads, N / 2);
+
+   ralloc_free(memctx);
 }
