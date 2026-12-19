@@ -6595,6 +6595,228 @@ test_color_att_only_barrier_narrowing(void)
         cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
            r_prod);
    }
+
+   /* Split depth/stencil (D32_SFLOAT_S8_UINT, 2 planes) + sequence-bound
+    * att_transition_vdm (cubemap G-buffer pattern: prior render R0 -> layout
+    * transition B1 -> face 0 R1 (with descriptor-buffer UINT64_MAX read bloom)
+    * -> attachment-only barrier B2 (oldLayout == newLayout) -> face 1 R2).
+    * Disjoint faces must not serialize R2 behind R1 while still preserving B1
+    * against R0; overlapping faces or a new layout transition in B2 must
+    * serialize strictly. */
+   {
+      struct hk_image cube_rt = {0};
+      cube_rt.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      cube_rt.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      cube_rt.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      cube_rt.plane_count = 1;
+      cube_rt.planes[0].addr = 0x60000000ull;
+      cube_rt.planes[0].layout.size_B = 0x600000ull;
+
+      struct hk_image cube_ds = {0};
+      cube_ds.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      cube_ds.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      cube_ds.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      cube_ds.plane_count = 2;
+      cube_ds.planes[0].addr = 0x61000000ull; /* depth plane */
+      cube_ds.planes[0].layout.size_B = 0x600000ull;
+      cube_ds.planes[1].addr = 0x62000000ull; /* stencil plane */
+      cube_ds.planes[1].layout.size_B = 0x180000ull;
+
+      struct hk_image prev_img = {0};
+      prev_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      prev_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      prev_img.vk.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      prev_img.plane_count = 1;
+      prev_img.planes[0].addr = 0x63000000ull;
+      prev_img.planes[0].layout.size_B = 0x10000ull;
+
+      const VkRect2D area_512 = {.extent = {512, 512}};
+      const uint64_t cube_bloom = hk_sync_image_bloom(0x60000000ull) |
+                                  hk_sync_image_bloom(0x61000000ull) |
+                                  hk_sync_image_bloom(0x62000000ull);
+
+      /* 1. R0 (reads arbitrary images) -> B1 (layout transition on cubemap
+       * rt + ds) -> R1 (face 0, descriptor-buffer read_img_bloom=UINT64_MAX)
+       * -> B2 (att-only oldLayout == newLayout) -> R2 (face 1). */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &prev_img.vk, 0, 0, 1, 32, 32, area_512, false, false, true, true,
+         false, 0x63000000ull, 0x63010000ull, 0x63000000ull, 0x63010000ull, 0,
+         0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = hk_sync_image_bloom(0x63000000ull);
+      struct hk_cs *r0 = add(cmd, false);
+      r0->sync.read_img_bloom = UINT64_MAX;
+      hk_sync_end_rendering(cmd, false);
+
+      /* B1: layout transition on cube_rt and cube_ds before face 0, using
+       * att-only stages so att_transition_bloom + att_transition_vdm track R0
+       * without folding via frag_cut. */
+      const VkImageMemoryBarrier2 b1_ibs[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = vk_image_to_handle(&cube_rt.vk),
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .image = vk_image_to_handle(&cube_ds.vk),
+         },
+      };
+      const VkDependencyInfo b1_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = b1_ibs,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &b1_dep, true);
+      T("B1 records att_transition_vdm at R0",
+        cmd->sync.att_transition_vdm == r0 &&
+        (cmd->sync.att_transition_bloom & cube_bloom) == cube_bloom);
+
+      /* R1: face 0 with split D32_S8 (depth plane + stencil plane) and color,
+       * descriptor-buffer read_img_bloom == UINT64_MAX. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x60000000ull, 0x60600000ull, 0x60000000ull,
+         0x60100000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x61000000ull, 0x61600000ull, 0x61000000ull,
+         0x61100000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 0, 1, 512, 512, area_512, false, false, true,
+         true, false, 0x62000000ull, 0x62180000ull, 0x62000000ull,
+         0x62040000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = cube_bloom;
+      struct hk_cs *r1 = add(cmd, false);
+      r1->sync.read_img_bloom = UINT64_MAX;
+      hk_sync_end_rendering(cmd, false);
+
+      /* B2: att-only barrier (oldLayout == newLayout) between face 0 and face 1. */
+      const VkImageMemoryBarrier2 b2_ibs[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = vk_image_to_handle(&cube_rt.vk),
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .image = vk_image_to_handle(&cube_ds.vk),
+         },
+      };
+      const VkDependencyInfo b2_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = b2_ibs,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &b2_dep, true);
+      T("B2 without layout transition keeps att_transition_vdm at R0",
+        cmd->sync.att_transition_vdm == r0 && cmd->sync.att_barrier_vdm == r1);
+
+      /* R2: face 1 (disjoint sub_va on color, depth, AND stencil). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt.vk, 0, 1, 2, 512, 512, area_512, false, false, true,
+         true, false, 0x60000000ull, 0x60600000ull, 0x60100000ull,
+         0x60200000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 1, 2, 512, 512, area_512, false, false, true,
+         true, false, 0x61000000ull, 0x61600000ull, 0x61100000ull,
+         0x61200000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 1, 2, 512, 512, area_512, false, false, true,
+         true, false, 0x62000000ull, 0x62180000ull, 0x62040000ull,
+         0x62080000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = cube_bloom;
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("disjoint split D32_S8 face 1 waits on R0 (B1 WAR) but NOT R1",
+        r1->sync.dep[HK_SYNC_VDM].cut == r0 &&
+        r2->sync.dep[HK_SYNC_VDM].cut == r0);
+
+      /* 2. Overlapping stencil face (face 1 again) MUST serialize on R2! */
+      hk_sync_pipeline_barrier_info(cmd, &b2_dep, true);
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt.vk, 0, 2, 3, 512, 512, area_512, false, false, true,
+         true, false, 0x60000000ull, 0x60600000ull, 0x60200000ull,
+         0x60300000ull, 0, 0);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 2, 3, 512, 512, area_512, false, false, true,
+         true, false, 0x61000000ull, 0x61600000ull, 0x61200000ull,
+         0x61300000ull, 0, 0);
+      /* Intentionally overlap stencil sub_va with R2 (face 1)! */
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_ds.vk, 0, 1, 2, 512, 512, area_512, false, false, true,
+         true, false, 0x62000000ull, 0x62180000ull, 0x62040000ull,
+         0x62080000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = cube_bloom;
+      struct hk_cs *r3 = add(cmd, false);
+      r3->sync.read_img_bloom = UINT64_MAX;
+      hk_sync_end_rendering(cmd, false);
+      T("overlapping split stencil plane strictly serializes on R2",
+        r3->sync.dep[HK_SYNC_VDM].cut == r2);
+
+      /* 3. A layout transition AFTER R3 advances att_transition_vdm to R3,
+       * so even a disjoint face R4 must wait on R3's UINT64_MAX read bloom. */
+      hk_sync_pipeline_barrier_info(cmd, &b1_dep, true);
+      T("post-R3 layout transition advances att_transition_vdm to R3",
+        cmd->sync.att_transition_vdm == r3);
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &cube_rt.vk, 0, 3, 4, 512, 512, area_512, false, false, true,
+         true, false, 0x60000000ull, 0x60600000ull, 0x60300000ull,
+         0x60400000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = cube_bloom;
+      struct hk_cs *r4 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("post-R3 layout transition serializes R4 behind R3",
+        r4->sync.dep[HK_SYNC_VDM].cut == r3);
+      T("split D32_S8 + att_transition_vdm submit resolves", submit(q, cmd));
+   }
 }
 
 static struct hk_cmd_buffer *
