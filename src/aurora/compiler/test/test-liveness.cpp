@@ -227,3 +227,75 @@ TEST(Liveness, DenseTlsSlabAndNodePoolOverflow)
    EXPECT_EQ(got_out[0], kept.value);
    ralloc_free(mem);
 }
+
+TEST(Liveness, OversizedSlabDoesNotGrowTlsCap)
+{
+   /* Build a multi-block shader whose dense liveness slab exceeds the 256 KiB
+    * per-thread TLS cap (64 blocks x 16384 SSAs -> words64=256, total64=16384,
+    * slab_words64=65792 -> 514 KiB) while still staying under the dense fast
+    * path threshold (64 * 512 = 32768 <= 1048576). Verify exact liveness and
+    * that the retained TLS slab stays bounded at <= 256 KiB. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   const unsigned nblocks = 64;
+   agx_block *blocks[64];
+   blocks[0] = agx_start_block(b->shader);
+   for (unsigned i = 1; i < nblocks; ++i) {
+      blocks[i] = agx_test_block(b->shader);
+      agx_block_add_successor(blocks[i - 1], blocks[i]);
+   }
+
+   b->cursor = agx_after_block(blocks[0]);
+   agx_index live_a = agx_mov_imm(b, 32, 0x1111);
+   for (unsigned k = 0; k < 8000; ++k)
+      agx_temp(b->shader, AGX_SIZE_32);
+   agx_index live_b = agx_mov_imm(b, 32, 0x2222);
+   for (unsigned k = 0; k < 8384; ++k)
+      agx_temp(b->shader, AGX_SIZE_32);
+
+   b->cursor = agx_after_block(blocks[nblocks - 1]);
+   agx_unit_test(b, live_a);
+   agx_unit_test(b, live_b);
+
+   const size_t words64 = DIV_ROUND_UP(b->shader->alloc, 64u);
+   const size_t slab_bytes = (4u * nblocks * words64 + words64) * sizeof(uint64_t);
+   ASSERT_GT(slab_bytes, 256u * 1024u);
+   ASSERT_LE((uint64_t)b->shader->num_blocks * BITSET_WORDS(b->shader->alloc), 1048576u);
+
+   agx_compute_liveness(b->shader);
+
+   EXPECT_LE(agx_liveness_tls_slab_bytes(), 256u * 1024u);
+
+   for (unsigned i = 1; i < nblocks - 1; ++i) {
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_in, live_a.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_in, live_b.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_out, live_a.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&blocks[i]->live_out, live_b.value));
+   }
+
+   /* Follow-up medium shader must still allocate/reuse the bounded TLS slab
+    * cleanly and compute exact liveness. */
+   void *mem2 = ralloc_context(NULL);
+   agx_builder *b2 = agx_test_builder(mem2);
+   agx_block *m0 = agx_start_block(b2->shader);
+   agx_block *m1 = agx_test_block(b2->shader);
+   agx_block *m2 = agx_test_block(b2->shader);
+   agx_block_add_successor(m0, m1);
+   agx_block_add_successor(m1, m2);
+
+   b2->cursor = agx_after_block(m0);
+   agx_index kept = agx_mov_imm(b2, 32, 0x4242);
+   for (unsigned k = 0; k < 20000; ++k)
+      agx_temp(b2->shader, AGX_SIZE_32);
+   b2->cursor = agx_after_block(m2);
+   agx_unit_test(b2, kept);
+
+   agx_compute_liveness(b2->shader);
+
+   EXPECT_GT(agx_liveness_tls_slab_bytes(), 0u);
+   EXPECT_LE(agx_liveness_tls_slab_bytes(), 256u * 1024u);
+   EXPECT_TRUE(u_sparse_bitset_test(&m1->live_in, kept.value));
+   EXPECT_TRUE(u_sparse_bitset_test(&m1->live_out, kept.value));
+   ralloc_free(mem2);
+   ralloc_free(mem);
+}

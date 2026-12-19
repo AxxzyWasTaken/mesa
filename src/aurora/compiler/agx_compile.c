@@ -19915,10 +19915,29 @@ agx3_mark_implicit_tex_coord_staging(agx_context *ctx)
        ctx->key->fs.ignore_tib_dependencies || list_length(&ctx->blocks) != 1)
       return false;
 
+   bool has_candidate = false;
+   agx_foreach_instr_global(ctx, sample) {
+      if (sample->op == AGX_OPCODE_TEXTURE_SAMPLE && sample->nr_srcs == 6 &&
+          sample->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+          sample->dim == AGX_DIM_2D && !sample->shadow && !sample->offset &&
+          !sample->sparse && sample->gather == AGX_GATHER_NONE &&
+          sample->src[0].type == AGX_INDEX_NORMAL &&
+          sample->src[0].size == AGX_SIZE_32 &&
+          agx_channels(sample->src[0]) == 2) {
+         has_candidate = true;
+         break;
+      }
+   }
+   if (!has_candidate)
+      return false;
+
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
    unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
-   if (defs == NULL || uses == NULL)
+   if (defs == NULL || uses == NULL) {
+      ralloc_free(defs);
+      ralloc_free(uses);
       return false;
+   }
 
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_ssa_src(I, s) {
@@ -19997,6 +20016,8 @@ agx3_mark_implicit_tex_coord_staging(agx_context *ctx)
       break;
    }
 
+   ralloc_free(defs);
+   ralloc_free(uses);
    return progress;
 }
 
@@ -22428,6 +22449,40 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    if (!normflt_pairs_ok || ctx->is_preamble)
+      return;
+
+   /* Both the 16-bit half-word pair path (hi_conv from BFEIL -> U16_TO_F) and
+    * the 32-bit word pair path (lanes 2..4 from BFEIL -> U32_TO_F) strictly
+    * require at least one candidate BFEIL and one candidate CONVERT. Fast-skip
+    * before allocating the 24 per-SSA analysis arrays (~224 B * ctx->alloc)
+    * and running 5 full-IR sweeps on shaders with no byte-unpack patterns. */
+   bool has_bfeil = false;
+   bool has_conv = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (!has_bfeil && I->op == AGX_OPCODE_BFEIL && I->nr_dests == 1 &&
+             I->nr_srcs == 3 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             agx_channels(I->dest[0]) == 1) {
+            has_bfeil = true;
+         } else if (!has_conv && I->op == AGX_OPCODE_CONVERT &&
+                    !I->saturate && I->nr_dests == 1 && I->nr_srcs == 2 &&
+                    I->dest[0].type == AGX_INDEX_NORMAL &&
+                    I->dest[0].size == AGX_SIZE_32 &&
+                    agx_channels(I->dest[0]) == 1 &&
+                    I->src[0].type == AGX_INDEX_IMMEDIATE &&
+                    (I->src[0].value == AGX_CONVERT_U16_TO_F ||
+                     I->src[0].value == AGX_CONVERT_U32_TO_F)) {
+            has_conv = true;
+         }
+         if (has_bfeil && has_conv)
+            break;
+      }
+      if (has_bfeil && has_conv)
+         break;
+   }
+   if (!has_bfeil || !has_conv)
       return;
 
    void *memctx = ralloc_context(NULL);
