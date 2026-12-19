@@ -699,6 +699,12 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    struct hk_api_shader *shader = cmd->state.cs.shader;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (shader && unlikely(shader->tier0_origin)) {
+      shader = shader->tier0_origin;
+      cmd->state.cs.shader = shader;
+   }
+   struct hk_api_shader *tier0_orig = shader;
+
    if (shader && unlikely(shader->sparse_bda_source) &&
        p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)) {
       struct hk_api_shader *twin = hk_sparse_bda_twin(dev, shader);
@@ -746,10 +752,26 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    if (shader && unlikely(shader->border_source) &&
        p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
       struct hk_api_shader *twin = hk_border_twin(dev, shader);
-      if (twin)
+      if (twin) {
          cmd->state.cs.shader = twin;
-      else
+         shader = twin;
+      } else {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt) &&
+       !shader->identity_copy4 && !shader->im2col_vec4 &&
+       !shader->compute_pair && !shader->compute_pair_producer &&
+       !shader->depthwise_vec4 && !shader->gemm_cmat16 &&
+       !shader->gemm_cmat32 && !shader->gemm_cmat64 &&
+       !shader->tensor_op_primary && !shader->tensor_op_secondary &&
+       !shader->byte_stencil && !shader->stencil_2d &&
+       !shader->compute_opt) {
+      struct hk_api_shader *opt =
+         __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
+      if (opt)
+         cmd->state.cs.shader = opt;
    }
 }
 

@@ -10,6 +10,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "poly/nir/poly_nir.h"
+#include "util/disk_cache.h"
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
 #include "util/macros.h"
@@ -906,6 +907,18 @@ struct hk_api_shader {
    struct hk_shader *tensor_op_primary;
    struct hk_shader *tensor_op_secondary;
    struct hk_tensor_op_info tensor_op_info;
+
+   /* Background Tier 1 re-optimization state for shaders initially compiled in
+    * Tier 0 fast-compile mode (HK_TIER0_REOPT). tier1_twin is published via
+    * __ATOMIC_RELEASE once the optimized Tier 1 binary is ready; tier0_origin
+    * points back from the Tier 1 twin to its owning Tier 0 shader so lazy
+    * emulation-twin checks still fire if device state changes later. */
+   struct hk_tier1_reopt *tier1_reopt;
+   struct hk_api_shader *tier1_twin;
+   struct hk_api_shader *tier0_origin;
+   bool is_tier0;
+   bool has_tier1_cache_key;
+   cache_key tier1_cache_key;
 
    struct hk_shader variants[];
 };

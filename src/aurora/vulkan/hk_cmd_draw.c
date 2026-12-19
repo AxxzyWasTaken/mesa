@@ -10830,6 +10830,10 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       shader = dev->null_fs;
    }
 
+   if (shader && unlikely(shader->tier0_origin))
+      shader = shader->tier0_origin;
+   struct hk_api_shader *tier0_orig = shader;
+
    if (shader &&
        unlikely(shader->sparse_bda_source || shader->lod_bias_source ||
                 shader->min_lod_source || shader->minmax_source ||
@@ -10894,33 +10898,45 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       }
    }
 
+   bool upgraded_tier1 = false;
+   if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt)) {
+      struct hk_api_shader *opt =
+         __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
+      if (opt) {
+         shader = opt;
+         upgraded_tier1 = true;
+      }
+   }
+
    if (cmd->state.gfx.shaders[stage] == shader &&
        (stage != MESA_SHADER_GEOMETRY ||
         cmd->state.gfx.folded_gs == new_folded_gs))
       return;
 
    const uint32_t stage_bit = BITFIELD_BIT(stage);
-   if (shader && shader->border_source)
+   const struct hk_api_shader *src_shader = upgraded_tier1 ? tier0_orig : shader;
+
+   if (src_shader && src_shader->border_source)
       cmd->state.gfx.border_free_stages |= stage_bit;
    else
       cmd->state.gfx.border_free_stages &= ~stage_bit;
 
-   if (shader && shader->minmax_source)
+   if (src_shader && src_shader->minmax_source)
       cmd->state.gfx.minmax_free_stages |= stage_bit;
    else
       cmd->state.gfx.minmax_free_stages &= ~stage_bit;
 
-   if (shader && shader->min_lod_source)
+   if (src_shader && src_shader->min_lod_source)
       cmd->state.gfx.min_lod_free_stages |= stage_bit;
    else
       cmd->state.gfx.min_lod_free_stages &= ~stage_bit;
 
-   if (shader && shader->sparse_bda_source)
+   if (src_shader && src_shader->sparse_bda_source)
       cmd->state.gfx.sparse_bda_free_stages |= stage_bit;
    else
       cmd->state.gfx.sparse_bda_free_stages &= ~stage_bit;
 
-   if (shader && shader->lod_bias_source)
+   if (src_shader && src_shader->lod_bias_source)
       cmd->state.gfx.lod_bias_free_stages |= stage_bit;
    else
       cmd->state.gfx.lod_bias_free_stages &= ~stage_bit;
@@ -11029,13 +11045,15 @@ hk_select_mesh_fs(struct hk_cmd_buffer *cmd)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *fs =
       gfx->fbl_fs ? gfx->fbl_fs : gfx->shaders[MESA_SHADER_FRAGMENT];
+   struct hk_api_shader *fs_orig =
+      (fs && fs->tier0_origin) ? fs->tier0_origin : fs;
    struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
    struct hk_api_shader *twin = NULL;
 
    /* A twin compiles custom-border emulation in, so it has no border twin. */
-   if (fs->mesh_source && mesh) {
+   if (fs_orig->mesh_source && mesh) {
       VkResult result =
-         hk_mesh_fs_twin(dev, fs, hk_main_mesh_variant(mesh), &twin);
+         hk_mesh_fs_twin(dev, fs_orig, hk_main_mesh_variant(mesh), &twin);
       /* vkEndCommandBuffer may only report memory errors or VK_ERROR_UNKNOWN;
        * the refusal itself was logged by vk_error. */
       if (result != VK_SUCCESS)
@@ -11111,13 +11129,15 @@ hk_select_fbl_fs(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   struct hk_api_shader *fs_orig =
+      (fs && fs->tier0_origin) ? fs->tier0_origin : fs;
    struct hk_api_shader *twin = NULL;
 
-   if (fs->fbl_source &&
+   if (fs_orig->fbl_source &&
        ((cmd->vk.dynamic_graphics_state.feedback_loops &
          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
         hk_fs_reads_zs_attachment(cmd, fs))) {
-      twin = hk_fbl_twin(hk_cmd_buffer_device(cmd), fs);
+      twin = hk_fbl_twin(hk_cmd_buffer_device(cmd), fs_orig);
       if (!twin)
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }

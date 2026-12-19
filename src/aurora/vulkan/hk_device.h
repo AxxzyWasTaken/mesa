@@ -334,6 +334,17 @@ struct hk_device {
    struct hk_compute_kick *compute_kick;
    uint32_t compute_kick_queues;
 
+   /* Background Tier 1 re-optimization queue for AGX3 shaders initially
+    * compiled in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
+   struct {
+      struct util_queue queue;
+      bool initialized;
+      bool enabled;
+      uint32_t stopping;
+      uint32_t pending_jobs;
+      uint64_t pending_bytes;
+   } reopt;
+
    struct hk_descriptor_table occlusion_queries;
    struct hk_sampler_heap samplers;
 

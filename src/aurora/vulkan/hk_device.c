@@ -30,6 +30,7 @@
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 
+#include "aurora/compiler/agx_debug.h"
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device.h"
@@ -1553,6 +1554,21 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
       NULL);
 
+   if (agx_chip_agx3bc_path(dev->dev.chip) &&
+       debug_get_bool_option("HK_TIER0_REOPT", true) &&
+       !(agx_get_compiler_debug() &
+         (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT))) {
+      const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
+      const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
+      if (util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,
+                          UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                             UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+                          NULL)) {
+         dev->reopt.initialized = true;
+         dev->reopt.enabled = true;
+      }
+   }
+
    return VK_SUCCESS;
 
 fail_null_fs:
@@ -1637,6 +1653,16 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * application did not wait for. Bounded, so a submission that cannot
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
+
+   /* Stop and drain any background Tier 1 re-optimization jobs before tearing
+    * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */
+   if (dev->reopt.initialized) {
+      __atomic_store_n(&dev->reopt.stopping, 1, __ATOMIC_RELEASE);
+      dev->reopt.enabled = false;
+      util_queue_finish(&dev->reopt.queue);
+      util_queue_destroy(&dev->reopt.queue);
+      dev->reopt.initialized = false;
+   }
 
    /* Finishes the running compiles and signals the queued ones without
     * running them, before any shader they would link is destroyed. */
