@@ -378,6 +378,22 @@ format_channel_mask(enum pipe_format fmt)
    return mask;
 }
 
+void
+hk_fs2cs_normalize_clear_color(enum pipe_format fmt, const uint32_t in[4],
+                               uint32_t out[4])
+{
+   const struct util_format_description *desc = util_format_description(fmt);
+   const uint32_t one = util_format_is_pure_integer(fmt) ? 1u : fui(1.0f);
+   for (unsigned c = 0; c < 4; ++c) {
+      if (desc->swizzle[c] == PIPE_SWIZZLE_0)
+         out[c] = 0u;
+      else if (desc->swizzle[c] == PIPE_SWIZZLE_1)
+         out[c] = one;
+      else
+         out[c] = in[c];
+   }
+}
+
 static bool
 fs2cs_topology_and_count_ok(VkPrimitiveTopology topo, uint32_t count,
                             uint8_t *topo_out)
@@ -853,6 +869,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    uint32_t load_clear_mask = 0;
    bool any_dst_read = false;
    bool rt_needs_dst[HK_FS2CS_MAX_RTS] = {false};
+   enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
 
    for (unsigned i = 0; i < rt_count; ++i) {
       if (dyn->cal.color_map[i] >= HK_FS2CS_MAX_RTS) {
@@ -872,6 +889,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
          return false;
       }
+      rt_fmts[i] = rt_fmt;
       const uint8_t req_mask = format_channel_mask(rt_fmt);
       const struct vk_color_blend_attachment_state cb = dyn->cb.attachments[i];
 
@@ -1105,8 +1123,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .index_size_B = ib_size_B,
    };
    for (unsigned i = 0; i < rt_count; ++i) {
-      for (unsigned c = 0; c < 4; ++c)
-         params.clear_color[i][c] = render->color_att[i].clear_colour[c];
+      hk_fs2cs_normalize_clear_color(rt_fmts[i],
+                                     render->color_att[i].clear_colour,
+                                     params.clear_color[i]);
    }
 
    const size_t pbe_upload_B =

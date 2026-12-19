@@ -10,6 +10,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "hk_fs2cs.h"
 #include "hk_shader.h"
+#include "util/u_math.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -1312,6 +1313,43 @@ check_blend_and_partial_writemask(void)
    ralloc_free(vs);
 }
 
+static void
+check_clear_color_normalization(void)
+{
+   const uint32_t raw_f[4] = {fui(0.25f), fui(0.5f), fui(0.75f), fui(0.0f)};
+   uint32_t out[4];
+
+   /* Full RGBA / BGRA formats keep all 4 channels verbatim. */
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R8G8B8A8_UNORM, raw_f, out);
+   CHECK(out[0] == raw_f[0] && out[1] == raw_f[1] && out[2] == raw_f[2] &&
+         out[3] == raw_f[3]);
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_B8G8R8A8_UNORM, raw_f, out);
+   CHECK(out[0] == raw_f[0] && out[1] == raw_f[1] && out[2] == raw_f[2] &&
+         out[3] == raw_f[3]);
+
+   /* Alpha-less float/norm formats force missing alpha to 1.0f so LOAD_OP_CLEAR
+    * + DST_ALPHA / ONE_MINUS_DST_ALPHA / SRC_ALPHA_SATURATE matches txf. */
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R8G8B8X8_UNORM, raw_f, out);
+   CHECK(out[0] == raw_f[0] && out[1] == raw_f[1] && out[2] == raw_f[2] &&
+         out[3] == fui(1.0f));
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R11G11B10_FLOAT, raw_f, out);
+   CHECK(out[0] == raw_f[0] && out[1] == raw_f[1] && out[2] == raw_f[2] &&
+         out[3] == fui(1.0f));
+
+   /* 1- and 2-channel formats zero missing RGB channels and set alpha to 1.0f. */
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R8_UNORM, raw_f, out);
+   CHECK(out[0] == raw_f[0] && out[1] == 0u && out[2] == 0u &&
+         out[3] == fui(1.0f));
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R16G16_FLOAT, raw_f, out);
+   CHECK(out[0] == raw_f[0] && out[1] == raw_f[1] && out[2] == 0u &&
+         out[3] == fui(1.0f));
+
+   /* Pure integer formats normalize missing channels to 0u / 1u. */
+   const uint32_t raw_u[4] = {7u, 9u, 11u, 0u};
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R8_UINT, raw_u, out);
+   CHECK(out[0] == 7u && out[1] == 0u && out[2] == 0u && out[3] == 1u);
+}
+
 int
 main(void)
 {
@@ -1328,6 +1366,7 @@ main(void)
    check_depth_clamp_and_clip_separation();
    check_mrt_and_color_map_remapping();
    check_blend_and_partial_writemask();
+   check_clear_color_normalization();
 
    glsl_type_singleton_decref();
    return 0;

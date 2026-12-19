@@ -204,6 +204,11 @@ bool hk_image_view_pack_fs2cs_tex(struct hk_device *dev,
                                   const struct hk_image_view *view,
                                   struct hk_native_texture_descriptor *out);
 
+/* Normalize clear color channels absent from `fmt` to match texture fetch
+ * swizzles (0 for missing RGB, 1.0f / 1u for missing alpha). */
+void hk_fs2cs_normalize_clear_color(enum pipe_format fmt, const uint32_t in[4],
+                                    uint32_t out[4]);
+
 /* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t count, uint32_t instance_count,
