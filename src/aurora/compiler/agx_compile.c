@@ -13389,6 +13389,99 @@ agx_nir_umul_high32(nir_builder *b, nir_def *x, nir_def *y)
    return nir_iadd(b, hi, nir_iadd(b, nir_ushr(b, w1, shift), w2));
 }
 
+static void
+split_u64_for_imul(nir_builder *b, nir_def *v, nir_scalar s, nir_def **lo,
+                   nir_def **hi)
+{
+   if (nir_scalar_is_const(s)) {
+      uint64_t c = nir_scalar_as_uint(s);
+      *lo = nir_imm_int(b, (uint32_t)c);
+      *hi = (c >> 32) ? nir_imm_int(b, (uint32_t)(c >> 32)) : NULL;
+      return;
+   }
+
+   if (nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_u2u64) {
+         nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+         nir_def *d = nir_channel(b, src.def, src.comp);
+         *lo = src.def->bit_size == 32 ? d : nir_u2u32(b, d);
+         *hi = NULL;
+         return;
+      }
+      if (op == nir_op_pack_64_2x32_split) {
+         nir_scalar slo = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar shi = nir_scalar_chase_alu_src(s, 1);
+         *lo = nir_channel(b, slo.def, slo.comp);
+         *hi = (nir_scalar_is_const(shi) && nir_scalar_as_uint(shi) == 0)
+                  ? NULL
+                  : nir_channel(b, shi.def, shi.comp);
+         return;
+      }
+   }
+
+   *lo = nir_unpack_64_2x32_split_x(b, v);
+   *hi = nir_unpack_64_2x32_split_y(b, v);
+}
+
+static bool
+is_i32_widened_for_imul(nir_scalar s)
+{
+   if (nir_scalar_is_const(s)) {
+      int64_t c = nir_scalar_as_int(s);
+      return c >= INT32_MIN && c <= INT32_MAX;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_i2i64) {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return src.def->bit_size <= 32;
+   }
+   if (op == nir_op_u2u64) {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return src.def->bit_size < 32;
+   }
+   if (op == nir_op_pack_64_2x32_split) {
+      nir_scalar slo = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar shi = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_alu(shi) && nir_scalar_alu_op(shi) == nir_op_ishr) {
+         nir_scalar sh_src =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(shi, 0));
+         nir_scalar sh_amt = nir_scalar_chase_alu_src(shi, 1);
+         if (nir_scalar_equal(sh_src, slo) && nir_scalar_is_const(sh_amt) &&
+             (nir_scalar_as_uint(sh_amt) & 31) == 31)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static nir_def *
+extract_i32_for_imul(nir_builder *b, nir_scalar s)
+{
+   if (nir_scalar_is_const(s))
+      return nir_imm_int(b, (int32_t)nir_scalar_as_int(s));
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_i2i64) {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      nir_def *d = nir_channel(b, src.def, src.comp);
+      return src.def->bit_size == 32 ? d : nir_i2i32(b, d);
+   }
+   if (op == nir_op_u2u64) {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return nir_u2u32(b, nir_channel(b, src.def, src.comp));
+   }
+
+   assert(op == nir_op_pack_64_2x32_split);
+   nir_scalar slo = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   return nir_channel(b, slo.def, slo.comp);
+}
+
 static nir_def *
 agx_nir_lower_imul64_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -13405,20 +13498,54 @@ agx_nir_lower_imul64_instr(nir_builder *b, nir_instr *instr, void *data)
       }
       return nir_pack_64_2x32_split(b, nir_imul(b, x, y), hi);
    }
-   nir_def *xl = nir_unpack_64_2x32_split_x(b, x);
-   nir_def *xh = nir_unpack_64_2x32_split_y(b, x);
-   nir_def *yl = nir_unpack_64_2x32_split_x(b, y);
-   nir_def *yh = nir_unpack_64_2x32_split_y(b, y);
-   nir_def *cross = nir_iadd(b, nir_imul(b, xl, yh), nir_imul(b, xh, yl));
+
+   nir_scalar sx = nir_scalar_chase_movs(nir_scalar_resolved(x, 0));
+   nir_scalar sy = nir_scalar_chase_movs(nir_scalar_resolved(y, 0));
+   if ((nir_scalar_is_const(sx) && nir_scalar_as_uint(sx) == 0) ||
+       (nir_scalar_is_const(sy) && nir_scalar_as_uint(sy) == 0))
+      return nir_imm_int64(b, 0);
+
+   /* Sign-extended 32x32->64 products map directly to imul_2x32_64 without
+    * sign-word extraction or cross-term multiplies. */
+   nir_def *xl, *xh, *yl, *yh;
+   split_u64_for_imul(b, x, sx, &xl, &xh);
+   split_u64_for_imul(b, y, sy, &yl, &yh);
+
+   if (!xh && !yh) {
+      if (*native_2x32)
+         return nir_umul_2x32_64(b, xl, yl);
+      return nir_pack_64_2x32_split(b, nir_imul(b, xl, yl),
+                                    agx_nir_umul_high32(b, xl, yl));
+   }
+
+   if (is_i32_widened_for_imul(sx) && is_i32_widened_for_imul(sy)) {
+      nir_def *xs = extract_i32_for_imul(b, sx);
+      nir_def *ys = extract_i32_for_imul(b, sy);
+      if (*native_2x32)
+         return nir_imul_2x32_64(b, xs, ys);
+
+      nir_def *hi = agx_nir_umul_high32(b, xs, ys);
+      hi = nir_isub(b, hi, nir_iand(b, nir_ishr_imm(b, xs, 31), ys));
+      hi = nir_isub(b, hi, nir_iand(b, nir_ishr_imm(b, ys, 31), xs));
+      return nir_pack_64_2x32_split(b, nir_imul(b, xs, ys), hi);
+   }
+
+   nir_def *c0 = yh ? nir_imul(b, xl, yh) : NULL;
+   nir_def *c1 = xh ? nir_imul(b, xh, yl) : NULL;
+   nir_def *cross = (c0 && c1) ? nir_iadd(b, c0, c1) : (c0 ? c0 : c1);
 
    if (*native_2x32) {
       nir_def *low = nir_umul_2x32_64(b, xl, yl);
+      if (!cross)
+         return low;
       return nir_pack_64_2x32_split(
          b, nir_unpack_64_2x32_split_x(b, low),
          nir_iadd(b, nir_unpack_64_2x32_split_y(b, low), cross));
    }
 
-   nir_def *hi = nir_iadd(b, agx_nir_umul_high32(b, xl, yl), cross);
+   nir_def *hi = agx_nir_umul_high32(b, xl, yl);
+   if (cross)
+      hi = nir_iadd(b, hi, cross);
 
    return nir_pack_64_2x32_split(b, nir_imul(b, xl, yl), hi);
 }
@@ -16075,9 +16202,14 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    /* Only lower int64 after optimizing address arithmetic, so that u2u64/i2i64
-    * conversions remain.
+    * conversions remain. Lower any 64-bit multiplies left over from address
+    * lowering while u2u64/i2i64 are still intact so widened 32x32->64 products
+    * map directly to native umul_2x32_64 / imul_2x32_64 before int64 lowering.
     */
    progress = false;
+   if ((agx3b || m5) &&
+       !(nir->options->lower_int64_options & nir_lower_imul64))
+      NIR_PASS(progress, nir, agx_nir_lower_imul64, true);
    if (byte_indices)
       NIR_PASS(progress, nir, agx_nir_scalarize_int64);
    /* Normalized 64-bit division instead of nir_lower_int64's fully
@@ -16534,11 +16666,11 @@ pre_preamble:
    /* Passes below must not introduce new 16-bit float arithmetic or
     * conversions that rely on RoundingModeRTZ(16) or DenormFlushToZero(16). */
 
-   /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
-    * Lower remaining 64x64 multiplies before fusion turns x * 3 into one; the
-    * normal late multiply pass cannot recognize fused backend opcodes. Keep
-    * native 32x32->64 products whole for AGX3B's grounded dest_64 imadd. */
-   if (byte_indices)
+   /* AGX3 cannot encode 64-bit shifted adds. Lower remaining 64x64 multiplies
+    * before fusion turns x * 3 into one; the normal late multiply pass cannot
+    * recognize fused backend opcodes. Keep native 32x32->64 products whole for
+    * AGX3's grounded dest_64 imadd. */
+   if (byte_indices || m5)
       NIR_PASS(late_progress, nir, agx_nir_lower_imul64, true);
 
    /* Before the shift fusions below rewrite the byte extracts it matches. */
@@ -29327,6 +29459,7 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
     * 64-bit address and invocation-ID calculations. */
    state->source_iadd64 = agx_nir_has_alu64(nir, nir_op_iadd);
    state->source_imul64 = agx_nir_has_alu64(nir, nir_op_imul) ||
+                          agx_nir_has_alu64(nir, nir_op_amul) ||
                           agx_nir_has_alu64(nir, nir_op_umul_2x32_64) ||
                           agx_nir_has_alu64(nir, nir_op_imul_2x32_64);
 
@@ -29783,9 +29916,16 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(post_opt_progress, nir, agx_nir_lower_g18_tile_samples,
                key->fs.nr_samples);
 
-   if (is_agx3 && source_imul64)
-      NIR_PASS(post_opt_progress, nir, agx_nir_lower_imul64,
+   if (is_agx3 && source_imul64) {
+      bool lowered_imul64 = false;
+      NIR_PASS(lowered_imul64, nir, agx_nir_lower_imul64,
                native_wide_product);
+      if (lowered_imul64) {
+         post_opt_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    /* AGX_G17P_UNIFORM_DMA: only when no preamble is formed. Turning UBO loads
     * inside compact short-circuit branches into load_preamble makes those
