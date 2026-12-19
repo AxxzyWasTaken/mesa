@@ -782,6 +782,95 @@ check_2tri_overlap_order_t1_wins(void)
 }
 
 static void
+check_varying_primitive_id_strip(void)
+{
+   /* Vulkan SPIR-V -> NIR delivers fragment gl_PrimitiveID as load_input at
+    * VARYING_SLOT_PRIMITIVE_ID before backend lowering. On a 4-vertex
+    * fullscreen TRIANGLE_STRIP (two triangles, prim 0 and prim 1), FS2CS must:
+    *  1. route VARYING_SLOT_PRIMITIVE_ID to fs_prim_id (not an unwritten VS
+    *     varying that folds to 0), and
+    *  2. skip the convex-quad single-tri fast path (which hardcodes prim_id=0).
+    */
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "quad_strip_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *x = nir_bcsel(&vb, nir_ine_imm(&vb, nir_iand_imm(&vb, vid, 1), 0),
+                          nir_imm_float(&vb, 1.0f), nir_imm_float(&vb, -1.0f));
+   nir_def *y = nir_bcsel(&vb, nir_ine_imm(&vb, nir_iand_imm(&vb, vid, 2), 0),
+                          nir_imm_float(&vb, 1.0f), nir_imm_float(&vb, -1.0f));
+   nir_def *pos =
+      nir_vec4(&vb, x, y, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+   nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "varying_prim_id_fs");
+   nir_io_semantics pid_sem = {
+      .location = VARYING_SLOT_PRIMITIVE_ID,
+      .num_slots = 1,
+   };
+   nir_def *pid = nir_load_input(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                 .io_semantics = pid_sem,
+                                 .dest_type = nir_type_uint32);
+   nir_def *tag = nir_bcsel(&fb, nir_ieq_imm(&fb, pid, 1),
+                            nir_imm_int(&fb, 0x3333),
+                            nir_imm_int(&fb, 0x4444));
+   nir_def *col = nir_vec4(&fb, tag, nir_imm_int(&fb, 0), nir_imm_int(&fb, 0),
+                           nir_imm_int(&fb, 1));
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, col, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_uint32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   CHECK(hk_fs2cs_vs_eligible(vb.shader));
+   CHECK(hk_fs2cs_fs_eligible(fb.shader, NULL));
+
+   struct hk_fs2cs_key key = {
+      .vs_id = 62,
+      .fs_id = 63,
+      .num_verts = 4,
+      .topology = HK_FS2CS_TOPO_TRI_STRIP,
+      .rt_count = 1,
+      .pbe_set = 1,
+      .rts = { make_rt_key(HK_FS2CS_RT_UINT, 0) },
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vb.shader, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+
+   /* Must emit a non-constant selection reaching 0x3333 (prim 1) and must NOT
+    * take the convex-quad fast path (which emits a second store with prim=0). */
+   unsigned stores = 0;
+   bool saw_prim1_tag = false;
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_load_const) {
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               for (unsigned c = 0; c < lc->def.num_components; ++c) {
+                  if (lc->def.bit_size == 32 && lc->value[c].u32 == 0x3333)
+                     saw_prim1_tag = true;
+               }
+            }
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_bindless_image_store) {
+               stores++;
+            }
+         }
+      }
+   }
+   CHECK(stores == 1);
+   CHECK(saw_prim1_tag);
+
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
+static void
 check_flat_f16_varying_narrowing(void)
 {
    /* VS loads dynamic f16 and u16 from a global constant address so they cannot
@@ -2005,6 +2094,7 @@ main(void)
    check_build_non_uniform_fallback_and_affine_ddx();
    check_back_face_agx_lowering();
    check_2tri_overlap_order_t1_wins();
+   check_varying_primitive_id_strip();
    check_flat_f16_varying_narrowing();
    check_frag_coord_center();
    check_depth_clamp_and_clip_separation();
