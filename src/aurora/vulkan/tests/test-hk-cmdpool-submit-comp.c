@@ -246,6 +246,15 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
    assert(hk_cmd_pool_scaled_max(256, 1024) == 1);
    assert(hk_cmd_pool_scaled_max(256, 1025) == 0);
 
+   /* Sub-allocated span caches retain a small floor (>= 8) under high pool
+    * counts so active pools do not bounce spans through global slab locks. */
+   assert(hk_cmd_pool_scaled_span_max(256, 1) == 256);
+   assert(hk_cmd_pool_scaled_span_max(256, 8) == 128);
+   assert(hk_cmd_pool_scaled_span_max(256, 128) == 8);
+   assert(hk_cmd_pool_scaled_span_max(256, 1025) == 8);
+   assert(hk_cmd_pool_scaled_span_max(32, 129) == 8);
+   assert(hk_cmd_pool_scaled_span_max(4, 100) == 4);
+
    struct hk_instance inst;
    struct hk_physical_device pdev;
    struct hk_device dev;

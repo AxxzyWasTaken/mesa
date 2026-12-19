@@ -86,7 +86,7 @@ hk_descriptor_table_alloc_single(struct hk_device *dev,
    table->bo = new_bo;
    table->map = map;
    table->base_va = new_bo->va->addr;
-   table->alloc = new_alloc;
+   __atomic_store_n(&table->alloc, new_alloc, __ATOMIC_RELEASE);
    return VK_SUCCESS;
 }
 
@@ -141,8 +141,10 @@ hk_descriptor_table_add_chunk_locked(struct hk_device *dev,
 
    table->chunks[table->chunk_count] = bo;
    table->chunk_maps[table->chunk_count] = map;
-   table->chunk_count++;
-   table->alloc += chunk_entries;
+   __atomic_store_n(&table->chunk_count, table->chunk_count + 1,
+                    __ATOMIC_RELEASE);
+   __atomic_store_n(&table->alloc, table->alloc + chunk_entries,
+                    __ATOMIC_RELEASE);
    return VK_SUCCESS;
 }
 

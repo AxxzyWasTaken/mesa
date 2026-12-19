@@ -411,7 +411,7 @@ hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
 
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_max(
+   const unsigned max_free = hk_cmd_pool_scaled_span_max(
       hk_cmd_pool_ioto_span_cache_max(&dev->dev), num_pools);
    if (pool->num_free_ioto_spans < max_free) {
       list_add(&allocation->link, &pool->free_ioto_spans);
@@ -466,7 +466,7 @@ hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
 
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
-   const unsigned max_free = hk_cmd_pool_scaled_max(
+   const unsigned max_free = hk_cmd_pool_scaled_span_max(
       hk_cmd_pool_vdm_span_cache_max(&dev->dev), num_pools);
    if (allocation->slab->class == HK_CMD_SLAB_VDM &&
        allocation->size == HK_G17P_VDM_UPLOAD_CHUNK_SIZE &&
@@ -744,7 +744,7 @@ hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
    const uint32_t num_pools = MAX2(p_atomic_read(&dev->num_cmd_pools), 1u);
    const unsigned max_free = hk_cmd_pool_scaled_max(
       hk_cmd_pool_bo_cache_max(&dev->dev, type), num_pools);
-   const unsigned max_free_spans = hk_cmd_pool_scaled_max(
+   const unsigned max_free_spans = hk_cmd_pool_scaled_span_max(
       hk_cmd_pool_span_cache_max(&dev->dev, type), num_pools);
 
    struct list_head overflow;

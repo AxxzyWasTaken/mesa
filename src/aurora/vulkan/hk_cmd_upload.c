@@ -197,51 +197,35 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       memcpy((uint8_t *)root_ptr.cpu + tail_B, (const uint8_t *)root + tail_B,
              root_size - tail_B);
 
-   /* CPU write-back roots need explicit CPU-to-GPU publication. When a
-    * trimmed compute root skips the dead union.draw gap, defer cleaning to
-    * hk_cmd_buffer_publish_cached_uploads() by marking both written spans
-    * ([0, cs_end_B) and [push_off_B, head_B)) dirty on root_bo instead of
-    * issuing two synchronous inline flushes per compute dispatch. Otherwise,
-    * when the upload is contiguous (no unused dynamic_buffers hole) or the
-    * hole is small (<= 256 B), defer cleaning in the same way so adjacent
-    * roots clean each cache line once linearly after stores drain. Larger
-    * holes still clean only the written head/tail inline. */
+   /* CPU write-back roots need explicit CPU-to-GPU publication. Defer cleaning
+    * to hk_cmd_buffer_publish_cached_uploads() by marking the written range
+    * dirty on root_bo so adjacent roots clean each cache line once linearly
+    * after stores drain instead of issuing synchronous inline flushes per
+    * draw/dispatch. */
    if (root_cached && util_has_cache_ops()) {
-      const size_t hole_B = tail_B > head_B ? tail_B - head_B : 0;
-      if (skip_draw_gap) {
-         struct hk_cmd_bo *root_bo =
-            hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
-         if (likely(root_bo != NULL)) {
-            const uint32_t rel_off =
-               (uint32_t)((const uint8_t *)root_ptr.cpu -
-                          (const uint8_t *)root_bo->map);
+      struct hk_cmd_bo *root_bo =
+         hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
+      if (likely(root_bo != NULL)) {
+         const uint32_t rel_off =
+            (uint32_t)((const uint8_t *)root_ptr.cpu -
+                       (const uint8_t *)root_bo->map);
+         if (skip_draw_gap) {
             hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)cs_end_B);
             hk_cmd_bo_mark_dirty(root_bo, rel_off + (uint32_t)push_off_B,
                                  (uint32_t)(head_B - push_off_B));
-            cmd->uploader.root.needs_clean = true;
-         } else if (hk_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
-            /* Main uploader BOs are cleaned in full at command-buffer publish. */
-            cmd->uploader.main.needs_clean = true;
          } else {
-            util_flush_range_no_fence(root_ptr.cpu, cs_end_B);
-            util_flush_range_no_fence((uint8_t *)root_ptr.cpu + push_off_B,
-                                      head_B - push_off_B);
-         }
-      } else if (tail_B >= root_size || hole_B <= 256) {
-         struct hk_cmd_bo *root_bo =
-            hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
-         if (likely(root_bo != NULL)) {
-            const uint32_t rel_off =
-               (uint32_t)((const uint8_t *)root_ptr.cpu -
-                          (const uint8_t *)root_bo->map);
             hk_cmd_bo_mark_dirty(root_bo, rel_off, (uint32_t)root_size);
-            cmd->uploader.root.needs_clean = true;
-         } else if (hk_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
-            /* Main uploader BOs are cleaned in full at command-buffer publish. */
-            cmd->uploader.main.needs_clean = true;
-         } else {
-            util_flush_range_no_fence(root_ptr.cpu, root_size);
          }
+         cmd->uploader.root.needs_clean = true;
+      } else if (hk_uploader_find_bo(&cmd->uploader.main, root_ptr.cpu)) {
+         /* Main uploader BOs are cleaned in full at command-buffer publish. */
+         cmd->uploader.main.needs_clean = true;
+      } else if (skip_draw_gap) {
+         util_flush_range_no_fence(root_ptr.cpu, cs_end_B);
+         util_flush_range_no_fence((uint8_t *)root_ptr.cpu + push_off_B,
+                                   head_B - push_off_B);
+      } else if (tail_B >= root_size) {
+         util_flush_range_no_fence(root_ptr.cpu, root_size);
       } else {
          util_flush_range_no_fence(root_ptr.cpu, head_B);
          util_flush_range_no_fence((uint8_t *)root_ptr.cpu + tail_B,
