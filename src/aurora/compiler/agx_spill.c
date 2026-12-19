@@ -396,14 +396,15 @@ is_uniform_mov(const agx_instr *I)
 }
 
 /*
- * The AGX3B and AGX3C copy forms can read any even uniform pair into any
- * 32-bit register. Post-RA lowering splits 64-bit copies into two of these
- * word copies. AGX2 reads uniforms with its own bitop. On G18G (AGX3C
- * re-encoded as agx3d, emit_agx3d), a rematerialized copy is placed under
- * register pressure, where
- * its destination is often at or above half 128, and agx3d copies into those
- * destinations have not been verified to execute correctly (the direct agx3d
- * encoder, agx3_copy_encode_uniform_to_reg32, only emits lower ones).
+ * The AGX3B and AGX3C copy forms read even uniforms into any 16-bit or 32-bit
+ * register across the full 256-half file (ep0 below half 128, ep1 at or above
+ * half 128 via agx3_copy_encode_uniform_to_reg16/32). Post-RA lowering splits
+ * 64-bit copies into two word copies. AGX2 reads uniforms with its own bitop.
+ * On G18G (AGX3C re-encoded as agx3d, emit_agx3d), a rematerialized copy is
+ * placed under register pressure, where its destination is often at or above
+ * half 128, and agx3d copies into those destinations have not been verified to
+ * execute correctly (the direct agx3d encoder, agx3_copy_encode_uniform_to_reg32,
+ * only emits lower ones).
  */
 bool
 agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
@@ -415,10 +416,8 @@ agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
             !agx_is_g18g(&ctx->key->dev))) &&
           !ctx->is_preamble && !ctx->uniforms_written &&
           is_uniform_mov(I) && agx_channels(I->dest[0]) == 1 &&
-          (I->dest[0].size == AGX_SIZE_32 || I->dest[0].size == AGX_SIZE_64 ||
-           (I->dest[0].size == AGX_SIZE_16 &&
-            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
-             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C))) &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32 ||
+           I->dest[0].size == AGX_SIZE_64) &&
           I->src[0].value <= AGX_NUM_UNIFORMS - agx_size_align_16(I->src[0].size) &&
           !(I->src[0].value & 1);
 }
