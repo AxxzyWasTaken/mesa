@@ -534,7 +534,10 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                                             : AGX_SHADE_MODEL_LINEAR;
          } else if (b.explicit_vertex) {
             assert(b.vertex <= 2);
-            unsigned hw_vertex = (provoking_vertex + b.vertex) % 3;
+            /* Only first-provoking triangle fans (provoking == 1) rotate the
+             * Vulkan PerVertexKHR vertex order relative to hardware (0,1,2). */
+            unsigned hw_vertex =
+               provoking_vertex == 1 ? (b.vertex + 1) % 3 : b.vertex;
             cfg.shade_model = translate_flat_shade_model(hw_vertex);
          } else {
             cfg.shade_model = translate_flat_shade_model(provoking_vertex);

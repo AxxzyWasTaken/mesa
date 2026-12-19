@@ -254,6 +254,7 @@ fs_intrinsic_allowed(const nir_intrinsic_instr *intr)
    case nir_intrinsic_load_frag_invocation_count:
    case nir_intrinsic_load_frag_shading_rate:
    case nir_intrinsic_load_is_first_fan_agx:
+   case nir_intrinsic_load_is_point_agx:
       return false;
 
    case nir_intrinsic_load_interpolated_input: {

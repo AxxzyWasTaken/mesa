@@ -2620,6 +2620,10 @@ system_value("clip_z_coeff", 1)
 # This affects flatshading, which is defined weirdly for fans with first.
 system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
+# True if drawing point primitives on HAL300 explicit-vertex PerVertexKHR
+# paths, where FLAT_VERTEX_1 places the vertex value in coefficient A.
+system_value("is_point_agx", 1, bit_sizes=[1])
+
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
 # A direct refit versions its reads on the execution-time sparse page count.
