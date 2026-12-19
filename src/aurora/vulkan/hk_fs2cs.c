@@ -438,9 +438,17 @@ fs2cs_topology_and_count_ok(VkPrimitiveTopology topo, uint32_t count,
    }
 }
 
-static bool
-fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
-                        struct hk_shader **fs_out)
+static inline bool
+fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
+{
+   return api && api->late_desc_lazy_twin &&
+          (api->border_source || api->minmax_source || api->min_lod_source ||
+           api->lod_bias_source || api->long_texel_source);
+}
+
+bool
+hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
+                           struct hk_shader **fs_out)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    if (!gfx->shaders[MESA_SHADER_VERTEX] || !gfx->shaders[MESA_SHADER_FRAGMENT])
@@ -449,6 +457,16 @@ fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TASK] || gfx->shaders[MESA_SHADER_MESH])
+      return false;
+
+   /* Refuse late-descriptor lazy-twin VS/FS shaders with an unpromoted source:
+    * FS2CS emits a fused compute dispatch without recording an hk_lazy_twin_site,
+    * so submit-time patching could not upgrade it if emulation activates after
+    * vkEndCommandBuffer(). */
+   if (unlikely(fs2cs_shader_has_late_lazy_source(
+                   gfx->shaders[MESA_SHADER_VERTEX]) ||
+                fs2cs_shader_has_late_lazy_source(
+                   gfx->shaders[MESA_SHADER_FRAGMENT])))
       return false;
 
    /* Refuse when a bound VS or FS still needs lazy twin promotion
@@ -646,7 +664,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    struct hk_shader *vs = NULL, *fs = NULL;
-   if (!fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
+   if (!hk_fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
       return false;
    }
@@ -874,7 +892,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
 
    struct hk_shader *vs = NULL, *fs = NULL;
-   if (!fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
+   if (!hk_fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
       return false;
    }

@@ -22478,6 +22478,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             obj->minmax_source->key.mesh.default_layer = m5_default_layer;
          if (obj->min_lod_source)
             obj->min_lod_source->key.mesh.default_layer = m5_default_layer;
+         if (obj->lod_bias_source)
+            obj->lod_bias_source->key.mesh.default_layer = m5_default_layer;
+         if (obj->long_texel_source)
+            obj->long_texel_source->key.mesh.default_layer = m5_default_layer;
          if (obj->sparse_bda_source)
             obj->sparse_bda_source->key.mesh.default_layer = m5_default_layer;
       }

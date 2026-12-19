@@ -25906,6 +25906,36 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
       u_foreach_bit(stage, gfx->sparse_bda_free_stages)
          hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
    }
+   if (unlikely(gfx->lod_bias_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation)) {
+      u_foreach_bit(stage, gfx->lod_bias_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (unlikely(gfx->long_texel_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->long_texel_buffer)) {
+      u_foreach_bit(stage, gfx->long_texel_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (unlikely(gfx->min_lod_free_stages) &&
+       (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
+        gfx->min_lod_unemulated_mask)) {
+      const uint32_t free_stages = gfx->min_lod_free_stages;
+      u_foreach_bit(stage, free_stages) {
+         struct hk_api_shader *s = gfx->shaders[stage];
+         if (s && hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), s))
+            hk_cmd_bind_graphics_shader(cmd, stage, s);
+      }
+   }
+   if (unlikely(gfx->minmax_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
+      u_foreach_bit(stage, gfx->minmax_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
+   if (unlikely(gfx->border_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
+      u_foreach_bit(stage, gfx->border_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+   }
    struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
    const bool sw_task = task_api && agx_chip_gen1_mesh(dev->dev.chip);
    if (!gfx->shaders[MESA_SHADER_MESH] ||

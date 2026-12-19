@@ -19,9 +19,11 @@
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/vulkan/hk_agx3_vdm_decode.h"
+#include "aurora/vulkan/hk_cmd_buffer.h"
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
+#include "aurora/vulkan/hk_fs2cs.h"
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_shader.h"
@@ -376,6 +378,9 @@ compile_one(struct hk_device *dev, nir_shader *nir,
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
    struct vk_shader_compile_info info = {
       .stage = nir->info.stage,
+      .next_stage_mask = nir->info.stage == MESA_SHADER_VERTEX
+                            ? VK_SHADER_STAGE_FRAGMENT_BIT
+                            : 0,
       .nir = nir,
       .robustness = &dev->vk.robustness_state,
       .set_layout_count = layout ? 1 : 0,
@@ -856,6 +861,139 @@ check_chip_matrix(void)
    destroy_fake_device(instance, pdev, dev);
 }
 
+static nir_shader *
+build_fullscreen_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "fs2cs_vs");
+   b.shader->info.internal = false;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *u = nir_u2f32(&b, nir_ishl_imm(&b, nir_iand_imm(&b, vid, 1), 1));
+   nir_def *v = nir_u2f32(&b, nir_iand_imm(&b, vid, 2));
+   nir_def *pos = nir_vec4(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, u, 2.0f), -1.0f),
+                           nir_fadd_imm(&b, nir_fmul_imm(&b, v, 2.0f), -1.0f),
+                           nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   nir_io_semantics out_sem = {
+      .location = VARYING_SLOT_POS,
+      .num_slots = 1,
+   };
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_uint_tbuf_fs(const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "%s", name);
+   b.shader->info.internal = false;
+
+   const struct glsl_type *buf_type =
+      glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false, GLSL_TYPE_UINT);
+   nir_variable *tbuf_var =
+      nir_variable_create(b.shader, nir_var_uniform, buf_type, "tbuf");
+   tbuf_var->data.descriptor_set = 0;
+   tbuf_var->data.binding = 0;
+
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tbuf_var);
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+   txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+   txf->op = nir_texop_txf;
+   txf->coord_components = 1;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_f2u32(&b, nir_channel(&b, fc, 0)));
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   nir_io_semantics out_sem = {
+      .location = FRAG_RESULT_DATA0,
+      .num_slots = 1,
+   };
+   nir_store_output(&b, nir_u2f32(&b, &txf->def), nir_imm_int(&b, 0),
+                    .io_semantics = out_sem, .write_mask = 0xf,
+                    .src_type = nir_type_float32);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static void
+check_fs2cs_and_graphics_rebind(void)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(AGX_CHIP_G17S, false, &instance, &pdev, &dev);
+
+   const VkDescriptorType types[1] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+   };
+   const VkDescriptorBindingFlags uab_flags[1] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   struct hk_descriptor_set_layout *static_layout =
+      create_layout(pdev, 1, types, NULL, 0);
+   struct hk_descriptor_set_layout *uab_layout =
+      create_layout(pdev, 1, types, uab_flags, 0);
+
+   p_atomic_set(&pdev->long_texel_buffer, 0);
+   struct hk_api_shader *vs =
+      compile_one(dev, build_fullscreen_vs(), static_layout);
+   struct hk_api_shader *fs_static =
+      compile_one(dev, build_uint_tbuf_fs("fs2cs_static"), static_layout);
+   struct hk_api_shader *fs_uab =
+      compile_one(dev, build_uint_tbuf_fs("fs2cs_uab"), uab_layout);
+   CHECK(fs_static->long_texel_source != NULL && !fs_static->late_desc_lazy_twin);
+   CHECK(fs_uab->long_texel_source != NULL && fs_uab->late_desc_lazy_twin);
+   CHECK(vs->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
+   CHECK(fs_static->variants[0].fs2cs_nir != NULL);
+   CHECK(fs_uab->variants[0].fs2cs_nir != NULL);
+
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(cmd);
+   cmd->vk.base.device = &dev->vk;
+   struct hk_shader *out_vs = NULL, *out_fs = NULL;
+
+   /* Static layout at long_texel_buffer == 0: admitted into FS2CS. */
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_VERTEX, vs);
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_static);
+   CHECK(cmd->state.gfx.long_texel_free_stages ==
+         BITFIELD_BIT(MESA_SHADER_FRAGMENT));
+   CHECK(hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+
+   /* Late-descriptor lazy-twin FS at long_texel_buffer == 0: MUST be refused
+    * by FS2CS because FS2CS records no submit-time hk_lazy_twin_site. */
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_uab);
+   CHECK(!hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+
+   /* Once long_texel_buffer flips to 1, rebinding promotes the bound shader
+    * to its long-texel twin, clearing long_texel_free_stages, and FS2CS
+    * admits the promoted shader. */
+   p_atomic_set(&pdev->long_texel_buffer, 1);
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_static);
+   CHECK(cmd->state.gfx.long_texel_free_stages == 0);
+   CHECK(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->long_texel_lowered);
+   CHECK(hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+
+   hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_FRAGMENT, fs_uab);
+   CHECK(cmd->state.gfx.long_texel_free_stages == 0);
+   CHECK(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->long_texel_lowered);
+   CHECK(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->long_texel_source == NULL);
+   CHECK(hk_fs2cs_get_bound_shaders(cmd, &out_vs, &out_fs));
+
+   free(cmd);
+   hk_api_shader_destroy(&dev->vk, &fs_uab->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &fs_static->vk, NULL);
+   hk_api_shader_destroy(&dev->vk, &vs->vk, NULL);
+   free(uab_layout);
+   free(static_layout);
+   destroy_fake_device(instance, pdev, dev);
+}
+
 int
 main(void)
 {
@@ -863,6 +1001,7 @@ main(void)
    check_late_descriptors();
    check_twin_composition();
    check_chip_matrix();
+   check_fs2cs_and_graphics_rebind();
    printf("PASS hk_lazy_long_texel_test\n");
    return 0;
 }
