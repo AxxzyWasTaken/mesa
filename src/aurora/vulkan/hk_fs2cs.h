@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "agx_linker.h"
+#include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
@@ -196,13 +197,37 @@ nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
                                struct agx_robustness vbo_rs,
                                bool *out_uses_txd);
 
-/* PBE and texture descriptor packing for arbitrary single-sample 2D color attachments. */
+/* Descriptor table uploaded into root.sets[key.pbe_set].
+ *
+ * Hardware PBE stores read raw 32-byte descriptors at pbe[rt] (offset rt * 32).
+ * On M5, agx_nir_lower_g17g_indexed_reads() rewrites bindless_image_load(off)
+ * to load a 32-bit dev->sampled_images heap index from
+ * set + off + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET (+64 B) and requires 8-byte
+ * alignment on off. Placing each RT's heap index at tex_heap[rt].index
+ * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned). */
+struct hk_fs2cs_desc_table {
+   struct hk_native_pbe_descriptor pbe[HK_FS2CS_MAX_RTS];
+   struct {
+      uint32_t index;
+      uint32_t _pad;
+   } tex_heap[HK_FS2CS_MAX_RTS];
+};
+
+#define HK_FS2CS_TEX_DESC_OFF(rt)                                              \
+   ((uint32_t)(offsetof(struct hk_fs2cs_desc_table, tex_heap) +                \
+               (rt) * sizeof(((struct hk_fs2cs_desc_table *)0)->tex_heap[0]) - \
+               AGX_G17P_STORAGE_HEAP_INDEX_OFFSET))
+
+/* PBE and texture descriptor packing / heap lookup for single-sample 2D RTs. */
 bool hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
                                   const struct hk_image_view *view,
                                   struct hk_native_pbe_descriptor *out);
 bool hk_image_view_pack_fs2cs_tex(struct hk_device *dev,
                                   const struct hk_image_view *view,
                                   struct hk_native_texture_descriptor *out);
+bool hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
+                                            struct hk_image_view *view,
+                                            uint32_t *index_out);
 
 /* Normalize clear color channels absent from `fmt` to match texture fetch
  * swizzles (0 for missing RGB, 1.0f / 1u for missing alpha). */

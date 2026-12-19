@@ -1660,8 +1660,12 @@ static nir_def *
 emit_fs2cs_txf_dst(nir_builder *b, unsigned rt, const struct hk_fs2cs_key *key,
                    nir_def *px, nir_def *py)
 {
-   unsigned desc_off =
-      (key->rt_count + rt) * sizeof(struct hk_native_pbe_descriptor);
+   STATIC_ASSERT(offsetof(struct hk_fs2cs_desc_table, tex_heap) >=
+                 AGX_G17P_STORAGE_HEAP_INDEX_OFFSET);
+   STATIC_ASSERT((HK_FS2CS_TEX_DESC_OFF(0) & 7u) == 0);
+   STATIC_ASSERT(HK_FS2CS_TEX_DESC_OFF(0) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET ==
+                 offsetof(struct hk_fs2cs_desc_table, tex_heap[0].index));
+   unsigned desc_off = HK_FS2CS_TEX_DESC_OFF(rt);
    nir_def *handle =
       nir_bindless_image_agx(b, nir_imm_int(b, desc_off), .desc_set = key->pbe_set);
    nir_def *coord =

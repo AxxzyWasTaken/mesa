@@ -1057,6 +1057,39 @@ hk_image_view_pack_fs2cs_tex(struct hk_device *dev,
                        HK_DESC_USAGE_FS2CS, out);
 }
 
+bool
+hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
+                                       struct hk_image_view *view,
+                                       uint32_t *index_out)
+{
+   if (!dev || !view || !index_out || !agx_chip_agx3_path(dev->dev.chip))
+      return false;
+
+   uint32_t idx = p_atomic_read(&view->fs2cs_tex_heap_index);
+   if (likely(idx != 0)) {
+      *index_out = idx;
+      return true;
+   }
+
+   struct hk_native_texture_descriptor tex;
+   if (!hk_image_view_pack_fs2cs_tex(dev, view, &tex))
+      return false;
+
+   if (hk_descriptor_table_add(dev, &dev->sampled_images, &tex, sizeof(tex),
+                               &idx) != VK_SUCCESS ||
+       idx == 0)
+      return false;
+
+   uint32_t prev = p_atomic_cmpxchg(&view->fs2cs_tex_heap_index, 0, idx);
+   if (unlikely(prev != 0)) {
+      hk_descriptor_table_remove(dev, &dev->sampled_images, idx);
+      idx = prev;
+   }
+
+   *index_out = idx;
+   return true;
+}
+
 /* Put a view texture in the device heap: at the captured index when the view
  * replays (VK_EXT_descriptor_buffer), else anywhere. *index is 0 on failure,
  * so the destroy path never frees an index the view does not own. */
@@ -1420,6 +1453,9 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
       return;
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
+      if (view->fs2cs_tex_heap_index)
+         hk_descriptor_table_remove(dev, &dev->sampled_images,
+                                    view->fs2cs_tex_heap_index);
       for (unsigned p = 0; p < view->plane_count; ++p) {
          if (view->planes[p].emrt_read_heap_index)
             hk_image_view_heap_remove(dev, view,

@@ -383,14 +383,33 @@ hk_fs2cs_normalize_clear_color(enum pipe_format fmt, const uint32_t in[4],
                                uint32_t out[4])
 {
    const struct util_format_description *desc = util_format_description(fmt);
-   const uint32_t one = util_format_is_pure_integer(fmt) ? 1u : fui(1.0f);
+   const bool pure_int = util_format_is_pure_integer(fmt);
+   const uint32_t one = pure_int ? 1u : fui(1.0f);
+   const bool unorm_or_srgb =
+      util_format_is_unorm(fmt) || util_format_is_srgb(fmt);
+   const bool snorm = util_format_is_snorm(fmt);
+   const bool ufloat =
+      fmt == PIPE_FORMAT_R11G11B10_FLOAT || fmt == PIPE_FORMAT_R9G9B9E5_FLOAT;
+
    for (unsigned c = 0; c < 4; ++c) {
-      if (desc->swizzle[c] == PIPE_SWIZZLE_0)
+      if (desc->swizzle[c] == PIPE_SWIZZLE_0) {
          out[c] = 0u;
-      else if (desc->swizzle[c] == PIPE_SWIZZLE_1)
+      } else if (desc->swizzle[c] == PIPE_SWIZZLE_1) {
          out[c] = one;
-      else
+      } else if (pure_int) {
          out[c] = in[c];
+      } else {
+         float f = uif(in[c]);
+         if (unorm_or_srgb) {
+            f = isnan(f) ? 0.0f : CLAMP(f, 0.0f, 1.0f);
+         } else if (snorm) {
+            f = isnan(f) ? 0.0f : CLAMP(f, -1.0f, 1.0f);
+         } else if (ufloat) {
+            if (isnan(f) || f < 0.0f)
+               f = 0.0f;
+         }
+         out[c] = fui(f);
+      }
    }
 }
 
@@ -527,7 +546,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   if (dyn->rs.rasterizer_discard_enable ||
+   if ((dyn->feedback_loops & VK_IMAGE_ASPECT_COLOR_BIT) ||
+       dyn->rs.rasterizer_discard_enable ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
        dyn->cb.logic_op_enable ||
@@ -554,6 +574,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const struct hk_attachment *att = &render->color_att[i];
       if (!att->iview || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
           att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+          att->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+          att->layout == VK_IMAGE_LAYOUT_GENERAL ||
           (att->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
            att->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
            att->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)) {
@@ -564,6 +586,15 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          any_load_clear = true;
 
       const struct hk_image_view *iview = att->iview;
+      for (unsigned j = 0; j < i; ++j) {
+         const struct hk_image_view *prev = render->color_att[j].iview;
+         if (iview->vk.image == prev->vk.image &&
+             iview->vk.base_mip_level == prev->vk.base_mip_level &&
+             iview->vk.base_array_layer == prev->vk.base_array_layer) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+            return false;
+         }
+      }
       const struct hk_image *image =
          container_of(iview->vk.image, struct hk_image, vk);
       if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
@@ -923,22 +954,20 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
    key.needs_dst_read = any_dst_read ? 1 : 0;
 
-   /* Pack PBE descriptors [0..rt_count-1], followed by texture descriptors
-    * [rt_count..2*rt_count-1] when blending or partial write-mask reads dst. */
-   struct hk_native_pbe_descriptor pbe_descs[HK_FS2CS_MAX_RTS * 2] = {0};
-   STATIC_ASSERT(sizeof(struct hk_native_pbe_descriptor) ==
-                 sizeof(struct hk_native_texture_descriptor));
+   /* Pack PBE descriptors into descs.pbe[0..rt_count-1], and populate M5
+    * sampled_images heap indices into descs.tex_heap[i].index (read at
+    * HK_FS2CS_TEX_DESC_OFF(i) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET by
+    * agx_nir_lower_g17g_indexed_reads()) for RTs that read dst. */
+   struct hk_fs2cs_desc_table descs = {0};
    for (unsigned i = 0; i < rt_count; ++i) {
       if (!hk_image_view_pack_fs2cs_pbe(dev, render->color_att[i].iview,
-                                        &pbe_descs[i])) {
+                                        &descs.pbe[i])) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
          return false;
       }
       if (rt_needs_dst[i]) {
-         struct hk_native_texture_descriptor *tdesc =
-            (struct hk_native_texture_descriptor *)&pbe_descs[rt_count + i];
-         if (!hk_image_view_pack_fs2cs_tex(dev, render->color_att[i].iview,
-                                           tdesc)) {
+         if (!hk_image_view_get_fs2cs_tex_heap_index(
+                dev, render->color_att[i].iview, &descs.tex_heap[i].index)) {
             fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
             return false;
          }
@@ -1010,7 +1039,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, vs, fs, &key, &uses_txd);
-   if (!fs2cs_cs || !fs2cs_cs->only_linked) {
+   if (!fs2cs_cs || !fs2cs_cs->only_linked ||
+       (any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
       return false;
    }
@@ -1129,8 +1159,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
 
    const size_t pbe_upload_B =
-      (any_dst_read ? rt_count * 2u : rt_count) * sizeof(pbe_descs[0]);
-   uint64_t pbe_gpu = hk_pool_upload(cmd, pbe_descs, pbe_upload_B, 32);
+      any_dst_read ? offsetof(struct hk_fs2cs_desc_table, tex_heap[rt_count])
+                   : rt_count * sizeof(descs.pbe[0]);
+   uint64_t pbe_gpu = hk_pool_upload(cmd, &descs, pbe_upload_B, 32);
    uint64_t params_gpu = hk_pool_upload(cmd, &params, sizeof(params), 16);
    if (!pbe_gpu || !params_gpu) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);

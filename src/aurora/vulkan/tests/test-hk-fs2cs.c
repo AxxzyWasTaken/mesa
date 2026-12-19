@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "hk_fs2cs.h"
 #include "hk_shader.h"
@@ -1096,6 +1098,68 @@ check_mrt_and_color_map_remapping(void)
       ralloc_free(fb.shader);
    }
 
+   /* 2-RT MRT FRAG_RESULT_COLOR broadcast: both RT0 and RT1 must receive the
+    * broadcast color regardless of fs_loc mapping. */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "mrt_bcast_fs");
+      nir_io_semantics sem = {.location = FRAG_RESULT_COLOR, .num_slots = 1};
+      nir_store_output(&fb, nir_imm_ivec4(&fb, 0xCAFE, 0, 0, 1),
+                       nir_imm_int(&fb, 0), .io_semantics = sem,
+                       .write_mask = 0xf, .src_type = nir_type_uint32);
+      nir_shader_gather_info(fb.shader, fb.impl);
+      CHECK(hk_fs2cs_fs_eligible(fb.shader, NULL));
+
+      struct hk_fs2cs_key key = {
+         .vs_id = 94,
+         .fs_id = 95,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 2,
+         .pbe_set = 1,
+         .rts = {
+            make_rt_key(HK_FS2CS_RT_UINT, 0),
+            make_rt_key(HK_FS2CS_RT_UINT, 1),
+         },
+      };
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+
+      nir_if *fc_if = find_first_top_if(cs);
+      CHECK(fc_if != NULL);
+      uint32_t rt_val[2] = {0, 0};
+      foreach_list_typed(nir_cf_node, n, node, &fc_if->then_list) {
+         if (n->type != nir_cf_node_if)
+            continue;
+         nir_if *st_if = nir_cf_node_as_if(n);
+         foreach_list_typed(nir_cf_node, bn, node, &st_if->then_list) {
+            if (bn->type != nir_cf_node_block)
+               continue;
+            nir_foreach_instr(instr, nir_cf_node_as_block(bn)) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+                  continue;
+               nir_intrinsic_instr *h =
+                  nir_instr_as_intrinsic(nir_def_instr(intr->src[0].ssa));
+               unsigned idx =
+                  nir_src_as_uint(h->src[0]) /
+                  sizeof(struct hk_native_pbe_descriptor);
+               CHECK(idx < 2);
+               nir_scalar ch0 = nir_scalar_resolved(intr->src[3].ssa, 0);
+               CHECK(nir_scalar_is_const(ch0));
+               rt_val[idx] = nir_scalar_as_uint(ch0);
+            }
+         }
+      }
+      CHECK(rt_val[0] == 0xCAFE);
+      CHECK(rt_val[1] == 0xCAFE);
+
+      ralloc_free(cs);
+      ralloc_free(fb.shader);
+   }
+
    /* FS writing only FRAG_RESULT_DATA1 is eligible for MRT; FS writing only
     * FRAG_RESULT_DATA4 (beyond HK_FS2CS_MAX_RTS) is rejected. */
    {
@@ -1348,6 +1412,220 @@ check_clear_color_normalization(void)
    const uint32_t raw_u[4] = {7u, 9u, 11u, 0u};
    hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R8_UINT, raw_u, out);
    CHECK(out[0] == 7u && out[1] == 0u && out[2] == 0u && out[3] == 1u);
+
+   /* Unsigned float (R11G11B10_FLOAT) clamps negative/NaN channels to 0.0f
+    * while preserving positive values > 1.0f and forcing alpha to 1.0f. */
+   const uint32_t raw_uf[4] = {fui(-1.0f), fui(NAN), fui(3.5f), fui(0.0f)};
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R11G11B10_FLOAT, raw_uf, out);
+   CHECK(uif(out[0]) == 0.0f && uif(out[1]) == 0.0f && uif(out[2]) == 3.5f &&
+         uif(out[3]) == 1.0f);
+
+   /* UNORM/sRGB clamp to [0, 1] in linear space; SNORM clamps to [-1, 1];
+    * NaN clamps to 0.0f. */
+   const uint32_t raw_oob[4] = {fui(-2.0f), fui(2.0f), fui(0.5f), fui(NAN)};
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_B8G8R8X8_SRGB, raw_oob, out);
+   CHECK(uif(out[0]) == 0.0f && uif(out[1]) == 1.0f && uif(out[2]) == 0.5f &&
+         uif(out[3]) == 1.0f);
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_R8G8B8A8_SNORM, raw_oob, out);
+   CHECK(uif(out[0]) == -1.0f && uif(out[1]) == 1.0f && uif(out[2]) == 0.5f &&
+         uif(out[3]) == 0.0f);
+
+   /* A8_UNORM zeros missing RGB and clamps alpha to [0, 1]. */
+   const uint32_t raw_a8[4] = {fui(1.0f), fui(1.0f), fui(1.0f), fui(1.5f)};
+   hk_fs2cs_normalize_clear_color(PIPE_FORMAT_A8_UNORM, raw_a8, out);
+   CHECK(uif(out[0]) == 0.0f && uif(out[1]) == 0.0f && uif(out[2]) == 0.0f &&
+         uif(out[3]) == 1.0f);
+}
+
+static void
+verify_m5_indexed_dst_loads(nir_shader *cs, unsigned pbe_set, unsigned rt_count,
+                            uint32_t expected_rt_mask)
+{
+   CHECK(agx_nir_lower_g17g_indexed_reads(cs));
+   NIR_PASS(_, cs, nir_opt_constant_folding);
+   NIR_PASS(_, cs, nir_opt_copy_prop);
+   nir_validate_shader(cs, "fs2cs_m5_indexed_reads");
+
+   const size_t upload_B =
+      offsetof(struct hk_fs2cs_desc_table, tex_heap[rt_count]);
+   uint32_t seen_rt_mask = 0;
+   unsigned load_count = 0;
+
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_load)
+               continue;
+
+            load_count++;
+            /* M5 indexed read rewrites handle to desc_set 0 carrying u2u64(idx). */
+            nir_intrinsic_instr *h =
+               nir_src_as_intrinsic(intr->src[0]);
+            CHECK(h && h->intrinsic == nir_intrinsic_bindless_image_agx);
+            CHECK(nir_intrinsic_desc_set(h) == 0);
+
+            nir_alu_instr *widen = nir_src_as_alu(h->src[0]);
+            CHECK(widen && widen->op == nir_op_u2u64);
+
+            nir_intrinsic_instr *idx_ld =
+               nir_src_as_intrinsic(widen->src[0].src);
+            CHECK(idx_ld &&
+                  idx_ld->intrinsic == nir_intrinsic_load_global_constant);
+            CHECK(idx_ld->def.bit_size == 32 &&
+                  idx_ld->def.num_components == 1);
+
+            /* Address must be load_descriptor_set_agx(pbe_set) + exact
+             * tex_heap[rt].index offset within the uploaded desc table. */
+            nir_alu_instr *add = nir_src_as_alu(idx_ld->src[0]);
+            CHECK(add && add->op == nir_op_iadd);
+
+            nir_intrinsic_instr *set_ld = NULL;
+            uint64_t byte_off = 0;
+            bool found_off = false;
+            for (unsigned s = 0; s < 2; ++s) {
+               if (nir_src_is_const(add->src[s].src)) {
+                  byte_off = nir_src_as_uint(add->src[s].src);
+                  found_off = true;
+               } else {
+                  nir_intrinsic_instr *cand =
+                     nir_src_as_intrinsic(add->src[s].src);
+                  if (cand &&
+                      cand->intrinsic == nir_intrinsic_load_descriptor_set_agx)
+                     set_ld = cand;
+               }
+            }
+            CHECK(set_ld != NULL && found_off);
+            CHECK(nir_intrinsic_desc_set(set_ld) == pbe_set);
+            CHECK(byte_off >= offsetof(struct hk_fs2cs_desc_table, tex_heap));
+            CHECK(byte_off + sizeof(uint32_t) <= upload_B);
+
+            const size_t rel =
+               byte_off - offsetof(struct hk_fs2cs_desc_table, tex_heap);
+            const size_t stride =
+               sizeof(((struct hk_fs2cs_desc_table *)0)->tex_heap[0]);
+            CHECK((rel % stride) == 0);
+            unsigned rt = rel / stride;
+            CHECK(rt < rt_count);
+            seen_rt_mask |= BITFIELD_BIT(rt);
+         }
+      }
+   }
+
+   CHECK(seen_rt_mask == expected_rt_mask);
+   CHECK(load_count == util_bitcount(expected_rt_mask) * 2u); /* fast + slow */
+}
+
+static void
+check_m5_indexed_read_abi(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1-RT blended pass. */
+   {
+      nir_shader *fs = make_test_fs(TEST_FS_UINT_SOLID);
+      struct hk_fs2cs_key key = {
+         .vs_id = 140,
+         .fs_id = 141,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .needs_dst_read = 1,
+         .pbe_set = 2,
+         .rts = {
+            {
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+               .write_mask = 0xf,
+               .fs_loc = 0,
+               .blend_enable = 1,
+               .color_op = VK_BLEND_OP_ADD,
+               .alpha_op = VK_BLEND_OP_ADD,
+               .src_color = VK_BLEND_FACTOR_SRC_ALPHA,
+               .dst_color = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+               .src_alpha = VK_BLEND_FACTOR_ONE,
+               .dst_alpha = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            },
+         },
+      };
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+      verify_m5_indexed_dst_loads(cs, key.pbe_set, 1, BITFIELD_BIT(0));
+      ralloc_free(cs);
+      ralloc_free(fs);
+   }
+
+   /* 4-RT MRT with RT0 blended, RT1 full-mask unblended (no dst read),
+    * RT2 partial write_mask=0x7, RT3 blended. Exercises all 4 tex_heap slots
+    * and confirms zero OOB loads past tex_heap[4]. */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "mrt4_m5_abi_fs");
+      for (unsigned rt = 0; rt < 4; ++rt) {
+         nir_io_semantics sem = {.location = FRAG_RESULT_DATA0 + rt, .num_slots = 1};
+         nir_store_output(&fb, nir_imm_vec4(&fb, 0.25f, 0.5f, 0.75f, 0.5f),
+                          nir_imm_int(&fb, 0), .io_semantics = sem,
+                          .write_mask = 0xf, .src_type = nir_type_float32);
+      }
+      nir_shader_gather_info(fb.shader, fb.impl);
+
+      struct hk_fs2cs_key key = {
+         .vs_id = 142,
+         .fs_id = 143,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 4,
+         .needs_dst_read = 1,
+         .pbe_set = 3,
+         .rts = {
+            {
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+               .write_mask = 0xf,
+               .fs_loc = 0,
+               .blend_enable = 1,
+               .color_op = VK_BLEND_OP_ADD,
+               .alpha_op = VK_BLEND_OP_ADD,
+               .src_color = VK_BLEND_FACTOR_ONE,
+               .dst_color = VK_BLEND_FACTOR_ONE,
+               .src_alpha = VK_BLEND_FACTOR_ONE,
+               .dst_alpha = VK_BLEND_FACTOR_ONE,
+            },
+            make_rt_key(HK_FS2CS_RT_FLOAT, 1),
+            {
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_NONE,
+               .write_mask = 0x7,
+               .fs_loc = 2,
+            },
+            {
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_SNORM,
+               .write_mask = 0xf,
+               .fs_loc = 3,
+               .blend_enable = 1,
+               .color_op = VK_BLEND_OP_ADD,
+               .alpha_op = VK_BLEND_OP_ADD,
+               .src_color = VK_BLEND_FACTOR_SRC_ALPHA,
+               .dst_color = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+               .src_alpha = VK_BLEND_FACTOR_ONE,
+               .dst_alpha = VK_BLEND_FACTOR_ZERO,
+            },
+         },
+      };
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+      verify_m5_indexed_dst_loads(
+         cs, key.pbe_set, 4,
+         BITFIELD_BIT(0) | BITFIELD_BIT(2) | BITFIELD_BIT(3));
+      ralloc_free(cs);
+      ralloc_free(fb.shader);
+   }
+
+   ralloc_free(vs);
 }
 
 int
@@ -1367,6 +1645,7 @@ main(void)
    check_mrt_and_color_map_remapping();
    check_blend_and_partial_writemask();
    check_clear_color_normalization();
+   check_m5_indexed_read_abi();
 
    glsl_type_singleton_decref();
    return 0;
