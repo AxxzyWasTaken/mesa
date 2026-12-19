@@ -2913,6 +2913,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
     timeout : 30, suite : ['asahi'])
+  test('hk_tier0_reopt', executable('hk_tier0_reopt_test',
+    files('tests/test-hk-tier0-reopt.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libasahi_lib, libasahi_compiler],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_agx3b_bind_tail_link', executable('hk_agx3b_bind_tail_link_test',
     files('tests/test-hk-agx3b-bind-tail-link.c'),
     hk_entrypoints[0],

@@ -26813,7 +26813,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
         ((stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_FRAGMENT) ||
          sample_variants || has_local_read || has_byte_stencil ||
          has_stencil_2d || has_compute_opt ||
-         !agx_chip_agx3bc_path(dev->dev.chip))) ||
+         !agx_chip_is_admitted(dev->dev.chip))) ||
        (folded_passthrough_gs && stage != MESA_SHADER_GEOMETRY) ||
        (has_sw_vs_source &&
         stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_TESS_EVAL) ||

@@ -14156,8 +14156,7 @@ hk_render_pack_note_boundary(struct hk_device *dev,
 bool
 hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
 {
-   return agx_chip_agx3bc_path(dev->dev.chip) &&
-          hk_ts_carrier_supported(dev->dev.chip) &&
+   return hk_ts_carrier_supported(dev->dev.chip) &&
           !dev->dev.is_virtio &&
           (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
 }
@@ -15361,7 +15360,6 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
        !dev->lead_ts_detach_enabled || submit->buffer_bind_count ||
        submit->image_bind_count || submit->image_opaque_bind_count ||
        queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
-       !agx_chip_agx3bc_path(dev->dev.chip) ||
        !hk_ts_carrier_supported(dev->dev.chip) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return false;
