@@ -875,3 +875,54 @@ TEST(PressureCSE, DedupPhisCollapsesDuplicatesAndCascades)
    EXPECT_FALSE(agx_opt_dedup_phis(b->shader));
    ralloc_free(mem);
 }
+
+TEST(PressureCSE, CommutativeAluAndSymmetricBitopCse)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_block *blk = agx_start_block(b->shader);
+   b->cursor = agx_after_block(blk);
+
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+   /* Commutative FADD, FFMA, IADD(shift=0), and symmetric BITOP(AND) collapse. */
+   agx_index fa1 = agx_fadd(b, x, y);
+   agx_index fa2 = agx_fadd(b, y, x);
+   agx_index ff1 = agx_ffma(b, x, y, z);
+   agx_index ff2 = agx_ffma(b, y, x, z);
+   agx_index ia1 = agx_iadd(b, x, y, 0);
+   agx_index ia2 = agx_iadd(b, y, x, 0);
+   agx_index ba1 = agx_bitop(b, x, y, UTIL_LUT2(a & b));
+   agx_index ba2 = agx_bitop(b, y, x, UTIL_LUT2(a & b));
+
+   /* Non-commutative IADD(shift=2) and asymmetric BITOP(a & ~b) must stay distinct. */
+   agx_index is1 = agx_iadd(b, x, y, 2);
+   agx_index is2 = agx_iadd(b, y, x, 2);
+   agx_index bn1 = agx_bitop(b, x, y, UTIL_LUT2(a & ~b));
+   agx_index bn2 = agx_bitop(b, y, x, UTIL_LUT2(a & ~b));
+
+   agx_instr *u_fa = agx_unit_test(b, fa2);
+   agx_instr *u_ff = agx_unit_test(b, ff2);
+   agx_instr *u_ia = agx_unit_test(b, ia2);
+   agx_instr *u_ba = agx_unit_test(b, ba2);
+   agx_instr *u_is = agx_unit_test(b, is2);
+   agx_instr *u_bn = agx_unit_test(b, bn2);
+   agx_unit_test(b, fa1);
+   agx_unit_test(b, ff1);
+   agx_unit_test(b, ia1);
+   agx_unit_test(b, ba1);
+   agx_unit_test(b, is1);
+   agx_unit_test(b, bn1);
+
+   agx_opt_cse(b->shader);
+
+   EXPECT_TRUE(agx_is_equiv(u_fa->src[0], fa1));
+   EXPECT_TRUE(agx_is_equiv(u_ff->src[0], ff1));
+   EXPECT_TRUE(agx_is_equiv(u_ia->src[0], ia1));
+   EXPECT_TRUE(agx_is_equiv(u_ba->src[0], ba1));
+   EXPECT_TRUE(agx_is_equiv(u_is->src[0], is2));
+   EXPECT_TRUE(agx_is_equiv(u_bn->src[0], bn2));
+   ralloc_free(mem);
+}
