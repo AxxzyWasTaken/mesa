@@ -98,11 +98,14 @@ struct hk_sampler_heap {
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
- * from chunks. A chunk lives while anything allocated from it does. */
+ * from progressively grown chunks. A chunk lives while anything allocated
+ * from it does. */
 struct hk_code_heap {
    simple_mtx_t lock;
    struct agx_bo *chunk;
    uint32_t offset;
+   uint32_t next_chunk_size;
+   uint32_t max_chunk_size;
 };
 
 struct hk_gen1_sparse_table {
@@ -1057,6 +1060,24 @@ hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
    return ok;
 }
 
+static inline bool
+hk_device_acquire_scratch_va(struct hk_device *dev, mesa_shader_stage stage,
+                             uint64_t *va_out)
+{
+   simple_mtx_lock(&dev->scratch.lock);
+   struct agx_scratch *scratch = hk_device_scratch_locked(dev, stage);
+   bool ok = agx_scratch_ensure(scratch, os_time_get_nano());
+   if (ok)
+      *va_out = scratch->buf->va->addr;
+   simple_mtx_unlock(&dev->scratch.lock);
+   return ok;
+}
+
+/* Reap retired AGX2 scratch BOs and release idle stage scratch buffers once
+ * all device queues are confirmed idle (e.g. vkDeviceWaitIdle). */
+size_t hk_device_trim_scratch_idle(struct hk_device *dev, int64_t now_ns,
+                                   int64_t idle_ns);
+
 /* frg-codegen v4: device-lifetime cache of single-attachment G17P BG/EOT
  * launch programs (hk_cmd_draw.c). */
 void hk_g17p_bg_eot_dev_cache_init(struct hk_device *dev);
@@ -1079,6 +1100,11 @@ VkResult hk_queue_async_fence_begin(struct hk_device *dev,
                                     uint32_t *handle_out, uint64_t *seq_out);
 void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
                               uint64_t seq, bool succeeded);
+
+/* Progressive code-heap chunk cap for a given UMA system memory size. */
+uint32_t hk_code_heap_max_chunk_size(uint64_t sysmem_B);
+void hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B);
+void hk_code_heap_finish(struct hk_device *dev);
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with
