@@ -27491,7 +27491,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * try per-block RA-demand-capped load hoisting before the all-or-nothing
     * unhoist fallback so peak blocks stop under the occupancy tier while
     * non-peak blocks keep full 64-instruction hoisting. */
-   if (hoist_window == AGX_HOIST_WINDOW && can_retry && agx3b_main &&
+   if (hoist_window == AGX_HOIST_WINDOW && can_retry && (agx3b_main || (m5_compute && !g18g_main && key->optional_spills && !(out->sampled_cap_dense && !agx_nir_has_loop(nir) && out->nr_gprs > 112))) &&
        hoist_max_dist > 0 &&
        (nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE) &&
@@ -27989,7 +27989,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 ? out->nr_gprs > 104
                 : (near_occ_cliff ||
                    (nir->info.stage == MESA_SHADER_COMPUTE &&
-                    out->nr_gprs > 144)));
+                    out->nr_gprs >
+                       (!g18g_main && key->optional_spills &&
+                              !(out->sampled_cap_dense && !agx_nir_has_loop(nir) &&
+                                out->nr_gprs > 112)
+                           ? 104u
+                           : 144u))));
          if (!is_spilling && !high_gpr_occ)
             continue;
 
@@ -28155,6 +28160,84 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
+   /* After load-hoist and NIR pressure-reduction retries, a spill-free
+    * ray-traversal compute shader can fit a tighter RT register budget
+    * (144/136/128 halves) that initially spilled before those passes ran.
+    * Accept strictly on higher occupancy with zero spills, zero extra loads,
+    * no loop cf_drains, and bounded instruction size. */
+   if (retry_rt_budgets && out->nr_gprs > 0 && agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+      static const unsigned post_nir_rt_steps[] = {144u, 136u, 128u};
+      for (unsigned si = 0; si < ARRAY_SIZE(post_nir_rt_steps); ++si) {
+         const unsigned tier = post_nir_rt_steps[si];
+         if (tier >= selected_budget)
+            continue;
+         const unsigned cur_thr =
+            agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+         if (cur_thr >= agx_occupancy_for_register_count(tier).max_threads) {
+            selected_budget = tier;
+            continue;
+         }
+         const unsigned cur_sp = agx_spill_ops(&out->stats);
+         const unsigned cur_scr = agx_effective_scratch_B(out);
+         struct util_dynarray trial = {0};
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            if (!data)
+               break;
+            memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         unsigned trial_hoist_dist = 0;
+         bool ok = agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_OFF, tier, opt_select_shifted_half, &shifted,
+            tier, true, selected_sched_mode, hoist_window,
+            selected_hoist_ra_cap, 0, 0, 0, &trial_hoist_dist, NULL, &snap,
+            NULL);
+         const unsigned cand_thr =
+            ok && info.nr_gprs
+               ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+               : 0;
+         const unsigned cand_sp = agx_spill_ops(&info.stats);
+         const unsigned cand_scr = agx_effective_scratch_B(&info);
+         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32u);
+         const unsigned nat_slack = MAX2(8u, out->stats.native / 32u);
+         const bool better =
+            ok && cand_thr > cur_thr &&
+            cand_sp <= cur_sp && cand_scr <= cur_scr &&
+            (cur_sp > 0 || (cand_sp == 0 && cand_scr == 0)) &&
+            info.device_loads <= out->device_loads &&
+            info.shared_loads <= out->shared_loads &&
+            info.stats.texture_operations <= out->stats.texture_operations &&
+            info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+            info.stats.instrs <= out->stats.instrs + air_slack &&
+            info.stats.native <= out->stats.native + nat_slack;
+         if (better) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            hoist_max_dist = trial_hoist_dist;
+            selected_budget = tier;
+         } else {
+            util_dynarray_fini(&trial);
+            char *buf = agx_refusal_buffer(false);
+            if (buf)
+               memcpy(buf, refusal, strlen(refusal) + 1);
+            break;
+         }
+      }
+   }
+
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. On
     * AGX3B keep stepping while each trial lifts a tier: every accepted step
     * still has to pass the same zero-spill, zero-scratch, scoreboard and
@@ -28245,8 +28328,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          !m5_loose_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-      const bool agx3b_compute_cliff_pf =
-         agx3b_main && m5_compute && remat_cap != 0 && !try_compute_pf &&
+      const bool agx3_compute_cliff_pf =
+         agx3_main && m5_compute && remat_cap != 0 && !try_compute_pf &&
+         !(m5_dense_tex_remat && !has_loop && gprs > 112) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
          agx3b_should_try_cliff_rescue(out);
       const struct {
@@ -28264,12 +28348,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false, false},
          {remat_cap, true, agx3b_gfx_cliff_split_remat, false, false, false, true},
          {remat_cap, true, try_compute_pf, true, false, false, false},
-         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && agx3b_main, false, true, false, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && agx3b_main, false, true, false, false},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && (agx3b_main || (m5_compute && !(m5_dense_tex_remat && !has_loop && gprs > 112))), false, true, false, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && (agx3b_main || !(m5_dense_tex_remat && !has_loop && gprs > 112)), false, true, false, false},
          {remat_cap, true, agx3b_gfx_cliff_split_remat && hoist_window != 0, false, true, false, true},
-         {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3b_main, true, true, false, false},
+         {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3_main, true, true, false, false},
          {0, true, compute_spill_remat, false, false, false, false},
-         {0, true, compute_spill_remat && hoist_window != 0 && agx3b_main, false, true, false, false},
+         {0, true, compute_spill_remat && hoist_window != 0 && agx3_main, false, true, false, false},
          {0, true,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
@@ -28292,9 +28376,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              (agx3b_in_register_cliff_band(gprs) ||
               agx3b_should_try_cliff_rescue(out)),
           true, true, true, false},
-         {remat_cap, true, agx3b_compute_cliff_pf, true, false, true, false},
+         {remat_cap, true, agx3_compute_cliff_pf, true, false, true, false},
          {remat_cap, true,
-          agx3b_compute_cliff_pf && try_unhoisted && hoist_window != 0,
+          agx3_compute_cliff_pf && try_unhoisted && hoist_window != 0,
           true, true, true, false},
       };
 
@@ -28434,12 +28518,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      !agx_effective_scratch_B(&info)))
             : info.stats.spills <= out->stats.spills &&
               info.stats.fills <= out->stats.fills;
+         const bool spill_eliminated =
+            spilling && !agx_spill_ops(&info.stats) &&
+            !agx_effective_scratch_B(&info);
          const unsigned carrier_slack =
-            target != 0 && !info.stats.loop_cf_drains &&
+            !info.stats.loop_cf_drains &&
                info.stats.cf_drains <= out->stats.cf_drains &&
-               cand_threads > threads
-               ? MAX2(agx3b_main && info.stats.native <= out->stats.native ? 2u
-                                                                            : 1u,
+               ((target != 0 && cand_threads > threads) ||
+                (spill_eliminated && info.stats.native <= out->stats.native))
+               ? MAX2(agx3_main && info.stats.native <= out->stats.native ? 2u
+                                                                          : 1u,
                       clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u)
                : 0u;
          const bool clean_occ_better =
@@ -28468,7 +28556,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      out->stats.texture_operations) &&
                  info.stats.carriers <= out->stats.carriers + carrier_slack &&
                  (!split_remat || info.stats.cf_drains <= out->stats.cf_drains);
-         const bool m5_strict_occ_remat = !agx3b_main && target != 0;
+         const bool m5_strict_occ_remat = !agx3b_main && target != 0 && !spilling;
          const bool ssbo_loads_ok =
             (!agx3_ssbo_remat && !m5_strict_occ_remat) ||
             (info.device_loads <= out->device_loads &&
@@ -28499,6 +28587,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                 out->stats.instrs + MAX2(8u, out->stats.instrs * 3u / 100u) &&
              info.stats.native <=
                 out->stats.native + MAX2(8u, out->stats.native * 3u / 100u));
+
          if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
              (!trials[i].cliff_rescue ||
               agx3b_cliff_unhoist_better(out, &info)) &&

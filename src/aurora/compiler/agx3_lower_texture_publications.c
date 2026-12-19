@@ -944,7 +944,7 @@ agx3_fold_m5_zero_layers(agx_context *ctx)
 bool
 agx3_reserve_cube_scratch(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->key->dev.emit_agx3d)
       return false;
 
    bool progress = false;

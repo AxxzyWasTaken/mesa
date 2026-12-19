@@ -4367,8 +4367,20 @@ agx_ra(agx_context *ctx)
     * Register allocation and the rematerializing spiller both reserve it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_instr_global(ctx, I) {
-         if ((I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-              (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) ||
+         const bool own_scratch =
+            !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+         const bool bias_min =
+            I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+         const bool register_lod = bias_min ||
+            ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+              I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+             I->src[1].type != AGX_INDEX_IMMEDIATE);
+         const bool needs_shared_cube_scratch =
+            I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+            (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
+            (!own_scratch ||
+             (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min)));
+         if (needs_shared_cube_scratch ||
              (ctx->key->dev.emit_agx3d &&
               (I->op == AGX_OPCODE_TEXTURE_LOAD ||
                I->op == AGX_OPCODE_IMAGE_LOAD) &&
@@ -5404,11 +5416,15 @@ agx_ra(agx_context *ctx)
              I->src[1].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[1].value);
 
-         /* A cube array's own CEM scratch holds its face, a seven-bit operand
-          * of the staging PACK_SMPIR (agx3_tex_stage_cube_array_layer). */
+         /* Own CEM scratch holds the cube face, a seven-bit PACK_SMPIR operand
+          * for cube arrays (and AGX3C cube face staging), so keep it below
+          * half 128 via texture_gpr. */
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-             I->dim == AGX_DIM_CUBE_ARRAY && I->nr_srcs == 7 &&
-             I->src[6].type == AGX_INDEX_NORMAL)
+             !I->agx3_cube_scalar_coords && I->nr_srcs == 7 &&
+             I->src[6].type == AGX_INDEX_NORMAL &&
+             (I->dim == AGX_DIM_CUBE_ARRAY ||
+              (I->dim == AGX_DIM_CUBE &&
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)))
             BITSET_SET(texture_gpr, I->src[6].value);
       }
 
