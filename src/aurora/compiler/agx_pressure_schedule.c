@@ -5921,8 +5921,11 @@ agx_ilp_schedule(agx_context *ctx)
                   use_subpeak_win ? ARRAY_SIZE(subpeak_windows)
                                   : ARRAY_SIZE(gfx_windows);
                const bool gfx_flat_chained =
-                  gfx_fs_subpeak_spill &&
-                  ilp_block_has_chained_loads(ctx, block, memctx, false);
+                  (gfx_fs_subpeak_spill &&
+                   ilp_block_has_chained_loads(ctx, block, memctx, false)) ||
+                  (agx3b_fragment_ilp && in_loop[block->index] &&
+                   samples >= 1 &&
+                   ilp_block_has_chained_loads(ctx, block, memctx, true));
                bool scheduled = false;
                for (unsigned w = 0; w < ngwin && !scheduled; ++w) {
                   for (unsigned pass = 0; pass < 2 && !scheduled; ++pass) {
@@ -6070,8 +6073,9 @@ agx_ilp_schedule(agx_context *ctx)
                      samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
                     (agx3b_fragment_ilp && samples >= 1)) &&
                    !ctx->any_interlock &&
-                   (m5_fragment_ilp ? !frag_loop_unsafe_memory
-                                    : !ordered_memory) &&
+                   ((m5_fragment_ilp || agx3b_fragment_ilp)
+                       ? !frag_loop_unsafe_memory
+                       : !ordered_memory) &&
                    !ilp_block_has_discard_or_zs(block) &&
                    !ilp_block_has_wait_pix_before_sample(block) &&
                    !ilp_block_writes_memory(block))) &&
@@ -6289,8 +6293,7 @@ agx_ilp_schedule(agx_context *ctx)
                   : 0;
             if (agx3b_eff_slack > 0 && ra_size16) {
                unsigned pbr_device_loads = 0;
-               if (!agx3b_fragment_loop_samples)
-                  ilp_block_compute_loads(block, &pbr_device_loads);
+               ilp_block_compute_loads(block, &pbr_device_loads);
                if (!agx3b_fragment_loop_samples && !agx3b_subpeak_mode) {
                   if (pbr_device_loads >= 2) {
                      scheduled = ilp_schedule_block(
@@ -6328,6 +6331,9 @@ agx_ilp_schedule(agx_context *ctx)
                         ? 2
                         : AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
                   if (agx3b_step_slack >= min_headroom) {
+                     const bool loop_chained =
+                        agx3b_fragment_loop_samples && pbr_device_loads >= 2 &&
+                        ilp_block_has_chained_loads(ctx, block, memctx, true);
                      if (pbr_device_loads >= 2) {
                         for (unsigned w = 0;
                              w < ARRAY_SIZE(windows) && !scheduled;
@@ -6337,8 +6343,8 @@ agx_ilp_schedule(agx_context *ctx)
                               16 * alu_latency, agx3b_step_slack,
                               agx3b_step_cap, step_sizes, false, true,
                               agx3b_fwd, windows[w], false, true, true, false,
-                              false, true, false, false, false, true, false,
-                              &dag_state);
+                              false, true, loop_chained, false, false, true,
+                              false, &dag_state);
                         }
                      }
                      for (unsigned w = 0;
