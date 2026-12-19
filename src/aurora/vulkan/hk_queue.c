@@ -3188,15 +3188,55 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
-void
-hk_host_qcopy_execute_ops(struct hk_device *dev,
-                          const struct hk_host_qcopy_op *ops,
-                          unsigned op_count, const int32_t *stop_flag)
+/* Whether every queue on dev has drained its GPU submissions and every other
+ * queue's host-qcopy worker is idle. Used on M5 (agx_chip_g17_m5) to detect
+ * survivable GPU recovery victims that completed with error without writing
+ * their timestamp slots, matching hk_queues_idle() in hk_query_pool.c. */
+static bool
+hk_host_qcopy_other_work_idle(struct hk_device *dev,
+                              const struct hk_queue *self_queue)
+{
+   vk_foreach_queue(vk_queue, &dev->vk) {
+      struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+
+      if (vk_queue->submit.submits.next != NULL) {
+         mtx_lock(&vk_queue->submit.mutex);
+         const bool queued = !list_is_empty(&vk_queue->submit.submits);
+         mtx_unlock(&vk_queue->submit.mutex);
+         if (queued)
+            return false;
+      }
+
+      const uint64_t submitted = p_atomic_read_u64(&queue->drm.timeline_value);
+      if (submitted > p_atomic_read_u64(&queue->drm.signalled_value)) {
+         uint64_t point = 0;
+         if (!queue->drm.syncobj ||
+             drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1))
+            return false;
+         hk_queue_note_signalled(queue, point);
+         if (point < submitted)
+            return false;
+      }
+
+      if (queue != self_queue &&
+          p_atomic_read(&queue->host_qcopy.inflight) > 0)
+         return false;
+   }
+   return true;
+}
+
+static void
+hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
+                             const struct hk_queue *self_queue,
+                             const struct hk_host_qcopy_op *ops,
+                             unsigned op_count, const int32_t *stop_flag)
 {
    if (!ops || !op_count)
       return;
 
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+   const bool victims = dev && agx_chip_g17_m5(dev->dev.chip);
 
    for (unsigned i = 0; i < op_count; ++i) {
       const struct hk_host_qcopy_op *op = &ops[i];
@@ -3210,14 +3250,18 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
             (const uint64_t *)(src_base + (size_t)q * op->pool_stride);
          uint64_t val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
          bool avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+         bool victim_never = false;
 
          if (unlikely(!avail && wait && dev)) {
-            /* Honor VK_QUERY_RESULT_WAIT_BIT without giving up after a timeout
-             * or when queues appear idle: keep waiting until the slot becomes
-             * available, the device is lost, or the worker is shutting down. */
+            /* Honor VK_QUERY_RESULT_WAIT_BIT until the slot becomes available,
+             * the device is lost, or the worker is shutting down. On M5, also
+             * detect survivable GPU recovery victims (matching
+             * hk_query_wait_for_available()) so a victim command that never
+             * writes its timestamp cannot permanently deadlock the worker. */
             uint32_t spins = 0;
             uint64_t sleep_ns = 10000;
             uint64_t next_status_check = 0;
+            uint64_t next_idle_check = 0;
             while (!avail) {
                if ((stop_flag && p_atomic_read(stop_flag)) ||
                    vk_device_is_lost_no_report(&dev->vk))
@@ -3231,6 +3275,25 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
                         return;
                      next_status_check = now + 50000000ull;
                   }
+                  if (victims && now >= next_idle_check) {
+                     if (hk_host_qcopy_other_work_idle(dev, self_queue)) {
+                        val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
+                        avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+                        if (avail)
+                           break;
+                        if (dev->vk.check_status &&
+                            dev->vk.check_status(&dev->vk) != VK_SUCCESS)
+                           return;
+                        mesa_logw_once(
+                           "host_qcopy query %u became unavailable for good: "
+                           "all submitted work completed without writing it "
+                           "(a command the kernel failed as a recovery victim)",
+                           op->first_query + q);
+                        victim_never = true;
+                        break;
+                     }
+                     next_idle_check = now + 500000ull; /* 500 us */
+                  }
                   struct timespec ts = {0, (long)sleep_ns};
                   nanosleep(&ts, NULL);
                   sleep_ns = MIN2(sleep_ns * 2, 1000000u);
@@ -3241,11 +3304,25 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
          }
 
          void *dst = dst_base + (size_t)q * op->dst_stride;
-         hk_query_write_cpu_result(dst, &val, 1, avail, op->flags);
+         if (unlikely(victim_never)) {
+            const uint64_t zero = 0;
+            hk_query_write_cpu_result(dst, &zero, 1, false,
+                                      op->flags | VK_QUERY_RESULT_PARTIAL_BIT);
+         } else {
+            hk_query_write_cpu_result(dst, &val, 1, avail, op->flags);
+         }
       }
    }
 
    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void
+hk_host_qcopy_execute_ops(struct hk_device *dev,
+                          const struct hk_host_qcopy_op *ops,
+                          unsigned op_count, const int32_t *stop_flag)
+{
+   hk_host_qcopy_execute_ops_ex(dev, NULL, ops, op_count, stop_flag);
 }
 
 static inline bool
@@ -4113,8 +4190,8 @@ hk_host_qcopy_worker_main(void *arg)
             hk_host_ts_alias_execute(job->ts_aliases, job->ts_alias_count);
          }
          if (wait_ok && job->op_count > 0) {
-            hk_host_qcopy_execute_ops(dev, job->ops, job->op_count,
-                                      &w->stop_atomic);
+            hk_host_qcopy_execute_ops_ex(dev, queue, job->ops, job->op_count,
+                                         &w->stop_atomic);
          }
       }
 
@@ -4402,12 +4479,12 @@ hk_device_wait_host_qcopy_range(struct hk_device *dev, uint32_t pool_handle,
    }
 }
 
-/* If an in-flight host ts_alias job writing into [start_B, end_B) of
- * pool_handle already has its prerequisite GPU/empty-wait fences signalled,
- * wait for the host worker to finish publishing the aliased timestamps so
- * vkGetQueryPoolResults() without VK_QUERY_RESULT_WAIT_BIT immediately after
- * vkWaitForFences() never observes stale UNAVAILABLE values. Never blocks
- * while a prerequisite GPU submission is still in flight. */
+/* Flush all in-flight host ts_alias jobs writing into [start_B, end_B) of
+ * pool_handle whose cumulative FIFO GPU/empty-wait prerequisites have already
+ * signalled, so vkGetQueryPoolResults() without VK_QUERY_RESULT_WAIT_BIT
+ * immediately after vkWaitForFences() never observes stale UNAVAILABLE values
+ * even when a newer in-flight submission also targets the same ring-buffered
+ * query pool. Never blocks on any still-pending GPU submission. */
 void
 hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
                                       uint32_t pool_handle, uint64_t start_B,
@@ -4424,63 +4501,56 @@ hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
          continue;
 
       uint64_t target_point = 0;
-      uint64_t need_gpu_point = 0;
-      uint64_t need_empty_point = 0;
-      mtx_lock(&w->lock);
       for (;;) {
+         uint64_t done_gpu = p_atomic_read_u64(&q->drm.signalled_value);
+         if (q->drm.syncobj) {
+            uint64_t queried = 0;
+            if (drmSyncobjQuery(dev->dev.fd, &q->drm.syncobj, &queried, 1) ==
+                0) {
+               hk_queue_note_signalled(q, queried);
+               done_gpu = MAX2(done_gpu, queried);
+            }
+         }
+         uint64_t done_empty = 0;
+         if (q->drm.empty_wait_syncobj) {
+            uint64_t queried = 0;
+            if (drmSyncobjQuery(dev->dev.fd, &q->drm.empty_wait_syncobj,
+                                &queried, 1) == 0)
+               done_empty = queried;
+         }
+
          target_point = 0;
-         need_gpu_point = 0;
-         need_empty_point = 0;
          bool wait_unarmed = false;
          uint64_t max_gpu_so_far = 0;
          uint64_t max_empty_so_far = 0;
+
+         mtx_lock(&w->lock);
          list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
-            if (job->armed) {
-               max_gpu_so_far = MAX2(max_gpu_so_far, job->wait_point);
-               max_empty_so_far = MAX2(max_empty_so_far, job->empty_wait_point);
-            }
-            if (!hk_host_ts_alias_ops_overlap_dst_span(
-                   job->ts_aliases, job->ts_alias_count, pool_handle, start_B,
-                   end_B))
-               continue;
             if (!job->armed) {
-               wait_unarmed = true;
+               if (hk_host_ts_alias_ops_overlap_dst_span(
+                      job->ts_aliases, job->ts_alias_count, pool_handle,
+                      start_B, end_B)) {
+                  wait_unarmed = true;
+                  cnd_wait(&w->done_cond, &w->lock);
+               }
                break;
             }
-            target_point = MAX2(target_point, job->host_point);
-            need_gpu_point = MAX2(need_gpu_point, max_gpu_so_far);
-            need_empty_point = MAX2(need_empty_point, max_empty_so_far);
+            max_gpu_so_far = MAX2(max_gpu_so_far, job->wait_point);
+            max_empty_so_far = MAX2(max_empty_so_far, job->empty_wait_point);
+            if (max_gpu_so_far > done_gpu || max_empty_so_far > done_empty)
+               break;
+            if (hk_host_ts_alias_ops_overlap_dst_span(
+                   job->ts_aliases, job->ts_alias_count, pool_handle, start_B,
+                   end_B))
+               target_point = MAX2(target_point, job->host_point);
          }
+         mtx_unlock(&w->lock);
+
          if (!wait_unarmed)
             break;
-         cnd_wait(&w->done_cond, &w->lock);
       }
-      mtx_unlock(&w->lock);
 
-      if (!target_point)
-         continue;
-
-      bool gpu_ready = true;
-      if (need_gpu_point > p_atomic_read_u64(&q->drm.signalled_value)) {
-         uint64_t done = 0;
-         if (!q->drm.syncobj ||
-             drmSyncobjQuery(dev->dev.fd, &q->drm.syncobj, &done, 1) != 0) {
-            gpu_ready = false;
-         } else {
-            hk_queue_note_signalled(q, done);
-            gpu_ready = done >= need_gpu_point;
-         }
-      }
-      if (gpu_ready && need_empty_point > 0) {
-         uint64_t done = 0;
-         if (!q->drm.empty_wait_syncobj ||
-             drmSyncobjQuery(dev->dev.fd, &q->drm.empty_wait_syncobj, &done,
-                             1) != 0 ||
-             done < need_empty_point) {
-            gpu_ready = false;
-         }
-      }
-      if (gpu_ready)
+      if (target_point > 0)
          hk_host_qcopy_worker_wait_point(dev, q, target_point);
    }
 }
