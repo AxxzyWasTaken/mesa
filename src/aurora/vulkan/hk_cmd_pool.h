@@ -113,6 +113,20 @@ hk_cmd_pool_scaled_max(unsigned base_max, uint32_t num_pools)
    return (base_max * HK_CMD_POOL_SCALE_THRESHOLD) / num_pools;
 }
 
+#define HK_CMD_POOL_SPAN_SCALE_FLOOR 8u
+
+/*
+ * Sub-allocated command spans come from shared device slabs, so keeping a
+ * small per-pool floor avoids thrashing global slab locks on every reset when
+ * workloads (e.g. D3D12 command allocators) keep hundreds of pools alive.
+ */
+static inline unsigned
+hk_cmd_pool_scaled_span_max(unsigned base_max, uint32_t num_pools)
+{
+   const unsigned scaled = hk_cmd_pool_scaled_max(base_max, num_pools);
+   return MAX2(scaled, MIN2(base_max, HK_CMD_POOL_SPAN_SCALE_FLOOR));
+}
+
 static inline unsigned
 hk_cmd_device_bo_cache_max(const struct agx_device *dev,
                            enum hk_cmd_bo_type type)

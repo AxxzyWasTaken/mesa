@@ -63,14 +63,15 @@ static inline void *
 hk_descriptor_table_entry(const struct hk_descriptor_table *table,
                           uint32_t index)
 {
-   if (!table || index >= table->alloc)
+   if (!table || index >= __atomic_load_n(&table->alloc, __ATOMIC_ACQUIRE))
       return NULL;
 
    if (table->va) {
       if (table->chunk_shift >= 32)
          return NULL;
       const uint32_t chunk = index >> table->chunk_shift;
-      if (chunk >= table->chunk_count || !table->chunk_maps[chunk])
+      if (chunk >= __atomic_load_n(&table->chunk_count, __ATOMIC_ACQUIRE) ||
+          !table->chunk_maps[chunk])
          return NULL;
       const uint32_t mask = (1u << table->chunk_shift) - 1;
       return (char *)table->chunk_maps[chunk] +

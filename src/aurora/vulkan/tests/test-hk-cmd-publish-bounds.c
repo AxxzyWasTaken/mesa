@@ -442,21 +442,21 @@ test_per_bo_stream_linked_isolation(void)
    printf("PASS test_per_bo_stream_linked_isolation\n");
 }
 
-/* 4. Root BOs do not re-flush inline-flushed hole uploads and flush only the
- *    deferred contiguous [dirty_start, dirty_end) slice. */
+/* 4. Root BOs defer cleaning for both hole and contiguous uploads onto each
+ *    BO's [dirty_start, dirty_end) slice and do not re-flush already-published
+ *    root BOs. */
 static void
 test_root_bo_inline_vs_deferred_bounds(void)
 {
    struct fixture f;
    fixture_init(&f);
 
-   /* Build a compute shader whose measured root_size fits before tail_B
-    * (contiguous upload -> deferred), and pass NULL shader for full root_size
-    * with dynamic_buffer_end == 0 (hole upload -> flushed inline). */
+   const size_t full_root = sizeof(struct hk_root_descriptor_table);
    struct hk_shader small_cs = {0};
    small_cs.root_descriptor_size = 128;
 
-   /* Root BO #1: ONLY hole uploads (flushed inline). */
+   /* Root BO #1: sparse hole upload (dynamic_buffer_end == 0) defers onto
+    * root_bo1 without issuing inline flushes. */
    reset_flushes();
    f.cmd.state.cs.descriptors.dynamic_buffer_end = 0;
    f.cmd.state.cs.descriptors.generation = 1;
@@ -464,22 +464,24 @@ test_root_bo_inline_vs_deferred_bounds(void)
    assert(r1 != 0);
    struct hk_cmd_bo *root_bo1 = f.cmd.uploader.root.current_bo;
    assert(root_bo1);
-   /* Inline flush emitted two ranges (head_B and tail) and did NOT mark dirty. */
-   assert(flush_count == 2);
+   const uint32_t off0 = (uint32_t)(r1 - root_bo1->addr);
+   assert(flush_count == 0);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(root_bo1->dirty_start == off0 &&
+          root_bo1->dirty_end == off0 + full_root);
+
+   /* Publishing flushes [off0, off0 + full_root) once and clears dirty state. */
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(find_flush((const uint8_t *)root_bo1->map + off0, full_root));
    assert(root_bo1->dirty_start == 0 && root_bo1->dirty_end == 0);
    assert(!f.cmd.uploader.root.needs_clean);
 
-   /* Publishing now must emit 0 additional range flushes and 1 completion fence. */
-   reset_flushes();
-   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
-   assert(flush_count == 0);
-   assert(fence_count == 1);
-
-   /* Force Root BO #2, then mix:
-    *   [0 .. full_root)           : hole upload (inline-flushed)
-    *   [off1 .. off1 + 128)       : contiguous upload (deferred!)
-    *   [off2 .. off2 + full_root) : hole upload (inline-flushed)
-    */
+   /* Force Root BO #2, then mix hole + small contiguous + hole uploads:
+    * all three defer and coalesce into a single linear clean on Root BO #2,
+    * while already-published Root BO #1 receives 0 flushes. */
    f.cmd.uploader.root.offset = f.cmd.uploader.root.capacity;
    f.cmd.state.cs.descriptors.generation++;
    reset_flushes();
@@ -487,34 +489,40 @@ test_root_bo_inline_vs_deferred_bounds(void)
    assert(r2a != 0);
    struct hk_cmd_bo *root_bo2 = f.cmd.uploader.root.current_bo;
    assert(root_bo2 && root_bo2 != root_bo1);
-   assert(flush_count == 2);
-   assert(root_bo2->dirty_start == 0 && root_bo2->dirty_end == 0);
+   const uint32_t off2a = (uint32_t)(r2a - root_bo2->addr);
+   assert(flush_count == 0);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(root_bo2->dirty_start == off2a &&
+          root_bo2->dirty_end == off2a + full_root);
 
    f.cmd.state.cs.descriptors.generation++;
    reset_flushes();
    uint64_t r2b = hk_cmd_buffer_upload_compute_root(&f.cmd, &small_cs);
    assert(r2b != 0);
    assert(flush_count == 0);
-   assert(f.cmd.uploader.root.needs_clean);
-   const uint32_t off1 = (uint32_t)(r2b - root_bo2->addr);
-   assert(off1 > 0);
-   assert(root_bo2->dirty_start == off1 && root_bo2->dirty_end == off1 + 128);
+   const uint32_t off2b = (uint32_t)(r2b - root_bo2->addr);
+   assert(off2b >= off2a + full_root);
+   assert(root_bo2->dirty_start == off2a &&
+          root_bo2->dirty_end == off2b + 128);
 
    f.cmd.state.cs.descriptors.generation++;
    reset_flushes();
    uint64_t r2c = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
    assert(r2c != 0);
-   assert(flush_count == 2);
-   /* Subsequent hole upload must NOT widen [dirty_start, dirty_end). */
-   assert(root_bo2->dirty_start == off1 && root_bo2->dirty_end == off1 + 128);
+   assert(flush_count == 0);
+   const uint32_t off2c = (uint32_t)(r2c - root_bo2->addr);
+   assert(off2c >= off2b + 128);
+   assert(root_bo2->dirty_start == off2a &&
+          root_bo2->dirty_end == off2c + full_root);
 
-   /* Publish: Root BO #1 gets 0 flushes; Root BO #2 flushes ONLY [off1, off1+128). */
+   /* Publish: Root BO #1 gets 0 flushes; Root BO #2 flushes [off2a, off2c + full_root). */
    reset_flushes();
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
    assert(flush_count == 1);
    assert(!any_flush_in(root_bo1->map, root_bo1->size));
-   assert(find_flush((const uint8_t *)root_bo2->map + off1, 128));
+   assert(find_flush((const uint8_t *)root_bo2->map + off2a,
+                     (off2c + full_root) - off2a));
    assert(root_bo2->dirty_start == 0 && root_bo2->dirty_end == 0);
    assert(!f.cmd.uploader.root.needs_clean);
 
@@ -522,10 +530,9 @@ test_root_bo_inline_vs_deferred_bounds(void)
    printf("PASS test_root_bo_inline_vs_deferred_bounds\n");
 }
 
-/* 5. Root BO small-hole deferral: when tail_B < root_size and hole_B <= 256,
- *    hk_cmd_buffer_upload_root_for_shader() defers cleaning via
- *    hk_cmd_bo_mark_dirty(root_bo, rel_off, root_size) instead of two inline
- *    flushes; holes > 256 B keep two inline flushes without widening dirty. */
+/* 5. Root BO hole deferral: sparse dynamic_buffers holes (both <= 256 B and
+ *    > 256 B) all defer cleaning via hk_cmd_bo_mark_dirty(root_bo, rel_off,
+ *    root_size) and coalesce into one linear flush at publish. */
 static void
 test_root_bo_small_hole_deferred_bounds(void)
 {
@@ -563,24 +570,25 @@ test_root_bo_small_hole_deferred_bounds(void)
           root_bo->dirty_end == off_0 + full_root);
 
    /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17 -> hole_B == 272 > 256
-    * (2 inline flushes, must NOT widen dirty_end). */
+    * (also defers and coalesces into the same linear dirty span). */
    reset_flushes();
    f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17;
    f.cmd.state.cs.descriptors.generation = 3;
    uint64_t r_272 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
    assert(r_272 != 0);
    assert(f.cmd.uploader.root.current_bo == root_bo);
-   assert(flush_count == 2);
+   const uint32_t off_272 = (uint32_t)(r_272 - root_bo->addr);
+   assert(flush_count == 0);
    assert(root_bo->dirty_start == off_256 &&
-          root_bo->dirty_end == off_0 + full_root);
+          root_bo->dirty_end == off_272 + full_root);
 
-   /* Publish cleans ONLY the deferred [off_256, off_0 + full_root) span once. */
+   /* Publish cleans the coalesced [off_256, off_272 + full_root) span once. */
    reset_flushes();
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
    assert(flush_count == 1);
    assert(find_flush((const uint8_t *)root_bo->map + off_256,
-                     off_0 + full_root - off_256));
+                     off_272 + full_root - off_256));
    assert(root_bo->dirty_start == 0 && root_bo->dirty_end == 0);
    assert(!f.cmd.uploader.root.needs_clean);
 
@@ -674,9 +682,9 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
    uint64_t r2 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
    assert(r2 == r1);
 
-   /* Verify both sides of the 256-byte dynamic_buffers hole boundary on G18G:
-    * dynamic_buffer_end = 48 (256-byte gap) defers; 47 (272-byte gap) and 0
-    * clean head + tail inline without widening [dirty_start, dirty_end). */
+   /* Sparse dynamic_buffers holes (both small and > 256 B) all defer cache
+    * cleaning onto root_bo so adjacent uploads clean linearly once at publish
+    * instead of issuing per-draw inline flushes. */
    reset_flushes();
    f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16;
    f.cmd.state.cs.descriptors.generation = 2;
@@ -688,15 +696,16 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
    f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17;
    f.cmd.state.cs.descriptors.generation = 3;
    uint64_t r_272 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
-   assert(r_272 != 0 && flush_count == 2);
-   assert(root_bo->dirty_end == dirty_end_256);
+   assert(r_272 != 0 && flush_count == 0);
+   assert(root_bo->dirty_end > dirty_end_256);
+   const uint32_t dirty_end_272 = root_bo->dirty_end;
 
    reset_flushes();
    f.cmd.state.cs.descriptors.dynamic_buffer_end = 0;
    f.cmd.state.cs.descriptors.generation = 4;
    uint64_t r_0 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
-   assert(r_0 != 0 && flush_count == 2);
-   assert(root_bo->dirty_end == dirty_end_256);
+   assert(r_0 != 0 && flush_count == 0);
+   assert(root_bo->dirty_end > dirty_end_272);
 
    /* Trimmed compute root with push constants skips copying the unused
     * union.draw gap and defers cache cleaning on root_bo so both written spans

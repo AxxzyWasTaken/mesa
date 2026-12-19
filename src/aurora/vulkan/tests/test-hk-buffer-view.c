@@ -21,6 +21,7 @@
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_pbe_agx3_core.h"
+#include "c11/threads.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_device.h"
@@ -1624,6 +1625,92 @@ check_buffer_view_null_guards(void)
    fixture_finish(&f);
 }
 
+struct texel_window_race_arg {
+   struct hk_device *dev;
+   int32_t *start;
+   uint8_t expected[3][AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+   VkDescriptorAddressInfoEXT infos[3];
+};
+
+static int
+texel_window_race_worker(void *arg)
+{
+   struct texel_window_race_arg *a = arg;
+   while (!p_atomic_read(a->start))
+      thrd_yield();
+
+   uint8_t desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+   for (unsigned iter = 0; iter < 512; ++iter) {
+      for (unsigned k = 0; k < 3; ++k) {
+         hk_texel_buffer_descriptor(a->dev, &a->infos[k], k == 2, desc);
+         assert(memcmp(desc, a->expected[k], sizeof(desc)) == 0);
+      }
+   }
+   return 0;
+}
+
+static void
+check_texel_window_lockfree_concurrent(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 65536);
+   assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+   struct texel_window_race_arg arg;
+   memset(&arg, 0, sizeof(arg));
+   arg.dev = &f.dev;
+   int32_t start = 0;
+   arg.start = &start;
+
+   /* Windowed R32_UINT, RGB32_SFLOAT, and storage R32G32B32A32_SFLOAT views. */
+   arg.infos[0] = (VkDescriptorAddressInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = f.dev.dev.main_heap_base + 0x1000,
+      .range = 4096,
+      .format = VK_FORMAT_R32_UINT,
+   };
+   arg.infos[1] = (VkDescriptorAddressInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = f.dev.dev.main_heap_base + 0x2004,
+      .range = 3072,
+      .format = VK_FORMAT_R32G32B32_SFLOAT,
+   };
+   arg.infos[2] = (VkDescriptorAddressInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      .address = f.dev.dev.main_heap_base + 0x4000,
+      .range = 8192,
+      .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+   };
+
+   /* Populate expected descriptors on a separate clean fixture so worker
+    * threads race on the initial cold window publication AND subsequent
+    * lock-free reads. */
+   struct test_fixture f_ref;
+   fixture_init(&f_ref, AGX_CHIP_G17S, 65536);
+   assert(hk_texel_windows_init(&f_ref.dev) == VK_SUCCESS);
+   for (unsigned k = 0; k < 3; ++k) {
+      hk_texel_buffer_descriptor(&f_ref.dev, &arg.infos[k], k == 2,
+                                 arg.expected[k]);
+      uint32_t idx = 0;
+      memcpy(&idx, arg.expected[k] + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(idx));
+      assert(idx != 0);
+   }
+   fixture_finish(&f_ref);
+
+   thrd_t threads[4];
+   for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t)
+      assert(thrd_create(&threads[t], texel_window_race_worker, &arg) ==
+             thrd_success);
+   p_atomic_set(&start, 1);
+   for (unsigned t = 0; t < ARRAY_SIZE(threads); ++t) {
+      int ret = -1;
+      assert(thrd_join(threads[t], &ret) == thrd_success && ret == 0);
+   }
+
+   fixture_finish(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1667,6 +1754,7 @@ main(int argc, char **argv)
    check_buffer_view_offset_range_alignment();
    check_buffer_view_windows_overflow_and_oom();
    check_buffer_view_null_guards();
+   check_texel_window_lockfree_concurrent();
    puts("borealis buffer view and descriptor table checks: passed");
    return 0;
 }
