@@ -27457,21 +27457,30 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
       }
    }
-   /* On spilling AGX3C (M5) fragment shaders with active load hoisting, try
-    * per-block RA-demand-capped load hoisting so non-peak blocks keep full
-    * 64-instruction hoisting while spilling peak blocks stop raising pressure.
-    * Keep strictly when spill operations drop without losing hoisting or
-    * regressing occupancy, scratch, memory loads, or scoreboard costs. */
+   /* On spilling AGX3C (M5) fragment shaders and spilling AGX3B
+    * fragment/compute shaders (bounded by AGX_MAX_TRIAL_INSTRS) with active
+    * load hoisting, try per-block RA-demand-capped load hoisting so non-peak
+    * blocks keep full 64-instruction hoisting while spilling peak blocks stop
+    * raising pressure. Keep strictly when spill operations drop without losing
+    * hoisting or regressing occupancy, scratch, memory loads, or scoreboard
+    * costs. */
    bool fs_spill_ra_hoist_rescued = false;
+   const bool try_m5_spill_ra_hoist =
+      m5_main && nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool try_agx3b_spill_ra_hoist =
+      agx3b_main && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+      (nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_FRAGMENT);
    if (hoist_window == AGX_HOIST_WINDOW && can_retry &&
-       (m5_main || agx3b_main) &&
-       hoist_max_dist > 0 && nir->info.stage == MESA_SHADER_FRAGMENT &&
-       agx_spill_ops(&out->stats) > 0) {
+       (try_m5_spill_ra_hoist || try_agx3b_spill_ra_hoist) &&
+       hoist_max_dist > 0 && agx_spill_ops(&out->stats) > 0) {
       static const unsigned spill_ra_caps[] = {
          AGX_HOIST_RA_CAP_TIER,
          AGX_HOIST_RA_CAP_TIER_SAFE,
       };
-      for (unsigned ri = 0; ri < ARRAY_SIZE(spill_ra_caps); ++ri) {
+      const unsigned start_ri =
+         (try_agx3b_spill_ra_hoist && out->stats.instrs > 8192u) ? 1u : 0u;
+      for (unsigned ri = start_ri; ri < ARRAY_SIZE(spill_ra_caps); ++ri) {
          if (agx_spill_ops(&out->stats) == 0)
             break;
          const unsigned cap = spill_ra_caps[ri];
@@ -27501,7 +27510,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *binary = trial;
             *key = trial_key;
             *out = info;
-            fs_spill_ra_hoist_rescued = true;
+            if (nir->info.stage == MESA_SHADER_FRAGMENT)
+               fs_spill_ra_hoist_rescued = true;
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
