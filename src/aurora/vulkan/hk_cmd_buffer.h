@@ -2813,6 +2813,10 @@ struct hk_cs {
 
    /* Whether there is more than just the root chunk */
    bool stream_linked;
+   /* Whether stream_linked came exclusively from hk_ensure_cs_has_space()
+    * continuation chunks whose finished predecessors were already cache-cleaned
+    * on jump; cleared if any external jump links this stream. */
+   bool chunk_only_linked;
 
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
@@ -4018,6 +4022,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->end = b->end;
       a->chunk = b->chunk;
       a->stream_linked |= linked || b->stream_linked;
+      a->chunk_only_linked = false;
       a->strong_flush_end = b->strong_flush_end;
       a->weak_barrier_end = b->weak_barrier_end;
       a->memory_flush_end = b->memory_flush_end;

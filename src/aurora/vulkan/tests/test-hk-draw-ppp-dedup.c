@@ -76,6 +76,7 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, bool cpu_cached)
    f->cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    list_inithead(&f->cmd.control_streams);
    list_inithead(&f->cmd.uploader.main.bos);
+   list_inithead(&f->cmd.uploader.streams.bos);
    list_inithead(&f->cmd.uploader.root.bos);
    list_inithead(&f->cmd.uploader.usc.bos);
    list_inithead(&f->cmd.vdm_allocations);
@@ -186,15 +187,17 @@ test_vdm_vertex_state_dedup_and_invalidation(void)
 
       /* Real VDM chunk link via hk_ensure_cs_has_space() must invalidate
        * latched VDM vertex state (and native AGX3 g17p_bind_tail.valid) when
-       * enough space exists in main uploader for a 64 KiB continuation chunk. */
+       * enough space exists in streams uploader for a 64 KiB continuation chunk. */
       if (chips[c] == AGX_CHIP_G17P || chips[c] == AGX_CHIP_G17S ||
           chips[c] == AGX_CHIP_G13G) {
          uint8_t *big_pool = calloc(1, 0x30000);
          CHECK(big_pool != NULL);
-         f->cmd.uploader.main.map = big_pool;
-         f->cmd.uploader.main.base = chips[c] == AGX_CHIP_G17S ? AGX_M5_DRIVER_BASE + 0x100000 : UINT64_C(0x40000000);
-         f->cmd.uploader.main.capacity = 0x30000;
-         f->cmd.uploader.main.offset = 0;
+         f->cmd.uploader.streams.map = big_pool;
+         f->cmd.uploader.streams.base =
+            chips[c] == AGX_CHIP_G17S ? AGX_M5_DRIVER_BASE + 0x100000
+                                      : UINT64_C(0x40000000);
+         f->cmd.uploader.streams.capacity = 0x30000;
+         f->cmd.uploader.streams.offset = 0;
          struct hk_vdm_allocation vdm_alias = {
             .addr = UINT64_C(0x40000000),
             .size = 0x30000,

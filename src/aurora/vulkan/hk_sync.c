@@ -9780,11 +9780,15 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    if (old_cdm_total < (allow_vdm_absorb ? 1u : 2u))
       return 0;
 
-   /* Deferred ring-heap-slot resets can emit CDM commands out of control-stream
-    * list order; skip bare-stamp absorption when unstripped CDM ordinals are
-    * non-monotonic. */
+   /* Deferred ring-heap-slot resets are normally emitted at the tail of the
+    * submission (indices regular_cdm + 1 .. old_cdm_total) after all regular
+    * CDM streams. Allow bare-stamp absorption across the monotonic regular
+    * prefix 1..regular_cdm and remap/shift tail-deferred resets in a second
+    * pass; skip absorption only if a deferred reset was flushed mid-submit or
+    * any non-deferred CDM ordinal is non-monotonic. */
+   uint32_t regular_cdm = first_cdm_is_flush ? 1 : 0;
+   uint32_t deferred_hr_count = 0;
    {
-      uint32_t expect_cdm = first_cdm_is_flush ? 1 : 0;
       unsigned idx = 0;
       for (unsigned i = 0; i < cmdbuf_count; ++i) {
          list_for_each_entry(struct hk_cs, cs, &cmdbufs[i]->control_streams, node) {
@@ -9792,13 +9796,59 @@ hk_sync_absorb_bare_stamp_carriers_ex(
                idx++;
                continue;
             }
-            if (cs->type == HK_CS_CDM && resolved[idx].index != ++expect_cdm)
-               return 0;
+            if (cs->type == HK_CS_CDM) {
+               if (resolved[idx].index == regular_cdm + 1) {
+                  regular_cdm++;
+               } else if (hk_sync_queue_cs_is_deferrable_heap_reset(q, cs) &&
+                          resolved[idx].index > regular_cdm &&
+                          resolved[idx].index <= old_cdm_total) {
+                  deferred_hr_count++;
+               } else {
+                  return 0;
+               }
+            }
             idx++;
          }
       }
-      if (idx != stream_count || expect_cdm != old_cdm_total)
+      if (idx != stream_count || regular_cdm + deferred_hr_count != old_cdm_total ||
+          regular_cdm < (allow_vdm_absorb ? 1u : 2u))
          return 0;
+      if (deferred_hr_count > 0) {
+         uint32_t min_def = UINT32_MAX;
+         uint32_t max_def = 0;
+         unsigned seen_def = 0;
+         idx = 0;
+         for (unsigned i = 0; i < cmdbuf_count; ++i) {
+            list_for_each_entry(struct hk_cs, cs, &cmdbufs[i]->control_streams, node) {
+               if (skip_mask && skip_mask[idx]) {
+                  idx++;
+                  continue;
+               }
+               /* No stream in the submission (VDM or CDM, including another
+                * deferred reset) may depend on an ordinal > regular_cdm; if
+                * one does, a deferred reset was flushed mid-submit rather than
+                * remaining purely tail-deferred. */
+               const uint32_t dep_off = sync_cdm_dep_off(
+                  resolved[idx].barrier[HK_SYNC_CDM],
+                  resolved[idx].prior[HK_SYNC_CDM],
+                  prior_base[HK_SYNC_CDM], old_cdm_total);
+               if (dep_off > regular_cdm)
+                  return 0;
+               if (cs->type == HK_CS_CDM && resolved[idx].index > regular_cdm) {
+                  if (!hk_sync_queue_cs_is_deferrable_heap_reset(q, cs) ||
+                      resolved[idx].index > old_cdm_total)
+                     return 0;
+                  min_def = MIN2(min_def, resolved[idx].index);
+                  max_def = MAX2(max_def, resolved[idx].index);
+                  seen_def++;
+               }
+               idx++;
+            }
+         }
+         if (seen_def != deferred_hr_count || min_def != regular_cdm + 1 ||
+             max_def != old_cdm_total)
+            return 0;
+      }
    }
 
    struct hk_sync_cdm_remap map_stack[128];
@@ -9838,7 +9888,8 @@ hk_sync_absorb_bare_stamp_carriers_ex(
       struct hk_cmd_buffer *cmdbuf = cmdbufs[i];
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          assert(stream_idx < stream_count);
-         if (skip_mask && skip_mask[stream_idx]) {
+         if ((skip_mask && skip_mask[stream_idx]) ||
+             (cs->type == HK_CS_CDM && resolved[stream_idx].index > regular_cdm)) {
             stream_idx++;
             continue;
          }
@@ -10061,6 +10112,49 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    }
 
    assert(stream_idx == stream_count);
+   assert(old_cdm == regular_cdm);
+
+   if (absorbed_count > 0 && deferred_hr_count > 0) {
+      unsigned idx = 0;
+      for (unsigned i = 0; i < cmdbuf_count; ++i) {
+         list_for_each_entry(struct hk_cs, cs, &cmdbufs[i]->control_streams, node) {
+            if (skip_mask && skip_mask[idx]) {
+               idx++;
+               continue;
+            }
+            if (cs->type == HK_CS_CDM && resolved[idx].index > regular_cdm) {
+               struct hk_sync_resolved *sync = &resolved[idx];
+               const uint32_t old_idx = sync->index;
+               const uint32_t dep_off = sync_cdm_dep_off(
+                  sync->barrier[HK_SYNC_CDM], sync->prior[HK_SYNC_CDM],
+                  prior_base[HK_SYNC_CDM], regular_cdm);
+               if (dep_off > 0 && map[dep_off].vdm) {
+                  sync_raise_vdm_dep(&sync->barrier[HK_SYNC_VDM],
+                                     &sync->prior[HK_SYNC_VDM],
+                                     prior_base[HK_SYNC_VDM],
+                                     map[dep_off].vdm);
+               }
+               sync_remap_cdm_ref_strip(&sync->barrier[HK_SYNC_CDM],
+                                        &sync->prior[HK_SYNC_CDM],
+                                        prior_base[HK_SYNC_CDM], map,
+                                        regular_cdm);
+               const uint32_t shifted = old_idx - absorbed_count;
+               sync->index = shifted;
+               map[old_idx] = (struct hk_sync_cdm_remap){
+                  .index = shifted,
+                  .prior = map[regular_cdm].prior,
+                  .vdm = map[regular_cdm].vdm,
+               };
+            }
+            idx++;
+         }
+      }
+      old_cdm = old_cdm_total;
+      new_cdm += deferred_hr_count;
+   } else if (deferred_hr_count > 0) {
+      old_cdm = old_cdm_total;
+      new_cdm += deferred_hr_count;
+   }
    assert(old_cdm == old_cdm_total);
 
    if (absorbed_count > 0) {
