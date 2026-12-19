@@ -3913,6 +3913,114 @@ test_empty_cdm_ts_coalesce(void)
         same_slot(absorbed_ts[0].ts[0], query(83)) && sq_cdm2 == 1 &&
         q2->sync.submitted[HK_SYNC_CDM] == 1);
    }
+
+   {
+      /* COMPUTE_MULTI_CHANNEL:
+       * 1. Rule B (CDM -> VDM): 7 chained bare carriers after a render all
+       *    absorb into the render's ts_frag_end_copies[8]. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = new_cmd(AGX_CHIP_G17S, true);
+      (void)render(cb0);
+      struct hk_cmd_buffer *cmds[8];
+      cmds[0] = cb0;
+      for (unsigned k = 0; k < 7; ++k) {
+         cmds[k + 1] = new_cmd(AGX_CHIP_G17S, true);
+         stamp_all(cmds[k + 1], 90 + k);
+         hk_sync_flush_lead_timestamp(cmds[k + 1]);
+      }
+
+      struct hk_sync_cdm_pre_state pre_cdm;
+      hk_sync_capture_cdm_pre_state(&q->sync, &pre_cdm);
+      struct hk_sync_resolved resolved[8] = {0};
+      uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 7;
+      bool absorbed_mask[8] = {0};
+      struct hk_sync_absorbed_ts absorbed_ts[8] = {0};
+      T("multi_channel VDM absorb: resolve render + 7 carriers",
+        hk_sync_resolve_submit_ex(q, cmds, 8, false, false, 0, resolved, NULL));
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .multi_channel_cdm = true,
+         .pre_cdm = &pre_cdm,
+      };
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 8, false, NULL, false, prior_base, &sq_cdm, resolved,
+         8, absorbed_mask, absorbed_ts, &opts);
+      bool all_matched = absorbed == 7 && !absorbed_mask[0] && sq_cdm == 0 &&
+                         absorbed_ts[0].count == 7 &&
+                         q->sync.submitted[HK_SYNC_CDM] == 0;
+      for (unsigned k = 0; k < 7 && all_matched; ++k) {
+         all_matched &= absorbed_mask[k + 1] &&
+                        same_slot(absorbed_ts[0].ts[k], query(90 + k));
+      }
+      T("multi_channel VDM absorb: all 7 carriers absorb onto render",
+        all_matched);
+   }
+
+   {
+      /* COMPUTE_MULTI_CHANNEL Rule A (CDM -> CDM):
+       * - Parallel C1, C2 (C2 does NOT wait on C1) + bare carrier C3 waiting
+       *   on prefix 1..2: C3 MUST NOT absorb onto C2 (C1 can outlive C2).
+       * - Chained C1 -> C2 (C2 waits on C1) + bare carrier C3 waiting on
+       *   prefix 1..2: C3 DOES absorb onto C2. */
+      struct hk_queue *q_par = new_queue(true);
+      struct hk_cmd_buffer *cb_c1 = new_cmd(AGX_CHIP_G17S, true);
+      (void)dispatch(cb_c1);
+      struct hk_cmd_buffer *cb_c2 = new_cmd(AGX_CHIP_G17S, true);
+      (void)dispatch(cb_c2);
+      struct hk_cmd_buffer *cb_c3 = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb_c3, 98);
+      hk_sync_flush_lead_timestamp(cb_c3);
+
+      struct hk_cmd_buffer *cmds_par[3] = {cb_c1, cb_c2, cb_c3};
+      struct hk_sync_resolved resolved_par[3] = {0};
+      uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm_par = 3;
+      bool absorbed_mask[3] = {0};
+      struct hk_sync_absorbed_ts absorbed_ts[3] = {0};
+      T("multi_channel parallel CDM: resolve C1, C2, C3",
+        hk_sync_resolve_submit_ex(q_par, cmds_par, 3, false, false, 0,
+                                  resolved_par, NULL));
+      const struct hk_sync_absorb_opts mc_opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .multi_channel_cdm = true,
+      };
+      unsigned abs_par = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q_par->sync, cmds_par, 3, false, NULL, false, prior_base, &sq_cdm_par,
+         resolved_par, 3, absorbed_mask, absorbed_ts, &mc_opts);
+      T("multi_channel parallel CDM: C3 refuses absorb onto unchained C2",
+        abs_par == 0 && !absorbed_mask[2] && sq_cdm_par == 3);
+
+      struct hk_queue *q_seq = new_queue(true);
+      struct hk_cmd_buffer *cb_seq1 = new_cmd(AGX_CHIP_G17S, true);
+      (void)dispatch(cb_seq1);
+      struct hk_cmd_buffer *cb_seq2 = new_cmd(AGX_CHIP_G17S, true);
+      hk_sync_barrier(cb_seq2, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      (void)dispatch(cb_seq2);
+      struct hk_cmd_buffer *cb_seq_st = new_cmd(AGX_CHIP_G17S, true);
+      stamp_all(cb_seq_st, 99);
+      hk_sync_flush_lead_timestamp(cb_seq_st);
+
+      struct hk_cmd_buffer *cmds_seq[3] = {cb_seq1, cb_seq2, cb_seq_st};
+      struct hk_sync_resolved resolved_seq[3] = {0};
+      uint32_t sq_cdm_seq = 3;
+      memset(absorbed_mask, 0, sizeof(absorbed_mask));
+      memset(absorbed_ts, 0, sizeof(absorbed_ts));
+      T("multi_channel chained CDM: resolve C1 -> C2 -> C3",
+        hk_sync_resolve_submit_ex(q_seq, cmds_seq, 3, false, false, 0,
+                                  resolved_seq, NULL));
+      unsigned abs_seq = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q_seq->sync, cmds_seq, 3, false, NULL, false, prior_base, &sq_cdm_seq,
+         resolved_seq, 3, absorbed_mask, absorbed_ts, &mc_opts);
+      T("multi_channel chained CDM: C3 absorbs onto chained C2",
+        abs_seq == 1 && absorbed_mask[2] && !absorbed_mask[1] &&
+        absorbed_ts[1].count == 1 && same_slot(absorbed_ts[1].ts[0], query(99)) &&
+        sq_cdm_seq == 2);
+   }
 }
 
 int

@@ -1769,6 +1769,9 @@ struct hk_sync_absorb_opts {
    /* Caller has already scheduled host-published alias fanout for streams with
     * timestamp_end_aliases, so bare carriers carrying aliases may absorb too. */
    bool allow_aliased_carriers;
+   /* Kernel advertises DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL, so independent
+    * compute commands may run concurrently across firmware compute channels. */
+   bool multi_channel_cdm;
    /* Optional per-stream mask of streams already stripped before this pass
     * (e.g. host query copies / host query resets). */
    const bool *skip_mask;

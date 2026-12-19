@@ -9297,6 +9297,7 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    const bool compute_ts_copies = opts ? opts->compute_ts_copies : false;
    const bool allow_aliased_carriers =
       opts ? opts->allow_aliased_carriers : false;
+   const bool multi_channel_cdm = opts ? opts->multi_channel_cdm : false;
    const bool *skip_mask = opts ? opts->skip_mask : NULL;
    const struct hk_sync_cdm_pre_state *pre_cdm = opts ? opts->pre_cdm : NULL;
 
@@ -9465,12 +9466,22 @@ hk_sync_absorb_bare_stamp_carriers_ex(
 
          /* Rule A (adjacent empty CDM carriers) and Rule B (compute): absorb
           * onto the preceding CDM command's free primary ts.end or kernel
-          * ts_end_copies[8] slot when VDM/CDM dependencies are already covered. */
+          * ts_end_copies[8] slot when VDM/CDM dependencies are already covered.
+          * On DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL kernels, independent
+          * earlier CDM commands can outlive prev_cs unless prev_cs itself
+          * waited on every unretired CDM ordinal strictly before prev_cs in
+          * cs's prefix. */
+         const uint64_t prev_cdm_ord = prior_base[HK_SYNC_CDM] + new_cdm;
+         const bool cdm_prefix_covered =
+            !multi_channel_cdm || prev_cdm_ord == 0 ||
+            MIN2(cs_cdm_abs, prev_cdm_ord - 1) <=
+               MAX2(prev_cdm_abs, q->retired_ord[HK_SYNC_CDM]);
          if (prev_kind == ABSORB_PREV_CDM &&
              prev_slots_used < prev_slots_cap &&
              sync_is_absorbable_bare_carrier(cs, allow_aliased_carriers) &&
              cs_vdm_abs <= prev_vdm_abs &&
-             cs_cdm_abs <= prior_base[HK_SYNC_CDM] + new_cdm &&
+             cs_cdm_abs <= prev_cdm_ord &&
+             cdm_prefix_covered &&
              sync->prior[HK_SYNC_CDM] <=
                 MAX2(prev_cdm_abs, q->retired_ord[HK_SYNC_CDM]) &&
              !sync_carrier_aliases_prev(prev_cs, prev_start,

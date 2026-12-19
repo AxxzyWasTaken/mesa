@@ -7195,7 +7195,6 @@ check_ts_aliases:
    const uint64_t min_absorb_cdm = dev->lead_ts_detach_enabled ? 1u : 2u;
    bool can_absorb_bare_cdm =
       queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
-      !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
       (empty_cdm_coalesce
           ? (remaining_streams >= 2 && remaining_cdm >= min_absorb_cdm &&
              post_strip_command_count <= max_commands_per_submit(dev))
@@ -7666,6 +7665,9 @@ check_ts_aliases:
              DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
          .allow_aliased_carriers =
             empty_cdm_coalesce && host_ts_alias_count > 0 && host_job != NULL,
+         .multi_channel_cdm =
+            (dev->dev.params.features &
+             DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
          .skip_mask =
             (empty_cdm_coalesce && stripped_total) ? combined_strip_mask : NULL,
          .pre_cdm = capture_pre_cdm ? &pre_cdm : NULL,
