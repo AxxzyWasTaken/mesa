@@ -794,6 +794,14 @@ hk_sync_heap_slots(const struct hk_sync_stream *sync)
           (sync->heap_slot ? (1u << (sync->heap_slot - 1)) : 0);
 }
 
+#define HK_SYNC_FRAG_IMG_BARRIERS 16
+
+struct hk_sync_frag_img_barrier {
+   struct hk_cs *vdm_cut;
+   uint64_t img_bloom;
+   bool vtx_img;
+};
+
 /* Per-command-buffer state. */
 struct hk_sync_state {
    uint32_t next_seq;
@@ -964,12 +972,24 @@ struct hk_sync_state {
     * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
     * memory barrier. */
    struct hk_cs *pass_att_wait;
-   /* Latest intra-CB VDM render covered only by pure
-    * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barriers,
-    * resolved against exact attachment overlap on later renders and folded
-    * into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment barriers, timestamps,
-    * events, and command buffer end. */
+   /* Latest intra-CB VDM render covered only by attachment-only memory or
+    * image barriers (COLOR_ATTACHMENT_OUTPUT / EARLY_FRAGMENT_TESTS /
+    * LATE_FRAGMENT_TESTS), resolved against exact attachment overlap on later
+    * renders and folded into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment
+    * barriers, timestamps, events, and command buffer end. */
    struct hk_cs *att_barrier_vdm;
+   /* Bounded deferred table for non-aliasing attachment -> shader-read
+    * (FRAGMENT_SHADER, optionally also pre-rasterization HK_SYNC_GFX_IMG)
+    * image barriers. Entries stay deferred until a draw's read_img_bloom or
+    * vertex image bloom matches (hk_sync_frag_images() /
+    * hk_sync_vertex_images*()), a meta/out-of-pass render runs, the table
+    * overflows, or hk_sync_fold_att_barrier() folds them. att_barrier_vdm
+    * always dominates frag_img_barrier_max_vdm and
+    * frag_img_barrier_vtx_max_vdm. */
+   uint8_t frag_img_barrier_count;
+   uint64_t frag_img_barrier_bloom;
+   struct hk_cs *frag_img_barrier_max_vdm;
+   struct hk_cs *frag_img_barrier_vtx_max_vdm;
    /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
     * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,
     * srcStageMask = NONE or attachment-only paired with a color-attachment
@@ -1033,6 +1053,7 @@ struct hk_sync_state {
    struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
    struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
    struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
+   struct hk_sync_frag_img_barrier frag_img_barriers[HK_SYNC_FRAG_IMG_BARRIERS];
 };
 
 #define HK_SYNC_RETIRED_RING 64
@@ -1551,6 +1572,8 @@ void hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
                                uint64_t va_start, uint64_t va_end);
 void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
+void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
 /* The open pass instance's clear of the layers [layer0, layer1) of this
@@ -1769,6 +1792,9 @@ struct hk_sync_absorb_opts {
    /* Caller has already scheduled host-published alias fanout for streams with
     * timestamp_end_aliases, so bare carriers carrying aliases may absorb too. */
    bool allow_aliased_carriers;
+   /* Kernel advertises DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL, so independent
+    * compute commands may run concurrently across firmware compute channels. */
+   bool multi_channel_cdm;
    /* Optional per-stream mask of streams already stripped before this pass
     * (e.g. host query copies / host query resets). */
    const bool *skip_mask;
