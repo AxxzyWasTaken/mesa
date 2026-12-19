@@ -583,6 +583,7 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_BFI:
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_INTL:
    case AGX_OPCODE_SIGNEXT:
    case AGX_OPCODE_NOT:
    case AGX_OPCODE_BITREV:
@@ -1654,15 +1655,22 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
       ctx->shader->key && agx_isa_is_agx3(ctx->shader->key->dev.encoding);
    const bool binary_alu_op =
       I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
-      I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_BITOP ||
+      I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||
+      I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HFMA ||
+      I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD ||
+      I->op == AGX_OPCODE_ASR || I->op == AGX_OPCODE_BFI ||
+      I->op == AGX_OPCODE_BFEIL || I->op == AGX_OPCODE_EXTR ||
+      I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_INTL ||
       I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_FCMP ||
       I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_FCMPSEL ||
       I->op == AGX_OPCODE_COLLECT;
+   const bool binary_alu_loop_ok =
+      !in_loop || (!ctx->remat_only && I->op != AGX_OPCODE_COLLECT);
    const unsigned max_alu_srcs =
       (!is_load &&
        ((!in_loop && I->op == AGX_OPCODE_FADD && node_dist < 256 &&
          ctx->k <= 144) ||
-        (agx3 && binary_alu_op && !in_loop)))
+        (agx3 && binary_alu_op && binary_alu_loop_ok)))
          ? 2u
          : 1u;
    return non_remat_srcs <= max_alu_srcs &&
@@ -5445,8 +5453,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    agx_instr **uniform_vec = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    struct hash_table *origins = NULL;
    bool join_halves = ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
-                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                      !agx_is_g18g(&ctx->key->dev);
+                      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                        !agx_is_g18g(&ctx->key->dev)));
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
