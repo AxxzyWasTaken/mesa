@@ -3405,13 +3405,15 @@ bool
 hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct hk_shader *s,
                      const struct hk_root_descriptor_table *root_copy,
-                     uint64_t root_gpu, uint32_t tiles_x, uint32_t tiles_y)
+                     uint64_t root_gpu, uint32_t tiles_x, uint32_t tiles_y,
+                     uint32_t wg_sz)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (!agx_chip_g17_m5(dev->dev.chip) || !cs || !s || !linked ||
        !linked->b.bo || !linked->b.bo->va || !linked->b.size ||
-       !linked->b.nr_gprs || !root_gpu || !tiles_x || !tiles_y)
+       !linked->b.nr_gprs || !root_gpu || !tiles_x || !tiles_y ||
+       (wg_sz != 8u && wg_sz != 16u))
       return false;
 
    if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, 1u << 16) ||
@@ -3532,8 +3534,8 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    };
    const struct agx3_compute_direct_grid direct = {
       .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-      .size = {tiles_x * 8u, tiles_y * 8u, 1u},
-      .local_size = {8u, 8u, 1u},
+      .size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
+      .local_size = {wg_sz, wg_sz, 1u},
       .dimensions = 2,
    };
    if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink))
@@ -3544,7 +3546,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
-                           desc.threadgroup_memory_size_B, 64u);
+                           desc.threadgroup_memory_size_B, wg_sz * wg_sz);
    cs->stats.cmds++;
    if (cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;

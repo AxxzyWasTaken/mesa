@@ -30,6 +30,8 @@
 static int hk_fs2cs_env_cache = -1;
 static int hk_fs2cs_stats_env_cache = -1;
 static int hk_fs2cs_allow_txd_cache = -1;
+static int hk_fs2cs_blend_cache = -1;
+static int hk_fs2cs_mrt_cache = -1;
 static int hk_fs2cs_stats_file_init = 0;
 static const char *hk_fs2cs_stats_file_cache = NULL;
 static int64_t hk_fs2cs_max_pixels_cache = -1;
@@ -42,6 +44,28 @@ hk_fs2cs_allow_txd(void)
    if (unlikely(v < 0)) {
       v = debug_get_bool_option("HK_FS2CS_ALLOW_TXD", false) ? 1 : 0;
       p_atomic_set(&hk_fs2cs_allow_txd_cache, v);
+   }
+   return v != 0;
+}
+
+static bool
+hk_fs2cs_blend_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_fs2cs_blend_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_FS2CS_BLEND", true) ? 1 : 0;
+      p_atomic_set(&hk_fs2cs_blend_cache, v);
+   }
+   return v != 0;
+}
+
+static bool
+hk_fs2cs_mrt_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_fs2cs_mrt_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_FS2CS_MRT", true) ? 1 : 0;
+      p_atomic_set(&hk_fs2cs_mrt_cache, v);
    }
    return v != 0;
 }
@@ -311,6 +335,37 @@ hk_fs2cs_get_or_compile(struct hk_device *dev, const struct hk_shader *vs,
    return compiled;
 }
 
+static inline enum hk_fs2cs_rt_clamp
+format_clamp_mode(enum pipe_format fmt)
+{
+   if (util_format_is_unorm(fmt) || util_format_is_srgb(fmt))
+      return HK_FS2CS_CLAMP_UNORM;
+   if (util_format_is_snorm(fmt))
+      return HK_FS2CS_CLAMP_SNORM;
+   return HK_FS2CS_CLAMP_NONE;
+}
+
+static inline bool
+fs2cs_blend_state_ok(const struct vk_color_blend_attachment_state *cb,
+                     enum pipe_format rt_fmt)
+{
+   if (!cb->blend_enable)
+      return true;
+   if (!hk_fs2cs_blend_enabled())
+      return false;
+   if (util_format_is_pure_integer(rt_fmt))
+      return false;
+   if (cb->color_blend_op > VK_BLEND_OP_MAX ||
+       cb->alpha_blend_op > VK_BLEND_OP_MAX)
+      return false;
+   if (cb->src_color_blend_factor > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ||
+       cb->dst_color_blend_factor > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ||
+       cb->src_alpha_blend_factor > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ||
+       cb->dst_alpha_blend_factor > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE)
+      return false;
+   return true;
+}
+
 static inline uint8_t
 format_channel_mask(enum pipe_format fmt)
 {
@@ -449,61 +504,14 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
       return false;
    }
-   if (render->color_att_count != 1) {
+   const unsigned max_rts = hk_fs2cs_mrt_enabled() ? HK_FS2CS_MAX_RTS : 1;
+   if (render->color_att_count < 1 || render->color_att_count > max_rts) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_RT_COUNT);
       return false;
    }
 
-   const struct hk_attachment *att = &render->color_att[0];
-   if (!att->iview || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
-       att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
-       (att->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-        att->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-        att->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
-      return false;
-   }
-
-   const struct hk_image_view *iview = att->iview;
-   const struct hk_image *image =
-      container_of(iview->vk.image, struct hk_image, vk);
-   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
-       image->plane_count != 1 || iview->plane_count != 1 ||
-       (image->vk.create_flags &
-        (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
-      return false;
-   }
-
-   /* Draw shape: 1 instance, 1 or 2 triangles. */
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   uint8_t topo = 0;
-   if (instance_count != 1 ||
-       !fs2cs_topology_and_count_ok(dyn->ia.primitive_topology, count, &topo) ||
-       (indexed && dyn->ia.primitive_restart_enable)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
-      return false;
-   }
-
-   /* Dynamic graphics state checks. */
-   const enum pipe_format rt_fmt = vk_format_to_pipe_format(iview->vk.format);
-   if (rt_fmt == PIPE_FORMAT_NONE) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
-      return false;
-   }
-   const uint8_t req_mask = format_channel_mask(rt_fmt);
-   if (dyn->cb.attachments[0].blend_enable) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
-      return false;
-   }
-   if (!(dyn->cb.color_write_enables & BITFIELD_BIT(0)) ||
-       (dyn->cb.attachments[0].write_mask & req_mask) != req_mask) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
-      return false;
-   }
-   if (dyn->cal.color_map[0] != 0 ||
-       dyn->rs.rasterizer_discard_enable ||
+   if (dyn->rs.rasterizer_discard_enable ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
        dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1 ||
        dyn->cb.logic_op_enable ||
@@ -514,10 +522,132 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
 
+   bool any_load_clear = false;
+   bool any_rmw = false;
+   uint32_t rt_w = UINT32_MAX, rt_h = UINT32_MAX;
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      if (!(dyn->cb.color_write_enables & BITFIELD_BIT(i))) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
+         return false;
+      }
+      if (dyn->cal.color_map[i] >= HK_FS2CS_MAX_RTS) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DYNAMIC_STATE);
+         return false;
+      }
+
+      const struct hk_attachment *att = &render->color_att[i];
+      if (!att->iview || att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+          att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+          (att->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+           att->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+           att->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         return false;
+      }
+      if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         any_load_clear = true;
+
+      const struct hk_image_view *iview = att->iview;
+      const struct hk_image *image =
+         container_of(iview->vk.image, struct hk_image, vk);
+      if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
+          image->plane_count != 1 || iview->plane_count != 1 ||
+          (image->vk.create_flags &
+           (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         return false;
+      }
+
+      rt_w = MIN2(rt_w, u_minify(image->vk.extent.width, iview->vk.base_mip_level));
+      rt_h = MIN2(rt_h, u_minify(image->vk.extent.height, iview->vk.base_mip_level));
+
+      const enum pipe_format rt_fmt = vk_format_to_pipe_format(iview->vk.format);
+      if (rt_fmt == PIPE_FORMAT_NONE) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         return false;
+      }
+      const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[i];
+      if (!fs2cs_blend_state_ok(cb, rt_fmt)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
+         return false;
+      }
+      const uint8_t req_mask = format_channel_mask(rt_fmt);
+      const uint8_t eff_mask = cb->write_mask & req_mask;
+      const bool partial_mask = eff_mask != req_mask;
+      if (partial_mask && !hk_fs2cs_blend_enabled()) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
+         return false;
+      }
+      if (eff_mask != 0 && (cb->blend_enable || partial_mask))
+         any_rmw = true;
+   }
+
+   /* Draw shape: 1 instance, 1 or 2 triangles. For blended/partial-mask RMW
+    * passes, restrict deferral to non-indexed 3-vertex fullscreen triangles so
+    * there is zero primitive self-overlap within the draw and multi-draw
+    * blended quad passes do not pay mid-pass defer/flush overhead. */
+   uint8_t topo = 0;
+   if (instance_count != 1 ||
+       !fs2cs_topology_and_count_ok(dyn->ia.primitive_topology, count, &topo) ||
+       (indexed && dyn->ia.primitive_restart_enable) ||
+       (any_rmw && (indexed || count != 3))) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+      return false;
+   }
+
    struct hk_shader *vs = NULL, *fs = NULL;
    if (!fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
       return false;
+   }
+
+   /* Early pixel-budget check before copying saved_dyn so oversized passes
+    * fall straight through to the normal VDM path without mid-pass flush cost. */
+   const uint64_t max_px = hk_fs2cs_max_pixels();
+   if (max_px > 0) {
+      const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)rt_w);
+      const int32_t ra_y0 = CLAMP(render->area.offset.y, 0, (int32_t)rt_h);
+      const int32_t ra_x1 =
+         CLAMP((int64_t)render->area.offset.x + render->area.extent.width,
+               ra_x0, (int64_t)rt_w);
+      const int32_t ra_y1 =
+         CLAMP((int64_t)render->area.offset.y + render->area.extent.height,
+               ra_y0, (int64_t)rt_h);
+      int32_t disp_x0, disp_y0, disp_x1, disp_y1;
+      if (any_load_clear) {
+         disp_x0 = ra_x0;
+         disp_y0 = ra_y0;
+         disp_x1 = ra_x1;
+         disp_y1 = ra_y1;
+      } else {
+         const VkRect2D sc = dyn->vp.scissors[0];
+         const int32_t sc_x0 = CLAMP(sc.offset.x, ra_x0, ra_x1);
+         const int32_t sc_y0 = CLAMP(sc.offset.y, ra_y0, ra_y1);
+         const int32_t sc_x1 =
+            CLAMP((int64_t)sc.offset.x + sc.extent.width, sc_x0, (int64_t)ra_x1);
+         const int32_t sc_y1 =
+            CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
+         const VkViewport vp = dyn->vp.viewports[0];
+         const int32_t vpx0 = (int32_t)floorf(MIN2(vp.x, vp.x + vp.width));
+         const int32_t vpy0 = (int32_t)floorf(MIN2(vp.y, vp.y + vp.height));
+         const int32_t vpx1 = (int32_t)ceilf(MAX2(vp.x, vp.x + vp.width));
+         const int32_t vpy1 = (int32_t)ceilf(MAX2(vp.y, vp.y + vp.height));
+         disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
+         disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
+         disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
+         disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
+      }
+      const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
+      const uint32_t disp_h = (uint32_t)MAX2(disp_y1 - disp_y0, 0);
+      if (disp_w == 0 || disp_h == 0) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+         return false;
+      }
+      if ((uint64_t)disp_w * (uint64_t)disp_h > max_px) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
+         return false;
+      }
    }
 
    /* Snapshot dynamic graphics state and defer draw until EndRendering. */
@@ -684,9 +814,12 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *vdm_cs = cmd->current_cs.gfx;
    const struct hk_rendering_state *render = &gfx->render;
+   const unsigned rt_count = render->color_att_count;
+   const unsigned max_rts = hk_fs2cs_mrt_enabled() ? HK_FS2CS_MAX_RTS : 1;
    if (!vdm_cs || vdm_cs != cmd->sync.pass_vdm || vdm_cs->stats.cmds != 0 ||
+       vdm_cs->m5_continued_pass ||
        cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx ||
-       render->color_att_count != 1 || !render->color_att[0].iview) {
+       rt_count < 1 || rt_count > max_rts) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
       return false;
    }
@@ -698,11 +831,6 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
 
    const struct vk_dynamic_graphics_state *dyn = &cmd->state.fs2cs.saved_dyn;
-   const struct hk_attachment *att = &render->color_att[0];
-   const struct hk_image_view *iview = att->iview;
-   const struct hk_image *image =
-      container_of(iview->vk.image, struct hk_image, vk);
-   const enum pipe_format rt_fmt = vk_format_to_pipe_format(iview->vk.format);
 
    uint8_t topo = 0;
    if (!fs2cs_topology_and_count_ok(dyn->ia.primitive_topology,
@@ -711,12 +839,101 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
 
-   /* Compute render area, scissor, viewport, and dispatch grid before compiling. */
-   const uint32_t mip_w =
-      u_minify(image->vk.extent.width, iview->vk.base_mip_level);
-   const uint32_t mip_h =
-      u_minify(image->vk.extent.height, iview->vk.base_mip_level);
+   /* Build per-RT compile keys and pack Gen10 2D PBE (and dst texture) descriptors. */
+   struct hk_fs2cs_key key = {0};
+   key.vs_id = vs->fs2cs_id;
+   key.fs_id = fs->fs2cs_id;
+   key.num_verts = (uint8_t)cmd->state.fs2cs.count;
+   key.topology = topo;
+   key.indexed = cmd->state.fs2cs.indexed ? 1 : 0;
+   key.rt_count = (uint8_t)rt_count;
+   key.pbe_set = (uint8_t)MAX2(vs->info.set_count, fs->info.set_count);
 
+   uint32_t mip_w = UINT32_MAX, mip_h = UINT32_MAX;
+   uint32_t load_clear_mask = 0;
+   bool any_dst_read = false;
+   bool rt_needs_dst[HK_FS2CS_MAX_RTS] = {false};
+
+   for (unsigned i = 0; i < rt_count; ++i) {
+      if (dyn->cal.color_map[i] >= HK_FS2CS_MAX_RTS) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DYNAMIC_STATE);
+         return false;
+      }
+      const struct hk_attachment *att = &render->color_att[i];
+      if (!att->iview) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         return false;
+      }
+      const struct hk_image_view *iview = att->iview;
+      const struct hk_image *image =
+         container_of(iview->vk.image, struct hk_image, vk);
+      const enum pipe_format rt_fmt = vk_format_to_pipe_format(iview->vk.format);
+      if (rt_fmt == PIPE_FORMAT_NONE) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         return false;
+      }
+      const uint8_t req_mask = format_channel_mask(rt_fmt);
+      const struct vk_color_blend_attachment_state cb = dyn->cb.attachments[i];
+
+      mip_w = MIN2(mip_w, u_minify(image->vk.extent.width, iview->vk.base_mip_level));
+      mip_h = MIN2(mip_h, u_minify(image->vk.extent.height, iview->vk.base_mip_level));
+      if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         load_clear_mask |= BITFIELD_BIT(i);
+
+      const uint8_t eff_mask = cb.write_mask & req_mask;
+      const bool partial_mask = eff_mask != req_mask;
+      const bool rt_blend = cb.blend_enable && eff_mask != 0;
+      rt_needs_dst[i] = eff_mask != 0 && (rt_blend || partial_mask);
+      if (rt_needs_dst[i])
+         any_dst_read = true;
+
+      key.rts[i] = (struct hk_fs2cs_rt_key){
+         .base_type = util_format_is_pure_uint(rt_fmt)   ? HK_FS2CS_RT_UINT
+                      : util_format_is_pure_sint(rt_fmt) ? HK_FS2CS_RT_SINT
+                                                         : HK_FS2CS_RT_FLOAT,
+         .clamp_mode = (uint8_t)format_clamp_mode(rt_fmt),
+         .write_mask = partial_mask ? eff_mask : 0xf,
+         .fs_loc = (uint8_t)dyn->cal.color_map[i],
+         .blend_enable = rt_blend ? 1 : 0,
+         .color_op = rt_blend ? (uint8_t)cb.color_blend_op : 0,
+         .alpha_op = rt_blend ? (uint8_t)cb.alpha_blend_op : 0,
+         .src_color = rt_blend ? (uint8_t)cb.src_color_blend_factor : 0,
+         .dst_color = rt_blend ? (uint8_t)cb.dst_color_blend_factor : 0,
+         .src_alpha = rt_blend ? (uint8_t)cb.src_alpha_blend_factor : 0,
+         .dst_alpha = rt_blend ? (uint8_t)cb.dst_alpha_blend_factor : 0,
+      };
+   }
+   key.needs_dst_read = any_dst_read ? 1 : 0;
+
+   /* Pack PBE descriptors [0..rt_count-1], followed by texture descriptors
+    * [rt_count..2*rt_count-1] when blending or partial write-mask reads dst. */
+   struct hk_native_pbe_descriptor pbe_descs[HK_FS2CS_MAX_RTS * 2] = {0};
+   STATIC_ASSERT(sizeof(struct hk_native_pbe_descriptor) ==
+                 sizeof(struct hk_native_texture_descriptor));
+   for (unsigned i = 0; i < rt_count; ++i) {
+      if (!hk_image_view_pack_fs2cs_pbe(dev, render->color_att[i].iview,
+                                        &pbe_descs[i])) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+         return false;
+      }
+      if (rt_needs_dst[i]) {
+         struct hk_native_texture_descriptor *tdesc =
+            (struct hk_native_texture_descriptor *)&pbe_descs[rt_count + i];
+         if (!hk_image_view_pack_fs2cs_tex(dev, render->color_att[i].iview,
+                                           tdesc)) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+            return false;
+         }
+      }
+   }
+
+   if (!fs2cs_build_vbo_key(gfx, vs, dyn, &key)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_VBO);
+      return false;
+   }
+
+   /* Compute render area, scissor, viewport, and dispatch grid BEFORE compiling
+    * so oversized passes skip compile work completely. */
    const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)mip_w);
    const int32_t ra_y0 = CLAMP(render->area.offset.y, 0, (int32_t)mip_h);
    const int32_t ra_x1 =
@@ -740,7 +957,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const float vp_min_y = MIN2(vp.y, vp.y + vp.height);
    const float vp_max_y = MAX2(vp.y, vp.y + vp.height);
 
-   const bool load_clear = att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   const bool load_clear = load_clear_mask != 0;
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    if (load_clear) {
       disp_x0 = ra_x0;
@@ -772,30 +989,6 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
 
-   /* Pack hardware Gen10 2D PBE descriptor for RT0. */
-   struct hk_native_pbe_descriptor pbe;
-   if (!hk_image_view_pack_fs2cs_pbe(dev, iview, &pbe)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
-      return false;
-   }
-
-   /* Build compile key and fetch/compile fused CS. */
-   struct hk_fs2cs_key key = {0};
-   key.vs_id = vs->fs2cs_id;
-   key.fs_id = fs->fs2cs_id;
-   key.num_verts = (uint8_t)cmd->state.fs2cs.count;
-   key.topology = topo;
-   key.indexed = cmd->state.fs2cs.indexed ? 1 : 0;
-   key.rt_base_type = util_format_is_pure_uint(rt_fmt)   ? HK_FS2CS_RT_UINT
-                      : util_format_is_pure_sint(rt_fmt) ? HK_FS2CS_RT_SINT
-                                                         : HK_FS2CS_RT_FLOAT;
-   key.pbe_set = (uint8_t)MAX2(vs->info.set_count, fs->info.set_count);
-
-   if (!fs2cs_build_vbo_key(gfx, vs, dyn, &key)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_VBO);
-      return false;
-   }
-
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, vs, fs, &key, &uses_txd);
@@ -810,8 +1003,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
 
-   const uint32_t tiles_x = DIV_ROUND_UP(disp_w, 8);
-   const uint32_t tiles_y = DIV_ROUND_UP(disp_h, 8);
+   const uint32_t wg_sz = any_dst_read ? 16u : 8u;
+   const int32_t orig_x = any_dst_read ? (disp_x0 & ~15) : disp_x0;
+   const int32_t orig_y = any_dst_read ? (disp_y0 & ~15) : disp_y0;
+   const uint32_t tiles_x = DIV_ROUND_UP((uint32_t)(disp_x1 - orig_x), wg_sz);
+   const uint32_t tiles_y = DIV_ROUND_UP((uint32_t)(disp_y1 - orig_y), wg_sz);
 
    /* Flush graphics push descriptors, VBO root entries, and VS/FS constants. */
    if (gfx->descriptors.push_dirty)
@@ -842,8 +1038,6 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const float vp_max_z = MAX2(vp.minDepth, vp.maxDepth);
 
    uint32_t pflags = 0;
-   if (load_clear)
-      pflags |= HK_FS2CS_FLAG_LOAD_CLEAR;
    if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
       pflags |= HK_FS2CS_FLAG_CULL_FRONT;
    if (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT)
@@ -881,8 +1075,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .vp_max_x = vp_max_x,
       .vp_min_y = vp_min_y,
       .vp_max_y = vp_max_y,
-      .origin_x = disp_x0,
-      .origin_y = disp_y0,
+      .origin_x = orig_x,
+      .origin_y = orig_y,
+      .disp_x0 = disp_x0,
+      .disp_y0 = disp_y0,
       .disp_x1 = disp_x1,
       .disp_y1 = disp_y1,
       .ra_x0 = ra_x0,
@@ -893,22 +1089,29 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .sc_y0 = sc_y0,
       .sc_x1 = sc_x1,
       .sc_y1 = sc_y1,
-      .clear_color = {
-         att->clear_colour[0],
-         att->clear_colour[1],
-         att->clear_colour[2],
-         att->clear_colour[3],
+      .blend_constants = {
+         dyn->cb.blend_constants[0],
+         dyn->cb.blend_constants[1],
+         dyn->cb.blend_constants[2],
+         dyn->cb.blend_constants[3],
       },
       .first_vertex = cmd->state.fs2cs.first,
       .vertex_offset = cmd->state.fs2cs.vertex_offset,
       .first_instance = cmd->state.fs2cs.first_instance,
       .flags = pflags,
+      .load_clear_mask = load_clear_mask,
       .index_buffer_addr = ib_addr,
       .index_buffer_range_B = ib_range,
       .index_size_B = ib_size_B,
    };
+   for (unsigned i = 0; i < rt_count; ++i) {
+      for (unsigned c = 0; c < 4; ++c)
+         params.clear_color[i][c] = render->color_att[i].clear_colour[c];
+   }
 
-   uint64_t pbe_gpu = hk_pool_upload(cmd, &pbe, sizeof(pbe), 32);
+   const size_t pbe_upload_B =
+      (any_dst_read ? rt_count * 2u : rt_count) * sizeof(pbe_descs[0]);
+   uint64_t pbe_gpu = hk_pool_upload(cmd, pbe_descs, pbe_upload_B, 32);
    uint64_t params_gpu = hk_pool_upload(cmd, &params, sizeof(params), 16);
    if (!pbe_gpu || !params_gpu) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);
@@ -956,9 +1159,6 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       open_cs->stats.cmds < HK_FS2CS_MAX_COALESCED_BATCH &&
       hk_sync_can_reuse_fs2cs_cs(cmd, vdm_cs, open_cs);
 
-   const uint32_t layer0 = iview->vk.base_array_layer;
-   const uint32_t layer1 = layer0 + 1;
-
    if (can_coalesce) {
       const bool alias_scope = hk_cmd_alias_scope(cmd);
       if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
@@ -966,16 +1166,19 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          hk_cdm_visibility_flush(dev, open_cs, alias_scope);
       }
 
-      if (!hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy, root_alloc.gpu, tiles_x,
-                                tiles_y)) {
+      if (!hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
+                                root_alloc.gpu, tiles_x, tiles_y, wg_sz)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);
          return false;
       }
 
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
-      hk_sync_pass_fill(cmd, iview->vk.image, iview->vk.base_mip_level, layer0,
-                        layer1);
+      for (unsigned i = 0; i < rt_count; ++i) {
+         const struct hk_image_view *iv = render->color_att[i].iview;
+         const uint32_t l0 = iv->vk.base_array_layer;
+         hk_sync_pass_fill(cmd, iv->vk.image, iv->vk.base_mip_level, l0, l0 + 1);
+      }
       hk_sync_replace_render_into_cs(cmd, vdm_cs, open_cs, stream_kinds);
       if (unlikely(hk_fs2cs_stats_enabled()))
          p_atomic_inc(&dev->fs2cs.stats.coalesced);
@@ -986,8 +1189,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
 
       struct hk_cs *cdm_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
       if (!cdm_cs ||
-          !hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy, root_alloc.gpu, tiles_x,
-                                tiles_y)) {
+          !hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
+                                root_alloc.gpu, tiles_x, tiles_y, wg_sz)) {
          cmd->sync.kind_override = 0;
          if (cdm_cs && cdm_cs->stats.cmds == 0) {
             hk_sync_forget_stream(cmd, cdm_cs);
@@ -1004,8 +1207,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)
          cdm_cs->sync.alias_image_render = true;
-      hk_sync_pass_fill(cmd, iview->vk.image, iview->vk.base_mip_level, layer0,
-                        layer1);
+      for (unsigned i = 0; i < rt_count; ++i) {
+         const struct hk_image_view *iv = render->color_att[i].iview;
+         const uint32_t l0 = iv->vk.base_array_layer;
+         hk_sync_pass_fill(cmd, iv->vk.image, iv->vk.base_mip_level, l0, l0 + 1);
+      }
       hk_sync_replace_render(cmd, vdm_cs, before_fills);
    }
 
