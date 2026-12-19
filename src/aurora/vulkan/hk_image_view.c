@@ -1293,53 +1293,60 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       }
    }
 
-   /* Driver-internal views made only to be sampled, only for storage, or only
-    * as a single colour render target (as meta clears, blits, and copies make)
-    * only write the descriptor kind their usage names: skip unused texture,
-    * heap and PBE packets. Single-attachment meta passes never spill to eMRT.
-    */
-   const bool sampled_only =
-      (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
-      view->vk.usage == VK_IMAGE_USAGE_SAMPLED_BIT;
-   const bool storage_only =
-      (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
-      view->vk.usage == VK_IMAGE_USAGE_STORAGE_BIT;
+   /* Pack descriptors and reserve dev->sampled_images heap slots only for the
+    * usages this view can actually be bound for. hk_image_init() promotes
+    * TRANSFER_DST images to COLOR_ATTACHMENT internally for meta clears/blits,
+    * so non-internal views of non-attachment images skip attachment/eMRT
+    * descriptors and HK_VIEW_HEAP_EMRT_READ slots. Single-attachment internal
+    * meta passes also never spill to eMRT. */
+   const bool driver_internal =
+      (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) != 0;
    const bool color_att_only =
-      (pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+      driver_internal &&
       !(pCreateInfo->flags &
         VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
       view->vk.usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT &&
       (image->vk.aspects & VK_IMAGE_ASPECT_COLOR_BIT);
+   const bool color_att_from_transfer_dst =
+      !image->app_attachment &&
+      (image->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+   const bool need_sampled =
+      (view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+   const bool need_storage =
+      (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+   const bool need_input =
+      (view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0;
+   const bool need_color_att =
+      (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+      (driver_internal || !color_att_from_transfer_dst);
+   const bool need_emrt = need_color_att && !color_att_only;
 
    /* Fill in each view plane separately */
    for (unsigned p = 0; p < view->plane_count; p++) {
-      const bool textures_valid =
-         storage_only
-            ? pack_texture(dev, view, p, HK_DESC_USAGE_STORAGE,
-                           &view->planes[p].ro_storage)
-         : color_att_only
-            ? (pack_texture(dev, view, p, HK_DESC_USAGE_BG_EOT,
-                            &view->planes[p].background) &&
-               pack_texture(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                            &view->planes[p].layered_background))
-            : (pack_texture(dev, view, p, HK_DESC_USAGE_SAMPLED,
-                            &view->planes[p].sampled) &&
-               (sampled_only ||
-                (pack_texture(dev, view, p, HK_DESC_USAGE_STORAGE,
-                              &view->planes[p].ro_storage) &&
-                 pack_texture(dev, view, p, HK_DESC_USAGE_INPUT,
-                              &view->planes[p].ia) &&
-                 pack_texture(dev, view, p, HK_DESC_USAGE_EMRT,
-                              &view->planes[p].emrt_texture) &&
-                 pack_texture(dev, view, p, HK_DESC_USAGE_BG_EOT,
-                              &view->planes[p].background) &&
-                 pack_texture(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                              &view->planes[p].layered_background))));
+      bool textures_valid = true;
+      if (need_sampled)
+         textures_valid &= pack_texture(dev, view, p, HK_DESC_USAGE_SAMPLED,
+                                        &view->planes[p].sampled);
+      if (textures_valid && need_storage)
+         textures_valid &= pack_texture(dev, view, p, HK_DESC_USAGE_STORAGE,
+                                        &view->planes[p].ro_storage);
+      if (textures_valid && need_input)
+         textures_valid &= pack_texture(dev, view, p, HK_DESC_USAGE_INPUT,
+                                        &view->planes[p].ia);
+      if (textures_valid && need_emrt)
+         textures_valid &= pack_texture(dev, view, p, HK_DESC_USAGE_EMRT,
+                                        &view->planes[p].emrt_texture);
+      if (textures_valid && need_color_att) {
+         textures_valid &=
+            pack_texture(dev, view, p, HK_DESC_USAGE_BG_EOT,
+                         &view->planes[p].background) &&
+            pack_texture(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
+                         &view->planes[p].layered_background);
+      }
       if (!textures_valid)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-      if (!storage_only && !sampled_only &&
-          hk_image_view_can_raw32_bg(dev, view, p)) {
+      if (need_color_att && hk_image_view_can_raw32_bg(dev, view, p)) {
          if (!pack_texture(dev, view, p, HK_DESC_USAGE_BG_EOT_RAW32,
                            &view->planes[p].background_raw32_desc) ||
              !pack_texture(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT_RAW32,
@@ -1348,8 +1355,8 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          view->planes[p].background_raw32 = true;
       }
 
-      if (agx_chip_agx3_path(dev->dev.chip) && !color_att_only) {
-         if (!storage_only) {
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         if (need_sampled) {
             VkResult result = hk_image_view_heap_add(
                dev, view, replay, p, HK_VIEW_HEAP_SAMPLED,
                &view->planes[p].sampled, &view->planes[p].sampled_heap_index);
@@ -1374,7 +1381,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                }
             }
          }
-         if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+         if (need_storage) {
             VkResult result = hk_image_view_heap_add(
                dev, view, replay, p, HK_VIEW_HEAP_STORAGE,
                &view->planes[p].ro_storage,
@@ -1385,8 +1392,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          /* Input attachments use an array-shaped descriptor independently
           * of the application sampled view. Keep the exact native bytes in
           * the indexed heap rather than sampling through the wrong shape. */
-         if (!storage_only &&
-             (view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+         if (need_input) {
             VkResult result = hk_image_view_heap_add(
                dev, view, replay, p, HK_VIEW_HEAP_INPUT, &view->planes[p].ia,
                &view->planes[p].input_heap_index);
@@ -1395,46 +1401,38 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          }
       }
 
-      if (!sampled_only) {
-         if (color_att_only) {
-            view->planes[p].eot_pbe_valid =
-               pack_pbe(dev, view, p, HK_DESC_USAGE_BG_EOT,
-                        &view->planes[p].eot, NULL, NULL, false);
-            view->planes[p].layered_eot_pbe_valid =
-               pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                        &view->planes[p].layered_eot, NULL, NULL, false);
-         } else {
-            view->planes[p].storage_pbe_valid = pack_pbe(
-               dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage,
-               &view->planes[p].storage_atomic_sw,
-               view->planes[p].storage_window, false);
-            if (!storage_only) {
-               view->planes[p].eot_pbe_valid =
-                  pack_pbe(dev, view, p, HK_DESC_USAGE_BG_EOT,
-                           &view->planes[p].eot, NULL, NULL, false);
-               view->planes[p].emrt_pbe_valid = pack_pbe(
-                  dev, view, p, HK_DESC_USAGE_EMRT, &view->planes[p].emrt_pbe,
-                  &view->planes[p].emrt_atomic_sw, NULL, false);
-               if (agx_chip_agx3_path(dev->dev.chip) &&
-                   (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-                   view->planes[p].emrt_pbe_valid) {
-                  const struct ail_layout *layout =
-                     &image->planes[view->planes[p].image_plane].layout;
-                  const unsigned level = view->vk.base_mip_level;
-                  view->planes[p].emrt_aligned_width =
-                     align(u_minify(layout->width_px, level),
-                           layout->tilesize_el[level].width_el);
-                  VkResult result = hk_image_view_heap_add(
-                     dev, view, replay, p, HK_VIEW_HEAP_EMRT_READ,
-                     &view->planes[p].emrt_texture,
-                     &view->planes[p].emrt_read_heap_index);
-                  if (result != VK_SUCCESS)
-                     return result;
-               }
-               view->planes[p].layered_eot_pbe_valid =
-                  pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                           &view->planes[p].layered_eot, NULL, NULL, false);
-            }
+      if (need_storage) {
+         view->planes[p].storage_pbe_valid = pack_pbe(
+            dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage,
+            &view->planes[p].storage_atomic_sw,
+            view->planes[p].storage_window, false);
+      }
+      if (need_color_att) {
+         view->planes[p].eot_pbe_valid =
+            pack_pbe(dev, view, p, HK_DESC_USAGE_BG_EOT,
+                     &view->planes[p].eot, NULL, NULL, false);
+         view->planes[p].layered_eot_pbe_valid =
+            pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
+                     &view->planes[p].layered_eot, NULL, NULL, false);
+      }
+      if (need_emrt) {
+         view->planes[p].emrt_pbe_valid = pack_pbe(
+            dev, view, p, HK_DESC_USAGE_EMRT, &view->planes[p].emrt_pbe,
+            &view->planes[p].emrt_atomic_sw, NULL, false);
+         if (agx_chip_agx3_path(dev->dev.chip) &&
+             view->planes[p].emrt_pbe_valid) {
+            const struct ail_layout *layout =
+               &image->planes[view->planes[p].image_plane].layout;
+            const unsigned level = view->vk.base_mip_level;
+            view->planes[p].emrt_aligned_width =
+               align(u_minify(layout->width_px, level),
+                     layout->tilesize_el[level].width_el);
+            VkResult result = hk_image_view_heap_add(
+               dev, view, replay, p, HK_VIEW_HEAP_EMRT_READ,
+               &view->planes[p].emrt_texture,
+               &view->planes[p].emrt_read_heap_index);
+            if (result != VK_SUCCESS)
+               return result;
          }
       }
    }
