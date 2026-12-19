@@ -1767,6 +1767,13 @@ bool agx3c_frag_sink_rescued_tie_better(const struct agx_shader_info *base,
 bool agx_fs_occ_trial_better(const struct agx_shader_info *base,
                              const struct agx_shader_info *cand,
                              bool require_no_extra_loads);
+unsigned agx_occupancy_lift_max_steps(bool agx3b_main);
+unsigned agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
+                                            bool base_spilling,
+                                            const struct agx_shader_info *base,
+                                            const struct agx_shader_info *cand,
+                                            unsigned base_threads,
+                                            unsigned cand_threads);
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
