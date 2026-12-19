@@ -1323,6 +1323,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->uploader.streams.map = NULL;
    cmd->uploader.streams.base = 0;
    cmd->uploader.streams.offset = 0;
+   cmd->uploader.streams.needs_clean = false;
    cmd->uploader.streams.capacity = 0;
    cmd->uploader.streams.cpu_cached = false;
 
@@ -1911,9 +1912,9 @@ hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd, uint64_t gpu)
    }
 }
 
-void *
-hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
-                           uint64_t target, bool vdm)
+static void *
+hk_cmd_buffer_emit_cs_jump_ex(struct hk_cmd_buffer *cmd, void *current,
+                              uint64_t target, bool vdm, bool mark_bo_linked)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint64_t raw_target = target;
@@ -1962,7 +1963,7 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
    }
 
    if (next) {
-      if (next != current) {
+      if (next != current && mark_bo_linked) {
          hk_cmd_buffer_mark_stream_linked_cpu(cmd, current);
          hk_cmd_buffer_mark_stream_linked_gpu(cmd, raw_target);
       }
@@ -1973,6 +1974,13 @@ hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
              agx_chip_name(dev->dev.chip));
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
    return current;
+}
+
+void *
+hk_cmd_buffer_emit_cs_jump(struct hk_cmd_buffer *cmd, void *current,
+                           uint64_t target, bool vdm)
+{
+   return hk_cmd_buffer_emit_cs_jump_ex(cmd, current, target, vdm, true);
 }
 
 void *
@@ -2224,9 +2232,13 @@ hk_cmd_buffer_publish_root_uploads(struct hk_cmd_buffer *cmd,
 }
 
 /* A dedicated stream BO can reserve much more space than the stream wrote.
- * For an unlinked stream, its current pointer and end delimit the written
- * records plus the existing prefetch padding. Removed inline-merged streams
- * are no longer referenced. Linked layouts retain the conservative path. */
+ * For unlinked streams (and chunk-only-linked streams whose finished
+ * predecessor chunks were already cleaned at jump time), clean only the
+ * written extent [chunk_start, cs->current) — bytes past cs->current were
+ * never dirtied by this recording (fresh BOs are zeroed and flushed at
+ * creation, recycled BOs were flushed by their prior recording). Removed
+ * inline-merged streams are no longer referenced. Externally linked layouts
+ * retain the conservative BO-level path. */
 static bool
 hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
                                  const struct hk_cmd_bo *bo, bool *cleaned)
@@ -2237,19 +2249,38 @@ hk_cmd_bo_clean_unlinked_streams(struct hk_cmd_buffer *cmd,
    const uintptr_t limit = base + bo->size;
 
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      const uintptr_t start = (uintptr_t)cs->start;
-      if (start < base || start >= limit)
+      if (cs->stream_linked && !cs->chunk_only_linked) {
+         const uintptr_t start = (uintptr_t)cs->start;
+         const uintptr_t current = (uintptr_t)cs->current;
+         if ((start >= base && start < limit) ||
+             (current >= base && current <= limit))
+            return false;
          continue;
-      if (cs->stream_linked)
-         return false;
+      }
+
+      /* A chunk-only-linked VDM stream may have its chunk-0 USC-inval barrier
+       * word patched during recording after hk_ensure_cs_has_space() cleaned
+       * chunk 0; clean that 4-byte word when its BO is visited. */
+      if (cs->chunk_only_linked && cs->agx3_vdm_barrier_ptr) {
+         const uintptr_t bar = (uintptr_t)cs->agx3_vdm_barrier_ptr;
+         if (bar >= base && bar + sizeof(uint32_t) <= limit) {
+            util_flush_range_no_fence(cs->agx3_vdm_barrier_ptr,
+                                      sizeof(uint32_t));
+            *cleaned = true;
+         }
+      }
+
+      const uintptr_t chunk_start =
+         (uintptr_t)(cs->chunk.cpu ? cs->chunk.cpu : cs->start);
+      if (chunk_start < base || chunk_start >= limit)
+         continue;
       const uintptr_t current = (uintptr_t)cs->current;
       const uintptr_t end = (uintptr_t)cs->end;
-      if (current < start || current > end || end > limit)
+      if (current < chunk_start || current > end || end > limit)
          return false;
-      const size_t padding = MIN2(end - current, HK_CS_SPACE_PADDING);
-      const size_t bytes = current - start + padding;
+      const size_t bytes = current - chunk_start;
       if (bytes) {
-         util_flush_range_no_fence((void *)start, bytes);
+         util_flush_range_no_fence((void *)chunk_start, bytes);
          *cleaned = true;
       }
    }
@@ -2266,11 +2297,11 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
    if (!hk_g17p_cached_cmd_memory(&dev->dev))
       return false;
 
-   /* Mark any stream_only BO that hosts a linked control stream (including
-    * streams linked directly without hk_cmd_buffer_emit_cs_jump) so only that
-    * BO falls back from exact unlinked-stream cleaning. */
+   /* Mark any stream_only BO that hosts an externally linked control stream
+    * (including streams linked directly without hk_cmd_buffer_emit_cs_jump)
+    * so only that BO falls back from exact unlinked-stream cleaning. */
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs->stream_linked) {
+      if (cs->stream_linked && !cs->chunk_only_linked) {
          hk_cmd_buffer_mark_stream_linked_cpu(cmd, cs->start);
          hk_cmd_buffer_mark_stream_linked_cpu(cmd, cs->current);
       }
@@ -2284,6 +2315,10 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       &cmd->uploader.main, &cmd->uploader.streams, &cmd->uploader.usc,
    };
    bool cleaned = false;
+   if (cmd->uploader.streams.needs_clean) {
+      cleaned = true;
+      cmd->uploader.streams.needs_clean = false;
+   }
    for (unsigned l = 0; l < 2; ++l) {
       struct list_head *bos =
          l == 0 ? &cmd->uploader.main.bos : &cmd->uploader.usc.bos;
@@ -10850,20 +10885,36 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (likely(hk_cs_space_fits(cs->end - cs->current, space, link_length)))
       return;
 
-   /* Otherwise, we need to allocate a new command buffer. We use memory owned
-    * by the batch to simplify lifetime management for the BO.
-    */
+   /* Otherwise, allocate a continuation chunk from the dedicated stream
+    * uploader so it uses the 64 KiB stream slab bucket and stays eligible for
+    * exact chunk-only cache publication without evicting uploader.main. */
    size_t size = HK_CS_CHUNK_SIZE;
-   struct agx_ptr T = hk_pool_alloc(cmd, size, 256);
+   struct agx_ptr T = hk_pool_cs_alloc(cmd, size, 256);
    if (!T.cpu)
       return;
 
+   const bool keep_chunk_only = !cs->stream_linked || cs->chunk_only_linked;
+   void *old_chunk_start = cs->chunk.cpu ? cs->chunk.cpu : cs->start;
+
    /* Jump from the old control stream to the new control stream. */
-   void *link_end =
-      hk_cmd_buffer_emit_cs_jump(cmd, cs->current, T.gpu, vdm);
+   void *link_end = hk_cmd_buffer_emit_cs_jump_ex(cmd, cs->current, T.gpu, vdm,
+                                                  !keep_chunk_only);
    const bool linked = link_end != cs->current;
    if (!linked)
       return;
+
+   if (keep_chunk_only) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (hk_g17p_cached_cmd_memory(&dev->dev)) {
+         const uintptr_t s = (uintptr_t)old_chunk_start;
+         const uintptr_t e = (uintptr_t)link_end;
+         if (e > s) {
+            util_flush_range_no_fence(old_chunk_start, e - s);
+            cmd->uploader.streams.needs_clean = true;
+         }
+      }
+      cs->chunk_only_linked = true;
+   }
 
    /* Swap out the control stream */
    cs->current = T.cpu;

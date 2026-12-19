@@ -431,11 +431,11 @@ test_per_bo_stream_linked_isolation(void)
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
    /* BO A (linked) flushes its used_size (root_sz);
-    * BO B (unlinked!) flushes ONLY 256 + HK_CS_SPACE_PADDING;
+    * BO B (unlinked!) flushes ONLY 256 bytes (exact written extent);
     * BO C (jump target, no hk_cs in control_streams) flushes its used_size (root_sz). */
    assert(flush_count == 3);
    assert(find_flush(bo_a->map, root_sz));
-   assert(find_flush(cs2->start, 256 + HK_CS_SPACE_PADDING));
+   assert(find_flush(cs2->start, 256));
    assert(find_flush(bo_c->map, root_sz));
 
    fixture_fini(&f);
@@ -635,7 +635,7 @@ test_stack_vdm_jump_marks_patch_bo_linked(void)
    reset_flushes();
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
-   assert(find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+   assert(find_flush(cs->start, 512));
    assert(!find_flush(bo_patch->map, root_sz));
 
    hk_cmd_buffer_mark_stream_linked_gpu(&f.cmd, s1_ptr.gpu + 128);
@@ -645,7 +645,7 @@ test_stack_vdm_jump_marks_patch_bo_linked(void)
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
    assert(find_flush(bo_patch->map, root_sz));
-   assert(!find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+   assert(!find_flush(cs->start, 512));
 
    fixture_fini(&f);
    printf("PASS test_stack_vdm_jump_marks_patch_bo_linked\n");
@@ -1058,6 +1058,80 @@ test_skip_draw_gap_deferred_compute_root(void)
    printf("PASS test_skip_draw_gap_deferred_compute_root\n");
 }
 
+/* 11. hk_ensure_cs_has_space() allocates continuation chunks from
+ *     uploader.streams, cleans the finished chunk's exact written bytes on
+ *     jump, keeps both stream BOs unlinked for exact publication of the final
+ *     chunk + any patched chunk-0 agx3_vdm_barrier_ptr, and always fences via
+ *     uploader.streams.needs_clean even when the final chunk has 0 written
+ *     bytes. */
+static void
+test_chunk_only_linked_stream_flush_bounds(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   /* Keep uploader.main untouched so we verify continuation chunks never
+    * spill into or evict uploader.main. */
+   struct hk_cs *cs = hk_cs_create(&f.cmd, false);
+   assert(cs != NULL);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   struct hk_cmd_bo *bo0 = f.cmd.uploader.streams.current_bo;
+   assert(bo0 && bo0->stream_only && !bo0->stream_linked);
+   assert(f.cmd.uploader.main.current_bo == NULL);
+
+   /* Simulate a render-start VDM barrier word in chunk 0 and fill chunk 0 to
+    * the jump threshold. */
+   cs->agx3_vdm_barrier_ptr = (uint32_t *)((uint8_t *)cs->start + 16);
+   const size_t pre_jump =
+      (size_t)((uint8_t *)cs->end - (uint8_t *)cs->start) -
+      HK_GFX_DRAW_RESERVATION - HK_CS_SPACE_PADDING;
+   cs->current = (uint8_t *)cs->start + pre_jump;
+
+   reset_flushes();
+   hk_ensure_cs_has_space(&f.cmd, cs, HK_GFX_DRAW_RESERVATION);
+   assert(!vk_command_buffer_has_error(&f.cmd.vk));
+   struct hk_cmd_bo *bo1 = f.cmd.uploader.streams.current_bo;
+   assert(bo1 && bo1 != bo0 && bo1->stream_only && !bo1->stream_linked);
+   assert(!bo0->stream_linked);
+   assert(f.cmd.uploader.main.current_bo == NULL);
+   assert(cs->stream_linked && cs->chunk_only_linked);
+   assert(f.cmd.uploader.streams.needs_clean);
+   /* Finished chunk 0 was cleaned on jump with exact [start, link_end) length,
+    * without a synchronous fence. */
+   assert(fence_count == 0);
+   assert(flush_count == 1);
+   assert(flushes[0].start == cs->start);
+   assert(flushes[0].size > pre_jump && flushes[0].size < bo0->size);
+
+   /* Write 192 bytes in chunk 1; publish cleans only the 4-byte chunk-0
+    * agx3_vdm_barrier_ptr + 192 bytes of chunk 1 (not 64 KiB of either BO). */
+   cs->current = (uint8_t *)cs->chunk.cpu + 192;
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count == 2);
+   assert(find_flush(cs->agx3_vdm_barrier_ptr, sizeof(uint32_t)));
+   assert(find_flush(cs->chunk.cpu, 192));
+   assert(!find_flush(bo0->map, bo0->size));
+   assert(!find_flush(bo1->map, bo1->size));
+   assert(!f.cmd.uploader.streams.needs_clean);
+
+   /* Even with 0 bytes written in a continuation chunk and no barrier pointer,
+    * streams.needs_clean guarantees publish_cached_uploads() still fences the
+    * jump-time clean. */
+   cs->agx3_vdm_barrier_ptr = NULL;
+   cs->current = cs->chunk.cpu;
+   f.cmd.uploader.streams.needs_clean = true;
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count == 0);
+   assert(!f.cmd.uploader.streams.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_chunk_only_linked_stream_flush_bounds\n");
+}
+
 int
 main(void)
 {
@@ -1071,5 +1145,6 @@ main(void)
    test_agx2_wc_cmd_spans();
    test_agx2_stream_spans();
    test_skip_draw_gap_deferred_compute_root();
+   test_chunk_only_linked_stream_flush_bounds();
    return 0;
 }
