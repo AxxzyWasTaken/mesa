@@ -20302,6 +20302,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
          gfx->varyings = native_vit ? t.gpu : agx_usc_addr(&dev->dev, t.gpu);
       } else {
+         /* No linker call to reset the previous fragment shader's request. */
+         gfx->generate_primitive_id = false;
          gfx->varyings = 0;
       }
 
