@@ -11563,7 +11563,8 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
 
    if (gfx->shaders_dirty & (BITFIELD_BIT(MESA_SHADER_FRAGMENT) |
                              BITFIELD_BIT(MESA_SHADER_MESH))) {
-      hk_select_per_vertex(cmd, MESA_SHADER_MESH, gfx->mesh_base);
+      if (!gfx->conservative_gs)
+         hk_select_per_vertex(cmd, MESA_SHADER_MESH, gfx->mesh_base);
       hk_select_mesh_fs(cmd);
    }
 
@@ -22619,14 +22620,42 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
       return;
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_api_shader *fs =
+      gfx->fbl_fs ? gfx->fbl_fs : gfx->shaders[MESA_SHADER_FRAGMENT];
+   struct hk_api_shader *fs_orig =
+      (fs && fs->tier0_origin) ? fs->tier0_origin : fs;
+   struct hk_api_shader *cons_fs = fs;
+   if (fs_orig && fs_orig->mesh_source) {
+      struct hk_api_shader *flat_fs = NULL;
+      VkResult fs_res = hk_mesh_fs_twin(dev, fs_orig, NULL, &flat_fs);
+      if (fs_res != VK_SUCCESS) {
+         vk_command_buffer_set_error(
+            &cmd->vk, fs_res == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                            fs_res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+                         ? fs_res
+                         : VK_ERROR_UNKNOWN);
+         return;
+      }
+      if (flat_fs)
+         cons_fs = flat_fs;
+   }
+   const uint64_t per_vertex =
+      hk_any_variant(cons_fs)->info.fs.per_vertex_inputs;
    struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
    size_t key_size = poly_passthrough_gs_key_size(0);
    struct poly_passthrough_gs_key *key = alloca(key_size);
    *key = (struct poly_passthrough_gs_key){
       .prim = MESA_PRIM_TRIANGLES,
-      .outputs = mesh_sw->b.info.outputs,
+      .outputs = mesh_sw->b.info.outputs & ~per_vertex,
       .clip_distance_array_size = mesh_sw->info.clip_distance_array_size,
       .cull_distance_array_size = mesh_sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
    };
    for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
       unsigned num_comps = 0;
@@ -22644,7 +22673,6 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
       key->output_types[i] = nir_type_uint32;
    }
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VkResult result;
    struct hk_api_shader *cons_gs = hk_meta_shader(
       dev, hk_nir_passthrough_gs_conservative, key, key_size, &result);
@@ -26210,9 +26238,37 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       if (tess) {
          cmd->state.gfx.tess.tes_direct_threads =
             hk_tes_direct_query_threads(cmd, draw);
-         draw = hk_launch_tess(cmd, ccs, draw, geom ? 0 : stat_c_prims,
-                               geom ? 0 : stat_c_inv,
-                               geom ? 0 : prims_generated, tess_batch);
+         if (geom && cmd->state.gfx.conservative_gs) {
+            struct hk_graphics_state *gfx = &cmd->state.gfx;
+            struct hk_descriptor_state *desc = &gfx->descriptors;
+            const uint64_t stage2_root = gfx->root;
+            const uint64_t saved_vp = desc->root.draw.vertex_params;
+            const uint64_t saved_gp = desc->root.draw.geometry_params;
+            const uint64_t saved_vo = desc->root.draw.vertex_outputs;
+
+            desc->root.draw.vertex_params = gfx->conservative_stage1_vp;
+            desc->root.draw.geometry_params = gfx->conservative_stage1_gp;
+            desc->root.draw.vertex_outputs = hk_bound_sw_vs(gfx)->b.info.outputs;
+            const uint64_t tess_root =
+               hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            if (!tess_root) {
+               desc->root.draw.vertex_params = saved_vp;
+               desc->root.draw.geometry_params = saved_gp;
+               desc->root.draw.vertex_outputs = saved_vo;
+               gfx->root = stage2_root;
+               return;
+            }
+            gfx->root = tess_root;
+            draw = hk_launch_tess(cmd, ccs, draw, 0, 0, 0, tess_batch);
+            desc->root.draw.vertex_params = saved_vp;
+            desc->root.draw.geometry_params = saved_gp;
+            desc->root.draw.vertex_outputs = saved_vo;
+            gfx->root = stage2_root;
+         } else {
+            draw = hk_launch_tess(cmd, ccs, draw, geom ? 0 : stat_c_prims,
+                                  geom ? 0 : stat_c_inv,
+                                  geom ? 0 : prims_generated, tess_batch);
+         }
       }
 
       if (geom) {
@@ -27046,6 +27102,13 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
                                          NULL, NULL);
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
+
+   /* Re-ensure and refresh geometry heap bounds after hk_flush_gfx_state() in
+    * case the flush split the render pass and leased a new heap slot. */
+   if (!hk_cmd_ensure_geometry_heap(cmd))
+      return;
+   draw2.index_buffer = hk_heap_base(cmd);
+   draw2.index_buffer_range_B = hk_heap_size(cmd);
 
    /* Populate vp2/gp2 after hk_flush_gfx_state() so hk_bound_fs() reflects any
     * flat-varying twin selected on Gen1 mesh chips. */

@@ -21005,9 +21005,10 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
       ALIGN_POT(use_global_staging ? stage_start : stage_start + data_bytes, 64);
    s->info.outputs_written = all_outputs;
    s->info.per_primitive_outputs = 0;
-   s->info.stage = MESA_SHADER_COMPUTE;
    nir_progress(true, impl, nir_metadata_none);
-   NIR_PASS(_, s, nir_remove_dead_variables, nir_var_mem_task_payload, NULL);
+   NIR_PASS(_, s, nir_remove_dead_variables,
+            nir_var_shader_out | nir_var_mem_task_payload, NULL);
+   s->info.stage = MESA_SHADER_COMPUTE;
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    return true;
 }
@@ -21752,15 +21753,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       (nir->info.io_lowered ||
        hk_nir_reads_intrinsic(nir, nir_intrinsic_load_num_workgroups));
 
-   if (!mesh_sw_nir && !twin_of && !nir->info.io_lowered &&
+   if (!mesh_sw_nir && !nir->info.io_lowered &&
        nir->info.stage == MESA_SHADER_MESH &&
        nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
        agx_chip_gen1_mesh(dev->dev.chip) &&
-       vk_features != NULL &&
-       hk_conservative_rast_mode(
-          dev->vk.enabled_extensions.EXT_conservative_rasterization ||
-             state == NULL,
-          state, MESA_SHADER_MESH) != 0) {
+       (vk_features != NULL || twin_of != NULL) &&
+       (twin_of
+           ? twin_of->conservative_rast_mode
+           : hk_conservative_rast_mode(
+                dev->vk.enabled_extensions.EXT_conservative_rasterization ||
+                   state == NULL,
+                state, MESA_SHADER_MESH)) != 0) {
       mesh_sw_nir = nir_shader_clone(nir, nir);
    }
 
@@ -22874,7 +22877,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * and load_mesh_payload_address_agx onto the software task record. */
       if (!mesh_sw_nir && agx_chip_g17_m5(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
-          vk_features != NULL && conservative_mode != 0) {
+          (vk_features != NULL || twin_of != NULL) &&
+          conservative_mode != 0) {
          mesh_sw_nir = nir_shader_clone(nir, nir);
       }
       if (agx_chip_g17_m5(dev->dev.chip))
@@ -23237,14 +23241,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          } else if (agx_chip_g17_m5(dev->dev.chip) && mesh_has_task) {
             hk_lower_mesh_sw_task_record(mesh_sw_nir);
          }
-         if (clip_m1_1)
-            NIR_PASS(_, mesh_sw_nir, agx_nir_lower_clip_m1_1);
-         NIR_PASS(_, mesh_sw_nir, agx_nir_lower_cull_distance_vs);
          nir_shader_gather_info(mesh_sw_nir,
                                 nir_shader_get_entrypoint(mesh_sw_nir));
 
          uint32_t sw_staging_stride_B = 0;
          const uint8_t sw_clip_size = mesh_sw_nir->info.clip_distance_array_size;
+         const uint8_t sw_cull_size = mesh_sw_nir->info.cull_distance_array_size;
          const uint16_t sw_max_prims = mesh_sw_nir->info.mesh.max_primitives_out;
          const uint16_t sw_max_verts = mesh_sw_nir->info.mesh.max_vertices_out;
          const uint16_t sw_local[3] = {
@@ -23282,6 +23284,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             for (unsigned i = 0; i < 3; ++i)
                mesh_sw->info.mesh.local_size[i] = sw_local[i];
             mesh_sw->info.clip_distance_array_size = sw_clip_size;
+            mesh_sw->info.cull_distance_array_size = sw_cull_size;
          } else {
             ralloc_free(mesh_sw_nir);
          }
@@ -23319,7 +23322,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          obj->variants[0].info.mesh.local_size[i] = nir->info.workgroup_size[i];
       nir_shader *task_sw = NULL;
       unsigned task_sw_stride_B = 0;
-      if (agx_chip_g17_m5(dev->dev.chip) && vk_features != NULL &&
+      if (agx_chip_g17_m5(dev->dev.chip) &&
+          (vk_features != NULL || twin_of != NULL) &&
           conservative_mode != 0) {
          task_sw = nir_shader_clone(NULL, nir);
          task_sw_stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
@@ -23402,7 +23406,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       nir_shader *count = NULL, *rast = NULL, *rast_sw = NULL, *pre_gs = NULL;
       const bool need_rast_sw =
-         vk_features != NULL && conservative_mode != 0 &&
+         (vk_features != NULL || twin_of != NULL) && conservative_mode != 0 &&
          u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
 
       struct agx_gen1_ray_query_layout rq_layout =
@@ -26409,7 +26413,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          bool fs_prim = false;
          nir_shader_intrinsics_pass(fs_nir, hk_fs_reads_primitive_input,
                                     nir_metadata_all, &fs_prim);
-         if (fs_prim)
+         if (fs_prim || fs_per_vertex)
             mesh_flat_fs_nirs[fs_idx] = nir_shader_clone(NULL, fs_nir);
       }
       struct agx_m5_mesh_varyings mesh_varyings;
