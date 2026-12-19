@@ -729,6 +729,7 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;
    const bool cdm_barrier_war_only = cmd->state.cs.cdm_barrier_war_only;
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
+   const bool cdm_stream_has_as_build = cmd->state.cs.cdm_stream_has_as_build;
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    memcpy(push, cmd->state.cs.descriptors.push, sizeof(push));
    memset(&cmd->state.cs, 0, sizeof(cmd->state.cs));
@@ -737,6 +738,7 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    cmd->state.cs.cdm_barrier_full_needed = cdm_barrier_full_needed;
    cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
+   cmd->state.cs.cdm_stream_has_as_build = cdm_stream_has_as_build;
    for (unsigned i = 0; i < HK_MAX_SETS; i++) {
       if (cmd->state.cs.descriptors.push[i])
          hk_push_descriptor_set_reset_upload(cmd->state.cs.descriptors.push[i]);
@@ -925,8 +927,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->cdm_flush_pending = false;
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
-         if (cs == cs->cmd->current_cs.cs)
+         if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
+            cs->cmd->state.cs.cdm_stream_has_as_build = false;
+         }
          return;
       }
 
@@ -952,8 +956,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
              mask == AGX_CDM_BARRIER_FULL_WORD) {
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
-            if (cs == cs->cmd->current_cs.cs)
+            if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
+               cs->cmd->state.cs.cdm_stream_has_as_build = false;
+            }
          }
 
          /* A sparse resource created between recording and submission
@@ -980,8 +986,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
-         if (cs == cs->cmd->current_cs.cs)
+         if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
+            cs->cmd->state.cs.cdm_stream_has_as_build = false;
+         }
          return;
       }
 
@@ -1027,8 +1035,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->overlap_precomp_end = NULL;
          cs->fs2cs_dirty_att_bloom = 0;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
-         if (cs == cs->cmd->current_cs.cs)
+         if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
+            cs->cmd->state.cs.cdm_stream_has_as_build = false;
+         }
          if (!upgrade_strong)
             cs->stats.flushes++;
          return;
@@ -1048,8 +1058,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->overlap_precomp_end = NULL;
       cs->fs2cs_dirty_att_bloom = 0;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
-      if (cs == cs->cmd->current_cs.cs)
+      if (cs == cs->cmd->current_cs.cs) {
          cs->cmd->state.cs.cdm_stream_has_images = false;
+         cs->cmd->state.cs.cdm_stream_has_as_build = false;
+      }
       /* A barrier that opens the stream is the post-graphics strong flush.
        * It is canonical here and only here; record it so a later inline
        * concatenation can fold it into the preceding stream's trailing
@@ -1159,6 +1171,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    bool barrier_pending = false;
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
+      cmd->state.cs.cdm_stream_has_as_build = false;
       if (cmd->state.cs.cdm_barrier_pending) {
          cmd->state.cs.cdm_barrier_pending = false;
          cmd->state.cs.cdm_barrier_full_needed = false;
@@ -2510,9 +2523,22 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
    const bool meta_blocks =
       cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
    if (meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-       s->info.writes_images || s->info.reads_texel_buffers ||
-       s->b.info.uses_ray_traversal)
+       s->info.writes_images || s->info.reads_texel_buffers)
       return true;
+
+   /* Ray traversal reads acceleration-structure memory through the RT unit,
+    * which is not coherent with prior SSBO stores from an AS build in the same
+    * CDM stream without a strong visibility flush. When no unflushed AS build
+    * ran in the open stream, ray-query shaders only consume previously flushed
+    * AS data plus coherent SSBO/UBO inputs, so they need not flush unless they
+    * also read images/textures below. */
+   if (s->b.info.uses_ray_traversal) {
+      if (!hk_cdm_flush_narrow_enabled() ||
+          cmd->state.cs.cdm_stream_has_as_build ||
+          cmd->state.as_build_recording ||
+          agx_chip_cdm_wide_visibility(hk_cmd_buffer_device(cmd)->dev.chip))
+         return true;
+   }
 
    const bool reads_any_texture =
       s->info.reads_images || s->b.info.texture_state_count != 0 ||
@@ -2554,7 +2580,7 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
    return false;
 }
 
-__attribute__((hot)) static bool
+__attribute__((hot)) bool
 hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                      const struct hk_shader *s)
 {
@@ -2563,7 +2589,7 @@ hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
    const bool meta_blocks =
       cmd->in_meta && !(cmd->state.as_build_recording && !cmd->sync.xfer_depth);
    return meta_blocks || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.writes_images || s->b.info.uses_ray_traversal;
+          s->info.writes_images;
 }
 
 void
@@ -2608,6 +2634,8 @@ hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * it here so the transfer's own write stays tracked on this stream. */
    if (cmd->sync.xfer_depth && !cmd->sync.in_pass)
       cs->has_unflushed_xfer_write = true;
+   if (cmd->state.as_build_recording && cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_as_build = true;
    if (writes_images && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
    cs->pending_ssbo_barrier_end = NULL;
@@ -3002,8 +3030,10 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
-      if (cs == cmd->current_cs.cs)
+      if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;
+         cmd->state.cs.cdm_stream_has_as_build = false;
+      }
    } else {
       cs->weak_barrier_end = cs->current;
    }
@@ -9555,11 +9585,13 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;
    const bool cdm_barrier_war_only = cmd->state.cs.cdm_barrier_war_only;
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
+   const bool cdm_stream_has_as_build = cmd->state.cs.cdm_stream_has_as_build;
    cmd->state.cs = saved;
    cmd->state.cs.cdm_barrier_pending = cdm_barrier_pending;
    cmd->state.cs.cdm_barrier_full_needed = cdm_barrier_full_needed;
    cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
+   cmd->state.cs.cdm_stream_has_as_build = cdm_stream_has_as_build;
    cmd->g17p_cs_fast.valid = false;
    hk_root_mark_dirty(&cmd->state.cs.descriptors);
 }

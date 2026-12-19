@@ -4394,6 +4394,205 @@ test_fs2cs_stream_war_and_disjoint_att_barriers(void)
    fixture_fini(&f);
 }
 
+/* Ray-traversal compute dispatches only read the BVH through the RT unit and
+ * write coherent SSBO/global stores (unless the shader itself writes images):
+ * - When no AS build/update ran since the last strong visibility flush, a
+ *   ray-query dispatch neither forces a pre-dispatch SSBO flush nor marks
+ *   cdm_stream_has_images, so SSBO <-> ray-query <-> SSBO chains stay on weak
+ *   0x60000160 ordering on pure_ssbo_weak chips.
+ * - After an AS build dispatch in the open stream sets cdm_stream_has_as_build,
+ *   the first ray-traversal dispatch materializes the deferred strong flush and
+ *   clears cdm_stream_has_as_build so subsequent ray-traversal dispatches stay
+ *   weak.
+ * - Wide-visibility CDM firmware (G15S), dual-die chips (G17D), and ray-query
+ *   shaders that also write images or read texel buffers/linear images still
+ *   flush conservatively. */
+static void
+test_agx3_ray_traversal_ssbo_weak_barrier(void)
+{
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+      unsigned clusters;
+   } chips[] = {
+      {AGX_CHIP_G17S, 17, 2},
+      {AGX_CHIP_G17P, 17, 1},
+      {AGX_CHIP_G16G, 16, 1},
+      {AGX_CHIP_G15S, 15, 2},
+      {AGX_CHIP_G17D, 17, 4},
+   };
+
+   struct hk_shader pure_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+   };
+   struct hk_shader rq_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .b.info.uses_ray_traversal = true,
+   };
+   struct hk_shader rq_img_write_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.writes_images = true,
+      .b.info.uses_ray_traversal = true,
+   };
+   struct hk_shader rq_texel_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.reads_texel_buffers = true,
+      .b.info.uses_ray_traversal = true,
+   };
+   struct hk_shader rq_ro_tex_cs = {
+      .info.stage = MESA_SHADER_COMPUTE,
+      .info.reads_images = true,
+      .b.info.uses_ray_traversal = true,
+   };
+
+   VkMemoryBarrier2 ssbo_mb;
+   const VkDependencyInfo ssbo_dep = make_ssbo_dep(&ssbo_mb);
+
+   const VkMemoryBarrier2 as_to_cs_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+   };
+   const VkDependencyInfo as_to_cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &as_to_cs_mb,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct fixture f;
+      fixture_init(&f, chips[i].chip, chips[i].arch, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      list_inithead(&f.cmd.control_streams);
+      simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+      util_dynarray_init(&f.cmd.alias_sites, NULL);
+      f.dev.dev.params.num_clusters_total = chips[i].clusters;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      const bool weak_chip = agx_chip_cdm_pure_ssbo_weak(chips[i].chip);
+      const bool wide_vis = agx_chip_cdm_wide_visibility(chips[i].chip);
+
+      /* 1. Pure SSBO -> barrier -> rq_cs -> barrier -> pure_cs with no AS
+       *    build in this stream: zero strong flushes on narrow pure_ssbo_weak
+       *    chips, conservative flush on wide-vis G15S and dual-die G17D. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      assert(!hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_cs));
+      assert(hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_img_write_cs));
+      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL) ==
+             wide_vis);
+      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_img_write_cs,
+                                                     NULL));
+      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_texel_cs,
+                                                     NULL));
+      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_ro_tex_cs,
+                                                     NULL) == wide_vis);
+
+      hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+      if (weak_chip) {
+         assert(f.cs.stats.flushes == 0 && f.cs.pending_ssbo_image_flush);
+         const bool rq_needs_flush =
+            hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL);
+         const bool rq_writes_img =
+            hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_cs);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, rq_needs_flush,
+                                         rq_writes_img);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(!f.cmd.state.cs.cdm_stream_has_as_build);
+         if (wide_vis) {
+            assert(f.cs.stats.flushes == 1 && !f.cs.pending_ssbo_image_flush);
+         } else {
+            assert(f.cs.stats.flushes == 0 && f.cs.pending_ssbo_image_flush);
+         }
+
+         /* Subsequent rq_cs -> pure_cs SSBO barrier stays weak too. */
+         f.cs.current = f.stream + 128;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.stats.cmds++;
+         hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+         assert(f.cs.stats.flushes == (wide_vis ? 1u : 0u));
+         assert(f.cs.pending_ssbo_image_flush);
+         hk_agx3_prepare_cdm_dispatch_ex(
+            &f.cmd, &f.cs,
+            hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_cs, NULL),
+            hk_agx3_shader_writes_images_for_cdm(&f.cmd, &pure_cs));
+         assert(f.cs.stats.flushes == (wide_vis ? 1u : 0u));
+      } else {
+         assert(f.cs.stats.flushes == 1 && !f.cs.pending_ssbo_image_flush);
+      }
+
+      /* 2. Ray-query shader that also samples textures respects
+       *    had_linear_shader_image (does not bypass texture checks). */
+      if (weak_chip && !wide_vis) {
+         p_atomic_set(&f.dev.had_linear_shader_image, 1);
+         assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_ro_tex_cs,
+                                                        NULL));
+         assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
+         p_atomic_set(&f.dev.had_linear_shader_image, 0);
+      }
+
+      /* 3. AS build -> barrier -> rq_cs MUST materialize the strong flush and
+       *    clear cdm_stream_has_as_build so later rq_cs dispatches stay weak. */
+      if (weak_chip && !wide_vis) {
+         agx3_reset_cs_with_weak_barrier(&f);
+         f.cmd.in_meta = true;
+         f.cmd.state.as_build_recording = true;
+         f.cs.as_build = true;
+         hk_agx3_prepare_cdm_dispatch_ex(
+            &f.cmd, &f.cs,
+            hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_cs, NULL),
+            hk_agx3_shader_writes_images_for_cdm(&f.cmd, &pure_cs));
+         assert(f.cmd.state.cs.cdm_stream_has_as_build);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         f.cmd.state.as_build_recording = false;
+         f.cmd.in_meta = false;
+
+         hk_CmdPipelineBarrier2(cb, &as_to_cs_dep);
+         assert(f.cs.stats.flushes == 0 && f.cs.pending_ssbo_image_flush);
+         assert(f.cmd.state.cs.cdm_stream_has_as_build);
+
+         /* Unrelated pure SSBO dispatch keeps cdm_stream_has_as_build armed. */
+         assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_cs,
+                                                         NULL));
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         assert(f.cs.stats.flushes == 0 && f.cs.pending_ssbo_image_flush);
+         assert(f.cmd.state.cs.cdm_stream_has_as_build);
+
+         /* First rq_cs after AS build sees cdm_stream_has_as_build and flushes
+          * strongly, clearing cdm_stream_has_as_build. */
+         assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
+         hk_agx3_prepare_cdm_dispatch_ex(
+            &f.cmd, &f.cs, true,
+            hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_cs));
+         assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current);
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(!f.cmd.state.cs.cdm_stream_has_as_build);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+         /* Next barrier + rq_cs in the same stream stays weak (no 2nd flush). */
+         f.cs.current = f.stream + 128;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.stats.cmds++;
+         hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+         assert(f.cs.stats.flushes == 1 && f.cs.pending_ssbo_image_flush);
+         assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         assert(f.cs.stats.flushes == 1 && f.cs.pending_ssbo_image_flush);
+
+         /* Stream close flushes the deferred tail. */
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         assert(f.cs.stats.flushes == 2 && !f.cs.pending_ssbo_image_flush);
+      }
+
+      f.dev.host_alias.dynamic = false;
+      util_dynarray_fini(&f.cmd.alias_sites);
+      simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -4425,6 +4624,7 @@ main(void)
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
+   test_agx3_ray_traversal_ssbo_weak_barrier();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

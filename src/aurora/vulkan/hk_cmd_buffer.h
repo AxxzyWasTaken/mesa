@@ -2485,6 +2485,11 @@ struct hk_compute_state {
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
    bool cdm_stream_has_images;
+   /* True if any acceleration-structure build/update dispatch ran in the open
+    * CDM stream since the last strong visibility flush, so a subsequent
+    * ray-traversal dispatch must materialize the deferred visibility flush for
+    * the hardware ray-tracing unit. */
+   bool cdm_stream_has_as_build;
    /* Unsplit workgroup size and reshaping flags for the active dispatch in
     * dispatch_grid_shader_impl(), consumed by lazy-twin site recording. */
    uint16_t lazy_unsplit_local[3];
@@ -5294,13 +5299,16 @@ void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
  * deferred its visibility flush and this dispatch consumes images/texels/
- * indirect/meta/ray-traversal (`needs_flush`), emit the strong flush now;
- * otherwise retain the sticky obligation across unrelated SSBO-only dispatches
- * until a strong flush or stream close. Mark `cdm_stream_has_images` only when
- * the dispatch can write PBE/images or meta/RT state (`writes_images`). */
+ * indirect/meta, or consumes ray traversal after an unflushed AS build in the
+ * open stream (`needs_flush`), emit the strong flush now; otherwise retain the
+ * sticky obligation across unrelated SSBO-only dispatches until a strong flush
+ * or stream close. Mark `cdm_stream_has_images` only when the dispatch can
+ * write PBE/images or non-AS meta state (`writes_images`). */
 bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s,
    const struct hk_linked_shader *linked);
+bool hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
+                                          const struct hk_shader *s);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -8488,8 +8496,10 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
 {
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
-   if (cs == cmd->current_cs.cs)
+   if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
+      cmd->state.cs.cdm_stream_has_as_build = false;
+   }
 }
 
 static inline bool
