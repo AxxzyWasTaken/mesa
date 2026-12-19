@@ -128,7 +128,7 @@ static unsigned checks;
    ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \
    ROW(agx_chip_always_sparse_map(c), "0000 00000 0000 101111 0 0")             \
    ROW(agx_chip_sparse_unmapped_alias_measured(c), "0000 01110 0100 101111 0 0") \
-   ROW(agx_chip_sparse_strict_driconf_fallback(c), "1111 01110 0000 100000 0 0") \
+   ROW(agx_chip_sparse_strict_driconf_fallback(c), "1111 01110 0100 100000 0 0") \
    ROW(agx_chip_has_va_tagged_caches(c), "0000 00000 0100 101111 0 0")          \
    ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 00000 0100 000000 0 0")     \
    ROW(agx_chip_view_bounds_robust_images(c), "0000 00000 0000 100000 0 0")     \
@@ -465,7 +465,7 @@ test_chip_sets(void)
             (native || m5));
       CHECK(agx_chip_sparse_strict_driconf_fallback(c) ==
             (agx_chip_is_agx2(c) || c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-             c == AGX_CHIP_G15C || c == AGX_CHIP_G17P));
+             c == AGX_CHIP_G15C || c == AGX_CHIP_G16G || c == AGX_CHIP_G17P));
       CHECK(m5 == (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
                    c == AGX_CHIP_G17C || c == AGX_CHIP_G17D));
    }
