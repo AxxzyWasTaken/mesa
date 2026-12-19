@@ -157,6 +157,7 @@ struct hk_image {
    /* Atomic count of real decompresses on this image; once >= threshold,
     * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
     * fills and leave tile_uncompressed metadata intact. */
+   uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
