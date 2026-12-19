@@ -6050,7 +6050,7 @@ agx_ilp_schedule(agx_context *ctx)
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
                   (agx3b_fragment_ilp && in_loop[block->index] &&
                    samples >= 1) ||
-                  (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                  (is_agx3 &&
                    !in_loop[block->index] &&
                    samples >= 2 && !ctx->any_interlock &&
                    !ilp_block_has_discard_or_zs(block) &&
@@ -6072,6 +6072,9 @@ agx_ilp_schedule(agx_context *ctx)
             in_loop[block->index] && agx3b_fragment_ilp;
          const bool agx3b_sfu_only =
             agx3b_fragment && !agx3b_fragment_loop_samples &&
+            samples < AGX_ILP_FS_MIN_SAMPLES;
+         const bool m5_sfu_only =
+            m5_fragment_ilp && !in_loop[block->index] &&
             samples < AGX_ILP_FS_MIN_SAMPLES;
          signed slack = AGX_ILP_FS_SAMPLE_SLACK;
          signed peak = 0;
@@ -6200,6 +6203,33 @@ agx_ilp_schedule(agx_context *ctx)
                   }
                }
             }
+            if (!scheduled && ra_size16 && !ctx->ra_budget_cut &&
+                !m5_frag_spilling && samples >= 2 && !ctx->any_interlock &&
+                !ilp_block_has_wait_pix_before_sample(block)) {
+               /* Even when a block's peak sits within the occupancy-step margin
+                * (zeroing growth headroom), sub-peak regions can still batch
+                * independent texture samples and interleave SFU/ALU chains at
+                * zero modeled register growth (after <= before and
+                * ra_after <= step_ra_peak). Keep spilling blocks in pressure
+                * order. */
+               const uint8_t *step_sizes =
+                  frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+               const signed step_ra_peak =
+                  ilp_block_ra_demand(ctx, block, step_sizes, memctx);
+               if (step_ra_peak > 0 &&
+                   step_ra_peak <= (signed)agx3_register_budget(ctx)) {
+                  static const unsigned windows[] = {6, 4, 3, 2};
+                  for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
+                       ++w) {
+                     scheduled = ilp_schedule_block(
+                        ctx, block, memctx, native_uniforms, alu_latency,
+                        16 * alu_latency, 0, step_ra_peak, step_sizes, false,
+                        true, AGX_ILP_FS_SAMPLE_HALVES, windows[w], false,
+                        false, true, false, false, true, false, false, false,
+                        true, false, &dag_state);
+                  }
+               }
+            }
          } else if (agx3b_fragment && !agx3b_wait_pix_interlock &&
                     !ilp_block_has_discard_or_zs(block)) {
             const signed ra_peak =
@@ -6292,6 +6322,28 @@ agx_ilp_schedule(agx_context *ctx)
                   }
                }
             }
+            if (!scheduled && ra_size16 && !ctx->ra_budget_cut &&
+                samples >= 2 && !ctx->any_interlock &&
+                !ilp_block_has_wait_pix_before_sample(block)) {
+               const uint8_t *step_sizes =
+                  frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+               const signed step_ra_peak =
+                  ilp_block_ra_demand(ctx, block, step_sizes, memctx);
+               const signed max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
+               if (step_ra_peak > 0 && step_ra_peak <= max_halves &&
+                   program_ra_peak <= max_halves) {
+                  static const unsigned windows[] = {6, 4, 3, 2};
+                  for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
+                       ++w) {
+                     scheduled = ilp_schedule_block(
+                        ctx, block, memctx, native_uniforms, alu_latency,
+                        16 * alu_latency, 0, step_ra_peak, step_sizes, false,
+                        true, agx3b_fwd, windows[w], false, false, true, false,
+                        false, true, false, false, false, true, false,
+                        &dag_state);
+                  }
+               }
+            }
             if (!scheduled && agx3b_sfu_block) {
                /* When full ALU+sample interleaving exceeds the shader's
                 * register cap or has zero slack above peak (e.g. large
@@ -6305,7 +6357,8 @@ agx_ilp_schedule(agx_context *ctx)
                   true, false, false, false, false, false, &dag_state);
             }
          }
-         if (!scheduled && !agx3b_sfu_only && !agx3b_wait_pix_interlock) {
+         if (!scheduled && !agx3b_sfu_only && !m5_sfu_only &&
+             !agx3b_wait_pix_interlock) {
             const bool agx3_frag = agx3b_fragment || m5_fragment;
             const signed agx3_ra_peak =
                agx3_frag && ra_size16

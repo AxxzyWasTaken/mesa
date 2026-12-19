@@ -572,6 +572,7 @@ bool agx_nir_has_shareable_diamond_loads(struct nir_shader *shader);
 bool agx_nir_opt_share_diamond_guarded_loads(struct nir_shader *shader);
 bool agx_nir_opt_bcsel_guard(struct nir_shader *shader);
 bool agx_nir_opt_trivial_bcsel_and_non_uniform(struct nir_shader *shader);
+bool agx_nir_opt_aligned_cmp(struct nir_shader *shader);
 bool agx_nir_opt_forward_merge_loads(struct nir_shader *shader);
 bool agx_nir_fold_const_select_alu(struct nir_shader *shader);
 bool agx_nir_opt_narrow_u8_fadd_tree(struct nir_shader *shader);
