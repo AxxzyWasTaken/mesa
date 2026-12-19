@@ -221,3 +221,76 @@ TEST(RAEarlyKill, LowBankTextureEvictionFallsBackWhenAllPending)
    ASSERT_FALSE(b->shader->ra_failed);
    ralloc_free(mem);
 }
+
+TEST(RAEarlyKill, Agx2LoopRmwPhiCoalescesBackEdgeWithoutCopy)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G15S;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 64;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_block *pre = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(pre, hdr);
+   agx_block_add_successor(hdr, latch);
+   agx_block_add_successor(hdr, exit);
+   agx_block_add_successor(latch, hdr);
+
+   /* Pre-header init value stays live past the loop so phi_web cannot alias
+    * the loop-header phi with init; rmw_phi must still keep the RMW chain
+    * (acc -> t1 -> t2) in the loop-header phi register so back-edge parallel
+    * copy lowering emits zero permutation moves in latch. */
+   b->cursor = agx_after_block(pre);
+   agx_index init = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index step = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index limit = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+   b->cursor = agx_after_block(hdr);
+   agx_index acc = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi_acc = agx_phi_to(b, acc, 2);
+   agx_index idx = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi_idx = agx_phi_to(b, idx, 2);
+   agx_while_icmp(b, idx, limit, 1, AGX_ICOND_ULT, false, exit);
+
+   b->cursor = agx_after_block(latch);
+   agx_index tmp0 = agx_fadd(b, step, limit);
+   agx_index t1 = agx_fadd(b, acc, tmp0);
+   agx_index t2 = agx_fmul(b, t1, step);
+   agx_index next_idx = agx_iadd(b, idx, agx_immediate(1), 0);
+
+   phi_acc->src[0] = init;
+   phi_acc->src[1] = t2;
+   phi_idx->src[0] = agx_zero();
+   phi_idx->src[1] = next_idx;
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = agx_fadd(b, acc, init);
+   agx_unit_test(b, out);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   /* Back-edge parallel copy lowering must emit 0 register-to-register copies
+    * in latch because t2 and next_idx coalesced into their loop-header phi
+    * registers. */
+   unsigned loop_copies = 0;
+   agx_foreach_instr_in_block(latch, I) {
+      if (I->op == AGX_OPCODE_MOV ||
+          (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a)))
+         loop_copies++;
+   }
+   EXPECT_EQ(loop_copies, 0u);
+   ralloc_free(mem);
+}
