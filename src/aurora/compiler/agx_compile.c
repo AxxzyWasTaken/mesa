@@ -27896,12 +27896,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             out->nr_gprs
                ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
                : max_threads;
+         const unsigned next_tier =
+            cur_threads < max_threads
+               ? agx_max_registers_for_occupancy(cur_threads + 1)
+               : 0;
+         const bool near_occ_cliff =
+            next_tier > 0 && out->nr_gprs > next_tier &&
+            out->nr_gprs - next_tier <= 8 &&
+            (nir->info.stage == MESA_SHADER_COMPUTE ||
+             nir->info.stage == MESA_SHADER_FRAGMENT);
          const bool high_gpr_occ =
             !is_spilling && cur_threads < max_threads &&
             (agx3b_main
                 ? out->nr_gprs > 104
-                : (nir->info.stage == MESA_SHADER_COMPUTE &&
-                   out->nr_gprs > 144));
+                : (near_occ_cliff ||
+                   (nir->info.stage == MESA_SHADER_COMPUTE &&
+                    out->nr_gprs > 144)));
          if (!is_spilling && !high_gpr_occ)
             continue;
 
@@ -28104,9 +28114,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * and scoreboard waits; G18G stays excluded pending hardware measurement.
        * Ray traversal and texture-sampling compute shaders on AGX3B keep the
        * 24-half step window. */
-      const bool agx3b_ssbo_remat =
-         m5_compute && agx3b_main && !out->uses_ray_traversal &&
-         out->stats.texture_operations == 0 && !agx_effective_scratch_B(out);
+      const bool agx3_ssbo_remat =
+         m5_compute && agx3_main && !out->uses_ray_traversal &&
+         out->stats.texture_operations == 0 && !spilling &&
+         !agx_effective_scratch_B(out);
       const bool m5_dense_tex_remat =
          m5_compute && !agx3b_main && !out->uses_ray_traversal &&
          out->sampled_cap_dense;
@@ -28120,14 +28131,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                             ? (out->uses_ray_traversal ||
                                !agx_effective_scratch_B(out))
                             : (out->uses_ray_traversal || m5_dense_tex_remat ||
-                               m5_loose_tex_remat))
+                               m5_loose_tex_remat || agx3_ssbo_remat))
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          /* Match agx_remat_high_pressure_chains()'s 24-half step window so
           * shaders in the 184-half (576-thread) tier can also retry for the
           * 160-half (640-thread) tier, which is 24 halves below 184; keep
-          * non-texture AGX3B compute shaders on a tighter 16-half window. */
-         const unsigned max_delta = agx3b_ssbo_remat ? 16u : 24u;
+          * non-texture compute shaders on a tighter 16-half window. */
+         const unsigned max_delta = agx3_ssbo_remat ? 16u : 24u;
          if (gprs > next && gprs - next <= max_delta)
             remat_cap = next;
       }
@@ -28362,13 +28373,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      out->stats.texture_operations) &&
                  info.stats.carriers <= out->stats.carriers + carrier_slack &&
                  (!split_remat || info.stats.cf_drains <= out->stats.cf_drains);
-         const bool m5_strict_tex_remat =
-            (m5_dense_tex_remat || m5_loose_tex_remat) && target != 0;
+         const bool m5_strict_occ_remat = !agx3b_main && target != 0;
          const bool ssbo_loads_ok =
-            (!agx3b_ssbo_remat && !m5_strict_tex_remat) ||
+            (!agx3_ssbo_remat && !m5_strict_occ_remat) ||
             (info.device_loads <= out->device_loads &&
              info.shared_loads <= out->shared_loads &&
-             (!m5_strict_tex_remat ||
+             (!m5_strict_occ_remat ||
               (info.stats.texture_operations <= out->stats.texture_operations &&
                (!out->has_pure_load_block ||
                 info.pure_load_stream_overlaps >=

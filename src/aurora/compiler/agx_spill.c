@@ -2559,7 +2559,12 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          }
          assert(pick < n_pending);
          struct repeat_plan plan = {0};
-         insert_reload_at(&eb, ctx, pending[pick], false, &plan);
+         const bool edge_repeat =
+            ctx->remat_only && ctx->allow_remat_only_repeat &&
+            !ctx->remat[pending[pick]] && ctx->repeat[pending[pick]] &&
+            can_reload_by_repeat(ctx, pending[pick], edge_regs, 16,
+                                 reload_in_loop, &plan);
+         insert_reload_at(&eb, ctx, pending[pick], edge_repeat, &plan);
          BITSET_SET(edge_regs, pending[pick]);
          cur_live_size += node_size(ctx, pending[pick]);
          done[pick] = true;
@@ -3151,7 +3156,14 @@ min_algorithm(struct spill_ctx *ctx)
                      }
                   }
                }
-               by_repeat[pick] = false;
+               if (ctx->remat_only && ctx->allow_remat_only_repeat &&
+                   !ctx->remat[R[pick]] && ctx->repeat[R[pick]] &&
+                   can_reload_by_repeat(ctx, R[pick], ctx->W, 16,
+                                        sblock->in_loop, &plan[pick])) {
+                  by_repeat[pick] = true;
+               } else {
+                  by_repeat[pick] = false;
+               }
                scheduled[pick] = true;
                insert_W(ctx, R[pick]);
                emit_order[n_emit_order++] = pick;
@@ -5579,7 +5591,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
     */
    const bool allow_remat_only_repeat =
       remat_only && ctx->key &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->occupancy_remat_cap != 0;
    BITSET_WORD *remat_pinned =
       allow_remat_only_repeat ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
@@ -5669,9 +5681,14 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          }
       }
    }
+   /* In remat-only occupancy trials, avoid evicting/reloading device_loads
+    * (keep occupancy remat pure ALU/immediate/uniform only) except on AGX3B
+    * where existing tests rely on repeatable-load eviction under remat_only. */
    const bool allow_repeat_load_evict =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
-      (!remat_only || allow_remat_only_repeat) &&
+      (!remat_only ||
+       (allow_remat_only_repeat &&
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)) &&
       (ctx->stage != MESA_SHADER_VERTEX || ctx->has_preamble) &&
       (!ctx->sampled_cap_applied || !has_loop);
    const bool reject_loop_reload =
