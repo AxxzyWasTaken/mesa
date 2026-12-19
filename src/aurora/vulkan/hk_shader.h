@@ -1081,7 +1081,23 @@ VkResult hk_fs_build_sample_variant(struct hk_device *dev,
 bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 
 void hk_shader_binary_cache_finish(struct hk_device *dev);
+static inline bool
+hk_shader_has_link_ht(const struct hk_shader *shader)
+{
+   return shader->linked.ht != NULL || shader->linked.lazy_ht;
+}
+
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
+
+struct hk_shader_binary_cache_entry *hk_shader_binary_cache_lookup(
+   struct hk_device *dev, const void *binary, size_t binary_size,
+   uint64_t binary_hash, uint32_t binary_version);
+struct hk_shader_binary_cache_entry *hk_shader_binary_cache_insert(
+   struct hk_device *dev, const void *binary, size_t binary_size,
+   uint64_t binary_hash, uint32_t binary_version,
+   struct hk_api_shader *template_obj);
+void hk_shader_binary_cache_entry_unref(
+   struct hk_device *dev, struct hk_shader_binary_cache_entry *entry);
 bool hk_shader_reads_external_memory(nir_shader *nir);
 bool hk_shader_reads_ubo(nir_shader *nir);
 

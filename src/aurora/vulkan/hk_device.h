@@ -43,7 +43,8 @@ struct hk_shader_binary_cache_entry;
 struct vk_command_buffer;
 struct vk_pipeline_cache;
 
-#define HK_SHADER_BINARY_CACHE_MAX 64
+#define HK_SHADER_BINARY_CACHE_MAX 256
+#define HK_SHADER_BINARY_CACHE_BUCKETS 512
 #define HK_CMD_SYNCOBJ_POOL 64
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
@@ -510,8 +511,11 @@ struct hk_device {
    struct {
       struct u_rwlock lock;
       uint32_t count;
+      uint32_t clock_hand;
       struct hk_shader_binary_cache_entry
          *entries[HK_SHADER_BINARY_CACHE_MAX];
+      struct hk_shader_binary_cache_entry
+         *buckets[HK_SHADER_BINARY_CACHE_BUCKETS];
    } shader_binary_cache;
 
    /* Device-wide command memory. Command buffers from different pools
