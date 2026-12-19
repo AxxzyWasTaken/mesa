@@ -414,6 +414,12 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
           HK_CMD_DEVICE_USC_BO_MAX / 4u);
    assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
           HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_ioto_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
+   assert(hk_cmd_pool_vdm_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 4u);
    dev.dev.total_ram_B = 16ull * 1024 * 1024 * 1024;
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
           HK_CMD_DEVICE_MAIN_BO_MAX / 2u);
@@ -423,6 +429,12 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
           HK_CMD_DEVICE_USC_BO_MAX / 2u);
    assert(hk_cmd_pool_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
           HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_ioto_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
+   assert(hk_cmd_pool_vdm_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX / 2u);
    dev.dev.total_ram_B = 32ull * 1024 * 1024 * 1024;
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
           HK_CMD_DEVICE_MAIN_BO_MAX);
@@ -430,6 +442,12 @@ test_cmd_pool_multipool_sharing_and_bounds(void)
           HK_CMD_DEVICE_ROOT_BO_MAX);
    assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
           HK_CMD_DEVICE_USC_BO_MAX);
+   assert(hk_cmd_pool_span_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX);
+   assert(hk_cmd_pool_ioto_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX);
+   assert(hk_cmd_pool_vdm_span_cache_max(&dev.dev) ==
+          HK_G17P_CMD_POOL_MAIN_BO_MAX);
    finish_mock_device(&dev);
 
    /* hk_ResetCommandPool(pool, 0) trims peak-frame local BO caches down to
