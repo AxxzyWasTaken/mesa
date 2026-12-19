@@ -3516,6 +3516,29 @@ agx_emit_load_scratch(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
    unsigned nr = instr->def.num_components;
    unsigned mask = BITFIELD_MASK(nr);
 
+   /* The indexed word form already handles even half vectors. A
+    * scalar or trailing half instead needs exactly two packed bytes. */
+   if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       format == AGX_FORMAT_I16 && (nr & 1) &&
+       !nir_src_is_const(instr->src[0])) {
+      agx_index halves[NIR_MAX_VEC_COMPONENTS] = {agx_null()};
+      for (unsigned i = 0; i < nr; i += 2) {
+         const unsigned count = MIN2(nr - i, 2);
+         agx_index addr = i ? agx_iadd(b, offset, agx_immediate(2 * i), 0)
+                            : offset;
+         agx_index packed = agx_vec_temp(b->shader, AGX_SIZE_16, count);
+         agx_stack_load_to(b, packed, addr, AGX_FORMAT_I8,
+                           BITFIELD_MASK(count * 2))->memory_is_packed = true;
+         if (count == 1)
+            halves[i] = packed;
+         else
+            agx_emit_split(b, &halves[i], packed, count);
+      }
+      agx_emit_collect_to(b, dst, nr, halves);
+      b->shader->any_scratch = true;
+      return;
+   }
+
    if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        format == AGX_FORMAT_I8) {
       const unsigned n = DIV_ROUND_UP(nr, 2);
@@ -3534,12 +3557,34 @@ agx_emit_load_scratch(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 static void
 agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
 {
-   agx_index value = agx_recollect_vector(b, instr->src[0]);
    agx_index offset = agx_src_index(&instr->src[1]);
    enum agx_format format = format_for_bitsize(nir_src_bit_size(instr->src[0]));
-   unsigned mask = BITFIELD_MASK(nir_src_num_components(instr->src[0]));
-
    const unsigned nr = nir_src_num_components(instr->src[0]);
+
+   /* The M5 indexed store takes bytes or words, never halfwords. A
+    * half already holds two packed bytes. Split only after NIR's last
+    * vectorization, so adjacent stores cannot be combined back into an
+    * unsupported half vector. Leave static offsets to the scalar path. */
+   if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       format == AGX_FORMAT_I16 && !nir_src_is_const(instr->src[1])) {
+      for (unsigned i = 0; i < nr; i += 2) {
+         const unsigned count = MIN2(nr - i, 2);
+         agx_index halves[2];
+         for (unsigned j = 0; j < count; j++)
+            halves[j] = agx_extract_nir_src(b, instr->src[0], i + j);
+
+         agx_index addr = i ? agx_iadd(b, offset, agx_immediate(2 * i), 0)
+                            : offset;
+         agx_stack_store(b, agx_emit_collect(b, count, halves), addr,
+                         AGX_FORMAT_I8, BITFIELD_MASK(count * 2))
+            ->memory_is_packed = true;
+      }
+      b->shader->any_scratch = true;
+      return;
+   }
+
+   agx_index value = agx_recollect_vector(b, instr->src[0]);
+   unsigned mask = BITFIELD_MASK(nr);
    const bool packed_bytes =
       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       format == AGX_FORMAT_I8;

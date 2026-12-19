@@ -308,3 +308,100 @@ TEST(AGX3BScratch, ByteVectorArray)
    }
    glsl_type_singleton_decref();
 }
+
+TEST(M5Scratch, DynamicHalfStore)
+{
+   glsl_type_singleton_init_or_ref();
+   for (unsigned n : {1u, 2u, 3u, 4u}) {
+      for (unsigned align : {2u, 4u}) {
+         SCOPED_TRACE(n);
+         SCOPED_TRACE(align);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "indexed half store");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->scratch_size = 16;
+         nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+         nir_def *offset = nir_iand_imm(&b, x, n == 1 ? 16 - align : 8 - align);
+         nir_store_scratch(&b, nir_imm_int(&b, 0x12345678), nir_imm_int(&b, 0),
+                           .align_mul = 4);
+         nir_def *values[4];
+         for (unsigned i = 0; i < n; ++i)
+            values[i] = nir_imm_intN_t(&b, 0x3210 + i, 16);
+         nir_store_scratch(&b, nir_vec(&b, values, n), offset,
+                           .align_mul = align);
+         nir_def *read = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0),
+                                          .align_mul = 4);
+         nir_def *addr = nir_iadd(&b, agx_test_load_preamble(&b, 1, 64, 0),
+                                  nir_u2u64(&b, nir_ishl_imm(&b, x, 2)));
+         nir_store_global(&b, read, addr, .align_mul = 4);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
+         key.has_scratch = true;
+         key.no_preamble = true;
+         key.reserved_preamble = 4;
+         agx_preprocess_nir_m5_chip(b.shader, key.dev.chip);
+         agx_shader_part part = {};
+         nir_shader *optimized = nullptr;
+         const bool ok = agx_compile_shader_nir_capture_ex(
+            b.shader, &key, &part, nullptr, &optimized);
+         EXPECT_TRUE(ok) << agx_last_compile_refusal();
+         if (ok && optimized) {
+            check_result(optimized, 0, 0, n == 1 ? 0x12343210 : 0x32113210);
+            if (align == 2)
+               check_result(optimized, 2, 0, 0x32105678);
+            check_result(optimized, n == 1 ? 16 - align : 4, 0, 0x12345678);
+         }
+         free(part.binary);
+         ralloc_free(optimized);
+         ralloc_free(b.shader);
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(M5Scratch, DynamicTripleHalfLoad)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "indexed triple load");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->scratch_size = 16;
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *offset = nir_iand_imm(&b, x, 10);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *v = nir_imm_int(&b, 0x00020001 + i * 0x00020002);
+      nir_store_scratch(&b, v, nir_imm_int(&b, 4 * i), .align_mul = 4);
+   }
+   nir_def *v = nir_load_scratch(&b, 3, 16, offset, .align_mul = 2);
+   nir_def *sum = nir_u2u32(&b, nir_channel(&b, v, 0));
+   for (unsigned i = 1; i < 3; ++i) {
+      nir_def *c = nir_u2u32(&b, nir_channel(&b, v, i));
+      sum = nir_iadd(&b, sum, nir_ishl_imm(&b, c, i * 8));
+   }
+   nir_def *addr = nir_iadd(&b, agx_test_load_preamble(&b, 1, 64, 0),
+                            nir_u2u64(&b, nir_ishl_imm(&b, x, 2)));
+   nir_store_global(&b, sum, addr, .align_mul = 4);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
+   key.has_scratch = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 4;
+   agx_preprocess_nir_m5_chip(b.shader, key.dev.chip);
+   agx_shader_part part = {};
+   nir_shader *optimized = nullptr;
+   const bool ok = agx_compile_shader_nir_capture_ex(
+      b.shader, &key, &part, nullptr, &optimized);
+   EXPECT_TRUE(ok) << agx_last_compile_refusal();
+   EXPECT_NE(optimized, nullptr);
+   if (ok && optimized) {
+      check_result(optimized, 0, 0, 0x030201);
+      check_result(optimized, 2, 0, 0x040302);
+      check_result(optimized, 10, 0, 0x080706);
+   }
+   free(part.binary);
+   ralloc_free(optimized);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
