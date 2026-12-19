@@ -660,12 +660,33 @@ static void
 agx3_fold_m5_constant_lods(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->stage != MESA_SHADER_FRAGMENT)
+       ctx->stage != MESA_SHADER_FRAGMENT || !ctx->alloc)
       return;
 
-   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
+   bool has_candidate = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs == 6 &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
+          !I->shadow && !I->offset && !I->sparse && !I->query_lod &&
+          I->gather == AGX_GATHER_NONE &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+          I->src[1].type == AGX_INDEX_NORMAL) {
+         has_candidate = true;
+         break;
+      }
+   }
+   if (!has_candidate)
+      return;
+
+   agx_instr *stack_defs[1024];
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
    if (!defs)
       return;
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_ssa_dest(I, d)
          defs[I->dest[d].value] = I;
@@ -709,7 +730,8 @@ agx3_fold_m5_constant_lods(agx_context *ctx)
       I->src[1] = agx_immediate(immediate);
       I->memory_is_packed = false;
    }
-   free(defs);
+   if (defs != stack_defs)
+      free(defs);
 }
 
 void
@@ -744,7 +766,14 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
    agx_compute_liveness(ctx);
 
    const unsigned alloc = ctx->alloc;
-   unsigned *uses = calloc(alloc, sizeof(*uses));
+   unsigned stack_uses[1024];
+   unsigned *uses = alloc <= ARRAY_SIZE(stack_uses)
+                       ? stack_uses
+                       : calloc(alloc, sizeof(*uses));
+   if (!uses)
+      return;
+   if (uses == stack_uses)
+      memset(stack_uses, 0, alloc * sizeof(*uses));
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_ssa_src(I, s)
          uses[I->src[s].value]++;
@@ -786,7 +815,8 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
    }
    free(owner);
    free(packed);
-   free(uses);
+   if (uses != stack_uses)
+      free(uses);
 }
 
 /* Validate the narrow native M5 FALU forms before retaining uniform
@@ -1997,16 +2027,39 @@ agx_lower_uniform_sources(agx_context *ctx)
    }
 
    const unsigned nr_widened = ctx->alloc;
-   agx_index *widened =
-      agx_isa_is_agx3(ctx->key->dev.encoding)
-         ? calloc(nr_widened, sizeof(*widened)) : NULL;
+   agx_index stack_widened[1024];
+   agx_index *widened = NULL;
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) && nr_widened) {
+      if (nr_widened <= ARRAY_SIZE(stack_widened)) {
+         memset(stack_widened, 0, nr_widened * sizeof(*widened));
+         widened = stack_widened;
+      } else {
+         widened = calloc(nr_widened, sizeof(*widened));
+      }
+   }
    const bool m5_widen_fsel =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
-   agx_instr **defs = m5_widen_fsel ? calloc(nr_widened, sizeof(*defs)) : NULL;
-   uint32_t *uses = m5_widen_fsel ? calloc(nr_widened, sizeof(*uses)) : NULL;
-   bool *need_wide =
-      m5_widen_fsel ? calloc(nr_widened, sizeof(*need_wide)) : NULL;
+      !ctx->key->dev.emit_agx3d && !ctx->is_preamble && nr_widened > 0;
+   agx_instr *stack_defs[1024];
+   uint32_t stack_uses[1024];
+   bool stack_need_wide[1024];
+   agx_instr **defs = NULL;
+   uint32_t *uses = NULL;
+   bool *need_wide = NULL;
+   if (m5_widen_fsel) {
+      if (nr_widened <= ARRAY_SIZE(stack_defs)) {
+         memset(stack_defs, 0, nr_widened * sizeof(*defs));
+         memset(stack_uses, 0, nr_widened * sizeof(*uses));
+         memset(stack_need_wide, 0, nr_widened * sizeof(*need_wide));
+         defs = stack_defs;
+         uses = stack_uses;
+         need_wide = stack_need_wide;
+      } else {
+         defs = calloc(nr_widened, sizeof(*defs));
+         uses = calloc(nr_widened, sizeof(*uses));
+         need_wide = calloc(nr_widened, sizeof(*need_wide));
+      }
+   }
    if (m5_widen_fsel) {
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s) {
@@ -2558,10 +2611,14 @@ agx_lower_uniform_sources(agx_context *ctx)
           I->dest[0].value < nr_widened)
          defs[I->dest[0].value] = I;
    }
-   free(need_wide);
-   free(uses);
-   free(defs);
-   free(widened);
+   if (need_wide != stack_need_wide)
+      free(need_wide);
+   if (uses != stack_uses)
+      free(uses);
+   if (defs != stack_defs)
+      free(defs);
+   if (widened != stack_widened)
+      free(widened);
 
    agx3_fold_m5_constant_lods(ctx);
 
