@@ -299,6 +299,10 @@ struct hk_root_descriptor_table {
          uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
          uint32_t _pad_line_stipple;
 
+         /* Secondary poly_vertex_params pointer for chained conservative
+          * rasterization (user GS rast_sw or compute mesh -> conservative GS). */
+         uint64_t conservative_vp;
+
          /* Vertex attribute base addresses, indexed by compacted slot. */
          uint64_t attrib_base[AGX_MAX_VBUFS];
       } draw;
@@ -2246,6 +2250,15 @@ struct hk_graphics_state {
    uint32_t lazy_fs_root_size;
 
    bool generate_primitive_id;
+
+   /* Chained conservative overestimate passthrough GS for user triangle GS
+    * (and compute mesh shaders). When non-NULL, hk_bound_hw_vs() returns its
+    * rasterization variant and pre-graphics feeds it via conservative_stage2_*. */
+   struct hk_api_shader *conservative_gs;
+   uint64_t conservative_stage1_vp;
+   uint64_t conservative_stage1_gp;
+   struct agx_ptr conservative_stage2_vp;
+   struct agx_ptr conservative_stage2_gp;
 
    /* Tessellation state */
    struct {
@@ -5923,6 +5936,9 @@ hk_draw_primitive_bound(const struct hk_cmd_buffer *cmd,
    if (!gs)
       return input_prims;
 
+   if (gfx->conservative_gs)
+      return UINT64_MAX;
+
    const uint64_t max_out =
       hk_gs_max_output_primitives(&gs->variants[HK_GS_VARIANT_COUNT].info.gs);
    if (max_out == UINT64_MAX)
@@ -5949,6 +5965,11 @@ hk_bound_hw_vs(struct hk_graphics_state *gfx)
    struct hk_api_shader *tes = gfx->shaders[MESA_SHADER_TESS_EVAL];
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
    struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+
+   /* A chained conservative passthrough GS rasterizes the dilated triangles
+    * emitted after a user geometry shader or compute mesh shader. */
+   if (gfx->conservative_gs)
+      return &gfx->conservative_gs->variants[HK_GS_VARIANT_RAST];
 
    /* A mesh pipeline has no vertex, tessellation or geometry stage; its
     * native mesh variant is the hardware vertex program. */

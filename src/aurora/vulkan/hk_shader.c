@@ -1581,6 +1581,7 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
 
    if (stages & (VK_SHADER_STAGE_VERTEX_BIT |
                  VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                 VK_SHADER_STAGE_GEOMETRY_BIT |
                  VK_SHADER_STAGE_MESH_BIT_EXT)) {
       const bool stipple_enabled =
          features && features->stippledBresenhamLines;
@@ -1596,12 +1597,15 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
             : 0,
       };
       _mesa_blake3_update(&blake3_ctx, stipple_modes, sizeof(stipple_modes));
-      const uint8_t conservative_modes[2] = {
+      const uint8_t conservative_modes[3] = {
          (stages & VK_SHADER_STAGE_VERTEX_BIT)
             ? hk_conservative_rast_mode(true, state, MESA_SHADER_VERTEX)
             : 0,
          (stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
             ? hk_conservative_rast_mode(true, state, MESA_SHADER_TESS_EVAL)
+            : 0,
+         (stages & VK_SHADER_STAGE_GEOMETRY_BIT)
+            ? hk_conservative_rast_mode(true, state, MESA_SHADER_GEOMETRY)
             : 0,
       };
       _mesa_blake3_update(&blake3_ctx, conservative_modes,
@@ -21942,7 +21946,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES);
    const bool conservative_stage =
       info->stage == MESA_SHADER_VERTEX ||
-      info->stage == MESA_SHADER_TESS_EVAL;
+      info->stage == MESA_SHADER_TESS_EVAL ||
+      info->stage == MESA_SHADER_GEOMETRY;
    const uint8_t conservative_mode =
       !conservative_stage ? 0
       : twin_of           ? twin_of->conservative_rast_mode
@@ -22686,7 +22691,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct hk_shader *main_variant = hk_main_gs_variant(obj);
       struct hk_shader *count_variant = hk_count_gs_variant(obj);
 
-      nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
+      nir_shader *count = NULL, *rast = NULL, *rast_sw = NULL, *pre_gs = NULL;
+      const bool need_rast_sw =
+         vk_features != NULL && conservative_mode != 0 &&
+         u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
 
       struct agx_gen1_ray_query_layout rq_layout =
          hk_gen1_ray_query_layout(dev, nir, 0);
@@ -22700,13 +22708,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          (!hk_native_rq_profile(dev) && nir->info.ray_queries > 0)
             ? (dev->m5_native_as ? HK_GS_RAY_QUERY_M5_SW : HK_GS_RAY_QUERY_SW)
             : HK_GS_RAY_QUERY_NONE;
-      if (!hk_nir_lower_gs(nir, &count, &rast, &pre_gs,
-                           &count_variant->info.gs,
-                           hk_native_rq_profile(dev) ? &rq_layout : NULL,
-                           sw_gs_queries, side_effects, NULL, per_vertex)) {
+      if (!hk_nir_lower_gs_ex(nir, &count, &rast,
+                              need_rast_sw ? &rast_sw : NULL, &pre_gs,
+                              &count_variant->info.gs,
+                              hk_native_rq_profile(dev) ? &rq_layout : NULL,
+                              sw_gs_queries, side_effects, NULL, per_vertex)) {
          ralloc_free(nir);
          ralloc_free(count);
          ralloc_free(rast);
+         ralloc_free(rast_sw);
          ralloc_free(pre_gs);
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
@@ -22716,7 +22726,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* Lower deferred global 64-bit float atomics per GS variant now that
        * poly_nir_lower_gs() has split main/count/rast and stripped dead side
        * effects, then run softfloat64 before preprocessing each variant. */
-      nir_shader *gs_nirs[4] = {nir, count, rast, pre_gs};
+      nir_shader *gs_nirs[5] = {nir, count, rast, rast_sw, pre_gs};
       bool lowered_main_f64 = false;
       for (unsigned i = 0; i < ARRAY_SIZE(gs_nirs); ++i) {
          if (!gs_nirs[i])
@@ -22736,6 +22746,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       agx_preprocess_nir_for_encoding(count, gs_encoding);
       agx_preprocess_nir_for_encoding(rast, gs_encoding);
       agx_preprocess_nir_for_encoding(pre_gs, gs_encoding);
+      if (rast_sw) {
+         struct hk_shader *rast_sw_shader = hk_rast_sw_gs_variant(obj);
+         rast_sw_shader->info.clip_distance_array_size =
+            rast_sw->info.clip_distance_array_size;
+         rast_sw_shader->info.cull_distance_array_size =
+            rast_sw->info.cull_distance_array_size;
+         rast_sw_shader->info.gs = count_variant->info.gs;
+         NIR_PASS(_, rast_sw, hk_nir_lower_gs_rast_sw,
+                  hk_root_descriptor_offset(draw.conservative_vp));
+         agx_preprocess_nir_for_encoding(rast_sw, gs_encoding);
+      }
       /* A query or deferred float64 atomic the main kernel still needs left
        * unlowered temps/ALU there after the frontend preprocessing; give it
        * the same pass as the variants cloned from it. */
@@ -22766,11 +22787,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct {
          nir_shader *in;
          struct hk_shader *out;
+         bool hw;
       } variants[] = {
-         {nir, hk_main_gs_variant(obj)},
-         {pre_gs, hk_pre_gs_variant(obj)},
-         {count, count_variant},
-         {rast, &obj->variants[HK_GS_VARIANT_RAST]},
+         {nir, hk_main_gs_variant(obj), true},
+         {pre_gs, hk_pre_gs_variant(obj), true},
+         {count, count_variant, true},
+         {rast, &obj->variants[HK_GS_VARIANT_RAST], true},
+         {rast_sw, hk_rast_sw_gs_variant(obj), false},
       };
 
       for (unsigned v = 0; v < ARRAY_SIZE(variants); ++v) {
@@ -22781,8 +22804,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             result =
                hk_compile_nir(dev, pAllocator, variant_nir, info->flags,
                               info->robustness, NULL, features, variants[v].out,
-                              sw_stage, true, NULL, info->set_layout_count,
-                              static_set_mask);
+                              sw_stage, variants[v].hw, NULL,
+                              info->set_layout_count, static_set_mask);
 
             if (result != VK_SUCCESS) {
                hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);

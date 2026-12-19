@@ -581,6 +581,9 @@ enum hk_gs_variant {
    /* Pre-GS compute shader */
    HK_GS_VARIANT_PRE,
 
+   /* Compute variant of HK_GS_VARIANT_RAST feeding chained conservative GS */
+   HK_GS_VARIANT_RAST_SW,
+
    HK_GS_VARIANTS,
 };
 
@@ -590,6 +593,7 @@ static const char *hk_gs_variant_name[] = {
    [HK_GS_VARIANT_MAIN] = "Main",
    [HK_GS_VARIANT_COUNT] = "Count",
    [HK_GS_VARIANT_PRE] = "Pre-GS",
+   [HK_GS_VARIANT_RAST_SW] = "Rasterization (SW)",
 };
 /* clang-format on */
 
@@ -1214,6 +1218,12 @@ static struct hk_shader *
 hk_pre_gs_variant(struct hk_api_shader *obj)
 {
    return &obj->variants[HK_GS_VARIANT_PRE];
+}
+
+static struct hk_shader *
+hk_rast_sw_gs_variant(struct hk_api_shader *obj)
+{
+   return &obj->variants[HK_GS_VARIANT_RAST_SW];
 }
 
 static struct hk_shader *
