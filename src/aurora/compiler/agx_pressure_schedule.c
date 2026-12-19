@@ -4510,11 +4510,11 @@ agx_ilp_schedule(agx_context *ctx)
    const bool pf_subpeak_only =
       ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
       !ctx->is_preamble;
+   const bool agx3_pf_compute =
+      agx3b_compute || (m5_compute && !ctx->key->dev.emit_agx3d);
    if (pf_subpeak_only && !m5_dense_sample_trial &&
        (!dynamic || ctx->key->dev.emit_agx3d || ctx->ra_budget_cut ||
-        !(agx3b_compute ||
-          (m5_compute &&
-           agx_ilp_effective_register_budget(ctx) < agx3_register_budget(ctx))))) {
+        !agx3_pf_compute)) {
       ralloc_free(memctx);
       return;
    }
@@ -4911,7 +4911,11 @@ agx_ilp_schedule(agx_context *ctx)
    agx_foreach_block(ctx, block) {
       if (block->index >= nr_blocks)
          continue;
-      if (pf_subpeak_only && in_loop[block->index])
+      const bool pf_loop_pure_load =
+         pf_subpeak_only && in_loop[block->index] && agx3_pf_compute && dynamic &&
+         !copy_mode[block->index] && ilp_block_samples(ctx, block) == 0 &&
+         ilp_is_pure_noncoherent_load_block(block);
+      if (pf_subpeak_only && in_loop[block->index] && !pf_loop_pure_load)
          continue;
       /* M5 compute: only the occupancy-capped sample-issue schedule. Other
        * stages and generations hoist compute device/local loads inside their
@@ -4993,7 +4997,8 @@ agx_ilp_schedule(agx_context *ctx)
          agx3b_compute && m5_dense_sample_trial && !in_loop[block->index] &&
          !copy && samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES;
       const bool agx3b_pf_subpeak_block =
-         pf_subpeak_only && agx3b_compute && !in_loop[block->index] && !copy &&
+         pf_subpeak_only && agx3_pf_compute &&
+         (!in_loop[block->index] || pf_loop_pure_load) && !copy &&
          (samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES ||
           device_loads >= AGX_ILP_M5_LOOP_MIN_SAMPLES);
       const bool take_compute_hoist =
@@ -5200,7 +5205,7 @@ agx_ilp_schedule(agx_context *ctx)
                    !agx3_loop_zero_growth &&
                    ((m5_compute && !ctx->key->dev.emit_agx3d &&
                      load_budget < budget) ||
-                    (agx3b_compute && pf_subpeak_only)) &&
+                    (agx3_pf_compute && pf_subpeak_only)) &&
                    !ctx->ra_budget_cut && !in_loop[block->index] &&
                    samples >= AGX_ILP_FS_MIN_SAMPLES && device_loads >= 2 &&
                    ctx->key->has_scratch &&
@@ -5216,7 +5221,7 @@ agx_ilp_schedule(agx_context *ctx)
                      frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                   signed subpeak_cap =
                      (signed)load_budget - AGX_ILP_M5_OCCUPANCY_MARGIN;
-                  if (agx3b_compute && ctx->occupancy_remat_cap > 4)
+                  if (agx3_pf_compute && ctx->occupancy_remat_cap > 4)
                      subpeak_cap =
                         MIN2(subpeak_cap, (signed)ctx->occupancy_remat_cap - 4);
                   if (chained_step_cap > 0)
@@ -5256,8 +5261,9 @@ agx_ilp_schedule(agx_context *ctx)
                      ctx, block, memctx, native_uniforms, alu_latency, peak,
                      sample_halves, loads, dense_ra_sizes, &dag_state);
                }
-               if (pf_subpeak_only && agx3b_compute && !scheduled &&
-                   !in_loop[block->index] && !ctx->ra_budget_cut && ra_size16) {
+               if (pf_subpeak_only && agx3_pf_compute && !scheduled &&
+                   (!in_loop[block->index] || pf_loop_pure_load) &&
+                   !ctx->ra_budget_cut && ra_size16) {
                   const uint8_t *chain_sizes =
                      frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                   signed subpeak_cap =

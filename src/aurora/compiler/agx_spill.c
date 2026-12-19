@@ -5427,17 +5427,12 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    const bool spill_stage = ctx->stage == MESA_SHADER_FRAGMENT ||
                             ctx->stage == MESA_SHADER_COMPUTE ||
                             ctx->stage == MESA_SHADER_VERTEX;
-   const bool is_agx3b = ctx->key &&
-                         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool is_agx3c_frag = ctx->key &&
-                              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                              ctx->stage == MESA_SHADER_FRAGMENT;
-   if (!remat_only && !ctx->is_preamble && ctx->any_cf &&
-       ((is_agx3b && spill_stage) || is_agx3c_frag))
+   const bool is_agx3_stage =
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && spill_stage;
+   if (!remat_only && !ctx->is_preamble && ctx->any_cf && is_agx3_stage)
       repeat_shared_ffmas(ctx);
 
-   if (!ctx->is_preamble &&
-       ((is_agx3b && spill_stage) || (!remat_only && is_agx3c_frag))) {
+   if (!ctx->is_preamble && is_agx3_stage) {
       agx_foreach_block(ctx, block) {
          agx_foreach_instr_in_block_safe(block, I)
             split_padded_load(block, I);
