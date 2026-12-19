@@ -284,6 +284,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       if (info.max_tile_buffer_bytes >= 49152)
          f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    }
+   if (info.feat_compat & DRM_AURORA_FEAT_SCRATCH_HELPERS)
+      f |= DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH)
       f |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    if (info.caps & DRM_AURORA_CAP_SOFT_FAULTS)
@@ -1010,16 +1012,48 @@ agx_aurora_v2_compute_ray_query(const struct agx_device *dev)
                              DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
 }
 
-/* Whether a render or compute command of the submission names a helper
- * program. The drm/aurora packets carry none, and stock drm/asahi refuses
- * one on every tier aurora runs (g15/command.rs:511-512 and :579,
- * g16/command.rs:550-559 and :1413-1421, g17/command.rs:897 and :1018):
- * dropping it would run the shader against scratch that nothing set up. A
- * malformed stream is left to the translation loop, which refuses it. */
+struct agx_aurora_v2_helper_sub {
+   struct drm_aurora_sub_hdr hdr;
+   struct drm_aurora_scratch_helper stages[2];
+};
+
+/* Tier 3 shaders spill through a USC helper. An unused render stage still
+ * occupies its slot, so a fragment-only spill cannot become a vertex spill.
+ */
+static size_t
+agx_aurora_v2_helpers(struct agx_aurora_v2_helper_sub *sub,
+                      const struct drm_asahi_helper_program *first,
+                      const struct drm_asahi_helper_program *fragment)
+{
+   if (agx_aurora_v2_helper_is_empty(first) &&
+       (!fragment || agx_aurora_v2_helper_is_empty(fragment)))
+      return 0;
+
+   unsigned count = fragment ? 2 : 1;
+   sub->hdr = (struct drm_aurora_sub_hdr){
+      .type = DRM_AURORA_SUB_SCRATCH_HELPERS,
+      .count = count,
+      .size_bytes = sizeof(sub->hdr) + count * sizeof(sub->stages[0]),
+   };
+   for (unsigned i = 0; i < count; i++) {
+      const struct drm_asahi_helper_program *h = i ? fragment : first;
+      sub->stages[i] = (struct drm_aurora_scratch_helper){
+         .binary = h->binary,
+         .config = h->cfg,
+         .data = h->data,
+      };
+   }
+   return sub->hdr.size_bytes;
+}
+
+/* Refuse unsupported state before writing any packet, including on kernels
+ * predating Tier 3 helpers. Dropping a helper would leave scratch unset.
+ */
 static bool
 agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
                                 const uint8_t *ptr, const uint8_t *end)
 {
+   const bool helpers = st->info.feat_compat & DRM_AURORA_FEAT_SCRATCH_HELPERS;
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
       memcpy(&hdr, ptr, sizeof(hdr));
@@ -1027,7 +1061,7 @@ agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
       if (ptr + hdr.size > end)
          return false;
 
-      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
+      if (!helpers && hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
          struct drm_asahi_cmd_render r;
          memset(&r, 0, sizeof(r));
          memcpy(&r, ptr, MIN2((size_t)hdr.size, sizeof(r)));
@@ -1037,7 +1071,7 @@ agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute_with_prior c = {0};
          memcpy(&c, ptr, MIN2((size_t)hdr.size, sizeof(c)));
-         if (!agx_aurora_v2_helper_is_empty(&c.legacy.helper))
+         if (!helpers && !agx_aurora_v2_helper_is_empty(&c.legacy.helper))
             return true;
          if (!(st->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_RAY_QUERY) &&
              (c.scs_layout || c.cdm_auxiliary_allocation || c.reserved ||
@@ -1431,9 +1465,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
          if (r.flags & DRM_ASAHI_RENDER_SHADER_WRITES)
             rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
-         /* The kernel refuses vertex scratch as stock does: the packet carries
-          * no helper program. Neither driver sets it on an aurora chip, whose
-          * vertex spills go to firmware thread-private storage. */
          if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
             rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
          if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
@@ -1593,6 +1624,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             ret = -1;
             break;
          }
+         struct agx_aurora_v2_helper_sub helper_sub;
+         const size_t helper_sz =
+            agx_aurora_v2_helpers(&helper_sub, &r.vertex_helper, &r.fragment_helper);
+         total_sz += helper_sz;
          total_sz += rq_sz;
          if (total_sz > DRM_AURORA_MAX_PKT_BYTES) {
             fprintf(stderr,
@@ -1627,6 +1662,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          agx_aurora_v2_write_attachments(q, &fatt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
+         if (helper_sz)
+            agx_aurora_v2_ring_write(q, &helper_sub, helper_sz);
          renders++;
          has_cmds = true;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
@@ -1726,6 +1763,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             ret = -1;
             break;
          }
+         struct agx_aurora_v2_helper_sub helper_sub;
+         const size_t helper_sz =
+            agx_aurora_v2_helpers(&helper_sub, &c.helper, NULL);
+         total_sz += helper_sz;
          total_sz += rq_sz;
          if (total_sz > DRM_AURORA_MAX_PKT_BYTES) {
             fprintf(stderr,
@@ -1766,6 +1807,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          agx_aurora_v2_write_attachments(q, &catt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
+         if (helper_sz)
+            agx_aurora_v2_ring_write(q, &helper_sub, helper_sz);
          computes++;
          has_cmds = true;
       }

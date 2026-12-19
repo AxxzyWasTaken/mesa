@@ -997,7 +997,67 @@ test_flags_and_features(void)
    teardown_device_and_queue(&dev);
 }
 
-/* 9. A render naming a vertex or fragment helper program, or a compute
+/* A fragment-only spill must leave the vertex entry zero. The next packet
+ * starts immediately after both entries and has only one compute helper.
+ */
+static void
+test_scratch_helpers(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   m.info.size = sizeof(m.info);
+   m.info.gpu_generation = 13;
+   m.info.hal_generation = 100;
+   m.info.feat_compat |= DRM_AURORA_FEAT_SCRATCH_HELPERS;
+   struct drm_asahi_params_global params;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH);
+
+   const struct drm_asahi_helper_program h = {
+      .binary = 0x4001, .cfg = 1 << 16, .data = 0x100004000ull,
+   };
+   struct drm_asahi_cmd_render r = {
+      .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+      .fragment_helper = h,
+   };
+   struct drm_asahi_cmd_compute c = {
+      .cdm_ctrl_stream_base = 0x10100, .cdm_ctrl_stream_end = 0x10180,
+      .helper = h,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+   assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 2);
+
+   size_t off = 0;
+   for (unsigned i = 0; i < 2; i++) {
+      struct drm_aurora_pkt_hdr hdr;
+      struct drm_aurora_sub_hdr sub;
+      struct drm_aurora_scratch_helper stages[2];
+      memcpy(&hdr, ring_buf + off, sizeof(hdr));
+      size_t base = sizeof(hdr) + (i ? sizeof(struct drm_aurora_pkt_compute)
+                                     : sizeof(struct drm_aurora_pkt_render));
+      memcpy(&sub, ring_buf + off + base, sizeof(sub));
+      assert(sub.type == DRM_AURORA_SUB_SCRATCH_HELPERS && sub.count == 2 - i);
+      assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(stages[0]));
+      assert(hdr.size_bytes == base + sub.size_bytes);
+      memcpy(stages, ring_buf + off + base + sizeof(sub),
+             sub.count * sizeof(stages[0]));
+      if (!i)
+         assert(!stages[0].binary && !stages[0].config && !stages[0].data);
+      assert(stages[1 - i].binary == h.binary && stages[1 - i].config == h.cfg &&
+             stages[1 - i].data == h.data);
+      off += hdr.size_bytes;
+   }
+   assert(off == progress.ring_cons);
+   teardown_device_and_queue(&dev);
+}
+
+/* 9. Without helper support, a render naming a vertex or fragment helper program, or a compute
  *    command naming a helper, refuses the whole submission with EOPNOTSUPP:
  *    no packet reaches the ring, even one before it, no KICK is issued and
  *    the queue stays usable. Any nonzero word names a helper. */
@@ -3268,6 +3328,7 @@ main(void)
    test_visible_completion_feature();
    test_flags_and_features();
    test_helper_refused();
+   test_scratch_helpers();
    test_compute_intersector_refused();
    test_no_query_access();
    test_render_resources();
