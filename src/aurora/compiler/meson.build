@@ -921,6 +921,7 @@ if with_tests
          'test/test-workgroup-split.cpp',
          'test/test-selected-f2i.cpp',
          'test/test-flrp-contract.cpp',
+         'test/test-isfinite-ffma-cancel.cpp',
          'test/test-uniform-matmul.cpp',
          'test/test-monotonic-bit-insert.cpp',
          'test/test-agx3-feature-matching-opts.cpp',
