@@ -3512,13 +3512,22 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * on the conservative pre-narrowing barrier checks while applying the
     * refinements on HAL200 / HAL300. */
    const bool wide_vis_cdm = agx_chip_cdm_wide_visibility(dev->dev.chip);
+   const bool fs2cs_stream =
+      cs && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
    const bool no_cache_flush =
       hk_cdm_war_exec_only_enabled() &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
-      !(narrow && !wide_vis_cdm && !gfx_open
+      !(narrow && !wide_vis_cdm && !gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
+   const bool disjoint_fs2cs_att_only =
+      fs2cs_stream && !no_cache_flush &&
+      !(cs->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+      !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !init && !gfx_open &&
+      !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+      hk_sync_dependency_is_disjoint_att_only(cmd, pDependencyInfo,
+                                              cs->fs2cs_dirty_att_bloom);
    const bool xfer_forgets_to_gfx =
       (src_kinds & HK_SYNC_XFER) &&
       (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
@@ -3547,21 +3556,24 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
                                               ssbo_barrier_flags);
    const bool weak_only =
-      HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak;
+      HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak ||
+      disjoint_fs2cs_att_only;
    const bool weak_scope_ok =
-      no_cache_flush
-         ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) && dst_kinds &&
-            !xfer_forgets_to_gfx)
+      disjoint_fs2cs_att_only
+         ? true
+      : no_cache_flush
+         ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
+                          (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
+            dst_kinds && !xfer_forgets_to_gfx)
       : pure_ssbo_weak
          ? ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE))
          : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             !hk_sync_xfer_pending(&cmd->sync));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
-   const bool fs2cs_stream =
-      cs && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
-   if (cs && !fs2cs_stream && weak_only && weak_alias_ok &&
-       weak_scope_ok && !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+   if (cs && (!fs2cs_stream || no_cache_flush || disjoint_fs2cs_att_only) &&
+       weak_only && weak_alias_ok && weak_scope_ok &&
+       !hk_sync_dependency_has_host_access(pDependencyInfo) &&
        (cs->current == cs->weak_barrier_end ||
         !hk_cdm_visibility_flush_needed(dev, cs,
                                         no_cache_flush ? false : alias_scope))) {

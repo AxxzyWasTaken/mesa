@@ -2558,6 +2558,31 @@ image_barrier_is_att_only(const VkImageMemoryBarrier2 *b)
    return true;
 }
 
+bool
+hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
+                                        const VkDependencyInfo *info,
+                                        uint64_t dirty_bloom)
+{
+   if (!info || info->pNext != NULL || info->memoryBarrierCount != 0 ||
+       info->bufferMemoryBarrierCount != 0 ||
+       info->imageMemoryBarrierCount == 0 || !info->pImageMemoryBarriers ||
+       dirty_bloom == UINT64_MAX)
+      return false;
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->pNext != NULL || !image_barrier_is_att_only(b))
+         return false;
+      VK_FROM_HANDLE(vk_image, img, b->image);
+      if (!img)
+         return false;
+      const uint64_t b_bloom = hk_image_att_bloom_cmd(cmd, img);
+      if (!b_bloom || b_bloom == UINT64_MAX || (b_bloom & dirty_bloom) != 0)
+         return false;
+   }
+   return true;
+}
+
 static bool
 image_barrier_is_att_to_frag_read(const VkImageMemoryBarrier2 *b,
                                   const struct vk_image *img, uint64_t b_bloom)
@@ -5123,8 +5148,9 @@ fs2cs_dep_covered_by_cs(const struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
 }
 
 bool
-hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
-                           const struct hk_cs *from, const struct hk_cs *cs)
+hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *from,
+                              const struct hk_cs *cs, bool *overlaps_cs_out)
 {
    const struct hk_sync_state *st = &cmd->sync;
    if (!st->in_pass || !from || !cs || from->type != HK_CS_VDM ||
@@ -5147,7 +5173,11 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
 
    /* Read-only check that every earlier pass sharing a tile with this pass
     * (treated as preserving, matching hk_sync_pass_fill()) is already covered
-    * by cs. */
+    * by cs. Also report whether any earlier pass recorded on cs itself
+    * overlaps an attachment of this pass (even with loadOp=CLEAR/DONT_CARE)
+    * so the caller can flush cs before coalescing into it. */
+   bool overlaps_cs = !st->pass_fp_exact || from->sync.alias_image_render ||
+                      cs->sync.alias_image_render;
    if (cmd->sync_pass_records.size) {
       util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
                             rec) {
@@ -5158,6 +5188,14 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
             if (footprints_share_tile(&rec->fp, &st->pass_fp[i])) {
                overlaps = true;
                break;
+            }
+         }
+         if (rec->last == cs && !overlaps_cs) {
+            for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+               if (footprints_overlap_att(&rec->fp, &st->pass_fp[i])) {
+                  overlaps_cs = true;
+                  break;
+               }
             }
          }
          if (!overlaps)
@@ -5174,6 +5212,8 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (overlaps_cs_out)
+      *overlaps_cs_out = overlaps_cs;
    return true;
 }
 
