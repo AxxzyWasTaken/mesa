@@ -607,6 +607,9 @@ enum hk_mesh_variant {
    /* Native object predicate/count kernel; selected only when required. */
    HK_MESH_VARIANT_PREDICATED_OBJECT,
 
+   /* Compute mesh variant feeding chained conservative overestimate GS. */
+   HK_MESH_VARIANT_SW,
+
    HK_MESH_VARIANTS,
 };
 
@@ -615,6 +618,24 @@ static const char *hk_mesh_variant_name[] = {
    [HK_MESH_VARIANT_MAIN] = "Main",
    [HK_MESH_VARIANT_RAST] = "Passthrough object",
    [HK_MESH_VARIANT_PREDICATED_OBJECT] = "Predicated object",
+   [HK_MESH_VARIANT_SW] = "Conservative SW",
+};
+/* clang-format on */
+
+enum hk_task_variant {
+   /* Native object shader (M5) or software compute task kernel (G17P/G18G). */
+   HK_TASK_VARIANT_MAIN,
+
+   /* M5 software compute task kernel for conservative mesh rasterization. */
+   HK_TASK_VARIANT_SW,
+
+   HK_TASK_VARIANTS,
+};
+
+/* clang-format off */
+static const char *hk_task_variant_name[] = {
+   [HK_TASK_VARIANT_MAIN] = "Main",
+   [HK_TASK_VARIANT_SW] = "Conservative SW",
 };
 /* clang-format on */
 
@@ -631,6 +652,9 @@ hk_num_variants(mesa_shader_stage stage)
 
    case MESA_SHADER_MESH:
       return HK_MESH_VARIANTS;
+
+   case MESA_SHADER_TASK:
+      return HK_TASK_VARIANTS;
 
    default:
       return 1;
@@ -1148,6 +1172,9 @@ hk_variant_name(struct hk_api_shader *obj, struct hk_shader *variant)
    } else if (obj->vk.stage == MESA_SHADER_MESH) {
       assert(i < ARRAY_SIZE(hk_mesh_variant_name));
       return hk_mesh_variant_name[i];
+   } else if (obj->vk.stage == MESA_SHADER_TASK) {
+      assert(i < ARRAY_SIZE(hk_task_variant_name));
+      return hk_task_variant_name[i];
    } else {
       assert(i < 2);
       return i == HK_VS_VARIANT_SW ? "Software" : "Hardware";
@@ -1231,6 +1258,22 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
 {
    assert(obj->vk.stage == MESA_SHADER_MESH);
    return &obj->variants[HK_MESH_VARIANT_MAIN];
+}
+
+static struct hk_shader *
+hk_sw_mesh_variant(struct hk_api_shader *obj)
+{
+   assert(obj->vk.stage == MESA_SHADER_MESH);
+   return &obj->variants[HK_MESH_VARIANT_SW];
+}
+
+static struct hk_shader *
+hk_sw_task_variant(struct hk_api_shader *obj)
+{
+   assert(obj->vk.stage == MESA_SHADER_TASK);
+   return obj->variants[HK_TASK_VARIANT_SW].compiled
+             ? &obj->variants[HK_TASK_VARIANT_SW]
+             : &obj->variants[HK_TASK_VARIANT_MAIN];
 }
 
 #define HK_MAX_LINKED_USC_SIZE                                                 \
