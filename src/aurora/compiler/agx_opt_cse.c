@@ -30,6 +30,30 @@ hash_finalize(uint64_t h)
    return (uint32_t)(h ^ (h >> 32));
 }
 
+static inline bool
+instr_is_comm_01(const agx_instr *I)
+{
+   if (I->nr_srcs < 2)
+      return false;
+
+   switch (I->op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+      return true;
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+      return I->shift == 0 && !I->src[0].neg && !I->src[1].neg;
+   case AGX_OPCODE_BITOP:
+      return ((I->truth_table >> 1) & 1) == ((I->truth_table >> 2) & 1);
+   default:
+      return false;
+   }
+}
+
 /* Hash an instruction using inline 64-bit multiply-mix. */
 static uint32_t
 hash_instr(const void *data)
@@ -43,9 +67,23 @@ hash_instr(const void *data)
                         (((uint64_t)I->dest[d].size) << 16));
    }
 
-   /* Hash the source array as-is */
+   /* Hash the source array, canonicalizing commutative (src[0], src[1]). */
    STATIC_ASSERT(sizeof(agx_index) == 8);
-   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+   unsigned start = 0;
+   if (instr_is_comm_01(I)) {
+      uint64_t w0, w1;
+      memcpy(&w0, &I->src[0], sizeof(w0));
+      memcpy(&w1, &I->src[1], sizeof(w1));
+      if (w0 > w1) {
+         uint64_t tmp = w0;
+         w0 = w1;
+         w1 = tmp;
+      }
+      h = hash_mix64(h, w0);
+      h = hash_mix64(h, w1);
+      start = 2;
+   }
+   for (unsigned s = start; s < I->nr_srcs; ++s) {
       uint64_t w;
       memcpy(&w, &I->src[s], sizeof(w));
       h = hash_mix64(h, w);
@@ -98,10 +136,21 @@ instrs_equal(const void *_i1, const void *_i2)
          return false;
    }
 
-   agx_foreach_src(i1, s) {
-      agx_index s1 = i1->src[s], s2 = i2->src[s];
-
-      if (memcmp(&s1, &s2, sizeof(s1)) != 0)
+   unsigned start = 0;
+   if (instr_is_comm_01(i1) && instr_is_comm_01(i2)) {
+      const bool direct =
+         memcmp(&i1->src[0], &i2->src[0], sizeof(agx_index)) == 0 &&
+         memcmp(&i1->src[1], &i2->src[1], sizeof(agx_index)) == 0;
+      const bool swapped =
+         !direct &&
+         memcmp(&i1->src[0], &i2->src[1], sizeof(agx_index)) == 0 &&
+         memcmp(&i1->src[1], &i2->src[0], sizeof(agx_index)) == 0;
+      if (!direct && !swapped)
+         return false;
+      start = 2;
+   }
+   for (unsigned s = start; s < i1->nr_srcs; ++s) {
+      if (memcmp(&i1->src[s], &i2->src[s], sizeof(agx_index)) != 0)
          return false;
    }
 
@@ -299,13 +348,24 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
    const bool require_overlap = mode != CSE_ALL;
    bool changed = false;
    struct set *instr_set = _mesa_set_create(NULL, hash_instr, instrs_equal);
-   agx_index *replacement = calloc(ctx->alloc, sizeof(*replacement));
+   agx_index stack_replacement[1024];
+   agx_index *replacement = ctx->alloc <= ARRAY_SIZE(stack_replacement)
+                               ? stack_replacement
+                               : calloc(ctx->alloc, sizeof(*replacement));
+   if (replacement == stack_replacement)
+      memset(stack_replacement, 0, ctx->alloc * sizeof(*replacement));
    struct util_dynarray touched_repl = UTIL_DYNARRAY_INIT;
+   unsigned stack_last[1024];
    unsigned *last = NULL;
    struct util_dynarray touched_last = UTIL_DYNARRAY_INIT;
    BITSET_WORD *pinned = NULL;
    if (require_overlap) {
-      last = calloc(ctx->alloc, sizeof(*last));
+      if (ctx->alloc <= ARRAY_SIZE(stack_last)) {
+         memset(stack_last, 0, ctx->alloc * sizeof(*last));
+         last = stack_last;
+      } else {
+         last = calloc(ctx->alloc, sizeof(*last));
+      }
       agx_compute_liveness(ctx);
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s)
@@ -319,21 +379,30 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
       }
    }
 
+   uint8_t stack_sizes[1024];
    uint8_t *sizes = NULL;
    unsigned *all_pressure = NULL;
+   unsigned stack_block_offsets[128];
    unsigned *block_offsets = NULL;
    BITSET_DECLARE(stack_live, 4096);
    BITSET_WORD *live = NULL;
    unsigned peak = 0;
    if (mode == CSE_BOUNDED) {
-      sizes = calloc(ctx->alloc, sizeof(*sizes));
+      if (ctx->alloc <= ARRAY_SIZE(stack_sizes)) {
+         memset(stack_sizes, 0, ctx->alloc * sizeof(*sizes));
+         sizes = stack_sizes;
+      } else {
+         sizes = calloc(ctx->alloc, sizeof(*sizes));
+      }
       if (ctx->alloc <= 4096) {
          memset(stack_live, 0, BITSET_BYTES(ctx->alloc));
          live = stack_live;
       } else {
          live = BITSET_CALLOC(ctx->alloc);
       }
-      block_offsets = malloc((ctx->num_blocks + 1) * sizeof(*block_offsets));
+      block_offsets = (ctx->num_blocks + 1) <= ARRAY_SIZE(stack_block_offsets)
+                         ? stack_block_offsets
+                         : malloc((ctx->num_blocks + 1) * sizeof(*block_offsets));
       unsigned total = 0;
       unsigned b = 0;
       agx_foreach_block(ctx, block) {
@@ -490,13 +559,17 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
    util_dynarray_fini(&touched_last);
    util_dynarray_fini(&touched_repl);
    free(pinned);
-   free(last);
-   free(sizes);
+   if (last && last != stack_last)
+      free(last);
+   if (sizes && sizes != stack_sizes)
+      free(sizes);
    free(all_pressure);
-   free(block_offsets);
+   if (block_offsets && block_offsets != stack_block_offsets)
+      free(block_offsets);
    if (live && live != stack_live)
       free(live);
-   free(replacement);
+   if (replacement != stack_replacement)
+      free(replacement);
    _mesa_set_destroy(instr_set, NULL);
    return changed;
 }
@@ -621,11 +694,29 @@ agx_opt_dedup_phis(agx_context *ctx)
    if (!ctx->alloc || list_is_singular(&ctx->blocks))
       return false;
 
+   bool has_phi = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_phi_in_block(block, phi) {
+         has_phi = true;
+         break;
+      }
+      if (has_phi)
+         break;
+   }
+   if (!has_phi)
+      return false;
+
    struct set *phi_set = _mesa_set_create(NULL, hash_phi, phis_equal);
-   agx_index *replacement = calloc(ctx->alloc, sizeof(*replacement));
+   agx_index stack_replacement[1024];
+   agx_index *replacement = ctx->alloc <= ARRAY_SIZE(stack_replacement)
+                               ? stack_replacement
+                               : calloc(ctx->alloc, sizeof(*replacement));
+   if (replacement == stack_replacement)
+      memset(stack_replacement, 0, ctx->alloc * sizeof(*replacement));
    if (!phi_set || !replacement) {
       _mesa_set_destroy(phi_set, NULL);
-      free(replacement);
+      if (replacement != stack_replacement)
+         free(replacement);
       return false;
    }
 
@@ -705,7 +796,8 @@ agx_opt_dedup_phis(agx_context *ctx)
       }
    }
 
-   free(replacement);
+   if (replacement != stack_replacement)
+      free(replacement);
    _mesa_set_destroy(phi_set, NULL);
    return changed;
 }
