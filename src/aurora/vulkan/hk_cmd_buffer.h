@@ -3578,8 +3578,7 @@ hk_cs_has_only_host_qcopies(const struct hk_cs *cs)
        cs->timestamp.vtx_end.handle || cs->imm_writes.size ||
        cs->gen1_native_rq || cs->m5_native_rq || cs->as_build ||
        cs->uses_global_atomics || cs->g18_dispatch_sealed ||
-       cs->compute_resources.size != 0 || cs->query_copy_dst_gpu_readable ||
-       !cs->query_copy_alias_gen_valid)
+       cs->query_copy_dst_gpu_readable || !cs->query_copy_alias_gen_valid)
       return false;
 
    const unsigned n_ops =

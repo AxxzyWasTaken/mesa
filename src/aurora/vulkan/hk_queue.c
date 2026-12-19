@@ -627,19 +627,21 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    int fd = dev->dev.fd;
 
    if (dev->host_qcopy_enabled && submit->wait_count > 0 &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+       unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
       VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
       if (wait_res != VK_SUCCESS)
          return wait_res;
    }
 
    /* If an earlier submission on this queue has an in-flight host-CPU async
-    * query copy, prepare a 0-op FIFO barrier job and duplicate all output
-    * syncobjs before mutating empty_wait_syncobj so allocation or duplication
-    * failure never drops a dependency or publishes signals early. */
+    * query copy (writing a VkBuffer or owning deferred user signals), prepare
+    * a 0-op FIFO barrier job and duplicate all output syncobjs before mutating
+    * empty_wait_syncobj so allocation or duplication failure never drops a
+    * dependency or publishes signals early. Pure ts_alias jobs do not own
+    * signals or touch VkBuffers and do not require signal deferral. */
    struct hk_host_qcopy_job *host_job = NULL;
    if (dev->host_qcopy_enabled && submit->signal_count > 0 &&
-       unlikely(p_atomic_read(&queue->host_qcopy.inflight) > 0)) {
+       unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) > 0)) {
       if (!hk_host_qcopy_worker_ensure(dev, queue))
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       host_job = hk_host_qcopy_job_alloc_empty(dev, submit->signal_count,
@@ -3046,8 +3048,7 @@ hk_qcopy_is_pure_query_copy_cs(const struct hk_cs *cs)
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
           !cs->timestamp.vtx_end.handle && !cs->imm_writes.size &&
           !cs->gen1_native_rq && !cs->m5_native_rq && !cs->as_build &&
-          !cs->uses_global_atomics && !cs->g18_dispatch_sealed &&
-          cs->compute_resources.size == 0;
+          !cs->uses_global_atomics && !cs->g18_dispatch_sealed;
 }
 
 /* ---------------- Host-CPU Async Query Copy ---------------- */
@@ -4135,10 +4136,17 @@ hk_host_qcopy_worker_main(void *arg)
          drmSyncobjTimelineSignal(dev->dev.fd, &w->timeline_syncobj, &pt, 1);
       }
 
+      const bool has_signal_barrier = job->op_count > 0 || job->signal_count > 0;
+      const bool has_deferred_signals = job->signal_count > 0;
+
       mtx_lock(&w->lock);
       list_del(&job->link);
       if (host_point > w->completed_point)
          p_atomic_set_u64(&w->completed_point, host_point);
+      if (has_signal_barrier)
+         p_atomic_dec(&w->signal_barrier_inflight);
+      if (has_deferred_signals)
+         p_atomic_dec(&dev->host_qcopy_signal_inflight);
       p_atomic_dec(&w->inflight);
       p_atomic_dec(&dev->host_qcopy_inflight);
       cnd_broadcast(&w->done_cond);
@@ -4394,6 +4402,89 @@ hk_device_wait_host_qcopy_range(struct hk_device *dev, uint32_t pool_handle,
    }
 }
 
+/* If an in-flight host ts_alias job writing into [start_B, end_B) of
+ * pool_handle already has its prerequisite GPU/empty-wait fences signalled,
+ * wait for the host worker to finish publishing the aliased timestamps so
+ * vkGetQueryPoolResults() without VK_QUERY_RESULT_WAIT_BIT immediately after
+ * vkWaitForFences() never observes stale UNAVAILABLE values. Never blocks
+ * while a prerequisite GPU submission is still in flight. */
+void
+hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
+                                      uint32_t pool_handle, uint64_t start_B,
+                                      uint64_t end_B)
+{
+   if (!dev || !dev->host_qcopy_enabled || !dev->ts_alias_pack_enabled ||
+       !pool_handle || likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &q->host_qcopy;
+      if (!w->lock_init || p_atomic_read(&w->inflight) == 0)
+         continue;
+
+      uint64_t target_point = 0;
+      uint64_t need_gpu_point = 0;
+      uint64_t need_empty_point = 0;
+      mtx_lock(&w->lock);
+      for (;;) {
+         target_point = 0;
+         need_gpu_point = 0;
+         need_empty_point = 0;
+         bool wait_unarmed = false;
+         uint64_t max_gpu_so_far = 0;
+         uint64_t max_empty_so_far = 0;
+         list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+            if (job->armed) {
+               max_gpu_so_far = MAX2(max_gpu_so_far, job->wait_point);
+               max_empty_so_far = MAX2(max_empty_so_far, job->empty_wait_point);
+            }
+            if (!hk_host_ts_alias_ops_overlap_dst_span(
+                   job->ts_aliases, job->ts_alias_count, pool_handle, start_B,
+                   end_B))
+               continue;
+            if (!job->armed) {
+               wait_unarmed = true;
+               break;
+            }
+            target_point = MAX2(target_point, job->host_point);
+            need_gpu_point = MAX2(need_gpu_point, max_gpu_so_far);
+            need_empty_point = MAX2(need_empty_point, max_empty_so_far);
+         }
+         if (!wait_unarmed)
+            break;
+         cnd_wait(&w->done_cond, &w->lock);
+      }
+      mtx_unlock(&w->lock);
+
+      if (!target_point)
+         continue;
+
+      bool gpu_ready = true;
+      if (need_gpu_point > p_atomic_read_u64(&q->drm.signalled_value)) {
+         uint64_t done = 0;
+         if (!q->drm.syncobj ||
+             drmSyncobjQuery(dev->dev.fd, &q->drm.syncobj, &done, 1) != 0) {
+            gpu_ready = false;
+         } else {
+            hk_queue_note_signalled(q, done);
+            gpu_ready = done >= need_gpu_point;
+         }
+      }
+      if (gpu_ready && need_empty_point > 0) {
+         uint64_t done = 0;
+         if (!q->drm.empty_wait_syncobj ||
+             drmSyncobjQuery(dev->dev.fd, &q->drm.empty_wait_syncobj, &done,
+                             1) != 0 ||
+             done < need_empty_point) {
+            gpu_ready = false;
+         }
+      }
+      if (gpu_ready)
+         hk_host_qcopy_worker_wait_point(dev, q, target_point);
+   }
+}
+
 void
 hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                  const struct agx_bo *bo)
@@ -4492,7 +4583,7 @@ hk_host_qcopy_wait_pending_inputs(struct hk_device *dev,
                                   const struct vk_queue_submit *submit)
 {
    if (!dev || !dev->host_qcopy_enabled || !submit || !submit->wait_count ||
-       likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+       likely(p_atomic_read(&dev->host_qcopy_signal_inflight) == 0))
       return VK_SUCCESS;
 
    uint32_t handles_stack[16];
@@ -4551,7 +4642,7 @@ hk_host_qcopy_wait_pending_inputs(struct hk_device *dev,
                result = VK_ERROR_DEVICE_LOST;
                break;
             }
-            if (p_atomic_read(&dev->host_qcopy_inflight) == 0)
+            if (p_atomic_read(&dev->host_qcopy_signal_inflight) == 0)
                break;
             continue;
          }
@@ -4750,6 +4841,10 @@ hk_host_qcopy_enqueue_unarmed(struct hk_device *dev, struct hk_queue *queue,
    list_addtail(&job->link, &w->jobs);
    p_atomic_inc(&w->inflight);
    p_atomic_inc(&dev->host_qcopy_inflight);
+   if (job->op_count > 0 || job->signal_count > 0)
+      p_atomic_inc(&w->signal_barrier_inflight);
+   if (job->signal_count > 0)
+      p_atomic_inc(&dev->host_qcopy_signal_inflight);
    mtx_unlock(&w->lock);
 }
 
@@ -4822,6 +4917,8 @@ hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
                              struct hk_host_qcopy_job *job)
 {
    struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   const bool has_signal_barrier = job->op_count > 0 || job->signal_count > 0;
+   const bool has_deferred_signals = job->signal_count > 0;
    mtx_lock(&w->lock);
    assert(!job->armed);
    list_del(&job->link);
@@ -4830,6 +4927,10 @@ hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
    hk_host_qcopy_job_destroy_unref(dev, job);
 
    mtx_lock(&w->lock);
+   if (has_signal_barrier)
+      p_atomic_dec(&w->signal_barrier_inflight);
+   if (has_deferred_signals)
+      p_atomic_dec(&dev->host_qcopy_signal_inflight);
    p_atomic_dec(&w->inflight);
    p_atomic_dec(&dev->host_qcopy_inflight);
    cnd_broadcast(&w->done_cond);
@@ -4872,6 +4973,53 @@ hk_host_qcopy_enqueue_direct(struct hk_device *dev, struct hk_queue *queue,
       job->stripped_cs = 1;
    }
    job->alias_gen = alias_gen;
+
+   if (!hk_host_qcopy_job_set_signals(dev, job, signal_count, signals)) {
+      hk_host_qcopy_job_destroy_unref(dev, job);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   hk_host_qcopy_enqueue_unarmed(dev, queue, job);
+   hk_host_qcopy_reset_binary_signals(dev, job);
+   hk_host_qcopy_arm(dev, queue, job, wait_point, empty_wait_point);
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
+                                      struct hk_queue *queue,
+                                      uint64_t wait_point,
+                                      uint64_t empty_wait_point,
+                                      const struct hk_host_ts_alias_op *ops,
+                                      unsigned op_count, uint32_t signal_count,
+                                      const struct vk_sync_signal *signals)
+{
+   if (!dev || !queue || !hk_host_qcopy_worker_ensure(dev, queue))
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct hk_host_qcopy_job *job = calloc(1, sizeof(*job));
+   if (!job)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   if (op_count > 0) {
+      if (op_count <= HK_HOST_TS_ALIAS_INLINE_OPS) {
+         job->ts_aliases = job->inline_ts_aliases;
+      } else {
+         job->ts_aliases = malloc((size_t)op_count * sizeof(*job->ts_aliases));
+         if (!job->ts_aliases) {
+            free(job);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      }
+      for (unsigned i = 0; i < op_count; ++i) {
+         job->ts_aliases[i] = ops[i];
+         if (ops[i].src_bo)
+            agx_bo_reference(ops[i].src_bo);
+         if (ops[i].dst_bo)
+            agx_bo_reference(ops[i].dst_bo);
+      }
+      job->ts_alias_count = op_count;
+   }
 
    if (!hk_host_qcopy_job_set_signals(dev, job, signal_count, signals)) {
       hk_host_qcopy_job_destroy_unref(dev, job);
@@ -6072,7 +6220,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (dev->host_qcopy_enabled && submit->wait_count > 0 &&
-       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+       unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
       VkResult wait_res = hk_host_qcopy_wait_pending_inputs(dev, submit);
       if (wait_res != VK_SUCCESS) {
          *untouched = !bound;
@@ -6914,8 +7062,17 @@ check_ts_aliases:
          }
       }
    } else if (host_ts_alias_count > 0) {
-      host_job = hk_host_qcopy_job_alloc_empty(dev, submit->signal_count,
-                                               submit->signals);
+      /* Pure ts_alias jobs only write VkQueryPool BOs (never application
+       * VkBuffers), and all query readers/resetters/conflicts synchronize on
+       * host_qcopy_inflight. Keep submit->signals on the kernel submit unless
+       * an earlier job on this queue requires FIFO signal deferral. */
+      const bool take_signals =
+         submit->signal_count > 0 &&
+         unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) >
+                  0);
+      host_job = hk_host_qcopy_job_alloc_empty(
+         dev, take_signals ? submit->signal_count : 0,
+         take_signals ? submit->signals : NULL);
       if (!host_job ||
           !hk_host_qcopy_job_set_ts_aliases(
              host_job, (struct hk_cmd_buffer *const *)submit->command_buffers,
@@ -6930,7 +7087,8 @@ check_ts_aliases:
    }
 
    if (!host_job && dev->host_qcopy_enabled && submit->signal_count > 0 &&
-       unlikely(p_atomic_read(&queue->host_qcopy.inflight) > 0)) {
+       unlikely(p_atomic_read(&queue->host_qcopy.signal_barrier_inflight) >
+                0)) {
       if (!hk_host_qcopy_worker_ensure(dev, queue)) {
          free(strip_mask_heap);
          *untouched = !bound;
@@ -6946,7 +7104,7 @@ check_ts_aliases:
       hk_host_qcopy_enqueue_unarmed(dev, queue, host_job);
    }
 
-   const bool host_owns_signals = host_job != NULL && submit->signal_count > 0;
+   const bool host_owns_signals = host_job != NULL && host_job->signal_count > 0;
    const unsigned post_strip_command_count = command_count - stripped_total;
 
    /* Resolved sync fields, one entry per stream occurrence: a
