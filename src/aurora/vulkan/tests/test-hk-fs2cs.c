@@ -420,6 +420,44 @@ check_fs_eligibility(void)
       CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
       ralloc_free(b.shader);
    }
+
+   /* PerVertexKHR explicit vertex input (load_input_vertex) rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "per_vertex_fs");
+      nir_io_semantics in_sem = {
+         .location = VARYING_SLOT_VAR0,
+         .num_slots = 1,
+      };
+      nir_def *v = nir_load_input_vertex(&b, 4, 32, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0),
+                                         .io_semantics = in_sem);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, v, nir_imm_int(&b, 0),
+                       .io_semantics = out_sem, .write_mask = 0xf);
+      nir_shader_gather_info(b.shader, b.impl);
+      CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
+      ralloc_free(b.shader);
+   }
+
+   /* Fragment-only fully_covered / view_index / pixel_coord rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fully_covered_fs");
+      nir_def *fc = nir_b2f32(&b, nir_load_fully_covered(&b));
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, nir_vec4(&b, fc, fc, fc, fc), nir_imm_int(&b, 0),
+                       .io_semantics = out_sem, .write_mask = 0xf);
+      nir_shader_gather_info(b.shader, b.impl);
+      CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
+      ralloc_free(b.shader);
+   }
 }
 
 static void

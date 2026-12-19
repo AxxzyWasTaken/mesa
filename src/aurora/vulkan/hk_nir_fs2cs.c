@@ -243,6 +243,16 @@ fs_intrinsic_allowed(const nir_intrinsic_instr *intr)
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_store_local_pixel_agx:
    case nir_intrinsic_load_per_primitive_input:
+   case nir_intrinsic_load_input_vertex:
+   case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_fully_covered:
+   case nir_intrinsic_load_frag_coord_z:
+   case nir_intrinsic_load_frag_coord_w:
+   case nir_intrinsic_load_pixel_coord:
+   case nir_intrinsic_load_view_index:
+   case nir_intrinsic_load_frag_size:
+   case nir_intrinsic_load_frag_invocation_count:
+   case nir_intrinsic_load_frag_shading_rate:
    case nir_intrinsic_load_is_first_fan_agx:
       return false;
 
