@@ -27068,6 +27068,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       key->dev.emit_agx3d && !impl->function->is_preamble && !key->is_helper;
    const bool agx3b_main = key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       !impl->function->is_preamble && !key->is_helper;
+   const bool agx3_main = agx3b_main || m5_main || g18g_main;
    const bool m5_compute =
       (m5_main || g18g_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_COMPUTE;
@@ -27457,29 +27458,27 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          }
       }
    }
-   /* On spilling AGX3C (M5) fragment shaders and spilling AGX3B
-    * fragment/compute shaders (bounded by AGX_MAX_TRIAL_INSTRS) with active
-    * load hoisting, try per-block RA-demand-capped load hoisting so non-peak
-    * blocks keep full 64-instruction hoisting while spilling peak blocks stop
-    * raising pressure. Keep strictly when spill operations drop without losing
-    * hoisting or regressing occupancy, scratch, memory loads, or scoreboard
-    * costs. */
+   /* On spilling AGX3 fragment and compute shaders (bounded by
+    * AGX_MAX_TRIAL_INSTRS via can_retry) with active load hoisting, try
+    * per-block RA-demand-capped load hoisting so non-peak blocks keep full
+    * 64-instruction hoisting while spilling peak blocks stop raising pressure.
+    * Keep strictly when spill operations drop without losing hoisting or
+    * regressing occupancy, scratch, memory loads, or scoreboard costs. */
    bool fs_spill_ra_hoist_rescued = false;
-   const bool try_m5_spill_ra_hoist =
-      m5_main && nir->info.stage == MESA_SHADER_FRAGMENT;
-   const bool try_agx3b_spill_ra_hoist =
-      agx3b_main && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
-      (nir->info.stage == MESA_SHADER_COMPUTE ||
-       nir->info.stage == MESA_SHADER_FRAGMENT);
-   if (hoist_window == AGX_HOIST_WINDOW && can_retry &&
-       (try_m5_spill_ra_hoist || try_agx3b_spill_ra_hoist) &&
-       hoist_max_dist > 0 && agx_spill_ops(&out->stats) > 0) {
+   if (hoist_window == AGX_HOIST_WINDOW && can_retry && agx3_main &&
+       hoist_max_dist > 0 &&
+       (nir->info.stage == MESA_SHADER_FRAGMENT ||
+        nir->info.stage == MESA_SHADER_COMPUTE) &&
+       agx_spill_ops(&out->stats) > 0) {
       static const unsigned spill_ra_caps[] = {
          AGX_HOIST_RA_CAP_TIER,
          AGX_HOIST_RA_CAP_TIER_SAFE,
       };
       const unsigned start_ri =
-         (try_agx3b_spill_ra_hoist && out->stats.instrs > 8192u) ? 1u : 0u;
+         ((agx3b_main || nir->info.stage == MESA_SHADER_COMPUTE) &&
+          out->stats.instrs > 8192u)
+            ? 1u
+            : 0u;
       for (unsigned ri = start_ri; ri < ARRAY_SIZE(spill_ra_caps); ++ri) {
          if (agx_spill_ops(&out->stats) == 0)
             break;
@@ -27840,7 +27839,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
-   if (agx3b_main && impl->function->is_entrypoint) {
+   if (agx3_main && impl->function->is_entrypoint) {
       nir_shader **owned[3] = {&lca_nir, &hoist_nir, &sink_loop_nir};
 
       for (unsigned pi = 0; pi < 3; ++pi) {
@@ -27851,18 +27850,27 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
                : max_threads;
          const bool high_gpr_occ =
-            !is_spilling && out->nr_gprs > 104 && cur_threads < max_threads;
+            !is_spilling && cur_threads < max_threads &&
+            (agx3b_main
+                ? out->nr_gprs > 104
+                : (nir->info.stage == MESA_SHADER_COMPUTE &&
+                   out->nr_gprs > 144));
          if (!is_spilling && !high_gpr_occ)
             continue;
 
          if (pi == 0) {
-            if (impl->num_blocks < 3)
+            if (impl->num_blocks < 3 ||
+                (is_spilling && m5_fragment && !agx3b_main &&
+                 agx_nir_has_loop(nir)))
                continue;
          } else if (pi == 1) {
             if (!is_spilling && out->nr_gprs < 152)
                continue;
          } else {
-            if (!(m5_compute || m5_fragment) || !agx_nir_has_loop(nir))
+            /* Spilling AGX3C fragments with loops already have the outer
+             * in-place aggressive_frag_sink retry in agx_compile_shader_nir(). */
+            if (!(m5_compute || m5_fragment) || !agx_nir_has_loop(nir) ||
+                (is_spilling && m5_fragment && !agx3b_main))
                continue;
          }
 
@@ -27873,7 +27881,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
          bool changed = false;
          if (pi == 0) {
-            changed = agx_nir_opt_sink_to_lca(cand_nir);
+            changed =
+               agx_nir_opt_sink_to_lca_for_encoding(cand_nir, key->dev.encoding);
          } else if (pi == 1) {
             changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
          } else {
@@ -27904,7 +27913,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool shifted = false;
          ok = ok && agx_compile_function_nir(
             cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
-            AGX_SAMPLED_CAP_TIGHT, selected_budget, opt_select_shifted_half,
+            selected_sampled_cap, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, selected_sched_mode, hoist_window,
             selected_hoist_ra_cap, 0, 0, 0, NULL, NULL);
 
@@ -27930,7 +27939,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             bool cut_shifted = false;
             cut_ok = cut_ok && agx_compile_function_nir(
                cand_nir, cand_impl, &cut_key, &cut_trial, &cut_info,
-               &cut_offset, 8, AGX_SAMPLED_CAP_TIGHT, selected_budget,
+               &cut_offset, 8, selected_sampled_cap, selected_budget,
                opt_select_shifted_half, &cut_shifted, 0, false,
                selected_sched_mode, hoist_window, selected_hoist_ra_cap, 0, 0, 0,
                NULL, NULL);
@@ -27951,9 +27960,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              (!m5_fragment ||
               info.stats.texture_operations == out->stats.texture_operations) &&
              info.stats.texture_operations <= out->stats.texture_operations) {
+            const unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
                take = agx_m5_sampled_sched_better(out, &info) &&
-                      info.stats.carriers <= out->stats.carriers + 2u;
+                      info.stats.carriers <= out->stats.carriers + carrier_slack;
             } else {
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
@@ -27961,20 +27971,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   info.nr_gprs
                      ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
                      : 0;
-               const bool ssbo_ok =
-                  !(m5_compute && !out->uses_ray_traversal &&
-                    out->stats.texture_operations == 0) ||
+               const bool loads_ok =
+                  (agx3b_main &&
+                   !(m5_compute && !out->uses_ray_traversal &&
+                     out->stats.texture_operations == 0)) ||
                   (info.device_loads <= out->device_loads &&
                    info.shared_loads <= out->shared_loads);
                const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
                const unsigned native_slack = MAX2(8u, out->stats.native / 32);
-               if (cand_clean && ssbo_ok &&
+               if (cand_clean && loads_ok &&
                    info.stats.cf_drains <= out->stats.cf_drains &&
                    info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
                   if (cand_threads > cur_threads &&
                       info.stats.instrs <= out->stats.instrs + air_slack &&
                       info.stats.native <= out->stats.native + native_slack &&
-                      info.stats.carriers <= out->stats.carriers + 2u) {
+                      info.stats.carriers <= out->stats.carriers + carrier_slack) {
                      take = true;
                   } else if (pi != 1 && info.nr_gprs < out->nr_gprs &&
                              info.stats.instrs <= out->stats.instrs &&

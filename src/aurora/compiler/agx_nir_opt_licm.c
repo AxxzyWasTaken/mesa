@@ -4453,8 +4453,139 @@ collect_lca_cone_src(nir_src *src, void *data)
  * a sibling or deeper loop) and at least one intervening block has high
  * register pressure (>= 96 halves).
  */
+static bool
+sink_conv_if_const_loads(nir_shader *shader, nir_block *blk,
+                         const struct licm_estimate *est,
+                         const unsigned *block_peaks,
+                         const BITSET_WORD *blk_live_out, void *mem_ctx)
+{
+   if (block_peaks[blk->index] < 128)
+      return false;
+
+   nir_cf_node *next = nir_cf_node_next(&blk->cf_node);
+   if (!next || next->type != nir_cf_node_if)
+      return false;
+
+   nir_if *nif = nir_cf_node_as_if(next);
+   if (nif->condition.ssa->divergent)
+      return false;
+
+   nir_block *then_first = nir_if_first_then_block(nif);
+   nir_block *else_first = nir_if_first_else_block(nif);
+   if (!then_first || !else_first ||
+       nir_block_is_unreachable(then_first) ||
+       nir_block_is_unreachable(else_first))
+      return false;
+
+   struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+   unsigned cand_halves = 0;
+
+   nir_foreach_instr(instr, blk) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+          !sink_lca_eligible(instr))
+         continue;
+
+      nir_def *def = &intr->def;
+      if (def->index >= est->ssa_alloc || est->halves[def->index] < 4 ||
+          !BITSET_TEST(blk_live_out, def->index))
+         continue;
+
+      bool has_then = false, has_else = false, ok = true;
+      nir_foreach_use_including_if(use, def) {
+         if (nir_src_is_if(use) && nir_src_use_if(use) == nif) {
+            ok = false;
+            break;
+         }
+         nir_block *ub = src_use_block_for_dom(use);
+         if (nir_block_is_unreachable(ub)) {
+            ok = false;
+            break;
+         }
+         if (nir_block_dominates(then_first, ub)) {
+            has_then = true;
+         } else if (nir_block_dominates(else_first, ub)) {
+            has_else = true;
+         } else {
+            ok = false;
+            break;
+         }
+      }
+      if (!ok || !has_then || !has_else)
+         continue;
+
+      util_dynarray_append(&cands, instr);
+      cand_halves += est->halves[def->index];
+   }
+
+   if (util_dynarray_num_elements(&cands, nir_instr *) < 4 ||
+       cand_halves < 24) {
+      util_dynarray_fini(&cands);
+      return false;
+   }
+
+   /* Count extra halves kept live across the branch for load operands not
+    * already live-out of `blk`. */
+   BITSET_WORD *added_srcs = BITSET_RZALLOC(mem_ctx, est->ssa_alloc);
+   unsigned added_halves = 0;
+   util_dynarray_foreach(&cands, nir_instr *, ip) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(*ip);
+      for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs;
+           ++s) {
+         nir_def *sd = intr->src[s].ssa;
+         nir_instr *prod = nir_def_instr(sd);
+         if (prod->type == nir_instr_type_load_const ||
+             prod->type == nir_instr_type_undef ||
+             is_zero_reg_remat_leaf(prod, false))
+            continue;
+         if (sd->index < est->ssa_alloc &&
+             !BITSET_TEST(blk_live_out, sd->index) &&
+             !BITSET_TEST(added_srcs, sd->index)) {
+            BITSET_SET(added_srcs, sd->index);
+            added_halves += est->halves[sd->index];
+         }
+      }
+   }
+
+   if (added_halves + 12 > cand_halves) {
+      util_dynarray_fini(&cands);
+      return false;
+   }
+
+   nir_cursor then_cur = nir_after_phis(then_first);
+   nir_cursor else_cur = nir_after_phis(else_first);
+
+   util_dynarray_foreach(&cands, nir_instr *, ip) {
+      nir_instr *orig = *ip;
+      nir_def *def = nir_instr_def(orig);
+      nir_instr *tclone = nir_instr_clone(shader, orig);
+      nir_instr *eclone = nir_instr_clone(shader, orig);
+      nir_instr_insert(then_cur, tclone);
+      nir_instr_insert(else_cur, eclone);
+      then_cur = nir_after_instr(tclone);
+      else_cur = nir_after_instr(eclone);
+
+      nir_def *tdef = nir_instr_def(tclone);
+      nir_def *edef = nir_instr_def(eclone);
+      nir_foreach_use_including_if_safe(use, def) {
+         nir_block *ub = src_use_block_for_dom(use);
+         if (nir_block_dominates(then_first, ub))
+            nir_src_rewrite(use, tdef);
+         else
+            nir_src_rewrite(use, edef);
+      }
+      nir_instr_remove(orig);
+   }
+
+   util_dynarray_fini(&cands);
+   return true;
+}
+
 bool
-agx_nir_opt_sink_to_lca(nir_shader *shader)
+agx_nir_opt_sink_to_lca_for_encoding(nir_shader *shader,
+                                     enum agx_isa_encoding encoding)
 {
    bool progress = false;
 
@@ -4482,13 +4613,14 @@ agx_nir_opt_sink_to_lca(nir_shader *shader)
          impl->ssa_alloc <= 4096 ? stack_live
                                  : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
       struct licm_estimate est = {
-         .encoding = AGX_ISA_ENCODING_AGX3B,
+         .encoding = encoding,
          .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
          .mem_ctx = mem_ctx,
          .live = est_live,
          .ssa_alloc = impl->ssa_alloc,
       };
-      unsigned file_limit = AGX3B_NUM_REGS;
+      unsigned file_limit =
+         encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
       scan_shader_ra_props(&est, impl, &file_limit);
 
       nir_loop **block_loop =
@@ -4596,9 +4728,12 @@ agx_nir_opt_sink_to_lca(nir_shader *shader)
                                       block_last_se, side_effect_prefix))
                   continue;
 
-               /* Only sink across a region that has a high-pressure block. */
-               bool spans_hot = false;
-               for (unsigned k = blk->index + 1; k < lca->index; ++k) {
+               /* Only sink across a region that has a high-pressure block
+                * (including the defining block itself when early defs can sink
+                * out of a >= 96-half peak block to a dominated LCA). */
+               bool spans_hot = block_peaks[blk->index] >= 96;
+               for (unsigned k = blk->index + 1; !spans_hot && k < lca->index;
+                    ++k) {
                   if (block_peaks[k] >= 96) {
                      spans_hot = true;
                      break;
@@ -4683,6 +4818,10 @@ agx_nir_opt_sink_to_lca(nir_shader *shader)
                break;
             }
          } while (blk_changed);
+
+         if (sink_conv_if_const_loads(shader, blk, &est, block_peaks,
+                                      blk_live_out, mem_ctx))
+            impl_progress = true;
       }
 
       ralloc_free(mem_ctx);
@@ -4696,6 +4835,12 @@ agx_nir_opt_sink_to_lca(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_sink_to_lca(nir_shader *shader)
+{
+   return agx_nir_opt_sink_to_lca_for_encoding(shader, AGX_ISA_ENCODING_AGX3B);
 }
 
 /* A loop with several samples of the same texture can still have its

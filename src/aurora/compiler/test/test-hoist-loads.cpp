@@ -2803,6 +2803,49 @@ TEST_F(HoistLoads, Agx3BPerBlockRaCapPreservesNonPeakHoistingAboveCap)
    agx_validate(cb->shader, "agx3b uncapped hoist control");
 }
 
+TEST_F(HoistLoads, Agx3HoistLoadsRespectsOccupancyRematCap)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip =
+         enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P : AGX_CHIP_G17S;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->m5_hoist_ra_cap = 0;
+      b->shader->occupancy_remat_cap = 6;
+
+      agx_block *blk = agx_start_block(b->shader);
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index x4 = agx_mov_imm(b, 32, 5);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index s3 = agx_fadd(b, s2, x4);
+      agx_index v0 = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s3);
+      agx_unit_test(b, v0);
+
+      agx_hoist_loads(b->shader);
+      unsigned pos = ~0u, idx = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            pos = idx;
+         idx++;
+      }
+      /* Cap of 6 halves stops hoisting before x0..x4 peak (10 halves), so load
+       * must not hoist all the way to pos 0 as uncapped hoisting would. */
+      EXPECT_GT(pos, 0u);
+      agx_validate(b->shader, "agx3 occupancy_remat_cap hoist cap");
+   }
+}
+
 TEST_F(HoistLoads, Agx3BFsSpillRaHoistBetterGate)
 {
    /* Verify agx3c_fs_spill_ra_hoist_better() accepts strict spill reductions
