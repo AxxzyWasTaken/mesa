@@ -381,13 +381,15 @@ format_channel_mask(enum pipe_format fmt)
 bool
 hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
                               VkImageUsageFlags image_usage,
+                              bool att_feedback_loop,
                               VkImageAspectFlags feedback_loops)
 {
    if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
       return false;
    if (layout == VK_IMAGE_LAYOUT_GENERAL &&
        (feedback_loops & VK_IMAGE_ASPECT_COLOR_BIT) &&
-       (image_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+       (att_feedback_loop ||
+        (image_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)))
       return false;
    return true;
 }
@@ -589,6 +591,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
           att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
           !hk_fs2cs_attachment_layout_ok(att->layout,
                                          att->iview->vk.image->usage,
+                                         att->feedback_loop,
                                          dyn->feedback_loops) ||
           (att->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
            att->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
