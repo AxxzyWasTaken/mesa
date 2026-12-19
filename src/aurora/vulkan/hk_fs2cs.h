@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "agx_linker.h"
+#include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
@@ -42,21 +43,28 @@ enum hk_fs2cs_topology {
    HK_FS2CS_TOPO_TRI_FAN = 2,
 };
 
+#define HK_FS2CS_MAX_RTS 4
+
 enum hk_fs2cs_rt_base_type {
    HK_FS2CS_RT_FLOAT = 0,
    HK_FS2CS_RT_UINT = 1,
    HK_FS2CS_RT_SINT = 2,
 };
 
+enum hk_fs2cs_rt_clamp {
+   HK_FS2CS_CLAMP_NONE = 0,
+   HK_FS2CS_CLAMP_UNORM = 1,
+   HK_FS2CS_CLAMP_SNORM = 2,
+};
+
 enum hk_fs2cs_param_flags {
-   HK_FS2CS_FLAG_LOAD_CLEAR = BITFIELD_BIT(0),
-   HK_FS2CS_FLAG_CULL_FRONT = BITFIELD_BIT(1),
-   HK_FS2CS_FLAG_CULL_BACK = BITFIELD_BIT(2),
-   HK_FS2CS_FLAG_FRONT_CCW = BITFIELD_BIT(3),
-   HK_FS2CS_FLAG_DEPTH_CLAMP = BITFIELD_BIT(4),
-   HK_FS2CS_FLAG_Z_NEG1_TO_1 = BITFIELD_BIT(5),
-   HK_FS2CS_FLAG_PROVOKING_LAST = BITFIELD_BIT(6),
-   HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE = BITFIELD_BIT(7),
+   HK_FS2CS_FLAG_CULL_FRONT = BITFIELD_BIT(0),
+   HK_FS2CS_FLAG_CULL_BACK = BITFIELD_BIT(1),
+   HK_FS2CS_FLAG_FRONT_CCW = BITFIELD_BIT(2),
+   HK_FS2CS_FLAG_DEPTH_CLAMP = BITFIELD_BIT(3),
+   HK_FS2CS_FLAG_Z_NEG1_TO_1 = BITFIELD_BIT(4),
+   HK_FS2CS_FLAG_PROVOKING_LAST = BITFIELD_BIT(5),
+   HK_FS2CS_FLAG_DEPTH_CLIP_DISABLE = BITFIELD_BIT(6),
 };
 
 /* Per-dispatch uniform parameter block passed via root.draw.geometry_params. */
@@ -67,20 +75,40 @@ struct hk_fs2cs_params {
    float vp_min_x, vp_max_x;
    float vp_min_y, vp_max_y;
 
-   int32_t origin_x, origin_y, disp_x1, disp_y1;
+   int32_t origin_x, origin_y;
+   int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    int32_t ra_x0, ra_y0, ra_x1, ra_y1;
    int32_t sc_x0, sc_y0, sc_x1, sc_y1;
 
-   uint32_t clear_color[4];
+   uint32_t clear_color[HK_FS2CS_MAX_RTS][4];
+   float blend_constants[4];
 
    uint32_t first_vertex;
    int32_t vertex_offset;
    uint32_t first_instance;
    uint32_t flags;
+   uint32_t load_clear_mask;
+   uint32_t _pad_p;
 
    uint64_t index_buffer_addr;
    uint32_t index_buffer_range_B;
    uint32_t index_size_B;
+};
+
+struct hk_fs2cs_rt_key {
+   uint8_t base_type : 2;    /* enum hk_fs2cs_rt_base_type */
+   uint8_t clamp_mode : 2;   /* enum hk_fs2cs_rt_clamp */
+   uint8_t write_mask : 4;   /* 4-bit mask (0xf when all format channels written) */
+   uint8_t fs_loc : 2;       /* mapped FS output location (0..HK_FS2CS_MAX_RTS-1) */
+   uint8_t blend_enable : 1;
+   uint8_t _pad0 : 5;
+   uint8_t color_op : 4;     /* VkBlendOp (0..4) */
+   uint8_t alpha_op : 4;     /* VkBlendOp (0..4) */
+   uint8_t _pad1;
+   uint8_t src_color;        /* VkBlendFactor (0..14) */
+   uint8_t dst_color;        /* VkBlendFactor (0..14) */
+   uint8_t src_alpha;        /* VkBlendFactor (0..14) */
+   uint8_t dst_alpha;        /* VkBlendFactor (0..14) */
 };
 
 /* Compile-time cache key for a fused VS+FS->CS compute kernel. */
@@ -92,10 +120,12 @@ struct hk_fs2cs_key {
    uint8_t num_verts;       /* 3, 4, or 6 */
    uint8_t topology;        /* enum hk_fs2cs_topology */
    uint8_t indexed;         /* 0 or 1 */
-   uint8_t rt_base_type;    /* enum hk_fs2cs_rt_base_type */
+   uint8_t rt_count;        /* 1..HK_FS2CS_MAX_RTS */
+   uint8_t needs_dst_read;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
    uint8_t dynamic_strides; /* 0 or 1 */
-   uint8_t pbe_set;         /* descriptor set slot carrying the RT PBE */
-   uint8_t _pad[2];
+   uint8_t pbe_set;         /* descriptor set slot carrying RT PBEs (+ texs) */
+   uint8_t _pad;
+   struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
 enum hk_fs2cs_refusal {
@@ -167,10 +197,42 @@ nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
                                struct agx_robustness vbo_rs,
                                bool *out_uses_txd);
 
-/* PBE descriptor packing for an arbitrary single-sample 2D color attachment. */
+/* Descriptor table uploaded into root.sets[key.pbe_set].
+ *
+ * Hardware PBE stores read raw 32-byte descriptors at pbe[rt] (offset rt * 32).
+ * On M5, agx_nir_lower_g17g_indexed_reads() rewrites bindless_image_load(off)
+ * to load a 32-bit dev->sampled_images heap index from
+ * set + off + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET (+64 B) and requires 8-byte
+ * alignment on off. Placing each RT's heap index at tex_heap[rt].index
+ * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned). */
+struct hk_fs2cs_desc_table {
+   struct hk_native_pbe_descriptor pbe[HK_FS2CS_MAX_RTS];
+   struct {
+      uint32_t index;
+      uint32_t _pad;
+   } tex_heap[HK_FS2CS_MAX_RTS];
+};
+
+#define HK_FS2CS_TEX_DESC_OFF(rt)                                              \
+   ((uint32_t)(offsetof(struct hk_fs2cs_desc_table, tex_heap) +                \
+               (rt) * sizeof(((struct hk_fs2cs_desc_table *)0)->tex_heap[0]) - \
+               AGX_G17P_STORAGE_HEAP_INDEX_OFFSET))
+
+/* PBE and texture descriptor packing / heap lookup for single-sample 2D RTs. */
 bool hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
                                   const struct hk_image_view *view,
                                   struct hk_native_pbe_descriptor *out);
+bool hk_image_view_pack_fs2cs_tex(struct hk_device *dev,
+                                  const struct hk_image_view *view,
+                                  struct hk_native_texture_descriptor *out);
+bool hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
+                                            struct hk_image_view *view,
+                                            uint32_t *index_out);
+
+/* Normalize clear color channels absent from `fmt` to match texture fetch
+ * swizzles (0 for missing RGB, 1.0f / 1u for missing alpha). */
+void hk_fs2cs_normalize_clear_color(enum pipe_format fmt, const uint32_t in[4],
+                                    uint32_t out[4]);
 
 /* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
@@ -193,7 +255,7 @@ bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           struct hk_shader *s,
                           const struct hk_root_descriptor_table *root_copy,
                           uint64_t root_gpu, uint32_t tiles_x,
-                          uint32_t tiles_y);
+                          uint32_t tiles_y, uint32_t wg_sz);
 
 /* Implemented in hk_shader.c: compile fused CS NIR into an hk_shader. */
 struct hk_shader *hk_fs2cs_compile_shader(struct hk_device *dev,

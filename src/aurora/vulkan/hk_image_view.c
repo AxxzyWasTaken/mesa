@@ -374,10 +374,18 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       vk_swizzle_to_pipe(view->vk.swizzle.b),
       vk_swizzle_to_pipe(view->vk.swizzle.a),
    };
+   if (usage == HK_DESC_USAGE_FS2CS) {
+      view_swizzle[0] = PIPE_SWIZZLE_X;
+      view_swizzle[1] = PIPE_SWIZZLE_Y;
+      view_swizzle[2] = PIPE_SWIZZLE_Z;
+      view_swizzle[3] = PIPE_SWIZZLE_W;
+   }
 
    unsigned layers = view->vk.layer_count;
    const bool sliced = hk_storage_view_is_sliced(view, usage);
-   if (sliced) {
+   if (usage == HK_DESC_USAGE_FS2CS) {
+      layers = 1;
+   } else if (sliced) {
       layer = view->vk.storage.z_slice_offset;
       layers = view->vk.storage.z_slice_count;
    } else if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D) {
@@ -443,7 +451,9 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cfg.width = layout->width_px;
          cfg.height = layout->height_px;
          cfg.first_level = level;
-         cfg.last_level = level + view->vk.level_count - 1;
+         cfg.last_level = usage == HK_DESC_USAGE_FS2CS
+                             ? level
+                             : level + view->vk.level_count - 1;
       }
 
       if (packed_ycbcr)
@@ -514,7 +524,8 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
                                    (layer * layout->compression_layer_stride_B);
       }
 
-      if (layout->tiling == AIL_TILING_LINEAR &&
+      if (usage != HK_DESC_USAGE_FS2CS &&
+          layout->tiling == AIL_TILING_LINEAR &&
           (hk_image_view_type_is_array(view->vk.view_type) ||
            cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY)) {
 
@@ -1022,6 +1033,63 @@ hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
                    out, NULL, NULL, false);
 }
 
+bool
+hk_image_view_pack_fs2cs_tex(struct hk_device *dev,
+                             const struct hk_image_view *view,
+                             struct hk_native_texture_descriptor *out)
+{
+   if (!view || view->plane_count != 1 || view->vk.image->samples != 1 ||
+       view->vk.image->image_type != VK_IMAGE_TYPE_2D)
+      return false;
+
+   const struct hk_3d denom = view_denominator((struct hk_image_view *)view);
+   if (denom.x != 1 || denom.y != 1 || denom.z != 1)
+      return false;
+
+   enum pipe_format p_format = format_for_plane((struct hk_image_view *)view, 0);
+   if (p_format == PIPE_FORMAT_NONE ||
+       hk_padded_image_format(p_format) != p_format ||
+       hk_scaled_texture_format(p_format) != PIPE_FORMAT_NONE ||
+       !ail_is_valid_pixel_format(p_format))
+      return false;
+
+   return pack_texture(dev, (struct hk_image_view *)view, 0,
+                       HK_DESC_USAGE_FS2CS, out);
+}
+
+bool
+hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
+                                       struct hk_image_view *view,
+                                       uint32_t *index_out)
+{
+   if (!dev || !view || !index_out || !agx_chip_agx3_path(dev->dev.chip))
+      return false;
+
+   uint32_t idx = p_atomic_read(&view->fs2cs_tex_heap_index);
+   if (likely(idx != 0)) {
+      *index_out = idx;
+      return true;
+   }
+
+   struct hk_native_texture_descriptor tex;
+   if (!hk_image_view_pack_fs2cs_tex(dev, view, &tex))
+      return false;
+
+   if (hk_descriptor_table_add(dev, &dev->sampled_images, &tex, sizeof(tex),
+                               &idx) != VK_SUCCESS ||
+       idx == 0)
+      return false;
+
+   uint32_t prev = p_atomic_cmpxchg(&view->fs2cs_tex_heap_index, 0, idx);
+   if (unlikely(prev != 0)) {
+      hk_descriptor_table_remove(dev, &dev->sampled_images, idx);
+      idx = prev;
+   }
+
+   *index_out = idx;
+   return true;
+}
+
 /* Put a view texture in the device heap: at the captured index when the view
  * replays (VK_EXT_descriptor_buffer), else anywhere. *index is 0 on failure,
  * so the destroy path never frees an index the view does not own. */
@@ -1385,6 +1453,9 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
       return;
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
+      if (view->fs2cs_tex_heap_index)
+         hk_descriptor_table_remove(dev, &dev->sampled_images,
+                                    view->fs2cs_tex_heap_index);
       for (unsigned p = 0; p < view->plane_count; ++p) {
          if (view->planes[p].emrt_read_heap_index)
             hk_image_view_heap_remove(dev, view,

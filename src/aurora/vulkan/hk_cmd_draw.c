@@ -26123,10 +26123,14 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 
    if (unlikely(cmd->state.fs2cs.pending)) {
       hk_fs2cs_flush_pending_slow(cmd);
-   } else if (!HK_TEST_INDIRECTS &&
-              agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
-              hk_fs2cs_try_defer_draw(cmd, false, vertexCount, instanceCount,
-                                      firstVertex, 0, firstInstance)) {
+   } else if (unlikely(!HK_TEST_INDIRECTS &&
+                       instanceCount == 1 && vertexCount >= 3 &&
+                       vertexCount <= 6 && cmd->current_cs.gfx &&
+                       cmd->current_cs.gfx->stats.cmds == 0 &&
+                       agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+                       hk_fs2cs_try_defer_draw(cmd, false, vertexCount,
+                                               instanceCount, firstVertex, 0,
+                                               firstInstance))) {
       return;
    }
 
@@ -26230,11 +26234,15 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
 
    if (unlikely(cmd->state.fs2cs.pending)) {
       hk_fs2cs_flush_pending_slow(cmd);
-   } else if (!HK_TEST_INDIRECTS &&
-              agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
-              hk_fs2cs_try_defer_draw(cmd, true, indexCount, instanceCount,
-                                      firstIndex, vertexOffset,
-                                      firstInstance)) {
+   } else if (unlikely(!HK_TEST_INDIRECTS &&
+                       instanceCount == 1 && indexCount >= 3 &&
+                       indexCount <= 6 && cmd->current_cs.gfx &&
+                       cmd->current_cs.gfx->stats.cmds == 0 &&
+                       agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+                       hk_fs2cs_try_defer_draw(cmd, true, indexCount,
+                                               instanceCount, firstIndex,
+                                               vertexOffset,
+                                               firstInstance))) {
       return;
    }
 
