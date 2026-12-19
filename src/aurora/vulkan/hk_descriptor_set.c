@@ -131,25 +131,54 @@ hk_desc_publish_batch_finish(struct hk_desc_publish_batch *batch)
    }
 }
 
-/* Bump set's update_seq once its writes are cleaned and fenced, so a reader
- * that sees the new value finds the descriptors visible to the GPU. The batch
- * holds at most one set's span; another set's span stays batched. */
-static inline void
-hk_desc_publish_batch_bump(struct hk_desc_publish_batch *batch,
-                           struct hk_descriptor_set *set)
+#define HK_DESC_UPDATE_SEQ_BATCH_CAP 32
+
+/* Flush pending cache cleans, issue a single post-flush fence, and advance
+ * update_seq for every modified set. Keeping last_set separate avoids
+ * initializing or touching the stack array on single-set updates, avoids
+ * O(N^2) deduplication scans on multi-set updates, and keeps last_set and
+ * seq_count in registers across the write loop. */
+static ATTRIBUTE_NOINLINE void
+hk_desc_update_seq_flush_sets(struct hk_desc_publish_batch *batch,
+                              struct hk_descriptor_set **sets,
+                              uint32_t count,
+                              struct hk_descriptor_set *last_set)
 {
-   if (batch->set == set)
-      hk_desc_publish_batch_flush(batch);
-   if (batch->cleaned) {
-      util_post_flush_fence();
-      batch->cleaned = false;
-   }
-   p_atomic_inc(&set->update_seq);
+   hk_desc_publish_batch_finish(batch);
+   for (uint32_t i = 0; i < count; i++)
+      p_atomic_inc(&sets[i]->update_seq);
+   if (likely(last_set != NULL))
+      p_atomic_inc(&last_set->update_seq);
 }
 
-/* Coalesce CPU-cached writes within the same descriptor set when the next
- * write falls on the same or immediately adjacent 64-byte cache line
- * (ptr <= ALIGN_POT(batch_end, 64)), which cleans the exact union of cache
+static inline void
+hk_desc_update_seq_mark(struct hk_desc_publish_batch *batch,
+                        struct hk_descriptor_set **sets,
+                        uint32_t *seq_count,
+                        struct hk_descriptor_set **last_set,
+                        struct hk_descriptor_set *set)
+{
+   struct hk_descriptor_set *prev = *last_set;
+   if (likely(prev == set))
+      return;
+   if (likely(prev == NULL)) {
+      *last_set = set;
+      return;
+   }
+   if (unlikely(*seq_count == HK_DESC_UPDATE_SEQ_BATCH_CAP)) {
+      hk_desc_update_seq_flush_sets(batch, sets, *seq_count, prev);
+      *seq_count = 0;
+      *last_set = set;
+      return;
+   }
+   sets[(*seq_count)++] = prev;
+   *last_set = set;
+}
+
+/* Coalesce CPU-cached writes within the same descriptor set in either order
+ * when the next write falls on the same or immediately adjacent 64-byte cache
+ * line (symmetric: new_start <= ALIGN_POT(cur_end, 64) and
+ * cur_start <= ALIGN_POT(new_end, 64)), which cleans the exact union of cache
  * lines without redundant per-write flushes. Larger gaps flush the prior span
  * immediately to avoid cleaning untouched cache lines. */
 static inline void
@@ -165,13 +194,23 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
       batch->set = set;
       batch->start = ptr;
       batch->size = size;
-   } else if (batch->set == set &&
-              (uintptr_t)ptr >= (uintptr_t)batch->start &&
-              (uintptr_t)ptr <= ALIGN_POT((uintptr_t)(batch->start + batch->size), 64)) {
-      const uintptr_t new_end = (uintptr_t)ptr + size;
-      const uintptr_t cur_end = (uintptr_t)(batch->start + batch->size);
-      if (new_end > cur_end)
-         batch->size = new_end - (uintptr_t)batch->start;
+   } else if (batch->set == set) {
+      const uintptr_t cur_start = (uintptr_t)batch->start;
+      const uintptr_t cur_end = cur_start + batch->size;
+      const uintptr_t new_start = (uintptr_t)ptr;
+      const uintptr_t new_end = new_start + size;
+      if (new_start <= ALIGN_POT(cur_end, 64u) &&
+          cur_start <= ALIGN_POT(new_end, 64u)) {
+         const uintptr_t merged_start = MIN2(cur_start, new_start);
+         const uintptr_t merged_end = MAX2(cur_end, new_end);
+         batch->start = (uint8_t *)merged_start;
+         batch->size = merged_end - merged_start;
+         return;
+      }
+      util_flush_range_no_fence(batch->start, batch->size);
+      batch->cleaned = true;
+      batch->start = ptr;
+      batch->size = size;
    } else {
       util_flush_range_no_fence(batch->start, batch->size);
       batch->cleaned = true;
@@ -724,14 +763,10 @@ write_sampled_image_view_desc_general(
             if ((generation == 9 || layout->border_swizzle_from_image) &&
                 descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
                desc[plane].sw.border[0] = hk_border_swizzle_word(view);
-            const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
-            const enum pipe_format integer = hk_scaled_texture_format(logical);
-            if (generation == 9 && integer != PIPE_FORMAT_NONE)
-               desc[plane].sw.scaled_conversion =
-                  util_format_is_pure_sint(integer) ? 1 : 2;
+            if (generation == 9 && view->g17p_scaled_conversion)
+               desc[plane].sw.scaled_conversion = view->g17p_scaled_conversion;
             /* Pure tests, cheapest first: almost no format is USCALED. */
-            if (generation == 9 &&
-                hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE &&
+            if (generation == 9 && view->g17p_uscaled_normalized &&
                 view->planes[plane].filterable_valid &&
                 hk_scaled_view_filter(descriptor_type, binding_layout, elem,
                                       info) == VK_FILTER_LINEAR) {
@@ -739,7 +774,8 @@ write_sampled_image_view_desc_general(
                desc[plane].sw.sampled_heap_index =
                   view->planes[plane].filterable_heap_index;
                const struct util_format_description *fmt =
-                  util_format_description(logical);
+                  util_format_description(
+                     hk_format_to_pipe_format(view->vk.format));
                const VkComponentSwizzle sw[4] = {
                   view->vk.swizzle.r, view->vk.swizzle.g,
                   view->vk.swizzle.b, view->vk.swizzle.a};
@@ -1695,14 +1731,14 @@ write_inline_uniform_data(struct hk_descriptor_set *set,
 
 static ATTRIBUTE_NOINLINE void
 hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
-                        const VkCopyDescriptorSet *pDescriptorCopies)
+                        const VkCopyDescriptorSet *pDescriptorCopies,
+                        struct hk_desc_publish_batch *batch,
+                        struct hk_descriptor_set **sets,
+                        uint32_t *seq_count,
+                        struct hk_descriptor_set **last_set)
 {
    if (descriptorCopyCount == 0 || !pDescriptorCopies)
       return;
-
-   struct hk_desc_publish_batch batch = {0};
-
-   struct hk_descriptor_set *last_dst = NULL;
    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
       const VkCopyDescriptorSet *copy = &pDescriptorCopies[i];
       VK_FROM_HANDLE(hk_descriptor_set, src, copy->srcSet);
@@ -1741,7 +1777,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                memcpy(dst_map, src_map, sizeof(struct hk_buffer_address));
             else
                memcpy(dst_map, src_map, size);
-            hk_desc_publish_batch_add(&batch, dst, dst_map, size);
+            hk_desc_publish_batch_add(batch, dst, dst_map, size);
             updated = true;
          }
       } else if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
@@ -1771,10 +1807,10 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                uint8_t *record = dst_map + (size_t)j * dst_stride;
                memmove(record, src_map + (size_t)j * src_stride, copy_size);
                if (publish_each)
-                  hk_desc_publish_batch_add(&batch, dst, record, copy_size);
+                  hk_desc_publish_batch_add(batch, dst, record, copy_size);
             }
             if (packed_dst)
-               hk_desc_publish_batch_add(&batch, dst, dst_map,
+               hk_desc_publish_batch_add(batch, dst, dst_map,
                                          (size_t)count * copy_size);
             updated = true;
          }
@@ -1876,15 +1912,9 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
             }
          }
 
-         if (last_dst != NULL && last_dst != dst)
-            hk_desc_publish_batch_bump(&batch, last_dst);
-         last_dst = dst;
+         hk_desc_update_seq_mark(batch, sets, seq_count, last_set, dst);
       }
    }
-
-   hk_desc_publish_batch_finish(&batch);
-   if (last_dst != NULL)
-      p_atomic_inc(&last_dst->update_seq);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1899,8 +1929,10 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       descriptorCopyCount = 0;
 
    struct hk_desc_publish_batch batch = {0};
-
+   struct hk_descriptor_set *seq_sets[HK_DESC_UPDATE_SEQ_BATCH_CAP];
    struct hk_descriptor_set *last_set = NULL;
+   uint32_t seq_count = 0;
+
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[w];
       VK_FROM_HANDLE(hk_descriptor_set, set, write->dstSet);
@@ -1908,11 +1940,6 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       if (write->descriptorCount == 0 || !set || !set->layout ||
           write->dstBinding >= set->layout->binding_count)
          continue;
-
-      if (last_set != NULL && last_set != set) {
-         hk_desc_publish_batch_bump(&batch, last_set);
-         last_set = NULL;
-      }
 
       if (set->storage_backings &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
@@ -2014,14 +2041,37 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
       }
 
-      last_set = set;
+      if (unlikely(last_set != set)) {
+         if (unlikely(last_set != NULL)) {
+            if (unlikely(seq_count == HK_DESC_UPDATE_SEQ_BATCH_CAP)) {
+               hk_desc_update_seq_flush_sets(&batch, seq_sets, seq_count,
+                                             last_set);
+               seq_count = 0;
+            } else {
+               seq_sets[seq_count++] = last_set;
+            }
+         }
+         last_set = set;
+      }
    }
-   hk_desc_publish_batch_finish(&batch);
-   if (last_set != NULL)
-      p_atomic_inc(&last_set->update_seq);
 
-   if (descriptorCopyCount)
-      hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies);
+   if (unlikely(descriptorCopyCount)) {
+      uint32_t copy_seq_count = seq_count;
+      struct hk_descriptor_set *copy_last_set = last_set;
+      hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies,
+                              &batch, seq_sets, &copy_seq_count,
+                              &copy_last_set);
+      seq_count = copy_seq_count;
+      last_set = copy_last_set;
+   }
+
+   hk_desc_publish_batch_finish(&batch);
+   if (unlikely(seq_count != 0)) {
+      for (uint32_t i = 0; i < seq_count; i++)
+         p_atomic_inc(&seq_sets[i]->update_seq);
+   }
+   if (likely(last_set != NULL))
+      p_atomic_inc(&last_set->update_seq);
 }
 
 /* Points a push descriptor set at layout for an update, and returns false,
