@@ -7455,6 +7455,30 @@ hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
       hk_fs2cs_flush_pending_slow(cmd);
 }
 
+/* Whether an open CDM control stream may coalesce a following M5 FS2CS render
+ * pass (either an existing FS2CS batch or a plain compute stream). Excludes
+ * transfers, queries, timestamps, AS builds, ray queries, immediate writes,
+ * host-flush / visible-completion / barrier-split streams, RT global stacks,
+ * geometry-heap slots, and streams already at the coalescing batch cap. */
+static inline bool
+hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
+{
+   return cs && cs->type == HK_CS_CDM &&
+          (cs->sync.kind & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) &&
+          !(cs->sync.kind &
+            ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE)) &&
+          cs->stats.cmds < HK_FS2CS_MAX_COALESCED_BATCH &&
+          !cs->g18_dispatch_sealed && !cs->as_build && !cs->m5_native_rq &&
+          !cs->gen1_native_rq && !cs->imm_writes.size &&
+          !cs->query_reset_pending && !cs->query_access &&
+          !cs->stats.query_copy_dispatches && !cs->host_qcopies.size &&
+          !cs->cdm_barrier_split && !cs->rt_global_stack_bo &&
+          !cs->rt_stack_replay && !cs->visible_completion &&
+          !cs->has_host_flush && !cs->sync.heap_slot &&
+          !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+          !cs->timestamp.vtx_end.handle && !cs->timestamp.end.event;
+}
+
 static inline void
 hk_fs2cs_end_deferred_cdm(struct hk_cmd_buffer *cmd)
 {

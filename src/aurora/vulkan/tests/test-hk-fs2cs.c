@@ -11,6 +11,7 @@
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "compiler/nir/nir_builder.h"
+#include "hk_cmd_buffer.h"
 #include "hk_fs2cs.h"
 #include "hk_shader.h"
 #include "util/u_math.h"
@@ -1751,6 +1752,126 @@ check_attachment_layout_feedback_guard(void)
       VK_IMAGE_ASPECT_COLOR_BIT));
 }
 
+static void
+check_cs_coalesceable_guards(void)
+{
+   struct hk_cs cs;
+   memset(&cs, 0, sizeof(cs));
+   cs.type = HK_CS_CDM;
+   cs.sync.kind = HK_SYNC_GFX;
+   cs.stats.cmds = 1;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+
+   /* Plain compute streams (with or without GFX_MEM) coalesce with FS2CS. */
+   cs.sync.kind = HK_SYNC_COMPUTE;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+
+   /* Non-CDM or non-GFX/COMPUTE kinds must not coalesce. */
+   CHECK(!hk_fs2cs_cs_coalesceable(NULL));
+   cs.type = HK_CS_VDM;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.type = HK_CS_CDM;
+
+   const uint16_t forbidden_kinds[] = {
+      0,
+      HK_SYNC_XFER,
+      HK_SYNC_ALL,
+      HK_SYNC_COMPUTE | HK_SYNC_XFER,
+      HK_SYNC_GFX | HK_SYNC_STAMP,
+      HK_SYNC_COMPUTE | HK_SYNC_QRESET,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(forbidden_kinds); ++i) {
+      cs.sync.kind = forbidden_kinds[i];
+      CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   }
+   cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+
+   /* Batch limit. */
+   cs.stats.cmds = HK_FS2CS_MAX_COALESCED_BATCH;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.stats.cmds = 1;
+
+   /* Unsafe special CDM stream flags must all refuse coalescing. */
+   cs.g18_dispatch_sealed = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.g18_dispatch_sealed = false;
+
+   cs.as_build = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.as_build = false;
+
+   cs.m5_native_rq = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.m5_native_rq = false;
+
+   cs.gen1_native_rq = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.gen1_native_rq = false;
+
+   cs.imm_writes.size = 16;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.imm_writes.size = 0;
+
+   cs.query_reset_pending = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.query_reset_pending = false;
+
+   cs.query_access = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.query_access = false;
+
+   cs.stats.query_copy_dispatches = 1;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.stats.query_copy_dispatches = 0;
+
+   cs.host_qcopies.size = 16;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.host_qcopies.size = 0;
+
+   cs.cdm_barrier_split = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.cdm_barrier_split = false;
+
+   cs.rt_global_stack_bo = (struct agx_bo *)(uintptr_t)0x1000;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.rt_global_stack_bo = NULL;
+
+   cs.visible_completion = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.visible_completion = false;
+
+   cs.has_host_flush = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.has_host_flush = false;
+
+   cs.sync.heap_slot = 1;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.heap_slot = 0;
+
+   cs.timestamp.start.handle = 1;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.timestamp.start.handle = 0;
+
+   cs.timestamp.end.handle = 1;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.timestamp.end.handle = 0;
+
+   cs.timestamp.vtx_end.handle = 1;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.timestamp.vtx_end.handle = 0;
+
+   cs.timestamp.end.event = true;
+   CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.timestamp.end.event = false;
+
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+}
+
 int
 main(void)
 {
@@ -1771,6 +1892,7 @@ main(void)
    check_clear_color_normalization();
    check_m5_indexed_read_abi();
    check_attachment_layout_feedback_guard();
+   check_cs_coalesceable_guards();
 
    glsl_type_singleton_decref();
    return 0;
