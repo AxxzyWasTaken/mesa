@@ -21952,6 +21952,276 @@ hk_nir_passthrough_gs_line_stipple(struct nir_builder *b, const void *key)
    b->shader->info.outputs_written |= BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT);
 }
 
+#define HK_CONSERVATIVE_CLIP_MAX_VERTS 8
+#define HK_CONSERVATIVE_OUT_MAX_VERTS  12
+
+static nir_def *
+hk_conservative_cross3(nir_builder *b, nir_def *u, nir_def *v)
+{
+   nir_def *ux = nir_channel(b, u, 0), *uy = nir_channel(b, u, 1),
+           *uz = nir_channel(b, u, 2);
+   nir_def *vx = nir_channel(b, v, 0), *vy = nir_channel(b, v, 1),
+           *vz = nir_channel(b, v, 2);
+   return nir_vec3(b,
+                   nir_fsub(b, nir_fmul(b, uy, vz), nir_fmul(b, uz, vy)),
+                   nir_fsub(b, nir_fmul(b, uz, vx), nir_fmul(b, ux, vz)),
+                   nir_fsub(b, nir_fmul(b, ux, vy), nir_fmul(b, uy, vx)));
+}
+
+enum hk_conservative_4d_plane {
+   HK_CLIP_4D_W_MIN,
+   HK_CLIP_4D_X_MIN,
+   HK_CLIP_4D_X_MAX,
+   HK_CLIP_4D_Y_MIN,
+   HK_CLIP_4D_Y_MAX,
+};
+
+static nir_def *
+hk_conservative_4d_dist(nir_builder *b, nir_def *v,
+                        enum hk_conservative_4d_plane plane, nir_def *param)
+{
+   nir_def *x = nir_channel(b, v, 0);
+   nir_def *y = nir_channel(b, v, 1);
+   nir_def *w = nir_channel(b, v, 3);
+
+   switch (plane) {
+   case HK_CLIP_4D_W_MIN:
+      return nir_fsub(b, w, param);
+   case HK_CLIP_4D_X_MIN:
+      return nir_ffma(b, param, w, x);
+   case HK_CLIP_4D_X_MAX:
+      return nir_fsub(b, nir_fmul(b, param, w), x);
+   case HK_CLIP_4D_Y_MIN:
+      return nir_ffma(b, param, w, y);
+   case HK_CLIP_4D_Y_MAX:
+      return nir_fsub(b, nir_fmul(b, param, w), y);
+   }
+   UNREACHABLE("invalid 4D clip plane");
+}
+
+static void
+hk_conservative_clip_4d(nir_builder *b, nir_variable *in_arr,
+                        nir_variable *in_cnt, nir_variable *out_arr,
+                        nir_variable *out_cnt,
+                        enum hk_conservative_4d_plane plane, nir_def *param)
+{
+   nir_store_var(b, out_cnt, nir_imm_int(b, 0), 1);
+   nir_def *n = nir_load_var(b, in_cnt);
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "c4i");
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge(b, i, n));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *i_next = nir_iadd_imm(b, i, 1);
+      nir_def *j = nir_bcsel(b, nir_ieq(b, i_next, n), nir_imm_int(b, 0), i_next);
+
+      nir_def *p0 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, in_arr), i));
+      nir_def *p1 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, in_arr), j));
+
+      nir_def *d0 = hk_conservative_4d_dist(b, p0, plane, param);
+      nir_def *d1 = hk_conservative_4d_dist(b, p1, plane, param);
+      nir_def *in0 = nir_fge_imm(b, d0, 0.0f);
+      nir_def *in1 = nir_fge_imm(b, d1, 0.0f);
+
+      nir_push_if(b, in0);
+      {
+         nir_def *oc = nir_load_var(b, out_cnt);
+         nir_push_if(b, nir_ult_imm(b, oc, HK_CONSERVATIVE_CLIP_MAX_VERTS));
+         {
+            nir_store_deref(
+               b, nir_build_deref_array(b, nir_build_deref_var(b, out_arr), oc),
+               p0, 0xf);
+            nir_store_var(b, out_cnt, nir_iadd_imm(b, oc, 1), 1);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_push_if(b, nir_ine(b, in0, in1));
+      {
+         nir_def *t = nir_fdiv(b, d0, nir_fsub(b, d0, d1));
+         nir_def *pt = nir_ffma(b, nir_fsub(b, p1, p0), t, p0);
+         if (plane == HK_CLIP_4D_W_MIN) {
+            pt = nir_vec4(b, nir_channel(b, pt, 0), nir_channel(b, pt, 1),
+                          nir_channel(b, pt, 2), param);
+         }
+         nir_def *oc = nir_load_var(b, out_cnt);
+         nir_push_if(b, nir_ult_imm(b, oc, HK_CONSERVATIVE_CLIP_MAX_VERTS));
+         {
+            nir_store_deref(
+               b, nir_build_deref_array(b, nir_build_deref_var(b, out_arr), oc),
+               pt, 0xf);
+            nir_store_var(b, out_cnt, nir_iadd_imm(b, oc, 1), 1);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_store_var(b, iv, i_next, 1);
+   }
+   nir_pop_loop(b, NULL);
+}
+
+static void
+hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
+                               nir_variable *in_cnt, nir_variable *out_arr,
+                               nir_variable *out_cnt, nir_def *nx, nir_def *ny,
+                               nir_def *nd)
+{
+   nir_store_var(b, out_cnt, nir_imm_int(b, 0), 1);
+   nir_def *n = nir_load_var(b, in_cnt);
+   nir_variable *iv =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "chi");
+   nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, iv);
+      nir_push_if(b, nir_uge(b, i, n));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+
+      nir_def *i_next = nir_iadd_imm(b, i, 1);
+      nir_def *j = nir_bcsel(b, nir_ieq(b, i_next, n), nir_imm_int(b, 0), i_next);
+
+      nir_def *p0 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, in_arr), i));
+      nir_def *p1 = nir_load_deref(
+         b, nir_build_deref_array(b, nir_build_deref_var(b, in_arr), j));
+
+      nir_def *d0 = nir_fadd(
+         b,
+         nir_fadd(b, nir_fmul(b, nx, nir_channel(b, p0, 0)),
+                  nir_fmul(b, ny, nir_channel(b, p0, 1))),
+         nd);
+      nir_def *d1 = nir_fadd(
+         b,
+         nir_fadd(b, nir_fmul(b, nx, nir_channel(b, p1, 0)),
+                  nir_fmul(b, ny, nir_channel(b, p1, 1))),
+         nd);
+      nir_def *in0 = nir_fge_imm(b, d0, 0.0f);
+      nir_def *in1 = nir_fge_imm(b, d1, 0.0f);
+
+      nir_push_if(b, in0);
+      {
+         nir_def *oc = nir_load_var(b, out_cnt);
+         nir_push_if(b, nir_ult_imm(b, oc, HK_CONSERVATIVE_OUT_MAX_VERTS));
+         {
+            nir_store_deref(
+               b, nir_build_deref_array(b, nir_build_deref_var(b, out_arr), oc),
+               p0, 0x3);
+            nir_store_var(b, out_cnt, nir_iadd_imm(b, oc, 1), 1);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_push_if(b, nir_ine(b, in0, in1));
+      {
+         nir_def *t = nir_fdiv(b, d0, nir_fsub(b, d0, d1));
+         nir_def *pt = nir_ffma(b, nir_fsub(b, p1, p0), t, p0);
+         nir_def *oc = nir_load_var(b, out_cnt);
+         nir_push_if(b, nir_ult_imm(b, oc, HK_CONSERVATIVE_OUT_MAX_VERTS));
+         {
+            nir_store_deref(
+               b, nir_build_deref_array(b, nir_build_deref_var(b, out_arr), oc),
+               pt, 0x3);
+            nir_store_var(b, out_cnt, nir_iadd_imm(b, oc, 1), 1);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_store_var(b, iv, i_next, 1);
+   }
+   nir_pop_loop(b, NULL);
+}
+
+static void
+hk_conservative_emit_vertex(nir_builder *b,
+                            const struct poly_passthrough_gs_key *key,
+                            uint64_t outputs,
+                            nir_def *in_vals[NUM_TOTAL_VARYING_SLOTS][3],
+                            nir_def *flat_outputs, nir_def *indices,
+                            const unsigned weight_slots[2], nir_def *pos_out,
+                            nir_def *k0, nir_def *k1, nir_def *k2,
+                            nir_def *b0_nopersp, nir_def *b1_nopersp)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = nir_imm_int(b, 1);
+
+   u_foreach_bit64(loc, outputs) {
+      unsigned adjusted_loc = loc;
+      nir_def *offset = zero;
+      unsigned num_slots = 1;
+      unsigned comps = key->output_components[loc];
+      if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
+         adjusted_loc--;
+         offset = one;
+      }
+      if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
+          adjusted_loc == VARYING_SLOT_CULL_DIST0) {
+         num_slots =
+            key->cull_distance_array_size + key->clip_distance_array_size;
+         comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
+      }
+      nir_io_semantics sem = {
+         .location = adjusted_loc,
+         .num_slots = num_slots,
+      };
+      nir_alu_type type =
+         (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
+
+      nir_def *val;
+      if (loc == VARYING_SLOT_POS) {
+         val = pos_out;
+      } else if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT ||
+                 loc == VARYING_SLOT_PRIMITIVE_ID ||
+                 nir_alu_type_get_type_size(type) != 32) {
+         val = in_vals[loc][0];
+      } else {
+         nir_def *is_flat =
+            nir_ine_imm(b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
+         nir_def *interp = nir_fadd(
+            b,
+            nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
+                     nir_fmul(b, in_vals[loc][1], k1)),
+            nir_fmul(b, in_vals[loc][2], k2));
+         val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
+      }
+
+      for (unsigned c = 0; c < comps; ++c) {
+         nir_store_output(b, nir_channel(b, val, c), offset,
+                          .io_semantics = sem, .src_type = type, .component = c);
+      }
+   }
+
+   if (indices) {
+      nir_store_output(b, indices, zero, .write_mask = 0x7,
+                       .src_type = nir_type_uint32,
+                       .io_semantics.location = POLY_VERTEX_INDEX_SLOT,
+                       .io_semantics.num_slots = 1);
+   }
+   u_foreach_bit(wslot, key->barycentrics) {
+      nir_def *bw =
+         wslot == 0 ? nir_vec2(b, k0, k1) : nir_vec2(b, b0_nopersp, b1_nopersp);
+      nir_store_output(b, bw, zero, .write_mask = 0x3,
+                       .src_type = nir_type_float32,
+                       .io_semantics.location = weight_slots[wslot],
+                       .io_semantics.num_slots = 1);
+   }
+
+   nir_emit_vertex(b, 0);
+}
+
 static void
 hk_conservative_clip_plane(nir_builder *b, nir_variable *in_arr,
                            nir_variable *in_cnt, nir_variable *out_arr,
@@ -22035,7 +22305,7 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    s->info.gs.input_primitive = key->prim;
    s->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
    s->info.gs.vertices_in = mesa_vertices_per_prim(key->prim);
-   s->info.gs.vertices_out = 7;
+   s->info.gs.vertices_out = HK_CONSERVATIVE_OUT_MAX_VERTS;
    s->info.gs.invocations = 1;
    s->info.gs.active_stream_mask = 1;
    s->info.internal = false;
@@ -22113,9 +22383,10 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_channel(b, p1, 3),
       nir_channel(b, p2, 3),
    };
+   nir_def *eps = nir_imm_float(b, 1e-6f);
    nir_def *w_pos =
-      nir_iand(b, nir_iand(b, nir_fgt_imm(b, w[0], 0.0f), nir_fgt_imm(b, w[1], 0.0f)),
-               nir_fgt_imm(b, w[2], 0.0f));
+      nir_iand(b, nir_iand(b, nir_flt(b, eps, w[0]), nir_flt(b, eps, w[1])),
+               nir_flt(b, eps, w[2]));
 
    nir_def *inv_w[3] = {
       nir_frcp(b, w[0]),
@@ -22142,11 +22413,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_fmul(b, nir_fsub(b, a2x, a0x), nir_fsub(b, a1y, a0y)));
    nir_def *has_size =
       nir_ior(b, nir_fgt_imm(b, hx, 0.0f), nir_fgt_imm(b, hy, 0.0f));
-   /* Known gap: triangles with any vertex at w <= 0 fall through to the
-    * unchanged-emit branch rather than clipping against w = eps before
-    * dilation, so near-plane-crossing triangles render without overestimation.
-    * Zero-area degenerate triangles (|det| <= 1e-12) also emit unchanged and
-    * are dropped by hardware, matching degenerateTrianglesRasterized = false. */
+   /* Fast path: all three vertices have w > 0 and non-degenerate NDC area.
+    * Zero-area degenerate triangles (|det| <= 1e-12) emit unchanged and are
+    * dropped by hardware, matching degenerateTrianglesRasterized = false. */
    nir_def *valid = nir_iand(
       b, nir_iand(b, w_pos, has_size),
       nir_fgt_imm(b, nir_fabs(b, det), 1e-12f));
@@ -22256,75 +22525,13 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
                                            nir_fmul(b, py, w_out),
                                            nir_fmul(b, z_out, w_out), w_out);
 
-            u_foreach_bit64(loc, outputs) {
-               unsigned adjusted_loc = loc;
-               nir_def *offset = zero;
-               unsigned num_slots = 1;
-               unsigned comps = key->output_components[loc];
-               if (loc == VARYING_SLOT_CLIP_DIST1 ||
-                   loc == VARYING_SLOT_CULL_DIST1) {
-                  adjusted_loc--;
-                  offset = one;
-               }
-               if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-                   adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-                  num_slots = key->cull_distance_array_size +
-                              key->clip_distance_array_size;
-                  comps = (loc > adjusted_loc) ? (num_slots - 4)
-                                               : MIN2(num_slots, 4);
-               }
-               nir_io_semantics sem = {
-                  .location = adjusted_loc,
-                  .num_slots = num_slots,
-               };
-               nir_alu_type type = (loc == VARYING_SLOT_POS)
-                                      ? nir_type_float32
-                                      : key->output_types[loc];
+            nir_def *k0 = nir_fmul(b, nir_fmul(b, l0, inv_w[0]), w_out);
+            nir_def *k1 = nir_fmul(b, nir_fmul(b, l1, inv_w[1]), w_out);
+            nir_def *k2 = nir_fmul(b, nir_fmul(b, l2, inv_w[2]), w_out);
 
-               nir_def *val;
-               if (loc == VARYING_SLOT_POS) {
-                  val = pos_out;
-               } else if (loc == VARYING_SLOT_LAYER ||
-                          loc == VARYING_SLOT_VIEWPORT ||
-                          loc == VARYING_SLOT_PRIMITIVE_ID ||
-                          nir_alu_type_get_type_size(type) != 32) {
-                  val = in_vals[loc][0];
-               } else {
-                  nir_def *is_flat = nir_ine_imm(
-                     b,
-                     nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
-                  nir_def *interp = nir_fmul(
-                     b,
-                     nir_fadd(b,
-                        nir_fadd(b,
-                           nir_fmul(b, in_vals[loc][0], nir_fmul(b, l0, inv_w[0])),
-                           nir_fmul(b, in_vals[loc][1], nir_fmul(b, l1, inv_w[1]))),
-                        nir_fmul(b, in_vals[loc][2], nir_fmul(b, l2, inv_w[2]))),
-                     w_out);
-                  val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
-               }
-
-               for (unsigned c = 0; c < comps; ++c) {
-                  nir_store_output(b, nir_channel(b, val, c), offset,
-                                   .io_semantics = sem, .src_type = type,
-                                   .component = c);
-               }
-            }
-
-            if (indices) {
-               nir_store_output(b, indices, zero, .write_mask = 0x7,
-                                .src_type = nir_type_uint32,
-                                .io_semantics.location = POLY_VERTEX_INDEX_SLOT,
-                                .io_semantics.num_slots = 1);
-            }
-            u_foreach_bit(wslot, key->barycentrics) {
-               nir_store_output(b, nir_vec2(b, l0, l1), zero, .write_mask = 0x3,
-                                .src_type = nir_type_float32,
-                                .io_semantics.location = weight_slots[wslot],
-                                .io_semantics.num_slots = 1);
-            }
-
-            nir_emit_vertex(b, 0);
+            hk_conservative_emit_vertex(b, key, outputs, in_vals, flat_outputs,
+                                        indices, weight_slots, pos_out, k0, k1,
+                                        k2, l0, l1);
             nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
          }
          nir_pop_loop(b, NULL);
@@ -22334,52 +22541,429 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    }
    nir_push_else(b, NULL);
    {
-      for (unsigned v = 0; v < 3; ++v) {
-         u_foreach_bit64(loc, outputs) {
-            unsigned adjusted_loc = loc;
-            nir_def *offset = zero;
-            unsigned num_slots = 1;
-            unsigned comps = key->output_components[loc];
-            if (loc == VARYING_SLOT_CLIP_DIST1 ||
-                loc == VARYING_SLOT_CULL_DIST1) {
-               adjusted_loc--;
-               offset = one;
+      nir_def *any_w_pos = nir_ior(
+         b, nir_ior(b, nir_flt(b, eps, w[0]), nir_flt(b, eps, w[1])),
+         nir_flt(b, eps, w[2]));
+      nir_def *near_cross =
+         nir_iand(b, nir_iand(b, nir_inot(b, w_pos), has_size), any_w_pos);
+
+      nir_push_if(b, near_cross);
+      {
+         /* Near-plane-crossing triangle (some vertex w <= 0, at least one
+          * w > eps): clip in 4D clip space against w >= eps and an expanded
+          * NDC guard band [-1 - 2*hx, 1 + 2*hx] x [-1 - 2*hy, 1 + 2*hy] so
+          * projected NDC coordinates stay bounded for float32 precision, then
+          * form the exact half-pixel Minkowski sum by clipping the expanded
+          * AABB against every dilated edge half-plane. */
+         nir_variable *clip_a = nir_local_variable_create(
+            b->impl,
+            glsl_array_type(glsl_vec4_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS, 0),
+            "clip_a");
+         nir_variable *clip_b = nir_local_variable_create(
+            b->impl,
+            glsl_array_type(glsl_vec4_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS, 0),
+            "clip_b");
+         nir_variable *ccnt_a =
+            nir_local_variable_create(b->impl, glsl_uint_type(), "ccnt_a");
+         nir_variable *ccnt_b =
+            nir_local_variable_create(b->impl, glsl_uint_type(), "ccnt_b");
+
+         nir_store_deref(
+            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 0),
+            p0, 0xf);
+         nir_store_deref(
+            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 1),
+            p1, 0xf);
+         nir_store_deref(
+            b, nir_build_deref_array_imm(b, nir_build_deref_var(b, clip_a), 2),
+            p2, 0xf);
+         nir_store_var(b, ccnt_a, nir_imm_int(b, 3), 1);
+
+         nir_def *gx = nir_fadd_imm(b, nir_fmul_imm(b, hx, 2.0f), 1.0f);
+         nir_def *gy = nir_fadd_imm(b, nir_fmul_imm(b, hy, 2.0f), 1.0f);
+
+         hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
+                                 HK_CLIP_4D_W_MIN, eps);
+         hk_conservative_clip_4d(b, clip_b, ccnt_b, clip_a, ccnt_a,
+                                 HK_CLIP_4D_X_MIN, gx);
+         hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
+                                 HK_CLIP_4D_X_MAX, gx);
+         hk_conservative_clip_4d(b, clip_b, ccnt_b, clip_a, ccnt_a,
+                                 HK_CLIP_4D_Y_MIN, gy);
+         hk_conservative_clip_4d(b, clip_a, ccnt_a, clip_b, ccnt_b,
+                                 HK_CLIP_4D_Y_MAX, gy);
+
+         nir_def *cn = nir_load_var(b, ccnt_b);
+         nir_push_if(b, nir_uge_imm(b, cn, 3));
+         {
+            nir_variable *ndc_arr = nir_local_variable_create(
+               b->impl,
+               glsl_array_type(glsl_vec2_type(), HK_CONSERVATIVE_CLIP_MAX_VERTS,
+                               0),
+               "ndc_arr");
+            nir_variable *vxmin =
+               nir_local_variable_create(b->impl, glsl_float_type(), "nxmin");
+            nir_variable *vxmax =
+               nir_local_variable_create(b->impl, glsl_float_type(), "nxmax");
+            nir_variable *vymin =
+               nir_local_variable_create(b->impl, glsl_float_type(), "nymin");
+            nir_variable *vymax =
+               nir_local_variable_create(b->impl, glsl_float_type(), "nymax");
+            nir_variable *pi =
+               nir_local_variable_create(b->impl, glsl_uint_type(), "pi");
+
+            nir_store_var(b, vxmin, nir_imm_float(b, 1e30f), 1);
+            nir_store_var(b, vxmax, nir_imm_float(b, -1e30f), 1);
+            nir_store_var(b, vymin, nir_imm_float(b, 1e30f), 1);
+            nir_store_var(b, vymax, nir_imm_float(b, -1e30f), 1);
+            nir_store_var(b, pi, nir_imm_int(b, 0), 1);
+
+            nir_push_loop(b);
+            {
+               nir_def *i = nir_load_var(b, pi);
+               nir_push_if(b, nir_uge(b, i, cn));
+               nir_jump(b, nir_jump_break);
+               nir_pop_if(b, NULL);
+
+               nir_def *v = nir_load_deref(
+                  b,
+                  nir_build_deref_array(b, nir_build_deref_var(b, clip_b), i));
+               nir_def *iw = nir_frcp(b, nir_fmax(b, nir_channel(b, v, 3), eps));
+               nir_def *nx = nir_fmul(b, nir_channel(b, v, 0), iw);
+               nir_def *ny = nir_fmul(b, nir_channel(b, v, 1), iw);
+               nir_store_deref(
+                  b,
+                  nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), i),
+                  nir_vec2(b, nx, ny), 0x3);
+               nir_store_var(b, vxmin, nir_fmin(b, nir_load_var(b, vxmin), nx),
+                             1);
+               nir_store_var(b, vxmax, nir_fmax(b, nir_load_var(b, vxmax), nx),
+                             1);
+               nir_store_var(b, vymin, nir_fmin(b, nir_load_var(b, vymin), ny),
+                             1);
+               nir_store_var(b, vymax, nir_fmax(b, nir_load_var(b, vymax), ny),
+                             1);
+               nir_store_var(b, pi, nir_iadd_imm(b, i, 1), 1);
             }
-            if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
-                adjusted_loc == VARYING_SLOT_CULL_DIST0) {
-               num_slots = key->cull_distance_array_size +
-                           key->clip_distance_array_size;
-               comps = (loc > adjusted_loc) ? (num_slots - 4)
-                                            : MIN2(num_slots, 4);
+            nir_pop_loop(b, NULL);
+
+            nir_variable *area2_v =
+               nir_local_variable_create(b->impl, glsl_float_type(), "area2");
+            nir_store_var(b, area2_v, nir_imm_float(b, 0.0f), 1);
+            nir_store_var(b, pi, nir_imm_int(b, 0), 1);
+
+            nir_push_loop(b);
+            {
+               nir_def *i = nir_load_var(b, pi);
+               nir_push_if(b, nir_uge(b, i, cn));
+               nir_jump(b, nir_jump_break);
+               nir_pop_if(b, NULL);
+
+               nir_def *i_next = nir_iadd_imm(b, i, 1);
+               nir_def *j =
+                  nir_bcsel(b, nir_ieq(b, i_next, cn), nir_imm_int(b, 0), i_next);
+               nir_def *q0 = nir_load_deref(
+                  b,
+                  nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), i));
+               nir_def *q1 = nir_load_deref(
+                  b,
+                  nir_build_deref_array(b, nir_build_deref_var(b, ndc_arr), j));
+               nir_def *cross = nir_fsub(
+                  b,
+                  nir_fmul(b, nir_channel(b, q0, 0), nir_channel(b, q1, 1)),
+                  nir_fmul(b, nir_channel(b, q1, 0), nir_channel(b, q0, 1)));
+               nir_store_var(b, area2_v,
+                             nir_fadd(b, nir_load_var(b, area2_v), cross), 1);
+               nir_store_var(b, pi, i_next, 1);
             }
-            nir_io_semantics sem = {
-               .location = adjusted_loc,
-               .num_slots = num_slots,
-            };
-            nir_alu_type type = (loc == VARYING_SLOT_POS)
-                                   ? nir_type_float32
-                                   : key->output_types[loc];
-            for (unsigned c = 0; c < comps; ++c) {
-               nir_store_output(b, nir_channel(b, in_vals[loc][v], c), offset,
-                                .io_semantics = sem, .src_type = type,
-                                .component = c);
+            nir_pop_loop(b, NULL);
+
+            /* Scale original clip-space vertices by max(|w|) so the 3x3
+             * homogeneous matrix adjugate avoids float32 under/overflow. */
+            nir_def *scale = nir_fmax(
+               b, nir_fabs(b, w[0]),
+               nir_fmax(b, nir_fabs(b, w[1]), nir_fabs(b, w[2])));
+            nir_def *inv_s = nir_frcp(b, scale);
+            nir_def *sp0 = nir_fmul(b, p0, inv_s);
+            nir_def *sp1 = nir_fmul(b, p1, inv_s);
+            nir_def *sp2 = nir_fmul(b, p2, inv_s);
+
+            nir_def *col0 = nir_vec3(b, nir_channel(b, sp0, 0),
+                                     nir_channel(b, sp0, 1),
+                                     nir_channel(b, sp0, 3));
+            nir_def *col1 = nir_vec3(b, nir_channel(b, sp1, 0),
+                                     nir_channel(b, sp1, 1),
+                                     nir_channel(b, sp1, 3));
+            nir_def *col2 = nir_vec3(b, nir_channel(b, sp2, 0),
+                                     nir_channel(b, sp2, 1),
+                                     nir_channel(b, sp2, 3));
+            nir_def *c0 = hk_conservative_cross3(b, col1, col2);
+            nir_def *c1 = hk_conservative_cross3(b, col2, col0);
+            nir_def *c2 = hk_conservative_cross3(b, col0, col1);
+            nir_def *det_m = nir_fdot3(b, col0, c0);
+
+            nir_def *area2 = nir_load_var(b, area2_v);
+            nir_def *near_valid =
+               nir_iand(b, nir_fgt_imm(b, nir_fabs(b, area2), 1e-12f),
+                        nir_fgt_imm(b, nir_fabs(b, det_m), 1e-12f));
+
+            nir_push_if(b, near_valid);
+            {
+               nir_def *sgn = nir_bcsel(b, nir_fgt_imm(b, area2, 0.0f),
+                                        nir_imm_float(b, 1.0f),
+                                        nir_imm_float(b, -1.0f));
+               nir_def *xmin = nir_fsub(b, nir_load_var(b, vxmin), hx);
+               nir_def *xmax = nir_fadd(b, nir_load_var(b, vxmax), hx);
+               nir_def *ymin = nir_fsub(b, nir_load_var(b, vymin), hy);
+               nir_def *ymax = nir_fadd(b, nir_load_var(b, vymax), hy);
+
+               nir_variable *poly_a = nir_local_variable_create(
+                  b->impl,
+                  glsl_array_type(glsl_vec2_type(),
+                                  HK_CONSERVATIVE_OUT_MAX_VERTS, 0),
+                  "npoly_a");
+               nir_variable *poly_b = nir_local_variable_create(
+                  b->impl,
+                  glsl_array_type(glsl_vec2_type(),
+                                  HK_CONSERVATIVE_OUT_MAX_VERTS, 0),
+                  "npoly_b");
+               nir_variable *cnt_a = nir_local_variable_create(
+                  b->impl, glsl_uint_type(), "ncnt_a");
+               nir_variable *cnt_b = nir_local_variable_create(
+                  b->impl, glsl_uint_type(), "ncnt_b");
+
+               nir_def *ccw = nir_fgt_imm(b, area2, 0.0f);
+               nir_store_deref(
+                  b,
+                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                            0),
+                  nir_vec2(b, xmin, ymin), 0x3);
+               nir_store_deref(
+                  b,
+                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                            1),
+                  nir_bcsel(b, ccw, nir_vec2(b, xmax, ymin),
+                            nir_vec2(b, xmin, ymax)),
+                  0x3);
+               nir_store_deref(
+                  b,
+                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                            2),
+                  nir_vec2(b, xmax, ymax), 0x3);
+               nir_store_deref(
+                  b,
+                  nir_build_deref_array_imm(b, nir_build_deref_var(b, poly_a),
+                                            3),
+                  nir_bcsel(b, ccw, nir_vec2(b, xmin, ymax),
+                            nir_vec2(b, xmax, ymin)),
+                  0x3);
+               nir_store_var(b, cnt_a, nir_imm_int(b, 4), 1);
+
+               nir_variable *ei =
+                  nir_local_variable_create(b->impl, glsl_uint_type(), "nei");
+               nir_store_var(b, ei, nir_imm_int(b, 0), 1);
+
+               nir_push_loop(b);
+               {
+                  nir_def *e = nir_load_var(b, ei);
+                  nir_push_if(b, nir_uge(b, e, cn));
+                  nir_jump(b, nir_jump_break);
+                  nir_pop_if(b, NULL);
+
+                  nir_def *e_next = nir_iadd_imm(b, e, 1);
+                  nir_def *ej = nir_bcsel(b, nir_ieq(b, e_next, cn),
+                                          nir_imm_int(b, 0), e_next);
+                  nir_def *q0 = nir_load_deref(
+                     b, nir_build_deref_array(
+                           b, nir_build_deref_var(b, ndc_arr), e));
+                  nir_def *q1 = nir_load_deref(
+                     b, nir_build_deref_array(
+                           b, nir_build_deref_var(b, ndc_arr), ej));
+                  nir_def *ex =
+                     nir_fsub(b, nir_channel(b, q1, 0), nir_channel(b, q0, 0));
+                  nir_def *ey =
+                     nir_fsub(b, nir_channel(b, q1, 1), nir_channel(b, q0, 1));
+                  nir_def *elen =
+                     nir_fadd(b, nir_fabs(b, ex), nir_fabs(b, ey));
+
+                  nir_push_if(b, nir_fgt_imm(b, elen, 1e-12f));
+                  {
+                     nir_def *enx = nir_fmul(b, sgn, nir_fneg(b, ey));
+                     nir_def *eny = nir_fmul(b, sgn, ex);
+                     nir_def *ed0 = nir_fneg(
+                        b, nir_fadd(b, nir_fmul(b, enx, nir_channel(b, q0, 0)),
+                                    nir_fmul(b, eny, nir_channel(b, q0, 1))));
+                     nir_def *epad =
+                        nir_fadd(b, nir_fmul(b, nir_fabs(b, enx), hx),
+                                 nir_fmul(b, nir_fabs(b, eny), hy));
+                     nir_def *end = nir_fadd(b, ed0, epad);
+
+                     hk_conservative_clip_halfplane(b, poly_a, cnt_a, poly_b,
+                                                    cnt_b, enx, eny, end);
+
+                     nir_def *nb = nir_load_var(b, cnt_b);
+                     nir_store_var(b, cnt_a, nb, 1);
+                     nir_variable *ci = nir_local_variable_create(
+                        b->impl, glsl_uint_type(), "nci");
+                     nir_store_var(b, ci, nir_imm_int(b, 0), 1);
+                     nir_push_loop(b);
+                     {
+                        nir_def *c = nir_load_var(b, ci);
+                        nir_push_if(b, nir_uge(b, c, nb));
+                        nir_jump(b, nir_jump_break);
+                        nir_pop_if(b, NULL);
+
+                        nir_def *cp = nir_load_deref(
+                           b, nir_build_deref_array(
+                                 b, nir_build_deref_var(b, poly_b), c));
+                        nir_store_deref(
+                           b,
+                           nir_build_deref_array(
+                              b, nir_build_deref_var(b, poly_a), c),
+                           cp, 0x3);
+                        nir_store_var(b, ci, nir_iadd_imm(b, c, 1), 1);
+                     }
+                     nir_pop_loop(b, NULL);
+                  }
+                  nir_pop_if(b, NULL);
+
+                  nir_store_var(b, ei, e_next, 1);
+               }
+               nir_pop_loop(b, NULL);
+
+               nir_def *n_out = nir_load_var(b, cnt_a);
+               nir_push_if(b, nir_uge_imm(b, n_out, 3));
+               {
+                  nir_def *inv_det_m = nir_frcp(b, det_m);
+                  nir_def *sp0z = nir_channel(b, sp0, 2);
+                  nir_def *sp1z = nir_channel(b, sp1, 2);
+                  nir_def *sp2z = nir_channel(b, sp2, 2);
+                  nir_variable *kv = nir_local_variable_create(
+                     b->impl, glsl_uint_type(), "nek");
+                  nir_store_var(b, kv, nir_imm_int(b, 0), 1);
+
+                  nir_push_loop(b);
+                  {
+                     nir_def *k = nir_load_var(b, kv);
+                     nir_push_if(b, nir_uge(b, k, n_out));
+                     nir_jump(b, nir_jump_break);
+                     nir_pop_if(b, NULL);
+
+                     nir_def *is_odd =
+                        nir_ine_imm(b, nir_iand_imm(b, k, 1), 0);
+                     nir_def *odd_idx =
+                        nir_ushr_imm(b, nir_iadd_imm(b, k, 1), 1);
+                     nir_def *even_idx =
+                        nir_isub(b, n_out, nir_ushr_imm(b, k, 1));
+                     nir_def *vidx = nir_bcsel(
+                        b, nir_ieq_imm(b, k, 0), nir_imm_int(b, 0),
+                        nir_bcsel(b, is_odd, odd_idx, even_idx));
+
+                     nir_def *pt = nir_load_deref(
+                        b, nir_build_deref_array(
+                              b, nir_build_deref_var(b, poly_a), vidx));
+                     nir_def *px = nir_channel(b, pt, 0);
+                     nir_def *py = nir_channel(b, pt, 1);
+                     nir_def *q = nir_vec3(b, px, py, nir_imm_float(b, 1.0f));
+
+                     nir_def *r0 = nir_fdot3(b, c0, q);
+                     nir_def *r1 = nir_fdot3(b, c1, q);
+                     nir_def *r2 = nir_fdot3(b, c2, q);
+                     nir_def *u0 = nir_fmul(b, r0, inv_det_m);
+                     nir_def *u1 = nir_fmul(b, r1, inv_det_m);
+                     nir_def *u2 = nir_fmul(b, r2, inv_det_m);
+                     nir_def *iw_scaled = nir_fadd(b, nir_fadd(b, u0, u1), u2);
+                     nir_def *iw_safe = nir_fmax(b, iw_scaled, eps);
+                     nir_def *inv_iw = nir_frcp(b, iw_safe);
+                     nir_def *w_out = nir_fmul(b, scale, inv_iw);
+                     nir_def *z_out = nir_fadd(
+                        b,
+                        nir_fadd(b, nir_fmul(b, u0, sp0z),
+                                 nir_fmul(b, u1, sp1z)),
+                        nir_fmul(b, u2, sp2z));
+                     nir_def *pos_out = nir_vec4(
+                        b, nir_fmul(b, px, w_out), nir_fmul(b, py, w_out),
+                        nir_fmul(b, z_out, w_out), w_out);
+
+                     nir_def *k0 = nir_fmul(b, u0, inv_iw);
+                     nir_def *k1 = nir_fmul(b, u1, inv_iw);
+                     nir_def *k2 =
+                        nir_fsub(b, nir_imm_float(b, 1.0f), nir_fadd(b, k0, k1));
+
+                     hk_conservative_emit_vertex(b, key, outputs, in_vals,
+                                                 flat_outputs, indices,
+                                                 weight_slots, pos_out, k0, k1,
+                                                 k2, k0, k1);
+                     nir_store_var(b, kv, nir_iadd_imm(b, k, 1), 1);
+                  }
+                  nir_pop_loop(b, NULL);
+                  nir_end_primitive(b, 0);
+               }
+               nir_pop_if(b, NULL);
             }
+            nir_pop_if(b, NULL);
          }
-         if (indices) {
-            nir_store_output(b, indices, zero, .write_mask = 0x7,
-                             .src_type = nir_type_uint32,
-                             .io_semantics.location = POLY_VERTEX_INDEX_SLOT,
-                             .io_semantics.num_slots = 1);
-         }
-         u_foreach_bit(wslot, key->barycentrics) {
-            nir_store_output(b, nir_imm_vec2(b, v == 0, v == 1), zero,
-                             .write_mask = 0x3, .src_type = nir_type_float32,
-                             .io_semantics.location = weight_slots[wslot],
-                             .io_semantics.num_slots = 1);
-         }
-         nir_emit_vertex(b, 0);
+         nir_pop_if(b, NULL);
       }
-      nir_end_primitive(b, 0);
+      nir_push_else(b, NULL);
+      {
+         /* Zero viewport or degenerate all-w>0 triangle: emit unchanged (all
+          * w <= eps triangles behind the near plane are culled with 0 verts). */
+         nir_push_if(b, nir_ior(b, nir_inot(b, has_size), w_pos));
+         {
+            for (unsigned v = 0; v < 3; ++v) {
+               u_foreach_bit64(loc, outputs) {
+                  unsigned adjusted_loc = loc;
+                  nir_def *offset = zero;
+                  unsigned num_slots = 1;
+                  unsigned comps = key->output_components[loc];
+                  if (loc == VARYING_SLOT_CLIP_DIST1 ||
+                      loc == VARYING_SLOT_CULL_DIST1) {
+                     adjusted_loc--;
+                     offset = one;
+                  }
+                  if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
+                      adjusted_loc == VARYING_SLOT_CULL_DIST0) {
+                     num_slots = key->cull_distance_array_size +
+                                 key->clip_distance_array_size;
+                     comps = (loc > adjusted_loc) ? (num_slots - 4)
+                                                  : MIN2(num_slots, 4);
+                  }
+                  nir_io_semantics sem = {
+                     .location = adjusted_loc,
+                     .num_slots = num_slots,
+                  };
+                  nir_alu_type type = (loc == VARYING_SLOT_POS)
+                                         ? nir_type_float32
+                                         : key->output_types[loc];
+                  for (unsigned c = 0; c < comps; ++c) {
+                     nir_store_output(b, nir_channel(b, in_vals[loc][v], c),
+                                      offset, .io_semantics = sem,
+                                      .src_type = type, .component = c);
+                  }
+               }
+               if (indices) {
+                  nir_store_output(b, indices, zero, .write_mask = 0x7,
+                                   .src_type = nir_type_uint32,
+                                   .io_semantics.location =
+                                      POLY_VERTEX_INDEX_SLOT,
+                                   .io_semantics.num_slots = 1);
+               }
+               u_foreach_bit(wslot, key->barycentrics) {
+                  nir_store_output(b, nir_imm_vec2(b, v == 0, v == 1), zero,
+                                   .write_mask = 0x3,
+                                   .src_type = nir_type_float32,
+                                   .io_semantics.location =
+                                      weight_slots[wslot],
+                                   .io_semantics.num_slots = 1);
+               }
+               nir_emit_vertex(b, 0);
+            }
+            nir_end_primitive(b, 0);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
 
