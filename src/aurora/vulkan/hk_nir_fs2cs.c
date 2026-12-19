@@ -733,6 +733,8 @@ struct fs2cs_grad_ctx {
    nir_def *py_f;
    nir_def *px_f_alt;
    nir_def *py_f_alt;
+   nir_def *raw_x, *raw_y;
+   nir_def *raw_x_alt, *raw_y_alt;
    struct set *uniforms;
 };
 
@@ -744,12 +746,14 @@ fs2cs_scalar_affine_grad(nir_builder *b, nir_def *def, unsigned comp,
    if (depth > 24 || !def)
       return false;
 
-   if ((def == ctx->px_f || def == ctx->px_f_alt) && comp == 0) {
+   if (comp == 0 && (def == ctx->px_f || def == ctx->px_f_alt ||
+                     def == ctx->raw_x || def == ctx->raw_x_alt)) {
       *out_dx = nir_imm_float(b, 1.0f);
       *out_dy = nir_imm_float(b, 0.0f);
       return true;
    }
-   if ((def == ctx->py_f || def == ctx->py_f_alt) && comp == 0) {
+   if (comp == 0 && (def == ctx->py_f || def == ctx->py_f_alt ||
+                     def == ctx->raw_y || def == ctx->raw_y_alt)) {
       *out_dx = nir_imm_float(b, 0.0f);
       *out_dy = nir_imm_float(b, 1.0f);
       return true;
@@ -2106,8 +2110,14 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    nir_def *px, *py;
    emit_fs2cs_quad_coords(&b, wg_sz, origin_x, origin_y, &px, &py);
 
-   nir_def *px_f = nir_fadd_imm(&b, nir_i2f32(&b, px), 0.5f);
-   nir_def *py_f = nir_fadd_imm(&b, nir_i2f32(&b, py), 0.5f);
+   /* nir_lower_wpos_center already adds the sample position in the FS.
+    * Supply the integer pixel as a float to load_frag_coord, but evaluate
+    * coverage, depth and interpolation at the pixel center.
+    */
+   nir_def *raw_x = nir_i2f32(&b, px);
+   nir_def *raw_y = nir_i2f32(&b, py);
+   nir_def *px_f = nir_fadd_imm(&b, raw_x, 0.5f);
+   nir_def *py_f = nir_fadd_imm(&b, raw_y, 0.5f);
 
    /* Assemble 1 or 2 triangles according to Vulkan topology & provoking rules. */
    unsigned t0_v[3] = {0, 1, 2};
@@ -2319,11 +2329,14 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
     * - Slow branch (!full_cover): exact general homogeneous rasterizer. */
    nir_def *px_fast = NULL, *py_fast = NULL;
    nir_def *px_f_fast = NULL, *py_f_fast = NULL;
+   nir_def *raw_x_fast, *raw_y_fast;
    nir_if *full_cover_if = nir_push_if(&b, full_cover);
    {
       emit_fs2cs_quad_coords(&b, wg_sz, origin_x, origin_y, &px_fast, &py_fast);
-      px_f_fast = nir_fadd_imm(&b, nir_i2f32(&b, px_fast), 0.5f);
-      py_f_fast = nir_fadd_imm(&b, nir_i2f32(&b, py_fast), 0.5f);
+      raw_x_fast = nir_i2f32(&b, px_fast);
+      raw_y_fast = nir_i2f32(&b, py_fast);
+      px_f_fast = nir_fadd_imm(&b, raw_x_fast, 0.5f);
+      py_f_fast = nir_fadd_imm(&b, raw_y_fast, 0.5f);
 
       nir_def *in_disp = nir_iand(
          &b,
@@ -2350,7 +2363,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
                            nir_fclamp(&b, z_frag_f, vp_min_z, vp_max_z),
                            z_frag_f);
       nir_store_var(&b, cs_frag_coord,
-                    nir_vec4(&b, px_f_fast, py_f_fast, z_frag_f, t0s.inv_w0),
+                    nir_vec4(&b, raw_x_fast, raw_y_fast, z_frag_f, t0s.inv_w0),
                     0xf);
       nir_store_var(&b, cs_front_facing, nir_b2i32(&b, t0s.is_front), 1);
       nir_store_var(&b, cs_prim_id, nir_imm_int(&b, 0), 1);
@@ -2432,7 +2445,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       nir_def *z_frag = nir_ffma(&b, vp_z_scale, z_ndc, vp_z_bias);
       z_frag = nir_bcsel(&b, depth_clamp,
                          nir_fclamp(&b, z_frag, vp_min_z, vp_max_z), z_frag);
-      nir_def *frag_coord = nir_vec4(&b, px_f, py_f, z_frag, rhw);
+      nir_def *frag_coord = nir_vec4(&b, raw_x, raw_y, z_frag, rhw);
 
       struct hash_table *fs_remap = _mesa_pointer_hash_table_create(cs);
       nir_variable *cs_frag_coord = nir_variable_create(
@@ -2536,11 +2549,18 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
 
    struct set *non_uniform = _mesa_pointer_set_create(NULL);
    fs2cs_collect_non_uniform_defs(cs, non_uniform);
+   /* Recognize both coordinate pairs directly so the offset doesn't
+    * consume a step of the affine gradient walk for interpolated inputs.
+    */
    struct fs2cs_grad_ctx grad_ctx = {
       .px_f = px_f,
       .py_f = py_f,
       .px_f_alt = px_f_fast,
       .py_f_alt = py_f_fast,
+      .raw_x = raw_x,
+      .raw_y = raw_y,
+      .raw_x_alt = raw_x_fast,
+      .raw_y_alt = raw_y_fast,
       .uniforms = non_uniform,
    };
    NIR_PASS(_, cs, nir_shader_instructions_pass, lower_cs_derivs_and_tex,

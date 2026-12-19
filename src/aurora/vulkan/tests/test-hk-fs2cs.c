@@ -9,6 +9,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/lib/agx_tilebuffer.h"
 #include "compiler/nir/nir_builder.h"
 #include "hk_fs2cs.h"
 #include "hk_shader.h"
@@ -861,6 +862,76 @@ check_flat_f16_varying_narrowing(void)
 }
 
 static void
+check_frag_coord_center(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fragcoord_center_fs");
+   nir_def *fc = nir_load_frag_coord(&fb);
+   nir_def *x = nir_channel(&fb, fc, 0), *y = nir_channel(&fb, fc, 1);
+   nir_def *color = nir_vec4(&fb, x, y, nir_ddx(&fb, x), nir_ddy(&fb, y));
+   nir_io_semantics sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, color, nir_imm_int(&fb, 0), .io_semantics = sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   /* Match the single-sample fragment program retained for FS2CS. */
+   nir_lower_wpos_center(fb.shader);
+   agx_nir_lower_sample_intrinsics(fb.shader, false);
+
+   struct hk_fs2cs_key key = {
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 1,
+      .pbe_set = 1,
+      .rts = { make_rt_key(HK_FS2CS_RT_FLOAT, 0) },
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+
+   unsigned stores = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(cs)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+            continue;
+
+         /* Both paths must write (pixel.xy + 0.5, 1, 1). On the general
+          * path take the covered value, ignoring the clear color.
+          */
+         for (unsigned i = 0; i < 4; ++i) {
+            nir_scalar s = nir_scalar_resolved(intr->src[3].ssa, i);
+            if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel)
+               s = nir_scalar_chase_alu_src(s, 1);
+            if (i >= 2) {
+               CHECK(nir_scalar_is_const(s) && nir_scalar_as_float(s) == 1.0);
+               continue;
+            }
+            CHECK(nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fadd);
+            nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+            unsigned c = nir_scalar_is_const(a) ? 0 : 1;
+            nir_scalar offset = nir_scalar_chase_alu_src(s, c);
+            nir_scalar xy = nir_scalar_chase_alu_src(s, 1 - c);
+            CHECK(nir_scalar_is_const(offset) &&
+                  nir_scalar_as_float(offset) == 0.5);
+            CHECK(nir_scalar_is_alu(xy) &&
+                  nir_scalar_alu_op(xy) == nir_op_i2f32);
+            CHECK(nir_scalar_equal(nir_scalar_chase_alu_src(xy, 0),
+                                   nir_scalar_resolved(intr->src[1].ssa, i)));
+         }
+         stores++;
+      }
+   }
+   CHECK(stores == 2);
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vs);
+}
+
+static void
 check_depth_clamp_and_clip_separation(void)
 {
    /* Use z_ndc = 2.0 (outside [0, 1] and [-1, 1]) so depth clipping depends on
@@ -1641,6 +1712,7 @@ main(void)
    check_back_face_agx_lowering();
    check_2tri_overlap_order_t1_wins();
    check_flat_f16_varying_narrowing();
+   check_frag_coord_center();
    check_depth_clamp_and_clip_separation();
    check_mrt_and_color_map_remapping();
    check_blend_and_partial_writemask();
