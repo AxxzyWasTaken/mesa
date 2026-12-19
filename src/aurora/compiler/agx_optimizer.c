@@ -2874,21 +2874,280 @@ agx_optimizer_signext(agx_context *ctx, agx_instr **defs, agx_instr *I)
 }
 
 
+struct fadd_cmp_cand {
+   agx_instr *cmp;
+   agx_instr *fadd;
+   agx_index d;
+   agx_index z;
+   uint32_t c_bits;
+   uint8_t c_slot;
+   bool x_neg;
+   uint8_t group;
+};
+
+struct fadd_cmp_group {
+   agx_instr *first_cmp;
+   agx_index z;
+   uint32_t c_bits;
+   bool x_neg;
+   unsigned count;
+};
+
+static bool
+fadd_extract_const_f32(agx_instr **defs, unsigned alloc, agx_index src,
+                       float *val_out)
+{
+   if (src.memory || agx_channels(src) != 1)
+      return false;
+
+   float v;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      v = agx_minifloat_decode(src.value);
+   } else if (src.type == AGX_INDEX_NORMAL && src.value < alloc) {
+      const agx_instr *def = defs[src.value];
+      if (!def || def->op != AGX_OPCODE_MOV_IMM)
+         return false;
+      if (src.size == AGX_SIZE_32 && def->dest[0].size == AGX_SIZE_32)
+         v = uif(def->imm);
+      else if (src.size == AGX_SIZE_16 && def->dest[0].size == AGX_SIZE_16)
+         v = _mesa_half_to_float(def->imm);
+      else
+         return false;
+   } else {
+      return false;
+   }
+
+   if (src.abs)
+      v = fabsf(v);
+   if (src.neg)
+      v = -v;
+   if (!isfinite(v) || v == 0.0f)
+      return false;
+
+   *val_out = v;
+   return true;
+}
+
+static bool
+fcond_is_ieee_ordered(enum agx_fcond cond)
+{
+   switch (cond) {
+   case AGX_FCOND_EQ:
+   case AGX_FCOND_LT:
+   case AGX_FCOND_GT:
+   case AGX_FCOND_LE:
+   case AGX_FCOND_GE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * Factor repeated constant-offset floating comparisons against a shared
+ * dynamic comparand in the same basic block:
+ *
+ *    (C - d_i) <op> z   <==>   (C - z) <op> d_i
+ *    z <op> (C - d_i)   <==>   d_i <op> (C - z)
+ *    (d_i + C) <op> z   <==>   d_i <op> (z - C)
+ *    z <op> (d_i + C)   <==>   (z - C) <op> d_i
+ *
+ * Unrolled reverse-Z shadow PCF kernels (e.g. 48x textureGather -> 192x
+ * `(1.0 - d_i) < z`) repeat the same constant subtraction on every sample
+ * against one pixel depth `z`. Computing `z' = C - z` (or `z - C`) once per
+ * block eliminates N - 1 FADD instructions and their live temporaries while
+ * preserving IEEE NaN and +/-Inf comparison semantics for finite C.
+ */
+static void
+agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
+                              unsigned alloc)
+{
+   unsigned cmp_count = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if ((I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL) &&
+          ++cmp_count >= 2)
+         break;
+   }
+   if (cmp_count < 2)
+      return;
+
+   uint8_t stack_uses[1024];
+   uint8_t *uses =
+      alloc <= ARRAY_SIZE(stack_uses) ? stack_uses : calloc(alloc, sizeof(*uses));
+   if (!uses)
+      return;
+   if (uses == stack_uses)
+      memset(stack_uses, 0, alloc * sizeof(*uses));
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_src(I, s) {
+         unsigned v = I->src[s].value;
+         if (v < alloc && uses[v] < 2)
+            uses[v]++;
+      }
+   }
+
+   struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+
+   agx_foreach_block(ctx, block) {
+      util_dynarray_clear(&cands);
+      struct fadd_cmp_group groups[64];
+      unsigned nr_groups = 0;
+
+      agx_foreach_instr_in_block(block, I) {
+         if ((I->op != AGX_OPCODE_FCMP && I->op != AGX_OPCODE_FCMPSEL) ||
+             I->nr_dests != 1 || I->nr_srcs < 2 ||
+             !fcond_is_ieee_ordered(I->fcond))
+            continue;
+         if (I->op == AGX_OPCODE_FCMPSEL && agx_fcmpsel_is_tied_minmax(I))
+            continue;
+
+         for (unsigned c_slot = 0; c_slot < 2; ++c_slot) {
+            const agx_index lhs = I->src[c_slot];
+            const agx_index z = I->src[1 - c_slot];
+
+            if (lhs.type != AGX_INDEX_NORMAL || lhs.size != AGX_SIZE_32 ||
+                lhs.memory || lhs.abs || lhs.neg || agx_channels(lhs) != 1 ||
+                lhs.value >= alloc || uses[lhs.value] != 1)
+               continue;
+
+            if ((z.type != AGX_INDEX_NORMAL && z.type != AGX_INDEX_UNIFORM) ||
+                z.size != AGX_SIZE_32 || z.memory || z.abs ||
+                agx_channels(z) != 1)
+               continue;
+
+            if (z.type == AGX_INDEX_NORMAL) {
+               if (z.value >= alloc || uses[z.value] < 2)
+                  continue;
+               const agx_instr *zdef = defs[z.value];
+               if (zdef && zdef->op == AGX_OPCODE_MOV_IMM)
+                  continue;
+            }
+
+            agx_instr *F = defs[lhs.value];
+            if (!F || F->op != AGX_OPCODE_FADD || F->nr_dests != 1 ||
+                F->nr_srcs != 2 || F->dest[0].size != AGX_SIZE_32 ||
+                agx_channels(F->dest[0]) != 1 || F->saturate ||
+                F->no_contraction || F->round_toward_zero)
+               continue;
+
+            float c_val = 0.0f;
+            unsigned k_slot = 2;
+            for (unsigned s = 0; s < 2; ++s) {
+               if (fadd_extract_const_f32(defs, alloc, F->src[s], &c_val)) {
+                  k_slot = s;
+                  break;
+               }
+            }
+            if (k_slot >= 2)
+               continue;
+
+            const agx_index x = F->src[1 - k_slot];
+            if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+                x.memory || x.abs || agx_channels(x) != 1 || x.value >= alloc)
+               continue;
+
+            const uint32_t c_bits = fui(c_val);
+            const bool x_neg = x.neg;
+            agx_index d = x;
+            d.neg = false;
+
+            unsigned g_idx = nr_groups;
+            for (unsigned g = 0; g < nr_groups; ++g) {
+               if (groups[g].z.type == z.type && groups[g].z.value == z.value &&
+                   groups[g].z.neg == z.neg && groups[g].c_bits == c_bits &&
+                   groups[g].x_neg == x_neg) {
+                  g_idx = g;
+                  break;
+               }
+            }
+            if (g_idx == nr_groups) {
+               if (nr_groups >= ARRAY_SIZE(groups))
+                  break;
+               groups[nr_groups++] = (struct fadd_cmp_group){
+                  .first_cmp = I,
+                  .z = z,
+                  .c_bits = c_bits,
+                  .x_neg = x_neg,
+                  .count = 0,
+               };
+            }
+            groups[g_idx].count++;
+
+            struct fadd_cmp_cand cand = {
+               .cmp = I,
+               .fadd = F,
+               .d = d,
+               .z = z,
+               .c_bits = c_bits,
+               .c_slot = c_slot,
+               .x_neg = x_neg,
+               .group = (uint8_t)g_idx,
+            };
+            util_dynarray_append(&cands, cand);
+            break;
+         }
+      }
+
+      for (unsigned g = 0; g < nr_groups; ++g) {
+         const struct fadd_cmp_group *grp = &groups[g];
+         const unsigned min_count = grp->z.type == AGX_INDEX_UNIFORM ? 3u : 2u;
+         if (grp->count < min_count)
+            continue;
+
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(grp->first_cmp));
+         agx_index z_src;
+         if (grp->z.type == AGX_INDEX_UNIFORM) {
+            agx_index z_plain = grp->z;
+            z_plain.neg = false;
+            agx_index z_reg = agx_mov(&b, z_plain);
+            z_src = (grp->z.neg ^ grp->x_neg) ? agx_neg(z_reg) : z_reg;
+         } else {
+            z_src = grp->x_neg ? agx_neg(grp->z) : grp->z;
+         }
+
+         const float c_emit = grp->x_neg ? uif(grp->c_bits) : -uif(grp->c_bits);
+         agx_index c_src = agx_minifloat_exact(c_emit)
+                              ? agx_immediate_f(c_emit)
+                              : agx_mov_imm(&b, 32, fui(c_emit));
+         agx_index z_prime = agx_fadd(&b, z_src, c_src);
+
+         util_dynarray_foreach(&cands, struct fadd_cmp_cand, cand) {
+            if (cand->group != g)
+               continue;
+            if (grp->x_neg) {
+               cand->cmp->src[cand->c_slot] = z_prime;
+               cand->cmp->src[1 - cand->c_slot] = cand->d;
+            } else {
+               cand->cmp->src[cand->c_slot] = cand->d;
+               cand->cmp->src[1 - cand->c_slot] = z_prime;
+            }
+            agx_remove_instruction(cand->fadd);
+         }
+      }
+   }
+
+   util_dynarray_fini(&cands);
+   if (uses != stack_uses)
+      free(uses);
+}
+
 void
 agx_optimizer_forward(agx_context *ctx)
 {
    if (!ctx->alloc)
       return;
 
+   const unsigned initial_alloc = ctx->alloc;
    agx_instr *stack_defs[1024];
    agx_instr **defs =
-      ctx->alloc <= ARRAY_SIZE(stack_defs)
+      initial_alloc <= ARRAY_SIZE(stack_defs)
          ? stack_defs
-         : calloc(ctx->alloc, sizeof(*defs));
+         : calloc(initial_alloc, sizeof(*defs));
    if (!defs)
       return;
    if (defs == stack_defs)
-      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
+      memset(stack_defs, 0, initial_alloc * sizeof(*defs));
 
    agx_foreach_instr_global_safe(ctx, I) {
       struct agx_opcode_info info = agx_opcodes_info[I->op];
@@ -3002,6 +3261,8 @@ agx_optimizer_forward(agx_context *ctx)
       }
    }
    }
+
+   agx_optimizer_factor_fadd_cmp(ctx, defs, initial_alloc);
 
    if (defs != stack_defs)
       free(defs);
