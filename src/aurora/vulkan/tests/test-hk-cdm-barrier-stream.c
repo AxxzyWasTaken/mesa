@@ -1966,7 +1966,9 @@ test_agx3_defer_xfer_visibility_flush(void)
       fixture_fini(&f);
    }
 
-   /* 7. Wide-visibility CDM firmware (G15S) stays conservative. */
+   /* 7. G15S defers transfer visibility barriers like other single-die AGX3
+    *    chips and materializes the wide-visibility flush (0x600215fe) before
+    *    the first non-upload consumer. */
    {
       struct fixture f;
       fixture_init(&f, AGX_CHIP_G15S, 15, 0);
@@ -1981,6 +1983,9 @@ test_agx3_defer_xfer_visibility_flush(void)
       f.cs.pending_xfer_visibility_flush = false;
       hk_sync_note_xfer_write(&f.cmd, &f.cs);
       hk_CmdPipelineBarrier2(cb, &xfer_shader_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
       assert(f.cs.stats.flushes == 1);
       assert(f.cs.strong_flush_end == f.cs.current);
       assert(!f.cs.pending_xfer_visibility_flush);
@@ -2671,8 +2676,9 @@ test_wave7_cdm_flush_narrowing(void)
       {AGX_CHIP_G17G, 17, 1, true},
       {AGX_CHIP_G17S, 17, 2, true},
       {AGX_CHIP_G17C, 17, 4, true},
-      /* G15 wide-visibility firmware stays conservative. */
-      {AGX_CHIP_G15S, 15, 2, false},
+      /* G15 single-die chips participate in CDM barrier narrowing while
+       * emitting the wide-visibility flush word when a strong flush runs. */
+      {AGX_CHIP_G15S, 15, 2, true},
    };
 
    /* 1. NIR texel-buffer & lowered image-atomic detection. */
@@ -3043,11 +3049,13 @@ test_wave7_cdm_flush_narrowing(void)
       hk_CmdPipelineBarrier2(cb, &host_dep);
       assert(f.cs.strong_flush_end == f.cs.current);
 
-      p_atomic_set(&f.dev.alias_live, 1);
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &wukong_dep);
-      assert(f.cs.strong_flush_end == f.cs.current);
-      p_atomic_set(&f.dev.alias_live, 0);
+      if (hk_va_tagged_caches(agx3_chips[ci].chip)) {
+         p_atomic_set(&f.dev.alias_live, 1);
+         agx3_reset_cs_with_weak_barrier(&f);
+         hk_CmdPipelineBarrier2(cb, &wukong_dep);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         p_atomic_set(&f.dev.alias_live, 0);
+      }
 
       hk_cdm_flush_narrow_set_for_test(0);
       agx3_reset_cs_with_weak_barrier(&f);
@@ -4404,9 +4412,8 @@ test_fs2cs_stream_war_and_disjoint_att_barriers(void)
  *   the first ray-traversal dispatch materializes the deferred strong flush and
  *   clears cdm_stream_has_as_build so subsequent ray-traversal dispatches stay
  *   weak.
- * - Wide-visibility CDM firmware (G15S), dual-die chips (G17D), and ray-query
- *   shaders that also write images or read texel buffers/linear images still
- *   flush conservatively. */
+ * - Dual-die chips (G17D) and ray-query shaders that also write images or
+ *   read texel buffers/linear images still flush conservatively. */
 static void
 test_agx3_ray_traversal_ssbo_weak_barrier(void)
 {
@@ -4473,22 +4480,21 @@ test_agx3_ray_traversal_ssbo_weak_barrier(void)
       f.dev.host_alias.flush_word = 0x6000157cu;
       const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
       const bool weak_chip = agx_chip_cdm_pure_ssbo_weak(chips[i].chip);
-      const bool wide_vis = agx_chip_cdm_wide_visibility(chips[i].chip);
 
       /* 1. Pure SSBO -> barrier -> rq_cs -> barrier -> pure_cs with no AS
-       *    build in this stream: zero strong flushes on narrow pure_ssbo_weak
-       *    chips, conservative flush on wide-vis G15S and dual-die G17D. */
+       *    build in this stream: zero strong flushes on single-die
+       *    pure_ssbo_weak chips (including G15S), conservative flush on
+       *    dual-die G17D. */
       agx3_reset_cs_with_weak_barrier(&f);
       assert(!hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_cs));
       assert(hk_agx3_shader_writes_images_for_cdm(&f.cmd, &rq_img_write_cs));
-      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL) ==
-             wide_vis);
+      assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
       assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_img_write_cs,
                                                      NULL));
       assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_texel_cs,
                                                      NULL));
-      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_ro_tex_cs,
-                                                     NULL) == wide_vis);
+      assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_ro_tex_cs,
+                                                     NULL));
 
       hk_CmdPipelineBarrier2(cb, &ssbo_dep);
       if (weak_chip) {
@@ -4501,31 +4507,27 @@ test_agx3_ray_traversal_ssbo_weak_barrier(void)
                                          rq_writes_img);
          assert(!f.cmd.state.cs.cdm_stream_has_images);
          assert(!f.cmd.state.cs.cdm_stream_has_as_build);
-         if (wide_vis) {
-            assert(f.cs.stats.flushes == 1 && !f.cs.pending_ssbo_image_flush);
-         } else {
-            assert(f.cs.stats.flushes == 0 && f.cs.pending_ssbo_image_flush);
-         }
+         assert(f.cs.stats.flushes == 0 && f.cs.pending_ssbo_image_flush);
 
          /* Subsequent rq_cs -> pure_cs SSBO barrier stays weak too. */
          f.cs.current = f.stream + 128;
          f.cs.weak_barrier_end = f.cs.current;
          f.cs.stats.cmds++;
          hk_CmdPipelineBarrier2(cb, &ssbo_dep);
-         assert(f.cs.stats.flushes == (wide_vis ? 1u : 0u));
+         assert(f.cs.stats.flushes == 0u);
          assert(f.cs.pending_ssbo_image_flush);
          hk_agx3_prepare_cdm_dispatch_ex(
             &f.cmd, &f.cs,
             hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_cs, NULL),
             hk_agx3_shader_writes_images_for_cdm(&f.cmd, &pure_cs));
-         assert(f.cs.stats.flushes == (wide_vis ? 1u : 0u));
+         assert(f.cs.stats.flushes == 0u);
       } else {
          assert(f.cs.stats.flushes == 1 && !f.cs.pending_ssbo_image_flush);
       }
 
       /* 2. Ray-query shader that also samples textures respects
        *    had_linear_shader_image (does not bypass texture checks). */
-      if (weak_chip && !wide_vis) {
+      if (weak_chip) {
          p_atomic_set(&f.dev.had_linear_shader_image, 1);
          assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_ro_tex_cs,
                                                         NULL));
@@ -4535,7 +4537,7 @@ test_agx3_ray_traversal_ssbo_weak_barrier(void)
 
       /* 3. AS build -> barrier -> rq_cs MUST materialize the strong flush and
        *    clear cdm_stream_has_as_build so later rq_cs dispatches stay weak. */
-      if (weak_chip && !wide_vis) {
+      if (weak_chip) {
          agx3_reset_cs_with_weak_barrier(&f);
          f.cmd.in_meta = true;
          f.cmd.state.as_build_recording = true;

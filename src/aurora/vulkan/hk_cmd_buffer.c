@@ -3190,7 +3190,6 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    struct hk_tiled_upload_pending *p = &cmd->tiled_upload_pending;
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!p->single_address_ok || !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
-       agx_chip_cdm_wide_visibility(dev->dev.chip) ||
        HK_PERF(dev, FULLCDMBARRIER) || hk_g17p_defer_xfer_barrier_disabled() ||
        !hk_cdm_flush_recorded(dev) || cmd->sync.in_pass ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
@@ -3509,17 +3508,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
-   /* Keep wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419)
-    * on the conservative pre-narrowing barrier checks while applying the
-    * refinements on HAL200 / HAL300. */
-   const bool wide_vis_cdm = agx_chip_cdm_wide_visibility(dev->dev.chip);
    const bool fs2cs_stream =
       cs && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
    const bool no_cache_flush =
       hk_cdm_war_exec_only_enabled() &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
-      !(narrow && !wide_vis_cdm && !gfx_open && !fs2cs_stream
+      !(narrow && !gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
    const bool disjoint_fs2cs_att_only =
@@ -3536,11 +3531,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                     HK_SYNC_GFX_VTX_UBO)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool xfer_blocks_weak =
-      (wide_vis_cdm || !narrow)
+      !narrow
          ? hk_sync_xfer_pending(&cmd->sync)
          : ((cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx);
    uint32_t ssbo_barrier_flags = 0;
-   if (narrow && !wide_vis_cdm) {
+   if (narrow) {
       if (!init)
          ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES;
       ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
@@ -3596,7 +3591,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (!no_cache_flush)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
-              !agx_chip_cdm_wide_visibility(dev->dev.chip) &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
               !hk_g17p_defer_xfer_barrier_disabled() &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
@@ -3616,8 +3610,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_xfer_visibility_flush = true;
    } else if (cs && cs->has_unflushed_xfer_write &&
               !cmd->state.cs.cdm_stream_has_images &&
-              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
-              !agx_chip_cdm_wide_visibility(dev->dev.chip) && !alias_scope &&
+              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
               !hk_g17p_defer_xfer_barrier_disabled() &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&

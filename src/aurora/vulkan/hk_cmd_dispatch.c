@@ -2535,8 +2535,7 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
    if (s->b.info.uses_ray_traversal) {
       if (!hk_cdm_flush_narrow_enabled() ||
           cmd->state.cs.cdm_stream_has_as_build ||
-          cmd->state.as_build_recording ||
-          agx_chip_cdm_wide_visibility(hk_cmd_buffer_device(cmd)->dev.chip))
+          cmd->state.as_build_recording)
          return true;
    }
 
@@ -2552,14 +2551,8 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
 
    /* Optimal 1D/2D/3D/Cube texture reads cannot legally observe bytes written
     * via a VkBuffer SSBO store; only linear shader images can share memory
-    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF.
-    *
-    * On wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419,
-    * agx_chip_cdm_wide_visibility()), keep the wide-visibility flush before
-    * any texture/image consumer. */
+    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF. */
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (agx_chip_cdm_wide_visibility(dev->dev.chip))
-      return true;
 
    if (p_atomic_read(&dev->had_linear_shader_image))
       return true;
@@ -2675,7 +2668,6 @@ hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
    return hk_g17p_indirect_weak_barrier_disabled() ||
           sparse_map_addr != 0 ||
           agx_chip_indirect_geometry_flush(dev->dev.chip) ||
-          agx_chip_cdm_wide_visibility(dev->dev.chip) ||
           !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip);
 }
 
