@@ -1749,10 +1749,9 @@ hk_g17p_texture_state_pointer(struct hk_cmd_buffer *cmd, uint64_t texture_va,
    if (!descriptor || available_B < HK_TEXTURE_DESCRIPTOR_AGX3_SIZE)
       return 0;
 
-   return hk_pool_upload(
-      cmd, descriptor,
-      MIN2(available_B, (uint32_t)sizeof(struct hk_sampled_image_descriptor)),
-      HK_G17P_TEXTURE_STATE_ALIGN);
+   return hk_pool_upload(cmd, descriptor,
+                         hk_g17p_texture_state_copy_B(available_B),
+                         HK_G17P_TEXTURE_STATE_ALIGN);
 }
 
 uint64_t
@@ -5701,20 +5700,30 @@ hk_g17p_graphics_uniform_ranges(
       __typeof__(cmd->state.gfx.g17p_combined_sampler_pointers[0]) *cached =
          &cmd->state.gfx.g17p_combined_sampler_pointers[cache_index];
       const bool stable = set && hk_g17p_static_binding(descriptors, 0);
-      const uint32_t seq = stable ? p_atomic_read(&set->update_seq) : 0;
       const bool copied = pointers[0] & (HK_G17P_TEXTURE_STATE_ALIGN - 1);
+      /* At least 32 of these bytes were bounds-checked above. */
+      const uint8_t *source =
+         (const uint8_t *)set_map + binding->texture_offset_B;
+      const uint32_t source_B =
+         hk_g17p_texture_state_copy_B(set_size - binding->texture_offset_B);
+      /* A misaligned texture state is a copy of source_B bytes, the texture
+       * word and the software fields that descriptor crawls read through
+       * the same pointer. The copy is a function of those bytes alone, so it
+       * is current while they are, however set 0 is bound and whatever else
+       * in it was written; reusing it keeps the pointer pair's address and
+       * with it the Ioto program. Launch replay of a static set 0
+       * (HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER) still checks update_seq. */
       uint64_t pointers_va;
       if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
           !memcmp(cached->pointers, pointers, sizeof(pointers)) &&
-          (!copied || (stable && cached->set == set &&
-                       cached->update_seq == seq))) {
+          (!copied || (cached->source_B == source_B &&
+                       !memcmp(cached->source, source, source_B)))) {
          pointers_va = cached->address;
       } else {
          /* Publish the aligned state, retaining the original key. */
          const uint64_t published[2] = {
             hk_g17p_texture_state_pointer(
-               cmd, pointers[0],
-               (const uint8_t *)set_map + binding->texture_offset_B,
+               cmd, pointers[0], source,
                set_size - binding->texture_offset_B),
             pointers[1],
          };
@@ -5725,8 +5734,9 @@ hk_g17p_graphics_uniform_ranges(
             memcpy(cached->pointers, pointers, sizeof(pointers));
             memcpy(cached->published, published, sizeof(published));
             cached->address = pointers_va;
-            cached->set = stable ? set : NULL;
-            cached->update_seq = seq;
+            cached->source_B = copied ? source_B : 0;
+            if (copied)
+               memcpy(cached->source, source, source_B);
             hk_g17p_combined_sampler_set_valid(&cmd->state.gfx, cache_index,
                                                true);
             cmd->g17p_gfx_caches_used = true;
