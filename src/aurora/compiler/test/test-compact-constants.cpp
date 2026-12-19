@@ -134,3 +134,42 @@ TEST_F(CompactConstants, Agx3ModifiedSrsqrtKeepsWordConstant)
       }
    }
 }
+
+TEST_F(CompactConstants, PromoteConstantsPacksHalfIntoAlignmentHole)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX2;
+   struct agx_shader_info info = {};
+   b->shader->key = key;
+   b->shader->out = &info;
+
+   agx_index x16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index x32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   /* Priority order: h1 (3 uses) -> u0, w (2 uses) -> aligned to u2 (leaving
+    * u1 as a 16-bit alignment hole), h2 (1 use) -> packs into u1 instead of
+    * growing push_count/rodata.size_16 to 5. */
+   agx_index h1 = agx_mov_imm(b, 16, 0x3c00);
+   agx_index w = agx_mov_imm(b, 32, 0x41200000);
+   agx_index h2 = agx_mov_imm(b, 16, 0x4000);
+
+   agx_index a16 = agx_hadd(b, x16, h1);
+   a16 = agx_hadd(b, a16, h1);
+   a16 = agx_hadd(b, a16, h1);
+   agx_index a32 = agx_fadd(b, x32, w);
+   a32 = agx_fadd(b, a32, w);
+   a16 = agx_hadd(b, a16, h2);
+   agx_unit_test(b, a16);
+   agx_unit_test(b, a32);
+
+   agx_opt_promote_constants(b->shader);
+
+   EXPECT_EQ(info.rodata.base_uniform, 0u);
+   EXPECT_EQ(info.rodata.size_16, 4u);
+   EXPECT_EQ(info.push_count, 4u);
+   EXPECT_EQ(b->shader->rodata[0], 0x3c00u);
+   EXPECT_EQ(b->shader->rodata[1], 0x4000u);
+   uint32_t word_val = 0;
+   memcpy(&word_val, &b->shader->rodata[2], sizeof(word_val));
+   EXPECT_EQ(word_val, 0x41200000u);
+}
