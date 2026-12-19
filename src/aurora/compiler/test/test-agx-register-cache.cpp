@@ -583,3 +583,79 @@ TEST(RegisterCache, Agx3bBoundsCacheWindowInLongBlock)
    EXPECT_FALSE(cold_def->dest[0].cache);
    EXPECT_TRUE(hot_def->dest[0].cache);
 }
+
+TEST(RegisterCache, Agx2RemovesRedundantPhysicalCopiesAllStages)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      mesa_shader_stage stage;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX2, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX2, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX2, MESA_SHADER_VERTEX},
+   };
+
+   for (const auto &c : cases) {
+      Shader s(c.enc);
+      agx_builder *b = s.b;
+      b->shader->stage = c.stage;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* Back-to-back identical MOV_IMM and BITOP(UTIL_LUT2(a)) copies should
+       * each collapse to a single instruction without extending live ranges. */
+      agx_mov_imm_to(b, reg(0), 0x4242);
+      agx_bitop_to(b, reg(6), reg(4), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(8), reg(0), reg(6), 0);
+      agx_mov_imm_to(b, reg(0), 0x4242);
+      agx_bitop_to(b, reg(6), reg(4), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(10), reg(8), reg(0), 0);
+      agx_iadd_to(b, reg(12), reg(10), reg(6), 0);
+      agx_unit_test(b, reg(12));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned mov_imms = 0, movs = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x4242)
+            mov_imms++;
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            movs++;
+      }
+      EXPECT_EQ(mov_imms, 1u);
+      EXPECT_EQ(movs, 1u);
+   }
+}
+
+TEST(RegisterCache, Agx2CachesLoopCompareCounterAcrossBackEdge)
+{
+   Shader s(AGX_ISA_ENCODING_AGX2);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *pre = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(pre, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit);
+
+   b->cursor = agx_after_block(pre);
+   agx_mov_imm_to(b, reg(0), 0);
+   agx_mov_imm_to(b, reg(2), 16);
+
+   b->cursor = agx_after_block(hdr);
+   agx_iadd_to(b, reg(0), reg(0), agx_immediate(1), 0);
+   agx_instr *cmp =
+      agx_while_icmp(b, reg(0), reg(2), 1, AGX_ICOND_ULT, false, exit);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, reg(0));
+   agx_stop(b);
+
+   agx_opt_register_cache(b->shader);
+
+   EXPECT_TRUE(cmp->src[0].cache);
+   EXPECT_FALSE(cmp->src[0].discard);
+}

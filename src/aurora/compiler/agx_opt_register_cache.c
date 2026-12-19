@@ -19,9 +19,9 @@
 /* Remove bit-identical overwrites only after allocation, without extending
  * allocation live ranges. The cache pass below recomputes all use hints. */
 static void
-agx3_remove_redundant_physical_copies(agx_context *ctx)
+agx_remove_redundant_physical_copies(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+   if (ctx->is_preamble)
       return;
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        ctx->stage != MESA_SHADER_FRAGMENT)
@@ -1106,11 +1106,12 @@ agx_compute_register_cache(agx_context *ctx)
 
       /* Live-set at each point in the program */
       BITSET_DECLARE(live, AGX_NUM_REGS);
-      memcpy(live, block->reg_live_out, sizeof(live));
       if (physical) {
          memcpy(live,
                 phys.live_out + (size_t)phys.pos[block->index] * phys.words,
                 sizeof(live));
+      } else {
+         memcpy(live, block->reg_live_out, sizeof(live));
       }
 
       /* Set of registers read "soon" by an ALU instruction. These are
@@ -1123,7 +1124,9 @@ agx_compute_register_cache(agx_context *ctx)
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
       const uint32_t agx3b_cache_window = 16;
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
-      uint32_t next_alu_read[AGX_NUM_REGS] = {0};
+      uint32_t next_alu_read[AGX_NUM_REGS];
+      if (bound_agx3b_cache)
+         memset(next_alu_read, 0, sizeof(next_alu_read));
       uint32_t alu_pos = 1;
 
       agx_foreach_instr_in_block_rev(block, I) {
@@ -1249,9 +1252,6 @@ agx_compute_register_cache(agx_context *ctx)
     * reads are at the top of the loop, across the back edge. Cache a loop
     * compare's register source when the loop header reads it with an ALU
     * instruction before writing it, unless this read is its last use. */
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
-      return;
-
    agx_foreach_block(ctx, block) {
       agx_block *header = NULL;
       agx_foreach_successor(block, succ) {
@@ -1306,6 +1306,6 @@ agx_compute_register_cache(agx_context *ctx)
 void
 agx_opt_register_cache(agx_context *ctx)
 {
-   agx3_remove_redundant_physical_copies(ctx);
+   agx_remove_redundant_physical_copies(ctx);
    agx_compute_register_cache(ctx);
 }
