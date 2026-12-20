@@ -1699,6 +1699,7 @@ frag_img_barriers_recompute(struct hk_sync_state *st)
    st->frag_img_barrier_bloom = bloom;
    st->frag_img_barrier_max_vdm = max_vdm;
    st->frag_img_barrier_vtx_max_vdm = vtx_max_vdm;
+   st->def_img_barrier_gen++;
 }
 
 static void
@@ -1708,6 +1709,7 @@ frag_img_barriers_clear(struct hk_sync_state *st)
    st->frag_img_barrier_bloom = 0;
    st->frag_img_barrier_max_vdm = NULL;
    st->frag_img_barrier_vtx_max_vdm = NULL;
+   st->def_img_barrier_gen++;
 }
 
 static void
@@ -1819,6 +1821,7 @@ sync_defer_frag_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cut,
             st->frag_img_barrier_vtx_max_vdm =
                hk_sync_later(st->frag_img_barrier_vtx_max_vdm,
                              st->frag_img_barriers[i].vdm_cut);
+         st->def_img_barrier_gen++;
          return true;
       }
    }
@@ -1836,32 +1839,66 @@ sync_defer_frag_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cut,
    if (need_vtx)
       st->frag_img_barrier_vtx_max_vdm =
          hk_sync_later(st->frag_img_barrier_vtx_max_vdm, vdm_cut);
+   st->def_img_barrier_gen++;
    return true;
 }
 
 static void
 cdm_ro_img_barriers_recompute(struct hk_sync_state *st)
 {
-   uint64_t bloom = 0;
-   uint16_t prior = 0;
-   struct hk_cs *max_cdm = NULL;
+   uint8_t frag_count = 0;
+   uint8_t vtx_count = 0;
+   uint64_t frag_bloom = 0;
+   uint64_t vtx_bloom = 0;
+   uint16_t frag_prior = 0;
+   uint16_t vtx_prior = 0;
+   struct hk_cs *frag_max_cdm = NULL;
+   struct hk_cs *vtx_max_cdm = NULL;
    for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
-      bloom |= st->cdm_ro_img_barriers[i].img_bloom;
-      prior |= st->cdm_ro_img_barriers[i].cdm_prior;
-      max_cdm = hk_sync_later(max_cdm, st->cdm_ro_img_barriers[i].cdm_cut);
+      const struct hk_sync_cdm_ro_img_barrier *e = &st->cdm_ro_img_barriers[i];
+      if (e->pending_stages & HK_SYNC_CDM_RO_STAGE_FRAG) {
+         frag_count++;
+         frag_bloom |= e->img_bloom;
+         frag_prior |= e->cdm_prior;
+         frag_max_cdm = hk_sync_later(frag_max_cdm, e->cdm_cut);
+      }
+      if (e->pending_stages & HK_SYNC_CDM_RO_STAGE_VTX) {
+         vtx_count++;
+         vtx_bloom |= e->img_bloom;
+         vtx_prior |= e->cdm_prior;
+         vtx_max_cdm = hk_sync_later(vtx_max_cdm, e->cdm_cut);
+      }
    }
-   st->cdm_ro_img_barrier_bloom = bloom;
-   st->cdm_ro_img_barrier_prior = prior;
-   st->cdm_ro_img_barrier_max_cdm = max_cdm;
+   st->cdm_ro_img_barrier_frag_count = frag_count;
+   st->cdm_ro_img_barrier_vtx_count = vtx_count;
+   st->cdm_ro_img_barrier_frag_bloom = frag_bloom;
+   st->cdm_ro_img_barrier_vtx_bloom = vtx_bloom;
+   st->cdm_ro_img_barrier_frag_prior = frag_prior;
+   st->cdm_ro_img_barrier_vtx_prior = vtx_prior;
+   st->cdm_ro_img_barrier_frag_max_cdm = frag_max_cdm;
+   st->cdm_ro_img_barrier_vtx_max_cdm = vtx_max_cdm;
+   st->cdm_ro_img_barrier_bloom = frag_bloom | vtx_bloom;
+   st->cdm_ro_img_barrier_prior = frag_prior | vtx_prior;
+   st->cdm_ro_img_barrier_max_cdm = hk_sync_later(frag_max_cdm, vtx_max_cdm);
+   st->def_img_barrier_gen++;
 }
 
 static void
 cdm_ro_img_barriers_clear(struct hk_sync_state *st)
 {
    st->cdm_ro_img_barrier_count = 0;
+   st->cdm_ro_img_barrier_frag_count = 0;
+   st->cdm_ro_img_barrier_vtx_count = 0;
    st->cdm_ro_img_barrier_prior = 0;
+   st->cdm_ro_img_barrier_frag_prior = 0;
+   st->cdm_ro_img_barrier_vtx_prior = 0;
    st->cdm_ro_img_barrier_bloom = 0;
+   st->cdm_ro_img_barrier_frag_bloom = 0;
+   st->cdm_ro_img_barrier_vtx_bloom = 0;
    st->cdm_ro_img_barrier_max_cdm = NULL;
+   st->cdm_ro_img_barrier_frag_max_cdm = NULL;
+   st->cdm_ro_img_barrier_vtx_max_cdm = NULL;
+   st->def_img_barrier_gen++;
 }
 
 static void
@@ -1874,22 +1911,50 @@ cdm_ro_img_barriers_prune(struct hk_sync_state *st)
    const struct hk_sync_dep vtx =
       st->req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM];
    unsigned kept = 0;
+   bool changed = false;
    for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
-      const struct hk_sync_cdm_ro_img_barrier e = st->cdm_ro_img_barriers[i];
-      if (!e.cdm_cut && !e.cdm_prior)
+      struct hk_sync_cdm_ro_img_barrier e = st->cdm_ro_img_barriers[i];
+      if (!e.cdm_cut && !e.cdm_prior) {
+         changed = true;
          continue;
-      const bool frag_cov =
-         (!e.cdm_cut ||
-          (frag.cut && frag.cut->sync.seq >= e.cdm_cut->sync.seq)) &&
-         (frag.prior & e.cdm_prior) == e.cdm_prior;
-      const bool vtx_cov =
-         (!e.cdm_cut ||
-          (vtx.cut && vtx.cut->sync.seq >= e.cdm_cut->sync.seq)) &&
-         (vtx.prior & e.cdm_prior) == e.cdm_prior &&
-         (st->cdm_img_bloom & e.img_bloom) == e.img_bloom;
-      if (frag_cov && vtx_cov)
+      }
+      if ((e.pending_stages & HK_SYNC_CDM_RO_STAGE_FRAG) &&
+          (!e.cdm_cut ||
+           (frag.cut && frag.cut->sync.seq >= e.cdm_cut->sync.seq)) &&
+          (frag.prior & e.cdm_prior) == e.cdm_prior) {
+         e.pending_stages &= ~HK_SYNC_CDM_RO_STAGE_FRAG;
+         changed = true;
+      }
+      if ((e.pending_stages & HK_SYNC_CDM_RO_STAGE_VTX) &&
+          (!e.cdm_cut ||
+           (vtx.cut && vtx.cut->sync.seq >= e.cdm_cut->sync.seq)) &&
+          (vtx.prior & e.cdm_prior) == e.cdm_prior &&
+          (st->cdm_img_bloom & e.img_bloom) == e.img_bloom) {
+         e.pending_stages &= ~HK_SYNC_CDM_RO_STAGE_VTX;
+         changed = true;
+      }
+      if (!e.pending_stages) {
+         changed = true;
          continue;
+      }
       st->cdm_ro_img_barriers[kept++] = e;
+   }
+   if (changed) {
+      st->cdm_ro_img_barrier_count = kept;
+      cdm_ro_img_barriers_recompute(st);
+   }
+}
+
+static void
+cdm_ro_img_barriers_prune_mask(struct hk_sync_state *st, uint16_t drop_mask)
+{
+   if (!drop_mask || !st->cdm_ro_img_barrier_count)
+      return;
+   unsigned kept = 0;
+   for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
+      if (drop_mask & BITFIELD_BIT(i))
+         continue;
+      st->cdm_ro_img_barriers[kept++] = st->cdm_ro_img_barriers[i];
    }
    if (kept != st->cdm_ro_img_barrier_count) {
       st->cdm_ro_img_barrier_count = kept;
@@ -1923,30 +1988,51 @@ cdm_ro_img_barriers_replace_stream(struct hk_sync_state *st,
 static void
 cdm_ro_img_dep_for_bloom(const struct hk_cmd_buffer *cmd,
                          const struct hk_cs *cs, uint64_t bloom,
-                         struct hk_sync_dep *out)
+                         uint8_t stage_mask, struct hk_sync_dep *out)
 {
    *out = (struct hk_sync_dep){0};
    const struct hk_sync_state *st = &cmd->sync;
-   if (!st->cdm_ro_img_barrier_count ||
-       !(bloom & st->cdm_ro_img_barrier_bloom))
+   uint8_t count;
+   uint64_t mask_bloom;
+   uint16_t mask_prior;
+   struct hk_cs *mask_max_cdm;
+   if (stage_mask == HK_SYNC_CDM_RO_STAGE_FRAG) {
+      count = st->cdm_ro_img_barrier_frag_count;
+      mask_bloom = st->cdm_ro_img_barrier_frag_bloom;
+      mask_prior = st->cdm_ro_img_barrier_frag_prior;
+      mask_max_cdm = st->cdm_ro_img_barrier_frag_max_cdm;
+   } else if (stage_mask == HK_SYNC_CDM_RO_STAGE_VTX) {
+      count = st->cdm_ro_img_barrier_vtx_count;
+      mask_bloom = st->cdm_ro_img_barrier_vtx_bloom;
+      mask_prior = st->cdm_ro_img_barrier_vtx_prior;
+      mask_max_cdm = st->cdm_ro_img_barrier_vtx_max_cdm;
+   } else {
+      count = st->cdm_ro_img_barrier_count;
+      mask_bloom = st->cdm_ro_img_barrier_bloom;
+      mask_prior = st->cdm_ro_img_barrier_prior;
+      mask_max_cdm = st->cdm_ro_img_barrier_max_cdm;
+   }
+   if (!count || !(bloom & mask_bloom))
       return;
    if (bloom == UINT64_MAX) {
-      out->prior = st->cdm_ro_img_barrier_prior;
-      if (st->cdm_ro_img_barrier_max_cdm &&
-          (!cs || hk_sync_before(st->cdm_ro_img_barrier_max_cdm, cs))) {
-         out->cut = st->cdm_ro_img_barrier_max_cdm;
+      out->prior = mask_prior;
+      if (mask_max_cdm && (!cs || hk_sync_before(mask_max_cdm, cs))) {
+         out->cut = mask_max_cdm;
          return;
       }
       for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
-         struct hk_cs *cut = st->cdm_ro_img_barriers[i].cdm_cut;
-         if (cut && (!cs || hk_sync_before(cut, cs)))
-            out->cut = hk_sync_later(out->cut, cut);
+         const struct hk_sync_cdm_ro_img_barrier *e =
+            &st->cdm_ro_img_barriers[i];
+         if (!(e->pending_stages & stage_mask))
+            continue;
+         if (e->cdm_cut && (!cs || hk_sync_before(e->cdm_cut, cs)))
+            out->cut = hk_sync_later(out->cut, e->cdm_cut);
       }
       return;
    }
    for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
       const struct hk_sync_cdm_ro_img_barrier *e = &st->cdm_ro_img_barriers[i];
-      if (!(bloom & e->img_bloom))
+      if (!(e->pending_stages & stage_mask) || !(bloom & e->img_bloom))
          continue;
       if (e->cdm_cut && (!cs || hk_sync_before(e->cdm_cut, cs)))
          out->cut = hk_sync_later(out->cut, e->cdm_cut);
@@ -1956,7 +2042,8 @@ cdm_ro_img_dep_for_bloom(const struct hk_cmd_buffer *cmd,
 
 static bool
 sync_defer_cdm_ro_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cdm_cut,
-                              uint16_t cdm_prior, uint64_t img_bloom)
+                              uint16_t cdm_prior, uint64_t img_bloom,
+                              uint64_t img_va)
 {
    struct hk_sync_state *st = &cmd->sync;
    const struct hk_sync_dep frag =
@@ -1970,16 +2057,20 @@ sync_defer_cdm_ro_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cdm_cut,
       (!cdm_cut || (vtx.cut && vtx.cut->sync.seq >= cdm_cut->sync.seq)) &&
       (vtx.prior & cdm_prior) == cdm_prior &&
       (st->cdm_img_bloom & img_bloom) == img_bloom;
-   if (frag_cov && vtx_cov)
+   const uint8_t need_stages =
+      (frag_cov ? 0 : HK_SYNC_CDM_RO_STAGE_FRAG) |
+      (vtx_cov ? 0 : HK_SYNC_CDM_RO_STAGE_VTX);
+   if (!need_stages)
       return true;
    for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
       if (st->cdm_ro_img_barriers[i].img_bloom == img_bloom) {
-         st->cdm_ro_img_barriers[i].cdm_cut =
-            hk_sync_later(st->cdm_ro_img_barriers[i].cdm_cut, cdm_cut);
-         st->cdm_ro_img_barriers[i].cdm_prior |= cdm_prior;
-         st->cdm_ro_img_barrier_max_cdm =
-            hk_sync_later(st->cdm_ro_img_barrier_max_cdm, cdm_cut);
-         st->cdm_ro_img_barrier_prior |= cdm_prior;
+         struct hk_sync_cdm_ro_img_barrier *e = &st->cdm_ro_img_barriers[i];
+         e->cdm_cut = hk_sync_later(e->cdm_cut, cdm_cut);
+         e->cdm_prior |= cdm_prior;
+         e->pending_stages |= need_stages;
+         if (e->img_va != img_va)
+            e->img_va = 0;
+         cdm_ro_img_barriers_recompute(st);
          return true;
       }
    }
@@ -1989,12 +2080,11 @@ sync_defer_cdm_ro_img_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cdm_cut,
       (struct hk_sync_cdm_ro_img_barrier){
          .cdm_cut = cdm_cut,
          .img_bloom = img_bloom,
+         .img_va = img_va,
          .cdm_prior = cdm_prior,
+         .pending_stages = need_stages,
       };
-   st->cdm_ro_img_barrier_bloom |= img_bloom;
-   st->cdm_ro_img_barrier_prior |= cdm_prior;
-   st->cdm_ro_img_barrier_max_cdm =
-      hk_sync_later(st->cdm_ro_img_barrier_max_cdm, cdm_cut);
+   cdm_ro_img_barriers_recompute(st);
    return true;
 }
 
@@ -2004,14 +2094,23 @@ hk_sync_fold_cdm_ro_img_barriers(struct hk_cmd_buffer *cmd)
    struct hk_sync_state *st = &cmd->sync;
    if (!st->cdm_ro_img_barrier_count)
       return;
-   const struct hk_sync_dep dep = {
-      .cut = st->cdm_ro_img_barrier_max_cdm,
-      .prior = st->cdm_ro_img_barrier_prior,
-   };
-   if (dep.cut || dep.prior) {
-      dep_max(&st->req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_CDM], &dep);
-      dep_max(&st->req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM], &dep);
-      st->cdm_img_bloom |= st->cdm_ro_img_barrier_bloom ?: UINT64_MAX;
+   if (st->cdm_ro_img_barrier_frag_count) {
+      const struct hk_sync_dep fdep = {
+         .cut = st->cdm_ro_img_barrier_frag_max_cdm,
+         .prior = st->cdm_ro_img_barrier_frag_prior,
+      };
+      if (fdep.cut || fdep.prior)
+         dep_max(&st->req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_CDM], &fdep);
+   }
+   if (st->cdm_ro_img_barrier_vtx_count) {
+      const struct hk_sync_dep vdep = {
+         .cut = st->cdm_ro_img_barrier_vtx_max_cdm,
+         .prior = st->cdm_ro_img_barrier_vtx_prior,
+      };
+      if (vdep.cut || vdep.prior) {
+         dep_max(&st->req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM], &vdep);
+         st->cdm_img_bloom |= st->cdm_ro_img_barrier_vtx_bloom ?: UINT64_MAX;
+      }
    }
    cdm_ro_img_barriers_clear(st);
    st->epoch++;
@@ -2898,6 +2997,26 @@ image_barrier_is_cdm_ro_omitting_gfx(const struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static bool
+image_barrier_covers_full_subresource(const struct vk_image *img,
+                                      const VkImageSubresourceRange *r)
+{
+   if (img->aspects && r->aspectMask &&
+       (r->aspectMask & img->aspects) != img->aspects)
+      return false;
+   const uint32_t mips = img->mip_levels ? img->mip_levels : 1;
+   const uint32_t layers = img->array_layers ? img->array_layers : 1;
+   const bool full_mips =
+      r->baseMipLevel == 0 &&
+      (r->levelCount == 0 || r->levelCount == VK_REMAINING_MIP_LEVELS ||
+       r->levelCount >= mips);
+   const bool full_layers =
+      r->baseArrayLayer == 0 &&
+      (r->layerCount == 0 || r->layerCount == VK_REMAINING_ARRAY_LAYERS ||
+       r->layerCount >= layers);
+   return full_mips && full_layers;
+}
+
 static void
 sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info,
@@ -2913,7 +3032,9 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
                                  uint64_t *att_transition_bloom_out,
                                  uint64_t *frag_img_read_bloom_out,
                                  bool *frag_img_has_vtx_out,
-                                 uint64_t *cdm_ro_img_bloom_out)
+                                 uint64_t *cdm_ro_img_bloom_out,
+                                 uint64_t *cdm_ro_img_va_out,
+                                 uint16_t *cdm_ro_prune_mask_out)
 {
    memset(src_for_dst, 0, HK_SYNC_NUM_KINDS * sizeof(src_for_dst[0]));
    memset(vdm_bloom_for_dst, 0, HK_SYNC_NUM_KINDS * sizeof(uint64_t));
@@ -2930,6 +3051,10 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
       *frag_img_has_vtx_out = false;
    if (cdm_ro_img_bloom_out)
       *cdm_ro_img_bloom_out = 0;
+   if (cdm_ro_img_va_out)
+      *cdm_ro_img_va_out = 0;
+   if (cdm_ro_prune_mask_out)
+      *cdm_ro_prune_mask_out = 0;
    bool att_only_bloom_ok = true;
    uint64_t att_only_vdm_bloom = 0;
    bool vdm_bloom_ok[HK_SYNC_NUM_KINDS];
@@ -3027,6 +3152,31 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
          *att_transition_bloom_out |=
             t_img ? hk_image_att_bloom_cmd(cmd, t_img) : UINT64_MAX;
       }
+      if (cdm_ro_prune_mask_out && cmd->sync.cdm_ro_img_barrier_count &&
+          b->newLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+          b->newLayout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) {
+         VK_FROM_HANDLE(vk_image, p_img, b->image);
+         if (p_img && !(p_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+             p_img->tiling == VK_IMAGE_TILING_OPTIMAL &&
+             image_barrier_covers_full_subresource(p_img,
+                                                   &b->subresourceRange)) {
+            const struct hk_image *hk_p =
+               container_of(p_img, struct hk_image, vk);
+            const uint64_t p_va =
+               hk_p->plane_count == 1 ? hk_p->planes[0].addr : 0;
+            const uint64_t p_bloom = p_va ? hk_sync_image_bloom(p_va) : 0;
+            if (p_bloom && (p_bloom & cmd->sync.cdm_ro_img_barrier_bloom) &&
+                hk_image_att_bloom_cmd(cmd, p_img) == p_bloom) {
+               for (unsigned j = 0; j < cmd->sync.cdm_ro_img_barrier_count;
+                    ++j) {
+                  const struct hk_sync_cdm_ro_img_barrier *e =
+                     &cmd->sync.cdm_ro_img_barriers[j];
+                  if (e->img_va == p_va && e->img_bloom == p_bloom)
+                     *cdm_ro_prune_mask_out |= (uint16_t)BITFIELD_BIT(j);
+               }
+            }
+         }
+      }
       if (cdm_ro_img_bloom_out &&
           image_barrier_is_cdm_ro_omitting_gfx(cmd, b, s, d)) {
          VK_FROM_HANDLE(vk_image, c_img, b->image);
@@ -3034,6 +3184,20 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
             (c_img && !(c_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
                ? (hk_image_att_bloom_cmd(cmd, c_img) ?: UINT64_MAX)
                : UINT64_MAX;
+         uint64_t c_va = 0;
+         if (c_img && !(c_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+             c_bloom != UINT64_MAX && (c_bloom & (c_bloom - 1)) == 0) {
+            const struct hk_image *hk_c =
+               container_of(c_img, struct hk_image, vk);
+            if (hk_c->plane_count == 1)
+               c_va = hk_c->planes[0].addr;
+         }
+         if (cdm_ro_img_va_out) {
+            if (*cdm_ro_img_bloom_out == 0)
+               *cdm_ro_img_va_out = c_va;
+            else if (*cdm_ro_img_va_out != c_va)
+               *cdm_ro_img_va_out = 0;
+         }
          *cdm_ro_img_bloom_out |= c_bloom;
       }
       if (!s || !d)
@@ -3175,6 +3339,8 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
    uint64_t frag_img_read_bloom = 0;
    bool frag_img_has_vtx = false;
    uint64_t cdm_ro_img_bloom = 0;
+   uint64_t cdm_ro_img_va = 0;
+   uint16_t cdm_ro_prune_mask = 0;
    sync_collect_dependency_barriers(
       cmd, info, image_class, src_for_dst, vdm_bloom_for_dst,
       xfer_bloom_for_dst, &cdm_img_bloom, &cdm_gfx_img_bloom, &gfx_may_sync_img,
@@ -3183,7 +3349,11 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
       narrow_att ? &att_transition_bloom : NULL,
       (narrow_att && !cmd->state.uses_events) ? &frag_img_read_bloom : NULL,
       (narrow_att && !cmd->state.uses_events) ? &frag_img_has_vtx : NULL,
-      !in_pass ? &cdm_ro_img_bloom : NULL);
+      !in_pass ? &cdm_ro_img_bloom : NULL,
+      !in_pass ? &cdm_ro_img_va : NULL,
+      !in_pass ? &cdm_ro_prune_mask : NULL);
+   if (cdm_ro_prune_mask)
+      cdm_ro_img_barriers_prune_mask(&cmd->sync, cdm_ro_prune_mask);
    if (narrow_att) {
       const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
       if ((src_for_dst[frag_k] & HK_SYNC_GFX) && !vdm_bloom_for_dst[frag_k]) {
@@ -3355,7 +3525,7 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
          if (can_defer &&
              sync_defer_cdm_ro_img_barrier(cmd, dep[HK_SYNC_CDM].cut,
                                            dep[HK_SYNC_CDM].prior,
-                                           cdm_ro_img_bloom)) {
+                                           cdm_ro_img_bloom, cdm_ro_img_va)) {
             cmd->sync.epoch++;
          } else {
             uint64_t fold_bloom = cdm_ro_img_bloom;
@@ -3430,7 +3600,8 @@ hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
    sync_collect_dependency_barriers(cmd, info, image_class, src_for_dst,
                                     vdm_bloom_for_dst, xfer_bloom_for_dst,
                                     &cdm_img_bloom, &cdm_gfx_img_bloom, NULL,
-                                    NULL, NULL, NULL, NULL, NULL, NULL);
+                                    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                    NULL);
 
    struct hk_sync_dep pass_req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    const bool has_pass_req = st->pass_req_mask != 0;
@@ -3647,8 +3818,8 @@ hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool check_vdm =
       st->frag_img_barrier_count && (read_bloom & st->frag_img_barrier_bloom);
    const bool check_cdm =
-      st->cdm_ro_img_barrier_count &&
-      (read_bloom & st->cdm_ro_img_barrier_bloom);
+      st->cdm_ro_img_barrier_frag_count &&
+      (read_bloom & st->cdm_ro_img_barrier_frag_bloom);
    if (!check_vdm && !check_cdm)
       return;
    assert(cs->type == HK_CS_VDM);
@@ -3682,7 +3853,8 @@ hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_sync_dep cdm_dep = {0};
    if (check_cdm) {
-      cdm_ro_img_dep_for_bloom(cmd, cs, read_bloom, &cdm_dep);
+      cdm_ro_img_dep_for_bloom(cmd, cs, read_bloom, HK_SYNC_CDM_RO_STAGE_FRAG,
+                               &cdm_dep);
       if (cdm_dep.cut && cs->sync.dep[HK_SYNC_CDM].cut &&
           cs->sync.dep[HK_SYNC_CDM].cut->sync.seq >= cdm_dep.cut->sync.seq)
          cdm_dep.cut = NULL;
@@ -3731,7 +3903,8 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (vtx_def)
       dep[HK_SYNC_VDM].cut = hk_sync_later(dep[HK_SYNC_VDM].cut, vtx_def);
    struct hk_sync_dep cdm_def;
-   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, &cdm_def);
+   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_VTX,
+                            &cdm_def);
    dep_max(&dep[HK_SYNC_CDM], &cdm_def);
    clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
@@ -3742,7 +3915,8 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (pvtx)
          pdep[HK_SYNC_VDM].cut = hk_sync_later(pdep[HK_SYNC_VDM].cut, pvtx);
       struct hk_sync_dep pcdm;
-      cdm_ro_img_dep_for_bloom(cmd, pre, UINT64_MAX, &pcdm);
+      cdm_ro_img_dep_for_bloom(cmd, pre, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_VTX,
+                               &pcdm);
       dep_max(&pdep[HK_SYNC_CDM], &pcdm);
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
@@ -3780,7 +3954,8 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       dep[HK_SYNC_VDM].cut =
          hk_sync_later(dep[HK_SYNC_VDM].cut, cmd->sync.att_barrier_vdm);
    struct hk_sync_dep cdm_def;
-   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, &cdm_def);
+   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_ALL,
+                            &cdm_def);
    dep_max(&dep[HK_SYNC_CDM], &cdm_def);
    clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
@@ -3791,7 +3966,8 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          pdep[HK_SYNC_VDM].cut =
             hk_sync_later(pdep[HK_SYNC_VDM].cut, cmd->sync.att_barrier_vdm);
       struct hk_sync_dep pcdm;
-      cdm_ro_img_dep_for_bloom(cmd, pre, UINT64_MAX, &pcdm);
+      cdm_ro_img_dep_for_bloom(cmd, pre, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_ALL,
+                               &pcdm);
       dep_max(&pdep[HK_SYNC_CDM], &pcdm);
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
@@ -3876,7 +4052,8 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_cs *vtx_def =
       frag_img_vtx_vdm_cut(cmd, cs, cs->sync.vtx_img_bloom);
    struct hk_sync_dep cdm_def;
-   cdm_ro_img_dep_for_bloom(cmd, cs, cs->sync.vtx_img_bloom, &cdm_def);
+   cdm_ro_img_dep_for_bloom(cmd, cs, cs->sync.vtx_img_bloom,
+                            HK_SYNC_CDM_RO_STAGE_VTX, &cdm_def);
    if (vtx_def || cdm_def.cut || cdm_def.prior) {
       const struct hk_sync_dep vdep[HK_SYNC_NUM_SQ] = {{.cut = vtx_def},
                                                        cdm_def};
@@ -3904,7 +4081,8 @@ vertex_images_readonly_apply(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (vtx_def)
       dep[HK_SYNC_VDM].cut = hk_sync_later(dep[HK_SYNC_VDM].cut, vtx_def);
    struct hk_sync_dep cdm_def;
-   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, &cdm_def);
+   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_VTX,
+                            &cdm_def);
    dep_max(&dep[HK_SYNC_CDM], &cdm_def);
    clamp_dep_before(cmd, cs, dep, true);
 
@@ -3977,7 +4155,8 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
       dep[HK_SYNC_VDM].cut =
          hk_sync_later(dep[HK_SYNC_VDM].cut, cmd->sync.att_barrier_vdm);
    struct hk_sync_dep cdm_def;
-   cdm_ro_img_dep_for_bloom(cmd, pre_gfx, UINT64_MAX, &cdm_def);
+   cdm_ro_img_dep_for_bloom(cmd, pre_gfx, UINT64_MAX, HK_SYNC_CDM_RO_STAGE_ALL,
+                            &cdm_def);
    dep_max(&dep[HK_SYNC_CDM], &cdm_def);
    if (cmd->sync.in_pass && cmd->sync.pass_tile_last) {
       const struct hk_sync_dep tile_last = {.cut = cmd->sync.pass_tile_last};
@@ -4140,7 +4319,11 @@ hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
    if (def_cut)
       dep[HK_SYNC_VDM].cut = hk_sync_later(dep[HK_SYNC_VDM].cut, def_cut);
    struct hk_sync_dep cdm_def;
-   cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, &cdm_def);
+   cdm_ro_img_dep_for_bloom(
+      cmd, cs, UINT64_MAX,
+      (mask & HK_SYNC_GFX_FRAG) ? HK_SYNC_CDM_RO_STAGE_ALL
+                                : HK_SYNC_CDM_RO_STAGE_VTX,
+      &cdm_def);
    dep_max(&dep[HK_SYNC_CDM], &cdm_def);
    clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
@@ -4328,9 +4511,10 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                .cut = st->frag_img_barrier_vtx_max_vdm};
             dep_max(&dep[HK_SYNC_VDM], &vdef);
          }
-         if ((classes & HK_SYNC_GFX_IMG) && st->cdm_ro_img_barrier_count) {
+         if ((classes & HK_SYNC_GFX_IMG) && st->cdm_ro_img_barrier_vtx_count) {
             struct hk_sync_dep cdm_def;
-            cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, &cdm_def);
+            cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX,
+                                     HK_SYNC_CDM_RO_STAGE_VTX, &cdm_def);
             dep_max(&dep[HK_SYNC_CDM], &cdm_def);
          }
       }
@@ -4441,9 +4625,10 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             {.cut = st->att_barrier_vdm}, {0}};
          stream_wait_frag(cs, att);
       }
-      if (st->cdm_ro_img_barrier_count && (!st->in_pass || cmd->in_meta)) {
+      if (st->cdm_ro_img_barrier_frag_count && (!st->in_pass || cmd->in_meta)) {
          struct hk_sync_dep cdm_def;
-         cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX, &cdm_def);
+         cdm_ro_img_dep_for_bloom(cmd, cs, UINT64_MAX,
+                                  HK_SYNC_CDM_RO_STAGE_FRAG, &cdm_def);
          if (cdm_def.cut || cdm_def.prior) {
             const struct hk_sync_dep cdep[HK_SYNC_NUM_SQ] = {{0}, cdm_def};
             stream_wait_frag(cs, cdep);
@@ -5799,6 +5984,8 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    hk_sync_att_list_intersect(&into->sync.excl_atts, &from->sync.excl_atts);
    into->sync.vtx_img_full |= from->sync.vtx_img_full;
    into->sync.read_img_bloom |= from->sync.read_img_bloom;
+   into->sync.read_img_desc_gen = 0;
+   into->sync.read_img_def_gen = 0;
    into->sync.att_exact &= from->sync.att_exact;
    if (!into->sync.att_exact || (into->sync.kind & HK_SYNC_GFX_MEM))
       note_non_exact_gfx_vdm(cmd, into);
@@ -8623,13 +8810,17 @@ resolve_submit_single_stream(struct hk_queue *queue,
              cmd->sync.frag_img_barrier_vtx_max_vdm)
             req.cut =
                hk_sync_later(req.cut, cmd->sync.frag_img_barrier_vtx_max_vdm);
-         if (d == HK_SYNC_CDM &&
-             (BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG ||
-              BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) &&
-             cmd->sync.cdm_ro_img_barrier_count) {
-            req.cut =
-               hk_sync_later(req.cut, cmd->sync.cdm_ro_img_barrier_max_cdm);
-            req.prior |= cmd->sync.cdm_ro_img_barrier_prior;
+         if (d == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG &&
+             cmd->sync.cdm_ro_img_barrier_frag_count) {
+            req.cut = hk_sync_later(req.cut,
+                                    cmd->sync.cdm_ro_img_barrier_frag_max_cdm);
+            req.prior |= cmd->sync.cdm_ro_img_barrier_frag_prior;
+         }
+         if (d == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG &&
+             cmd->sync.cdm_ro_img_barrier_vtx_count) {
+            req.cut = hk_sync_later(req.cut,
+                                    cmd->sync.cdm_ro_img_barrier_vtx_max_cdm);
+            req.prior |= cmd->sync.cdm_ro_img_barrier_vtx_prior;
          }
          if (!req.cut && !req.prior)
             continue;
@@ -8642,8 +8833,8 @@ resolve_submit_single_stream(struct hk_queue *queue,
                (cmd->sync.req[k][d].cut || cmd->sync.req[k][d].prior)
                   ? (cmd->sync.cdm_img_bloom ?: UINT64_MAX)
                   : 0;
-            if (cmd->sync.cdm_ro_img_barrier_count)
-               bloom |= cmd->sync.cdm_ro_img_barrier_bloom ?: UINT64_MAX;
+            if (cmd->sync.cdm_ro_img_barrier_vtx_count)
+               bloom |= cmd->sync.cdm_ro_img_barrier_vtx_bloom ?: UINT64_MAX;
             if (!bloom)
                bloom = UINT64_MAX;
             if (q->tail[k][d] == 0)
@@ -9372,13 +9563,17 @@ resolve_submit_general(struct hk_queue *queue,
                 cmd->sync.frag_img_barrier_vtx_max_vdm)
                req.cut = hk_sync_later(req.cut,
                                        cmd->sync.frag_img_barrier_vtx_max_vdm);
-            if (sq == HK_SYNC_CDM &&
-                (BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG ||
-                 BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) &&
-                cmd->sync.cdm_ro_img_barrier_count) {
-               req.cut =
-                  hk_sync_later(req.cut, cmd->sync.cdm_ro_img_barrier_max_cdm);
-               req.prior |= cmd->sync.cdm_ro_img_barrier_prior;
+            if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG &&
+                cmd->sync.cdm_ro_img_barrier_frag_count) {
+               req.cut = hk_sync_later(
+                  req.cut, cmd->sync.cdm_ro_img_barrier_frag_max_cdm);
+               req.prior |= cmd->sync.cdm_ro_img_barrier_frag_prior;
+            }
+            if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG &&
+                cmd->sync.cdm_ro_img_barrier_vtx_count) {
+               req.cut = hk_sync_later(
+                  req.cut, cmd->sync.cdm_ro_img_barrier_vtx_max_cdm);
+               req.prior |= cmd->sync.cdm_ro_img_barrier_vtx_prior;
             }
             if (!req.cut && !req.prior)
                continue;
@@ -9407,9 +9602,9 @@ resolve_submit_general(struct hk_queue *queue,
                               cmd->sync.req[k][sq].prior)
                                 ? (cmd->sync.cdm_img_bloom ?: UINT64_MAX)
                                 : 0;
-                     if (cmd->sync.cdm_ro_img_barrier_count)
+                     if (cmd->sync.cdm_ro_img_barrier_vtx_count)
                         bloom |=
-                           cmd->sync.cdm_ro_img_barrier_bloom ?: UINT64_MAX;
+                           cmd->sync.cdm_ro_img_barrier_vtx_bloom ?: UINT64_MAX;
                      if (!bloom)
                         bloom = UINT64_MAX;
                   }

@@ -8185,11 +8185,43 @@ hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
    return reads_img;
 }
 
+static inline bool
+hk_sync_cs_covers_frag_img(const struct hk_cmd_buffer *cmd,
+                           const struct hk_cs *cs)
+{
+   const struct hk_sync_state *st = &cmd->sync;
+   if (!st->frag_img_barrier_count)
+      return true;
+   const struct hk_cs *cur_cut = cs->sync.dep[HK_SYNC_VDM].cut;
+   return !st->frag_img_barrier_max_vdm ||
+          (cur_cut &&
+           cur_cut->sync.seq >= st->frag_img_barrier_max_vdm->sync.seq);
+}
+
+static inline bool
+hk_sync_cs_covers_cdm_ro_frag(const struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *cs)
+{
+   const struct hk_sync_state *st = &cmd->sync;
+   if (!st->cdm_ro_img_barrier_frag_count)
+      return true;
+   const struct hk_sync_dep *cur = &cs->sync.dep[HK_SYNC_CDM];
+   if (st->cdm_ro_img_barrier_frag_max_cdm &&
+       (!cur->cut ||
+        cur->cut->sync.seq < st->cdm_ro_img_barrier_frag_max_cdm->sync.seq))
+      return false;
+   if ((cur->prior & st->cdm_ro_img_barrier_frag_prior) !=
+       st->cdm_ro_img_barrier_frag_prior)
+      return false;
+   return true;
+}
+
 /* Record the bloom of images read by any graphics stage of this render so
  * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order when
  * a later render writes one of those images as an attachment, and materialize
- * any deferred attachment->fragment-read barriers that overlap the render's
- * read set. Texel buffer descriptors mark their set gfx_img_unsafe. */
+ * any deferred attachment->fragment-read or compute->read-only barriers that
+ * overlap the render's read set. Texel buffer descriptors mark their set
+ * gfx_img_unsafe. */
 static inline void
 hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         const struct hk_shader *hw_vs,
@@ -8198,30 +8230,41 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!hk_sync_image_class(cmd))
       return;
 
-   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool load_hazard = hk_sync_load_hazard_frag(dev);
+   const bool need_frag_img =
+      unlikely(cmd->sync.frag_img_barrier_count) &&
+      !hk_sync_cs_covers_frag_img(cmd, cs);
+   const bool need_cdm_ro =
+      unlikely(cmd->sync.cdm_ro_img_barrier_frag_count) &&
+      !hk_sync_cs_covers_cdm_ro_frag(cmd, cs);
+   if (!load_hazard && !need_frag_img && !need_cdm_ro)
+      return;
 
-   if ((hk_sync_load_hazard_frag(dev) ||
-        unlikely(cmd->sync.cdm_ro_img_barrier_count)) &&
-       cs->sync.read_img_bloom != UINT64_MAX &&
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (cs->sync.read_img_bloom != UINT64_MAX &&
        (pre_raster_complex ||
         (hw_vs &&
          (hw_vs->info.reads_images || hw_vs->info.reads_texel_buffers)) ||
         (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))) {
-      if (pre_raster_complex || desc->buffer_active) {
+      if (unlikely(pre_raster_complex || desc->buffer_active)) {
          cs->sync.read_img_bloom = UINT64_MAX;
-      } else {
+         cs->sync.read_img_def_gen = 0;
+      } else if (unlikely(desc->push_dirty) ||
+                 cs->sync.read_img_desc_gen !=
+                    desc->non_dynbuf_generation + 1) {
          uint64_t gfx_bloom = 0;
-         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+         u_foreach_bit(s, active_sets) {
             if (desc->push_active & BITFIELD_BIT(s)) {
                if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
                   gfx_bloom = UINT64_MAX;
                   break;
                }
                gfx_bloom |= desc->push[s]->gfx_img_bloom;
-            } else if (desc->sets[s]) {
+            } else {
                const struct hk_descriptor_set *set = desc->sets[s];
-               if (!set->layout || set->layout->has_uab_gfx_images ||
+               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
                    __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
                   gfx_bloom = UINT64_MAX;
                   break;
@@ -8230,17 +8273,28 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
             }
          }
-         cs->sync.read_img_bloom |= gfx_bloom;
+         const uint64_t prev_bloom = cs->sync.read_img_bloom;
+         cs->sync.read_img_bloom = prev_bloom | gfx_bloom;
+         if (cs->sync.read_img_bloom != prev_bloom)
+            cs->sync.read_img_def_gen = 0;
+         if (likely(!desc->push_dirty))
+            cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
-   if (unlikely(cmd->sync.frag_img_barrier_count ||
-                cmd->sync.cdm_ro_img_barrier_count)) {
-      const uint64_t def_bloom =
-         cmd->sync.frag_img_barrier_bloom | cmd->sync.cdm_ro_img_barrier_bloom;
-      if (!fs || cmd->in_meta || cs->sync.read_img_bloom == UINT64_MAX)
+   if (unlikely(need_frag_img || need_cdm_ro)) {
+      if (unlikely(cmd->in_meta)) {
          hk_sync_frag_images(cmd, cs, UINT64_MAX);
-      else if (cs->sync.read_img_bloom & def_bloom)
-         hk_sync_frag_images(cmd, cs, cs->sync.read_img_bloom);
+      } else if (fs && cs->sync.read_img_def_gen !=
+                          cmd->sync.def_img_barrier_gen + 1) {
+         const uint64_t def_bloom =
+            (need_frag_img ? cmd->sync.frag_img_barrier_bloom : 0) |
+            (need_cdm_ro ? cmd->sync.cdm_ro_img_barrier_frag_bloom : 0);
+         if (cs->sync.read_img_bloom == UINT64_MAX)
+            hk_sync_frag_images(cmd, cs, UINT64_MAX);
+         else if (cs->sync.read_img_bloom & def_bloom)
+            hk_sync_frag_images(cmd, cs, cs->sync.read_img_bloom);
+         cs->sync.read_img_def_gen = cmd->sync.def_img_barrier_gen + 1;
+      }
    }
 }
 

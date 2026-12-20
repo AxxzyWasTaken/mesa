@@ -2502,8 +2502,10 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_VDM && cmd->sync.frag_img_barrier_vtx_max_vdm)
          rm |= HK_SYNC_GFX_IMG;
-      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_count)
-         rm |= HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG;
+      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_frag_count)
+         rm |= HK_SYNC_GFX_FRAG;
+      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_vtx_count)
+         rm |= HK_SYNC_GFX_IMG;
       summary.req_mask[sq] = rm;
       summary.last_mask[sq] = lm;
    }
