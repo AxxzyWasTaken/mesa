@@ -549,7 +549,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                               : VK_ERROR_UNKNOWN;
       }
 
-      if (agx_chip_agx3bc_path(dev->dev.chip) &&
+      if (agx_chip_agx3_path(dev->dev.chip) &&
           (buffer->vk.create_flags &
            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
          const uint64_t entries = DIV_ROUND_UP(vma_size_B, AIL_PAGESIZE);

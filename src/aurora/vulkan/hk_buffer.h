@@ -207,9 +207,9 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
 /* Chips that lazily specialize sparse-buffer shader guards until the first
  * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
  * M5 (AGX3C) defers physical BDA loads, SSBO store/atomic guards, and
- * texel-buffer residency checks; G17P defers SSBO store/atomic guards (when
- * soft faults leave unbound pages unmapped) and texel-buffer residency checks;
- * Classic AGX3B chips (G15G/S/C, G16G) and AGX3D (G18G) defer texel-buffer
+ * texel-buffer residency checks; G17P and AGX3D (G18G) defer SSBO store/atomic
+ * guards (when soft faults leave unbound pages unmapped) and texel-buffer
+ * residency checks; Classic AGX3B chips (G15G/S/C, G16G) defer texel-buffer
  * residency checks (leaving unmapped-VA SSBO guards and physical_sparse_map
  * off, matching the Classic kernel contract). */
 static inline bool

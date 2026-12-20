@@ -673,7 +673,7 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
                            uint64_t dst_addr, VkDeviceSize size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   assert(agx_chip_agx3bc_path(dev->dev.chip) && src_buffer->sparse_map);
+   assert(agx_chip_agx3_path(dev->dev.chip) && src_buffer->sparse_map);
 
    /* Resident writes use the primary VA while nonresident reads must use the
     * zero-page shadow. Read the live map in the copy shader so a sparse bind
