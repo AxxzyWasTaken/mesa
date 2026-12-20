@@ -1730,34 +1730,18 @@ test_g18g_inpass_and_render_pack_barriers(void)
    list_del(&gfx_cs.node);
    fixture_fini(&f);
 
-   /* 3. Outside-pass render-pack edge barriers on G18G: framebuffer-local
-    *    barrier keeps head_open/tail_open and advances epochs; non-local
-    *    barrier closes tail_open and marks head_dep as END. */
-   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
-   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
-   list_inithead(&f.cmd.control_streams);
-   f.cmd.current_cs.cs = NULL;
-   f.cmd.render_pack.head_open = true;
-   f.cmd.render_pack.head_epoch = f.cmd.sync.epoch;
-   f.cmd.render_pack.tail_open = true;
-   f.cmd.render_pack.tail_epoch = f.cmd.sync.epoch;
-
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
-   assert(f.cmd.render_pack.head_open);
-   assert(f.cmd.render_pack.tail_open);
-   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_LOCAL);
-   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_LOCAL);
-   assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
-   assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
-
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
-   assert(f.cmd.render_pack.head_open);
-   assert(f.cmd.render_pack.tail_open);
-   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED);
-   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED);
-   assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
-   assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
-
+   /* 3. Outside-pass render-pack edge barriers on non-AGX3BC pass-merge chips
+    *    (G18G and AGX2 G13G/G14G): framebuffer-local barrier keeps
+    *    head_open/tail_open and advances epochs; non-local barrier closes
+    *    tail_open and marks head_dep as END. */
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } edge_chips[] = {
+      {AGX_CHIP_G18G, 18},
+      {AGX_CHIP_G13G, 13},
+      {AGX_CHIP_G14G, 14},
+   };
    const VkBufferMemoryBarrier2 xfer_bb = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1772,11 +1756,38 @@ test_g18g_inpass_and_render_pack_barriers(void)
       .bufferMemoryBarrierCount = 1,
       .pBufferMemoryBarriers = &xfer_bb,
    };
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
-   assert(!f.cmd.render_pack.tail_open);
-   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_END);
-   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_END);
-   fixture_fini(&f);
+   for (unsigned i = 0; i < ARRAY_SIZE(edge_chips); ++i) {
+      fixture_init(&f, edge_chips[i].chip, edge_chips[i].arch, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      list_inithead(&f.cmd.control_streams);
+      f.cmd.current_cs.cs = NULL;
+      f.cmd.render_pack.head_open = true;
+      f.cmd.render_pack.head_epoch = f.cmd.sync.epoch;
+      f.cmd.render_pack.tail_open = true;
+      f.cmd.render_pack.tail_epoch = f.cmd.sync.epoch;
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
+      assert(f.cmd.render_pack.head_open);
+      assert(f.cmd.render_pack.tail_open);
+      assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_LOCAL);
+      assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_LOCAL);
+      assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
+      assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
+      assert(f.cmd.render_pack.head_open);
+      assert(f.cmd.render_pack.tail_open);
+      assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED);
+      assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED);
+      assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
+      assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
+      assert(!f.cmd.render_pack.tail_open);
+      assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_END);
+      assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_END);
+      fixture_fini(&f);
+   }
 }
 
 static void

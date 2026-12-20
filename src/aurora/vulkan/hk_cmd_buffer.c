@@ -3324,7 +3324,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (!agx_chip_agx3bc_path(dev->dev.chip)) {
       if (unlikely(cmd->pass_merge.valid))
          hk_m5_pass_merge_barrier(cmd, pDependencyInfo);
-      if (agx_chip_is_agx3d(dev->dev.chip) &&
+      if (hk_pass_merge_supported(dev->dev.chip) &&
           (cmd->render_pack.head_open || cmd->render_pack.tail_open))
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
@@ -3427,7 +3427,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          brl_discard_init_record(cmd, pDependencyInfo, init_dst);
       if (unlikely(cmd->pass_merge.valid))
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
-      if (agx_chip_is_agx3d(dev->dev.chip))
+      if (hk_pass_merge_supported(dev->dev.chip))
          hk_render_pack_barrier_done(cmd);
       return;
    }
