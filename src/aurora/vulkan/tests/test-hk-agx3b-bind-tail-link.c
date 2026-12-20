@@ -16,8 +16,6 @@
  *    BO, and invalidates cs->g17p_bind_tail.valid on G17P.
  */
 
-#undef NDEBUG
-#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
