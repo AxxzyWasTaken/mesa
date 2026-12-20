@@ -634,8 +634,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    bool any_load_clear = false;
-   bool any_rmw = false;
    uint32_t rt_w = UINT32_MAX, rt_h = UINT32_MAX;
+   enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       if (!(dyn->cb.color_write_enables & BITFIELD_BIT(i))) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
@@ -691,31 +691,14 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
          return false;
       }
-      const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[i];
-      if (!fs2cs_blend_state_ok(cb, rt_fmt)) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
-         return false;
-      }
-      const uint8_t req_mask = format_channel_mask(rt_fmt);
-      const uint8_t eff_mask = cb->write_mask & req_mask;
-      const bool partial_mask = eff_mask != req_mask;
-      if (partial_mask && !hk_fs2cs_blend_enabled()) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
-         return false;
-      }
-      if (eff_mask != 0 && (cb->blend_enable || partial_mask))
-         any_rmw = true;
+      rt_fmts[i] = rt_fmt;
    }
 
-   /* Draw shape: 1 instance, 1 or 2 triangles. For blended/partial-mask RMW
-    * passes, restrict deferral to non-indexed 3-vertex fullscreen triangles so
-    * there is zero primitive self-overlap within the draw and multi-draw
-    * blended quad passes do not pay mid-pass defer/flush overhead. */
+   /* Draw shape: 1 instance, 1 or 2 triangles. */
    uint8_t topo = 0;
    if (instance_count != 1 ||
        !fs2cs_topology_and_count_ok(dyn->ia.primitive_topology, count, &topo) ||
-       (indexed && dyn->ia.primitive_restart_enable) ||
-       (any_rmw && (indexed || count != 3))) {
+       (indexed && dyn->ia.primitive_restart_enable)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
@@ -723,6 +706,36 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    struct hk_shader *vs = NULL, *fs = NULL;
    if (!hk_fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
+      return false;
+   }
+
+   /* Evaluate per-RT blend and write-mask state against the bound FS outputs.
+    * Attachments whose mapped output location is not written by the FS must
+    * stay untouched (or take LOAD_OP_CLEAR only), so treat them as write_mask 0
+    * with no blending or dst RMW. For blended/partial-mask RMW passes, restrict
+    * deferral to non-indexed 3-vertex fullscreen triangles so there is zero
+    * primitive self-overlap within the draw. */
+   bool any_rmw = false;
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      const bool rt_written =
+         hk_fs2cs_rt_written(&fs->info.fs.epilog_key, dyn->cal.color_map[i]);
+      const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[i];
+      if (rt_written && !fs2cs_blend_state_ok(cb, rt_fmts[i])) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_BLEND);
+         return false;
+      }
+      const uint8_t req_mask = format_channel_mask(rt_fmts[i]);
+      const uint8_t eff_mask = rt_written ? (cb->write_mask & req_mask) : 0;
+      const bool partial_mask = eff_mask != req_mask;
+      if (eff_mask != 0 && partial_mask && !hk_fs2cs_blend_enabled()) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
+         return false;
+      }
+      if (eff_mask != 0 && (cb->blend_enable || partial_mask))
+         any_rmw = true;
+   }
+   if (any_rmw && (indexed || count != 3)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
 
@@ -1007,9 +1020,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
          load_clear_mask |= BITFIELD_BIT(i);
 
-      const uint8_t eff_mask = cb.write_mask & req_mask;
+      const bool rt_written =
+         hk_fs2cs_rt_written(&fs->info.fs.epilog_key, dyn->cal.color_map[i]);
+      const uint8_t eff_mask = rt_written ? (cb.write_mask & req_mask) : 0;
       const bool partial_mask = eff_mask != req_mask;
-      const bool rt_blend = cb.blend_enable && eff_mask != 0;
+      const bool rt_blend = rt_written && cb.blend_enable && eff_mask != 0;
       rt_needs_dst[i] = eff_mask != 0 && (rt_blend || partial_mask);
       if (rt_needs_dst[i])
          any_dst_read = true;
@@ -1019,7 +1034,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                       : util_format_is_pure_sint(rt_fmt) ? HK_FS2CS_RT_SINT
                                                          : HK_FS2CS_RT_FLOAT,
          .clamp_mode = (uint8_t)format_clamp_mode(rt_fmt),
-         .write_mask = partial_mask ? eff_mask : 0xf,
+         .write_mask = eff_mask == req_mask ? 0xf : eff_mask,
          .fs_loc = (uint8_t)dyn->cal.color_map[i],
          .blend_enable = rt_blend ? 1 : 0,
          .color_op = rt_blend ? (uint8_t)cb.color_blend_op : 0,

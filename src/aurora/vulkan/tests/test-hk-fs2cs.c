@@ -2380,6 +2380,79 @@ check_fs2cs_raster_and_deriv_regressions(void)
    }
 }
 
+static void
+check_unwritten_rt_suppression(void)
+{
+   /* 1. Direct loc_written mapping (sparse outputs: locations 0, 1, 3 written,
+    *    location 2 omitted as in VK_KHR_dynamic_rendering / location_no_attachment). */
+   struct agx_fs_epilog_link_info sparse = {
+      .loc_written = BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(3),
+      .broadcast_rt0 = 0,
+   };
+   CHECK(hk_fs2cs_rt_written(&sparse, 0));
+   CHECK(hk_fs2cs_rt_written(&sparse, 1));
+   CHECK(!hk_fs2cs_rt_written(&sparse, 2));
+   CHECK(hk_fs2cs_rt_written(&sparse, 3));
+
+   /* 2. gl_FragColor broadcast_rt0 maps location 0 onto every attachment. */
+   struct agx_fs_epilog_link_info broadcast = {
+      .loc_written = BITFIELD_BIT(0),
+      .broadcast_rt0 = 1,
+   };
+   for (unsigned loc = 0; loc < HK_FS2CS_MAX_RTS; ++loc)
+      CHECK(hk_fs2cs_rt_written(&broadcast, (uint8_t)loc));
+
+   /* 3. Verify NIR lowering with an unwritten RT (write_mask == 0) emits zero
+    *    dst reads and guards the RT2 store solely on rt_clear (in_ra & clear),
+    *    so LOAD_OP_LOAD leaves the unwritten attachment untouched. */
+   nir_shader *vs = make_fullscreen_vs();
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_sparse_mrt");
+   nir_def *c0 = nir_imm_vec4(&fb, 1.0f, 0.0f, 0.0f, 1.0f);
+   nir_def *c1 = nir_imm_vec4(&fb, 0.0f, 1.0f, 0.0f, 1.0f);
+   nir_def *c3 = nir_imm_vec4(&fb, 0.0f, 0.0f, 1.0f, 1.0f);
+   nir_store_output(&fb, c0, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_store_output(&fb, c1, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA1, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_store_output(&fb, c3, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA3, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_fs2cs_key key = {
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 4,
+      .needs_dst_read = 0,
+      .pbe_set = 1,
+      .rts = {
+         make_rt_key(HK_FS2CS_RT_FLOAT, 0),
+         make_rt_key(HK_FS2CS_RT_FLOAT, 1),
+         {
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_NONE,
+            .write_mask = 0,
+            .fs_loc = 2,
+         },
+         make_rt_key(HK_FS2CS_RT_FLOAT, 3),
+      },
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+   nir_validate_shader(cs, "fs2cs_sparse_mrt_unwritten");
+   struct fs2cs_nir_counts counts = analyze_cs(cs, key.pbe_set);
+   CHECK(counts.bindless_image_load == 0);
+   CHECK(counts.wg_barriers == 0);
+   CHECK(counts.bindless_image_store >= 4);
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vs);
+}
+
 int
 main(void)
 {
@@ -2404,6 +2477,7 @@ main(void)
    check_cs_coalesceable_guards();
    check_lod_bias_min_lod_lowering();
    check_fs2cs_raster_and_deriv_regressions();
+   check_unwritten_rt_suppression();
 
    glsl_type_singleton_decref();
    return 0;
