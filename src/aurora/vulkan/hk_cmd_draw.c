@@ -14948,13 +14948,14 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &present);
 
+   uint32_t *dbs_word = (uint32_t *)ppp.head;
+   unsigned db_count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+   uint16_t db_index = db_count ? db_count - 1 : 0;
    agx_ppp_push(&ppp, DEPTH_BIAS_SCISSOR, cfg) {
       cfg.scissor = index;
-
-      /* Use the current depth bias, we allocate linearly */
-      unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
-      cfg.depth_bias = count ? count - 1 : 0;
+      cfg.depth_bias = db_index;
    };
+   hk_cs_record_dbias_scissor_site(cs, dbs_word, index, db_index);
 
    for (unsigned i = 0; i < count; ++i) {
       agx_ppp_push(&ppp, REGION_CLIP, cfg) {
@@ -16616,6 +16617,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!same_tail) {
       const size_t orig_scissor_size = cs->scissor.size;
       const size_t orig_depth_bias_size = cs->depth_bias.size;
+      const size_t orig_dbs_sites_size = cs->dbias_scissor_sites.size;
+      const bool orig_dbs_sites_oom = cs->dbias_scissor_sites_oom;
       const uint32_t orig_ds_offset = cs->g17p_draw_state.offset;
       const uint32_t orig_ds_scissor = cs->g17p_draw_state.scissor_size;
       const uint32_t orig_ds_dbias = cs->g17p_draw_state.depth_bias_size;
@@ -16635,6 +16638,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                                 &sel_ppp))) {
          cs->scissor.size = orig_scissor_size;
          cs->depth_bias.size = orig_depth_bias_size;
+         cs->dbias_scissor_sites.size = orig_dbs_sites_size;
+         cs->dbias_scissor_sites_oom = orig_dbs_sites_oom;
          cs->g17p_draw_state.offset = orig_ds_offset;
          cs->g17p_draw_state.scissor_size = orig_ds_scissor;
          cs->g17p_draw_state.depth_bias_size = orig_ds_dbias;
@@ -21064,6 +21069,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             const uint32_t orig_bt_dbias = cs->g17p_bind_tail.depth_bias_size;
             const size_t orig_scissor_size = cs->scissor.size;
             const size_t orig_dbias_size = cs->depth_bias.size;
+            const size_t orig_dbs_sites_size = cs->dbias_scissor_sites.size;
+            const bool orig_dbs_sites_oom = cs->dbias_scissor_sites_oom;
             const uint32_t orig_ds_offset = cs->g17p_draw_state.offset;
             const uint32_t orig_ds_scissor = cs->g17p_draw_state.scissor_size;
             const uint32_t orig_ds_dbias = cs->g17p_draw_state.depth_bias_size;
@@ -21097,6 +21104,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                cs->g17p_bind_tail.depth_bias_size = orig_bt_dbias;
                cs->scissor.size = orig_scissor_size;
                cs->depth_bias.size = orig_dbias_size;
+               cs->dbias_scissor_sites.size = orig_dbs_sites_size;
+               cs->dbias_scissor_sites_oom = orig_dbs_sites_oom;
                cs->g17p_draw_state.offset = orig_ds_offset;
                cs->g17p_draw_state.scissor_size = orig_ds_scissor;
                cs->g17p_draw_state.depth_bias_size = orig_ds_dbias;
@@ -24046,6 +24055,13 @@ hk_g17p_draw_state_offset(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                     viewport_count, offset))
       return false;
 
+   const uint16_t sc_idx =
+      (uint16_t)(cs->scissor.size / AGX_SCISSOR_LENGTH - viewport_count);
+   const uint16_t db_idx =
+      (uint16_t)(cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH - viewport_count);
+   hk_cs_record_dbias_scissor_site(cs, (uint32_t *)((uint8_t *)state.cpu + 4),
+                                   sc_idx, db_idx);
+
    cs->g17p_draw_state.offset = *offset;
    cs->g17p_draw_state.scissor_size = cs->scissor.size;
    cs->g17p_draw_state.depth_bias_size = cs->depth_bias.size;
@@ -26141,8 +26157,9 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       uint64_t fs;
       uint32_t cull, stencil_masks, bt_scissor, bt_dbias, ds_offset, ds_scissor,
          ds_dbias, ppp;
-      size_t scissor_size, depth_bias_size;
+      size_t scissor_size, depth_bias_size, dbs_sites_size;
       uint16_t stencil_ref;
+      bool dbs_sites_oom;
       uint8_t ds_vp;
       bool depth_bias_enable;
       bool active;
@@ -26160,6 +26177,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       ppp_rb.bt_dbias = cs->g17p_bind_tail.depth_bias_size;
       ppp_rb.scissor_size = cs->scissor.size;
       ppp_rb.depth_bias_size = cs->depth_bias.size;
+      ppp_rb.dbs_sites_size = cs->dbias_scissor_sites.size;
+      ppp_rb.dbs_sites_oom = cs->dbias_scissor_sites_oom;
       ppp_rb.ds_offset = cs->g17p_draw_state.offset;
       ppp_rb.ds_scissor = cs->g17p_draw_state.scissor_size;
       ppp_rb.ds_dbias = cs->g17p_draw_state.depth_bias_size;
@@ -26288,6 +26307,8 @@ fail_ppp_rollback:
       cs->g17p_bind_tail.depth_bias_size = ppp_rb.bt_dbias;
       cs->scissor.size = ppp_rb.scissor_size;
       cs->depth_bias.size = ppp_rb.depth_bias_size;
+      cs->dbias_scissor_sites.size = ppp_rb.dbs_sites_size;
+      cs->dbias_scissor_sites_oom = ppp_rb.dbs_sites_oom;
       cs->g17p_draw_state.offset = ppp_rb.ds_offset;
       cs->g17p_draw_state.scissor_size = ppp_rb.ds_scissor;
       cs->g17p_draw_state.depth_bias_size = ppp_rb.ds_dbias;
@@ -26950,14 +26971,21 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
              g17p_native_bind_tail_emitted) {
             struct agx_ptr state = hk_pool_vdm_alloc(cmd, 8, 4);
             uint32_t offset;
+            const unsigned vp_count = MAX2(dyn->vp.viewport_count, 1);
             if (!state.cpu || !hk_g17p_upload_draw_indices(
                    state.cpu, 8, state.gpu, cs->scissor.size,
-                   cs->depth_bias.size, MAX2(dyn->vp.viewport_count, 1),
-                   &offset)) {
+                   cs->depth_bias.size, vp_count, &offset)) {
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_FEATURE_NOT_PRESENT);
                return;
             }
+            const uint16_t sc_idx =
+               (uint16_t)(cs->scissor.size / AGX_SCISSOR_LENGTH - vp_count);
+            const uint16_t db_idx =
+               (uint16_t)(cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH -
+                          vp_count);
+            hk_cs_record_dbias_scissor_site(
+               cs, (uint32_t *)((uint8_t *)state.cpu + 4), sc_idx, db_idx);
             memcpy(out, &offset, sizeof(offset));
             out += sizeof(offset);
             cs->current = out;

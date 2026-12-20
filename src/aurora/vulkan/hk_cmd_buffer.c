@@ -10901,6 +10901,10 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    util_dynarray_clear(&cs->scissor);
    util_dynarray_clear(&cs->depth_bias);
+   util_dynarray_clear(&cs->dbias_scissor_sites);
+   cs->rpack_scissor_off = 0;
+   cs->rpack_dbias_off = 0;
+   cs->dbias_scissor_sites_oom = false;
    if (!util_dynarray_ensure_cap(&cs->scissor,
                                  HK_MAX_VIEWPORTS * AGX_SCISSOR_LENGTH) ||
        !util_dynarray_ensure_cap(&cs->depth_bias,

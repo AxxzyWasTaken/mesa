@@ -367,11 +367,13 @@ struct hk_queue {
       struct util_dynarray targets;
       struct util_dynarray slice_cs;
       struct util_dynarray aux_cs;
+      struct util_dynarray table_rebases;
       struct hk_render_packet *packets;
       unsigned packets_cap;
       struct hk_cmd_buffer *slices;
       unsigned slices_cap;
       struct agx_bo *pre_bo;
+      struct agx_bo *table_bo;
    } rpack;
 
    /* Reusable scratch for submit-time deferred leading timestamp detachment

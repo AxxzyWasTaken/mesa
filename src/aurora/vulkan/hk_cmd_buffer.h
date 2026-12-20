@@ -2695,6 +2695,12 @@ enum hk_robust_index_reason {
    HK_ROBUST_IDX_REASON_COUNT,
 };
 
+struct hk_dbias_scissor_site {
+   uint32_t *word;
+   uint16_t scissor;
+   uint16_t depth_bias;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -3283,6 +3289,11 @@ struct hk_cs {
    uint64_t uploaded_scissor, uploaded_zbias;
    uint32_t uploaded_scissor_size, uploaded_zbias_size;
 
+   /* Classic/HAL200 submit-time render-pack scissor/depth-bias table rebase
+    * currently written into dbias_scissor_sites, and host-OOM latch. */
+   uint16_t rpack_scissor_off, rpack_dbias_off;
+   bool dbias_scissor_sites_oom;
+
    /* G17P: the last uploaded draw-state selector record and the scissor /
     * depth-bias array sizes and viewport count it selects for. */
    struct {
@@ -3413,6 +3424,9 @@ struct hk_cs {
    /* G17P uncoupled indirect compute launches queued after their helpers. */
    struct util_dynarray pending_indirect;
    struct util_dynarray scissor, depth_bias;
+   /* Classic/HAL200 DEPTH_BIAS_SCISSOR PPP word sites for submit-time table
+    * merging in hk_render_pack_runs(). */
+   struct util_dynarray dbias_scissor_sites;
 };
 
 struct hk_qcopy_dst_write {
@@ -6363,6 +6377,27 @@ hk_cmd_buffer_record_error_at(struct hk_cmd_buffer *cmd, VkResult error,
 
 /* A control stream outside the command buffer's list of streams, on a root
  * of hk_cs_root_size() bytes. */
+static inline void
+hk_cs_record_dbias_scissor_site(struct hk_cs *cs, uint32_t *word,
+                                uint16_t scissor, uint16_t depth_bias)
+{
+   if (unlikely(!word || cs->dbias_scissor_sites_oom))
+      return;
+   if (unlikely(!util_dynarray_ensure_cap(
+          &cs->dbias_scissor_sites,
+          cs->dbias_scissor_sites.size +
+             sizeof(struct hk_dbias_scissor_site)))) {
+      cs->dbias_scissor_sites_oom = true;
+      return;
+   }
+   struct hk_dbias_scissor_site site = {
+      .word = word,
+      .scissor = scissor,
+      .depth_bias = depth_bias,
+   };
+   util_dynarray_append(&cs->dbias_scissor_sites, site);
+}
+
 static inline struct hk_cs *
 hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
 {
@@ -6428,6 +6463,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
       cs->scissor = UTIL_DYNARRAY_INIT;
       cs->depth_bias = UTIL_DYNARRAY_INIT;
+      cs->dbias_scissor_sites = UTIL_DYNARRAY_INIT;
    }
    memset(cs, 0,
           compute ? offsetof(struct hk_cs, tib)
@@ -7218,6 +7254,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->render_resources);
    util_dynarray_fini(&cs->scissor);
    util_dynarray_fini(&cs->depth_bias);
+   util_dynarray_fini(&cs->dbias_scissor_sites);
    util_dynarray_fini(&cs->imm_writes);
    cs->imm_writes_need_flush = false;
    cs->imm_writes_ordered = false;
@@ -7281,6 +7318,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);
    hk_cs_recycle_dynarray(&cs->depth_bias);
+   hk_cs_recycle_dynarray(&cs->dbias_scissor_sites);
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
    cs->rt_global_stack_bo = NULL;
