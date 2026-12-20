@@ -1687,6 +1687,25 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=hk_pool_upload'],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
+    'hk_agx3b_meta_compute_fp16_copy',
+    executable('hk_agx3b_meta_compute_fp16_copy_test',
+      files('tests/test-hk-agx3b-meta-compute-fp16-copy.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_code_alloc',
+        '-Wl,--wrap=agx_bo_create',
+        '-Wl,--wrap=agx_bo_unreference',
+        '-Wl,--wrap=vk_meta_lookup_object',
+        '-Wl,--wrap=vk_meta_get_pipeline_layout',
+        '-Wl,--wrap=vk_meta_create_compute_pipeline',
+        '-Wl,--wrap=vk_meta_create_image_view',
+        '-Wl,--wrap=vk_meta_copy_image',
+        '-Wl,--wrap=vk_meta_blit_image',
+        '-Wl,--wrap=vk_meta_blit_image2'],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
     'hk_sparse_formats', executable('hk_sparse_formats_test',
       files('tests/test-hk-sparse-formats.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
