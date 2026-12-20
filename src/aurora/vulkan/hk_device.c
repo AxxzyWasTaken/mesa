@@ -1226,12 +1226,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
-   dev->disable_late_desc_lazy_twins =
-      !debug_get_bool_option("HK_LATE_DESC_LAZY_TWINS", true);
-   dev->disable_lazy_lod_bias =
-      debug_get_bool_option("HK_NO_LAZY_LOD_BIAS", false);
-   dev->disable_lazy_long_texel =
-      debug_get_bool_option("HK_NO_LAZY_LONG_TEXEL", false);
    simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
    hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
@@ -1256,8 +1250,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (agx3_cdm_barrier_pack(&info, packed)) {
          dev->host_alias.flush_word = agx3_cmdstream_load_le32(packed);
          dev->host_alias.dynamic = true;
-         dev->host_alias.scoped_fd =
-            debug_get_bool_option("HK_SCOPED_ALIAS_FD", true);
+         dev->host_alias.scoped_fd = true;
          dev->may_alias_memory = false;
       }
    }
@@ -1349,27 +1342,16 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
-   const bool host_qcopy_env = debug_get_bool_option("HK_HOST_QCOPY", true);
-   dev->host_qcopy_enabled =
-      hk_queue_host_qcopy_supported(&dev->dev, host_qcopy_env);
+   dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
    dev->host_qcopy_stats =
-      dev->host_qcopy_enabled &&
-      (debug_get_bool_option("HK_HOST_QCOPY_STATS", false) ||
-       (dev->dev.debug & AGX_DBG_PERF) != 0);
-   const bool host_qreset_env = debug_get_bool_option("HK_HOST_QRESET", true);
-   dev->host_qreset_enabled =
-      hk_queue_host_qreset_supported(&dev->dev, host_qreset_env);
+      dev->host_qcopy_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
+   dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
    dev->host_qreset_stats =
-      dev->host_qreset_enabled &&
-      (debug_get_bool_option("HK_HOST_QRESET_STATS", false) ||
-       (dev->dev.debug & AGX_DBG_PERF) != 0);
-   dev->lead_ts_detach_enabled =
-      debug_get_bool_option("HK_LEAD_TS_DETACH", true);
-   dev->ts_alias_pack_enabled = hk_queue_ts_alias_pack_supported(
-      &dev->dev, dev->host_qcopy_enabled,
-      debug_get_bool_option("HK_TS_ALIAS_PACK", true));
-   dev->empty_cdm_coalesce_enabled =
-      debug_get_bool_option("HK_EMPTY_CDM_COALESCE", true);
+      dev->host_qreset_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
+   dev->lead_ts_detach_enabled = true;
+   dev->ts_alias_pack_enabled =
+      hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
+   dev->empty_cdm_coalesce_enabled = true;
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    simple_mtx_init(&dev->host_seq.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
@@ -1384,12 +1366,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (dev->dev.async_errors)
       dev->async_errors_base = p_atomic_read(dev->dev.async_errors);
    if (!dev->dev.is_virtio &&
-       agx_aurora_v2_has_progress_timeline(&dev->dev) &&
-       debug_get_bool_option("HK_HOST_SEQ", true)) {
+       agx_aurora_v2_has_progress_timeline(&dev->dev)) {
       dev->vk.host_seq_passed = hk_queue_host_seq_passed;
       dev->vk.host_seq_status = hk_queue_host_seq_status;
-      dev->vk.host_seq_spin_us =
-         (uint32_t)debug_get_num_option("HK_HOST_SEQ_SPIN_US", 200);
+      dev->vk.host_seq_spin_us = 200;
    }
 
    /* This holds for current platforms. We do not currently implement

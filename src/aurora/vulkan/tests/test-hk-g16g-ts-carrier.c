@@ -139,9 +139,9 @@ init_test_dev(struct hk_device *dev, enum agx_chip chip)
    dev->dev.shader_base = UINT64_C(0x10000000000);
    dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    dev->lead_ts_detach_enabled = true;
-   dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev, true);
+   dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
    dev->ts_alias_pack_enabled =
-      hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled, true);
+      hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
 }
 
 static void
@@ -194,19 +194,18 @@ test_chip_capability_matrix(void)
        * stay disabled on every chip (including G16G). */
       dev.dev.params.features = 0;
       CHECK(!hk_render_pack_overflow_stamps_ok(&dev));
-      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, true, true));
+      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, true));
 
       /* With COMPUTE_NO_QUERY_ACCESS: virtio still disables overflow stamps;
-       * HK_TS_ALIAS_PACK=0 and !host_qcopy disable ts_alias_pack. */
+       * !host_qcopy disables ts_alias_pack. */
       dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       dev.dev.is_virtio = true;
       CHECK(!hk_render_pack_overflow_stamps_ok(&dev));
       dev.dev.is_virtio = false;
 
-      CHECK(hk_queue_ts_alias_pack_supported(&dev.dev, true, true) ==
+      CHECK(hk_queue_ts_alias_pack_supported(&dev.dev, true) ==
             expect_supported);
-      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, true, false));
-      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, false, true));
+      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, false));
    }
 
    /* Verify realistic G16G device init enables ts_alias_pack_enabled. */

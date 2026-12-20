@@ -1800,43 +1800,41 @@ check_host_qcopy(void)
       .params.max_commands_per_submission = 64,
    };
    assert(!(adev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL));
-   assert(hk_queue_host_qcopy_supported(&adev, true));
-   assert(!hk_queue_host_qcopy_supported(&adev, false));
+   assert(hk_queue_host_qcopy_supported(&adev));
 
    adev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
 
    adev.chip = AGX_CHIP_G16G;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G15S;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G17G;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G17S;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   assert(hk_queue_ts_alias_pack_supported(&adev, true, true));
-   assert(!hk_queue_ts_alias_pack_supported(&adev, false, true));
-   assert(!hk_queue_ts_alias_pack_supported(&adev, true, false));
+   assert(hk_queue_ts_alias_pack_supported(&adev, true));
+   assert(!hk_queue_ts_alias_pack_supported(&adev, false));
    adev.chip = AGX_CHIP_G17C;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G17D;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
 
    adev.is_virtio = true;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(!hk_queue_host_qcopy_supported(&adev));
    adev.is_virtio = false;
 
    adev.debug = AGX_DBG_SYNC;
-   assert(!hk_queue_host_qcopy_supported(&adev, true));
+   assert(!hk_queue_host_qcopy_supported(&adev));
    adev.debug = 0;
 
    adev.chip = AGX_CHIP_G13G;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G14G;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G18G;
-   assert(hk_queue_host_qcopy_supported(&adev, true));
+   assert(hk_queue_host_qcopy_supported(&adev));
    adev.chip = AGX_CHIP_G17P;
 
    /* M5 precompiled query-copy dispatches populate cs->compute_resources; a
@@ -1861,14 +1859,6 @@ check_host_qcopy(void)
       util_dynarray_fini(&m5_cs.host_qcopies);
       util_dynarray_fini(&m5_cs.compute_resources);
    }
-
-   /* Verify HK_HOST_QCOPY=0 env-var parsing cleanly disables. */
-   assert(setenv("HK_HOST_QCOPY", "0", 1) == 0);
-   assert(!debug_get_bool_option("HK_HOST_QCOPY", true));
-   assert(!hk_queue_host_qcopy_supported(
-      &adev, debug_get_bool_option("HK_HOST_QCOPY", true)));
-   assert(unsetenv("HK_HOST_QCOPY") == 0);
-   assert(debug_get_bool_option("HK_HOST_QCOPY", true));
 
    /* 2. Exact CPU formatting for 32-bit, 64-bit, WITH_AVAILABILITY_BIT,
     * unavailable slots (with/without PARTIAL_BIT), and custom strides. */
@@ -3513,21 +3503,19 @@ check_host_qreset_stream_and_index(void)
    env.dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
                                  DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    env.dev.host_qreset_enabled =
-      hk_queue_host_qreset_supported(&env.dev.dev, true);
+      hk_queue_host_qreset_supported(&env.dev.dev);
    T("host_qreset supported on G17P NO_QUERY_ACCESS",
      env.dev.host_qreset_enabled);
-   T("HK_HOST_QRESET=0 disables support",
-     !hk_queue_host_qreset_supported(&env.dev.dev, false));
 
    struct agx_device virt_dev = env.dev.dev;
    virt_dev.is_virtio = true;
    T("host_qreset disabled on virtio",
-     !hk_queue_host_qreset_supported(&virt_dev, true));
+     !hk_queue_host_qreset_supported(&virt_dev));
 
    struct agx_device no_nqa_dev = env.dev.dev;
    no_nqa_dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    T("host_qreset disabled without NO_QUERY_ACCESS",
-     !hk_queue_host_qreset_supported(&no_nqa_dev, true));
+     !hk_queue_host_qreset_supported(&no_nqa_dev));
 
    hk_query_stamps_init(&env.dev);
    hk_gpu_waits_init(&env.dev);
@@ -4485,12 +4473,6 @@ check_host_ts_alias_and_hazards(void)
    env.dev.ts_alias_pack_enabled = true;
    hk_query_stamps_init(&env.dev);
    hk_gpu_waits_init(&env.dev);
-
-   /* Verify HK_TS_ALIAS_PACK=0 env-var toggle disables cleanly. */
-   assert(setenv("HK_TS_ALIAS_PACK", "0", 1) == 0);
-   assert(!debug_get_bool_option("HK_TS_ALIAS_PACK", true));
-   assert(unsetenv("HK_TS_ALIAS_PACK") == 0);
-   assert(debug_get_bool_option("HK_TS_ALIAS_PACK", true));
 
    alignas(8) uint64_t ts_mem[16];
    for (unsigned i = 0; i < ARRAY_SIZE(ts_mem); ++i)
