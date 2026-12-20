@@ -26807,6 +26807,8 @@ agx3_pack_program(agx_context *ctx, struct util_dynarray *emission)
     */
    struct agx3_cf_attempt best = {.join = true, .keep_loop_entries = true};
    if (agx3_pack_cf_attempt(ctx, emission, start, &r, &best)) {
+      if (ctx->key->fast_compile)
+         return true;
       bool packed_best = true;
       struct agx3_cf_attempt a;
       if (best.refused_breaks) {
