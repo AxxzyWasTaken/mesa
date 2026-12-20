@@ -3282,13 +3282,36 @@ static VkResult
 hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
                             uint32_t query, bool *never)
 {
-   uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
+   const uint64_t start_ns = os_time_get_nano();
+   const uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
+   const uint64_t spin_deadline_ns = MIN2(start_ns + 20000ull, abs_timeout_ns);
    const bool victims = agx_chip_g17_m5(dev->dev.chip);
-   uint32_t spins = 0;
    uint64_t sleep_ns = 10000; /* 10 us initial backoff, capped at 250 us */
    uint64_t next_idle_check_ns = 0;
 
    *never = false;
+
+   /* Short time-bounded CPU pause loop before checking device status or
+    * sleeping so queries retiring within ~20 us avoid back-to-back
+    * thrd_yield() / clock_gettime() / status-check overhead. */
+   for (uint32_t spin = 0;; spin++) {
+      if (hk_query_is_available(dev, pool, query))
+         return VK_SUCCESS;
+
+      if ((spin & 15u) == 15u && os_time_get_nano() >= spin_deadline_ns)
+         break;
+      /* Cap iterations so mock monotonic clocks advancing by 1 ns/call do not
+       * spin excessively before checking device status. */
+      if (spin >= 16384u)
+         break;
+
+#if defined(__aarch64__)
+      __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+      __asm__ volatile("pause" ::: "memory");
+#endif
+   }
+
    for (;;) {
       if (hk_query_is_available(dev, pool, query))
          return VK_SUCCESS;
@@ -3303,7 +3326,7 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
 
       /* Rate-limit M5 recovery-victim idle probes so waiting does not hammer
        * vk_queue->submit.mutex and drmSyncobjQuery in a tight loop. */
-      if (victims && spins >= 32 && now_ns >= next_idle_check_ns) {
+      if (victims && now_ns >= next_idle_check_ns) {
          if (hk_queues_idle(dev)) {
             /* The last producer may have retired after the check above. */
             if (hk_query_is_available(dev, pool, query))
@@ -3321,19 +3344,14 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
          next_idle_check_ns = now_ns + 500000; /* 500 us */
       }
 
-      if (spins < 32) {
-         spins++;
-         thrd_yield();
-      } else {
-         const uint64_t rem_ns = abs_timeout_ns - now_ns;
-         const uint64_t delay_ns = MIN2(sleep_ns, rem_ns);
-         struct timespec ts = {
-            .tv_sec = (time_t)(delay_ns / 1000000000ull),
-            .tv_nsec = (long)(delay_ns % 1000000000ull),
-         };
-         thrd_sleep(&ts, NULL);
-         sleep_ns = MIN2(sleep_ns * 2, (uint64_t)250000);
-      }
+      const uint64_t rem_ns = abs_timeout_ns - now_ns;
+      const uint64_t delay_ns = MIN2(sleep_ns, rem_ns);
+      struct timespec ts = {
+         .tv_sec = (time_t)(delay_ns / 1000000000ull),
+         .tv_nsec = (long)(delay_ns % 1000000000ull),
+      };
+      thrd_sleep(&ts, NULL);
+      sleep_ns = MIN2(sleep_ns * 2, (uint64_t)250000);
    }
 
    if (hk_query_is_available(dev, pool, query))
