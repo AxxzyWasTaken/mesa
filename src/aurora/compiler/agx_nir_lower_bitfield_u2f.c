@@ -90,6 +90,12 @@ match_field(nir_shader *shader, struct hash_table **ranges, nir_scalar v,
    case nir_op_ushr: {
       if (!nir_scalar_is_const(src1))
          return false;
+      if (!narrow) {
+         if (!*ranges)
+            *ranges = _mesa_pointer_hash_table_create(NULL);
+         if (nir_unsigned_upper_bound(shader, *ranges, src0) >= (1u << 23))
+            return false;
+      }
       const unsigned raw_shift = nir_scalar_as_uint(src1);
       unsigned shift = raw_shift & (narrow ? 15 : 31);
       if (shift >= 23)

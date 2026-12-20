@@ -664,21 +664,6 @@ try_share_diamond_in_merge(nir_builder *b, nir_block *merge)
    return progress;
 }
 
-bool
-agx_nir_has_shareable_diamond_loads(nir_shader *shader)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   nir_metadata_require(impl, nir_metadata_dominance);
-   nir_foreach_block(block, impl) {
-      if (nir_block_is_unreachable(block))
-         continue;
-      if (try_share_diamond_in_merge(NULL, block))
-         return true;
-   }
-
-   return false;
-}
-
 static bool
 cf_list_has_diamond_load_if(struct exec_list *cf_list)
 {
@@ -706,6 +691,24 @@ cf_list_has_diamond_load_if(struct exec_list *cf_list)
             return true;
       }
    }
+   return false;
+}
+
+bool
+agx_nir_has_shareable_diamond_loads(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!cf_list_has_diamond_load_if(&impl->body))
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_foreach_block(block, impl) {
+      if (nir_block_is_unreachable(block))
+         continue;
+      if (try_share_diamond_in_merge(NULL, block))
+         return true;
+   }
+
    return false;
 }
 
@@ -2000,11 +2003,67 @@ guard_blend(nir_builder *b, nir_alu_instr *first)
    return true;
 }
 
+static bool
+impl_has_uniform_blend_candidate(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *first = nir_instr_as_alu(instr);
+         if (first->op != nir_op_bcsel || first->def.num_components != 1 ||
+             first->def.bit_size != 32 ||
+             first->src[0].src.ssa->num_components != 1 ||
+             first->src[1].src.ssa->num_components != 1 ||
+             first->src[2].src.ssa->num_components != 1)
+            continue;
+
+         nir_def *cond = first->src[0].src.ssa;
+         unsigned uses = 0;
+         unsigned n = 0;
+         bool ok = true;
+         nir_foreach_use_including_if(use, cond) {
+            if (++uses > 32) {
+               ok = false;
+               break;
+            }
+            if (nir_src_is_if(use))
+               continue;
+            nir_instr *u = nir_src_use_instr(use);
+            if (u->block != block)
+               continue;
+            if (u->type != nir_instr_type_alu) {
+               ok = false;
+               break;
+            }
+            nir_alu_instr *sel = nir_instr_as_alu(u);
+            if (sel->op != nir_op_bcsel || use != &sel->src[0].src ||
+                sel->def.num_components != 1 || sel->def.bit_size != 32 ||
+                sel->src[1].src.ssa->num_components != 1 ||
+                sel->src[2].src.ssa->num_components != 1) {
+               ok = false;
+               break;
+            }
+            if (++n > 8) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok && n >= 3)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_guard_uniform_blend(nir_shader *s)
 {
    nir_shader_preserve_all_metadata(s);
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (!impl_has_uniform_blend_candidate(impl))
+      return false;
+
    nir_metadata_require(impl, nir_metadata_divergence);
    nir_index_instrs(impl);
    nir_builder b = nir_builder_create(impl);

@@ -317,11 +317,30 @@ atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic
 }
 
 static bool
+impl_has_matching_intrinsic(nir_function_impl *impl,
+                            nir_intrin_filter_cb filter)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             filter(nir_instr_as_intrinsic(instr), NULL))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, s) {
+      if (!impl_has_matching_intrinsic(impl, atomic)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_block_index);
       BITSET_WORD *out = BITSET_RZALLOC(NULL, impl->num_blocks);
 
