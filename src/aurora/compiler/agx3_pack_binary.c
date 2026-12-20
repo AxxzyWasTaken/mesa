@@ -2594,9 +2594,10 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
        (I->mask == 0 || (I->mask & ~15u)) ||
        I->offset || I->shadow ||
        I->query_lod || I->gather != AGX_GATHER_NONE ||
-       /* Both encodings support sparse reads; sparse multisample is admitted
-        * on AGX3B and stays fail-closed on AGX3C. */
-       (I->sparse && (ms_2d || ms_array) && enc != AGX_ISA_ENCODING_AGX3B))
+       /* Both AGX3B and M5 AGX3C support sparse multisample reads; G18G
+        * takes agx3_emit_texture_fetch_g17g() above and stays fail-closed. */
+       (I->sparse && (ms_2d || ms_array) &&
+        enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C))
       return false;
 
    /* A read/write image stages its read coordinates at halves16/18, keeping

@@ -692,8 +692,6 @@ g17p_indexed_fetch_shape(const nir_tex_instr *tex, bool m5)
                                  : GLSL_SAMPLER_DIM_2D) ||
        (three_d && tex->is_array) ||
        tex->is_shadow || tex->texture_index ||
-       /* Sparse multisample reads are qualified on AGX3B; keep AGX3C closed. */
-       (tex->is_sparse && multisample && m5) ||
        tex->sampler_index || tex->def.bit_size != 32 ||
        tex->def.num_components != (tex->is_sparse ? 5u : 4u) ||
        (tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
@@ -797,7 +795,6 @@ g17p_indexed_image_fetch_shape(const nir_intrinsic_instr *intr, bool m5)
     * packer refuses the shape it cannot encode. */
    const bool sparse = intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
    if ((intr->intrinsic != nir_intrinsic_bindless_image_load && !sparse) ||
-       (sparse && ms && m5) ||
       !(ms || image_dim == GLSL_SAMPLER_DIM_2D ||
         image_dim == GLSL_SAMPLER_DIM_1D ||
         image_dim == GLSL_SAMPLER_DIM_CUBE ||
