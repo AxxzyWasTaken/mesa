@@ -1845,4 +1845,161 @@ TEST(GuardChains, LazyMetadataPreservationFastPaths)
    ralloc_free(b.shader);
 }
 
+TEST(GuardChains, NonAdjacentAndTwoSidedIfsSkipDivergence)
+{
+   /* 1. Sibling one-sided ifs separated by a loop: neither adjacent for hoist
+    * nor adjacent for coalesce, so neither dominance nor divergence runs. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sibling-ifs-across-loop");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *ptr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *c0 = nir_ult_imm(&b, tid, 16);
+      nir_def *c1 = nir_ult_imm(&b, tid, 8);
+
+      nir_if *if0 = nir_push_if(&b, c0);
+      make_store_global(&b, tid, ptr, 4);
+      nir_pop_if(&b, if0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_break_if(&b, nir_ieq_imm(&b, n, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+
+      nir_if *if1 = nir_push_if(&b, c1);
+      make_store_global(&b, n, ptr, 4);
+      nir_pop_if(&b, if1);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      n->divergent = true;
+      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_dominance | nir_metadata_divergence)),
+                0u);
+      EXPECT_TRUE(n->divergent);
+      nir_validate_shader(b.shader, "after sibling-ifs-across-loop");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Adjacent two-sided if/else blocks with no hoistable mid load: hoisting
+    * runs (dominance only), coalescing skips divergence analysis completely. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adjacent-two-sided-ifs");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *ptr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *c0 = nir_ult_imm(&b, tid, 16);
+      nir_def *c1 = nir_ult_imm(&b, tid, 8);
+
+      nir_if *if0 = nir_push_if(&b, c0);
+      nir_def *t0 = nir_iadd_imm(&b, tid, 1);
+      nir_push_else(&b, if0);
+      nir_def *e0 = nir_iadd_imm(&b, tid, 2);
+      nir_pop_if(&b, if0);
+      nir_def *p0 = nir_if_phi(&b, t0, e0);
+
+      nir_if *if1 = nir_push_if(&b, c1);
+      nir_def *t1 = nir_iadd(&b, p0, n);
+      nir_push_else(&b, if1);
+      nir_def *e1 = nir_isub(&b, p0, n);
+      nir_pop_if(&b, if1);
+      nir_def *p1 = nir_if_phi(&b, t1, e1);
+
+      make_store_global(&b, p1, ptr, 4);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      n->divergent = true;
+      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      EXPECT_TRUE(n->divergent);
+      nir_validate_shader(b.shader, "after adjacent-two-sided-ifs");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. if / else-if / else ladder: nested if inside else_list cannot fuse and
+    * has no adjacent ifs, so neither dominance nor divergence runs. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "else-if-ladder");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *ptr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+
+      nir_if *if0 = nir_push_if(&b, nir_ult_imm(&b, tid, 8));
+      nir_def *v0 = nir_iadd_imm(&b, tid, 1);
+      nir_push_else(&b, if0);
+      nir_if *if1 = nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+      nir_def *v1 = nir_iadd_imm(&b, tid, 2);
+      nir_push_else(&b, if1);
+      nir_def *v2 = nir_iadd_imm(&b, tid, 3);
+      nir_pop_if(&b, if1);
+      nir_def *p1 = nir_if_phi(&b, v1, v2);
+      nir_pop_if(&b, if0);
+      nir_def *p0 = nir_if_phi(&b, v0, p1);
+      make_store_global(&b, nir_iadd(&b, p0, n), ptr, 4);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      n->divergent = true;
+      EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_dominance | nir_metadata_divergence)),
+                0u);
+      EXPECT_TRUE(n->divergent);
+      nir_validate_shader(b.shader, "after else-if-ladder");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Adjacent two-sided if/else blocks with an independent load in between:
+    * hoisting still fires identically while skipping divergence analysis. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-across-two-sided-if");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *a0 = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+      nir_def *a1 = nir_iadd(
+         &b, base, nir_ishl_imm(&b, nir_u2u64(&b, nir_iadd_imm(&b, tid, 32)), 2));
+
+      nir_def *v0 = make_load_global(&b, 1, 32, a0, 4, (gl_access_qualifier)0);
+      nir_if *if0 = nir_push_if(&b, nir_flt(&b, v0, nir_imm_float(&b, 1.0f)));
+      nir_def *t0 = nir_frsq(&b, v0);
+      nir_push_else(&b, if0);
+      nir_def *e0 = nir_fmul(&b, v0, nir_imm_float(&b, 2.0f));
+      nir_pop_if(&b, if0);
+      nir_def *p0 = nir_if_phi(&b, t0, e0);
+
+      nir_def *v1 = make_load_global(&b, 1, 32, a1, 4, (gl_access_qualifier)0);
+      nir_if *if1 = nir_push_if(&b, nir_flt(&b, v1, nir_imm_float(&b, 1.0f)));
+      nir_def *t1 = nir_frsq(&b, v1);
+      nir_push_else(&b, if1);
+      nir_def *e1 = nir_fmul(&b, v1, nir_imm_float(&b, 3.0f));
+      nir_pop_if(&b, if1);
+      nir_def *p1 = nir_if_phi(&b, t1, e1);
+
+      make_store_global(&b, nir_fadd(&b, p0, p1), a0, 4);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      nir_validate_shader(b.shader, "after hoist-across-two-sided-if");
+
+      /* Both global loads should now live in the entry block before if0. */
+      nir_block *entry = nir_start_block(b.impl);
+      unsigned entry_loads = 0;
+      nir_foreach_instr(instr, entry) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
+            entry_loads++;
+      }
+      EXPECT_EQ(entry_loads, 2u);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
