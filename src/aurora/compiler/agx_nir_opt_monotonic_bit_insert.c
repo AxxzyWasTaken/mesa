@@ -29,7 +29,6 @@
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/nir/nir_range_analysis.h"
 #include "util/hash_table.h"
-#include "util/u_dynarray.h"
 
 static bool
 def_outside_loop(nir_def *def, nir_loop *loop)
@@ -40,29 +39,6 @@ def_outside_loop(nir_def *def, nir_loop *loop)
          return false;
    }
    return true;
-}
-
-static void
-collect_loops_rec(struct exec_list *list, struct util_dynarray *loops)
-{
-   foreach_list_typed(nir_cf_node, node, node, list) {
-      switch (node->type) {
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         collect_loops_rec(&nif->then_list, loops);
-         collect_loops_rec(&nif->else_list, loops);
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         collect_loops_rec(&loop->body, loops);
-         util_dynarray_append(loops, loop);
-         break;
-      }
-      default:
-         break;
-      }
-   }
 }
 
 static bool
@@ -451,12 +427,47 @@ compute_iv_range(nir_shader *shader, struct hash_table **range_ht,
    }
 }
 
+static bool
+acc_only_modifies_iv_bit(nir_def *def, nir_phi_instr *acc, nir_def *iv_def,
+                         nir_loop *loop, unsigned depth,
+                         nir_def **verified, unsigned *nverified);
+
+static bool
+header_has_monotonic_acc_candidate(nir_block *header, nir_block *preheader,
+                                   nir_block *latch, nir_loop *loop,
+                                   nir_phi_instr *iv)
+{
+   nir_foreach_phi(phi, header) {
+      const unsigned acc_bits = phi->def.bit_size;
+      if (phi == iv || phi->def.num_components != 1 ||
+          (acc_bits != 16 && acc_bits != 32 && acc_bits != 64))
+         continue;
+
+      nir_phi_src *init_s = nir_phi_get_src_from_block(phi, preheader);
+      nir_phi_src *back_s = nir_phi_get_src_from_block(phi, latch);
+      if (!init_s || !back_s)
+         continue;
+
+      nir_scalar is = nir_scalar_resolved(init_s->src.ssa, 0);
+      if (!nir_scalar_is_const(is))
+         continue;
+
+      nir_def *verified[32];
+      unsigned nverified = 0;
+      if (acc_only_modifies_iv_bit(back_s->src.ssa, phi, &iv->def, loop, 16,
+                                   verified, &nverified))
+         return true;
+   }
+   return false;
+}
+
 /* Match a single-back-edge loop with a top or rotated bottom exit and a 16- or
  * 32-bit unit-stepped (+1 or -1) header phi `iv` whose body iterations visit
  * strictly distinct bit indices within [min_iv, max_iv] subset of [0, 63]. */
 static bool
-match_unit_iv_loop(nir_shader *shader, struct hash_table **range_ht,
-                   nir_loop *loop, struct unit_iv_loop *out)
+match_unit_iv_loop(nir_shader *shader, nir_function_impl *impl,
+                   struct hash_table **range_ht, nir_loop *loop,
+                   struct unit_iv_loop *out)
 {
    if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
       return false;
@@ -465,11 +476,8 @@ match_unit_iv_loop(nir_shader *shader, struct hash_table **range_ht,
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
    if (nir_block_ends_in_jump(preheader) ||
-       nir_block_is_unreachable(preheader) ||
        nir_block_ends_in_jump(header) ||
-       nir_block_is_unreachable(header) ||
        nir_block_ends_in_jump(latch) ||
-       nir_block_is_unreachable(latch) ||
        nir_block_num_preds(header) != 2)
       return false;
 
@@ -547,6 +555,17 @@ match_unit_iv_loop(nir_shader *shader, struct hash_table **range_ht,
          if (!classify_continue_rel(op, !break_when_true, iv_on_lhs, &rel,
                                     &is_unsigned))
             continue;
+
+         if (!header_has_monotonic_acc_candidate(header, preheader, latch,
+                                                 loop, iv))
+            continue;
+
+         nir_metadata_require(impl, nir_metadata_block_index |
+                                       nir_metadata_dominance);
+         if (nir_block_is_unreachable(preheader) ||
+             nir_block_is_unreachable(header) ||
+             nir_block_is_unreachable(latch))
+            return false;
 
          const uint64_t start = nir_scalar_as_uint(init_s);
          unsigned min_iv = 0, max_iv = 0;
@@ -813,154 +832,175 @@ is_acc_test_iv_bit(nir_scalar s, nir_def *acc_def, nir_def *iv_def)
    return false;
 }
 
+static bool
+process_loop(nir_shader *shader, nir_function_impl *impl, nir_loop *loop,
+             struct hash_table **range_ht)
+{
+   struct unit_iv_loop ul;
+   if (!match_unit_iv_loop(shader, impl, range_ht, loop, &ul))
+      return false;
+
+   const uint64_t loop_mask = iv_range_bitmask(ul.min_iv, ul.max_iv);
+
+   /* Collect qualifying monotonic bitmask accumulator phis whose bit
+    * width covers `ul.max_iv` and whose initial value has all bits in
+    * [ul.min_iv, ul.max_iv] cleared. */
+   nir_phi_instr *accs[16];
+   unsigned naccs = 0;
+   nir_foreach_phi(phi, ul.header) {
+      const unsigned acc_bits = phi->def.bit_size;
+      if (phi == ul.iv || phi->def.num_components != 1 ||
+          (acc_bits != 16 && acc_bits != 32 && acc_bits != 64) ||
+          ul.max_iv >= acc_bits || naccs >= ARRAY_SIZE(accs))
+         continue;
+
+      nir_phi_src *init_s = nir_phi_get_src_from_block(phi, ul.preheader);
+      nir_phi_src *back_s = nir_phi_get_src_from_block(phi, ul.latch);
+      if (!init_s || !back_s)
+         continue;
+
+      nir_scalar is = nir_scalar_resolved(init_s->src.ssa, 0);
+      if (!nir_scalar_is_const(is))
+         continue;
+
+      const uint64_t init_mask =
+         nir_scalar_as_uint(is) & BITFIELD64_MASK(acc_bits);
+      if ((init_mask & loop_mask) != 0)
+         continue;
+
+      nir_def *verified[32];
+      unsigned nverified = 0;
+      if (acc_only_modifies_iv_bit(back_s->src.ssa, phi, &ul.iv->def, ul.loop,
+                                   16, verified, &nverified))
+         accs[naccs++] = phi;
+   }
+   if (!naccs)
+      return false;
+
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block_in_cf_node(block, &ul.loop->cf_node) {
+      /* For top-tested loops, skip the header before the top exit break:
+       * on the exiting iteration `iv` can lie outside [min_iv, max_iv]
+       * and wrap mod `acc_bits` back to an already-set bit. Bottom-tested
+       * loops test `iv_next` at the latch, so every header execution has
+       * `iv` strictly in [min_iv, max_iv]. */
+      if (!ul.bottom_tested && block == ul.header)
+         continue;
+
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1)
+            continue;
+
+         bool replaced = false;
+         for (unsigned i = 0; i < naccs; ++i) {
+            if (is_acc_test_iv_bit(nir_get_scalar(&alu->def, 0), &accs[i]->def,
+                                   &ul.iv->def)) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&alu->def,
+                               nir_imm_intN_t(&b, 0, alu->def.bit_size));
+               progress = true;
+               replaced = true;
+               break;
+            }
+         }
+         if (replaced)
+            continue;
+
+         if ((alu->op != nir_op_ine && alu->op != nir_op_ieq) ||
+             alu->def.bit_size != 1)
+            continue;
+
+         nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[0]);
+         nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[0]);
+         for (unsigned i = 0; i < naccs; ++i) {
+            nir_def *ad = &accs[i]->def;
+            bool folded = false;
+            bool val = false;
+
+            /* (acc |/^/+ (1 << iv)) != acc -> true; == -> false */
+            if ((is_acc_set_iv_bit(s0, ad, &ul.iv->def) &&
+                 s1.def == ad && s1.comp == 0) ||
+                (is_acc_set_iv_bit(s1, ad, &ul.iv->def) &&
+                 s0.def == ad && s0.comp == 0)) {
+               folded = true;
+               val = (alu->op == nir_op_ine);
+            } else if (is_acc_test_iv_bit(s0, ad, &ul.iv->def) &&
+                       nir_scalar_is_const(s1)) {
+               const bool is_zero = nir_scalar_as_uint(s1) == 0;
+               folded = true;
+               val = (alu->op == nir_op_ieq) ? is_zero : !is_zero;
+            } else if (is_acc_test_iv_bit(s1, ad, &ul.iv->def) &&
+                       nir_scalar_is_const(s0)) {
+               const bool is_zero = nir_scalar_as_uint(s0) == 0;
+               folded = true;
+               val = (alu->op == nir_op_ieq) ? is_zero : !is_zero;
+            } else if (((is_acc_test_iv_bit(s0, ad, &ul.iv->def) ||
+                         (nir_scalar_is_const(s0) &&
+                          nir_scalar_as_uint(s0) == 0)) &&
+                        is_iv_bitmask(s1, &ul.iv->def, ad->bit_size)) ||
+                       ((is_acc_test_iv_bit(s1, ad, &ul.iv->def) ||
+                         (nir_scalar_is_const(s1) &&
+                          nir_scalar_as_uint(s1) == 0)) &&
+                        is_iv_bitmask(s0, &ul.iv->def, ad->bit_size))) {
+               /* (acc & (1 << iv)) == (1 << iv) -> false; != -> true */
+               folded = true;
+               val = (alu->op == nir_op_ine);
+            }
+
+            if (folded) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&alu->def, nir_imm_bool(&b, val));
+               progress = true;
+               break;
+            }
+         }
+      }
+   }
+
+   return progress;
+}
+
+static bool
+process_cf_list(nir_shader *shader, nir_function_impl *impl,
+                struct exec_list *list, struct hash_table **range_ht)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= process_cf_list(shader, impl, &nif->then_list, range_ht);
+         progress |= process_cf_list(shader, impl, &nif->else_list, range_ht);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= process_cf_list(shader, impl, &loop->body, range_ht);
+         progress |= process_loop(shader, impl, loop, range_ht);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
 bool
 agx_nir_opt_monotonic_bit_insert(nir_shader *shader)
 {
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
-      bool progress = false;
       struct hash_table *range_ht = NULL;
-      struct util_dynarray loops;
-      util_dynarray_init(&loops, NULL);
-      collect_loops_rec(&impl->body, &loops);
-      if (util_dynarray_num_elements(&loops, nir_loop *) == 0) {
-         util_dynarray_fini(&loops);
-         nir_no_progress(impl);
-         continue;
-      }
+      bool progress = process_cf_list(shader, impl, &impl->body, &range_ht);
 
-      nir_metadata_require(impl, nir_metadata_dominance);
-
-      util_dynarray_foreach(&loops, nir_loop *, lp) {
-         struct unit_iv_loop ul;
-         if (!match_unit_iv_loop(shader, &range_ht, *lp, &ul))
-            continue;
-
-         const uint64_t loop_mask = iv_range_bitmask(ul.min_iv, ul.max_iv);
-
-         /* Collect qualifying monotonic bitmask accumulator phis whose bit
-          * width covers `ul.max_iv` and whose initial value has all bits in
-          * [ul.min_iv, ul.max_iv] cleared. */
-         nir_phi_instr *accs[16];
-         unsigned naccs = 0;
-         nir_foreach_phi(phi, ul.header) {
-            const unsigned acc_bits = phi->def.bit_size;
-            if (phi == ul.iv || phi->def.num_components != 1 ||
-                (acc_bits != 16 && acc_bits != 32 && acc_bits != 64) ||
-                ul.max_iv >= acc_bits || naccs >= ARRAY_SIZE(accs))
-               continue;
-
-            nir_phi_src *init_s = nir_phi_get_src_from_block(phi, ul.preheader);
-            nir_phi_src *back_s = nir_phi_get_src_from_block(phi, ul.latch);
-            if (!init_s || !back_s)
-               continue;
-
-            nir_scalar is = nir_scalar_resolved(init_s->src.ssa, 0);
-            if (!nir_scalar_is_const(is))
-               continue;
-
-            const uint64_t init_mask =
-               nir_scalar_as_uint(is) & BITFIELD64_MASK(acc_bits);
-            if ((init_mask & loop_mask) != 0)
-               continue;
-
-            nir_def *verified[32];
-            unsigned nverified = 0;
-            if (acc_only_modifies_iv_bit(back_s->src.ssa, phi, &ul.iv->def,
-                                         ul.loop, 16, verified, &nverified))
-               accs[naccs++] = phi;
-         }
-         if (!naccs)
-            continue;
-
-         nir_builder b = nir_builder_create(impl);
-         nir_foreach_block_in_cf_node(block, &ul.loop->cf_node) {
-            /* For top-tested loops, skip the header before the top exit break:
-             * on the exiting iteration `iv` can lie outside [min_iv, max_iv]
-             * and wrap mod `acc_bits` back to an already-set bit. Bottom-tested
-             * loops test `iv_next` at the latch, so every header execution has
-             * `iv` strictly in [min_iv, max_iv]. */
-            if (!ul.bottom_tested && block == ul.header)
-               continue;
-
-            nir_foreach_instr_safe(instr, block) {
-               if (instr->type != nir_instr_type_alu)
-                  continue;
-               nir_alu_instr *alu = nir_instr_as_alu(instr);
-               if (alu->def.num_components != 1)
-                  continue;
-
-               bool replaced = false;
-               for (unsigned i = 0; i < naccs; ++i) {
-                  if (is_acc_test_iv_bit(nir_get_scalar(&alu->def, 0),
-                                         &accs[i]->def, &ul.iv->def)) {
-                     b.cursor = nir_before_instr(instr);
-                     nir_def_replace(&alu->def,
-                                     nir_imm_intN_t(&b, 0, alu->def.bit_size));
-                     progress = true;
-                     replaced = true;
-                     break;
-                  }
-               }
-               if (replaced)
-                  continue;
-
-               if ((alu->op != nir_op_ine && alu->op != nir_op_ieq) ||
-                   alu->def.bit_size != 1)
-                  continue;
-
-               nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa,
-                                                   alu->src[0].swizzle[0]);
-               nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa,
-                                                   alu->src[1].swizzle[0]);
-               for (unsigned i = 0; i < naccs; ++i) {
-                  nir_def *ad = &accs[i]->def;
-                  bool folded = false;
-                  bool val = false;
-
-                  /* (acc |/^/+ (1 << iv)) != acc -> true; == -> false */
-                  if ((is_acc_set_iv_bit(s0, ad, &ul.iv->def) &&
-                       s1.def == ad && s1.comp == 0) ||
-                      (is_acc_set_iv_bit(s1, ad, &ul.iv->def) &&
-                       s0.def == ad && s0.comp == 0)) {
-                     folded = true;
-                     val = (alu->op == nir_op_ine);
-                  } else if (is_acc_test_iv_bit(s0, ad, &ul.iv->def) &&
-                             nir_scalar_is_const(s1)) {
-                     const bool is_zero = nir_scalar_as_uint(s1) == 0;
-                     folded = true;
-                     val = (alu->op == nir_op_ieq) ? is_zero : !is_zero;
-                  } else if (is_acc_test_iv_bit(s1, ad, &ul.iv->def) &&
-                             nir_scalar_is_const(s0)) {
-                     const bool is_zero = nir_scalar_as_uint(s0) == 0;
-                     folded = true;
-                     val = (alu->op == nir_op_ieq) ? is_zero : !is_zero;
-                  } else if (((is_acc_test_iv_bit(s0, ad, &ul.iv->def) ||
-                               (nir_scalar_is_const(s0) &&
-                                nir_scalar_as_uint(s0) == 0)) &&
-                              is_iv_bitmask(s1, &ul.iv->def, ad->bit_size)) ||
-                             ((is_acc_test_iv_bit(s1, ad, &ul.iv->def) ||
-                               (nir_scalar_is_const(s1) &&
-                                nir_scalar_as_uint(s1) == 0)) &&
-                              is_iv_bitmask(s0, &ul.iv->def, ad->bit_size))) {
-                     /* (acc & (1 << iv)) == (1 << iv) -> false; != -> true */
-                     folded = true;
-                     val = (alu->op == nir_op_ine);
-                  }
-
-                  if (folded) {
-                     b.cursor = nir_before_instr(instr);
-                     nir_def_replace(&alu->def, nir_imm_bool(&b, val));
-                     progress = true;
-                     break;
-                  }
-               }
-            }
-         }
-      }
-
-      util_dynarray_fini(&loops);
       if (range_ht)
          _mesa_hash_table_destroy(range_ht, NULL);
       if (progress) {

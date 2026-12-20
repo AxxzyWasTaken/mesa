@@ -626,3 +626,66 @@ TEST(MonotonicBitInsert, MultiFunctionRangeTableIsolation)
 
    ralloc_free(b.shader);
 }
+
+TEST(MonotonicBitInsert, NoOpAndNonBitmaskLoopSkipDominance)
+{
+   /* 1. Loop-free shader skips dominance. */
+   {
+      nir_builder b = make_compute_shader("mono-noop-loop-free");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+      nir_store_global(&b, nir_iadd_imm(&b, x, 1), base, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_monotonic_bit_insert(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "mono noop loop-free");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Counted loop without a monotonic (1 << iv) bitmask accumulator skips
+    *    dominance analysis. */
+   {
+      nir_builder b = make_compute_shader("mono-noop-sum-loop");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+
+      nir_phi_instr *sum_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&sum_phi->instr, &sum_phi->def, 1, 32);
+      nir_phi_instr_add_src(sum_phi, pre, zero);
+
+      nir_push_if(&b, nir_uge_imm(&b, &iv_phi->def, 32));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *v = nir_load_global(
+         &b, 1, 32, make_buffer_addr(&b, base, nir_ishl_imm(&b, &iv_phi->def, 2)),
+         .align_mul = 4);
+      nir_def *sum_next = nir_iadd(&b, &sum_phi->def, v);
+      nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(iv_phi, latch, iv_next);
+      nir_phi_instr_add_src(sum_phi, latch, sum_next);
+      nir_instr_insert(nir_before_block(header), &iv_phi->instr);
+      nir_instr_insert(nir_before_block(header), &sum_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, &sum_phi->def, out, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_monotonic_bit_insert(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "mono noop sum-loop");
+      ralloc_free(b.shader);
+   }
+}

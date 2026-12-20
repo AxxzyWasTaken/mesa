@@ -24,7 +24,6 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/hash_table.h"
-#include "util/u_dynarray.h"
 
 enum const_loop_rel {
    CL_REL_LT,
@@ -316,7 +315,6 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
    if (nir_block_ends_in_jump(preheader) ||
-       nir_block_is_unreachable(preheader) ||
        nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch))
       return false;
 
@@ -1129,42 +1127,47 @@ strength_reduce_unrolled_bitpack(nir_function_impl *impl, nir_loop *loop,
 }
 
 static bool
-cf_list_has_loop(struct exec_list *list)
-{
-   foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_loop)
-         return true;
-      if (node->type == nir_cf_node_if) {
-         nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_has_loop(&nif->then_list) ||
-             cf_list_has_loop(&nif->else_list))
-            return true;
-      }
-   }
-   return false;
-}
-
-static void
-collect_loops_rec(struct exec_list *list, struct util_dynarray *loops)
+find_const_unroll_candidate(nir_function_impl *impl, struct exec_list *list,
+                            unsigned max_factor,
+                            struct const_counted_loop *cl_out,
+                            unsigned *factor_out)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       switch (node->type) {
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         collect_loops_rec(&nif->then_list, loops);
-         collect_loops_rec(&nif->else_list, loops);
+         if (find_const_unroll_candidate(impl, &nif->then_list, max_factor,
+                                         cl_out, factor_out) ||
+             find_const_unroll_candidate(impl, &nif->else_list, max_factor,
+                                         cl_out, factor_out))
+            return true;
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         collect_loops_rec(&loop->body, loops);
-         util_dynarray_append(loops, loop);
+         if (find_const_unroll_candidate(impl, &loop->body, max_factor, cl_out,
+                                         factor_out))
+            return true;
+
+         struct const_counted_loop cl;
+         unsigned f = 0;
+         if (analyze_const_counted_loop(loop, &cl) &&
+             (f = choose_exact_factor(&cl, max_factor))) {
+            nir_metadata_require(impl, nir_metadata_block_index |
+                                          nir_metadata_dominance);
+            if (!nir_block_is_unreachable(nir_loop_predecessor_block(loop))) {
+               *cl_out = cl;
+               *factor_out = f;
+               return true;
+            }
+         }
          break;
       }
       default:
          break;
       }
    }
+   return false;
 }
 
 bool
@@ -1177,29 +1180,12 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (!cf_list_has_loop(&impl->body)) {
-         nir_no_progress(impl);
-         continue;
-      }
-
-      nir_metadata_require(impl, nir_metadata_block_index |
-                                    nir_metadata_dominance);
-
       unsigned n = 0;
       while (n < 32) {
-         struct util_dynarray loops;
-         util_dynarray_init(&loops, NULL);
-         collect_loops_rec(&impl->body, &loops);
-
          struct const_counted_loop cl;
          unsigned f = 0;
-         util_dynarray_foreach(&loops, nir_loop *, lp) {
-            if (analyze_const_counted_loop(*lp, &cl) &&
-                (f = choose_exact_factor(&cl, max_factor)))
-               break;
-         }
-         util_dynarray_fini(&loops);
-         if (!f)
+         if (!find_const_unroll_candidate(impl, &impl->body, max_factor, &cl,
+                                          &f))
             break;
 
          if (widest)
@@ -1213,8 +1199,6 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
          unroll_const_loop_in_place(&cl, f);
          nir_progress(true, impl, nir_metadata_none);
          nir_lower_reg_intrinsics_to_ssa_impl(impl);
-         nir_metadata_require(impl, nir_metadata_block_index |
-                                       nir_metadata_dominance);
          nir_index_ssa_defs(impl);
 
          if (maybe_bitpack_asc)
