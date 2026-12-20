@@ -119,6 +119,11 @@ struct vk_shader {
 
    mesa_shader_stage stage;
 
+   /* Set before returning from compile if the driver may publish a
+    * different binary for this shader in the background.
+    */
+   bool variable_binary_size;
+
    /* Stack size for RT shaders */
    VkDeviceSize stack_size;
 

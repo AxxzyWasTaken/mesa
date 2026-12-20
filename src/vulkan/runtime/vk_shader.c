@@ -580,6 +580,24 @@ vk_common_GetShaderBinaryDataEXT(VkDevice _device,
     * pretty fast on a null blob.
     */
    struct blob blob;
+   if (pData && shader->variable_binary_size) {
+      /* A new binary could be published between the two serializations
+       * below. Take one snapshot before touching the caller's buffer.
+       */
+      blob_init(&blob);
+      result = vk_shader_serialize(device, shader, &blob);
+      if (blob.out_of_memory)
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      else if (result == VK_SUCCESS && blob.size > *pDataSize)
+         result = VK_INCOMPLETE;
+
+      if (result == VK_SUCCESS)
+         memcpy(pData, blob.data, blob.size);
+      *pDataSize = result == VK_SUCCESS ? blob.size : 0;
+      blob_finish(&blob);
+      return result;
+   }
+
    blob_init_fixed(&blob, NULL, SIZE_MAX);
    result = vk_shader_serialize(device, shader, &blob);
    assert(result == VK_SUCCESS);
