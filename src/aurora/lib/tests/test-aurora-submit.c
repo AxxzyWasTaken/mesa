@@ -3337,6 +3337,48 @@ test_zls_depth_only_feature(void)
    }
 }
 
+static void
+test_g18_hal400_features(void)
+{
+   const struct {
+      uint32_t hal_gen;
+      uint32_t max_tile_bytes;
+      bool expect_base;
+      bool expect_wide_tile;
+   } cases[] = {
+      {300, 65536, false, false},
+      {300, 131072, false, false},
+      {400, 65536, true, false},
+      {400, 131072, true, true},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 18;
+      m.info.gpu_variant = 'G';
+      m.info.hal_generation = cases[i].hal_gen;
+      m.info.max_tile_buffer_bytes = cases[i].max_tile_bytes;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      const uint64_t base_bits = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
+                                 DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
+      const uint64_t wide_bits = DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
+                                 DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
+      assert((params.features & base_bits) ==
+             (cases[i].expect_base ? base_bits : 0));
+      assert((params.features & wide_bits) ==
+             (cases[i].expect_wide_tile ? wide_bits : 0));
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -3385,6 +3427,7 @@ main(void)
    test_exact_compute_prior();
    test_progress_timeline_and_large_ring();
    test_zls_depth_only_feature();
+   test_g18_hal400_features();
    printf("ok\n");
    return 0;
 }
