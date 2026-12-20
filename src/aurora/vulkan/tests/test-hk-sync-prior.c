@@ -12699,6 +12699,144 @@ main(void)
       T("TRANSFER image barrier never skips a layout-transition CDM stream",
         rx2->sync.dep[HK_SYNC_CDM].cut == x_trans);
 
+      /* Backward scan from gfx_cut/xfer_cut and multi-dst tuple dedup:
+       * 1) Multiple matching VDM renders pick the LATEST matching render (r3).
+       * 2) Multi-dst barrier sharing the same tuple resolves identical cuts.
+       * 3) Distinct per-dst blooms in one VkDependencyInfo stay independent.
+       * 4) non_gfx_cut / non_xfer_cut lower bounds stop the backward walk. */
+      {
+         struct hk_cmd_buffer *cb_bw = new_cmd();
+         hk_sync_begin_rendering(cb_bw, false);
+         cb_bw->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+         struct hk_cs *r1 = add(cb_bw, false);
+         hk_sync_end_rendering(cb_bw, false);
+
+         hk_sync_begin_rendering(cb_bw, false);
+         cb_bw->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+         struct hk_cs *r2 = add(cb_bw, false);
+         hk_sync_end_rendering(cb_bw, false);
+
+         hk_sync_begin_rendering(cb_bw, false);
+         cb_bw->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+         struct hk_cs *r3 = add(cb_bw, false);
+         hk_sync_end_rendering(cb_bw, false);
+
+         hk_sync_begin_rendering(cb_bw, false);
+         cb_bw->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+         struct hk_cs *r4 = add(cb_bw, false);
+         hk_sync_end_rendering(cb_bw, false);
+
+         VkImageMemoryBarrier2 bar_multi_dst = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .image = hk_image_to_handle(&img_a),
+         };
+         VkDependencyInfo dep_multi_dst = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &bar_multi_dst,
+         };
+         hk_sync_pipeline_barrier_info(cb_bw, &dep_multi_dst, true);
+         struct hk_cs *c_m = add(cb_bw, true);
+         T("backward scan picks latest matching VDM render r3 (not r1 or r4)",
+           c_m->sync.dep[HK_SYNC_VDM].cut == r3 &&
+           c_m->sync.dep[HK_SYNC_VDM].cut != r1 &&
+           c_m->sync.dep[HK_SYNC_VDM].cut != r2 &&
+           c_m->sync.dep[HK_SYNC_VDM].cut != r4);
+         T("multi-dst tuple dedup sets identical VDM cut on FRAG and GFX_IMG",
+           cb_bw->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut == r3 &&
+           cb_bw->sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM].cut == r3);
+
+         /* Distinct per-dst blooms in one VkDependencyInfo must not alias. */
+         struct hk_cmd_buffer *cb_diff = new_cmd();
+         hk_sync_begin_rendering(cb_diff, false);
+         cb_diff->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+         struct hk_cs *da = add(cb_diff, false);
+         hk_sync_end_rendering(cb_diff, false);
+         hk_sync_begin_rendering(cb_diff, false);
+         cb_diff->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+         struct hk_cs *db = add(cb_diff, false);
+         hk_sync_end_rendering(cb_diff, false);
+
+         VkImageMemoryBarrier2 two_bars[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+               .image = hk_image_to_handle(&img_a),
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+               .image = hk_image_to_handle(&img_b),
+            },
+         };
+         VkDependencyInfo dep_two = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 2,
+            .pImageMemoryBarriers = two_bars,
+         };
+         hk_sync_pipeline_barrier_info(cb_diff, &dep_two, true);
+         T("tuple dedup keeps distinct per-dst blooms independent",
+           cb_diff->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut == da &&
+           cb_diff->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut == db);
+
+         /* non_xfer_cut lower bound stops CDM backward walk; multiple xfer
+          * matches pick the latest matching transfer. */
+         struct hk_cmd_buffer *cb_xbw = new_cmd();
+         cb_xbw->sync.kind_override = HK_SYNC_XFER;
+         struct hk_cs *x1 = add(cb_xbw, true);
+         x1->sync.xfer_img_bloom = hk_image_att_bloom(&img_a.vk);
+         cb_xbw->sync.kind_override = 0;
+         struct hk_cs *c_comp = add(cb_xbw, true);
+         cb_xbw->sync.kind_override = HK_SYNC_XFER;
+         struct hk_cs *x2 = add(cb_xbw, true);
+         x2->sync.xfer_img_bloom = hk_image_att_bloom(&img_b.vk);
+         cb_xbw->sync.kind_override = 0;
+
+         VkBufferMemoryBarrier2 bar_comp_frag = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         };
+         VkImageMemoryBarrier2 bar_ximg = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .image = hk_image_to_handle(&img_a),
+         };
+         VkDependencyInfo dep_xcomp = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &bar_comp_frag,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &bar_ximg,
+         };
+         hk_sync_pipeline_barrier_info(cb_xbw, &dep_xcomp, true);
+         T("CDM backward scan stops at non_xfer_cut lower bound",
+           cb_xbw->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_CDM].cut == c_comp);
+
+         cb_xbw->sync.kind_override = HK_SYNC_XFER;
+         struct hk_cs *x3 = add(cb_xbw, true);
+         x3->sync.xfer_img_bloom = hk_image_att_bloom(&img_a.vk);
+         struct hk_cs *x4 = add(cb_xbw, true);
+         x4->sync.xfer_img_bloom = hk_image_att_bloom(&img_b.vk);
+         cb_xbw->sync.kind_override = 0;
+         hk_sync_pipeline_barrier_info(cb_xbw, &dep_xcomp, true);
+         T("CDM backward scan picks latest matching transfer x3 past non_xfer_cut",
+           cb_xbw->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_CDM].cut == x3);
+      }
+
       /* hk_sync_after_stream() on CDM marks cdm_img_bloom = UINT64_MAX so a
        * following vertex-image render TA does not drop its CDM wait, both
        * within a CB and across submissions. */

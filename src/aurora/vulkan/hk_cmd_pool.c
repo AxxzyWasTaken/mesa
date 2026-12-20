@@ -381,25 +381,35 @@ hk_cmd_pool_alloc_bo_span(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
 }
 
 VkResult
+hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool, uint32_t size,
+                                 struct agx_ptr *ptr,
+                                 struct hk_vdm_allocation **allocation)
+{
+   list_for_each_entry(struct hk_vdm_allocation, span, &pool->free_ioto_spans,
+                       link) {
+      if (span->size == size) {
+         list_del(&span->link);
+         pool->num_free_ioto_spans--;
+         *ptr = (struct agx_ptr){
+            .gpu = span->addr,
+            .cpu = (uint8_t *)span->slab->map +
+                   (span->addr - span->slab->bo->va->addr),
+         };
+         *allocation = span;
+         return VK_SUCCESS;
+      }
+   }
+
+   return hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO, size, HK_CMD_SPAN_SIZE,
+                                 ptr, allocation);
+}
+
+VkResult
 hk_cmd_pool_alloc_ioto_span(struct hk_cmd_pool *pool, struct agx_ptr *ptr,
                             struct hk_vdm_allocation **allocation)
 {
-   if (!list_is_empty(&pool->free_ioto_spans)) {
-      struct hk_vdm_allocation *span = list_first_entry(
-         &pool->free_ioto_spans, struct hk_vdm_allocation, link);
-      list_del(&span->link);
-      pool->num_free_ioto_spans--;
-      *ptr = (struct agx_ptr){
-         .gpu = span->addr,
-         .cpu = (uint8_t *)span->slab->map +
-                (span->addr - span->slab->bo->va->addr),
-      };
-      *allocation = span;
-      return VK_SUCCESS;
-   }
-
-   return hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO, HK_CMD_SPAN_SIZE,
-                                 HK_CMD_SPAN_SIZE, ptr, allocation);
+   return hk_cmd_pool_alloc_ioto_span_size(pool, HK_CMD_SPAN_SIZE, ptr,
+                                           allocation);
 }
 
 void
@@ -1441,6 +1451,10 @@ hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
    if (cmd->ioto.span) {
       list_addtail(&cmd->ioto.span->link, &dev->cmd_lost_spans);
       cmd->ioto.span = NULL;
+   }
+   if (cmd->ioto.retired_spans.next) {
+      list_splicetail(&cmd->ioto.retired_spans, &dev->cmd_lost_spans);
+      list_inithead(&cmd->ioto.retired_spans);
    }
 
    util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, entry) {

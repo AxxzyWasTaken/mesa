@@ -1443,6 +1443,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
             cmd->state.gfx.g17p_ioto[stage].inline_push_loader = NULL;
             cmd->state.gfx.g17p_ioto[stage].loader_linked = NULL;
             cmd->state.gfx.g17p_ioto[stage].loader_program = 0;
+            cmd->state.gfx.g17p_ioto[stage].loader_range_count = 0;
+            cmd->state.gfx.g17p_ioto[stage].inline_push_count = 0;
+            cmd->state.gfx.g17p_ioto[stage].inline_has_draw_params = false;
+            cmd->state.gfx.g17p_ioto[stage].history_count = 0;
             cmd->state.gfx.g17p_ioto[stage].admit.s = NULL;
             cmd->state.gfx.g17p_ioto[stage].admit.linked = NULL;
          }
@@ -6035,18 +6039,109 @@ hk_g17p_graphics_uniform_ranges(
 #define HK_G17P_GFX_LOADER_MAX_SHAPES 4
 
 struct hk_g17p_gfx_loader {
+   /* Must stay at offset 0 (linked-list teardown in hk_shader.c and tests). */
    struct hk_g17p_gfx_loader *next;
    const struct hk_shader *s;
-   struct agx_ioto_g17p_imageblock imageblock;
-   uint32_t threadgroup_memory_size_B;
-   uint16_t range_start[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   uint16_t range_size[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   uint8_t range_count;
-   bool has_constant_program;
    uint16_t length;
-   struct hk_g17p_patch_plan plan;
-   uint8_t bytes[];
+   uint16_t bytes_offset;
+   uint16_t cold_offset;
+   uint8_t range_count;
+   uint8_t reloc_count;
+   bool shared;
+   uint8_t short_count;
+   bool has_constant_program;
+   uint32_t threadgroup_memory_size_B;
+   struct agx_ioto_g17p_imageblock imageblock;
+   uint32_t _pad;
+   /* Tightly packed variable-length trailing storage (8-byte aligned):
+    *  Hot emit region:
+    *   [0 .. bytes_offset)             struct hk_g17p_patch_reloc[reloc_count]
+    *   [bytes_offset .. +length)       template program bytes[length]
+    *  Cold lookup/fits region (starting at 8-byte aligned cold_offset):
+    *   if (shared):                    uint64_t address[range_count]
+    *                                   uint16_t range_start[range_count]
+    *                                   uint16_t range_size[range_count]
+    *   if (shared):                    uint8_t leader[range_count]
+    *   if (short_count):               uint8_t short_relocs[short_count]
+    */
+   uint8_t data[];
 };
+
+static_assert((offsetof(struct hk_g17p_gfx_loader, data) % 8u) == 0,
+              "hk_g17p_gfx_loader::data must be 8-byte aligned for relocs/addresses");
+
+static inline const struct hk_g17p_patch_reloc *
+hk_g17p_gfx_loader_relocs(const struct hk_g17p_gfx_loader *l)
+{
+   return (const struct hk_g17p_patch_reloc *)l->data;
+}
+
+static inline const uint8_t *
+hk_g17p_gfx_loader_bytes(const struct hk_g17p_gfx_loader *l)
+{
+   return l->data + l->bytes_offset;
+}
+
+static inline const uint64_t *
+hk_g17p_gfx_loader_addresses(const struct hk_g17p_gfx_loader *l)
+{
+   return l->shared ? (const uint64_t *)(l->data + l->cold_offset) : NULL;
+}
+
+static inline const uint16_t *
+hk_g17p_gfx_loader_range_starts(const struct hk_g17p_gfx_loader *l)
+{
+   const size_t off =
+      l->cold_offset + (l->shared ? (size_t)l->range_count * sizeof(uint64_t) : 0);
+   return (const uint16_t *)(l->data + off);
+}
+
+static inline const uint16_t *
+hk_g17p_gfx_loader_range_sizes(const struct hk_g17p_gfx_loader *l)
+{
+   return hk_g17p_gfx_loader_range_starts(l) + l->range_count;
+}
+
+static inline const uint8_t *
+hk_g17p_gfx_loader_leaders(const struct hk_g17p_gfx_loader *l)
+{
+   if (!l->shared)
+      return NULL;
+   const size_t off = l->cold_offset + (size_t)l->range_count * sizeof(uint64_t) +
+                      (size_t)l->range_count * 2u * sizeof(uint16_t);
+   return l->data + off;
+}
+
+static inline const uint8_t *
+hk_g17p_gfx_loader_short_relocs(const struct hk_g17p_gfx_loader *l)
+{
+   if (!l->short_count)
+      return NULL;
+   const size_t off = l->cold_offset +
+                      (l->shared ? (size_t)l->range_count * sizeof(uint64_t) : 0) +
+                      (size_t)l->range_count * 2u * sizeof(uint16_t) +
+                      (l->shared ? (size_t)l->range_count : 0);
+   return l->data + off;
+}
+
+static inline bool
+hk_g17p_gfx_loader_fits(const struct hk_g17p_gfx_loader *l,
+                        const struct agx3_ioto_uniform_range *ranges)
+{
+   return hk_g17p_patch_compact_fits(
+      l->shared, l->range_count, hk_g17p_gfx_loader_addresses(l),
+      hk_g17p_gfx_loader_leaders(l), l->short_count,
+      hk_g17p_gfx_loader_short_relocs(l), hk_g17p_gfx_loader_relocs(l), ranges);
+}
+
+static inline void
+hk_g17p_gfx_loader_apply(const struct hk_g17p_gfx_loader *restrict l,
+                         const struct agx3_ioto_uniform_range *restrict ranges,
+                         uint8_t *restrict dst)
+{
+   hk_g17p_patch_relocs_apply(hk_g17p_gfx_loader_relocs(l), l->reloc_count,
+                              ranges, dst);
+}
 
 static inline bool
 hk_g17p_gfx_loader_matches(const struct hk_g17p_gfx_loader *l,
@@ -6064,9 +6159,11 @@ hk_g17p_gfx_loader_matches(const struct hk_g17p_gfx_loader *l,
        l->imageblock.nr_samples != imageblock->nr_samples)
       return false;
 
+   const uint16_t *range_start = hk_g17p_gfx_loader_range_starts(l);
+   const uint16_t *range_size = hk_g17p_gfx_loader_range_sizes(l);
    for (unsigned i = 0; i < range_count; ++i) {
-      if (l->range_start[i] != ranges[i].start_halfs ||
-          l->range_size[i] != ranges[i].size_halfs)
+      if (range_start[i] != ranges[i].start_halfs ||
+          range_size[i] != ranges[i].size_halfs)
          return false;
    }
    return true;
@@ -6094,28 +6191,69 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
         !desc->constant_program.absolute_branch))
       goto out;
 
-   l = calloc(1, sizeof(*l) + t->program.length);
+   struct hk_g17p_patch_plan plan;
+   if (!hk_g17p_patch_plan_init(&plan, desc->uniform_ranges,
+                                desc->uniform_range_count, t->relocations,
+                                t->relocation_count, t->program.length,
+                                independent))
+      goto out;
+
+   const size_t relocs_bytes =
+      (size_t)plan.reloc_count * sizeof(struct hk_g17p_patch_reloc);
+   const size_t bytes_offset = relocs_bytes;
+   const size_t cold_offset = align(bytes_offset + t->program.length, 8u);
+   if (t->program.length > UINT16_MAX || bytes_offset > UINT16_MAX ||
+       cold_offset > UINT16_MAX)
+      goto out;
+
+   const size_t addr_bytes =
+      plan.shared ? (size_t)plan.range_count * sizeof(uint64_t) : 0;
+   const size_t range_meta_bytes =
+      (size_t)plan.range_count * 2u * sizeof(uint16_t);
+   const size_t leader_bytes = plan.shared ? (size_t)plan.range_count : 0;
+   const size_t short_bytes = (size_t)plan.short_count;
+   const size_t data_size =
+      cold_offset + addr_bytes + range_meta_bytes + leader_bytes + short_bytes;
+
+   l = calloc(1, sizeof(*l) + data_size);
    if (!l)
       goto out;
 
    l->s = s;
    l->imageblock = desc->imageblock;
    l->threadgroup_memory_size_B = desc->threadgroup_memory_size_B;
-   l->range_count = desc->uniform_range_count;
+   l->range_count = plan.range_count;
+   l->reloc_count = plan.reloc_count;
+   l->shared = plan.shared;
+   l->short_count = plan.short_count;
    l->has_constant_program = desc->constant_program.code_size != 0;
-   l->length = t->program.length;
-   memcpy(l->bytes, t->program.bytes, t->program.length);
-   for (unsigned i = 0; i < l->range_count; ++i) {
-      l->range_start[i] = desc->uniform_ranges[i].start_halfs;
-      l->range_size[i] = desc->uniform_ranges[i].size_halfs;
-   }
+   l->length = (uint16_t)t->program.length;
+   l->bytes_offset = (uint16_t)bytes_offset;
+   l->cold_offset = (uint16_t)cold_offset;
 
-   if (!hk_g17p_patch_plan_init(&l->plan, desc->uniform_ranges,
-                                desc->uniform_range_count, t->relocations,
-                                t->relocation_count, t->program.length,
-                                independent)) {
-      free(l);
-      l = NULL;
+   if (relocs_bytes)
+      memcpy(l->data, plan.relocs, relocs_bytes);
+   if (t->program.length)
+      memcpy(l->data + bytes_offset, t->program.bytes, t->program.length);
+
+   size_t off = cold_offset;
+   if (plan.shared && plan.range_count) {
+      memcpy(l->data + off, plan.address, addr_bytes);
+      off += addr_bytes;
+   }
+   uint16_t *range_start = (uint16_t *)(l->data + off);
+   uint16_t *range_size = range_start + plan.range_count;
+   for (unsigned i = 0; i < plan.range_count; ++i) {
+      range_start[i] = desc->uniform_ranges[i].start_halfs;
+      range_size[i] = desc->uniform_ranges[i].size_halfs;
+   }
+   off += range_meta_bytes;
+   if (plan.shared && plan.range_count) {
+      memcpy(l->data + off, plan.leader, leader_bytes);
+      off += leader_bytes;
+   }
+   if (plan.short_count) {
+      memcpy(l->data + off, plan.short_relocs, short_bytes);
    }
 
 out:
@@ -6131,6 +6269,7 @@ hk_g17p_gfx_loader_emit(struct hk_cmd_buffer *cmd,
    struct hk_ioto_arena *arena = &cmd->ioto;
    const uint32_t len = l->length;
    const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
+   const uint8_t *src_bytes = hk_g17p_gfx_loader_bytes(l);
 
    if (likely(len != 0 && arena->map && arena->cursor <= arena->capacity &&
               arena->cursor <= UINT32_MAX - mask)) {
@@ -6143,8 +6282,8 @@ hk_g17p_gfx_loader_emit(struct hk_cmd_buffer *cmd,
          arena->program_bytes += len;
          if (unlikely(!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)))
             agx_bo_assert_range(arena->bo, offset, len);
-         memcpy(dst, l->bytes, len);
-         hk_g17p_patch_plan_apply(&l->plan, ranges, dst);
+         memcpy(dst, src_bytes, len);
+         hk_g17p_gfx_loader_apply(l, ranges, dst);
          return va;
       }
    }
@@ -6153,8 +6292,8 @@ hk_g17p_gfx_loader_emit(struct hk_cmd_buffer *cmd,
    if (!hk_cmd_reserve_ioto_program_slow(cmd, len, "G17P graphics loader", &r))
       return 0;
 
-   memcpy(r.map, l->bytes, len);
-   hk_g17p_patch_plan_apply(&l->plan, ranges, r.map);
+   memcpy(r.map, src_bytes, len);
+   hk_g17p_gfx_loader_apply(l, ranges, r.map);
 
    return hk_cmd_publish_ioto_program(cmd, &r, len);
 }
@@ -6300,6 +6439,149 @@ out:
    return il;
 }
 
+static inline void
+hk_g17p_ioto_cache_snapshot_mru(
+   const struct hk_g17p_graphics_ioto_cache_entry *cached,
+   struct hk_g17p_ioto_history_entry *dst)
+{
+   dst->loader = cached->loader;
+   dst->inline_push_loader = cached->inline_push_loader;
+   dst->loader_linked = cached->loader_linked;
+   dst->loader_program = cached->loader_program;
+   if (cached->loader) {
+      const uint8_t range_count = cached->loader->range_count;
+      assert(range_count <= HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
+      dst->range_count = range_count;
+      dst->push_count = 0;
+      dst->has_draw_params = false;
+      if (range_count) {
+         memcpy(dst->loader_ranges, cached->loader_ranges,
+                range_count * sizeof(dst->loader_ranges[0]));
+      }
+   } else if (cached->inline_push_loader) {
+      const uint8_t push_count = cached->inline_push_loader->push_count;
+      const bool has_draw_params = cached->inline_push_loader->has_draw_params;
+      assert(push_count <= AGX3_INLINE_IMM_MAX_PUSH_DWORDS);
+      dst->range_count = 0;
+      dst->push_count = push_count;
+      dst->has_draw_params = has_draw_params;
+      if (push_count) {
+         memcpy(dst->inline_push_values, cached->inline_push_values,
+                push_count * sizeof(dst->inline_push_values[0]));
+      }
+      if (has_draw_params) {
+         dst->inline_draw_params[0] = cached->inline_draw_params[0];
+         dst->inline_draw_params[1] = cached->inline_draw_params[1];
+      }
+   } else {
+      dst->range_count = 0;
+      dst->push_count = 0;
+      dst->has_draw_params = false;
+   }
+}
+
+static inline void
+hk_g17p_ioto_cache_restore_mru(
+   struct hk_g17p_graphics_ioto_cache_entry *cached,
+   const struct hk_g17p_ioto_history_entry *src)
+{
+   cached->loader = src->loader;
+   cached->inline_push_loader = src->inline_push_loader;
+   cached->loader_linked = src->loader_linked;
+   cached->loader_program = src->loader_program;
+   cached->loader_range_count = src->range_count;
+   cached->inline_push_count = src->push_count;
+   cached->inline_has_draw_params = src->has_draw_params;
+   if (src->loader && src->range_count) {
+      memcpy(cached->loader_ranges, src->loader_ranges,
+             src->range_count * sizeof(cached->loader_ranges[0]));
+   } else if (src->inline_push_loader) {
+      if (src->push_count) {
+         memcpy(cached->inline_push_values, src->inline_push_values,
+                src->push_count * sizeof(cached->inline_push_values[0]));
+      }
+      if (src->has_draw_params) {
+         cached->inline_draw_params[0] = src->inline_draw_params[0];
+         cached->inline_draw_params[1] = src->inline_draw_params[1];
+      }
+   }
+}
+
+static inline bool
+hk_g17p_ioto_cache_mru_valid(
+   const struct hk_g17p_graphics_ioto_cache_entry *cached)
+{
+   return cached->loader_program != 0 &&
+          ((cached->loader &&
+            cached->loader->range_count <= HK_AGX3_G17P_GRAPHICS_MAX_RANGES) ||
+           (cached->inline_push_loader &&
+            cached->inline_push_loader->push_count <=
+               AGX3_INLINE_IMM_MAX_PUSH_DWORDS));
+}
+
+static inline void
+hk_g17p_ioto_cache_demote_mru(struct hk_g17p_graphics_ioto_cache_entry *cached)
+{
+   if (!hk_g17p_ioto_cache_mru_valid(cached))
+      return;
+   const unsigned keep =
+      MIN2((unsigned)cached->history_count, HK_G17P_IOTO_HISTORY_SLOTS - 1u);
+   for (unsigned i = keep; i > 0; --i)
+      cached->history[i] = cached->history[i - 1];
+   hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[0]);
+   cached->history_count = (uint8_t)(keep + 1u);
+}
+
+static inline void
+hk_g17p_ioto_cache_promote_history(
+   struct hk_g17p_graphics_ioto_cache_entry *cached, unsigned hit_idx)
+{
+   struct hk_g17p_ioto_history_entry hit = cached->history[hit_idx];
+   if (hk_g17p_ioto_cache_mru_valid(cached)) {
+      for (unsigned i = hit_idx; i > 0; --i)
+         cached->history[i] = cached->history[i - 1];
+      hk_g17p_ioto_cache_snapshot_mru(cached, &cached->history[0]);
+   } else {
+      for (unsigned i = hit_idx; i + 1u < cached->history_count; ++i)
+         cached->history[i] = cached->history[i + 1];
+      cached->history_count--;
+   }
+   hk_g17p_ioto_cache_restore_mru(cached, &hit);
+}
+
+static inline bool
+hk_g17p_gfx_loader_addrs_equal(const struct agx3_ioto_uniform_range *a,
+                               const struct agx3_ioto_uniform_range *b,
+                               size_t range_count)
+{
+   for (size_t i = 0; i < range_count; ++i) {
+      if (a[i].address != b[i].address)
+         return false;
+   }
+   return true;
+}
+
+static inline uint64_t
+hk_g17p_ioto_cache_hit_gfx_history(
+   struct hk_g17p_graphics_ioto_cache_entry *cached,
+   const struct hk_linked_shader *linked, const struct hk_g17p_gfx_loader *l,
+   const struct agx3_ioto_uniform_range *ranges, size_t range_count)
+{
+   const unsigned count = cached->history_count;
+   for (unsigned h = 0; h < count; ++h) {
+      const struct hk_g17p_ioto_history_entry *e = &cached->history[h];
+      if (e->loader == l && e->loader_linked == linked && e->loader_program &&
+          e->range_count == range_count &&
+          hk_g17p_gfx_loader_addrs_equal(e->loader_ranges, ranges,
+                                         range_count)) {
+         const uint64_t published = e->loader_program;
+         hk_g17p_ioto_cache_promote_history(cached, h);
+         return published;
+      }
+   }
+   return 0;
+}
+
 static uint64_t
 hk_g17p_inline_push_loader_publish(
    struct hk_cmd_buffer *cmd, struct hk_linked_shader *linked,
@@ -6320,6 +6602,23 @@ hk_g17p_inline_push_loader_publish(
         (cached->inline_draw_params[0] == draw_params[0] &&
          cached->inline_draw_params[1] == draw_params[1])))
       return cached->loader_program;
+
+   for (unsigned h = 0; h < cached->history_count; ++h) {
+      const struct hk_g17p_ioto_history_entry *e = &cached->history[h];
+      if (e->inline_push_loader == il && e->loader_linked == linked &&
+          e->loader_program && e->push_count == il->push_count &&
+          e->has_draw_params == il->has_draw_params &&
+          (il->push_count == 0 ||
+           memcmp(e->inline_push_values, values,
+                  il->push_count * sizeof(values[0])) == 0) &&
+          (!il->has_draw_params ||
+           (e->inline_draw_params[0] == draw_params[0] &&
+            e->inline_draw_params[1] == draw_params[1]))) {
+         const uint64_t published = e->loader_program;
+         hk_g17p_ioto_cache_promote_history(cached, h);
+         return published;
+      }
+   }
 
    struct hk_ioto_arena *arena = &cmd->ioto;
    const uint32_t len = il->length;
@@ -6368,10 +6667,14 @@ hk_g17p_inline_push_loader_publish(
          return 0;
    }
 
+   hk_g17p_ioto_cache_demote_mru(cached);
    cached->loader = NULL;
    cached->inline_push_loader = il;
    cached->loader_linked = linked;
    cached->loader_program = published;
+   cached->loader_range_count = 0;
+   cached->inline_push_count = il->push_count;
+   cached->inline_has_draw_params = il->has_draw_params;
    if (il->push_count)
       memcpy(cached->inline_push_values, values,
              il->push_count * sizeof(values[0]));
@@ -6396,8 +6699,8 @@ hk_g17p_gfx_loader_ranges_equal(const struct agx3_ioto_uniform_range *a,
    return true;
 }
 
-/* Publish l with the draw's range addresses, or the last program when they
- * are the addresses it was published with. */
+/* Publish l with the draw's range addresses, or a cached program when they
+ * match an entry already emitted into cmd->ioto. */
 static uint64_t
 hk_g17p_gfx_loader_publish(struct hk_cmd_buffer *cmd,
                            struct hk_linked_shader *linked,
@@ -6416,14 +6719,23 @@ hk_g17p_gfx_loader_publish(struct hk_cmd_buffer *cmd,
                                        range_count))
       return cached->loader_program;
 
+   const uint64_t history_hit =
+      hk_g17p_ioto_cache_hit_gfx_history(cached, linked, l, ranges, range_count);
+   if (history_hit)
+      return history_hit;
+
    const uint64_t published = hk_g17p_gfx_loader_emit(cmd, l, ranges);
    if (!published)
       return 0;
 
+   hk_g17p_ioto_cache_demote_mru(cached);
    cached->loader = l;
    cached->inline_push_loader = NULL;
    cached->loader_linked = linked;
    cached->loader_program = published;
+   cached->loader_range_count = (uint8_t)range_count;
+   cached->inline_push_count = 0;
+   cached->inline_has_draw_params = false;
    memcpy(cached->loader_ranges, ranges, range_count * sizeof(ranges[0]));
    return published;
 }
@@ -7015,19 +7327,19 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
    if (likely(cache_match))
       return cached->loader_program;
 
-   if (unlikely(!hk_g17p_patch_plan_fits(&l->plan, ranges))) {
+   if (unlikely(!hk_g17p_gfx_loader_fits(l, ranges))) {
       for (unsigned i = 0; i < count; ++i) {
          ranges[i].start_halfs = launch->start_halfs[i];
          ranges[i].size_halfs = launch->size_halfs[i];
       }
       if (launch->bypass_loader &&
-          hk_g17p_patch_plan_fits(&launch->bypass_loader->plan, ranges)) {
+          hk_g17p_gfx_loader_fits(launch->bypass_loader, ranges)) {
          l = launch->bypass_loader;
       } else if (launch->root_sets_only && sets_root) {
          const struct hk_g17p_gfx_loader *ind =
             hk_g17p_gfx_loader_get_independent(cmd, (struct hk_shader *)launch->s,
                                                linked, ranges, count);
-         if (!ind || !hk_g17p_patch_plan_fits(&ind->plan, ranges))
+         if (!ind || !hk_g17p_gfx_loader_fits(ind, ranges))
             return 0;
          launch->bypass_loader = ind;
          l = ind;
@@ -7037,11 +7349,20 @@ hk_g17p_launch_replay_ex(struct hk_cmd_buffer *cmd,
       return hk_g17p_gfx_loader_publish(cmd, linked, cached, l, ranges, count);
    }
 
+   const uint64_t history_hit =
+      hk_g17p_ioto_cache_hit_gfx_history(cached, linked, l, ranges, count);
+   if (history_hit)
+      return history_hit;
+
    const uint64_t published = hk_g17p_gfx_loader_emit(cmd, l, ranges);
    if (unlikely(!published))
       return 0;
 
+   hk_g17p_ioto_cache_demote_mru(cached);
    cached->loader_program = published;
+   cached->loader_range_count = (uint8_t)count;
+   cached->inline_push_count = 0;
+   cached->inline_has_draw_params = false;
    if (likely(same_primary)) {
       for (unsigned i = 0; i < count; ++i)
          cached->loader_ranges[i].address = ranges[i].address;
@@ -7101,7 +7422,7 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!l || cached->loader_linked != linked ||
        !hk_g17p_gfx_loader_matches(l, s, &imageblock, ranges, range_count,
                                    has_constant_program, 0) ||
-       !hk_g17p_patch_plan_fits(&l->plan, ranges)) {
+       !hk_g17p_gfx_loader_fits(l, ranges)) {
       l = NULL;
       for (struct hk_g17p_gfx_loader *it =
               p_atomic_read(&linked->g17p_gfx_loaders);
@@ -7109,7 +7430,7 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          if (!hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges,
                                          range_count, has_constant_program, 0))
             continue;
-         if (hk_g17p_patch_plan_fits(&it->plan, ranges)) {
+         if (hk_g17p_gfx_loader_fits(it, ranges)) {
             l = it;
             break;
          }
@@ -7277,7 +7598,7 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!l || cached->loader_linked != linked ||
        !hk_g17p_gfx_loader_matches(l, s, &imageblock, ranges, range_count,
                                    use_cprog, tg_mem) ||
-       !hk_g17p_patch_plan_fits(&l->plan, ranges)) {
+       !hk_g17p_gfx_loader_fits(l, ranges)) {
       l = NULL;
       for (struct hk_g17p_gfx_loader *it =
               p_atomic_read(&linked->g17p_gfx_loaders);
@@ -7285,7 +7606,7 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          if (!hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges,
                                          range_count, use_cprog, tg_mem))
             continue;
-         if (hk_g17p_patch_plan_fits(&it->plan, ranges)) {
+         if (hk_g17p_gfx_loader_fits(it, ranges)) {
             l = it;
             break;
          }
@@ -7543,7 +7864,7 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             ranges[i].address = gfx->draw_id_ptr;
       }
 
-      if (hk_g17p_patch_plan_fits(&launch->loader->plan, ranges)) {
+      if (hk_g17p_gfx_loader_fits(launch->loader, ranges)) {
          return hk_g17p_gfx_loader_publish(cmd, linked, cached, launch->loader,
                                            ranges, count);
       }
@@ -7578,7 +7899,7 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
    const struct hk_g17p_gfx_loader *l = launch->loader;
    if (!l->length || l->length > sizeof(tpl->bytes) ||
-       launch->count != l->plan.range_count ||
+       launch->count != l->range_count ||
        launch->count > HK_G17P_PATCH_MAX_RANGES)
       return false;
 
@@ -7595,9 +7916,10 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    /* Static ranges stay at cached->loader_ranges; require that no dynamic
     * range shares a cluster with any other range so moving DRAW_PARAMS or
     * DRAW_ID cannot invalidate cluster sharing. */
-   if (l->plan.shared) {
-      for (unsigned i = 0; i < l->plan.range_count; ++i) {
-         const unsigned leader = l->plan.leader[i];
+   if (l->shared) {
+      const uint8_t *leaders = hk_g17p_gfx_loader_leaders(l);
+      for (unsigned i = 0; i < l->range_count; ++i) {
+         const unsigned leader = leaders[i];
          if (dyn_mask & BITFIELD_BIT(i)) {
             if (leader != i)
                return false;
@@ -7607,16 +7929,17 @@ hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       }
    }
 
-   if (!hk_g17p_patch_plan_fits(&l->plan, cached->loader_ranges))
+   if (!hk_g17p_gfx_loader_fits(l, cached->loader_ranges))
       return false;
 
    /* Bake all static relocations into the template once. */
-   memcpy(tpl->bytes, l->bytes, l->length);
-   hk_g17p_patch_plan_apply(&l->plan, cached->loader_ranges, tpl->bytes);
+   memcpy(tpl->bytes, hk_g17p_gfx_loader_bytes(l), l->length);
+   hk_g17p_gfx_loader_apply(l, cached->loader_ranges, tpl->bytes);
 
+   const struct hk_g17p_patch_reloc *relocs = hk_g17p_gfx_loader_relocs(l);
    unsigned dyn_reloc_count = 0;
-   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
-      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[r];
       if (!(dyn_mask & BITFIELD_BIT(rel->range)))
          continue;
       tpl->dyn_relocs[dyn_reloc_count++] = (struct hk_agx3_multi_draw_ioto_reloc){
@@ -7652,6 +7975,9 @@ hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
    u_foreach_bit(r, tpl->draw_id_mask)
       cached->loader_ranges[r].address = draw_id_ptr;
    cached->loader_program = pipeline_program;
+   cached->loader_range_count = cached->loader ? cached->loader->range_count : 0;
+   cached->inline_push_count = 0;
+   cached->inline_has_draw_params = false;
 }
 
 static const struct hk_g17p_gfx_loader *
@@ -7675,12 +8001,12 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
    for (struct hk_g17p_gfx_loader *it =
            p_atomic_read(&linked->g17p_gfx_loaders);
         it; it = it->next) {
-      if (!it->plan.shared &&
+      if (!it->shared &&
           hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges, count,
                                      has_constant_program, 0) &&
           it->length &&
           it->length <= HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE &&
-          hk_g17p_patch_plan_fits(&it->plan, ranges))
+          hk_g17p_gfx_loader_fits(it, ranges))
          return it;
    }
 
@@ -7703,9 +8029,9 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
          break;
    }
 
-   if (created->plan.shared || !created->length ||
+   if (created->shared || !created->length ||
        created->length > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
-       !hk_g17p_patch_plan_fits(&created->plan, ranges))
+       !hk_g17p_gfx_loader_fits(created, ranges))
       return NULL;
 
    return created;
@@ -7734,6 +8060,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->push_reloc_count = 0;
    fast->push_range_count = 0;
    fast->push_inline_count = 0;
+   fast->loader_range_count = 0;
    fast->draw_params_reloc_count = 0;
    fast->draw_params_range = 0;
    fast->dynbuf_reloc_count = 0;
@@ -7849,7 +8176,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const struct hk_g17p_gfx_loader *l = arm_loader;
    if (!l || (l != launch->loader && l != launch->bypass_loader) ||
        !l->length || l->length > sizeof(fast->ioto_bytes) ||
-       launch->count != l->plan.range_count ||
+       launch->count != l->range_count ||
        launch->count > HK_G17P_PATCH_MAX_RANGES ||
        cached->loader_linked != linked || !cached->loader_program)
       return false;
@@ -7985,10 +8312,12 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * dynamic-buffer ranges move together only when they reference the same
     * root dynamic_buffers[] descriptor, and draw_params / attrib_base /
     * attrib_clamps each move independently. */
-   if (l->plan.shared) {
+   if (l->shared) {
+      const uint8_t *leaders = hk_g17p_gfx_loader_leaders(l);
+      const uint64_t *addresses = hk_g17p_gfx_loader_addresses(l);
       if (can_push) {
-         for (unsigned i = 0; i < l->plan.range_count; ++i) {
-            const unsigned leader = l->plan.leader[i];
+         for (unsigned i = 0; i < l->range_count; ++i) {
+            const unsigned leader = leaders[i];
             const bool i_push = (push_mask & BITFIELD_BIT(i)) != 0;
             const bool l_push = (push_mask & BITFIELD_BIT(leader)) != 0;
             if (i_push != l_push) {
@@ -7998,15 +8327,15 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             if (i_push && i != leader &&
                 (launch->offset[i] < launch->offset[leader] ||
                  (launch->offset[i] - launch->offset[leader]) !=
-                    (l->plan.address[i] - l->plan.address[leader]))) {
+                    (addresses[i] - addresses[leader]))) {
                can_push = false;
                break;
             }
          }
       }
       if (can_dynbuf) {
-         for (unsigned i = 0; i < l->plan.range_count; ++i) {
-            const unsigned leader = l->plan.leader[i];
+         for (unsigned i = 0; i < l->range_count; ++i) {
+            const unsigned leader = leaders[i];
             const bool i_dyn = (dynbuf_mask & BITFIELD_BIT(i)) != 0;
             const bool l_dyn = (dynbuf_mask & BITFIELD_BIT(leader)) != 0;
             if (i_dyn != l_dyn) {
@@ -8017,15 +8346,15 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                 (launch->descriptor_B[i] != launch->descriptor_B[leader] ||
                  launch->offset[i] < launch->offset[leader] ||
                  (launch->offset[i] - launch->offset[leader]) !=
-                    (l->plan.address[i] - l->plan.address[leader]))) {
+                    (addresses[i] - addresses[leader]))) {
                can_dynbuf = false;
                break;
             }
          }
       }
       if (can_draw_params) {
-         for (unsigned i = 0; i < l->plan.range_count; ++i) {
-            const unsigned leader = l->plan.leader[i];
+         for (unsigned i = 0; i < l->range_count; ++i) {
+            const unsigned leader = leaders[i];
             if (draw_params_mask & BITFIELD_BIT(i)) {
                if (leader != i) {
                   can_draw_params = false;
@@ -8038,8 +8367,8 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          }
       }
       if (can_vb_base) {
-         for (unsigned i = 0; i < l->plan.range_count; ++i) {
-            const unsigned leader = l->plan.leader[i];
+         for (unsigned i = 0; i < l->range_count; ++i) {
+            const unsigned leader = leaders[i];
             if (vb_base_mask & BITFIELD_BIT(i)) {
                if (leader != i) {
                   can_vb_base = false;
@@ -8052,8 +8381,8 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          }
       }
       if (can_vb_clamp) {
-         for (unsigned i = 0; i < l->plan.range_count; ++i) {
-            const unsigned leader = l->plan.leader[i];
+         for (unsigned i = 0; i < l->range_count; ++i) {
+            const unsigned leader = leaders[i];
             if (vb_clamp_mask & BITFIELD_BIT(i)) {
                if (leader != i) {
                   can_vb_clamp = false;
@@ -8092,16 +8421,17 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        !can_vb_clamp)
       return false;
 
-   if (!hk_g17p_patch_plan_fits(&l->plan, cached->loader_ranges))
+   if (!hk_g17p_gfx_loader_fits(l, cached->loader_ranges))
       return false;
 
+   const struct hk_g17p_patch_reloc *relocs = hk_g17p_gfx_loader_relocs(l);
    uint8_t push_reloc_count = 0;
    uint8_t dynbuf_reloc_count = 0;
    uint8_t draw_params_reloc_count = 0;
    uint8_t vb_base_reloc_count = 0;
    uint8_t vb_clamp_reloc_count = 0;
-   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
-      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[r];
       if (can_push && (push_mask & BITFIELD_BIT(rel->range))) {
          const uint64_t rel_off =
             (launch->offset[rel->range] - slice_origin) + rel->delta;
@@ -8177,11 +8507,12 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return false;
 
    /* Bake all static relocations once into the template bytes. */
-   memcpy(fast->ioto_bytes, l->bytes, l->length);
-   hk_g17p_patch_plan_apply(&l->plan, cached->loader_ranges, fast->ioto_bytes);
+   memcpy(fast->ioto_bytes, hk_g17p_gfx_loader_bytes(l), l->length);
+   hk_g17p_gfx_loader_apply(l, cached->loader_ranges, fast->ioto_bytes);
 
    fast->loader = l;
    fast->arm_loader = arm_loader;
+   fast->loader_range_count = l->range_count;
    fast->linked_vs = linked;
    fast->ioto_length = l->length;
    fast->vs_has_general_root = launch->has_general_root;
@@ -8258,7 +8589,7 @@ hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
                                     cached->loader_ranges, current->range_count,
                                     current->has_constant_program,
                                     current->threadgroup_memory_size_B)) ||
-       !hk_g17p_patch_plan_fits(&l->plan, cached->loader_ranges)) {
+       !hk_g17p_gfx_loader_fits(l, cached->loader_ranges)) {
       fast->push_bypass_ready = false;
       fast->dynbuf_bypass_ready = false;
       fast->vb_base_bypass_ready = false;
@@ -8268,8 +8599,8 @@ hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
       return;
    }
 
-   memcpy(fast->ioto_bytes, l->bytes, fast->ioto_length);
-   hk_g17p_patch_plan_apply(&l->plan, cached->loader_ranges, fast->ioto_bytes);
+   memcpy(fast->ioto_bytes, hk_g17p_gfx_loader_bytes(l), fast->ioto_length);
+   hk_g17p_gfx_loader_apply(l, cached->loader_ranges, fast->ioto_bytes);
    fast->arm_loader = cached->loader;
 }
 
@@ -8282,13 +8613,14 @@ hk_agx3_indirect_loader_fits(const struct hk_g17p_gfx_loader *l,
    if (!l || l->length == 0 || l->length > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
       return false;
 
-   if (!hk_g17p_patch_plan_fits(&l->plan, first) ||
-       !hk_g17p_patch_plan_fits(&l->plan, last))
+   if (!hk_g17p_gfx_loader_fits(l, first) ||
+       !hk_g17p_gfx_loader_fits(l, last))
       return false;
 
+   const struct hk_g17p_patch_reloc *relocs = hk_g17p_gfx_loader_relocs(l);
    unsigned varying = 0;
-   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
-      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[r];
       const uint8_t src = launch->source[rel->range];
       if (src != HK_G17P_RANGE_SOURCE_DRAW_PARAMS &&
           src != HK_G17P_RANGE_SOURCE_DRAW_ID)
@@ -8416,12 +8748,13 @@ hk_agx3_indirect_ioto_prepare(
 
    if (copy_B > l->length)
       memset((uint8_t *)tmpl.cpu + l->length, 0, copy_B - l->length);
-   memcpy(tmpl.cpu, l->bytes, l->length);
-   hk_g17p_patch_plan_apply(&l->plan, first, tmpl.cpu);
+   memcpy(tmpl.cpu, hk_g17p_gfx_loader_bytes(l), l->length);
+   hk_g17p_gfx_loader_apply(l, first, tmpl.cpu);
 
+   const struct hk_g17p_patch_reloc *plan_relocs = hk_g17p_gfx_loader_relocs(l);
    uint32_t nrelocs = 0;
-   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
-      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &plan_relocs[r];
       const uint8_t src = launch->source[rel->range];
       if (src != HK_G17P_RANGE_SOURCE_DRAW_PARAMS &&
           src != HK_G17P_RANGE_SOURCE_DRAW_ID)
@@ -9390,7 +9723,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    const struct hk_g17p_gfx_loader *l =
       launch->bypass_loader ? launch->bypass_loader : launch->loader;
    uint64_t published;
-   if (likely(hk_g17p_patch_plan_fits(&l->plan, ranges))) {
+   if (likely(hk_g17p_gfx_loader_fits(l, ranges))) {
       published = hk_g17p_gfx_loader_publish(cmd, linked, &gfx->g17p_ioto[0], l,
                                              ranges, count);
    } else {
@@ -9502,7 +9835,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    const struct hk_g17p_gfx_loader *l =
       launch->bypass_loader ? launch->bypass_loader : launch->loader;
    uint64_t published;
-   if (likely(hk_g17p_patch_plan_fits(&l->plan, ranges))) {
+   if (likely(hk_g17p_gfx_loader_fits(l, ranges))) {
       published = hk_g17p_gfx_loader_publish(cmd, linked, &gfx->g17p_ioto[1], l,
                                              ranges, count);
    } else {
