@@ -28000,11 +28000,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    /* A hoisted load keeps its result and address live for longer. Fall back to
     * the unhoisted schedule if the hoisted program was refused, if hoisting
     * dropped an occupancy tier or increased spills on compute, if hoisting
-    * knocked a non-spilling M5 fragment shader below the 832-thread occupancy
-    * tier (128 halves) where
-    * unhoisting recovers occupancy without spilling, or if hoisting pushed an
-    * AGX3B vertex/fragment shader into spilling where unhoisting strictly
-    * reduces spills without regressing occupancy. */
+    * knocked a non-spilling AGX3 fragment shader below the 832-thread
+    * occupancy tier (128 halves) where unhoisting recovers occupancy without
+    * spilling, or if hoisting pushed an AGX3B vertex/fragment shader into a
+    * register cliff or into spilling where unhoisting strictly improves it. */
    const unsigned m5_fs_hoist_min_threads =
       agx_occupancy_for_register_count(128).max_threads;
    const bool check_compute_hoist =
@@ -28013,17 +28012,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads_hoist ||
        agx_spill_ops(&out->stats) > 0);
-   const bool check_m5_fs_hoist =
-      try_unhoisted && compiled && (m5_main || g18g_main) &&
-      nir->info.stage == MESA_SHADER_FRAGMENT &&
-      agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
-      agx_occupancy_for_register_count(out->nr_gprs).max_threads <
-         m5_fs_hoist_min_threads;
    const bool check_agx3b_cliff_hoist =
       try_unhoisted && can_retry && agx3b_main && !check_compute_hoist &&
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
       (agx3b_in_register_cliff_band(out->nr_gprs) ||
        agx3b_should_try_cliff_rescue(out));
+   const bool check_m5_fs_hoist =
+      try_unhoisted && compiled &&
+      (m5_main || g18g_main || (agx3b_main && !check_agx3b_cliff_hoist)) &&
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+      agx_occupancy_for_register_count(out->nr_gprs).max_threads <
+         m5_fs_hoist_min_threads;
    const bool retry_unhoist_spill =
       try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);

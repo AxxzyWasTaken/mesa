@@ -197,7 +197,8 @@ scan_shader_ra_props(struct licm_estimate *est, nir_function_impl *impl,
             }
          } else if (instr->type == nir_instr_type_tex) {
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+            if (est->encoding == AGX_ISA_ENCODING_AGX3C &&
+                tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
                 tex->op != nir_texop_txs && tex->op != nir_texop_query_levels &&
                 tex->op != nir_texop_texture_samples)
                est->reserve = MAX2(est->reserve, AGX3C_CEM_LOW_SCRATCH_END);

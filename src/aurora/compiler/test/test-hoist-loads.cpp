@@ -3166,3 +3166,21 @@ TEST_F(HoistLoads, M5VertexCopyBlockRetriesPressureFirstOnTextureGprRaFailure)
    }
    ralloc_free(b.shader);
 }
+
+TEST_F(HoistLoads, Agx3BFragmentNonCliffUnhoistRecoversOccupancy)
+{
+   /* A non-spilling AGX3B fragment shader with many chained vec4 global loads
+    * whose hoisted schedule lands below the 832-thread occupancy tier
+    * (nr_gprs > 128, including non-cliff tier interiors where
+    * agx3b_in_register_cliff_band() is false) should trigger the unhoisted
+    * occupancy-recovery check and recover full occupancy cleanly. */
+   EXPECT_FALSE(agx3b_in_register_cliff_band(180));
+
+   agx_shader_info info = {};
+   compile_agx3b_chained_loads(MESA_SHADER_FRAGMENT, 24, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(128).max_threads);
+}
