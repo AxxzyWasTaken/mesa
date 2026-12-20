@@ -1328,9 +1328,9 @@ TEST(Interchange, ModifierSupport)
       DRM_FORMAT_MOD_LINEAR,
    };
 
-   /* Explicit sanity checks: AGX2 (M1/M2), unmeasured Gen9 parts (G15P),
-    * and G18G (M6) refuse Interchange; G15G, G15S, G15C, G16G, G17P, and
-    * M5 Gen10 (G17G/G17S/G17C/G17D) admit it. */
+   /* Explicit sanity checks: AGX2 (M1/M2) and unmeasured Gen9 parts (G15P)
+    * refuse Interchange; G15G, G15S, G15C, G16G, G17P, M5 Gen10
+    * (G17G/G17S/G17C/G17D), and G18G (M6) admit it. */
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G14G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G15P));
@@ -1343,7 +1343,7 @@ TEST(Interchange, ModifierSupport)
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17S));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17C));
    EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G17D));
-   EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_G18G));
+   EXPECT_TRUE(agx_chip_supports_interchange(AGX_CHIP_G18G));
    EXPECT_FALSE(agx_chip_supports_interchange(AGX_CHIP_UNKNOWN));
 
    /* Explicit negative checks for unsupported display/HDR formats. */
