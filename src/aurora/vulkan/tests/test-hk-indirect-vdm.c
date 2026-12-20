@@ -270,6 +270,7 @@ test_chip_gating(void)
    CHECK(agx_vdm_stream_link_core_supported(AGX_CHIP_G16G));
    CHECK(agx_vdm_stream_link_core_supported(AGX_CHIP_G17P));
    CHECK(agx_vdm_stream_link_core_supported(AGX_CHIP_G17S));
+   CHECK(agx_vdm_stream_link_core_supported(AGX_CHIP_G18G));
    CHECK(!agx_vdm_stream_link_core_supported(AGX_CHIP_G13G));
    CHECK(!agx_vdm_stream_link_core_supported(AGX_CHIP_G14X));
    CHECK(agx_chip_command_stream_generation(AGX_CHIP_G17P) ==
@@ -714,12 +715,140 @@ test_gpu_vdm_coalescer(void)
    free(buf);
 }
 
+static void
+test_gpu_vdm_builder_raw32(void)
+{
+   const enum agx_chip chip = AGX_CHIP_G18G;
+   const uint32_t in_stride = 20u;
+   const uint32_t param_off = 12u;
+   const uint64_t in_va = UINT64_C(0x1400001000);
+   const uint64_t index_va = UINT64_C(0x1500002000);
+   const uint64_t return_compact = UINT64_C(0x0012345678);
+   const uint32_t max_draws = 6u;
+   const uint32_t runtime_count = 4u;
+
+   uint8_t vdm_tmpl[160] __attribute__((aligned(16)));
+   memset(vdm_tmpl, 0, sizeof(vdm_tmpl));
+   const uint32_t raw_template = 3u << 3;
+   struct agx_vdm_state_vertex_pipeline_pair pair;
+   CHECK(agx_vdm_state_vertex_pipeline_pair_pack(
+      chip, UINT64_C(0x1000040000), raw_template, &pair));
+   for (unsigned i = 0; i < AGX_VDM_STATE_UPDATE_LENGTH; ++i)
+      vdm_tmpl[i] = (uint8_t)(0xa0u + i);
+   memcpy(vdm_tmpl + 8, pair.bytes, sizeof(pair.bytes));
+   uint32_t pos = AGX_VDM_STATE_UPDATE_LENGTH;
+
+   const uint32_t body_off = pos;
+   struct agx_vdm_index_list_indirect_indexed pkt;
+   const struct agx_vdm_index_list_indirect_indexed_info info = {
+      .primitive = AGX_PRIMITIVE_TRIANGLES,
+      .restart_enable = false,
+      .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U16,
+      .index_buffer = index_va,
+      .indirect_buffer = in_va,
+      .index_buffer_size_word = 0x3ffu,
+   };
+   CHECK(agx_vdm_index_list_indirect_indexed_pack(
+      agx_vdm_index_list_record_chip(chip), &info, &pkt));
+   memcpy(vdm_tmpl + pos, pkt.bytes, pkt.length);
+   pos += pkt.length;
+   CHECK((pos % 4u) == 0);
+   const uint32_t vdm_record_dwords = pos / 4u;
+   const uint32_t vdm_indirect_word_off = body_off / 4u + 4u;
+
+   /* 76 bytes = 19 dwords (4 full quads = 64B + 3 tail dwords = 12B) so we
+    * exercise all 4 byte alignments (0, 2 straddling quad boundary 14..17, 1,
+    * and 3 in the tail dword loop). */
+   uint8_t ioto_tmpl[80] __attribute__((aligned(16)));
+   for (unsigned i = 0; i < sizeof(ioto_tmpl); ++i)
+      ioto_tmpl[i] = (uint8_t)(0x30u + i);
+   const uint32_t ioto_len = 76u;
+   const uint32_t ioto_copy_dwords = ioto_len / 4u;
+   const uint32_t ioto_stride_B = 128u;
+
+   uint32_t sub_vdm[512] __attribute__((aligned(16)));
+   memset(sub_vdm, 0xaa, sizeof(sub_vdm));
+   uint8_t ioto_out[6 * 128] __attribute__((aligned(64)));
+   memset(ioto_out, 0xbb, sizeof(ioto_out));
+   uint32_t draw_ids[16] __attribute__((aligned(16)));
+   memset(draw_ids, 0xcc, sizeof(draw_ids));
+   uint32_t count_val = runtime_count;
+
+   struct libagx_indirect_vdm_desc desc = {
+      .sub_vdm = (uintptr_t)sub_vdm,
+      .vdm_template = (uintptr_t)vdm_tmpl,
+      .in_buffer = in_va,
+      .count_buffer = (uintptr_t)&count_val,
+      .return_link_compact = return_compact,
+      .ioto_out = (uintptr_t)ioto_out,
+      .ioto_template = (uintptr_t)ioto_tmpl,
+      .draw_ids_out = (uintptr_t)draw_ids,
+      .max_draw_count = max_draws,
+      .in_stride_B = in_stride,
+      .vdm_record_dwords = vdm_record_dwords,
+      .vdm_indirect_word_off = vdm_indirect_word_off,
+      .vdm_pipeline_word_off = 2u,
+      .vdm_pipeline_raw_template = raw_template,
+      .param_offset_B = param_off,
+      .ioto_copy_dwords = ioto_copy_dwords,
+      .ioto_stride_B = ioto_stride_B,
+      .reloc_count = 4u,
+      .relocs = {
+         {.offset = 8u, .delta = 0u, .kind = 0u,
+          .short_mask = LIBAGX_INDIRECT_IOTO_RELOC_RAW32},
+         {.offset = 14u, .delta = 8u, .kind = 1u,
+          .short_mask = LIBAGX_INDIRECT_IOTO_RELOC_RAW32},
+         {.offset = 25u, .delta = 4u, .kind = 0u,
+          .short_mask = LIBAGX_INDIRECT_IOTO_RELOC_RAW32},
+         {.offset = 67u, .delta = 0u, .kind = 1u,
+          .short_mask = LIBAGX_INDIRECT_IOTO_RELOC_RAW32},
+      },
+   };
+
+   const uint32_t total_threads =
+      (max_draws + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+   for (uint32_t tid = 0; tid < total_threads; ++tid)
+      libagx_build_indirect_vdm_sublane(&desc, tid);
+
+   for (uint32_t i = 0; i < runtime_count; ++i) {
+      const uint64_t draw_va = in_va + (uint64_t)i * in_stride;
+      const uint64_t params_va = draw_va + param_off;
+      const uint64_t draw_id_va = (uintptr_t)draw_ids + (uint64_t)i * 4u;
+      CHECK(draw_ids[i] == i);
+
+      uint8_t expected[80];
+      memcpy(expected, ioto_tmpl, ioto_len);
+      for (uint32_t r = 0; r < desc.reloc_count; ++r) {
+         const struct libagx_indirect_ioto_reloc *rel = &desc.relocs[r];
+         const uint32_t lo =
+            (uint32_t)((rel->kind == 0u ? params_va : draw_id_va) + rel->delta);
+         memcpy(expected + rel->offset, &lo, sizeof(lo));
+      }
+      CHECK(!memcmp(ioto_out + i * ioto_stride_B, expected, ioto_len));
+
+      const uint8_t *rec = (const uint8_t *)&sub_vdm[i * vdm_record_dwords];
+      uint64_t decoded_prog = 0;
+      uint32_t decoded_tmpl = 0;
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+         chip, rec + 8, 8, &decoded_prog, &decoded_tmpl));
+      CHECK(decoded_prog == (uintptr_t)ioto_out + (uint64_t)i * ioto_stride_B);
+      CHECK(decoded_tmpl == raw_template);
+   }
+
+   const uint8_t *term =
+      (const uint8_t *)&sub_vdm[runtime_count * vdm_record_dwords];
+   uint64_t decoded_target = 0;
+   CHECK(agx_vdm_stream_link_core_unpack(chip, term, 8, &decoded_target));
+   CHECK(decoded_target == return_compact);
+}
+
 int
 main(void)
 {
    test_ldimm_encoding();
    test_chip_gating();
    test_gpu_vdm_coalescer();
+   test_gpu_vdm_builder_raw32();
 
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G17S};
    const uint32_t counts[] = {0u, 1u, 3u, 8u, 20u};
