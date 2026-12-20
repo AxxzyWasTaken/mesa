@@ -1021,8 +1021,137 @@ agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
  * otherwise change from +0 to -0. Minecraft's fog mixes the fragment colour
  * toward the fog colour as (fog - c) * t + c, three times per fragment.
  */
+struct agx3c_uni_diff_uses {
+   uint32_t *off;
+   uint32_t *cnt;
+   agx_instr **instrs;
+   unsigned nr_values;
+};
+
+static void
+agx3c_uni_diff_uses_init(agx_context *ctx, struct agx3c_uni_diff_uses *u)
+{
+   memset(u, 0, sizeof(*u));
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
+       !ctx->alloc)
+      return;
+
+   const unsigned nr = ctx->alloc;
+   uint8_t *cand = calloc(nr, sizeof(*cand));
+   if (!cand)
+      return;
+
+   bool any_cand = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_FADD && I->nr_dests == 1 && I->nr_srcs == 2 &&
+          !I->saturate && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].size == AGX_SIZE_32 && I->dest[0].value < nr &&
+          (I->src[0].type == AGX_INDEX_UNIFORM ||
+           I->src[1].type == AGX_INDEX_UNIFORM)) {
+         cand[I->dest[0].value] = 1;
+         any_cand = true;
+      }
+   }
+
+   if (!any_cand) {
+      free(cand);
+      return;
+   }
+
+   uint32_t *cnt = calloc(nr, sizeof(*cnt));
+   uint32_t *off = calloc(nr + 1, sizeof(*off));
+   if (!cnt || !off) {
+      free(cand);
+      free(cnt);
+      free(off);
+      return;
+   }
+
+   /* Count unique consumer instructions per candidate SSA value. */
+   agx_foreach_instr_global(ctx, J) {
+      agx_foreach_ssa_src(J, s) {
+         const uint32_t v = J->src[s].value;
+         if (v >= nr || !cand[v])
+            continue;
+         bool dup = false;
+         agx_foreach_ssa_src(J, s2) {
+            if (s2 >= s)
+               break;
+            if (J->src[s2].value == v) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup)
+            cnt[v]++;
+      }
+   }
+
+   uint32_t total = 0;
+   for (unsigned v = 0; v < nr; ++v) {
+      off[v] = total;
+      total += cnt[v];
+      cnt[v] = 0;
+   }
+   off[nr] = total;
+
+   agx_instr **instrs = total ? malloc(total * sizeof(*instrs)) : NULL;
+   if (total && !instrs) {
+      free(cand);
+      free(cnt);
+      free(off);
+      return;
+   }
+
+   agx_foreach_instr_global(ctx, J) {
+      agx_foreach_ssa_src(J, s) {
+         const uint32_t v = J->src[s].value;
+         if (v >= nr || !cand[v])
+            continue;
+         if (cnt[v] && instrs[off[v] + cnt[v] - 1] == J)
+            continue;
+         instrs[off[v] + cnt[v]++] = J;
+      }
+   }
+
+   free(cand);
+   u->off = off;
+   u->cnt = cnt;
+   u->instrs = instrs;
+   u->nr_values = nr;
+}
+
+static void
+agx3c_uni_diff_uses_replace(struct agx3c_uni_diff_uses *u, agx_instr *old_I,
+                            agx_instr *new_I)
+{
+   if (!u->instrs || old_I == new_I)
+      return;
+   agx_foreach_ssa_src(new_I, s) {
+      const uint32_t v = new_I->src[s].value;
+      if (v >= u->nr_values)
+         continue;
+      const uint32_t start = u->off[v];
+      const uint32_t end = start + u->cnt[v];
+      for (uint32_t k = start; k < end; ++k) {
+         if (u->instrs[k] == old_I)
+            u->instrs[k] = new_I;
+      }
+   }
+}
+
+static void
+agx3c_uni_diff_uses_fini(struct agx3c_uni_diff_uses *u)
+{
+   free(u->off);
+   free(u->cnt);
+   free(u->instrs);
+   memset(u, 0, sizeof(*u));
+}
+
 static bool
-agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I)
+agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
+                                const struct agx3c_uni_diff_uses *uses)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
        I->op != AGX_OPCODE_FADD || I->nr_dests != 1 || I->nr_srcs != 2 ||
@@ -1038,21 +1167,44 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I)
    const unsigned value = I->dest[0].value;
    bool all_abs = true;
    bool any_abs = false;
-   agx_foreach_instr_global(ctx, J) {
-      agx_foreach_ssa_src(J, s) {
-         if (J->src[s].value != value)
-            continue;
-         if (J->src[s].abs) {
-            /* Integer instructions also use .abs for unsigned operands. */
-            if (!agx_is_float_src(J, s))
+   if (uses && uses->off && value < uses->nr_values) {
+      const uint32_t start = uses->off[value];
+      const uint32_t end = start + uses->cnt[value];
+      for (uint32_t k = start; k < end; ++k) {
+         agx_instr *J = uses->instrs[k];
+         agx_foreach_ssa_src(J, s) {
+            if (J->src[s].value != value)
+               continue;
+            if (J->src[s].abs) {
+               /* Integer instructions also use .abs for unsigned operands. */
+               if (!agx_is_float_src(J, s))
+                  return false;
+               any_abs = true;
+               continue;
+            }
+            all_abs = false;
+            if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
+                J->op != AGX_OPCODE_FFMA)
                return false;
-            any_abs = true;
-            continue;
          }
-         all_abs = false;
-         if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
-             J->op != AGX_OPCODE_FFMA)
-            return false;
+      }
+   } else {
+      agx_foreach_instr_global(ctx, J) {
+         agx_foreach_ssa_src(J, s) {
+            if (J->src[s].value != value)
+               continue;
+            if (J->src[s].abs) {
+               /* Integer instructions also use .abs for unsigned operands. */
+               if (!agx_is_float_src(J, s))
+                  return false;
+               any_abs = true;
+               continue;
+            }
+            all_abs = false;
+            if (J->op != AGX_OPCODE_FADD && J->op != AGX_OPCODE_FMUL &&
+                J->op != AGX_OPCODE_FFMA)
+               return false;
+         }
       }
    }
    if (!all_abs && (any_abs || !I->no_signed_zero))
@@ -1063,10 +1215,22 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I)
    n.neg = true;
    I->src[0] = r;
    I->src[1] = n;
-   agx_foreach_instr_global(ctx, J) {
-      agx_foreach_ssa_src(J, s) {
-         if (J->src[s].value == value && !J->src[s].abs)
-            J->src[s].neg = !J->src[s].neg;
+   if (uses && uses->off && value < uses->nr_values) {
+      const uint32_t start = uses->off[value];
+      const uint32_t end = start + uses->cnt[value];
+      for (uint32_t k = start; k < end; ++k) {
+         agx_instr *J = uses->instrs[k];
+         agx_foreach_ssa_src(J, s) {
+            if (J->src[s].value == value && !J->src[s].abs)
+               J->src[s].neg = !J->src[s].neg;
+         }
+      }
+   } else {
+      agx_foreach_instr_global(ctx, J) {
+         agx_foreach_ssa_src(J, s) {
+            if (J->src[s].value == value && !J->src[s].abs)
+               J->src[s].neg = !J->src[s].neg;
+         }
       }
    }
    return true;
@@ -2102,6 +2266,9 @@ agx_lower_uniform_sources(agx_context *ctx)
       }
    }
 
+   struct agx3c_uni_diff_uses uni_diff_uses;
+   agx3c_uni_diff_uses_init(ctx, &uni_diff_uses);
+
    agx_foreach_instr_global_safe(ctx, I) {
       if (!ctx->is_preamble &&
           agx3b_cf_uniform_minifloat(ctx->key->dev.encoding, I))
@@ -2112,9 +2279,13 @@ agx_lower_uniform_sources(agx_context *ctx)
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
          I = agx3_move_uniform_negation(I);
 
-      if (widened)
+      if (widened) {
+         agx_instr *orig_I = I;
          I = agx3_widen_uniform_compare(ctx, I, widened, defs, uses, need_wide,
                                         nr_widened);
+         if (I != orig_I)
+            agx3c_uni_diff_uses_replace(&uni_diff_uses, orig_I, I);
+      }
 
       agx_instr *at = I;
       struct agx3_uniform_integer_desc integer_desc;
@@ -2123,10 +2294,13 @@ agx_lower_uniform_sources(agx_context *ctx)
                                            I, false, &integer_desc) ||
          agx3b_uniform_shift_instruction(ctx, I, false, NULL);
       if (!agx3c_native_float_uniform(ctx, I)) {
+         agx_instr *orig_I = I;
          I = agx3c_canonicalize_float_uniform_neg(ctx, I);
+         if (I != orig_I)
+            agx3c_uni_diff_uses_replace(&uni_diff_uses, orig_I, I);
          at = I;
          if (!agx3c_native_float_uniform(ctx, I))
-            agx3c_negate_uniform_difference(ctx, I);
+            agx3c_negate_uniform_difference(ctx, I, &uni_diff_uses);
       }
       const bool native_m5_float = agx3c_native_float_uniform(ctx, I);
       bool keep_m5_float_uniform[3] = {false};
@@ -2611,6 +2785,7 @@ agx_lower_uniform_sources(agx_context *ctx)
           I->dest[0].value < nr_widened)
          defs[I->dest[0].value] = I;
    }
+   agx3c_uni_diff_uses_fini(&uni_diff_uses);
    if (need_wide != stack_need_wide)
       free(need_wide);
    if (uses != stack_uses)
