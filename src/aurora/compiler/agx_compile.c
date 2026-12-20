@@ -16529,8 +16529,12 @@ pre_preamble:
          if (nir->info.stage == MESA_SHADER_FRAGMENT)
             NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
          if (shared) {
+            bool dyn_collapsed = false;
+            NIR_PASS(dyn_collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_copy_prop);
+            if (dyn_collapsed)
+               NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
