@@ -718,6 +718,127 @@ test_cross_block_zero_pressure_bypass(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_aligned_cmp_16_and_64bit_and_swizzle(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "aligned_cmp_16_64_swz");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+
+   /* 16-bit stride-4 alignment + signed overflow guard at INT16_MAX. */
+   nir_def *m4_16 = nir_ishl_imm(&b, nir_u2u16(&b, nir_channel(&b, gid, 0)), 2);
+   nir_def *lt16 = nir_ilt(&b, m4_16, nir_imm_intN_t(&b, 3, 16));
+   nir_def *eq16 = nir_ieq(&b, m4_16, nir_imm_intN_t(&b, 2, 16));
+   nir_def *ovf16 = nir_ilt(&b, m4_16, nir_imm_intN_t(&b, INT16_MAX, 16));
+
+   /* 64-bit stride-8 alignment + unsigned overflow guard at UINT64_MAX. */
+   nir_def *m8_64 = nir_ishl_imm(&b, nir_u2u64(&b, nir_channel(&b, gid, 0)), 3);
+   nir_def *lt64 = nir_ult(&b, m8_64, nir_imm_int64(&b, 5));
+   nir_def *eq64 = nir_ieq(&b, m8_64, nir_imm_int64(&b, 4));
+   nir_def *ovf64 = nir_ult(&b, m8_64, nir_imm_intN_t(&b, UINT64_MAX, 64));
+
+   /* Non-zero vector swizzle component: (gid << 2).y < 3 -> < 4. */
+   nir_def *v4 = nir_ishl_imm(&b, gid, 2);
+   nir_def *lt_swz =
+      nir_ult(&b, nir_channel(&b, v4, 1), nir_imm_int(&b, 3));
+
+   nir_def *all =
+      nir_iand(&b, nir_iand(&b, lt16, nir_iand(&b, nir_inot(&b, eq16), ovf16)),
+               nir_iand(&b, nir_iand(&b, lt64, nir_iand(&b, nir_inot(&b, eq64), ovf64)),
+                        lt_swz));
+   nir_store_agx(&b, nir_b2i32(&b, all), base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_opt_copy_prop(b.shader);
+   CHECK(agx_nir_opt_aligned_cmp(b.shader));
+   nir_opt_constant_folding(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "aligned_cmp_16_64_swz");
+
+   CHECK(count_alu_op(b.shader, nir_op_ieq) == 0);
+   CHECK(nir_src_as_int(nir_def_as_alu(lt16)->src[1].src) == 4);
+   CHECK(nir_src_as_int(nir_def_as_alu(ovf16)->src[1].src) == INT16_MAX);
+   CHECK(nir_src_as_uint(nir_def_as_alu(lt64)->src[1].src) == 8);
+   CHECK(nir_src_as_uint(nir_def_as_alu(ovf64)->src[1].src) == UINT64_MAX);
+   CHECK(nir_src_as_uint(nir_def_as_alu(lt_swz)->src[1].src) == 4);
+   CHECK(!agx_nir_opt_aligned_cmp(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_aligned_cmp_rich_known_mod(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "aligned_cmp_rich_mod");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+
+   /* (4*x + 1) * 3 == 3 (mod 4) */
+   nir_def *mul_odd =
+      nir_amul(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, x, 2), 1),
+               nir_imm_int(&b, 3));
+   nir_def *c_mul = nir_ilt_imm(&b, mul_odd, 2);
+
+   /* (x << 2) & 0xff == 0 (mod 4) */
+   nir_def *masked = nir_iand_imm(&b, nir_ishl_imm(&b, x, 2), 0xff);
+   nir_def *c_and = nir_ult_imm(&b, masked, 3);
+
+   /* x | 1 == 1 (mod 2) even for unknown x */
+   nir_def *odd_or = nir_ior_imm(&b, x, 1);
+   nir_def *c_or = nir_ieq_imm(&b, odd_or, 0);
+
+   /* bcsel(cond, 4*x, 4*y + 2) == 0 (mod 2) */
+   nir_def *sel_even =
+      nir_bcsel(&b, nir_ine_imm(&b, x, 0), nir_ishl_imm(&b, x, 2),
+                nir_iadd_imm(&b, nir_ishl_imm(&b, y, 2), 2));
+   nir_def *c_sel = nir_ieq_imm(&b, sel_even, 3);
+
+   /* u2u32(ishl16(x16, 2)) == 0 (mod 4) */
+   nir_def *casted = nir_u2u32(&b, nir_ishl_imm(&b, nir_u2u16(&b, x), 2));
+   nir_def *c_cast = nir_ult_imm(&b, casted, 1);
+
+   /* ushr((x << 3) | 4, 2) == 1 (mod 2) */
+   nir_def *shr_odd =
+      nir_ushr_imm(&b, nir_ior_imm(&b, nir_ishl_imm(&b, x, 3), 4), 2);
+   nir_def *c_shr = nir_ieq_imm(&b, shr_odd, 0);
+
+   nir_def *res =
+      nir_iand(&b, nir_iand(&b, c_mul, c_and),
+               nir_iand(&b, nir_iand(&b, nir_inot(&b, c_or), nir_inot(&b, c_sel)),
+                        nir_iand(&b, c_cast, nir_inot(&b, c_shr))));
+   nir_store_agx(&b, nir_b2i32(&b, res), base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_opt_copy_prop(b.shader);
+   CHECK(agx_nir_opt_aligned_cmp(b.shader));
+   nir_opt_constant_folding(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "aligned_cmp_rich_mod");
+
+   CHECK(count_alu_op(b.shader, nir_op_ieq) == 0);
+   CHECK(nir_src_as_int(nir_def_as_alu(c_mul)->src[1].src) == 3);
+   CHECK(nir_src_as_uint(nir_def_as_alu(c_and)->src[1].src) == 4);
+   CHECK(nir_src_as_uint(nir_def_as_alu(c_cast)->src[1].src) == 4);
+   CHECK(!agx_nir_opt_aligned_cmp(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_bcsel_guard_no_bcsel_fast_out(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_no_bcsel");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_subgroup_invocation(&b);
+   nir_store_agx(&b, nir_iadd_imm(&b, x, 1), base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+   CHECK(!agx_nir_opt_bcsel_guard(b.shader));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -746,6 +867,9 @@ main(void)
    test_compound_boolean_queries();
    test_comparison_implication_int_and_float_nan_safety();
    test_cross_block_zero_pressure_bypass();
+   test_aligned_cmp_16_and_64bit_and_swizzle();
+   test_aligned_cmp_rich_known_mod();
+   test_bcsel_guard_no_bcsel_fast_out();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
       return EXIT_FAILURE;
