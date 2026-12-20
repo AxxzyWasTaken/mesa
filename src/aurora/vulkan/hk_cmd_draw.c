@@ -10522,7 +10522,13 @@ hk_conservative_rast_mesh_active(const struct hk_cmd_buffer *cmd)
       return false;
 
    struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
-   if (!mesh || !hk_sw_mesh_variant(mesh)->compiled)
+   if (!mesh)
+      return false;
+
+   /* M5 also builds the software variant of point and line mesh shaders, for
+    * PerVertexKHR inputs. Overestimation applies to triangles only. */
+   const struct hk_shader *mesh_sw = hk_sw_mesh_variant(mesh);
+   if (!mesh_sw->compiled || mesh_sw->info.mesh.prim != MESA_PRIM_TRIANGLES)
       return false;
 
    struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
