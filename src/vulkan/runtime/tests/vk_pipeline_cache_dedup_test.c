@@ -10,6 +10,7 @@
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
+#include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_pipeline_cache.h"
 #include "vk_shader.h"
@@ -740,7 +741,15 @@ test_bounded_lru(void)
 int
 main(void)
 {
-   vk_object_base_instance_init(NULL, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   /* An undersized pipeline cache export logs through the instance. */
+   static struct vk_instance instance;
+   vk_object_base_instance_init(&instance, &instance.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.base.client_visible = true;
+   list_inithead(&instance.debug_utils.instance_callbacks);
+   list_inithead(&instance.debug_utils.callbacks);
+   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_instance_init(&instance, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev.instance = &instance;
    pdev.dispatch_table.GetPhysicalDeviceProperties =
       get_physical_device_properties;
 
@@ -770,6 +779,7 @@ main(void)
    vk_pipeline_cache_destroy(dev.mem_cache, NULL);
    vk_object_base_finish(&dev.base);
    vk_object_base_finish(&pdev.base);
+   vk_object_base_finish(&instance.base);
    printf("vk_pipeline_cache_dedup: ok\n");
    return 0;
 }
