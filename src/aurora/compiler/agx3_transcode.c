@@ -1078,6 +1078,53 @@ agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
 }
 
 bool
+agx3d_ioto_classify_ldimm(const uint8_t *code, size_t len, unsigned instr_off,
+                          uint32_t expected_imm, uint16_t *imm_off_out,
+                          uint8_t *imm_bytes_out)
+{
+   if (!code || instr_off >= len || !imm_off_out || !imm_bytes_out)
+      return false;
+
+   const signed n = agx3d_instr_length(code + instr_off, len - instr_off, NULL);
+   if (n <= 0 || (size_t)n > len - instr_off)
+      return false;
+
+   uint64_t fields[AGX3_MAX_FIELDS];
+   if (agx3_decode(&agx3d_table, code + instr_off, (unsigned)n, AGX3_MN_ldimm,
+                   fields) < 0 ||
+       fields[14] != (uint64_t)expected_imm)
+      return false;
+
+   const uint8_t op = code[instr_off] & 0x7fu;
+   if (n == 2 && op == 0x01u && expected_imm == 0) {
+      *imm_off_out = 0;
+      *imm_bytes_out = 0;
+      return true;
+   }
+   if (instr_off + 2u > UINT16_MAX)
+      return false;
+   if (n == 4 && op == 0x41u && expected_imm <= 0xffffu) {
+      uint16_t imm16 = 0;
+      memcpy(&imm16, code + instr_off + 2u, sizeof(imm16));
+      if ((uint32_t)imm16 != expected_imm)
+         return false;
+      *imm_off_out = (uint16_t)(instr_off + 2u);
+      *imm_bytes_out = 2;
+      return true;
+   }
+   if ((n == 6 && op == 0x11u) || (n == 10 && op == 0x51u)) {
+      uint32_t imm32 = 0;
+      memcpy(&imm32, code + instr_off + 2u, sizeof(imm32));
+      if (imm32 != expected_imm)
+         return false;
+      *imm_off_out = (uint16_t)(instr_off + 2u);
+      *imm_bytes_out = 4;
+      return true;
+   }
+   return false;
+}
+
+bool
 agx3d_ioto_ranges_patch_eligible(const uint64_t *addrs,
                                  const uint16_t *size_halfs,
                                  size_t range_count)

@@ -1868,6 +1868,7 @@ struct hk_agx3_direct_draw_fast {
    bool restart_enable;
    bool emit_restart_record;
    bool is_native_agx3;
+   bool is_agx3d;
    bool desc_rebind_ready;
    bool vs_template_stale;
    bool needs_bind_tail_on_vdm_update;

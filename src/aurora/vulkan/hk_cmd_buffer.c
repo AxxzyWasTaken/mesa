@@ -6173,35 +6173,120 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
                           const struct hk_agx3_g17p_graphics_program_desc *desc,
                           bool independent)
 {
+   const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
+   if (is_agx3d &&
+       (desc->scratch_size != 0 || desc->cprog_inputs != NULL ||
+        desc->constant_program.code_size != 0 ||
+        desc->uniform_range_count > HK_G17P_PATCH_MAX_RANGES))
+      return NULL;
+
    struct hk_agx3_g17p_graphics_program_desc composed = *desc;
    /* Any aligned address inside the USC window: with absolute constant
     * program branches the bytes do not depend on it. */
    composed.program_va = dev->dev.shader_base + 0x10000;
    composed.patchable = independent;
 
+   struct agx3_ioto_uniform_range synth_ranges[HK_G17P_PATCH_MAX_RANGES];
+   const struct agx3_ioto_uniform_range *gen_ranges = desc->uniform_ranges;
+   if (is_agx3d && independent) {
+      /* Synthetic disjoint 48-bit addresses with lo > 0xffff and 1 <= hi <= 0xffff
+       * guarantee 32-bit verbatim low and 16-bit verbatim high AGX3D ldimms,
+       * so an independent AGX3D loader fits every 48-bit GPU VA. */
+      for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
+         synth_ranges[i] = desc->uniform_ranges[i];
+         synth_ranges[i].address =
+            (UINT64_C(0x10) << 32) | (UINT64_C(0x00100000) * (i + 1u));
+      }
+      composed.uniform_ranges = synth_ranges;
+      gen_ranges = synth_ranges;
+   }
+
    struct agx3_g17p_graphics_program_template *t = malloc(sizeof(*t));
    if (!t)
       return NULL;
 
+   struct util_dynarray agx3d_code;
+   util_dynarray_init(&agx3d_code, NULL);
    struct hk_g17p_gfx_loader *l = NULL;
-   if (!hk_agx3_g17p_graphics_program_template_generate(dev->dev.chip,
-                                                         &composed, t) ||
+   const bool generated = is_agx3d
+      ? hk_agx3_g18g_graphics_program_template_generate(&composed, t)
+      : hk_agx3_g17p_graphics_program_template_generate(dev->dev.chip,
+                                                        &composed, t);
+   if (!generated ||
        (desc->constant_program.code_size &&
         !desc->constant_program.absolute_branch))
       goto out;
 
    struct hk_g17p_patch_plan plan;
-   if (!hk_g17p_patch_plan_init(&plan, desc->uniform_ranges,
-                                desc->uniform_range_count, t->relocations,
-                                t->relocation_count, t->program.length,
-                                independent))
+   if (!hk_g17p_patch_plan_init(&plan, gen_ranges, desc->uniform_range_count,
+                                t->relocations, t->relocation_count,
+                                t->program.length, independent))
       goto out;
+
+   const uint8_t *prog_bytes = t->program.bytes;
+   size_t prog_len = t->program.length;
+   if (is_agx3d) {
+      memcpy(util_dynarray_grow_bytes(&agx3d_code, 1, t->program.length),
+             t->program.bytes, t->program.length);
+      unsigned tr_offsets[2u * HK_G17P_PATCH_MAX_RELOCS];
+      for (unsigned r = 0; r < t->relocation_count; ++r) {
+         tr_offsets[2u * r] = t->relocations[r].offset;
+         tr_offsets[2u * r + 1u] =
+            t->relocations[r].offset + t->relocations[r].low_length;
+      }
+      const struct agx3_transcode_ioto ioto = {
+         .api_program = true,
+         .shader_gprs = desc->nr_gprs,
+      };
+      const char *why = NULL;
+      unsigned at = 0;
+      if (!agx3_transcode_agx3d_ioto_with_offsets(
+             &agx3d_code, 0, &ioto, tr_offsets, 2u * t->relocation_count, &why,
+             &at) ||
+          agx3d_code.size > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
+          agx3d_code.size > UINT16_MAX)
+         goto out;
+
+      plan.short_count = 0;
+      for (unsigned r = 0; r < t->relocation_count; ++r) {
+         const uint64_t addr = t->relocations[r].address;
+         uint16_t lo_off = 0, hi_off = 0;
+         uint8_t lo_bytes = 0, hi_bytes = 0;
+         if (!agx3d_ioto_classify_ldimm(agx3d_code.data, agx3d_code.size,
+                                        tr_offsets[2u * r], (uint32_t)addr,
+                                        &lo_off, &lo_bytes) ||
+             !agx3d_ioto_classify_ldimm(agx3d_code.data, agx3d_code.size,
+                                        tr_offsets[2u * r + 1u],
+                                        (uint32_t)(addr >> 32), &hi_off,
+                                        &hi_bytes))
+            goto out;
+
+         uint8_t sm = HK_G17P_RELOC_AGX3D;
+         if (lo_bytes == 0)
+            sm |= HK_G17P_RELOC_AGX3D_LO_ZERO;
+         else if (lo_bytes == 2)
+            sm |= HK_G17P_RELOC_AGX3D_LO_16;
+         if (hi_bytes == 0)
+            sm |= HK_G17P_RELOC_AGX3D_HI_ZERO;
+         else if (hi_bytes == 2)
+            sm |= HK_G17P_RELOC_AGX3D_HI_16;
+
+         plan.relocs[r].offset = lo_off;
+         plan.relocs[r].dest[0] = hi_off;
+         plan.relocs[r].dest[1] = 0;
+         plan.relocs[r].short_mask = sm;
+         if (sm & HK_G17P_RELOC_AGX3D_CONSTRAINED)
+            plan.short_relocs[plan.short_count++] = (uint8_t)r;
+      }
+      prog_bytes = agx3d_code.data;
+      prog_len = agx3d_code.size;
+   }
 
    const size_t relocs_bytes =
       (size_t)plan.reloc_count * sizeof(struct hk_g17p_patch_reloc);
    const size_t bytes_offset = relocs_bytes;
-   const size_t cold_offset = align(bytes_offset + t->program.length, 8u);
-   if (t->program.length > UINT16_MAX || bytes_offset > UINT16_MAX ||
+   const size_t cold_offset = align(bytes_offset + prog_len, 8u);
+   if (prog_len > UINT16_MAX || bytes_offset > UINT16_MAX ||
        cold_offset > UINT16_MAX)
       goto out;
 
@@ -6226,14 +6311,14 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
    l->shared = plan.shared;
    l->short_count = plan.short_count;
    l->has_constant_program = desc->constant_program.code_size != 0;
-   l->length = (uint16_t)t->program.length;
+   l->length = (uint16_t)prog_len;
    l->bytes_offset = (uint16_t)bytes_offset;
    l->cold_offset = (uint16_t)cold_offset;
 
    if (relocs_bytes)
       memcpy(l->data, plan.relocs, relocs_bytes);
-   if (t->program.length)
-      memcpy(l->data + bytes_offset, t->program.bytes, t->program.length);
+   if (prog_len)
+      memcpy(l->data + bytes_offset, prog_bytes, prog_len);
 
    size_t off = cold_offset;
    if (plan.shared && plan.range_count) {
@@ -6256,6 +6341,7 @@ hk_g17p_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
    }
 
 out:
+   util_dynarray_fini(&agx3d_code);
    free(t);
    return l;
 }
@@ -6313,6 +6399,7 @@ struct hk_g17p_inline_push_loader {
    uint8_t total_dwords;
    uint8_t push_count;
    bool has_draw_params;
+   bool is_agx3d;
    uint16_t push_byte_off[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint64_t ldimm_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t ldimm_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
@@ -6374,6 +6461,7 @@ hk_g17p_inline_push_loader_get(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_agx3_g17p_graphics_program_desc desc;
    if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, NULL, 0, &desc))
       return NULL;
@@ -6383,13 +6471,63 @@ hk_g17p_inline_push_loader_get(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!gen)
       return NULL;
 
+   const uint32_t *gen_initial = initial_values;
+   uint32_t agx3d_initial[AGX3_INLINE_IMM_MAX_DWORDS];
+   if (is_agx3d) {
+      const uint8_t dyn_mask = is_push_mask | draw_params_mask;
+      for (unsigned i = 0; i < total_dwords; ++i) {
+         agx3d_initial[i] =
+            (dyn_mask & BITFIELD_BIT(i)) ? 0x00010000u : initial_values[i];
+      }
+      gen_initial = agx3d_initial;
+   }
+
+   struct util_dynarray agx3d_code;
+   util_dynarray_init(&agx3d_code, NULL);
    struct hk_g17p_inline_push_loader *il = NULL;
    if (!hk_agx3_vertex_inline_imm_program_generate(
-          dev->dev.chip, &desc, uniform_halfs, initial_values, total_dwords,
-          gen))
+          dev->dev.chip, &desc, uniform_halfs, gen_initial, total_dwords, gen))
       goto out;
 
-   il = calloc(1, sizeof(*il) + gen->program.length);
+   const uint8_t *prog_bytes = gen->program.bytes;
+   size_t prog_len = gen->program.length;
+   uint16_t agx3d_imm_offs[AGX3_INLINE_IMM_MAX_DWORDS] = {0};
+   if (is_agx3d) {
+      memcpy(util_dynarray_grow_bytes(&agx3d_code, 1, gen->program.length),
+             gen->program.bytes, gen->program.length);
+      unsigned tr_offsets[AGX3_INLINE_IMM_MAX_DWORDS];
+      for (unsigned i = 0; i < total_dwords; ++i)
+         tr_offsets[i] = gen->ldimm_offset[i];
+      const struct agx3_transcode_ioto ioto = {
+         .api_program = true,
+         .shader_gprs = desc.nr_gprs,
+      };
+      const char *why = NULL;
+      unsigned at = 0;
+      if (!agx3_transcode_agx3d_ioto_with_offsets(
+             &agx3d_code, 0, &ioto, tr_offsets, total_dwords, &why, &at) ||
+          agx3d_code.size > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
+          agx3d_code.size > UINT16_MAX)
+         goto out;
+
+      const uint8_t dyn_mask = is_push_mask | draw_params_mask;
+      for (unsigned i = 0; i < total_dwords; ++i) {
+         if (!(dyn_mask & BITFIELD_BIT(i)))
+            continue;
+         uint16_t imm_off = 0;
+         uint8_t imm_bytes = 0;
+         if (!agx3d_ioto_classify_ldimm(agx3d_code.data, agx3d_code.size,
+                                        tr_offsets[i], 0x00010000u, &imm_off,
+                                        &imm_bytes) ||
+             imm_bytes != 4)
+            goto out;
+         agx3d_imm_offs[i] = imm_off;
+      }
+      prog_bytes = agx3d_code.data;
+      prog_len = agx3d_code.size;
+   }
+
+   il = calloc(1, sizeof(*il) + prog_len);
    if (!il)
       goto out;
 
@@ -6399,8 +6537,9 @@ hk_g17p_inline_push_loader_get(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    il->is_push_mask = is_push_mask;
    il->draw_params_mask = draw_params_mask;
    il->has_draw_params = has_draw_params;
-   il->length = gen->program.length;
-   memcpy(il->bytes, gen->program.bytes, gen->program.length);
+   il->is_agx3d = is_agx3d;
+   il->length = (uint16_t)prog_len;
+   memcpy(il->bytes, prog_bytes, prog_len);
    unsigned p = 0;
    unsigned dp = 0;
    for (unsigned i = 0; i < total_dwords; ++i) {
@@ -6409,15 +6548,17 @@ hk_g17p_inline_push_loader_get(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (is_push_mask & BITFIELD_BIT(i)) {
          assert(p < push_count);
          il->push_byte_off[p] = push_byte_offs[p];
-         il->ldimm_offset[p] = gen->ldimm_offset[i];
+         il->ldimm_offset[p] =
+            is_agx3d ? agx3d_imm_offs[i] : gen->ldimm_offset[i];
          il->ldimm_dest[p] =
-            agx_ioto_load_ldimm_long_dest(gen->ldimm_dest_half[i]);
+            is_agx3d ? 0 : agx_ioto_load_ldimm_long_dest(gen->ldimm_dest_half[i]);
          p++;
       } else if (draw_params_mask & BITFIELD_BIT(i)) {
          assert(dp < 2);
-         il->draw_params_ldimm_offset[dp] = gen->ldimm_offset[i];
+         il->draw_params_ldimm_offset[dp] =
+            is_agx3d ? agx3d_imm_offs[i] : gen->ldimm_offset[i];
          il->draw_params_ldimm_dest[dp] =
-            agx_ioto_load_ldimm_long_dest(gen->ldimm_dest_half[i]);
+            is_agx3d ? 0 : agx_ioto_load_ldimm_long_dest(gen->ldimm_dest_half[i]);
          dp++;
       }
    }
@@ -6434,6 +6575,7 @@ hk_g17p_inline_push_loader_get(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
 
 out:
+   util_dynarray_fini(&agx3d_code);
    free(gen);
    return il;
 }
@@ -6651,13 +6793,15 @@ hk_g17p_inline_push_loader_publish(
 
    memcpy(dst, il->bytes, len);
    for (unsigned i = 0; i < il->push_count; ++i)
-      hk_g17p_patch_ldimm(dst + il->ldimm_offset[i], false, il->ldimm_dest[i],
-                          values[i]);
+      hk_g17p_patch_inline_u32(dst, il->is_agx3d, il->ldimm_offset[i],
+                               il->ldimm_dest[i], values[i]);
    if (il->has_draw_params) {
-      hk_g17p_patch_ldimm(dst + il->draw_params_ldimm_offset[0], false,
-                          il->draw_params_ldimm_dest[0], draw_params[0]);
-      hk_g17p_patch_ldimm(dst + il->draw_params_ldimm_offset[1], false,
-                          il->draw_params_ldimm_dest[1], draw_params[1]);
+      hk_g17p_patch_inline_u32(dst, il->is_agx3d,
+                               il->draw_params_ldimm_offset[0],
+                               il->draw_params_ldimm_dest[0], draw_params[0]);
+      hk_g17p_patch_inline_u32(dst, il->is_agx3d,
+                               il->draw_params_ldimm_offset[1],
+                               il->draw_params_ldimm_dest[1], draw_params[1]);
    }
 
    if (unlikely(slow)) {
@@ -6801,9 +6945,11 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    uint16_t push_min_B = HK_MAX_PUSH_SIZE;
    uint16_t push_max_B = 0;
    bool all_inline_push =
-      agx_chip_agx3bc_path(dev->dev.chip) &&
+      agx_chip_agx3_path(dev->dev.chip) &&
       s->info.stage == MESA_SHADER_VERTEX && !s->b.info.has_preamble &&
       !s->info.agx3_gen1_fragment_rq && !gfx->g17p_hoisted_preamble_va &&
+      (!agx_chip_is_agx3d(dev->dev.chip) ||
+       MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size) == 0) &&
       count > 0;
    uint16_t inline_uniform_halfs[AGX3_INLINE_IMM_MAX_DWORDS];
    uint32_t inline_init_vals[AGX3_INLINE_IMM_MAX_DWORDS];
@@ -7837,6 +7983,21 @@ hk_agx3_fragment_root(struct hk_cmd_buffer *cmd, const struct hk_shader *s)
                                        use_shadow);
 }
 
+static inline void
+hk_g18_note_graphics_stage_program(struct hk_cmd_buffer *cmd,
+                                   const struct hk_device *dev,
+                                   const struct hk_shader *s,
+                                   const struct hk_linked_shader *linked)
+{
+   if (agx_chip_is_agx3d(dev->dev.chip) && cmd->current_cs.gfx && linked) {
+      hk_g18_note_render_stage_resources(
+         &cmd->current_cs.gfx->g18_render_resources,
+         s->info.stage == MESA_SHADER_FRAGMENT, linked->b.nr_gprs,
+         MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size),
+         DIV_ROUND_UP(linked->b.g17p_compiler_d, 2u));
+   }
+}
+
 static inline uint64_t
 hk_upload_usc_words_internal(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked);
@@ -7845,6 +8006,7 @@ uint64_t
 hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                 struct hk_linked_shader *linked)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
    const unsigned slot = hk_g17p_launch_slot_index(linked, NULL);
@@ -7873,8 +8035,11 @@ hk_m5_multi_draw_vertex_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       }
 
       if (hk_g17p_gfx_loader_fits(launch->loader, ranges)) {
-         return hk_g17p_gfx_loader_publish(cmd, linked, cached, launch->loader,
-                                           ranges, count);
+         const uint64_t published = hk_g17p_gfx_loader_publish(
+            cmd, linked, cached, launch->loader, ranges, count);
+         if (published)
+            hk_g18_note_graphics_stage_program(cmd, dev, s, linked);
+         return published;
       }
    }
 
@@ -7988,6 +8153,19 @@ hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
    cached->inline_has_draw_params = false;
 }
 
+static inline bool
+hk_g17p_gfx_loader_agx3d_unconstrained(const struct hk_g17p_gfx_loader *l)
+{
+   const struct hk_g17p_patch_reloc *relocs = hk_g17p_gfx_loader_relocs(l);
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      if (relocs[r].short_mask & (HK_G17P_RELOC_AGX3D_LO_16 |
+                                  HK_G17P_RELOC_AGX3D_LO_ZERO |
+                                  HK_G17P_RELOC_AGX3D_HI_ZERO))
+         return false;
+   }
+   return true;
+}
+
 static const struct hk_g17p_gfx_loader *
 hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    struct hk_shader *s,
@@ -7996,6 +8174,7 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
                                    size_t count)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
    const struct agx_ioto_g17p_imageblock imageblock = {
@@ -8010,6 +8189,7 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
            p_atomic_read(&linked->g17p_gfx_loaders);
         it; it = it->next) {
       if (!it->shared &&
+          (!is_agx3d || hk_g17p_gfx_loader_agx3d_unconstrained(it)) &&
           hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges, count,
                                      has_constant_program, 0) &&
           it->length &&
@@ -8087,7 +8267,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->vs_push_read_dwords = 0;
 
    s = hk_linked_shader_source(s, linked);
-   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || gfx->g17p_hoisted_preamble_va)
       return false;
@@ -8154,22 +8334,24 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             memcpy(&imm, gfx->descriptors.root.push + il->push_byte_off[i],
                    sizeof(imm));
             fast->inline_push_values[i] = imm;
-            hk_g17p_patch_ldimm(fast->ioto_bytes + il->ldimm_offset[i], false,
-                                il->ldimm_dest[i], imm);
+            hk_g17p_patch_inline_u32(fast->ioto_bytes, il->is_agx3d,
+                                     il->ldimm_offset[i], il->ldimm_dest[i],
+                                     imm);
          }
          if (il->has_draw_params) {
             for (unsigned d = 0; d < 2u; ++d) {
                fast->draw_params_inline_dest[d] = il->draw_params_ldimm_dest[d];
                fast->draw_params_inline_offset[d] =
                   il->draw_params_ldimm_offset[d];
-               hk_g17p_patch_ldimm(
-                  fast->ioto_bytes + il->draw_params_ldimm_offset[d], false,
-                  il->draw_params_ldimm_dest[d],
-                  gfx->g17p_draw_params_value[d]);
+               hk_g17p_patch_inline_u32(fast->ioto_bytes, il->is_agx3d,
+                                        il->draw_params_ldimm_offset[d],
+                                        il->draw_params_ldimm_dest[d],
+                                        gfx->g17p_draw_params_value[d]);
             }
             fast->draw_params_inline_imm = true;
             fast->draw_params_ready = true;
          }
+         fast->is_agx3d = il->is_agx3d;
          fast->push_bypass_ready = vs_general_allows_push;
          fast->dynbuf_bypass_ready = vs_general_allows_dynbuf;
          fast->vb_base_bypass_ready = vs_general_allows_vb;
@@ -8423,6 +8605,16 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             can_vb_clamp = want_vb_clamp;
          }
       }
+   } else if (agx_chip_is_agx3d(dev->dev.chip) &&
+              !hk_g17p_gfx_loader_agx3d_unconstrained(l)) {
+      const struct hk_g17p_gfx_loader *ind =
+         hk_g17p_gfx_loader_get_independent(cmd, s, linked,
+                                            cached->loader_ranges,
+                                            launch->count);
+      if (ind) {
+         l = ind;
+         launch->bypass_loader = ind;
+      }
    }
 
    if (!can_push && !can_dynbuf && !can_draw_params && !can_vb_base &&
@@ -8562,6 +8754,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       vs_general_allows_vb && (has_vb_base_source ? can_vb_base : true);
    fast->vb_clamp_bypass_ready =
       vs_general_allows_vb && (has_vb_clamp_source ? can_vb_clamp : true);
+   fast->is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
    return true;
 }
@@ -8581,8 +8774,9 @@ hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
          const uint32_t imm = cached->inline_push_values[i];
          fast->inline_push_values[i] = imm;
          if (fast->draw_params_inline_imm)
-            hk_g17p_patch_ldimm(fast->ioto_bytes + fast->push_inline_offset[i],
-                                false, fast->push_inline_dest[i], imm);
+            hk_g17p_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
+                                     fast->push_inline_offset[i],
+                                     fast->push_inline_dest[i], imm);
       }
       return;
    }
@@ -9403,9 +9597,13 @@ hk_agx3_upload_graphics_program_slow(
          hk_g17p_launch_record(cmd, stage, slot, s, linked, cached->loader,
                                flags, hw_vs, root, loader_ranges,
                                loader_range_count, sources);
+         hk_g18_note_graphics_stage_program(cmd, dev, s, linked);
          return published;
       }
    }
+
+   if (agx_chip_is_agx3d(dev->dev.chip) && !vk_command_buffer_has_error(&cmd->vk))
+      return hk_g18g_upload_graphics_program(cmd, dev, s, linked);
 
    /* The loader path above covers every admitted program; a refused
     * range layout or loader leaves nothing to launch. */
@@ -9596,6 +9794,15 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
                                 struct hk_device *dev, struct hk_shader *s,
                                 struct hk_linked_shader *linked)
 {
+   if (unlikely(agx_chip_is_agx3d(dev->dev.chip))) {
+      const uint32_t g18_scratch =
+         linked ? MAX2(linked->b.scratch_size,
+                       linked->b.agx3_spectpr_scratch_size)
+                : 0;
+      if (g18_scratch != 0 || s->b.info.has_preamble ||
+          s->info.agx3_gen1_fragment_rq)
+         return hk_g18g_upload_graphics_program(cmd, dev, s, linked);
+   }
    if (s->info.stage == MESA_SHADER_VERTEX)
       cmd->state.gfx.lazy_vs_bypass.active = false;
    else if (s->info.stage == MESA_SHADER_FRAGMENT)
@@ -9615,7 +9822,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
                                      hw_vs))) {
       const bool use_fs_root =
          stage && (launch->root_dirty_deps || launch->root_sets_only) &&
-         agx_chip_agx3bc_path(dev->dev.chip);
+         agx_chip_agx3_path(dev->dev.chip);
       const uint64_t root =
          use_fs_root ? hk_agx3_fragment_root(cmd, s) : agfx->root;
       const uint64_t published =
@@ -9626,6 +9833,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
                hk_gfx_invalidate_fs_root(agfx);
             hk_gfx_note_lazy_fs_root(agfx, use_fs_root);
          }
+         hk_g18_note_graphics_stage_program(cmd, dev, s, linked);
          return published;
       }
       if (vk_command_buffer_has_error(&cmd->vk))
@@ -9634,7 +9842,7 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
 
    const bool use_fs_root =
       stage && !s->info.agx3_gen1_fragment_rq &&
-      agx_chip_agx3bc_path(dev->dev.chip);
+      agx_chip_agx3_path(dev->dev.chip);
    const uint64_t root =
       use_fs_root ? hk_agx3_fragment_root(cmd, s) : agfx->root;
    if (stage) {
@@ -9837,6 +10045,8 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
          return false;
    }
 
+   hk_g18_note_graphics_stage_program(cmd, dev, vs, fast->linked_vs);
+   hk_g18_note_graphics_stage_program(cmd, dev, fs, fast->linked_fs);
    *vs_prog_out = vs_prog;
    *fs_prog_out = fs_prog;
    *uploaded_root_out = uploaded_root;
@@ -9849,11 +10059,8 @@ hk_upload_usc_words_internal(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (likely(agx_chip_agx3bc_path(dev->dev.chip)))
+   if (likely(agx_chip_agx3_path(dev->dev.chip)))
       return hk_agx3_upload_graphics_program(cmd, dev, s, linked);
-
-   if (agx_chip_is_agx3d(dev->dev.chip))
-      return hk_g18g_upload_graphics_program(cmd, dev, s, linked);
 
    return hk_agx2_upload_usc_words(cmd, dev, s, linked);
 }
@@ -9867,7 +10074,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_descriptor_state *desc = &gfx->descriptors;
 
    s = hk_linked_shader_source(s, linked);
-   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_VERTEX || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || gfx->g17p_hoisted_preamble_va ||
        !hk_root_bypass_dirty(desc))
@@ -9891,9 +10098,12 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          gfx->shaders[MESA_SHADER_VERTEX]->late_desc_lazy_twin) &&
        (!launch->inline_push_loader->has_draw_params ||
         gfx->g17p_draw_params_host_valid)) {
-      return hk_g17p_inline_push_loader_publish(
+      const uint64_t published = hk_g17p_inline_push_loader_publish(
          cmd, linked, &gfx->g17p_ioto[0], launch->inline_push_loader,
          desc->root.push, gfx->g17p_draw_params_value);
+      if (published)
+         hk_g18_note_graphics_stage_program(cmd, dev, s, linked);
+      return published;
    }
 
    const uint8_t dirty_mask = desc->root_change.dirty_mask;
@@ -10048,6 +10258,7 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       gfx->lazy_vs_bypass.push_min_B = launch->push_min_B;
       gfx->lazy_vs_bypass.push_size_B = push_B;
       gfx->lazy_vs_bypass.active = true;
+      hk_g18_note_graphics_stage_program(cmd, dev, s, linked);
    }
    return published;
 }
@@ -10067,7 +10278,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
    s = hk_linked_shader_source(s, linked);
    if (s->info.agx3_combined_sampler_valid)
       return 0;
-   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        s->info.stage != MESA_SHADER_FRAGMENT || s->info.agx3_gen1_fragment_rq ||
        !gfx->root || !hk_cmd_uses_blend_constant(cmd) ||
        !hk_root_blend_const_only_dirty(desc))
@@ -10152,6 +10363,7 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
       gfx->lazy_fs_blend_cpu = blend_up.cpu;
       hk_gfx_invalidate_fs_root(gfx);
       hk_gfx_note_lazy_fs_root(gfx, false);
+      hk_g18_note_graphics_stage_program(cmd, dev, s, linked);
    }
    return published;
 }

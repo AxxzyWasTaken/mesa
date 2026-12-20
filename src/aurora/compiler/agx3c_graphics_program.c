@@ -413,14 +413,18 @@ agx3_g17g_vertex_inline_imm_program_generate(
    const uint16_t *uniform_halfs, const uint32_t *initial_values,
    unsigned dword_count, struct agx3_inline_imm_program *program)
 {
-   if (!agx_chip_g17_m5(chip) || !desc || !uniform_halfs || !program ||
+   const bool is_agx3d = agx_chip_is_agx3d(chip);
+   const enum agx_chip emit_chip = is_agx3d ? AGX_CHIP_G17G : chip;
+   if (!agx_chip_hal300_path(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
        desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
        desc->preshader || desc->threadgroup_memory_size_B ||
        !desc->shader_binary_size || !desc->nr_gprs || desc->nr_gprs > 256 ||
-       desc->scratch_size > UINT16_MAX * 4u || !desc->compiler_d_valid ||
-       desc->compiler_d > 512)
+       (is_agx3d ? desc->scratch_size != 0
+                 : desc->scratch_size > UINT16_MAX * 4u) ||
+       !desc->compiler_d_valid ||
+       desc->compiler_d > (is_agx3d ? 256u : 512u))
       return false;
 
    static const uint8_t vertex_speclm[AGX_IOTO_SPECLM_SIZE] = {
@@ -444,11 +448,11 @@ agx3_g17g_vertex_inline_imm_program_generate(
       .length = AGX_IOTO_STATE_TAIL_TYPE0_SIZE,
    };
    memcpy(tail.bytes, vertex_speclm, AGX_IOTO_SPECLM_SIZE);
-   if (!agx_ioto_state_pack_ldshdr(chip, &ldshdr,
+   if (!agx_ioto_state_pack_ldshdr(emit_chip, &ldshdr,
                                    tail.bytes + AGX_IOTO_SPECLM_SIZE,
                                    AGX_IOTO_LDSHDR_SIZE) ||
        !agx_ioto_state_pack_spectpr(
-          chip, &spectpr,
+          emit_chip, &spectpr,
           tail.bytes + AGX_IOTO_SPECLM_SIZE + AGX_IOTO_LDSHDR_SIZE,
           AGX_IOTO_SPECTPR_SIZE))
       return false;
@@ -486,11 +490,17 @@ agx3_g17g_vertex_inline_imm_program_generate(
    }
 
    size_t written = 0;
-   if (!agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
-          chip, desc->usc_clusters, desc->program_va, body, copy_pos,
-          pre_copy_size, &tail, AGX_IOTO_G17G_PROGRAM_VERTEX, 1,
-          staged.program.bytes, sizeof(staged.program.bytes), &written) ||
-       written > sizeof(staged.program.bytes) || written > UINT16_MAX)
+   const bool composed = is_agx3d
+      ? agx_ioto_g17g_resource_program_compose_classes(
+           desc->program_va, body, copy_pos, &tail,
+           AGX_IOTO_G17G_PROGRAM_VERTEX, 1, staged.program.bytes,
+           sizeof(staged.program.bytes), &written)
+      : agx_ioto_m5_resource_program_compose_classes_at_copy_offset(
+           chip, desc->usc_clusters, desc->program_va, body, copy_pos,
+           pre_copy_size, &tail, AGX_IOTO_G17G_PROGRAM_VERTEX, 1,
+           staged.program.bytes, sizeof(staged.program.bytes), &written);
+   if (!composed || written > sizeof(staged.program.bytes) ||
+       written > UINT16_MAX)
       return false;
 
    staged.program.length = (uint16_t)written;

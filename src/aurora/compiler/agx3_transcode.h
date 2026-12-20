@@ -74,6 +74,16 @@ bool agx3_transcode_agx3d_ioto_with_offsets(struct util_dynarray *binary,
 int agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
                               uint16_t *out_offset);
 
+/* Classify a decoded agx3d ldimm instruction at byte offset instr_off and
+ * verify its immediate equals expected_imm. On success, *imm_bytes_out is:
+ *  - 0 for the 2-byte zero form (0x01, expected_imm == 0),
+ *  - 2 for the 4-byte 16-bit verbatim form (0x41, expected_imm <= 0xffff),
+ *  - 4 for the 6- or 10-byte 32-bit verbatim form (0x11 / 0x51),
+ * and *imm_off_out receives the immediate byte offset (0 when imm_bytes == 0). */
+bool agx3d_ioto_classify_ldimm(const uint8_t *code, size_t len,
+                               unsigned instr_off, uint32_t expected_imm,
+                               uint16_t *imm_off_out, uint8_t *imm_bytes_out);
+
 #define AGX3D_IOTO_PATCH_MAX_RANGES 19u
 #define AGX3D_IOTO_PATCH_MAX_SITES  64u
 
