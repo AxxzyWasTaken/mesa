@@ -1958,8 +1958,8 @@ lower_gen4_biased_lod_query(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *index = load_resource_deref_desc(
       b, 1, 16, sampler, plane * native.stride + native.sampler_index, ctx);
-   nir_def *addr = sampler_heap_entry(
-      b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G15S));
+   nir_def *addr =
+      sampler_heap_entry(b, index, HK_NATIVE_SAMPLER_MAX_ELEMENT_SIZE);
    nir_def *word = load_speculatable(b, 1, 32, addr, 8);
    nir_def *min_lod =
       nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, word, 0x3ff)), 1.0 / 64.0);

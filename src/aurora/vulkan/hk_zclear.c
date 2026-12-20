@@ -23,31 +23,24 @@ uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
 bool hk_zclear_stats_enabled;
 
 static once_flag hk_zclear_env_once = ONCE_FLAG_INIT;
-static bool hk_zclear_env_enabled;
 static const char *hk_zclear_stats_path;
 static uint32_t hk_zclear_stats_every;
 
-/* HK_ZCLEAR_LOAD: 0 turns the tracking off; enabled by default on chips
- * carrying AGX_CAP_ZCLEAR_DEPTH_LOAD.
- * HK_ZCLEAR_STATS=<file>: append the counters to the file every
+/* HK_ZCLEAR_STATS=<file>: append the counters to the file every
  * HK_ZCLEAR_STATS_EVERY submissions (1024 unless given). */
 static void
 hk_zclear_env_init(void)
 {
-   const char *opt = os_get_option("HK_ZCLEAR_LOAD");
-   hk_zclear_env_enabled = !opt || strcmp(opt, "0") != 0;
-
    const char *every = os_get_option("HK_ZCLEAR_STATS_EVERY");
    hk_zclear_stats_every = every ? MAX2(atoi(every), 1) : 1024;
    hk_zclear_stats_path = os_get_option("HK_ZCLEAR_STATS");
    hk_zclear_stats_enabled = hk_zclear_stats_path != NULL;
 }
 
-static bool
-hk_zclear_enabled_env(void)
+static void
+hk_zclear_init_stats_once(void)
 {
    call_once(&hk_zclear_env_once, hk_zclear_env_init);
-   return hk_zclear_env_enabled;
 }
 
 /* Depth layers that hold one value (struct hk_zclear_state). Gated by
@@ -56,8 +49,8 @@ hk_zclear_enabled_env(void)
 bool
 hk_zclear_device_enabled(const struct hk_device *dev)
 {
-   return agx_chip_zclear_depth_load(dev->dev.chip) &&
-          hk_zclear_enabled_env();
+   hk_zclear_init_stats_once();
+   return agx_chip_zclear_depth_load(dev->dev.chip);
 }
 
 static inline bool
@@ -550,5 +543,6 @@ void
 hk_zclear_resolve(struct hk_device *dev, struct vk_command_buffer *const *cmds,
                   unsigned count)
 {
-   hk_zclear_resolve_mode(dev, cmds, count, hk_zclear_enabled_env());
+   hk_zclear_init_stats_once();
+   hk_zclear_resolve_mode(dev, cmds, count, true);
 }

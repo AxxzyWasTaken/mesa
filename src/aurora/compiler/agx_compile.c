@@ -27527,7 +27527,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                     : rt_default_budget);
    const bool retry_rt_budgets =
       cap_rt && rt_budget_opt <= 0 &&
-      debug_get_bool_option("HK_M5_RT_REG_RETRY", true) &&
       !(agx_compiler_debug & AGX_DBG_SPILL);
 
    if (key->fast_compile) {
