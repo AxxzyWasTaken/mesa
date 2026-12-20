@@ -7039,23 +7039,35 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
       blocks = MAX2(blocks, block->index + 1);
 
    bool *live = rzalloc_array(ctx, bool, count ? count : 1);
-   bool *in_loop = rzalloc_array(ctx, bool, blocks);
-   if (!live || !in_loop)
+   bool *in_loop = calloc(blocks, sizeof(*in_loop));
+   unsigned *loop_end = calloc(blocks, sizeof(*loop_end));
+   if (!live || !in_loop || !loop_end) {
+      free(in_loop);
+      free(loop_end);
       return NULL;
+   }
 
    /* Structured loops are contiguous: a header and every block up to its
-    * last backedge predecessor. */
+    * last backedge predecessor. Record each loop header's exclusive end and
+    * sweep once in block-index order instead of rescanning every block per
+    * loop. */
    agx_foreach_block(ctx, header) {
       if (!header->loop_header)
          continue;
       unsigned last = header->index;
       agx_foreach_predecessor(header, pred)
          last = MAX2(last, (*pred)->index);
-      agx_foreach_block(ctx, block) {
-         if (block->index >= header->index && block->index <= last)
-            in_loop[block->index] = true;
-      }
+      if (last + 1 > loop_end[header->index])
+         loop_end[header->index] = last + 1;
    }
+   unsigned active_end = 0;
+   for (unsigned idx = 0; idx < blocks; ++idx) {
+      if (loop_end[idx] > active_end)
+         active_end = loop_end[idx];
+      if (idx < active_end)
+         in_loop[idx] = true;
+   }
+   free(loop_end);
 
    uint32_t halves = 0;
    for (unsigned i = 0; i < count; ++i) {
@@ -7066,9 +7078,11 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
    }
 
    BITSET_WORD *read_later =
-      rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(halves ? halves : 1));
-   if (!read_later)
+      calloc(BITSET_WORDS(halves ? halves : 1), sizeof(*read_later));
+   if (!read_later) {
+      free(in_loop);
       return NULL;
+   }
 
    unsigned k = count;
    bool input_read_later[512] = {false};
@@ -7080,11 +7094,17 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
          if (I->op == AGX_OPCODE_LOAD_CPROG_AGX3) {
             if (I->nr_dests != 1 || I->imm >= 512 ||
                 (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32) ||
-                agx_channels(I->dest[0]) != 1)
+                agx_channels(I->dest[0]) != 1) {
+               free(in_loop);
+               free(read_later);
                return NULL;
+            }
             unsigned n = agx_size_align_16(I->dest[0].size);
-            if (n > 512 - I->imm)
+            if (n > 512 - I->imm) {
+               free(in_loop);
+               free(read_later);
                return NULL;
+            }
             live[k] = in_loop[block->index];
             for (unsigned h = I->imm; h < I->imm + n; ++h) {
                live[k] |= input_read_later[h];
@@ -7107,6 +7127,8 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
       }
    }
    assert(k == 0);
+   free(in_loop);
+   free(read_later);
    return live;
 }
 
