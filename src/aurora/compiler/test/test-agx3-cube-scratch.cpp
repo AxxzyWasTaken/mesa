@@ -241,25 +241,28 @@ TEST(AGX3CubeScratch, Agx3bOwnScratchHardwareAndOptionalBudgets)
       ralloc_free(mem);
    }
 
-   /* Cube-array with register LOD reserves a 2-half packed layer word above
-    * the allocation: hardware budget is 184 halves (leaving 184..185 <= 190). */
+   /* Own-scratch cube-array with register LOD reuses cem_scratch[1] for its
+    * packed layer word, so nothing sits above the allocation: full 192-half
+    * hardware budget, matching plain cube. */
    {
       void *mem = ralloc_context(NULL);
       agx_shader_key key;
       agx_shader_info out;
       agx_builder *b = build_agx3b_cube_pressure_shader(
          mem, &key, &out, AGX_DIM_CUBE_ARRAY, AGX_LOD_MODE_LOD_MIN, true, 120);
-      EXPECT_EQ(agx3_register_budget(b->shader), (unsigned)(AGX3B_NUM_REGS - 8));
+      EXPECT_EQ(agx3_register_budget(b->shader), (unsigned)AGX3B_NUM_REGS);
       agx_ra(b->shader);
       ASSERT_FALSE(b->shader->ra_failed);
       EXPECT_FALSE(b->shader->sampled_cap_applied);
-      EXPECT_LT(b->shader->max_reg, (unsigned)(AGX3B_NUM_REGS - 8));
+      EXPECT_GT(b->shader->max_reg, 183u);
+      EXPECT_LT(b->shader->max_reg, (unsigned)AGX3B_NUM_REGS);
       agx_validate(b->shader, "agx3b high-pressure cube array");
       ralloc_free(mem);
    }
 
-   /* Moderate-pressure cube-array with register LOD (demand <= 176 + 24)
-    * retains the optional 176-half cap (keeping total <= 184 for 576 threads). */
+   /* Moderate-pressure own-scratch cube-array with register LOD (demand <=
+    * 184 + 24) retains the optional 184-half cap (keeping total <= 184 for
+    * 576 threads with zero ms_array_scratch bump). */
    {
       void *mem = ralloc_context(NULL);
       agx_shader_key key;
@@ -269,7 +272,7 @@ TEST(AGX3CubeScratch, Agx3bOwnScratchHardwareAndOptionalBudgets)
       agx_ra(b->shader);
       ASSERT_FALSE(b->shader->ra_failed);
       EXPECT_TRUE(b->shader->sampled_cap_applied);
-      EXPECT_LT(b->shader->max_reg, (unsigned)(AGX3B_NUM_REGS - 16));
+      EXPECT_LT(b->shader->max_reg, (unsigned)(AGX3B_NUM_REGS - 8));
       agx_validate(b->shader, "agx3b moderate-pressure cube array");
       ralloc_free(mem);
    }
@@ -606,6 +609,109 @@ TEST(Agx3CubeScratch, Agx3bCubeArrayRegisterLodPreservesLow128UnderPressure)
       struct util_dynarray bin = UTIL_DYNARRAY_INIT;
       ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
          << "chip " << chip << " pack failed: " << agx3_last_pack_refusal();
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+}
+
+/* Own-scratch AGX3B cube-array register-LOD samples reuse cem_scratch[1] for
+ * their packed layer word: packing must succeed up to max_reg = 191 with zero
+ * ms_array_scratch bump, keep max_reg = 183 inside the 576-thread occupancy
+ * tier (<= 184 halves), and still allocate ms_array_scratch safely when a
+ * cube-array register-LOD sample has no own scratch. */
+TEST(Agx3CubeScratch, Agx3bCubeArrayOwnScratchReusesCemScratchForPackedLayer)
+{
+   /* 1. Own-scratch cube-array register-LOD at max_reg = 191 and max_reg = 183:
+    * both pack cleanly without bumping ctx->max_reg. */
+   for (unsigned high_reg : {182u, 190u}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_shader_info out = {};
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index coords = agx_register(0, AGX_SIZE_32);
+      coords.channels_m1 = 3;
+      agx_index lod = agx_register(8, AGX_SIZE_16);
+      agx_index own = agx_register(16, AGX_SIZE_32);
+      own.channels_m1 = 3;
+      agx_index dst = agx_register(24, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+
+      agx_instr *samp = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 7);
+      samp->dest[0] = dst;
+      samp->src[0] = coords;
+      samp->src[1] = lod;
+      samp->src[2] = agx_immediate(0);
+      samp->src[3] = agx_immediate(0);
+      samp->src[4] = agx_immediate(0);
+      samp->src[5] = agx_null();
+      samp->src[6] = own;
+      samp->dim = AGX_DIM_CUBE_ARRAY;
+      samp->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      samp->mask = 0xf;
+      agx_builder_insert(&b->cursor, samp);
+
+      /* Pin observed_max_reg to high_reg + 1 (183 or 191). */
+      agx_mov_imm_to(b, agx_register(high_reg, AGX_SIZE_32), 1);
+      agx_stop(b);
+      b->shader->max_reg = high_reg + 1;
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "high_reg=" << high_reg
+         << " pack failed: " << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->max_reg, high_reg + 1);
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+
+   /* 2. Non-own-scratch cube-array register-LOD (6 sources) still allocates
+    * both shared CEM scratch and ms_array_scratch above observed_max_reg. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_shader_info out = {};
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index coords = agx_register(0, AGX_SIZE_32);
+      coords.channels_m1 = 3;
+      agx_index lod = agx_register(8, AGX_SIZE_16);
+      agx_index dst = agx_register(16, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+
+      agx_texture_sample_to(b, dst, coords, lod, agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_CUBE_ARRAY, AGX_LOD_MODE_LOD_MIN, 0xf,
+                            false, false, false, AGX_GATHER_NONE, false);
+      agx_mov_imm_to(b, agx_register(90, AGX_SIZE_32), 1);
+      agx_stop(b);
+      b->shader->max_reg = 91;
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "non-own-scratch pack failed: " << agx3_last_pack_refusal();
+      /* Shared CEM scratch occupies 92..99, ms_array_scratch occupies 100..101. */
+      EXPECT_GE(b->shader->max_reg, 101u);
       util_dynarray_fini(&bin);
       ralloc_free(mem);
    }
