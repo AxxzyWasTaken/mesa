@@ -4535,6 +4535,25 @@ hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+bool
+hk_gen1_trace_rays_indirect_setup_info_valid(
+   const struct agx_precompiled_kernel_info *info)
+{
+   /* AGX3 precompiled kernels reserve AGX_ABI_AGX3_PRECOMP_ARG_HALFS uniform
+    * half-registers before their packed argument block. When constant folding
+    * eliminates rodata, push_count shrinks to the exact argument footprint. */
+   const uint32_t min_push_count =
+      AGX_ABI_AGX3_PRECOMP_ARG_HALFS +
+      sizeof(struct libagx_trace_rays_indirect_setup_args) / 2;
+
+   return info && info->main_size && info->nr_gprs &&
+          info->agx3_staging_known && info->push_count >= min_push_count &&
+          info->workgroup_size[0] == 1 && info->workgroup_size[1] == 1 &&
+          info->workgroup_size[2] == 1 && info->nr_preamble_gprs == 0 &&
+          info->preamble_size == 0 && info->local_size == 0 &&
+          info->agx3_tps_size == 0 && info->printf_uniform == 0;
+}
+
 void
 hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -4621,12 +4640,8 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_gen1_rt_indirect_contract_init(scs_layout, &contract);
          if (valid)
             setup = agx_get_precompiled(&dev->bg_eot, LIBAGX_TRACE_RAYS_INDIRECT_SETUP);
-         valid = valid && setup && setup->info.main_size && setup->info.nr_gprs &&
-            setup->info.agx3_staging_known && setup->info.push_count >= 26 &&
-            setup->info.workgroup_size[0] == 1 && setup->info.workgroup_size[1] == 1 &&
-            setup->info.workgroup_size[2] == 1 && setup->info.nr_preamble_gprs == 0 &&
-            setup->info.preamble_size == 0 && setup->info.local_size == 0 &&
-            setup->info.agx3_tps_size == 0 && setup->info.printf_uniform == 0;
+         valid = valid && setup &&
+            hk_gen1_trace_rays_indirect_setup_info_valid(&setup->info);
       } else {
          valid = valid && grid.count[0] && grid.count[1] && grid.count[2];
       }

@@ -7431,6 +7431,9 @@ hk_cmd_note_imm_write_query_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cs_note_imm_write_query_range(cs, handle, start_B, size_B);
 }
 
+bool hk_gen1_trace_rays_indirect_setup_info_valid(
+   const struct agx_precompiled_kernel_info *info);
+
 void hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd);
 
 static inline void

@@ -24,6 +24,9 @@
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_gen1_rt_indirect_contract.h"
+#include "aurora/lib/agx_abi.h"
+#include "libagx.h"
+#include "libagx_shaders.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "hk_shader.h"
@@ -329,6 +332,31 @@ test_agx3b_rq_indirect_contract(void)
    assert(candidate.query_base == 0x2f8000);
    assert(candidate.query_stride == 304u * 32u);
    assert(candidate.driver_end == 0x2f8000 + 96u * 304u * 32u);
+
+   /* Every native AGX3B libagx table must satisfy the indirect trace-rays
+    * setup metadata contract (including when rodata folds away and push_count
+    * equals AGX_ABI_AGX3_PRECOMP_ARG_HALFS + sizeof(args) / 2 == 24). */
+   const uint32_t *const *agx3b_tables[] = {
+      libagx_g15g,
+      libagx_g15s,
+      libagx_g16g,
+      libagx_g17p,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b_tables); ++i) {
+      const struct agx_precompiled_kernel_info *setup_info =
+         (const void *)agx3b_tables[i][LIBAGX_TRACE_RAYS_INDIRECT_SETUP];
+      assert(hk_gen1_trace_rays_indirect_setup_info_valid(setup_info));
+   }
+
+   struct agx_precompiled_kernel_info synth =
+      *(const struct agx_precompiled_kernel_info *)
+         libagx_g16g[LIBAGX_TRACE_RAYS_INDIRECT_SETUP];
+   synth.push_count = AGX_ABI_AGX3_PRECOMP_ARG_HALFS +
+                      sizeof(struct libagx_trace_rays_indirect_setup_args) / 2;
+   assert(hk_gen1_trace_rays_indirect_setup_info_valid(&synth));
+   synth.push_count--;
+   assert(!hk_gen1_trace_rays_indirect_setup_info_valid(&synth));
+   assert(!hk_gen1_trace_rays_indirect_setup_info_valid(NULL));
 
    /* Reject unsupported layouts and NULL out pointer. */
    assert(!hk_gen1_rt_indirect_contract_init(0, &compact));
