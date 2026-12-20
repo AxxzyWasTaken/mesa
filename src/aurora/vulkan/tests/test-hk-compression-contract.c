@@ -849,7 +849,7 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
          VkImage image = VK_NULL_HANDLE;
          assert(hk_CreateImage(device, &other, NULL, &image) == VK_SUCCESS);
          const bool expect_g17p_storage_rt =
-            !nocompress && hk_g17p_storage_rt_compress_enabled() &&
+            !nocompress &&
             hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &other);
          assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
                 expect_g17p_storage_rt);
@@ -1030,8 +1030,7 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
       layout = &hk_img->planes[0].layout;
       const bool expect_rgba16f =
          expect_m5 ||
-         (hk_g17p_storage_rt_compress_enabled() &&
-          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube));
+         hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &cube);
       assert(layout->compressed == expect_rgba16f);
       if (expect_m5) {
          assert(layout->page_aligned_layers);
@@ -1099,7 +1098,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    VkImage image = VK_NULL_HANDLE;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    const bool expect_agx3b_storage_rt_r11 =
-      hk_g17p_storage_rt_compress_enabled() &&
       hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
           (expect_native_r11_mips || expect_agx3b_storage_rt_r11));
@@ -1108,7 +1106,6 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    neg.format = VK_FORMAT_R16G16B16A16_SFLOAT;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    const bool expect_g17p_storage_rt =
-      hk_g17p_storage_rt_compress_enabled() &&
       hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
           expect_g17p_storage_rt);
@@ -1120,24 +1117,21 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    neg.arrayLayers = HK_M5_STORE_MAX_SLICES + 1;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (hk_g17p_storage_rt_compress_enabled() &&
-           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg));
    hk_DestroyImage(device, image, NULL);
 
    neg.arrayLayers = 6;
    neg.format = VK_FORMAT_R32G32B32A32_SFLOAT;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (hk_g17p_storage_rt_compress_enabled() &&
-           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg));
    hk_DestroyImage(device, image, NULL);
 
    neg.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    neg.extent = (VkExtent3D){ 32, 32, 1 }; /* 4096 B < 16384 B AIL_PAGESIZE */
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
    assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
-          (hk_g17p_storage_rt_compress_enabled() &&
-           hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg)));
+          hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg));
    hk_DestroyImage(device, image, NULL);
 
    /* M5 R32_SFLOAT storage image compression must turn off whenever any
