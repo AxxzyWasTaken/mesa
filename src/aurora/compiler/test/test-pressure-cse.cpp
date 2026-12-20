@@ -395,6 +395,27 @@ TEST(PressureSchedule, IncrementalDeltaMatchesWithDuplicateModifierSources)
    ralloc_free(mem);
 }
 
+#ifndef NDEBUG
+TEST(PressureSchedule, DoesNotRetainPreviousDags)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   b->shader->key = &key;
+   agx_index x = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   for (unsigned i = 0; i < 128; ++i)
+      x = agx_fadd(b, x, x);
+   agx_unit_test(b, x);
+
+   agx_pressure_schedule(b->shader);
+   const size_t retained = ralloc_total_size(b->shader);
+   agx_pressure_schedule(b->shader);
+   EXPECT_EQ(ralloc_total_size(b->shader), retained);
+   ralloc_free(mem);
+}
+#endif
+
 static void
 check_fixed_suffix_pressure(bool branch)
 {

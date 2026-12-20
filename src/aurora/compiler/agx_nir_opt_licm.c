@@ -2547,7 +2547,12 @@ hoist_pressure_neutral_cf_list(nir_function_impl *impl,
                                                     mem_ctx);
          progress |= hoist_pressure_neutral_cf_list(
             impl, est, &loop->continue_list, mem_ctx);
-         progress |= hoist_pressure_neutral_loop(impl, est, loop, mem_ctx);
+         /* The candidate index spans the entire function's SSA space.
+          * Keep only one loop's tables live at a time.
+          */
+         void *loop_ctx = ralloc_context(mem_ctx);
+         progress |= hoist_pressure_neutral_loop(impl, est, loop, loop_ctx);
+         ralloc_free(loop_ctx);
       }
    }
    return progress;
@@ -4634,9 +4639,14 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
       }
 
       if (high_loop) {
+         /* sinkable, cand_idx and first_reader are per-node scratch indexed
+          * by function-wide SSA numbers. No later node reads them.
+          */
+         void *node_ctx = ralloc_context(mem_ctx);
          progress |= sink_past_single_cf_node(
             shader, impl, node, node_peak, est, side_effect_prefix, aggressive,
-            mem_ctx);
+            node_ctx);
+         ralloc_free(node_ctx);
       }
    }
 

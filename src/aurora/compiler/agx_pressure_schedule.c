@@ -146,8 +146,8 @@ struct sched_dag_state {
    struct sched_node **last_write;
    struct util_dynarray touched_writes;
 
-   /* Allocations of the last ilp_schedule_block() call */
-   void *scratch;
+   /* Parent of all per-attempt storage, including edge arrays. */
+   struct dag *dag;
 };
 
 enum sched_mem_space {
@@ -179,7 +179,15 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
            struct util_dynarray *all_nodes, struct sched_dag_state *state,
            bool reorder_loads, bool reorder_indep_loads)
 {
-   struct dag *dag = dag_create(ctx);
+   /* Only the current block's current scheduling attempt needs its DAG.
+    * last_write and the pressure scheduler's def/use tables clear touched
+    * entries by index before looking up nodes in the next graph.
+    */
+   ralloc_free(state->dag);
+   struct dag *dag = state->dag = dag_create(memctx);
+   memctx = dag;
+   util_dynarray_init(all_nodes, dag);
+
    struct util_dynarray nodes;
    util_dynarray_init(&nodes, memctx);
 
@@ -244,11 +252,8 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
       dag_init_node(dag, &node->dag);
       if (native_uniforms)
          util_dynarray_append(&nodes, node);
-      if (all_nodes) {
-         node->index = util_dynarray_num_elements(all_nodes,
-                                                  struct sched_node *);
-         util_dynarray_append(all_nodes, node);
-      }
+      node->index = util_dynarray_num_elements(all_nodes, struct sched_node *);
+      util_dynarray_append(all_nodes, node);
 
       /* Reads depend on writes, no other hazards in SSA */
       agx_foreach_ssa_src(I, s) {
@@ -988,7 +993,7 @@ agx_pressure_schedule(agx_context *ctx)
    }
    memset(use_head, -1, ctx->alloc * sizeof(*use_head));
    struct util_dynarray use_pool = UTIL_DYNARRAY_INIT;
-   struct util_dynarray all_nodes = UTIL_DYNARRAY_INIT;
+   struct util_dynarray all_nodes;
    struct util_dynarray touched_defs = UTIL_DYNARRAY_INIT;
    struct util_dynarray touched_uses = UTIL_DYNARRAY_INIT;
 
@@ -1043,7 +1048,6 @@ agx_pressure_schedule(agx_context *ctx)
       if (block_has_matmad && block->index < nr_blocks)
          block_has_matmad[block->index] = has_matmad;
 
-      util_dynarray_clear(&all_nodes);
       sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                             &dag_state, false, has_matmad);
       /* Preserve the original order if a complete dependency graph cannot be
@@ -1060,7 +1064,6 @@ agx_pressure_schedule(agx_context *ctx)
        * non-coherent load reordering so pressure scheduling can shrink live
        * load ranges before RA. Non-spilling blocks skip these retries. */
       if (has_spill_budget && block_peak > spill_budget) {
-         util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, has_matmad);
          if (sctx.dag)
@@ -1068,14 +1071,12 @@ agx_pressure_schedule(agx_context *ctx)
                                     spill_budget, true, false, &block_peak);
       }
       if (has_spill_budget && !has_matmad && block_peak > spill_budget) {
-         util_dynarray_clear(&all_nodes);
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
                                     spill_budget, false, false, &block_peak);
          if (block_peak > spill_budget) {
-            util_dynarray_clear(&all_nodes);
             sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                   &dag_state, false, true);
             if (sctx.dag)
@@ -1123,7 +1124,6 @@ agx_pressure_schedule(agx_context *ctx)
             for (unsigned pass = 0; pass < (has_matmad ? 1u : 2u); ++pass) {
                const bool reorder = pass == 1 || has_matmad;
                restore_block_order(block, orig_order, nr_orig);
-               util_dynarray_clear(&all_nodes);
                sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
                                      &all_nodes, &dag_state, false, reorder);
                if (!sctx.dag)
@@ -1331,7 +1331,6 @@ agx_pressure_schedule(agx_context *ctx)
                         if (m >= 2 && has_matmad)
                            break;
                         restore_block_order(block, orig_order, nr_orig);
-                        util_dynarray_clear(&all_nodes);
                         sctx.dag = create_dag(ctx, block, memctx,
                                               native_uniforms, &all_nodes,
                                               &dag_state, false,
@@ -1414,7 +1413,6 @@ agx_pressure_schedule(agx_context *ctx)
    free(sctx.defined_in_dag);
    util_dynarray_fini(&touched_uses);
    util_dynarray_fini(&touched_defs);
-   util_dynarray_fini(&all_nodes);
    util_dynarray_fini(&use_pool);
    if (use_head != stack_use_head)
       free(use_head);
@@ -2859,21 +2857,15 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                               unsigned width_budget_halves,
                               struct sched_dag_state *dag_state)
 {
-   /* Nothing allocated here is used after the next call: keep one call's worth
-    * alive, since several of the arrays below have an entry for every value in
-    * the shader. */
-   ralloc_free(dag_state->scratch);
-   dag_state->scratch = ralloc_context(memctx);
-   memctx = dag_state->scratch;
-
    struct util_dynarray all;
-   util_dynarray_init(&all, memctx);
    struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all,
                                 dag_state, hoist_past_writes,
                                 chained_loads && hoist_loads && loads_in_flight);
    if (!dag)
       return false;
 
+   /* The ILP tables also expire when the next DAG is built. */
+   memctx = dag;
    const unsigned n = util_dynarray_num_elements(&all, struct sched_node *);
    if (n < 3)
       return false;

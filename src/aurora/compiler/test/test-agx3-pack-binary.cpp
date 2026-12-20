@@ -146,6 +146,27 @@ class AGX3PackBinary : public testing::Test {
    }
 };
 
+TEST_F(AGX3PackBinary, RepeatedPackingReleasesInstructionTables)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   for (unsigned i = 0; i < 256; ++i)
+      agx_mov_imm_to(b, agx_register(2, AGX_SIZE_32), i);
+   agx_stop(b);
+
+   const auto first = pack(b);
+   ASSERT_FALSE(first.empty());
+#ifndef NDEBUG
+   const size_t retained = ralloc_total_size(b->shader);
+#endif
+   for (unsigned i = 0; i < 4; ++i) {
+      EXPECT_EQ(pack(b), first);
+#ifndef NDEBUG
+      EXPECT_EQ(ralloc_total_size(b->shader), retained);
+#endif
+   }
+}
+
 /* The packer deposits the f11 destination register-cache hint on every AGX3b
  * integer register add/subtract (253b68945fd, "G17P v56h"); the hint is byte 4
  * bit 0 of these ten-byte forms. Expectations below that predate it are the
