@@ -730,6 +730,24 @@ check_rt_binary_load_and_api_null_guards(void)
    CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
                                          0, NULL, &alloc, NULL) == VK_SUCCESS);
 
+   /* All pipeline work completes on the calling thread. A deferral
+    * request changes the success code only, never a failure. */
+   VkDeferredOperationKHR op;
+   CHECK(vk_common_CreateDeferredOperationKHR(device, &alloc, &op) == VK_SUCCESS);
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &ci,
+                                         &alloc, &pipe) ==
+         VK_OPERATION_NOT_DEFERRED_KHR);
+   CHECK(pipe != VK_NULL_HANDLE);
+   CHECK(vk_common_GetDeferredOperationResultKHR(device, op) == VK_SUCCESS);
+   destroy(pipe);
+   VkRayTracingPipelineCreateInfoKHR broken = ci;
+   broken.pStages = NULL;
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &broken,
+                                         &alloc, &pipe) ==
+         VK_ERROR_INITIALIZATION_FAILED);
+   CHECK(pipe == VK_NULL_HANDLE);
+   vk_common_DestroyDeferredOperationKHR(device, op, &alloc);
+
    /* Capture a valid 1-raygen executable pipeline binary, then tamper with
     * kernel_count = 0 (truncating the serialized kernel) and verify
     * hk_rt_binary_load() rejects an executable whose raygen group has no

@@ -6061,6 +6061,11 @@ hk_CreateRayTracingPipelinesKHR(
    for (; i < createInfoCount; i++)
       pPipelines[i] = VK_NULL_HANDLE;
 
+   /* No work was deferred. Preserve failures and compile-required
+    * results even when the caller supplied a deferred operation. */
+   if (result == VK_SUCCESS && deferredOperation != VK_NULL_HANDLE)
+      return VK_OPERATION_NOT_DEFERRED_KHR;
+
    return result;
 }
 
