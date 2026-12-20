@@ -809,6 +809,11 @@ struct hk_api_shader {
    bool any_variant_writes_external_memory;
    bool any_variant_uses_storage_images;
 
+   /* True when hk_cmd_bind_graphics_shader() has no slow-bind hooks to check
+    * (no folded_passthrough_gs, tier0_origin, tier1_reopt, or lazy-emulation
+    * *_source pointers). Defaults to false on zero-initialized test structs. */
+   bool fast_bind_only;
+
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
    struct hk_fs_sample_source *sample_source;
@@ -979,6 +984,21 @@ struct hk_api_shader {
 
    struct hk_shader variants[];
 };
+
+static inline void
+hk_api_shader_update_fast_bind(struct hk_api_shader *obj)
+{
+   obj->fast_bind_only =
+      !obj->folded_passthrough_gs &&
+      !obj->tier0_origin &&
+      !obj->tier1_reopt &&
+      !obj->sparse_bda_source &&
+      !obj->lod_bias_source &&
+      !obj->long_texel_source &&
+      !obj->min_lod_source &&
+      !obj->minmax_source &&
+      !obj->border_source;
+}
 
 /* Return a heap-owned lazy-twin ref indirection for obj (or its tier0 owner),
  * creating one atomically on demand if obj was not itself a late-descriptor

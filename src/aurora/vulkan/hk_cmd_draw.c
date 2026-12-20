@@ -11240,105 +11240,121 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
 
-   /* Fast path for unbinding an already-unbound non-fragment stage (the 5
-    * inactive stages on every graphics pipeline bind). */
-   if (!shader && stage != MESA_SHADER_FRAGMENT &&
-       cmd->state.gfx.shaders[stage] == NULL &&
-       (stage != MESA_SHADER_GEOMETRY || !cmd->state.gfx.folded_gs))
-      return;
+   /* Fast path for unbinding an already-unbound non-fragment stage, or
+    * binding/rebinding a shader with no lazy-emulation / Tier-1 / folded-GS
+    * slow-path hooks. Checked before touching hk_device_physical(dev). */
+   if (!shader) {
+      if (stage == MESA_SHADER_FRAGMENT) {
+         shader = dev->null_fs;
+      } else if (cmd->state.gfx.shaders[stage] == NULL &&
+                 (stage != MESA_SHADER_GEOMETRY || !cmd->state.gfx.folded_gs)) {
+         return;
+      }
+   }
 
    bool new_folded_gs = cmd->state.gfx.folded_gs;
-   if (stage == MESA_SHADER_GEOMETRY) {
-      if (shader && shader->folded_passthrough_gs) {
-         new_folded_gs = true;
-         shader = NULL;
-      } else {
-         new_folded_gs = false;
-      }
-   }
-
-   /* Null fragment shaders are annoying to handle, because we may still need an
-    * actual fragment shader to attach a prolog to. Rather than adding special
-    * cases, we just bind an empty fragment shader instead of NULL to make
-    * everything work correctly.
-    */
-   if (stage == MESA_SHADER_FRAGMENT && shader == NULL) {
-      shader = dev->null_fs;
-   }
-
-   if (shader && unlikely(shader->tier0_origin))
-      shader = shader->tier0_origin;
    struct hk_api_shader *tier0_orig = shader;
-
-   if (shader) {
-      const struct hk_physical_device *phys = hk_device_physical(dev);
-      if (unlikely(
-             (shader->sparse_bda_source &&
-              p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
-             (shader->lod_bias_source &&
-              p_atomic_read_relaxed(&phys->lod_bias_emulation)) ||
-             (shader->long_texel_source &&
-              p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
-             (shader->min_lod_source &&
-              hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
-             (shader->minmax_source &&
-              p_atomic_read_relaxed(&phys->minmax_emulation)) ||
-             (shader->border_source &&
-              p_atomic_read_relaxed(&phys->border_emulation)))) {
-         shader =
-            hk_bind_graphics_shader_promote_late_emulation_slow(cmd, shader);
-      }
-   }
-
    bool upgraded_tier1 = false;
-   if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt)) {
-      struct hk_api_shader *opt =
-         __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
-      if (opt) {
-         shader = opt;
-         upgraded_tier1 = true;
-      }
-   }
 
-   if (cmd->state.gfx.shaders[stage] == shader &&
-       (stage != MESA_SHADER_GEOMETRY ||
-        cmd->state.gfx.folded_gs == new_folded_gs))
-      return;
+   if (likely(!shader || shader->fast_bind_only)) {
+      if (stage == MESA_SHADER_GEOMETRY)
+         new_folded_gs = false;
+      if (cmd->state.gfx.shaders[stage] == shader &&
+          (stage != MESA_SHADER_GEOMETRY ||
+           cmd->state.gfx.folded_gs == new_folded_gs))
+         return;
+   } else {
+      if (stage == MESA_SHADER_GEOMETRY) {
+         if (shader->folded_passthrough_gs) {
+            new_folded_gs = true;
+            shader = NULL;
+         } else {
+            new_folded_gs = false;
+         }
+      }
+
+      if (shader && unlikely(shader->tier0_origin))
+         shader = shader->tier0_origin;
+      tier0_orig = shader;
+
+      if (shader) {
+         const struct hk_physical_device *phys = hk_device_physical(dev);
+         if (unlikely(
+                (shader->sparse_bda_source &&
+                 p_atomic_read_relaxed(&phys->sparse_bda_residency)) ||
+                (shader->lod_bias_source &&
+                 p_atomic_read_relaxed(&phys->lod_bias_emulation)) ||
+                (shader->long_texel_source &&
+                 p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
+                (shader->min_lod_source &&
+                 hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
+                (shader->minmax_source &&
+                 p_atomic_read_relaxed(&phys->minmax_emulation)) ||
+                (shader->border_source &&
+                 p_atomic_read_relaxed(&phys->border_emulation)))) {
+            shader =
+               hk_bind_graphics_shader_promote_late_emulation_slow(cmd, shader);
+         }
+      }
+
+      if (shader && shader == tier0_orig && unlikely(shader->tier1_reopt)) {
+         struct hk_api_shader *opt =
+            __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
+         if (opt) {
+            shader = opt;
+            upgraded_tier1 = true;
+         }
+      }
+
+      if (cmd->state.gfx.shaders[stage] == shader &&
+          (stage != MESA_SHADER_GEOMETRY ||
+           cmd->state.gfx.folded_gs == new_folded_gs))
+         return;
+   }
 
    hk_fs2cs_flush_pending(cmd);
 
    const uint32_t stage_bit = BITFIELD_BIT(stage);
    const struct hk_api_shader *src_shader = upgraded_tier1 ? tier0_orig : shader;
 
-   if (src_shader && src_shader->border_source)
-      cmd->state.gfx.border_free_stages |= stage_bit;
-   else
+   if (likely(!src_shader || src_shader->fast_bind_only)) {
       cmd->state.gfx.border_free_stages &= ~stage_bit;
-
-   if (src_shader && src_shader->minmax_source)
-      cmd->state.gfx.minmax_free_stages |= stage_bit;
-   else
       cmd->state.gfx.minmax_free_stages &= ~stage_bit;
-
-   if (src_shader && src_shader->min_lod_source)
-      cmd->state.gfx.min_lod_free_stages |= stage_bit;
-   else
       cmd->state.gfx.min_lod_free_stages &= ~stage_bit;
-
-   if (src_shader && src_shader->sparse_bda_source)
-      cmd->state.gfx.sparse_bda_free_stages |= stage_bit;
-   else
       cmd->state.gfx.sparse_bda_free_stages &= ~stage_bit;
-
-   if (src_shader && src_shader->lod_bias_source)
-      cmd->state.gfx.lod_bias_free_stages |= stage_bit;
-   else
       cmd->state.gfx.lod_bias_free_stages &= ~stage_bit;
-
-   if (src_shader && src_shader->long_texel_source)
-      cmd->state.gfx.long_texel_free_stages |= stage_bit;
-   else
       cmd->state.gfx.long_texel_free_stages &= ~stage_bit;
+   } else {
+      if (src_shader->border_source)
+         cmd->state.gfx.border_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.border_free_stages &= ~stage_bit;
+
+      if (src_shader->minmax_source)
+         cmd->state.gfx.minmax_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.minmax_free_stages &= ~stage_bit;
+
+      if (src_shader->min_lod_source)
+         cmd->state.gfx.min_lod_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.min_lod_free_stages &= ~stage_bit;
+
+      if (src_shader->sparse_bda_source)
+         cmd->state.gfx.sparse_bda_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.sparse_bda_free_stages &= ~stage_bit;
+
+      if (src_shader->lod_bias_source)
+         cmd->state.gfx.lod_bias_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.lod_bias_free_stages &= ~stage_bit;
+
+      if (src_shader->long_texel_source)
+         cmd->state.gfx.long_texel_free_stages |= stage_bit;
+      else
+         cmd->state.gfx.long_texel_free_stages &= ~stage_bit;
+   }
 
    /* Any direct stage replacement (shader objects, meta restore, or an
     * internal passthrough GS) invalidates the common runtime's redundant
@@ -11346,7 +11362,14 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
     * after every stage and static dynamic state have been restored. */
    cmd->vk.last_graphics_pipeline = NULL;
 
+   static_assert(MESA_SHADER_MESH < 8, "stage bitmask fits in uint8_t");
    cmd->state.gfx.shaders[stage] = shader;
+   if (stage_bit & HK_NON_VS_FS_GFX_STAGE_MASK) {
+      if (shader)
+         cmd->state.gfx.non_vs_fs_stage_mask |= (uint8_t)stage_bit;
+      else
+         cmd->state.gfx.non_vs_fs_stage_mask &= (uint8_t)~stage_bit;
+   }
    if (stage == MESA_SHADER_GEOMETRY) {
       cmd->state.gfx.folded_gs = new_folded_gs;
       cmd->state.gfx.conservative_gs = NULL;
@@ -23561,12 +23584,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* Submit-time render packing continues across an ordered dependency only
     * into and out of streams whose draws hk_m5_ordered_draw_hazard() would
     * pass; shader memory writes and transform feedback are tracked above. */
+   assert((((gfx->shaders[MESA_SHADER_TESS_CTRL] != NULL) << MESA_SHADER_TESS_CTRL) |
+           ((gfx->shaders[MESA_SHADER_TESS_EVAL] != NULL) << MESA_SHADER_TESS_EVAL) |
+           ((gfx->shaders[MESA_SHADER_GEOMETRY] != NULL) << MESA_SHADER_GEOMETRY) |
+           ((gfx->shaders[MESA_SHADER_TASK] != NULL) << MESA_SHADER_TASK) |
+           ((gfx->shaders[MESA_SHADER_MESH] != NULL) << MESA_SHADER_MESH)) ==
+          gfx->non_vs_fs_stage_mask);
    if (cs && !cmd->in_meta &&
        (cmd->state.conditional.active ||
-        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-        gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-        gfx->shaders[MESA_SHADER_MESH] ||
+        gfx->non_vs_fs_stage_mask != 0 ||
         mesa_prim_has_adjacency(vk_topology_to_mesa(
            cmd->vk.dynamic_graphics_state.ia.primitive_topology))))
       cs->render_pack_unsafe = true;
@@ -23643,8 +23669,9 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* Merge tess info before GS construction since that depends on
     * gfx->tess.prim
     */
-   if ((IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL)) &&
-       gfx->shaders[MESA_SHADER_TESS_CTRL]) {
+   if (unlikely(gfx->non_vs_fs_stage_mask &
+                BITFIELD_BIT(MESA_SHADER_TESS_CTRL)) &&
+       (IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL))) {
       struct hk_api_shader *tcs = gfx->shaders[MESA_SHADER_TESS_CTRL];
       struct hk_api_shader *tes = gfx->shaders[MESA_SHADER_TESS_EVAL];
       struct hk_shader *tese = hk_any_variant(tes);
@@ -23667,7 +23694,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
                 IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE) ||
                 IS_DIRTY(RS_CONSERVATIVE_MODE) || IS_DIRTY(RS_POLYGON_MODE))) {
-      if (gfx->shaders[MESA_SHADER_MESH]) {
+      if (unlikely(gfx->non_vs_fs_stage_mask & BITFIELD_BIT(MESA_SHADER_MESH))) {
          hk_handle_conservative_mesh_gs(cmd);
       } else {
          if (IS_SHADER_DIRTY(FRAGMENT) || IS_SHADER_DIRTY(GEOMETRY))
@@ -23700,8 +23727,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
 
    const bool geom =
-      gfx->shaders[MESA_SHADER_GEOMETRY] != NULL || gfx->conservative_gs != NULL;
-   const bool tess = gfx->shaders[MESA_SHADER_TESS_EVAL];
+      (gfx->non_vs_fs_stage_mask & BITFIELD_BIT(MESA_SHADER_GEOMETRY)) != 0 ||
+      gfx->conservative_gs != NULL;
+   const bool tess =
+      (gfx->non_vs_fs_stage_mask & BITFIELD_BIT(MESA_SHADER_TESS_EVAL)) != 0;
    bool adj =
       dyn->ia.primitive_topology >= VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY &&
       dyn->ia.primitive_topology <=
