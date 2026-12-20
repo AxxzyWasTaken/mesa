@@ -3821,6 +3821,22 @@ TEST(SharedByteOffsets, BitfieldSlicesPreservesSharedByteToFloat)
       EXPECT_EQ(ubfx, 1u);
       ralloc_free(b.shader);
    }
+
+   /* 4. No-op shader with no matching bitfield slices or disjoint ior leaves
+    *    metadata untouched and succeeds without allocating a range table. */
+   {
+      nir_builder b = workgroup_shader("bitfield-slices-noop");
+      nir_def *x =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *y = nir_iadd_imm(&b, x, 7);
+      nir_store_global(&b, y, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_bitfield_slices(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "bitfield-slices-noop");
+      ralloc_free(b.shader);
+   }
 }
 
 /* End-to-end AGX3C compile: unpacking all four masked bytes of a 32-bit word

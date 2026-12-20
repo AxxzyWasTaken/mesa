@@ -650,3 +650,23 @@ TEST(IvDivMod, TopTestedUnsignedHeaderSignedDivWithUnboundedInitSkipped)
    EXPECT_EQ(count_loop_alu_op(loop, nir_op_irem), 1u);
    ralloc_free(b.shader);
 }
+
+TEST(IvDivmod, NoLoopSkipsDominanceMetadata)
+{
+   nir_builder b = make_compute_shader("iv-divmod-no-loop");
+   nir_def *out = make_desc_base(&b, 8);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 8);
+   nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 8);
+   nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, d, 0));
+   nir_def *q = nir_idiv(&b, a, d);
+   nir_pop_if(&b, nif);
+   nir_def *res = nir_if_phi(&b, q, zero);
+   nir_store_global(&b, res, out, .align_mul = 4);
+
+   nir_metadata_invalidate(b.shader);
+   EXPECT_FALSE(agx_nir_opt_iv_divmod(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+   nir_validate_shader(b.shader, "no loop skips dominance");
+   ralloc_free(b.shader);
+}

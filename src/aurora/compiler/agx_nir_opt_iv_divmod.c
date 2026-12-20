@@ -283,8 +283,16 @@ scalar_equal_pair(nir_scalar a, nir_scalar b)
    return a.def == b.def && a.comp == b.comp;
 }
 
+static struct hash_table *
+get_range_ht(struct hash_table **range_ht)
+{
+   if (!*range_ht)
+      *range_ht = _mesa_pointer_hash_table_create(NULL);
+   return *range_ht;
+}
+
 static bool
-cond_implies_nonneg(nir_shader *shader, struct hash_table *range_ht,
+cond_implies_nonneg(nir_shader *shader, struct hash_table **range_ht,
                     nir_scalar cond, nir_scalar target, bool truth,
                     unsigned depth)
 {
@@ -322,11 +330,13 @@ cond_implies_nonneg(nir_shader *shader, struct hash_table *range_ht,
       /* truth: s0 >= s1; !truth: s0 < s1 (s1 > s0) */
       if (truth && scalar_equal_pair(s0, target) &&
           ((nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 0) ||
-           nir_unsigned_upper_bound(shader, range_ht, s1) <= INT32_MAX))
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
          return true;
       if (!truth && scalar_equal_pair(s1, target) &&
           ((nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= -1) ||
-           nir_unsigned_upper_bound(shader, range_ht, s0) <= INT32_MAX))
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s0) <=
+              INT32_MAX))
          return true;
       return false;
 
@@ -334,25 +344,29 @@ cond_implies_nonneg(nir_shader *shader, struct hash_table *range_ht,
       /* truth: s0 < s1 (s1 > s0); !truth: s0 >= s1 */
       if (truth && scalar_equal_pair(s1, target) &&
           ((nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= -1) ||
-           nir_unsigned_upper_bound(shader, range_ht, s0) <= INT32_MAX))
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s0) <=
+              INT32_MAX))
          return true;
       if (!truth && scalar_equal_pair(s0, target) &&
           ((nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 0) ||
-           nir_unsigned_upper_bound(shader, range_ht, s1) <= INT32_MAX))
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
          return true;
       return false;
 
    case nir_op_ult:
       if (truth && scalar_equal_pair(s0, target) &&
           ((nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0x80000000u) ||
-           nir_unsigned_upper_bound(shader, range_ht, s1) <= INT32_MAX))
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
          return true;
       return false;
 
    case nir_op_uge:
       if (!truth && scalar_equal_pair(s0, target) &&
           ((nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0x80000000u) ||
-           nir_unsigned_upper_bound(shader, range_ht, s1) <= INT32_MAX))
+           nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+              INT32_MAX))
          return true;
       return false;
 
@@ -362,9 +376,11 @@ cond_implies_nonneg(nir_shader *shader, struct hash_table *range_ht,
       if (!is_eq)
          return false;
       return (scalar_equal_pair(s0, target) &&
-              nir_unsigned_upper_bound(shader, range_ht, s1) <= INT32_MAX) ||
+              nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s1) <=
+                 INT32_MAX) ||
              (scalar_equal_pair(s1, target) &&
-              nir_unsigned_upper_bound(shader, range_ht, s0) <= INT32_MAX);
+              nir_unsigned_upper_bound(shader, get_range_ht(range_ht), s0) <=
+                 INT32_MAX);
    }
 
    default:
@@ -375,13 +391,14 @@ cond_implies_nonneg(nir_shader *shader, struct hash_table *range_ht,
 /* True when a dominating `if` guard or range analysis proves 32-bit `target`
  * is nonnegative (0 <= target <= INT32_MAX) at `block`. */
 static bool
-divisor_is_known_nonneg(nir_shader *shader, struct hash_table *range_ht,
+divisor_is_known_nonneg(nir_shader *shader, struct hash_table **range_ht,
                         nir_scalar target, nir_block *block)
 {
    target = nir_scalar_chase_movs(target);
    if (target.def->bit_size != 32)
       return false;
-   if (nir_unsigned_upper_bound(shader, range_ht, target) <= INT32_MAX)
+   if (nir_unsigned_upper_bound(shader, get_range_ht(range_ht), target) <=
+       INT32_MAX)
       return true;
 
    for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
@@ -488,7 +505,7 @@ struct unit_iv_loop {
  * 32-bit header phi `iv` initialized to a non-wrapping start value (0 or a
  * preheader-dominating value) and incremented by +1 on the back edge. */
 static bool
-match_unit_loop(nir_shader *shader, struct hash_table *range_ht,
+match_unit_loop(nir_shader *shader, struct hash_table **range_ht,
                 nir_loop *loop, struct unit_iv_loop *out)
 {
    if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
@@ -597,11 +614,12 @@ match_unit_loop(nir_shader *shader, struct hash_table *range_ht,
             if (!divisor_is_known_nonneg(shader, range_ht, init_s, preheader))
                continue;
             if (bottom &&
-                nir_unsigned_upper_bound(shader, range_ht, init_s) >= INT32_MAX)
+                nir_unsigned_upper_bound(shader, get_range_ht(range_ht),
+                                         init_s) >= INT32_MAX)
                continue;
          } else if (bottom &&
-                    nir_unsigned_upper_bound(shader, range_ht, init_s) >=
-                       UINT32_MAX) {
+                    nir_unsigned_upper_bound(shader, get_range_ht(range_ht),
+                                             init_s) >= UINT32_MAX) {
             continue;
          }
       }
@@ -660,18 +678,27 @@ bool
 agx_nir_opt_iv_divmod(nir_shader *shader)
 {
    bool any = false;
-   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *range_ht = NULL;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_dominance);
-      bool progress = false;
       struct util_dynarray loops;
       util_dynarray_init(&loops, NULL);
       collect_loops_rec(&impl->body, &loops);
 
+      if (util_dynarray_num_elements(&loops, nir_loop *) == 0) {
+         util_dynarray_fini(&loops);
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_dominance);
+      if (range_ht)
+         _mesa_hash_table_clear(range_ht, NULL);
+      bool progress = false;
+
       util_dynarray_foreach(&loops, nir_loop *, lp) {
          struct unit_iv_loop ul;
-         if (!match_unit_loop(shader, range_ht, *lp, &ul))
+         if (!match_unit_loop(shader, &range_ht, *lp, &ul))
             continue;
 
          /* For signed idiv/imod/irem, we need 0 <= iv <= INT32_MAX at every
@@ -681,10 +708,11 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
           * exit) and bottom-tested loops also require init <= INT32_MAX. */
          const bool init_nonneg_signed =
             ul.init_is_zero ||
-            divisor_is_known_nonneg(shader, range_ht, ul.init, ul.preheader);
+            divisor_is_known_nonneg(shader, &range_ht, ul.init, ul.preheader);
          const bool iv_nonneg_signed =
             !ul.is_unsigned_cmp ||
-            (nir_unsigned_upper_bound(shader, range_ht, ul.bound) <= INT32_MAX &&
+            (nir_unsigned_upper_bound(shader, get_range_ht(&range_ht),
+                                      ul.bound) <= INT32_MAX &&
              (!ul.bottom_tested || init_nonneg_signed));
 
          /* Collect matching div/mod instructions inside `ul.loop`. */
@@ -745,7 +773,7 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
             nir_scalar div = nir_scalar_resolved(alu->src[1].src.ssa,
                                                  alu->src[1].swizzle[0]);
             const bool eff_u =
-               is_u || divisor_is_known_nonneg(shader, range_ht, div, ul.header);
+               is_u || divisor_is_known_nonneg(shader, &range_ht, div, ul.header);
 
             struct divmod_group *grp = NULL;
             for (unsigned g = 0; g < ngroups; ++g) {
@@ -853,7 +881,7 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
             nir_scalar div = nir_scalar_resolved(alu->src[1].src.ssa,
                                                  alu->src[1].swizzle[0]);
             const bool eff_u =
-               is_u || divisor_is_known_nonneg(shader, range_ht, div, ul.header);
+               is_u || divisor_is_known_nonneg(shader, &range_ht, div, ul.header);
 
             struct divmod_group *grp = NULL;
             for (unsigned g = 0; g < ngroups; ++g) {
@@ -909,7 +937,8 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
       }
    }
 
-   _mesa_hash_table_destroy(range_ht, NULL);
+   if (range_ht)
+      _mesa_hash_table_destroy(range_ht, NULL);
 
    if (any) {
       NIR_PASS(_, shader, nir_opt_copy_prop);

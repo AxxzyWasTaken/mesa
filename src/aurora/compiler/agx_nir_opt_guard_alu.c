@@ -491,17 +491,22 @@ dedup_sqrt_rsq_impl(nir_function_impl *impl)
    if (impl->function->is_preamble)
       return false;
 
-   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
-
    struct util_dynarray rsqs = UTIL_DYNARRAY_INIT;
+   bool has_fsqrt = false;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->op != nir_op_frsq || alu->def.num_components != 1 ||
+         if (alu->def.num_components != 1 ||
              (alu->def.bit_size != 16 && alu->def.bit_size != 32) ||
              alu->fp_math_ctrl != nir_fp_fast_math)
+            continue;
+         if (alu->op == nir_op_fsqrt) {
+            has_fsqrt = true;
+            continue;
+         }
+         if (alu->op != nir_op_frsq)
             continue;
          struct rsq_entry e = {
             .alu = alu,
@@ -513,10 +518,12 @@ dedup_sqrt_rsq_impl(nir_function_impl *impl)
       }
    }
 
-   if (util_dynarray_num_elements(&rsqs, struct rsq_entry) == 0) {
+   if (!has_fsqrt || util_dynarray_num_elements(&rsqs, struct rsq_entry) == 0) {
       util_dynarray_fini(&rsqs);
       return false;
    }
+
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
 
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
@@ -635,6 +642,40 @@ agx_nir_opt_dedup_sqrt_rsq(nir_shader *shader)
    return progress;
 }
 
+static bool
+arm_root_syntactic_cand(const nir_alu_instr *sel, unsigned side)
+{
+   nir_def *value = sel->src[side].src.ssa;
+   nir_instr *root = nir_def_instr(value);
+   return value->num_components == 1 && value->bit_size == 32 &&
+          root->block == sel->instr.block &&
+          root->type == nir_instr_type_alu && list_is_singular(&value->uses);
+}
+
+static bool
+bcsel_is_guard_cand(const nir_alu_instr *sel)
+{
+   return sel->op == nir_op_bcsel && sel->def.num_components == 1 &&
+          sel->def.bit_size == 32 &&
+          sel->src[0].src.ssa->num_components == 1 &&
+          sel->src[1].src.ssa->num_components == 1 &&
+          sel->src[2].src.ssa->num_components == 1 &&
+          (arm_root_syntactic_cand(sel, 1) || arm_root_syntactic_cand(sel, 2));
+}
+
+static bool
+impl_has_guard_bcsel_cand(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             bcsel_is_guard_cand(nir_instr_as_alu(instr)))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_guard_alu(nir_shader *shader)
 {
@@ -649,6 +690,9 @@ agx_nir_opt_guard_alu(nir_shader *shader)
     * bcsels in the same original block (e.g. VolFogMain/TileLight light
     * falloff right after the tube-light distance bcsel) are also visited. */
    for (unsigned iter = 0; iter < 64; ++iter) {
+      if (!impl_has_guard_bcsel_cand(impl))
+         break;
+
       nir_divergence_analysis(shader);
       bool iter_guarded = false;
 
@@ -658,11 +702,7 @@ agx_nir_opt_guard_alu(nir_shader *shader)
                continue;
 
             nir_alu_instr *sel = nir_instr_as_alu(instr);
-            if (sel->op != nir_op_bcsel || sel->def.num_components != 1 ||
-                sel->def.bit_size != 32 ||
-                sel->src[0].src.ssa->num_components != 1 ||
-                sel->src[1].src.ssa->num_components != 1 ||
-                sel->src[2].src.ssa->num_components != 1 ||
+            if (!bcsel_is_guard_cand(sel) ||
                 nir_src_is_divergent(&sel->src[0].src))
                continue;
 

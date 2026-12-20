@@ -497,3 +497,23 @@ TEST(BitfieldU2F, BoundedUnsignedLayer)
       }
    }
 }
+
+TEST(BitfieldU2F, NoOpAndHighShiftLazyRangeTable)
+{
+   /* Shaders without u2f32 or with shift >= 23 must cleanly no-op without
+    * needing range-table allocation. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "bitfield_u2f_noop");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *res = mode == 0 ? nir_iadd_imm(&b, x, 1)
+                               : nir_u2f32(&b, nir_ushr_imm(&b, x, 24));
+      nir_mov(&b, res);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_lower_bitfield_u2f(b.shader, false));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "bitfield_u2f noop");
+      ralloc_free(b.shader);
+   }
+}

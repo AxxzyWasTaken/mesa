@@ -1214,20 +1214,27 @@ pair_cf_list(nir_builder *b, struct exec_list *list, unsigned *rewrites)
 }
 
 static bool
-cf_list_has_nested_if(const struct exec_list *list, bool inside_if)
+cf_list_has_nested_if_tex(struct exec_list *list, unsigned if_depth)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_if) {
-         if (inside_if)
-            return true;
-         const nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_has_nested_if(&nif->then_list, true) ||
-             cf_list_has_nested_if(&nif->else_list, true))
+      if (node->type == nir_cf_node_block) {
+         if (if_depth >= 2) {
+            nir_block *block = nir_cf_node_as_block(node);
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex)
+                  return true;
+            }
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const unsigned next_depth = if_depth < 2 ? if_depth + 1 : 2;
+         if (cf_list_has_nested_if_tex(&nif->then_list, next_depth) ||
+             cf_list_has_nested_if_tex(&nif->else_list, next_depth))
             return true;
       } else if (node->type == nir_cf_node_loop) {
-         const nir_loop *loop = nir_cf_node_as_loop(node);
-         if (cf_list_has_nested_if(&loop->body, inside_if) ||
-             cf_list_has_nested_if(&loop->continue_list, inside_if))
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (cf_list_has_nested_if_tex(&loop->body, if_depth) ||
+             cf_list_has_nested_if_tex(&loop->continue_list, if_depth))
             return true;
       }
    }
@@ -1241,7 +1248,7 @@ agx_nir_opt_pair_cond_tex(nir_shader *shader)
 
    nir_foreach_function_impl(impl, shader) {
       if (impl->function->is_preamble ||
-          !cf_list_has_nested_if(&impl->body, false)) {
+          !cf_list_has_nested_if_tex(&impl->body, 0)) {
          nir_no_progress(impl);
          continue;
       }
