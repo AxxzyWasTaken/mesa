@@ -1390,6 +1390,12 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
   if with_shader_cache
+    test('hk_feature_key', executable('hk_feature_key_test',
+      files('tests/test-hk-feature-key.c'),
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [hk_deps], link_with : [libhk],
+      link_args : [ld_args_gc_sections]), suite : ['asahi'])
     fs2cs_disk_cache_test = executable('hk_fs2cs_disk_cache_test',
       files('tests/test-hk-fs2cs-disk-cache.c'),
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

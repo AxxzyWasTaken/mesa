@@ -256,9 +256,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
 
    const nir_shader *builtin_nir = get_builtin_nir(info);
    if (builtin_nir != NULL) {
-      /* Internal NIR module: serialize and hash the NIR shader.
-       * We don't need to hash other info fields since they should match the
-       * NIR data.
+      /* Internal NIR is still subject to effective pipeline robustness
+       * during driver lowering, just like a SPIR-V module.
        */
       struct blob blob;
       struct mesa_blake3 ctx;
@@ -269,6 +268,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
       _mesa_blake3_init(&ctx);
       _mesa_blake3_update(&ctx, blob.data, blob.size);
       _mesa_blake3_update(&ctx, &internal_flags, sizeof(internal_flags));
+      if (rstate)
+         _mesa_blake3_update(&ctx, rstate, sizeof(*rstate));
       _mesa_blake3_final(&ctx, stage_blake3);
       blob_finish(&blob);
       return;
@@ -921,6 +922,9 @@ struct vk_pipeline_stage {
    /* Whether the shader was imported from a library (Gfx pipelines only) */
    bool imported:1;
 
+   /* Retained when a graphics library drops the borrowed create info. */
+   uint32_t type_hints;
+
    /* Hash used to lookup the precomp */
    blake3_hash precomp_key;
 
@@ -934,6 +938,66 @@ struct vk_pipeline_stage {
    /* Borrowed create info during pipeline creation; cleared on clone. */
    const VkPipelineShaderStageCreateInfo *create_info;
 };
+
+/* Types are declared before the first function. Inspect only that prefix,
+ * without translating SPIR-V on a cache hit. Never infer absence from a
+ * missing module, malformed instruction or incomplete declaration section.
+ */
+uint32_t
+vk_spirv_type_hints(const uint32_t *code, size_t size)
+{
+   if (!code || size < 20 || size % 4 || code[0] != SpvMagicNumber)
+      return 0;
+
+   uint32_t hints = VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
+                    VK_SHADER_HASH_STATE_NO_IMAGE_BIT;
+   const size_t words = size / 4;
+   for (size_t i = 5; i < words;) {
+      const uint32_t count = code[i] >> SpvWordCountShift;
+      if (count == 0 || count > words - i)
+         return 0;
+
+      switch (code[i] & SpvOpCodeMask) {
+      case SpvOpTypeRayQueryKHR:
+         if (count != 2)
+            return 0;
+         hints &= ~VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT;
+         break;
+      case SpvOpTypeImage:
+         if (count < 9)
+            return 0;
+         hints &= ~VK_SHADER_HASH_STATE_NO_IMAGE_BIT;
+         break;
+      case SpvOpFunction:
+         return count == 5 ? hints : 0;
+      }
+      i += count;
+   }
+   return 0;
+}
+
+static uint32_t
+vk_pipeline_stage_type_hints(const VkPipelineShaderStageCreateInfo *info)
+{
+   if (get_builtin_nir(info))
+      return 0;
+
+   VK_FROM_HANDLE(vk_shader_module, module, info->module);
+   if (module) {
+      const uint32_t initialized = BITFIELD_BIT(31);
+      uint32_t cached = p_atomic_read_relaxed(&module->spirv_type_hints);
+      if (!cached) {
+         cached = initialized | vk_spirv_type_hints(
+            (const uint32_t *)module->data, module->size);
+         p_atomic_set(&module->spirv_type_hints, cached);
+      }
+      return cached & ~initialized;
+   }
+
+   const VkShaderModuleCreateInfo *minfo =
+      vk_find_struct_const(info->pNext, SHADER_MODULE_CREATE_INFO);
+   return minfo ? vk_spirv_type_hints(minfo->pCode, minfo->codeSize) : 0;
+}
 
 static void
 vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
@@ -950,6 +1014,9 @@ vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
 
    vk_pipeline_hash_shader_stage(pipeline_flags, info,
                                  &rs, stage->precomp_key);
+   if (stage->stage < MESA_SHADER_MESH_STAGES &&
+       device->shader_ops->hash_state_with_hints)
+      stage->type_hints = vk_pipeline_stage_type_hints(info);
 }
 
 static VkResult
@@ -1973,7 +2040,10 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
          _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
       }
 
-      uint32_t hash_hints = 0;
+      uint32_t hash_hints = info->stages[info->partition[p]].type_hints;
+      for (uint32_t i = info->partition[p] + 1; i < info->partition[p + 1]; i++)
+         hash_hints &= info->stages[i].type_hints;
+
       if (ops->hash_state_with_hints != NULL &&
           (info->part_stages[p] & VK_SHADER_STAGE_FRAGMENT_BIT)) {
          const struct vk_pipeline_stage *fs_stage =
@@ -2308,6 +2378,7 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
                vk_pipeline_stage_precomp_internal_flags(stage, stage->create_info) |
                internal_flags,
             .next_stage_mask = next_stage,
+            .hash_hints = stage->type_hints,
             .nir = nir,
             .robustness = &stage_rs[i],
             .set_layout_count = compile_info->set_layout_count,
@@ -2925,9 +2996,15 @@ vk_get_compute_pipeline_compile_info(struct vk_pipeline_stage *stage,
       _mesa_blake3_update(&blake3_ctx, &internal_flags, sizeof(internal_flags));
 
       blake3_hash features_blake3;
-      ops->hash_state(device->physical, NULL /* state */,
-                      &device->enabled_features, VK_SHADER_STAGE_COMPUTE_BIT,
-                      features_blake3);
+      if (ops->hash_state_with_hints) {
+         ops->hash_state_with_hints(device->physical, NULL,
+                                    &device->enabled_features,
+                                    VK_SHADER_STAGE_COMPUTE_BIT,
+                                    stage->type_hints, features_blake3);
+      } else {
+         ops->hash_state(device->physical, NULL, &device->enabled_features,
+                         VK_SHADER_STAGE_COMPUTE_BIT, features_blake3);
+      }
       _mesa_blake3_update(&blake3_ctx, features_blake3, sizeof(features_blake3));
 
       if (pipeline_layout != NULL) {
@@ -3005,6 +3082,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
          vk_pipeline_stage_precomp_internal_flags(stage, stage_info) |
          internal_flags,
       .next_stage_mask = 0,
+      .hash_hints = stage->type_hints,
       .nir = nir,
       .robustness = &rs,
       .set_layout_count = pipeline_layout ? pipeline_layout->set_count : 0,

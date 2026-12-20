@@ -342,6 +342,19 @@ main(int argc, char **argv)
    CHECK(pdev->vk.disk_cache);
    const bool cold = !strcmp(argv[1], "cold");
    const bool disabled = !strcmp(argv[1], "disabled");
+   /* Populate from replay, then require a cross-process cache hit on the
+    * minimal device. Neither the outer key nor tier-1 may leak these bits.
+    */
+   if (cold) {
+      dev->vk.enabled_features.customBorderColors = true;
+      dev->vk.enabled_features.depthClipControl = true;
+      dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = true;
+      dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind = true;
+      dev->vk.enabled_features.rayQuery = true;
+      dev->vk.enabled_features.nullDescriptor = true;
+      dev->vk.enabled_features.robustBufferAccess2 = true;
+      dev->m5_rt.enabled = true;
+   }
    struct hk_shader *a = build(dev, test_key(cold ? 1 : 10), 3,
                                TEST_FS_UINT_SOLID,
                                disabled ? DISABLED : cold ? MISS : HIT);

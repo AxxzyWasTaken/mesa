@@ -924,9 +924,8 @@ struct hk_api_shader {
     * sparse_bda twin applies long-texel lowering too. */
    bool sparse_bda_deferred_long_texel;
 
-   /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
-    * sets it when its device enabled depthClipControl (serialized: a binary
-    * without it is refused by a device that enabled the feature). */
+   /* Serialized compatibility with depthClipControl for position exporters.
+    * True for a remapped shader or a pipeline fixed to zero-to-one. */
    bool clip_m1_1;
 
    /* G17P: non-NULL for a fragment shader compiled without its mesh shader

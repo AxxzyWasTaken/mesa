@@ -96,6 +96,8 @@ struct vk_shader_compile_info {
    VkPipelineCreateFlags2KHR rt_flags;
    VkShaderCreateFlagsMESA internal_flags;
    VkShaderStageFlags next_stage_mask;
+   /* Per-stage subset of vk_shader_hash_state_flag_bits, or zero if unknown. */
+   uint32_t hash_hints;
    struct nir_shader *nir;
 
    const struct vk_pipeline_robustness_state *robustness;
@@ -232,6 +234,10 @@ enum vk_shader_hash_state_flag_bits {
     * SampleMask (proven from SPIR-V or precompiled NIR).
     */
    VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT = BITFIELD_BIT(0),
+
+   /** No module in this partition declares the corresponding SPIR-V type. */
+   VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT = BITFIELD_BIT(1),
+   VK_SHADER_HASH_STATE_NO_IMAGE_BIT = BITFIELD_BIT(2),
 };
 
 struct vk_device_shader_ops {

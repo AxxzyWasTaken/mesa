@@ -1095,11 +1095,10 @@ enum hk_feature_key {
     * updated after bind. */
    HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND = BITFIELD_BIT(1),
 
-   /* Select the vertex fetch robustness level of a monolithic vertex shader.
+   /* Bits 2..4 used to duplicate device robustness. The stage hash includes
+    * the effective robustness, as do saved sources and tier-1 variants.
+    * Static VS fetch uses info->robustness, including pipeline overrides.
     */
-   HK_FEAT_ROBUST_BUFFER_ACCESS = BITFIELD_BIT(2),
-   HK_FEAT_ROBUST_BUFFER_ACCESS_2 = BITFIELD_BIT(3),
-   HK_FEAT_PIPELINE_ROBUSTNESS = BITFIELD_BIT(4),
 
    /* G17P compiles against its native ray-query state only on a device that
     * enables a ray-tracing feature (hk_rt_features_enabled()). Ray-query
@@ -1128,6 +1127,9 @@ enum hk_feature_key {
    /* Cooperative matrix SSBO loads and stores only pay per-element scalar
     * bounds checks and 64-bit offset saturation when this feature is enabled. */
    HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS = BITFIELD_BIT(11),
+
+   /* Keep this proof for twins, which recompile without pipeline state. */
+   HK_FEAT_STATIC_ZERO_TO_ONE = BITFIELD_BIT(12),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1288,30 +1290,69 @@ hk_serialize_nested_nir(const nir_shader *nir, void **out_data,
    return true;
 }
 
+static const VkShaderStageFlags hk_clip_stages =
+   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+   VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
+
 static enum hk_feature_key
-hk_make_feature_key(const struct vk_features *feats)
+hk_image_uab_key(enum agx_chip chip, const struct vk_features *feats,
+                 VkShaderStageFlags stages, uint32_t hints)
 {
-   /* Shader objects and internal shaders have no features to go by. A shader
-    * object binary must not depend on the features its device enabled, so
-    * assume every state they can draw with. */
+   if (hints & VK_SHADER_HASH_STATE_NO_IMAGE_BIT)
+      return 0;
+
+   /* hk_compile_nir_impl selects the table path by NIR stage. Software
+    * mesh and GS raster variants can already be compute at that point.
+    * VS/TES convert later and the software task kernel uses indexed heaps.
+    */
+   const bool compute = stages & (VK_SHADER_STAGE_COMPUTE_BIT |
+                                  VK_SHADER_STAGE_GEOMETRY_BIT |
+                                  VK_SHADER_STAGE_MESH_BIT_EXT);
+   const bool tables = compute && agx_chip_is_agx3d(chip);
+   const bool sampled = tables || (compute && agx_chip_native_agx3(chip)) ||
+      ((stages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+       agx_chip_uses_indexed_sampler_path(chip));
+
+   return (sampled && feats->descriptorBindingSampledImageUpdateAfterBind
+              ? HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND : 0) |
+          (tables && feats->descriptorBindingStorageImageUpdateAfterBind
+              ? HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND : 0);
+}
+
+static enum hk_feature_key
+hk_make_feature_key(enum agx_chip chip, const struct vk_features *feats,
+                    const struct vk_graphics_pipeline_state *state,
+                    VkShaderStageFlags stages, uint32_t hints)
+{
+   /* Shader objects and internal shaders have no feature list. Keep their
+    * conservative defaults and never infer static viewport state for them.
+    */
+   const bool images = !(hints & VK_SHADER_HASH_STATE_NO_IMAGE_BIT);
+   const bool border = images && !agx_chip_native_agx3(chip) &&
+                       (!feats || feats->customBorderColors);
+   enum hk_feature_key key = border ? HK_FEAT_CUSTOM_BORDER : 0;
+   if (stages & hk_clip_stages) {
+      if (feats && state && state->vp &&
+          !BITSET_TEST(state->dynamic,
+                       MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) &&
+          !state->vp->depth_clip_negative_one_to_one)
+         key |= HK_FEAT_STATIC_ZERO_TO_ONE;
+      else if (!feats || feats->depthClipControl)
+         key |= HK_FEAT_DEPTH_CLIP_CONTROL;
+   }
+
    if (!feats)
-      return HK_FEAT_CUSTOM_BORDER | HK_FEAT_DEPTH_CLIP_CONTROL |
-             HK_FEAT_IMAGE_VIEW_MIN_LOD |
+      return key | HK_FEAT_IMAGE_VIEW_MIN_LOD |
              HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS;
 
-   return (feats->customBorderColors ? HK_FEAT_CUSTOM_BORDER : 0) |
-          (feats->descriptorBindingSampledImageUpdateAfterBind
-              ? HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND
-              : 0) |
-          (feats->descriptorBindingStorageImageUpdateAfterBind
-              ? HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND
-              : 0) |
-          (feats->robustBufferAccess ? HK_FEAT_ROBUST_BUFFER_ACCESS : 0) |
-          (feats->robustBufferAccess2 ? HK_FEAT_ROBUST_BUFFER_ACCESS_2 : 0) |
-          (feats->pipelineRobustness ? HK_FEAT_PIPELINE_ROBUSTNESS : 0) |
-          (hk_rt_features_enabled(feats) ? HK_FEAT_RAY_TRACING : 0) |
+   /* Poly's GS/TES profile can run extra passes even without a query. */
+   const bool rt = !(hints & VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT) ||
+      (stages & (VK_SHADER_STAGE_GEOMETRY_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT));
+
+   return key | hk_image_uab_key(chip, feats, stages, hints) |
+          (rt && hk_rt_features_enabled(feats) ? HK_FEAT_RAY_TRACING : 0) |
           (feats->nullDescriptor ? HK_FEAT_NULL_DESCRIPTOR : 0) |
-          (feats->depthClipControl ? HK_FEAT_DEPTH_CLIP_CONTROL : 0) |
           (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0) |
           (feats->cooperativeMatrixRobustBufferAccess
               ? HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS
@@ -1362,16 +1403,26 @@ hk_fs_per_vertex_inputs(const struct hk_device *dev, nir_shader *nir)
              ? agx_nir_per_vertex_inputs(nir) : 0;
 }
 
-/* Whether the last pre-rasterization stage applies agx_nir_lower_clip_m1_1.
- * Every shader of a device that enabled depthClipControl needs it, internal
- * ones included. A shader object applies it wherever the feature exists, so
- * its binary is the same whether or not its device enabled the feature; the
- * coefficient is 0 unless negativeOneToOne is set. */
+/* A shader object applies the remap wherever it is supported. A pipeline
+ * with a static zero-to-one viewport never needs it, including in twins.
+ */
 static bool
 hk_clip_m1_1(const struct hk_device *dev, enum hk_feature_key features)
 {
-   return dev->vk.enabled_features.depthClipControl ||
-          ((features & HK_FEAT_DEPTH_CLIP_CONTROL) &&
+   return (features & HK_FEAT_DEPTH_CLIP_CONTROL) &&
+          (dev->vk.enabled_features.depthClipControl ||
+           dev->vk.physical->supported_features.depthClipControl);
+}
+
+/* The serialized bit means the binary is usable with depthClipControl
+ * enabled. Static zero-to-one pipelines qualify without emitting a remap.
+ * Their key is distinct from pipelines with an unknown viewport.
+ */
+static bool
+hk_clip_compatible(const struct hk_device *dev, enum hk_feature_key features)
+{
+   return hk_clip_m1_1(dev, features) ||
+          ((features & HK_FEAT_STATIC_ZERO_TO_ONE) &&
            dev->vk.physical->supported_features.depthClipControl);
 }
 
@@ -1444,18 +1495,6 @@ hk_line_stipple_mode(bool enabled,
        state->rs->line.stipple.enable)
       return 2;
    return 1;
-}
-
-/* Whether a mesh shader can draw with negativeOneToOne. Shader objects and
- * dynamic state cannot rule it out. */
-static bool
-hk_mesh_clip_m1_1(bool enabled, const struct vk_graphics_pipeline_state *state)
-{
-   return enabled &&
-          (!state || !state->vp ||
-           BITSET_TEST(state->dynamic,
-                       MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
-           state->vp->depth_clip_negative_one_to_one);
 }
 
 static inline bool
@@ -1573,14 +1612,10 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &pipeline_mesh, sizeof(pipeline_mesh));
    }
 
-   enum hk_feature_key feature_key = hk_make_feature_key(features);
+   const enum hk_feature_key feature_key = hk_make_feature_key(
+      container_of(device, struct hk_physical_device, vk)->dev.chip,
+      features, state, stages, hints);
    _mesa_blake3_update(&blake3_ctx, &feature_key, sizeof(feature_key));
-
-   if (stages & VK_SHADER_STAGE_MESH_BIT_EXT) {
-      const bool clip_m1_1 =
-         hk_mesh_clip_m1_1(features && features->depthClipControl, state);
-      _mesa_blake3_update(&blake3_ctx, &clip_m1_1, sizeof(clip_m1_1));
-   }
 
    if (stages & (VK_SHADER_STAGE_VERTEX_BIT |
                  VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
@@ -19670,7 +19705,7 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
                            VkShaderCreateFlagsEXT flags,
                            const struct vk_pipeline_robustness_state *rs,
                            const union hk_key *key,
-                           enum hk_feature_key features,
+                           enum hk_feature_key features, uint32_t hints,
                            mesa_shader_stage sw_stage,
                            unsigned set_layout_count, uint8_t static_set_mask,
                            bool has_ia, bool g17p_collapsed_sample_shading,
@@ -19695,14 +19730,20 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
 
    const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
    const uint32_t fs_structure_flags = agx_get_fs_structure_flags();
+   /* Shader objects and FS2CS can pass no device feature mask. Preserve
+    * the direct reads in hk_compile_nir_impl even for those callers.
+    */
+   const enum hk_feature_key uab =
+      (features & HK_FEAT_DESCRIPTOR_BUFFER) ? 0 :
+      hk_image_uab_key(dev->dev.chip, &dev->vk.enabled_features,
+                       mesa_to_vk_shader_stage(sw_stage), hints);
+   const bool rt = !(hints & VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT);
    const uint32_t dev_flags =
-      (dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind
-          ? (1u << 0) : 0u) |
-      (dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind
-          ? (1u << 1) : 0u) |
-      (dev->gen1_native_rq ? (1u << 2) : 0u) |
-      (dev->gen1_native_fragment_rq ? (1u << 3) : 0u) |
-      (dev->m5_rt.enabled ? (1u << 4) : 0u) |
+      ((uab & HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 0) : 0u) |
+      ((uab & HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND) ? (1u << 1) : 0u) |
+      (rt && dev->gen1_native_rq ? (1u << 2) : 0u) |
+      (rt && dev->gen1_native_fragment_rq ? (1u << 3) : 0u) |
+      (rt && dev->m5_rt.enabled ? (1u << 4) : 0u) |
       (dev->dev.compute_placement ? (1u << 5) : 0u) |
       (agx_dev_native_graphics_preamble(&dev->dev) ? (1u << 6) : 0u) |
       (agx_dev_native_compute_preamble(&dev->dev) ? (1u << 7) : 0u) |
@@ -21764,7 +21805,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
            ? hk_vs_analyze_coverage(info->nir)
            : (struct hk_vs_cover_info){0};
    enum hk_feature_key features =
-      twin_of ? twin_of->features : hk_make_feature_key(vk_features);
+      twin_of ? twin_of->features
+              : hk_make_feature_key(dev->dev.chip, vk_features, state,
+                                    mesa_to_vk_shader_stage(info->stage),
+                                    info->hash_hints);
+   /* Mesh shader objects have always selected the remap at device
+    * creation. Save that decision for twins as well.
+    */
+   if (!twin_of && !vk_features && info->stage == MESA_SHADER_MESH &&
+       !dev->vk.enabled_features.depthClipControl)
+      features &= ~HK_FEAT_DEPTH_CLIP_CONTROL;
    if (!twin_of &&
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts))
       features |= HK_FEAT_DESCRIPTOR_BUFFER;
@@ -22748,10 +22798,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    obj->sparse_bda_guarded = sparse_bda_guarded;
    obj->lod_bias_emulating = lod_bias_emulating;
    obj->long_texel_lowered = long_texel_lowered;
-   /* Mesh shaders decide with the pipeline state (hk_mesh_clip_m1_1()). */
-   obj->clip_m1_1 = info->stage == MESA_SHADER_MESH
-                       ? dev->vk.enabled_features.depthClipControl
-                       : hk_clip_m1_1(dev, features);
+   obj->clip_m1_1 = hk_clip_compatible(dev, features);
 
    const uint8_t twin_static_set_mask =
       (late_patchable || late_patchable_texel) ? 0 : static_set_mask;
@@ -22985,8 +23032,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
       if (agx_chip_agx3bc_path(dev->dev.chip))
          NIR_PASS(_, nir, hk_lower_mesh_queries, !sw_task);
-      const bool clip_m1_1 =
-         hk_mesh_clip_m1_1(dev->vk.enabled_features.depthClipControl, state);
+      const bool clip_m1_1 = hk_clip_m1_1(dev, features);
       /* G17P and M5 remap the exported z instead (agx_nir_lower_gen1_mesh /
        * agx_nir_lower_m5_mesh). */
       if (clip_m1_1 && !agx_chip_agx3bc_path(dev->dev.chip)) {
@@ -23886,9 +23932,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       size_t tier1_nir_bytes = 0;
       if (can_tier0) {
          has_tier1_key = hk_tier1_variant_cache_key(
-            dev, nir, info->flags, info->robustness, key, features, sw_stage,
-            info->set_layout_count, static_set_mask, has_ia,
-            g17p_collapsed_sample_shading, tier1_key, &tier1_nir_bytes);
+            dev, nir, info->flags, info->robustness, key, features,
+            info->hash_hints, sw_stage, info->set_layout_count, static_set_mask,
+            has_ia, g17p_collapsed_sample_shading, tier1_key, &tier1_nir_bytes);
          if (has_tier1_key && hk_tier1_variant_load(dev, shader, tier1_key)) {
             ralloc_free(nir);
             result = VK_SUCCESS;
@@ -24216,7 +24262,8 @@ hk_meta_gs_key(struct hk_device *dev, const struct hk_internal_key *key,
    const struct vk_features *features = &dev->vk.enabled_features;
    const uint32_t options[] = {
       hk_shader_binary_version(dev->dev.chip),
-      hk_make_feature_key(features),
+      hk_make_feature_key(dev->dev.chip, features, NULL,
+                          VK_SHADER_STAGE_GEOMETRY_BIT, 0),
       features->meshShader,
       features->stippledBresenhamLines,
       features->sparseResidencyBuffer,
@@ -24690,10 +24737,11 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
       (obj->mesh_source != NULL ? (1u << 0) : 0u) |
       (obj->late_desc_lazy_twin ? (1u << 1) : 0u) |
       (dev->vk.enabled_features.meshShader ? (1u << 2) : 0u) |
-      (dev->vk.enabled_features.depthClipControl ? (1u << 3) : 0u) |
+      (obj->clip_m1_1 ? (1u << 3) : 0u) |
       (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 4) : 0u) |
-      (dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind
-          ? (1u << 5) : 0u) |
+      ((hk_image_uab_key(dev->dev.chip, &dev->vk.enabled_features,
+                          mesa_to_vk_shader_stage(obj->vk.stage), 0) &
+        HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 5) : 0u) |
       (obj->border_source != NULL ? (1u << 6) : 0u) |
       (effective_lod_bias ? (1u << 7) : 0u);
    /* hk_compile_twin() compiles for these as well, and keeps sw_vs_source. */
@@ -25972,6 +26020,7 @@ hk_compile_tensor_op(struct hk_device *dev,
 
 static VkResult
 hk_create_folded_passthrough_gs(struct hk_device *dev,
+                                const struct vk_graphics_pipeline_state *state,
                                 const struct vk_features *features,
                                 const VkAllocationCallbacks *pAllocator,
                                 struct vk_shader **shader_out)
@@ -25984,7 +26033,9 @@ hk_create_folded_passthrough_gs(struct hk_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    obj->folded_passthrough_gs = true;
-   obj->clip_m1_1 = hk_clip_m1_1(dev, hk_make_feature_key(features));
+   obj->clip_m1_1 = hk_clip_compatible(
+      dev, hk_make_feature_key(dev->dev.chip, features, state,
+                               VK_SHADER_STAGE_GEOMETRY_BIT, 0));
    hk_api_shader_update_fast_bind(obj);
    *shader_out = &obj->vk;
    return VK_SUCCESS;
@@ -26095,7 +26146,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       const struct vk_shader_compile_info *info = &infos[i];
       /* TODO: Multiview with ESO */
       const bool is_multiview = state && state->mv->view_mask != 0;
-      enum hk_feature_key hk_features = hk_make_feature_key(features);
+      enum hk_feature_key hk_features = hk_make_feature_key(
+         dev->dev.chip, features, state, mesa_to_vk_shader_stage(info->stage),
+         info->hash_hints);
       nir_shader *nir = info->nir;
 
       if (nir->info.stage == MESA_SHADER_MESH)
@@ -26677,8 +26730,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       if (i == folded_gs_idx) {
          ralloc_free(infos[i].nir);
          infos[i].nir = NULL;
-         result = hk_create_folded_passthrough_gs(dev, features, pAllocator,
-                                                  &shaders_out[i]);
+         result = hk_create_folded_passthrough_gs(dev, state, features,
+                                                  pAllocator, &shaders_out[i]);
       } else {
          struct vk_shader_compile_info stage_info = infos[i];
          stage_info.next_stage_mask = next_stage_masks[i];
@@ -26857,7 +26910,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          ralloc_memdup(NULL, &compute_pair_info, sizeof(compute_pair_info));
       if (obj->compute_pair) {
          obj->compute_pair_producer = compute_pair_producer;
-         const enum hk_feature_key hk_features = hk_make_feature_key(features);
+         const enum hk_feature_key hk_features = hk_make_feature_key(
+            dev->dev.chip, features, state, VK_SHADER_STAGE_COMPUTE_BIT,
+            info->hash_hints);
          if (depthwise_vec4_nir) {
             obj->depthwise_vec4 = hk_compile_compute_alt_nir(
                dev, info, pAllocator, hk_features, depthwise_vec4_nir,
@@ -27816,9 +27871,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_border_source = variant_flags & 8;
    const bool border_emulating = variant_flags & 16;
    const bool has_mesh_source = variant_flags & 64;
-   /* Compiled with or without the depth clip control lowering. With it, the
-    * shader is right on any device that has the feature; without it, only on
-    * one that did not enable it. */
+   /* See hk_clip_compatible(). Only position exporters need this bit. */
    const bool clip_z = variant_flags & 128;
    const unsigned variant_flags2 = blob_read_uint8(blob);
    const bool has_fbl_source = variant_flags2 & 1;
@@ -27878,8 +27931,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
           !has_lod_bias_source && !has_long_texel_source) ||
          dev->disable_late_desc_lazy_twins ||
          !hk_late_desc_lazy_twins_enabled(dev, stage, 0))) ||
-       (clip_z ? !dev->vk.physical->supported_features.depthClipControl
-               : dev->vk.enabled_features.depthClipControl) ||
+       ((mesa_to_vk_shader_stage(stage) & hk_clip_stages) &&
+        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
+                : dev->vk.enabled_features.depthClipControl)) ||
        ((has_sparse_bda_source || sparse_bda_guarded) &&
         !hk_device_lazy_sparse_bda(&dev->dev)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
@@ -29745,7 +29799,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
  * build, GPU revision, kernel features and compiler settings.
  */
 static bool
-hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
+hk_fs2cs_disk_key(struct hk_device *dev, nir_shader *nir,
                   const struct vk_pipeline_robustness_state *rs,
                   unsigned set_count, cache_key out)
 {
@@ -29756,8 +29810,14 @@ hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
       return false;
 #endif
 
+   /* This generated program compiles with disabled robustness and a zero
+    * feature mask. Preserve any direct traversal ABI dependency in the NIR.
+    */
+   const uint32_t hints = nir->info.ray_queries || hk_nir_has_ray_query(nir) ||
+                          hk_nir_has_m5_ray_traversal(nir)
+                             ? 0 : VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT;
    cache_key variant;
-   if (!hk_tier1_variant_cache_key(dev, nir, 0, rs, NULL, 0,
+   if (!hk_tier1_variant_cache_key(dev, nir, 0, rs, NULL, 0, hints,
                                    MESA_SHADER_COMPUTE, set_count, 0,
                                    false, false, variant, NULL))
       return false;
@@ -29765,12 +29825,11 @@ hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
    const struct agx_device_key device = agx_gather_device_key(&dev->dev);
    const uint32_t target[] = {
       0x01020304, /* Native byte order of the serialized shader. */
-      hk_make_feature_key(&dev->vk.enabled_features),
       hk_sparse_bda_guarded(dev),
       device.chip, device.encoding, device.soft_fault,
       device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
    };
-   static const char tag[] = "hk fs2cs v1";
+   static const char tag[] = "hk fs2cs v2";
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, tag, sizeof(tag));

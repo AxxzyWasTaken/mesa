@@ -359,8 +359,15 @@ check_static(struct fixture *f, bool stipple, bool deserialized)
    init_line_state(&state, &ia, &rs, stipple);
 
    p_atomic_set(&f->pdev->border_emulation, 0);
+   /* A static zero-to-one viewport can cross the feature boundary,
+    * including the lazy twin compiled without pipeline state below.
+    */
+   const struct vk_viewport_state vp = {0};
+   state.vp = &vp;
+   f->dev->vk.enabled_features.depthClipControl = deserialized && stipple;
    struct hk_api_shader *parent = compile_vs(f, &state);
    if (deserialized) {
+      f->dev->vk.enabled_features.depthClipControl = !stipple;
       struct hk_api_shader *copy = round_trip(f, parent);
       destroy(f, parent);
       parent = copy;
@@ -377,6 +384,7 @@ check_static(struct fixture *f, bool stipple, bool deserialized)
       CHECK(sw_instrs(border) > sw_instrs(parent));
 
    destroy(f, parent);
+   f->dev->vk.enabled_features.depthClipControl = false;
 }
 
 static void
@@ -478,6 +486,8 @@ check_tier1_round_trip(mesa_shader_stage stage)
       CHECK(hk_api_num_variants(shaders[i]) == 1);
    }
 
+   /* Neither a CS nor a FS needs a clip remap to import the binary. */
+   f.dev->vk.enabled_features.depthClipControl = true;
    struct hk_api_shader *base = shaders[0];
    base->is_tier0 = true;
    base->has_tier1_cache_key = true;
