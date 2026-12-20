@@ -878,10 +878,30 @@ opt_ballot_bit_walk_cf_list(struct exec_list *cf_list)
 }
 
 static bool
+ballot_cf_list_has_loop(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (ballot_cf_list_has_loop(&nif->then_list) ||
+             ballot_cf_list_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 opt_compute_ballot_bit_walk_election(nir_shader *s)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, s) {
+      if (!ballot_cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_metadata_require(impl, nir_metadata_dominance);
       bool impl_progress = opt_ballot_bit_walk_cf_list(&impl->body);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
