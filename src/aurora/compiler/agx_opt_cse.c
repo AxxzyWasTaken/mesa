@@ -34,9 +34,38 @@ static inline uint64_t
 cse_index_bits(agx_index idx)
 {
    STATIC_ASSERT(sizeof(agx_index) == 8);
+   idx.kill = false;
    uint64_t w;
    memcpy(&w, &idx, sizeof(w));
    return w;
+}
+
+static inline bool
+cse_op_uses_icond(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_ICMP:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_ICMP_QUAD_BALLOT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+cse_op_uses_fcond(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_FCMP_BALLOT:
+   case AGX_OPCODE_FCMP_QUAD_BALLOT:
+      return true;
+   default:
+      return false;
+   }
 }
 
 static inline uint32_t
@@ -92,8 +121,9 @@ cse_fcond_swappable(const agx_instr *I)
    case AGX_FCOND_GTN:
       /* Tied FCMPSEL with LTN/GTN encodes minNum/maxNum whose NaN propagation
        * depends on operand order; keep FCMPSEL LTN/GTN unswapped. 2-source
-       * FCMP evaluates symmetric unordered comparisons. */
-      return I->op == AGX_OPCODE_FCMP;
+       * FCMP / FCMP_BALLOT / FCMP_QUAD_BALLOT evaluate symmetric unordered
+       * comparisons. */
+      return I->op != AGX_OPCODE_FCMPSEL;
    default:
       return false;
    }
@@ -156,8 +186,13 @@ cse_canonicalize(const agx_instr *I)
          c.swap_01 = true;
          break;
       case AGX_OPCODE_IADD:
-      case AGX_OPCODE_IMAD:
          if (I->shift == 0 && !I->src[0].neg && !I->src[1].neg)
+            c.swap_01 = true;
+         break;
+      case AGX_OPCODE_IMAD:
+         /* IMAD computes src[0] * src[1] + (src[2] << shift); shift and neg
+          * only apply to src[2], so src[0] and src[1] are always commutative. */
+         if (!I->src[0].neg && !I->src[1].neg)
             c.swap_01 = true;
          break;
       case AGX_OPCODE_BITOP:
@@ -166,6 +201,8 @@ cse_canonicalize(const agx_instr *I)
          break;
       case AGX_OPCODE_ICMP:
       case AGX_OPCODE_ICMPSEL:
+      case AGX_OPCODE_ICMP_BALLOT:
+      case AGX_OPCODE_ICMP_QUAD_BALLOT:
          if (cse_icond_valid(I->icond)) {
             c.swap_01 = true;
             c.icond = cse_flip_icond(I->icond);
@@ -173,6 +210,8 @@ cse_canonicalize(const agx_instr *I)
          break;
       case AGX_OPCODE_FCMP:
       case AGX_OPCODE_FCMPSEL:
+      case AGX_OPCODE_FCMP_BALLOT:
+      case AGX_OPCODE_FCMP_QUAD_BALLOT:
          if (cse_fcond_swappable(I)) {
             c.swap_01 = true;
             c.fcond = cse_flip_fcond(I->fcond);
@@ -234,10 +273,10 @@ hash_instr(const void *data)
       if (I->op == AGX_OPCODE_BITOP) {
          saved_truth_table = I->truth_table;
          I->truth_table = c.truth_table;
-      } else if (I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_ICMPSEL) {
+      } else if (cse_op_uses_icond(I->op)) {
          saved_icond = I->icond;
          I->icond = c.icond;
-      } else if (I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL) {
+      } else if (cse_op_uses_fcond(I->op)) {
          saved_fcond = I->fcond;
          I->fcond = c.fcond;
       }
@@ -263,9 +302,9 @@ hash_instr(const void *data)
    if (c.swap_01) {
       if (I->op == AGX_OPCODE_BITOP)
          I->truth_table = saved_truth_table;
-      else if (I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_ICMPSEL)
+      else if (cse_op_uses_icond(I->op))
          I->icond = saved_icond;
-      else if (I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL)
+      else if (cse_op_uses_fcond(I->op))
          I->fcond = saved_fcond;
    }
    I->invert_cond = saved_invert_cond;
@@ -313,10 +352,10 @@ instrs_equal(const void *_i1, const void *_i2)
          return false;
    }
 
-   if (i1->op == AGX_OPCODE_ICMP || i1->op == AGX_OPCODE_ICMPSEL) {
+   if (cse_op_uses_icond(i1->op)) {
       if (c1.icond != c2.icond)
          return false;
-   } else if (i1->op == AGX_OPCODE_FCMP || i1->op == AGX_OPCODE_FCMPSEL) {
+   } else if (cse_op_uses_fcond(i1->op)) {
       if (c1.fcond != c2.fcond)
          return false;
    } else if (i1->icond != i2->icond) {
@@ -558,9 +597,33 @@ cse_block_pressure(agx_context *ctx, agx_block *block, unsigned position,
 }
 
 static bool
-agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
+block_has_two_cse_candidates(const agx_context *ctx, agx_block *block)
 {
+   unsigned n = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_can_cse(ctx, I) && ++n >= 2)
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
+                 bool clear_kills, bool *liveness_computed)
+{
+   if (liveness_computed)
+      *liveness_computed = false;
    if (!ctx->alloc)
+      return false;
+
+   bool any_candidate_block = false;
+   agx_foreach_block(ctx, block) {
+      if (block_has_two_cse_candidates(ctx, block)) {
+         any_candidate_block = true;
+         break;
+      }
+   }
+   if (!any_candidate_block)
       return false;
 
    const bool require_overlap = mode != CSE_ALL;
@@ -585,9 +648,13 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
          last = calloc(ctx->alloc, sizeof(*last));
       }
       agx_compute_liveness(ctx);
+      if (liveness_computed)
+         *liveness_computed = true;
       agx_foreach_instr_global(ctx, I) {
-         agx_foreach_ssa_src(I, s)
-            I->src[s].kill = false;
+         if (clear_kills) {
+            agx_foreach_ssa_src(I, s)
+               I->src[s].kill = false;
+         }
          const int s = src_must_die(ctx, I);
          if (s >= 0) {
             if (!pinned)
@@ -655,13 +722,18 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
 
    unsigned block_idx = 0;
    agx_foreach_block(ctx, block) {
-      util_dynarray_foreach(&touched_repl, unsigned, v)
-         replacement[*v] = agx_null();
-      util_dynarray_clear(&touched_repl);
-      _mesa_set_clear(instr_set, NULL);
       unsigned *pressure =
          mode == CSE_BOUNDED ? all_pressure + block_offsets[block_idx] : NULL;
       block_idx++;
+
+      if (!block_has_two_cse_candidates(ctx, block))
+         continue;
+
+      util_dynarray_foreach(&touched_repl, unsigned, v)
+         replacement[*v] = agx_null();
+      util_dynarray_clear(&touched_repl);
+      if (instr_set->entries > 0)
+         _mesa_set_clear(instr_set, NULL);
 
       bool has_live_out = false;
       if (require_overlap) {
@@ -795,7 +867,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
 void
 agx_opt_cse(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_ALL, 0);
+   agx_opt_cse_impl(ctx, CSE_ALL, 0, false, NULL);
 }
 
 /* Like agx_opt_cse_pressure, but a merge may also extend the earlier result's
@@ -804,7 +876,7 @@ agx_opt_cse(agx_context *ctx)
 void
 agx_opt_cse_bounded(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_BOUNDED, 0);
+   agx_opt_cse_impl(ctx, CSE_BOUNDED, 0, true, NULL);
 }
 
 /* Bounded intra-block CSE capped to an explicit register-demand ceiling (used
@@ -813,17 +885,22 @@ agx_opt_cse_bounded(agx_context *ctx)
 bool
 agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand)
 {
-   bool changed = agx_opt_cse_impl(ctx, CSE_BOUNDED, max_demand);
-   if (changed)
+   bool liveness_computed = false;
+   bool changed =
+      agx_opt_cse_impl(ctx, CSE_BOUNDED, max_demand, false, &liveness_computed);
+   if (changed) {
       agx_dce(ctx, true);
-   agx_compute_liveness(ctx);
+      agx_compute_liveness(ctx);
+   } else if (!liveness_computed) {
+      agx_compute_liveness(ctx);
+   }
    return changed;
 }
 
 void
 agx_opt_cse_pressure(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_OVERLAP, 0);
+   agx_opt_cse_impl(ctx, CSE_OVERLAP, 0, true, NULL);
 }
 
 /*
@@ -944,7 +1021,12 @@ agx_opt_dedup_phis(agx_context *ctx)
       bool progress = false;
 
       agx_foreach_block(ctx, block) {
-         _mesa_set_clear(phi_set, NULL);
+         agx_instr *first = agx_first_instr(block);
+         if (!first || first->op != AGX_OPCODE_PHI)
+            continue;
+
+         if (phi_set->entries > 0)
+            _mesa_set_clear(phi_set, NULL);
 
          agx_foreach_phi_in_block_safe(block, phi) {
             if (phi->nr_dests != 1 || phi->dest[0].type != AGX_INDEX_NORMAL)

@@ -1118,3 +1118,119 @@ TEST(PressureCSE, InstrsEqualChecksConditionAndTextureFields)
    EXPECT_FALSE(agx_instrs_equal_for_cse(tex_a, tex_b));
    ralloc_free(mem);
 }
+
+TEST(PressureCSE, CanonicalizesShiftedImadBallotComparesAndKillBit)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_block *blk = agx_start_block(b->shader);
+   b->cursor = agx_after_block(blk);
+
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+   /* IMAD computes src[0] * src[1] + (src[2] << shift): src[0] and src[1]
+    * commute even when shift != 0, while IADD with shift != 0 must not. */
+   agx_index mad1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index mad2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_imad_to(b, mad1, x, y, z, 2);
+   agx_imad_to(b, mad2, y, x, z, 2);
+   agx_instr *u_mad = agx_unit_test(b, mad2);
+
+   agx_index add1 = agx_iadd(b, x, y, 2);
+   agx_index add2 = agx_iadd(b, y, x, 2);
+   agx_instr *u_add = agx_unit_test(b, add2);
+
+   /* Ballot comparisons commute with flipped condition while keeping
+    * invert_cond identical. */
+   agx_index ib1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index ib2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmp_ballot_to(b, ib1, x, y, AGX_ICOND_ULT, false);
+   agx_icmp_ballot_to(b, ib2, y, x, AGX_ICOND_UGT, false);
+   agx_instr *u_ib = agx_unit_test(b, ib2);
+
+   agx_index iqb1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index iqb2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmp_quad_ballot_to(b, iqb1, x, y, AGX_ICOND_SLT, true);
+   agx_icmp_quad_ballot_to(b, iqb2, y, x, AGX_ICOND_SGT, true);
+   agx_instr *u_iqb = agx_unit_test(b, iqb2);
+
+   agx_index fb1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index fb2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fcmp_ballot_to(b, fb1, x, y, AGX_FCOND_LTN, false);
+   agx_fcmp_ballot_to(b, fb2, y, x, AGX_FCOND_GTN, false);
+   agx_instr *u_fb = agx_unit_test(b, fb2);
+
+   agx_index fqb1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index fqb2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fcmp_quad_ballot_to(b, fqb1, x, y, AGX_FCOND_LE, true);
+   agx_fcmp_quad_ballot_to(b, fqb2, y, x, AGX_FCOND_GE, true);
+   agx_instr *u_fqb = agx_unit_test(b, fqb2);
+
+   /* Differing invert_cond on ballot compares must not merge. */
+   agx_index ib_inv = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmp_ballot_to(b, ib_inv, y, x, AGX_ICOND_UGT, true);
+   agx_instr *u_ib_inv = agx_unit_test(b, ib_inv);
+
+   /* Differing .kill liveness hints on sources must not block CSE. */
+   agx_index y_kill = y;
+   y_kill.kill = true;
+   agx_index k1 = agx_fadd(b, x, y);
+   agx_index k2 = agx_fadd(b, x, y_kill);
+   agx_instr *u_k = agx_unit_test(b, k2);
+
+   agx_unit_test(b, mad1);
+   agx_unit_test(b, add1);
+   agx_unit_test(b, ib1);
+   agx_unit_test(b, iqb1);
+   agx_unit_test(b, fb1);
+   agx_unit_test(b, fqb1);
+   agx_unit_test(b, k1);
+
+   agx_opt_cse(b->shader);
+
+   EXPECT_TRUE(agx_is_equiv(u_mad->src[0], mad1));
+   EXPECT_TRUE(agx_is_equiv(u_add->src[0], add2));
+   EXPECT_TRUE(agx_is_equiv(u_ib->src[0], ib1));
+   EXPECT_TRUE(agx_is_equiv(u_iqb->src[0], iqb1));
+   EXPECT_TRUE(agx_is_equiv(u_fb->src[0], fb1));
+   EXPECT_TRUE(agx_is_equiv(u_fqb->src[0], fqb1));
+   EXPECT_TRUE(agx_is_equiv(u_ib_inv->src[0], ib_inv));
+   EXPECT_TRUE(agx_is_equiv(u_k->src[0], k1));
+   ralloc_free(mem);
+}
+
+TEST(PressureCSE, BoundedCapPreservesKillBitsWhenUnchanged)
+{
+   /* 2+ CSE candidates, no duplicate: liveness stays intact without re-running. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+
+      agx_index a = agx_iadd(b, x, y, 0);
+      agx_index c = agx_iadd(b, a, agx_immediate(1), 0);
+      agx_instr *u = agx_unit_test(b, c);
+
+      EXPECT_FALSE(agx_opt_cse_bounded_cap(b->shader, 16));
+      EXPECT_TRUE(u->src[0].kill);
+      ralloc_free(mem);
+   }
+
+   /* < 2 CSE candidates fast-out: bounded_cap still guarantees valid liveness. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+
+      agx_index a = agx_iadd(b, x, y, 0);
+      agx_instr *u = agx_unit_test(b, a);
+
+      EXPECT_FALSE(agx_opt_cse_bounded_cap(b->shader, 16));
+      EXPECT_TRUE(u->src[0].kill);
+      ralloc_free(mem);
+   }
+}
