@@ -950,6 +950,8 @@ test_flags_and_features(void)
       assert((params.features & below) == (m5 ? 0 : below));
       assert(!!(params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
              m5);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
+             m5);
       assert(!(params.features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH));
       /* Only HAL300 firmware keeps partial renders behind fragment waits. */
       assert(!!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) ==
@@ -993,6 +995,9 @@ test_flags_and_features(void)
                 sizeof(params));
          assert(!!(params.features &
                    DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS) ==
+                (h && pair_feats[i] == two_pairs));
+         assert(!!(params.features &
+                   DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
                 (h && pair_feats[i] == two_pairs));
          assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
       }
@@ -2604,6 +2609,9 @@ test_other_pair_render_prior(void)
          const bool whole = n >= 2 && !(n == 3 && mode == PARTIAL);
          assert(!!(r.render_flags & DRM_AURORA_RENDER_WHOLE_ATTACHMENTS) ==
                 (whole && hal >= 300));
+         const bool shader_writes = n == 2 && mode == SHADER;
+         assert(!!(r.render_flags & DRM_AURORA_RENDER_SHADER_WRITES) ==
+                (shader_writes && hal >= 300));
          off += hdr.size_bytes;
       }
       teardown_device_and_queue(&dev);
