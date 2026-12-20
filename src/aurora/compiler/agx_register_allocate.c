@@ -4288,22 +4288,14 @@ agx3_cube_register_budget(agx_context *ctx)
        * minimum also places a packed word above the allocation. */
       const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
       const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
-      const bool packed_layer_i =
-         own_scratch && I->dim == AGX_DIM_CUBE_ARRAY &&
-         I->src[1].type != AGX_INDEX_IMMEDIATE &&
-         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
-      /* With its own scratch, nothing sits above the allocation unless a
-       * cube-array register-LOD sample packs its layer word above
-       * observed_max_reg (2 halves <= 190, leaving 184 aligned halves). */
+      /* With its own scratch, nothing sits above the allocation: a cube-array
+       * register-LOD sample reuses its dead cem_scratch[1] word for the packed
+       * layer after both CEM finalizers finish. */
       budget = MIN2(budget,
                     ((I->dim == AGX_DIM_CUBE_ARRAY && !own_scratch) || bias_min)
                        ? AGX3B_CUBE_ARRAY_MAX_REGS
-                       : own_scratch
-                          ? (packed_layer_i ? AGX3B_NUM_REGS - 8 : AGX3B_NUM_REGS)
-                          : AGX3B_CUBE_MAX_REGS);
+                       : own_scratch ? AGX3B_NUM_REGS : AGX3B_CUBE_MAX_REGS);
       shared_cem |= !own_scratch;
-      packed_layer |= packed_layer_i;
    }
    /* The shared CEM scratch and any prepacked array/layer word both sit
     * above the allocation, below half 191. */
@@ -4338,11 +4330,6 @@ agx3_cube_optional_cap(agx_context *ctx)
       if (!own_scratch || bias_min)
          continue;
       has_cube_own = true;
-      has_packed_layer |=
-         I->dim == AGX_DIM_CUBE_ARRAY &&
-         I->src[1].type != AGX_INDEX_IMMEDIATE &&
-         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
    }
    if (!has_cube_own)
       return 0;

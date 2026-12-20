@@ -5422,11 +5422,17 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       const uint16_t layer = I->src[0].value + 6;
       bool packed;
       if (cube_array && cube_register_lod) {
+         /* When the sample carries its own CEM scratch (src[6]), both CEM
+          * finalizers have already consumed cem_scratch[1], so reuse that dead
+          * word for the packed array layer instead of reserving a separate
+          * ms_array_scratch word above the RA register file. */
+         const uint16_t cube_array_scratch =
+            agx3_cube_own_scratch(I) ? cem_scratch[1] : array_scratch;
          /* A bias and minimum publish the minimum at half 4, then the bias
           * beside the face. Both halves belong to one register, so only the
           * second read may discard it. */
          packed = agx3_tex_pack_ms_array_layer(
-                     enc, layer, array_scratch, I->src[0].cache,
+                     enc, layer, cube_array_scratch, I->src[0].cache,
                      I->src[0].discard, bytes, &len) &&
                   agx3_append(emission, bytes, len) &&
                   (!bias_min ||
@@ -5435,7 +5441,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                        I->src[1].cache, false, bytes, &len) &&
                     agx3_append(emission, bytes, len))) &&
                   agx3_tex_stage_cube_array_lod(
-                     enc, face, I->src[1].value, array_scratch, stage_slot, 0,
+                     enc, face, I->src[1].value, cube_array_scratch,
+                     stage_slot, 0,
                      enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
                                                    : I->src[1].cache,
                      I->src[1].discard, bytes, &len);
@@ -14595,9 +14602,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                  scan_I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
                 scan_I->src[1].type != AGX_INDEX_IMMEDIATE);
             has_cube_sample |= !agx3_cube_own_scratch(scan_I);
-            /* So is a cube face packed beside a bias and minimum. */
+            /* So is a cube face packed beside a bias and minimum. A cube-array
+             * sample with its own CEM scratch reuses cem_scratch[1] for the
+             * packed layer word once both CEM finalizers finish. */
             if (register_lod &&
-                (scan_I->dim == AGX_DIM_CUBE_ARRAY || bias_min))
+                (scan_I->dim == AGX_DIM_CUBE_ARRAY || bias_min) &&
+                !(scan_I->dim == AGX_DIM_CUBE_ARRAY &&
+                  agx3_cube_own_scratch(scan_I)))
                has_packed_array_layer = true;
          }
          agx_foreach_reg_dest(scan_I, d) {
@@ -15575,8 +15586,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             e->dst[nd++] = scratch[1];
             e->dst[nd++] = scratch[2];
             /* The cube-array layer prepacked beside a register LOD, or the
-             * cube face packed beside a bias and minimum. */
-            if (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min))
+             * cube face packed beside a bias and minimum. Own-scratch
+             * cube-array samples reuse scratch[1], already recorded above. */
+            if (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min) &&
+                !(I->dim == AGX_DIM_CUBE_ARRAY && agx3_cube_own_scratch(I)))
                e->dst[nd++] = ms_array_scratch;
          }
          /* A 2D-array comparison and a staged 3D bias pack their minimum
