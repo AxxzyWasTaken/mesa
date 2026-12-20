@@ -24902,7 +24902,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          !nir->info.internal && !twin_of &&
          !bs_cand && !s2d_cand && !co_cand && !lr_nir && !sample_variants &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
-         hk_nir_instr_count_exceeds(nir, 256);
+         hk_nir_instr_count_exceeds(nir, 256) &&
+         !(agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C &&
+           hk_compute_has_texture_loop(nir));
 
       bool loaded_tier1 = false;
       bool has_tier1_key = false;

@@ -485,6 +485,35 @@ struct hk_fast_link_key_fs {
  * comparing fast_key. Entries remain live until hk_shader_destroy(). */
 #define HK_SHADER_FAST_LINK_SLOTS 16
 
+/* A cached fast binary can outlive a cancelled background job. On AGX3C
+ * the full compute scheduler can shorten live ranges across independent
+ * texture issues and recover occupancy on each pass through the loop. */
+static inline bool
+hk_compute_has_texture_loop(const nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         const nir_cf_node *parent = block->cf_node.parent;
+         while (parent && parent->type == nir_cf_node_if)
+            parent = parent->parent;
+         if (!parent || parent->type != nir_cf_node_loop)
+            continue;
+
+         unsigned samples = 0;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                !nir_tex_instr_is_query(nir_instr_as_tex(instr)) &&
+                ++samples == 2)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 struct hk_shader {
    struct agx_shader_part b;
 
