@@ -100,6 +100,96 @@ match_u8x4_packed_load_elem(nir_scalar leaf, nir_block *block,
    return true;
 }
 
+/* Match an expression whose low 8 bits equal unsigned byte `out_byte` of a
+ * 32-bit word `out_word` (valid when masked with 0xff or truncated via u2u8). */
+static bool
+match_low8_of_word(nir_scalar x, nir_scalar *out_word, uint8_t *out_byte)
+{
+   x = nir_scalar_chase_movs(x);
+   if (x.def->bit_size == 32) {
+      if (nir_scalar_is_alu(x)) {
+         nir_op xop = nir_scalar_alu_op(x);
+         if (xop == nir_op_ushr || xop == nir_op_ishr) {
+            nir_scalar w =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+            nir_scalar sh = nir_scalar_chase_alu_src(x, 1);
+            if (w.def->bit_size == 32 && !nir_scalar_is_const(w) &&
+                nir_scalar_is_const(sh)) {
+               unsigned o = nir_scalar_as_uint(sh) & 31u;
+               if (o == 0 || o == 8 || o == 16 || o == 24) {
+                  *out_word = w;
+                  *out_byte = (uint8_t)(o >> 3);
+                  return true;
+               }
+            }
+         }
+      }
+      if (!nir_scalar_is_const(x)) {
+         *out_word = x;
+         *out_byte = 0;
+         return true;
+      }
+      return false;
+   }
+
+   if (x.def->bit_size == 16 && nir_scalar_is_alu(x)) {
+      nir_op xop = nir_scalar_alu_op(x);
+      if (xop == nir_op_u2u16) {
+         nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+         if (src.def->bit_size == 32)
+            return match_low8_of_word(src, out_word, out_byte);
+         return false;
+      }
+      if (xop == nir_op_ushr || xop == nir_op_ishr) {
+         nir_scalar half =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+         nir_scalar sh = nir_scalar_chase_alu_src(x, 1);
+         if (nir_scalar_is_const(sh) && (nir_scalar_as_uint(sh) & 15u) == 8u &&
+             nir_scalar_is_alu(half)) {
+            nir_op hop = nir_scalar_alu_op(half);
+            if (hop == nir_op_unpack_32_2x16_split_x ||
+                hop == nir_op_unpack_32_2x16_split_y) {
+               nir_scalar w =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(half, 0));
+               if (w.def->bit_size == 32 && !nir_scalar_is_const(w)) {
+                  *out_word = w;
+                  *out_byte = (hop == nir_op_unpack_32_2x16_split_x) ? 1u : 3u;
+                  return true;
+               }
+            }
+         }
+         return false;
+      }
+      if (xop == nir_op_unpack_32_2x16_split_x ||
+          xop == nir_op_unpack_32_2x16_split_y) {
+         nir_scalar w = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+         uint8_t base_byte = (xop == nir_op_unpack_32_2x16_split_x) ? 0u : 2u;
+         if (nir_scalar_is_alu(w) &&
+             (nir_scalar_alu_op(w) == nir_op_ushr ||
+              nir_scalar_alu_op(w) == nir_op_ishr)) {
+            nir_scalar sh = nir_scalar_chase_alu_src(w, 1);
+            if (nir_scalar_is_const(sh) &&
+                (nir_scalar_as_uint(sh) & 31u) == 8u) {
+               nir_scalar w0 =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(w, 0));
+               if (w0.def->bit_size == 32 && !nir_scalar_is_const(w0)) {
+                  *out_word = w0;
+                  *out_byte = base_byte + 1u;
+                  return true;
+               }
+            }
+         }
+         if (w.def->bit_size == 32 && !nir_scalar_is_const(w)) {
+            *out_word = w;
+            *out_byte = base_byte;
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 /* Match an unsigned byte extraction from an already-packed 32-bit word `w`. */
 static bool
 match_raw_word_byte(nir_scalar s, unsigned depth, nir_scalar *out_word,
@@ -151,53 +241,10 @@ match_raw_word_byte(nir_scalar s, unsigned depth, nir_scalar *out_word,
          if (!nir_scalar_is_const(c) || (nir_scalar_as_uint(c) & mask) != 0xff)
             continue;
          nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
-         if (x.def->bit_size == 32) {
-            if (nir_scalar_is_alu(x) && nir_scalar_alu_op(x) == nir_op_ushr) {
-               nir_scalar w = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
-               nir_scalar sh = nir_scalar_chase_alu_src(x, 1);
-               if (w.def->bit_size == 32 && !nir_scalar_is_const(w) &&
-                   nir_scalar_is_const(sh)) {
-                  unsigned o = nir_scalar_as_uint(sh) & 31u;
-                  if (o == 0 || o == 8 || o == 16 || o == 24) {
-                     *out_word = w;
-                     *out_byte = (uint8_t)(o >> 3);
-                     return true;
-                  }
-               }
-            }
-            if (!nir_scalar_is_const(x)) {
-               *out_word = x;
-               *out_byte = 0;
-               return true;
-            }
-         } else if (x.def->bit_size == 16 && nir_scalar_is_alu(x)) {
-            nir_op xop = nir_scalar_alu_op(x);
-            if (xop == nir_op_unpack_32_2x16_split_x ||
-                xop == nir_op_unpack_32_2x16_split_y) {
-               nir_scalar w =
-                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
-               uint8_t base_byte =
-                  (xop == nir_op_unpack_32_2x16_split_x) ? 0u : 2u;
-               if (nir_scalar_is_alu(w) && nir_scalar_alu_op(w) == nir_op_ushr) {
-                  nir_scalar sh = nir_scalar_chase_alu_src(w, 1);
-                  if (nir_scalar_is_const(sh) &&
-                      (nir_scalar_as_uint(sh) & 31u) == 8u) {
-                     nir_scalar w0 =
-                        nir_scalar_chase_movs(nir_scalar_chase_alu_src(w, 0));
-                     if (w0.def->bit_size == 32 && !nir_scalar_is_const(w0)) {
-                        *out_word = w0;
-                        *out_byte = base_byte + 1u;
-                        return true;
-                     }
-                  }
-               }
-               if (w.def->bit_size == 32 && !nir_scalar_is_const(w)) {
-                  *out_word = w;
-                  *out_byte = base_byte;
-                  return true;
-               }
-            }
-         }
+         if (depth > 1 && match_raw_word_byte(x, depth - 1, out_word, out_byte))
+            return true;
+         if (match_low8_of_word(x, out_word, out_byte))
+            return true;
       }
       return false;
    }
@@ -249,13 +296,14 @@ match_raw_word_byte(nir_scalar s, unsigned depth, nir_scalar *out_word,
    if (op == nir_op_u2u32 || op == nir_op_u2u16) {
       nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       if (nir_scalar_is_alu(src) && nir_scalar_alu_op(src) == nir_op_u2u8) {
-         nir_scalar w =
+         nir_scalar inner =
             nir_scalar_chase_movs(nir_scalar_chase_alu_src(src, 0));
-         if (w.def->bit_size == 32 && !nir_scalar_is_const(w)) {
-            *out_word = w;
-            *out_byte = 0;
+         if (depth > 1 &&
+             match_raw_word_byte(inner, depth - 1, out_word, out_byte))
             return true;
-         }
+         if (match_low8_of_word(inner, out_word, out_byte))
+            return true;
+         return false;
       }
       if (op == nir_op_u2u32 && src.def->bit_size == 16)
          return match_raw_word_byte(src, depth - 1, out_word, out_byte);
@@ -369,13 +417,12 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
       nir_builder b = nir_builder_create(impl);
+      struct util_dynarray leaves = UTIL_DYNARRAY_INIT;
+      struct util_dynarray srcs = UTIL_DYNARRAY_INIT;
+      struct util_dynarray valid_srcs = UTIL_DYNARRAY_INIT;
 
       nir_foreach_block(block, impl) {
-         /* Assign per-block instruction order for dominance-preserving sorting. */
-         unsigned idx = 0;
-         nir_foreach_instr(instr, block)
-            instr->index = idx++;
-
+         bool block_indexed = false;
          nir_def *block_mask = NULL;
 
          nir_foreach_instr_reverse_safe(instr, block) {
@@ -386,21 +433,32 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
                continue;
 
             const unsigned bit_size = root->def.bit_size;
-            struct util_dynarray leaves;
-            util_dynarray_init(&leaves, NULL);
+            /* A 2-leaf iadd with no single-use in-block iadd child can never
+             * reach the 4 leaves needed for a complete 4-byte word. */
+            if (!is_single_use_iadd_in_block(root->src[0].src.ssa, block,
+                                             bit_size) &&
+                !is_single_use_iadd_in_block(root->src[1].src.ssa, block,
+                                             bit_size))
+               continue;
+
+            if (!block_indexed) {
+               unsigned idx = 0;
+               nir_foreach_instr(bi, block)
+                  bi->index = idx++;
+               block_indexed = true;
+            }
+
+            util_dynarray_clear(&leaves);
             for (unsigned i = 0; i < 2; ++i) {
                collect_iadd_leaves(nir_get_scalar(root->src[i].src.ssa,
                                                   root->src[i].swizzle[0]),
                                    block, bit_size, &leaves, 128);
             }
 
-            if (util_dynarray_num_elements(&leaves, nir_scalar) < 4) {
-               util_dynarray_fini(&leaves);
+            if (util_dynarray_num_elements(&leaves, nir_scalar) < 4)
                continue;
-            }
 
-            struct util_dynarray srcs;
-            util_dynarray_init(&srcs, NULL);
+            util_dynarray_clear(&srcs);
             unsigned next_seq = 0;
 
             util_dynarray_foreach(&leaves, nir_scalar, lp) {
@@ -438,8 +496,7 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
             /* Keep only complete 4-byte sources. For packed 8x4 loads, also
              * require that these 4 leaves are the load's sole uses in the
              * shader so zero-copy pack_32_4x8 eliminates unpacking. */
-            struct util_dynarray valid_srcs;
-            util_dynarray_init(&valid_srcs, NULL);
+            util_dynarray_clear(&valid_srcs);
             util_dynarray_foreach(&srcs, struct u8x4_hsum_src, e) {
                if (e->chan_mask != 0xf || e->count != 4)
                   continue;
@@ -452,15 +509,11 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
                }
                util_dynarray_append(&valid_srcs, *e);
             }
-            util_dynarray_fini(&srcs);
 
             unsigned n_valid =
                util_dynarray_num_elements(&valid_srcs, struct u8x4_hsum_src);
-            if (n_valid == 0) {
-               util_dynarray_fini(&valid_srcs);
-               util_dynarray_fini(&leaves);
+            if (n_valid == 0)
                continue;
-            }
 
             qsort(valid_srcs.data, n_valid, sizeof(struct u8x4_hsum_src),
                   cmp_u8x4_hsum_src);
@@ -555,11 +608,12 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
 
             nir_def_rewrite_uses(&root->def, acc);
             impl_progress = true;
-
-            util_dynarray_fini(&valid_srcs);
-            util_dynarray_fini(&leaves);
          }
       }
+
+      util_dynarray_fini(&valid_srcs);
+      util_dynarray_fini(&srcs);
+      util_dynarray_fini(&leaves);
 
       if (impl_progress) {
          nir_progress(true, impl, nir_metadata_control_flow);
