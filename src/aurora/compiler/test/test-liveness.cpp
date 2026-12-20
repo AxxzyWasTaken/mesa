@@ -11,7 +11,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 
-/* Large CFGs (blocks x SSA words past the dense slab cap) take the per-value
+/* Large CFGs (blocks x SSA words past the dense slab cap) take the word-wise
  * path of agx_compute_liveness(). Check it against a plain round-robin solve
  * of the same equations on a random CFG with loops and phis: live_in,
  * live_out and every source's kill flag. Then move the extra uses and solve
@@ -78,8 +78,9 @@ TEST(Liveness, LargeCfgMatchesReference)
             agx_foreach_ssa_dest(I, d)
                live[I->dest[d].value] = false;
             agx_foreach_ssa_src(I, s) {
-               if (mark)
+               if (mark) {
                   EXPECT_EQ(I->src[s].kill, !live[I->src[s].value]);
+               }
                live[I->src[s].value] = true;
             }
          }
@@ -140,6 +141,64 @@ TEST(Liveness, LargeCfgMatchesReference)
    agx_compute_liveness(ctx);
    check();
 
+   ralloc_free(mem);
+}
+
+/* Keep a loop's phi, back-edge operand and invariant in the same word.
+ * Removing the exit use should drop only the invariant from the cycle,
+ * including when the previous sparse nodes are reused. */
+TEST(Liveness, LargeCfgLoopWordMasks)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   agx_index init = agx_mov_imm(b, 32, 1);
+   agx_index invariant = agx_mov_imm(b, 32, 2);
+   agx_index carried = agx_temp(ctx, AGX_SIZE_32);
+   agx_index next = agx_temp(ctx, AGX_SIZE_32);
+   b->cursor = agx_after_block(loop);
+   agx_instr *phi = agx_phi_to(b, carried, 2);
+   phi->src[0] = init;
+   phi->src[1] = next;
+   agx_instr *add = agx_iadd_to(b, next, carried, carried, 0);
+   b->cursor = agx_after_block(exit);
+   agx_instr *use = agx_unit_test(b, invariant);
+
+   /* Pad with an empty tail and unused values to cross the dense slab cap. */
+   agx_block *tail = exit;
+   while (ctx->num_blocks < 1024) {
+      agx_block *block = agx_test_block(ctx);
+      agx_block_add_successor(tail, block);
+      tail = block;
+   }
+   while (ctx->alloc < 32769)
+      agx_temp(ctx, AGX_SIZE_32);
+   ASSERT_GT((uint64_t)ctx->num_blocks * BITSET_WORDS(ctx->alloc), 1048576u);
+
+   for (bool needed : {true, false}) {
+      if (!needed)
+         agx_remove_instruction(use);
+      agx_compute_liveness(ctx);
+      EXPECT_TRUE(u_sparse_bitset_test(&entry->live_out, init.value));
+      EXPECT_FALSE(u_sparse_bitset_test(&entry->live_out, carried.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&loop->live_in, carried.value));
+      EXPECT_FALSE(u_sparse_bitset_test(&loop->live_in, next.value));
+      EXPECT_FALSE(u_sparse_bitset_test(&loop->live_out, carried.value));
+      EXPECT_TRUE(u_sparse_bitset_test(&loop->live_out, next.value));
+      EXPECT_EQ(u_sparse_bitset_test(&loop->live_in, invariant.value), needed);
+      EXPECT_EQ(u_sparse_bitset_test(&loop->live_out, invariant.value), needed);
+      EXPECT_FALSE(phi->src[0].kill);
+      EXPECT_FALSE(phi->src[1].kill);
+      EXPECT_TRUE(add->src[0].kill);
+      EXPECT_FALSE(add->src[1].kill);
+   }
    ralloc_free(mem);
 }
 
