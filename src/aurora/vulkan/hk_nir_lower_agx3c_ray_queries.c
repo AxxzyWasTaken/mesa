@@ -2705,7 +2705,18 @@ m5_flags_guarantee_skip_aabbs(nir_scalar s, unsigned depth)
 }
 
 static struct m5_rq_usage
-analyze_query_usage(nir_shader *shader, nir_variable *var);
+m5_rq_usage_init(void)
+{
+   return (struct m5_rq_usage){
+      .all_proceeds_ignore_aabb = true,
+      .all_inits_eager = true,
+      .all_inits_skip_aabbs = true,
+      .all_inits_no_nonopaque = true,
+   };
+}
+
+static void
+analyze_all_query_usages(nir_shader *shader, struct hash_table *usage_ht);
 
 static struct m5_rq_site
 m5_site_from_usage(const struct m5_rq_usage *u)
@@ -3222,12 +3233,20 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
     * or shadow query coalesced with a full hit query does not inherit unused
     * committed-hit SCS loads or candidate handling. */
    struct m5_rq_site **var_sites = rzalloc_array(mem_ctx, struct m5_rq_site *, n);
+   struct m5_rq_usage *var_usages = ralloc_array(mem_ctx, struct m5_rq_usage, n);
+   struct hash_table *usage_ht = _mesa_pointer_hash_table_create(mem_ctx);
    for (unsigned i = 0; i < n; ++i) {
       if (!BITSET_TEST(eligible, i))
          continue;
-      struct m5_rq_usage u = analyze_query_usage(shader, qvars[i]);
+      var_usages[i] = m5_rq_usage_init();
+      _mesa_hash_table_insert(usage_ht, qvars[i], &var_usages[i]);
+   }
+   analyze_all_query_usages(shader, usage_ht);
+   for (unsigned i = 0; i < n; ++i) {
+      if (!BITSET_TEST(eligible, i))
+         continue;
       struct m5_rq_site *s = ralloc(site_ht, struct m5_rq_site);
-      *s = m5_site_from_usage(&u);
+      *s = m5_site_from_usage(&var_usages[i]);
       var_sites[i] = s;
    }
    nir_foreach_block(block, impl) {
@@ -4122,15 +4141,12 @@ is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
    return m5_header_phis_preserved_for_aabb(blk, aabb_blk, merge_blk, latch_blk);
 }
 
-static struct m5_rq_usage
-analyze_query_usage(nir_shader *shader, nir_variable *var)
+static void
+analyze_all_query_usages(nir_shader *shader, struct hash_table *usage_ht)
 {
-   struct m5_rq_usage u = {
-      .all_proceeds_ignore_aabb = true,
-      .all_inits_eager = true,
-      .all_inits_skip_aabbs = true,
-      .all_inits_no_nonopaque = true,
-   };
+   if (usage_ht->entries == 0)
+      return;
+
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -4140,48 +4156,51 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
             if (!nir_intrinsic_is_ray_query(intr->intrinsic))
                continue;
             nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-            if (nir_deref_instr_get_variable(deref) != var)
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            struct hash_entry *e = _mesa_hash_table_search(usage_ht, var);
+            if (!e)
                continue;
+            struct m5_rq_usage *u = e->data;
             switch (intr->intrinsic) {
             case nir_intrinsic_rq_initialize: {
-               u.num_inits++;
+               u->num_inits++;
                if (!init_immediately_followed_by_proceed(intr, var))
-                  u.all_inits_eager = false;
+                  u->all_inits_eager = false;
                nir_scalar flag_s = nir_get_scalar(intr->src[2].ssa, 0);
                if (deref->deref_type != nir_deref_type_var ||
                    !m5_flags_guarantee_skip_aabbs(flag_s, 0))
-                  u.all_inits_skip_aabbs = false;
+                  u->all_inits_skip_aabbs = false;
                if (!hk_m5_rt_no_nonopaque_triangles(flag_s))
-                  u.all_inits_no_nonopaque = false;
+                  u->all_inits_no_nonopaque = false;
                struct hk_m5_rt_flag_bits fb = hk_m5_rt_analyze_flags(flag_s);
-               if (!u.flags_analyzed) {
-                  u.flag_bits = fb;
-                  u.flags_analyzed = true;
+               if (!u->flags_analyzed) {
+                  u->flag_bits = fb;
+                  u->flags_analyzed = true;
                } else {
-                  u.flag_bits.ones &= fb.ones;
-                  u.flag_bits.zeros &= fb.zeros;
+                  u->flag_bits.ones &= fb.ones;
+                  u->flag_bits.zeros &= fb.zeros;
                }
                break;
             }
             case nir_intrinsic_rq_confirm_intersection:
-               u.uses_confirm = true;
+               u->uses_confirm = true;
                break;
             case nir_intrinsic_rq_generate_intersection:
-               u.uses_generate = true;
+               u->uses_generate = true;
                break;
             case nir_intrinsic_rq_proceed:
                if (!nir_def_is_unused(&intr->def) && !is_empty_proceed_loop(intr)) {
-                  u.proceed_observable = true;
+                  u->proceed_observable = true;
                   if (!is_triangle_only_proceed_loop(intr, var))
-                     u.all_proceeds_ignore_aabb = false;
+                     u->all_proceeds_ignore_aabb = false;
                }
                break;
             case nir_intrinsic_rq_load:
                if (!nir_intrinsic_committed(intr)) {
-                  u.uses_cand_load = true;
+                  u->uses_cand_load = true;
                   if (nir_intrinsic_ray_query_value(intr) ==
                       nir_ray_query_value_intersection_candidate_aabb_opaque)
-                     u.uses_cand_aabb_opaque = true;
+                     u->uses_cand_aabb_opaque = true;
                } else {
                   switch (nir_intrinsic_ray_query_value(intr)) {
                   case nir_ray_query_value_flags:
@@ -4191,14 +4210,14 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
                   case nir_ray_query_value_intersection_type:
                      break;
                   case nir_ray_query_value_intersection_t:
-                     u.uses_comm_c0_t = true;
+                     u->uses_comm_c0_t = true;
                      break;
                   case nir_ray_query_value_intersection_barycentrics:
                   case nir_ray_query_value_intersection_primitive_index:
-                     u.uses_comm_c0_full = true;
+                     u->uses_comm_c0_full = true;
                      break;
                   default:
-                     u.uses_comm_c1 = true;
+                     u->uses_comm_c1 = true;
                      break;
                   }
                }
@@ -4209,7 +4228,6 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
          }
       }
    }
-   return u;
 }
 
 static struct m5_rq_site
@@ -4300,11 +4318,11 @@ m5_single_proceed_index(nir_shader *shader, nir_variable *var)
 
 static void
 add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
-          const struct hk_m5_rt_hw_config *hw, bool hw_overlap,
-          bool short_stack, unsigned *next_qid)
+          const struct m5_rq_usage *usage, const struct hk_m5_rt_hw_config *hw,
+          bool hw_overlap, bool short_stack, unsigned *next_qid)
 {
    const bool use_hw = hw != NULL;
-   struct m5_rq_usage u = analyze_query_usage(shader, var);
+   const struct m5_rq_usage u = *usage;
    struct m5_rq_site site = m5_site_from_usage(&u);
    /* Hardware queries with no overlapping active traversal intervals have no
     * hw_owner contention, handle subnormal and zero-length directions on
@@ -4447,10 +4465,31 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
 
    unsigned next_qid = 0;
    struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *usage_ht = _mesa_pointer_hash_table_create(ht);
 
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (var->data.ray_query) {
-         add_query(shader, var, ht, active_hw, hw_overlap, short_stack, &next_qid);
+         struct m5_rq_usage *u = ralloc(usage_ht, struct m5_rq_usage);
+         *u = m5_rq_usage_init();
+         _mesa_hash_table_insert(usage_ht, var, u);
+      }
+   }
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_variable_in_list(var, &impl->locals) {
+         if (var->data.ray_query) {
+            struct m5_rq_usage *u = ralloc(usage_ht, struct m5_rq_usage);
+            *u = m5_rq_usage_init();
+            _mesa_hash_table_insert(usage_ht, var, u);
+         }
+      }
+   }
+   analyze_all_query_usages(shader, usage_ht);
+
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query) {
+         struct hash_entry *e = _mesa_hash_table_search(usage_ht, var);
+         add_query(shader, var, ht, e->data, active_hw, hw_overlap,
+                   short_stack, &next_qid);
          progress = true;
       }
    }
@@ -4458,7 +4497,9 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_variable_in_list(var, &impl->locals) {
          if (var->data.ray_query) {
-            add_query(shader, var, ht, active_hw, hw_overlap, short_stack, &next_qid);
+            struct hash_entry *e = _mesa_hash_table_search(usage_ht, var);
+            add_query(shader, var, ht, e->data, active_hw, hw_overlap,
+                      short_stack, &next_qid);
             progress = true;
          }
       }
