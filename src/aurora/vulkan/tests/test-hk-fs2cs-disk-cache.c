@@ -247,6 +247,140 @@ check_lifecycle(struct hk_device *dev)
    free(fs.fs2cs_nir);
 }
 
+static nir_shader *
+make_mrt_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fs2cs_mrt_vs");
+   nir_io_semantics pos_in = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1};
+   nir_def *pos = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 0,
+                                 .io_semantics = pos_in,
+                                 .dest_type = nir_type_float32);
+   nir_io_semantics pos_out = {.location = VARYING_SLOT_POS, .num_slots = 1};
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .io_semantics = pos_out,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_io_semantics in_sem = {
+         .location = VERT_ATTRIB_GENERIC1 + i,
+         .num_slots = 1,
+      };
+      nir_def *c = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 1 + i,
+                                  .io_semantics = in_sem,
+                                  .dest_type = nir_type_float32);
+      nir_io_semantics out_sem = {
+         .location = VARYING_SLOT_VAR0 + i,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, c, nir_imm_int(&b, 0), .base = i,
+                       .io_semantics = out_sem, .write_mask = 0xf,
+                       .src_type = nir_type_float32);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   nir_validate_shader(b.shader, "make_mrt_vs");
+   return b.shader;
+}
+
+static nir_shader *
+make_mrt_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs_mrt_fs");
+   nir_def *bary =
+      nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *v[8];
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_io_semantics in_sem = {
+         .location = VARYING_SLOT_VAR0 + i,
+         .num_slots = 1,
+      };
+      v[i] = nir_load_interpolated_input(&b, 4, 32, bary, nir_imm_int(&b, 0),
+                                         .base = i, .io_semantics = in_sem,
+                                         .dest_type = nir_type_float32);
+   }
+   nir_def *acc = v[0];
+   for (unsigned i = 1; i < 8; ++i)
+      acc = nir_fadd(&b, acc, v[i]);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *c = nir_ffma(&b, acc, v[i], v[i + 4]);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0 + i,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, c, nir_imm_int(&b, 0), .base = i,
+                       .io_semantics = out_sem, .write_mask = 0xf,
+                       .src_type = nir_type_float32);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   nir_validate_shader(b.shader, "make_mrt_fs");
+   return b.shader;
+}
+
+static void
+check_g18g_mrt_scratch(struct hk_device *dev)
+{
+   const enum agx_chip saved_chip = dev->dev.chip;
+   const uint64_t saved_features = dev->dev.params.features;
+   struct disk_cache *saved_cache = dev->vk.physical->disk_cache;
+
+   dev->vk.physical->disk_cache = NULL;
+   dev->dev.chip = AGX_CHIP_G18G;
+
+   struct hk_fs2cs_key key = {
+      .vs_id = 900,
+      .fs_id = 901,
+      .num_verts = 6,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 4,
+      .pbe_set = 2,
+      .attribs_read = 0x1ff,
+      .rts = {
+         make_rt_key(HK_FS2CS_RT_FLOAT, 0),
+         make_rt_key(HK_FS2CS_RT_FLOAT, 1),
+         make_rt_key(HK_FS2CS_RT_FLOAT, 2),
+         make_rt_key(HK_FS2CS_RT_FLOAT, 3),
+      },
+      .dynamic_strides = 1,
+      .attribs = {
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {.format = PIPE_FORMAT_R32G32B32A32_FLOAT},
+      },
+   };
+
+   nir_shader *vs = make_mrt_vs(), *fs = make_mrt_fs();
+
+   /* With G18 compute scratch enabled, the 3-MRT fused shader spills cleanly
+    * instead of refusing RA and falling back to VDM. */
+   dev->dev.params.features = saved_features | DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   nir_shader *cs_ok =
+      hk_nir_build_fs2cs(vs, fs, &key, (struct agx_robustness){0}, NULL);
+   CHECK(cs_ok);
+   struct hk_shader *shader = hk_fs2cs_compile_shader(dev, cs_ok, 3);
+   CHECK(shader && shader->compiled && shader->only_linked &&
+         shader->only_linked->b.bo && shader->b.info.scratch_size > 0);
+   hk_fs2cs_destroy_shader(dev, shader);
+
+   /* Without G18 compute scratch support, has_scratch stays false and the
+    * over-budget shader refuses cleanly rather than emitting unlaunchable spills. */
+   dev->dev.params.features = saved_features & ~DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   nir_shader *cs_no =
+      hk_nir_build_fs2cs(vs, fs, &key, (struct agx_robustness){0}, NULL);
+   CHECK(cs_no);
+   CHECK(!hk_fs2cs_compile_shader(dev, cs_no, 3));
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+   dev->dev.chip = saved_chip;
+   dev->dev.params.features = saved_features;
+   dev->vk.physical->disk_cache = saved_cache;
+}
+
 static void
 check_controls(struct hk_device *dev, const struct hk_shader *original)
 {
@@ -264,6 +398,11 @@ check_controls(struct hk_device *dev, const struct hk_shader *original)
    b = build(dev, key, 3, TEST_FS_UINT_SOLID, MISS);
    hk_fs2cs_destroy_shader(dev, b);
    dev->dev.compute_placement = !dev->dev.compute_placement;
+
+   dev->dev.params.features ^= DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+   b = build(dev, key, 3, TEST_FS_UINT_SOLID, MISS);
+   hk_fs2cs_destroy_shader(dev, b);
+   dev->dev.params.features ^= DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
 
    /* Output suppression must not reuse the program that writes RT0. */
    struct hk_fs2cs_key other = key;
@@ -292,6 +431,7 @@ check_controls(struct hk_device *dev, const struct hk_shader *original)
       hk_fs2cs_destroy_shader(dev, b);
    }
    fault = NORMAL;
+   check_g18g_mrt_scratch(dev);
    check_lifecycle(dev);
 }
 

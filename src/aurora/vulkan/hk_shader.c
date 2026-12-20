@@ -16896,7 +16896,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                const union hk_key *key, enum hk_feature_key features,
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
                nir_xfb_info *xfb_info, unsigned set_count,
-               uint8_t static_set_mask, bool keep_mono, bool fast_compile)
+               uint8_t static_set_mask, bool keep_mono, bool fast_compile,
+               bool allow_internal_scratch)
 {
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const bool reads_images = hk_shader_reads_images(nir);
@@ -17722,13 +17723,19 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       nir->info.stage == MESA_SHADER_COMPUTE ||
       nir->info.stage == MESA_SHADER_GEOMETRY ||
       nir->info.stage == MESA_SHADER_TESS_CTRL;
+   const bool allow_scratch =
+      (!nir->info.internal ||
+       (allow_internal_scratch && hk_compute_launch_takes_scratch(&dev->dev))) &&
+      !hk_vertex_program_lacks_scratch(
+         nir->info.stage, sw_stage,
+         hk_queue_lacks_vertex_scratch(&dev->dev));
    uint32_t max_scratch_B = AGX3_G17P_MAX_SPILL_B;
-   if (!nir->info.internal) {
+   if (allow_scratch) {
       if (!agx_chip_agx3_path(dev->dev.chip))
          max_scratch_B = 2u * AGX_NUM_MODELED_REGS;
       else if (cdm_stage && agx_chip_native_agx3(dev->dev.chip))
          max_scratch_B = AGX3_G17P_MAX_COMPUTE_SPILL_B;
-      else if (cdm_stage && agx_chip_g17_m5(dev->dev.chip))
+      else if (cdm_stage && agx_chip_hal300_path(dev->dev.chip))
          max_scratch_B = 1u << 16;
       else if (hw)
          max_scratch_B = hk_graphics_max_scratch_B(&dev->dev, nir->info.stage);
@@ -17740,10 +17747,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                                  !shader->info.agx3_storage_image.write_only,
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
-      .has_scratch = !nir->info.internal &&
-                     !hk_vertex_program_lacks_scratch(
-                        nir->info.stage, sw_stage,
-                        hk_queue_lacks_vertex_scratch(&dev->dev)),
+      .has_scratch = allow_scratch,
       .max_scratch_B = max_scratch_B,
       .optional_spills =
          !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&
@@ -18275,7 +18279,8 @@ hk_compile_first_fan_variant(struct hk_device *dev,
    VkResult result =
       hk_compile_nir_impl(dev, pAllocator, nir, shader_flags, rs, &fan_key,
                           features, variant, MESA_SHADER_FRAGMENT, hw, NULL,
-                          set_count, static_set_mask, true, fast_compile);
+                          set_count, static_set_mask, true, fast_compile,
+                          false);
    if (result == VK_SUCCESS && !hk_first_fan_variant_matches(main, variant))
       result = vk_errorf(dev, VK_ERROR_UNKNOWN,
                          "first-provoking-fan fragment form differs from "
@@ -18330,7 +18335,7 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
-                                        true, fast_compile);
+                                        true, fast_compile, false);
    if (fan_nir && result == VK_SUCCESS &&
        shader->info.fs.needs_first_fan_variant) {
       result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
@@ -18358,7 +18363,8 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
    VkResult variant_result =
       hk_compile_nir_impl(dev, pAllocator, alternate, shader_flags, rs,
                           &static_key, features, variant, sw_stage, hw,
-                          xfb_info, set_count, static_set_mask, false, false);
+                          xfb_info, set_count, static_set_mask, false, false,
+                          false);
    /* Draws bind the main's first-provoking-fan form ahead of this one
     * (hk_bound_fs()), so its folded select needs no form of its own. */
    variant->info.fs.needs_first_fan_variant = false;
@@ -29846,6 +29852,7 @@ hk_fs2cs_disk_key(struct hk_device *dev, nir_shader *nir,
    const uint32_t target[] = {
       0x01020304, /* Native byte order of the serialized shader. */
       hk_sparse_bda_guarded(dev),
+      hk_compute_launch_takes_scratch(&dev->dev),
       device.chip, device.encoding, device.soft_fault,
       device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
    };
@@ -29963,9 +29970,9 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
    else
       agx_preprocess_nir_native(cs_nir, dev->dev.chip);
 
-   VkResult result = hk_compile_nir(dev, NULL, cs_nir, 0, &default_rs, NULL, 0,
-                                    cs, MESA_SHADER_COMPUTE, true, NULL,
-                                    set_count, 0);
+   VkResult result = hk_compile_nir_impl(dev, NULL, cs_nir, 0, &default_rs,
+                                         NULL, 0, cs, MESA_SHADER_COMPUTE, true,
+                                         NULL, set_count, 0, true, false, true);
    if (result != VK_SUCCESS || !cs->only_linked || !cs->only_linked->b.bo) {
       hk_shader_destroy(dev, cs, true);
       free(cs);
