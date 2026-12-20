@@ -106,6 +106,36 @@ reuse_flat_shared_phase(nir_instr *begin, nir_instr *end)
 }
 
 static bool
+flat_phase_has_two_loads(nir_instr *begin, nir_instr *end)
+{
+   unsigned count = 0;
+   for (nir_instr *instr = nir_instr_next(begin); instr != end;
+        instr = nir_instr_next(instr)) {
+      if (plain_shared_load(instr) && ++count >= 2)
+         return true;
+   }
+   return false;
+}
+
+static bool
+impl_has_flat_shared_phase_candidate(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_instr *begin = NULL;
+      nir_foreach_instr(instr, block) {
+         if (agx_nir_is_shared_phase_barrier(instr)) {
+            if (begin && flat_phase_has_two_loads(begin, instr))
+               return true;
+            begin = instr;
+         } else if (begin && instr_writes_shared_or_syncs(instr)) {
+            begin = NULL;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
 cse_flat_shared_phases(nir_block *block)
 {
    if (block->divergent)
@@ -115,7 +145,7 @@ cse_flat_shared_phases(nir_block *block)
    nir_instr *begin = NULL;
    nir_foreach_instr(instr, block) {
       if (agx_nir_is_shared_phase_barrier(instr)) {
-         if (begin)
+         if (begin && flat_phase_has_two_loads(begin, instr))
             progress |= reuse_flat_shared_phase(begin, instr);
          begin = instr;
       } else if (begin && instr_writes_shared_or_syncs(instr)) {
@@ -133,12 +163,18 @@ bool
 agx_nir_opt_shared_flat_phase_cse(nir_shader *nir)
 {
    bool any = false;
-   nir_divergence_analysis(nir);
+   const nir_divergence_options div_opts =
+      nir->options ? nir->options->divergence_analysis_options : 0;
+
    nir_foreach_function_impl(impl, nir) {
-      if (impl->function->is_preamble) {
+      if (impl->function->is_preamble ||
+          !impl_has_flat_shared_phase_candidate(impl)) {
          nir_no_progress(impl);
          continue;
       }
+
+      if (!(impl->valid_metadata & nir_metadata_divergence))
+         nir_divergence_analysis_impl(impl, div_opts);
 
       bool progress = false;
       nir_foreach_block(block, impl)
@@ -913,6 +949,24 @@ pair_reads_in_cf_list(nir_builder *b, struct hash_table **ranges,
    return progress;
 }
 
+static bool
+impl_has_shared_vec2_candidate(nir_function_impl *impl)
+{
+   unsigned barriers = 0;
+   unsigned loads = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (agx_nir_is_shared_phase_barrier(instr))
+            barriers++;
+         else if (plain_shared_load(instr))
+            loads++;
+         if (barriers >= 2 && loads >= 2)
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Track convergent phases between two workgroup shared fences where no lane
  * writes shared memory: both straight-line intervals within a convergent block
  * and read-only `if` regions sandwiched between workgroup shared fences (such
@@ -926,11 +980,18 @@ agx_nir_opt_shared_vec2(nir_shader *shader)
       return false;
 
    bool any = false;
+   const nir_divergence_options div_opts =
+      shader->options ? shader->options->divergence_analysis_options : 0;
+
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble) {
+      if (impl->function->is_preamble ||
+          !impl_has_shared_vec2_candidate(impl)) {
          nir_no_progress(impl);
          continue;
       }
+
+      if (!(impl->valid_metadata & nir_metadata_divergence))
+         nir_divergence_analysis_impl(impl, div_opts);
 
       struct hash_table *ranges = NULL;
       nir_builder b = nir_builder_create(impl);
