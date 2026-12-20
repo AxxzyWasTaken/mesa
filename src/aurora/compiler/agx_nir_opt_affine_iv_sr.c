@@ -2632,14 +2632,49 @@ prune_dead_on_exit_cf_list(nir_builder *b, struct exec_list *list)
    return progress;
 }
 
+static bool
+cf_list_has_loop(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop(&nif->then_list) ||
+             cf_list_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_affine_iv_sr(nir_shader *shader)
 {
-   bool progress = false;
-   nir_divergence_analysis(shader);
-
+   bool any_loops = false;
+   bool need_divergence = false;
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble) {
+      if (impl->function->is_preamble)
+         continue;
+      if (cf_list_has_loop(&impl->body)) {
+         any_loops = true;
+         if (!(impl->valid_metadata & nir_metadata_divergence))
+            need_divergence = true;
+      }
+   }
+
+   if (!any_loops) {
+      nir_foreach_function_impl(impl, shader)
+         nir_no_progress(impl);
+      return false;
+   }
+
+   if (need_divergence)
+      nir_divergence_analysis(shader);
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble || !cf_list_has_loop(&impl->body)) {
          nir_no_progress(impl);
          continue;
       }

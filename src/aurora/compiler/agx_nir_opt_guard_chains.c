@@ -1878,23 +1878,56 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
    return progress;
 }
 
+static void
+cf_list_scan_ifs(struct exec_list *list, bool in_if, bool *has_nested_if,
+                 bool *has_sibling_ifs)
+{
+   unsigned ifs_in_list = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         if (in_if)
+            *has_nested_if = true;
+         if (++ifs_in_list >= 2)
+            *has_sibling_ifs = true;
+         if (*has_nested_if && *has_sibling_ifs)
+            return;
+         nir_if *nif = nir_cf_node_as_if(node);
+         cf_list_scan_ifs(&nif->then_list, true, has_nested_if,
+                          has_sibling_ifs);
+         cf_list_scan_ifs(&nif->else_list, true, has_nested_if,
+                          has_sibling_ifs);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         cf_list_scan_ifs(&loop->body, false, has_nested_if, has_sibling_ifs);
+      }
+   }
+}
+
 bool
 agx_nir_opt_guard_chains(nir_shader *shader)
 {
    bool pre_progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      bool has_nested_if = false, has_sibling_ifs = false;
+      cf_list_scan_ifs(&impl->body, false, &has_nested_if, &has_sibling_ifs);
+      if (!has_nested_if && !has_sibling_ifs) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
       nir_metadata_require(impl, nir_metadata_dominance);
-      if (fuse_nested_guards_in_list(&b, &impl->body)) {
+      if (has_nested_if && fuse_nested_guards_in_list(&b, &impl->body)) {
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_none);
-         nir_metadata_require(impl, nir_metadata_dominance);
+         if (has_sibling_ifs)
+            nir_metadata_require(impl, nir_metadata_dominance);
       }
 
-      if (hoist_independent_blocks_in_list(&impl->body)) {
+      if (has_sibling_ifs && hoist_independent_blocks_in_list(&impl->body)) {
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_none);
       }
@@ -1911,8 +1944,14 @@ agx_nir_opt_guard_chains(nir_shader *shader)
 
    bool coalesce_progress = false;
    nir_foreach_function_impl(impl, shader) {
-      nir_builder b = nir_builder_create(impl);
+      bool has_nested_if = false, has_sibling_ifs = false;
+      cf_list_scan_ifs(&impl->body, false, &has_nested_if, &has_sibling_ifs);
+      if (!has_sibling_ifs) {
+         nir_no_progress(impl);
+         continue;
+      }
 
+      nir_builder b = nir_builder_create(impl);
       nir_metadata_require(impl, nir_metadata_dominance |
                                     nir_metadata_divergence);
       if (coalesce_adjacent_ifs_in_list(&b, &impl->body)) {

@@ -1807,4 +1807,42 @@ TEST(GuardChains, CoalesceIdenticalConditionEliminatesRedundantInnerIfs)
    ralloc_free(b.shader);
 }
 
+TEST(GuardChains, LazyMetadataPreservationFastPaths)
+{
+   /* Single-if loop-free shader (no nested ifs, no sibling ifs, no loops):
+    * guard_chains, unswitch_affine_bounds, affine_iv_sr, and shifted_index
+    * must all short-circuit without forcing dominance or divergence analyses. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lazy-metadata-fastpaths");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 4);
+
+   nir_if *nif = nir_push_if(&b, nir_ult(&b, gid, limit));
+   nir_store_global(&b, nir_iadd_imm(&b, gid, 1), out_ptr, .align_mul = 4);
+   nir_pop_if(&b, nif);
+
+   b.impl->valid_metadata = nir_metadata_none;
+
+   EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+   EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                        (nir_metadata_dominance | nir_metadata_divergence)),
+             0u);
+
+   EXPECT_FALSE(agx_nir_opt_unswitch_affine_bounds(b.shader));
+   EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                        (nir_metadata_dominance | nir_metadata_divergence)),
+             0u);
+
+   EXPECT_FALSE(agx_nir_opt_affine_iv_sr(b.shader));
+   EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                        (nir_metadata_dominance | nir_metadata_divergence |
+                         nir_metadata_block_index)),
+             0u);
+
+   EXPECT_FALSE(agx_nir_opt_shifted_index(b.shader, UINT64_C(1) << 31));
+   nir_validate_shader(b.shader, "after lazy-metadata-fastpaths");
+   ralloc_free(b.shader);
+}
+
 } // namespace
