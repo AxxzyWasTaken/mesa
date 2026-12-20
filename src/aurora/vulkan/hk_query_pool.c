@@ -1644,11 +1644,11 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       /* The counters are written by the geometry helpers in the
        * pre-graphics stream of the render that draws. The general compute
        * stream is not ordered after that stream: it stays open across
-       * render begins and need not wait on later pre-graphics work. On M5,
-       * publish availability after the helpers in the same pre-graphics
-       * stream, or after the graphics work when the current render has no
-       * such stream (or there is no current render). */
-      if (agx_chip_g17_m5(dev->dev.chip)) {
+       * render begins and need not wait on later pre-graphics work. On HAL300
+       * (M5 and G18G), publish availability after the helpers in the same
+       * pre-graphics stream, or after the graphics work when the current
+       * render has no such stream (or there is no current render). */
+      if (agx_chip_hal300_path(dev->dev.chip)) {
          if (cmd->current_cs.gfx && cmd->current_cs.pre_gfx)
             pre_gfx = true;
          else
@@ -3285,7 +3285,7 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
    const uint64_t start_ns = os_time_get_nano();
    const uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
    const uint64_t spin_deadline_ns = MIN2(start_ns + 20000ull, abs_timeout_ns);
-   const bool victims = agx_chip_g17_m5(dev->dev.chip);
+   const bool victims = agx_chip_hal300_path(dev->dev.chip);
    uint64_t sleep_ns = 10000; /* 10 us initial backoff, capped at 250 us */
    uint64_t next_idle_check_ns = 0;
 

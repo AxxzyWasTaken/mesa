@@ -3195,7 +3195,7 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
 }
 
 /* Whether every queue on dev has drained its GPU submissions and every other
- * queue's host-qcopy worker is idle. Used on M5 (agx_chip_g17_m5) to detect
+ * queue's host-qcopy worker is idle. Used on HAL300 (M5 and G18G) to detect
  * survivable GPU recovery victims that completed with error without writing
  * their timestamp slots, matching hk_queues_idle() in hk_query_pool.c. */
 static bool
@@ -3242,7 +3242,7 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
    __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
-   const bool victims = dev && agx_chip_g17_m5(dev->dev.chip);
+   const bool victims = dev && agx_chip_hal300_path(dev->dev.chip);
 
    for (unsigned i = 0; i < op_count; ++i) {
       const struct hk_host_qcopy_op *op = &ops[i];
@@ -3260,10 +3260,11 @@ hk_host_qcopy_execute_ops_ex(struct hk_device *dev,
 
          if (unlikely(!avail && wait && dev)) {
             /* Honor VK_QUERY_RESULT_WAIT_BIT until the slot becomes available,
-             * the device is lost, or the worker is shutting down. On M5, also
-             * detect survivable GPU recovery victims (matching
-             * hk_query_wait_for_available()) so a victim command that never
-             * writes its timestamp cannot permanently deadlock the worker. */
+             * the device is lost, or the worker is shutting down. On HAL300
+             * (M5 and G18G), also detect survivable GPU recovery victims
+             * (matching hk_query_wait_for_available()) so a victim command that
+             * never writes its timestamp cannot permanently deadlock the
+             * worker. */
             uint32_t spins = 0;
             uint64_t sleep_ns = 10000;
             uint64_t next_status_check = 0;
