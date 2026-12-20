@@ -1389,7 +1389,10 @@ hk_get_device_properties(const struct agx_device *dev,
          features->cooperativeMatrixFlexibleDimensions ? 256 : 0,
       .apiVersion = hk_get_vk_version(),
       .driverVersion = vk_get_driver_version(),
-      .vendorID = instance->drirc.debug.force_vk_vendor ?: VK_VENDOR_ID_MESA,
+      /* Default to Apple's 16-bit PCI vendor ID so runtimes that skip
+       * non-PCI vendor IDs (>= 0x10000), such as Wine/Proton adapter LUID
+       * assignment, recognize the device. */
+      .vendorID = instance->drirc.debug.force_vk_vendor ?: 0x106b,
       .deviceID = dev->params.chip_id,
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
 
