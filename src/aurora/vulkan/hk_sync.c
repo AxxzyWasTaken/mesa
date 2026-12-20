@@ -4160,7 +4160,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (slot == &cmd->current_cs.gfx && cmd->current_cs.cs &&
           cs->sync.dep[HK_SYNC_CDM].cut == cmd->current_cs.cs) {
          const bool defer_fs2cs =
-            dev && agx_chip_g17_m5(dev->dev.chip) && hk_fs2cs_enabled() &&
+            dev && agx_chip_hal300_path(dev->dev.chip) && hk_fs2cs_enabled() &&
             hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) && st->in_pass &&
             st->pass_vdm == cs && cs->stats.cmds == 0 &&
             cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta;
@@ -4592,7 +4592,7 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
    const uint16_t kinds = stream_kind(cmd, &cmd->current_cs.cs, true);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (dev && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
+   if (dev && agx_chip_hal300_path(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
        (!(kinds & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) ||
         (kinds & ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE)) ||
         cmd->state.as_build_recording)) {
@@ -6941,7 +6941,7 @@ hk_sync_first_render_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
        * draw, EndGraphics, or subsequent non-FS2CS compute closes it before
        * anything can extend it ahead of a surviving render. */
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      if (agx_chip_g17_m5(dev->dev.chip) && hk_fs2cs_enabled() &&
+      if (agx_chip_hal300_path(dev->dev.chip) && hk_fs2cs_enabled() &&
           hk_fs2cs_cs_coalesceable(open) && cs->stats.cmds == 0 &&
           cs->g17p_pass_begins &&
           cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta)

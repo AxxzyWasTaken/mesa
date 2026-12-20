@@ -3518,7 +3518,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
    const bool fs2cs_stream =
-      cs && agx_chip_g17_m5(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
+      cs && agx_chip_hal300_path(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX);
    const bool no_cache_flush =
       hk_cdm_war_exec_only_enabled() &&
       !HK_PERF(dev, FULLCDMBARRIER) &&

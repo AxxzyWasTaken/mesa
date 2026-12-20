@@ -530,7 +530,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                         int32_t vertex_offset, uint32_t first_instance)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_g17_m5(dev->dev.chip) || !hk_fs2cs_enabled())
+   if (!agx_chip_hal300_path(dev->dev.chip) || !hk_fs2cs_enabled())
       return false;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -1227,6 +1227,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       fs2cs_shader_has_late_lazy_source(fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
+      if (agx_chip_is_agx3d(dev->dev.chip)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
+         return false;
+      }
       vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
       fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
       if (!vs_ref || !fs_ref) {

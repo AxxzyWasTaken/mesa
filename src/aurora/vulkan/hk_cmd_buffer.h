@@ -7745,7 +7745,7 @@ hk_fs2cs_end_deferred_cdm(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (unlikely(cmd->current_cs.gfx && cmd->current_cs.cs && dev &&
-                agx_chip_g17_m5(dev->dev.chip) &&
+                agx_chip_hal300_path(dev->dev.chip) &&
                 cmd->current_cs.gfx->sync.dep[HK_SYNC_CDM].cut ==
                    cmd->current_cs.cs))
       hk_cmd_buffer_end_compute(cmd);
@@ -8402,6 +8402,12 @@ bool hk_m5_compute_uniform_dma_ranges_for_bind_point(
 bool hk_m5_compute_uniform_dma_ranges(
    struct hk_cmd_buffer *cmd, const struct hk_shader *s, uint64_t root_ptr,
    struct agx3_ioto_uniform_range *ranges, size_t capacity, size_t *count);
+bool hk_fs2cs_build_uniform_ranges(
+   struct hk_cmd_buffer *cmd,
+   const struct hk_root_descriptor_table *root_copy,
+   struct hk_shader *s, uint64_t root_gpu, uint64_t texture_pointers,
+   struct agx3_ioto_uniform_range *ranges, size_t max_ranges,
+   size_t *count_out);
 
 int8_t hk_g17p_dma_set_index(const struct hk_shader *s);
 uint64_t hk_g17p_dma_set_base(const struct hk_cmd_buffer *cmd,

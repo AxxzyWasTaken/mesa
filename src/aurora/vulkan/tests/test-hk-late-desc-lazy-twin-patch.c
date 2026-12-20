@@ -2597,6 +2597,59 @@ test_fs2cs_late_desc_lazy_twin_patch(void)
    free(f);
 }
 
+/* On G18G, agx_chip_direct_compute_uniform_dma() is true, so FS2CS must skip
+ * compute-bind-point DMA spans in hk_g17p_compute_uniform_ranges() and append
+ * each graphics-bind-point DMA span exactly once. */
+static void
+test_g18g_fs2cs_uniform_dma_no_duplicate(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   CHECK(agx_chip_direct_compute_uniform_dma(f->dev.dev.chip));
+
+   struct hk_shader shader = {0};
+   shader.info.stage = MESA_SHADER_COMPUTE;
+   shader.info.agx3_root_uniform = 0;
+   shader.b.info.agx3_uniform_dma_count = 1;
+   shader.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = 4, /* root + 4 -> descriptor set 0 */
+      .offset_B = 16,
+      .dest = 32,
+      .halfs = 8,
+   };
+
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = UINT64_C(0x74000000);
+   root_copy.sets[0] = UINT64_C(0x77000000);
+   f->cmd.state.gfx.descriptors.root.sets[0] = UINT64_C(0x77000000);
+
+   const uint64_t compute_cases[2] = {0, UINT64_C(0x55000000)};
+   for (unsigned ci = 0; ci < 2; ++ci) {
+      f->cmd.state.cs.descriptors.root.sets[0] = compute_cases[ci];
+
+      struct agx3_ioto_uniform_range ranges[16];
+      size_t count = 0;
+      CHECK(hk_fs2cs_build_uniform_ranges(&f->cmd, &root_copy, &shader,
+                                          root_copy.root_desc_addr, 0, ranges,
+                                          ARRAY_SIZE(ranges), &count));
+
+      unsigned dma_matches = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         if (ranges[i].start_halfs == 32) {
+            dma_matches++;
+            CHECK(ranges[i].size_halfs == 8);
+            CHECK(ranges[i].address == UINT64_C(0x77000010));
+         }
+      }
+      CHECK(dma_matches == 1);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -2628,6 +2681,7 @@ main(void)
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
    test_fs2cs_late_desc_lazy_twin_patch();
+   test_g18g_fs2cs_uniform_dma_no_duplicate();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

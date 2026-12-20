@@ -19415,7 +19415,7 @@ hk_compile_fs_sample_variant(struct hk_device *dev,
 
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
-   if (samples == 1 && agx_chip_g17_m5(dev->dev.chip) &&
+   if (samples == 1 && agx_chip_hal300_path(dev->dev.chip) &&
        !src->has_input_attachments && hk_fs2cs_fs_eligible(nir, NULL)) {
       hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
    }
@@ -19918,7 +19918,7 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
    if (reopt->sw_stage == MESA_SHADER_FRAGMENT &&
-       agx_chip_g17_m5(dev->dev.chip) &&
+       agx_chip_hal300_path(dev->dev.chip) &&
        hk_fs2cs_fs_eligible(nir, NULL)) {
       hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
    }
@@ -23740,7 +23740,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   shader->info.vs.attrib_components_read);
 
          if (hw && sw_stage == MESA_SHADER_VERTEX &&
-             agx_chip_g17_m5(dev->dev.chip) &&
+             agx_chip_hal300_path(dev->dev.chip) &&
              hk_fs2cs_vs_eligible(clone)) {
             if (hk_serialize_nested_nir(clone, &shader->fs2cs_nir,
                                         &shader->fs2cs_nir_size)) {
@@ -23906,7 +23906,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       void *fs2cs_nir = NULL;
       size_t fs2cs_nir_size = 0;
       if (sw_stage == MESA_SHADER_FRAGMENT &&
-          agx_chip_g17_m5(dev->dev.chip) &&
+          agx_chip_hal300_path(dev->dev.chip) &&
           hk_fs2cs_fs_eligible(nir, NULL)) {
          hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
       }
@@ -27980,7 +27980,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                              !agx_chip_agx3bc_path(dev->dev.chip))) ||
        (has_fs2cs_nir &&
         ((stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) ||
-         !agx_chip_g17_m5(dev->dev.chip))) ||
+         !agx_chip_hal300_path(dev->dev.chip))) ||
        (has_source && !sample_variants) ||
        (m5_sample_variants &&
         (!sample_variants || !agx_chip_g17_m5(dev->dev.chip))) ||
