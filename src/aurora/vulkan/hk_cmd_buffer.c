@@ -1576,7 +1576,9 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.conditional = hk_conditional_render_replay_state(
          &primary_conditional, secondary->state.conditional.inherited);
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
-      /* Copies queued by the secondary end with it. */
+      /* Copies and deferred FS2CS draws queued by the secondary end with it,
+       * before restoring conditional state and invalidating graphics state. */
+      hk_fs2cs_flush_pending(cmd);
       hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }

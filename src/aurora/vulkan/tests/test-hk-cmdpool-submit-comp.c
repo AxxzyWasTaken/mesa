@@ -33,6 +33,30 @@ static unsigned fake_syncobj_destroys = 0;
 
 int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int __wrap_drmSyncobjDestroy(int fd, uint32_t handle);
+void __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+void __real_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+
+static bool wrap_fs2cs_flush_intercept;
+static unsigned wrap_fs2cs_flush_calls;
+static bool wrap_fs2cs_flush_saw_vs[4];
+static bool wrap_fs2cs_flush_saw_cond_active[4];
+
+void
+__wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
+{
+   if (wrap_fs2cs_flush_intercept) {
+      assert(cmd->state.fs2cs.pending);
+      assert(wrap_fs2cs_flush_calls < ARRAY_SIZE(wrap_fs2cs_flush_saw_vs));
+      wrap_fs2cs_flush_saw_vs[wrap_fs2cs_flush_calls] =
+         cmd->state.gfx.shaders[MESA_SHADER_VERTEX] != NULL;
+      wrap_fs2cs_flush_saw_cond_active[wrap_fs2cs_flush_calls] =
+         cmd->state.conditional.active;
+      wrap_fs2cs_flush_calls++;
+      cmd->state.fs2cs.pending = false;
+      return;
+   }
+   __real_hk_fs2cs_flush_pending_slow(cmd);
+}
 
 int
 __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
@@ -1618,6 +1642,7 @@ static unsigned secondary_replay_calls;
 static bool secondary_replay_cond_active[4];
 static uint64_t secondary_replay_cond_addr[4];
 static float secondary_replay_line_width[4];
+static struct hk_api_shader *secondary_replay_mock_vs;
 
 static VKAPI_ATTR void VKAPI_CALL
 mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
@@ -1629,6 +1654,15 @@ mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
    secondary_replay_cond_addr[secondary_replay_calls] =
       cmd->state.conditional.address;
    secondary_replay_line_width[secondary_replay_calls] = lineWidth;
+   if (secondary_replay_mock_vs) {
+      /* Simulate a secondary command buffer leaving a deferred FS2CS draw
+       * armed on the primary with bound graphics shaders; hk_CmdExecuteCommands
+       * must flush it before restoring conditional state and invalidating
+       * graphics state. */
+      cmd->used_gfx = true;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = secondary_replay_mock_vs;
+      cmd->state.fs2cs.pending = true;
+   }
    secondary_replay_calls++;
 }
 
@@ -1747,6 +1781,11 @@ test_secondary_cmd_buffer_lifecycle(void)
    primary->state.conditional.inverted = false;
 
    secondary_replay_calls = 0;
+   struct hk_api_shader mock_vs;
+   memset(&mock_vs, 0, sizeof(mock_vs));
+   secondary_replay_mock_vs = &mock_vs;
+   wrap_fs2cs_flush_intercept = true;
+   wrap_fs2cs_flush_calls = 0;
    VkCommandBuffer secs[2] = {
       hk_cmd_buffer_to_handle(sec_inh),
       hk_cmd_buffer_to_handle(sec_noinh),
@@ -1760,6 +1799,16 @@ test_secondary_cmd_buffer_lifecycle(void)
    assert(secondary_replay_line_width[1] == 4.0f);
    assert(primary->state.conditional.active);
    assert(primary->state.conditional.address == 0xdeadbeef00ULL);
+   /* Each secondary's deferred FS2CS draw must be flushed while its VS and
+    * conditional-rendering state are still active, before graphics state is
+    * invalidated at the end of hk_CmdExecuteCommands(). */
+   assert(wrap_fs2cs_flush_calls == 2);
+   assert(wrap_fs2cs_flush_saw_vs[0] && wrap_fs2cs_flush_saw_cond_active[0]);
+   assert(wrap_fs2cs_flush_saw_vs[1] && !wrap_fs2cs_flush_saw_cond_active[1]);
+   assert(!primary->state.fs2cs.pending);
+   assert(primary->state.gfx.shaders[MESA_SHADER_VERTEX] == NULL);
+   wrap_fs2cs_flush_intercept = false;
+   secondary_replay_mock_vs = NULL;
 
    /* Reset secondary via ops.reset and verify pristine + cleared state. */
    hk_cmd_buffer_ops.reset(&sec_inh->vk, 0);
