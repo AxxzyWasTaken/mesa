@@ -280,6 +280,8 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
     * stays active across vkCmdExecuteCommands and must also count the
     * primary's later commands, so keep every active query binding.
     */
+   hk_fs2cs_flush_pending(cmd);
+
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    memcpy(push, gfx->descriptors.push, sizeof(push));

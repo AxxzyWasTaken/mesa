@@ -2786,7 +2786,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=drmSyncobjCreate',
-      '-Wl,--wrap=drmSyncobjDestroy']),
+      '-Wl,--wrap=drmSyncobjDestroy',
+      '-Wl,--wrap=hk_fs2cs_flush_pending_slow']),
     timeout : 30, suite : ['asahi'])
   test('hk_submit_sync_oom', executable('hk_submit_sync_oom_test',
     files('tests/test-hk-submit-sync-oom.c'),
