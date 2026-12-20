@@ -123,6 +123,9 @@
 #include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/disk_cache.h"
+#ifdef ENABLE_SHADER_CACHE
+#include "util/disk_cache_os.h"
+#endif
 #include "util/mesa-blake3.h"
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
@@ -27094,16 +27097,47 @@ hk_deserialize_first_fan_variant(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+/* A standalone FS2CS record contains exactly one compute program. Check its
+ * extents and empty fan trailer before allocating or linking anything.
+ */
+static bool
+hk_fs2cs_record_valid(struct blob_reader payload, const struct agx_shader_info *b,
+                      uint32_t code_size, uint32_t data_size)
+{
+   if (!code_size || b->binary_size != code_size ||
+       b->agx3_uvs_reloc_count || b->sampler_state_count > 17 ||
+       b->push_count > 512 || b->nr_gprs > 256 || b->nr_preamble_gprs > 256 ||
+       b->main_offset >= code_size || !b->main_size ||
+       b->main_size > code_size - b->main_offset ||
+       (b->has_preamble &&
+        (b->preamble_offset >= code_size || !b->preamble_size ||
+         b->preamble_size > code_size - b->preamble_offset)) ||
+       (b->rodata.size_16 &&
+        (b->rodata.offset > code_size ||
+         2u * b->rodata.size_16 > code_size - b->rodata.offset)) ||
+       b->agx3_preamble_inputs.count > AGX3_CPROG_INPUT_HALVES)
+      return false;
+
+   blob_skip_bytes(&payload, code_size);
+   blob_skip_bytes(&payload, data_size);
+   return !payload.overrun && payload.end - payload.current >= 4 &&
+          blob_read_uint32(&payload) == 0 && !payload.overrun &&
+          payload.current == payload.end;
+}
+
 static VkResult
-hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
-                         struct hk_shader *shader, bool absent,
-                         bool cache_candidate, bool skip_upload)
+hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
+                           struct hk_shader *shader, bool absent,
+                           bool cache_candidate, bool skip_upload,
+                           const unsigned *fs2cs_sets)
 {
    struct hk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
    /* A short read leaves info as it was: use none of it. An import
     * serializes as its record, never in this form. */
-   if (blob->overrun || info.agx_import)
+   if (blob->overrun || info.agx_import ||
+       (fs2cs_sets && (info.stage != MESA_SHADER_COMPUTE ||
+                       info.uvs.relocatable || info.set_count != *fs2cs_sets)))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    /* A binary-cache template shares its payload with every clone; a shader
     * with a first-provoking-fan form owns that form itself. */
@@ -27119,6 +27153,7 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
    struct agx_shader_info b_info;
    blob_copy_bytes(blob, &b_info, sizeof(b_info));
    if (blob->overrun ||
+       (fs2cs_sets && b_info.stage != MESA_SHADER_COMPUTE) ||
        !hk_deserialized_root_valid(&info, &b_info, root_descriptor_size))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
@@ -27139,6 +27174,10 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
    if (blob->overrun || payload_size > (uint64_t)(blob->end - blob->current) ||
        (!absent && !code_size &&
         (b_info.has_preamble || b_info.rodata.size_16)))
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   if (fs2cs_sets &&
+       !hk_fs2cs_record_valid(*blob, &b_info, code_size, data_size))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    /* A shader with native ray queries runs against the device's ray-query
@@ -27262,6 +27301,15 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
       return vk_error(dev, result);
    shader->compiled = true;
    return hk_deserialize_first_fan_variant(dev, blob, shader, false);
+}
+
+static VkResult
+hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
+                         struct hk_shader *shader, bool absent,
+                         bool cache_candidate, bool skip_upload)
+{
+   return hk_deserialize_shader_impl(dev, blob, shader, absent, cache_candidate,
+                                     skip_upload, NULL);
 }
 
 VkResult
@@ -29664,6 +29712,117 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    return !blob->out_of_memory;
 }
 
+/* Hash the generated program after lowering vertex fetches, mapped outputs,
+ * format conversions, write masks and blending. This includes the effects of
+ * loc_written and broadcast_rt0 without hashing shader IDs or key padding.
+ * The builder always uses agx_nir_options. Mesa scopes the tier-1 key by
+ * build, GPU revision, kernel features and compiler settings.
+ */
+static bool
+hk_fs2cs_disk_key(struct hk_device *dev, const nir_shader *nir,
+                  const struct vk_pipeline_robustness_state *rs,
+                  unsigned set_count, cache_key out)
+{
+#ifdef ENABLE_SHADER_CACHE
+   /* A disabled cache can still have a handle for external callbacks. */
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache || cache->path_init_failed)
+      return false;
+#endif
+
+   cache_key variant;
+   if (!hk_tier1_variant_cache_key(dev, nir, 0, rs, NULL, 0,
+                                   MESA_SHADER_COMPUTE, set_count, 0,
+                                   false, false, variant, NULL))
+      return false;
+
+   const struct agx_device_key device = agx_gather_device_key(&dev->dev);
+   const uint32_t target[] = {
+      0x01020304, /* Native byte order of the serialized shader. */
+      hk_make_feature_key(&dev->vk.enabled_features),
+      hk_sparse_bda_guarded(dev),
+      device.chip, device.encoding, device.soft_fault,
+      device.needs_g13x_coherency, device.shader_quad_control, device.emit_agx3d,
+   };
+   static const char tag[] = "hk fs2cs v1";
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, target, sizeof(target));
+   _mesa_blake3_update(&ctx, variant, sizeof(variant));
+   _mesa_blake3_final(&ctx, out);
+   return true;
+}
+
+/* Check the entire record against its key before the deserializer can
+ * allocate code or link a program.  A stale or truncated entry is a miss. */
+static void
+hk_fs2cs_record_hash(const cache_key key, const void *data, size_t size,
+                     blake3_hash out)
+{
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, key, sizeof(cache_key));
+   _mesa_blake3_update(&ctx, data, size);
+   _mesa_blake3_final(&ctx, out);
+}
+
+static bool
+hk_fs2cs_disk_load(struct hk_device *dev, struct hk_shader *cs,
+                   unsigned set_count, const cache_key key)
+{
+   size_t size;
+   uint8_t *data =
+      disk_cache_get(hk_device_physical(dev)->vk.disk_cache, key, &size);
+   if (!data)
+      return false;
+
+   blake3_hash hash;
+   if (size <= sizeof(hash)) {
+      free(data);
+      return false;
+   }
+
+   size -= sizeof(hash);
+   hk_fs2cs_record_hash(key, data, size, hash);
+   if (memcmp(data + size, hash, sizeof(hash)) != 0) {
+      free(data);
+      return false;
+   }
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, data, size);
+   const bool ok =
+      hk_deserialize_shader_impl(dev, &blob, cs, false, false, false,
+                                 &set_count) == VK_SUCCESS &&
+      !blob.overrun && blob.current == blob.end && cs->compiled &&
+      cs->only_linked && cs->only_linked->b.bo;
+   free(data);
+   /* Only the allocation path initializes the link lock and code size. */
+   if (!ok && cs->code_size) {
+      hk_shader_destroy(dev, cs, true);
+      memset(cs, 0, sizeof(*cs));
+   }
+   return ok;
+}
+
+static void
+hk_fs2cs_disk_store(struct hk_device *dev, const struct hk_shader *cs,
+                    const cache_key key)
+{
+   struct blob blob;
+   blob_init(&blob);
+   hk_shader_serialize(&dev->vk, cs, &blob);
+   if (!blob.out_of_memory) {
+      blake3_hash hash;
+      hk_fs2cs_record_hash(key, blob.data, blob.size, hash);
+      if (blob_write_bytes(&blob, hash, sizeof(hash)))
+         disk_cache_put(hk_device_physical(dev)->vk.disk_cache, key,
+                        blob.data, blob.size, NULL);
+   }
+   blob_finish(&blob);
+}
+
 struct hk_shader *
 hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
                         unsigned set_count)
@@ -29681,6 +29840,18 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
       .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
    };
 
+   cache_key key;
+   const bool cacheable =
+      hk_fs2cs_disk_key(dev, cs_nir, &default_rs, set_count, key);
+   const bool hit = cacheable && hk_fs2cs_disk_load(dev, cs, set_count, key);
+   if (unlikely(hk_fs2cs_stats_enabled()))
+      fprintf(stderr, "[HK_FS2CS] disk=%s\n",
+              hit ? "hit" : cacheable ? "miss" : "disabled");
+   if (hit) {
+      ralloc_free(cs_nir);
+      return cs;
+   }
+
    agx_preprocess_nir_native(cs_nir, dev->dev.chip);
 
    VkResult result = hk_compile_nir(dev, NULL, cs_nir, 0, &default_rs, NULL, 0,
@@ -29691,6 +29862,9 @@ hk_fs2cs_compile_shader(struct hk_device *dev, nir_shader *cs_nir,
       free(cs);
       return NULL;
    }
+
+   if (cacheable)
+      hk_fs2cs_disk_store(dev, cs, key);
 
    return cs;
 }

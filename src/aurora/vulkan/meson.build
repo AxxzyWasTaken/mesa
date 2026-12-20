@@ -1389,6 +1389,21 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  if with_shader_cache
+    fs2cs_disk_cache_test = executable('hk_fs2cs_disk_cache_test',
+      files('tests/test-hk-fs2cs-disk-cache.c'),
+      include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+        inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+      dependencies : [hk_deps], link_with : [libhk],
+      link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+        '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+        '-Wl,--wrap=hk_device_ensure_geometry_heap', '-Wl,--wrap=__vk_errorf',
+        '-Wl,--wrap=agx_preprocess_nir_native', '-Wl,--wrap=disk_cache_get',
+        '-Wl,--wrap=disk_cache_put'])
+    test('hk_fs2cs_disk_cache', prog_python,
+      args : [files('tests/test-hk-fs2cs-disk-cache.py'), fs2cs_disk_cache_test],
+      suite : ['asahi'], timeout : 120)
+  endif
   test('hk_agx3c_store_window', executable('hk_agx3c_store_window_test',
     files('tests/test-hk-agx3c-store-window.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
