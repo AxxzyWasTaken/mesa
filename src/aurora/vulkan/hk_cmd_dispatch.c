@@ -1648,9 +1648,9 @@ hk_g17p_internal_graphics_uniform_ranges(
  * is prepared ahead of recording: the span addresses are then placeholders,
  * which only the loader's layout and address shape retain. */
 static bool
-hk_g17p_compute_uniform_ranges(
+hk_g17p_compute_uniform_ranges_ex(
    enum agx_chip chip, struct hk_cmd_buffer *cmd, struct hk_shader *s,
-   uint64_t root_ptr, uint64_t texture_pointers,
+   uint64_t root_ptr, uint64_t texture_pointers, bool include_dma,
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES],
    size_t *range_count, struct hk_g17p_compute_range_meta *meta_out)
 {
@@ -1667,9 +1667,10 @@ hk_g17p_compute_uniform_ranges(
    /* Ordinary compute pipelines, including meta, publish their uniform DMA
     * spans here on chips with direct compute uniform DMA (native AGX3 and
     * AGX3D+HAL300). Geometry, tessellation and other compute-stage programs
-    * of graphics never carry spans. */
+    * of graphics never carry spans. Callers that resolve DMA spans from
+    * another bind point (e.g. FS2CS on graphics) pass include_dma=false. */
    const unsigned dma_count =
-      agx_chip_direct_compute_uniform_dma(chip)
+      (include_dma && agx_chip_direct_compute_uniform_dma(chip))
          ? s->b.info.agx3_uniform_dma_count
          : 0;
    if (dma_count && s->info.stage != MESA_SHADER_COMPUTE)
@@ -1808,6 +1809,18 @@ hk_g17p_compute_uniform_ranges(
    }
    *range_count = count;
    return true;
+}
+
+static bool
+hk_g17p_compute_uniform_ranges(
+   enum agx_chip chip, struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   uint64_t root_ptr, uint64_t texture_pointers,
+   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES],
+   size_t *range_count, struct hk_g17p_compute_range_meta *meta_out)
+{
+   return hk_g17p_compute_uniform_ranges_ex(chip, cmd, s, root_ptr,
+                                            texture_pointers, true, ranges,
+                                            range_count, meta_out);
 }
 
 void
@@ -3668,15 +3681,14 @@ hk_fs2cs_build_uniform_ranges(struct hk_cmd_buffer *cmd,
                               size_t max_ranges, size_t *count_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    size_t count = 0;
 
-   /* Pass AGX_CHIP_G17G on G18G so hk_g17p_compute_uniform_ranges() skips
-    * compute-bind-point DMA spans; graphics-bind-point DMA spans are appended
-    * once below via hk_m5_compute_uniform_dma_ranges_for_bind_point(). */
-   if (!hk_g17p_compute_uniform_ranges(g18 ? AGX_CHIP_G17G : dev->dev.chip, cmd,
-                                       s, root_gpu, texture_pointers, ranges,
-                                       &count, NULL))
+   /* Skip compute-bind-point DMA spans here while preserving dev->dev.chip
+    * layout rules; graphics-bind-point DMA spans are appended once below via
+    * hk_m5_compute_uniform_dma_ranges_for_bind_point(). */
+   if (!hk_g17p_compute_uniform_ranges_ex(dev->dev.chip, cmd, s, root_gpu,
+                                          texture_pointers, false, ranges,
+                                          &count, NULL))
       return false;
 
    if (s->b.info.agx3_uniform_dma_count &&
