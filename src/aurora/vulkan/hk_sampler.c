@@ -385,9 +385,8 @@ hk_CreateSampler(VkDevice device,
          reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN
             ? HK_SAMPLER_REDUCTION_MODE_MIN
             : HK_SAMPLER_REDUCTION_MODE_MAX;
-      if (!p_atomic_read(&pdev->minmax_emulation) &&
-          p_atomic_cmpxchg(&pdev->minmax_emulation, 0, 1) == 0)
-         hk_minmax_emulation_remember(pdev);
+      if (!p_atomic_read(&pdev->minmax_emulation))
+         p_atomic_set(&pdev->minmax_emulation, 1);
    }
 
    bool deferred_rgba4_border = false;

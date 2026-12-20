@@ -84,6 +84,10 @@ struct hk_descriptor_set_layout {
     * samplers that must be initialized on vkAllocateDescriptorSets(). */
    bool has_immutable_samplers;
 
+   /* Precomputed at layout creation: true if any immutable sampler requires
+    * software MIN/MAX reduction emulation (sampler->minmax_flags != 0). */
+   bool has_minmax_immutable_sampler;
+
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */
    uint32_t non_variable_descriptor_buffer_size;

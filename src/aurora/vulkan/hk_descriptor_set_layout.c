@@ -378,10 +378,11 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
             .type = VK_DESCRIPTOR_TYPE_SAMPLER,
             .data.pSampler = &sampler,
          };
-         hk_GetDescriptorEXT(
-            hk_device_to_handle(dev), &info, binding->stride,
+         hk_get_descriptor(
+            dev, &info, binding->stride,
             (uint8_t *)layout->embedded_samplers + binding->offset +
-               (size_t)i * binding->stride);
+               (size_t)i * binding->stride,
+            false);
       }
    }
 
@@ -607,8 +608,13 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       if (binding_has_immutable_samplers(binding)) {
          layout->has_immutable_samplers = true;
          layout->binding[b].immutable_samplers = samplers;
-         for (uint32_t i = 0; i < binding->descriptorCount; i++)
-            *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
+         for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+            struct hk_sampler *s =
+               hk_sampler_from_handle(binding->pImmutableSamplers[i]);
+            if (unlikely(s && s->minmax_flags))
+               layout->has_minmax_immutable_sampler = true;
+            *samplers++ = s;
+         }
       }
       const unsigned planes = binding_plane_count(binding);
       if (stride > 0 && planes > UINT16_MAX / stride) {
@@ -680,6 +686,18 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
+
+   if (unlikely(layout->has_minmax_immutable_sampler) &&
+       (pCreateInfo->flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+       !(pCreateInfo->flags &
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)) {
+      if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
+                               __ATOMIC_ACQ_REL)) {
+         __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+   }
 
    hk_descriptor_set_layout_hash(layout);
 

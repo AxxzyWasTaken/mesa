@@ -915,6 +915,11 @@ struct hk_descriptor_state {
    uint16_t bound_sets_mask;
    uint16_t uab_sets_mask;
    uint16_t dynbuf_valid_mask;
+   /* Bitmask of sets currently known at bind/push/embed time to contain a
+    * sampler requiring software MIN/MAX emulation, and sets in buffer_active
+    * bound via vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(). */
+   uint16_t minmax_sets_mask;
+   uint16_t embedded_samplers_mask;
 
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    uint32_t push_dirty;
@@ -928,6 +933,51 @@ struct hk_descriptor_state {
    /* Bitmask of 32-bit push-constant DWORDs written in this command buffer. */
    uint64_t push_written_dwords;
 };
+
+static inline uint16_t
+hk_descriptor_state_minmax_mask_raw(const uint32_t *minmax_emulation,
+                                    const uint32_t *minmax_desc_buffer_used,
+                                    const struct hk_descriptor_state *desc)
+{
+   if (likely(__atomic_load_n(minmax_emulation, __ATOMIC_RELAXED) == 0))
+      return 0;
+
+   uint16_t mask = desc->minmax_sets_mask;
+   const uint16_t non_embedded_buf =
+      (uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask;
+   if (unlikely(non_embedded_buf &&
+                __atomic_load_n(minmax_desc_buffer_used, __ATOMIC_RELAXED) != 0))
+      mask |= non_embedded_buf;
+
+   const uint16_t unchecked_uab = desc->uab_sets_mask & (uint16_t)~mask;
+   if (unlikely(unchecked_uab)) {
+      u_foreach_bit(s, unchecked_uab) {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (set && unlikely(__atomic_load_n(&set->has_minmax_sampler,
+                                             __ATOMIC_ACQUIRE)))
+            mask |= (uint16_t)BITFIELD_BIT(s);
+      }
+   }
+
+   return mask;
+}
+
+#define hk_descriptor_state_minmax_mask(pdev, desc)                            \
+   hk_descriptor_state_minmax_mask_raw(&(pdev)->minmax_emulation,              \
+                                       &(pdev)->minmax_desc_buffer_used,       \
+                                       (desc))
+
+static inline bool
+hk_descriptor_state_may_need_late_minmax(const struct hk_descriptor_state *desc,
+                                         uint16_t minmax_set_mask)
+{
+   if (!minmax_set_mask)
+      return false;
+   const uint16_t late_sets =
+      desc->uab_sets_mask |
+      ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask);
+   return (late_sets & minmax_set_mask) != 0;
+}
 
 /* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
  * table materialization (agx3_g18_tables). Supports ordinary bound sets
@@ -5311,6 +5361,7 @@ struct hk_cmd_buffer {
     * patched before submission if border/minLod emulation activates later. */
    struct util_dynarray lazy_twin_sites;
    struct util_dynarray lazy_twin_bos;
+   struct util_dynarray lazy_twin_minmax_uab_sets;
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
    bool lazy_twin_needs_lod_bias;
@@ -5318,6 +5369,7 @@ struct hk_cmd_buffer {
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
+   uint32_t lazy_twin_minmax_checked_gen;
    uint32_t lazy_twin_patched_lod_bias;
    uint32_t lazy_twin_patched_long_texel;
    uint32_t lazy_twin_patched_min_lod_mask;
@@ -5480,6 +5532,11 @@ struct hk_lazy_twin_site {
    bool needs_minmax;
    bool needs_lod_bias;
    bool needs_long_texel;
+   bool minmax_scoped;
+   bool minmax_desc_buf;
+   bool patched_minmax;
+   uint8_t minmax_uab_count;
+   uint32_t minmax_uab_first;
    uint32_t min_lod_unemulated_mask;
 
    uint64_t root_gpu;
@@ -5591,6 +5648,10 @@ uint64_t hk_lazy_twin_patch_build_root(
    const struct hk_shader *twin_s, mesa_shader_stage stage,
    const struct hk_root_descriptor_table **root_cpu_out);
 
+void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
+                                       struct hk_lazy_twin_site *site,
+                                       const struct hk_descriptor_state *desc,
+                                       uint16_t minmax_set_mask);
 void hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                        const struct hk_lazy_twin_site *site);
 
@@ -8665,6 +8726,8 @@ struct hk_meta_save {
    bool push_active0;
    /* Set 0 bound from a descriptor buffer */
    bool buffer_active0;
+   bool minmax_set0;
+   bool embedded_samplers0;
    uint64_t buffer_set0;
    uint32_t buffer_set_size0;
    enum agx_visibility_mode occlusion;

@@ -204,6 +204,10 @@ struct hk_descriptor_set {
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
+   /* Atomic monotonic flag: true if any sampler requiring software MIN/MAX
+    * emulation (sampler->minmax_flags != 0) has been written, initialized, or
+    * copied into this set. */
+   bool has_minmax_sampler;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -248,6 +252,7 @@ struct hk_push_descriptor_set {
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
    bool has_alias_fd;
+   bool has_minmax_sampler;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
@@ -269,3 +274,8 @@ bool hk_push_descriptor_set_update_template(
    struct hk_push_descriptor_set *push_set,
    struct hk_descriptor_set_layout *layout,
    const struct vk_descriptor_update_template *template, const void *data);
+
+void hk_get_descriptor(struct hk_device *dev,
+                       const VkDescriptorGetInfoEXT *pDescriptorInfo,
+                       size_t dataSize, void *pDescriptor,
+                       bool track_desc_buffer_minmax);

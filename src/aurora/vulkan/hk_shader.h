@@ -958,6 +958,12 @@ struct hk_api_shader {
     * non-point MIN/MAX sampler would have left out (serialized; refused there). */
    bool minmax_emulating;
 
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a MIN/MAX candidate op (valid whenever minmax_source != NULL;
+    * serialized). Draws/dispatches only promote to hk_minmax_twin() when a
+    * bound descriptor set in this mask carries an emulated MIN/MAX sampler. */
+   uint16_t minmax_set_mask;
+
    /* Non-NULL for a shader that still has at least one un-emulated candidate
     * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
     * what its emulating twin compiles from, and the twin once built
@@ -1202,6 +1208,10 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 /* Resolve the currently required border / minLod / sparse-BDA twin for `obj`
  * (or the full border + all-candidate-minLod twin when `force_full` is true).
  * Returns `obj` if no promotion is needed, or NULL on OOM. */
+struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
+                                                   struct hk_api_shader *obj,
+                                                   bool force_full,
+                                                   bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,
                                                 bool force_full);

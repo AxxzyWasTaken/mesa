@@ -972,6 +972,65 @@ write_sampled_image_view_desc_general(
    return desc_size;
 }
 
+static inline void
+hk_descriptor_set_mark_minmax(struct hk_descriptor_set *set)
+{
+   if (!__atomic_exchange_n(&set->has_minmax_sampler, true,
+                            __ATOMIC_ACQ_REL) &&
+       set->base.device != NULL) {
+      struct hk_device *dev =
+         container_of(set->base.device, struct hk_device, vk);
+      __atomic_fetch_add(&hk_device_physical(dev)->minmax_desc_update_gen, 1u,
+                         __ATOMIC_ACQ_REL);
+   }
+}
+
+static void
+hk_descriptor_set_note_minmax_samplers(
+   struct hk_descriptor_set *set,
+   const struct hk_descriptor_set_binding_layout *binding_layout,
+   const void *data, size_t data_stride, uint32_t first_elem, uint32_t count,
+   VkDescriptorType descriptor_type)
+{
+   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+       descriptor_type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return;
+   if (__atomic_load_n(&set->has_minmax_sampler, __ATOMIC_RELAXED))
+      return;
+
+   if (binding_layout->immutable_samplers) {
+      for (uint32_t i = 0; i < count; ++i) {
+         if (i > UINT32_MAX - first_elem)
+            break;
+         const uint32_t elem = first_elem + i;
+         if (elem >= binding_layout->array_size)
+            break;
+         const struct hk_sampler *sampler =
+            binding_layout->immutable_samplers[elem];
+         if (unlikely(sampler && sampler->minmax_flags)) {
+            hk_descriptor_set_mark_minmax(set);
+            return;
+         }
+      }
+      return;
+   }
+
+   if (!data)
+      return;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const VkDescriptorImageInfo *info =
+         (const void *)((const uint8_t *)data + i * data_stride);
+      if (info->sampler != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_sampler, sampler, info->sampler);
+         if (unlikely(sampler && sampler->minmax_flags)) {
+            hk_descriptor_set_mark_minmax(set);
+            return;
+         }
+      }
+   }
+}
+
 static void
 write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
                                     const void *data, size_t data_stride,
@@ -991,6 +1050,8 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
    const struct hk_descriptor_set_layout *layout = set->layout;
    const struct hk_descriptor_set_binding_layout *binding_layout =
       &layout->binding[binding];
+   hk_descriptor_set_note_minmax_samplers(set, binding_layout, data, data_stride,
+                                          first_elem, count, descriptor_type);
    const unsigned generation = layout->descriptor_generation;
    const struct hk_sampled_image_descriptor_layout native =
       hk_sampled_image_descriptor_layout(generation);
@@ -1908,6 +1969,10 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                   (struct hk_device *)dst->base.device);
             }
          }
+         if (unlikely(__atomic_load_n(&src->has_minmax_sampler,
+                                      __ATOMIC_ACQUIRE))) {
+            hk_descriptor_set_mark_minmax(dst);
+         }
          if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
              hk_descriptor_type_is_image(dst_binding_layout->type)) {
             if (src->layout->has_uab_gfx_images ||
@@ -2107,10 +2172,13 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       push_set->vs_img_unsafe = false;
       push_set->gfx_img_unsafe = false;
       push_set->has_alias_fd = false;
+      push_set->has_minmax_sampler = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->data_dirty = true;
    }
+   if (unlikely(layout->has_minmax_immutable_sampler))
+      push_set->has_minmax_sampler = true;
    if (push_set->layout_flags != layout->vk.flags) {
       push_set->layout_flags = layout->vk.flags;
       push_set->data_dirty = true;
@@ -2141,6 +2209,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .vs_img_unsafe = push_set->vs_img_unsafe,
       .gfx_img_unsafe = push_set->gfx_img_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
+      .has_minmax_sampler = push_set->has_minmax_sampler,
    };
    return true;
 }
@@ -2290,6 +2359,7 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    push_set->vs_img_unsafe |= set.vs_img_unsafe;
    push_set->gfx_img_unsafe |= set.gfx_img_unsafe;
    push_set->has_alias_fd |= set.has_alias_fd;
+   push_set->has_minmax_sampler |= set.has_minmax_sampler;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
                                         set.vs_img_alias_state);
@@ -2714,6 +2784,9 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
    struct hk_desc_publish_batch batch = {0};
 
+   if (unlikely(layout->has_minmax_immutable_sampler))
+      hk_descriptor_set_mark_minmax(set);
+
    if (layout->has_immutable_samplers) {
       for (uint32_t b = 0; b < layout->binding_count; b++) {
          const struct hk_descriptor_set_binding_layout *binding =
@@ -3051,6 +3124,7 @@ hk_push_descriptor_set_update_template(
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
    push_set->gfx_img_unsafe |= tmp_set.gfx_img_unsafe;
    push_set->has_alias_fd |= tmp_set.has_alias_fd;
+   push_set->has_minmax_sampler |= tmp_set.has_minmax_sampler;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
                                         tmp_set.vs_img_alias_state);
@@ -3102,12 +3176,12 @@ hk_get_sampled_descriptor_fallback(struct hk_device *dev,
       type, pDescriptor, MIN2(dataSize, UINT32_MAX));
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_GetDescriptorEXT(VkDevice _device,
-                    const VkDescriptorGetInfoEXT *pDescriptorInfo,
-                    size_t dataSize, void *pDescriptor)
+void
+hk_get_descriptor(struct hk_device *dev,
+                  const VkDescriptorGetInfoEXT *pDescriptorInfo,
+                  size_t dataSize, void *pDescriptor,
+                  bool track_desc_buffer_minmax)
 {
-   VK_FROM_HANDLE(hk_device, dev, _device);
    if (!dev || !pDescriptorInfo || !pDescriptor || dataSize == 0)
       return;
 
@@ -3195,6 +3269,21 @@ hk_GetDescriptorEXT(VkDevice _device,
          info = pDescriptorInfo->data.pSampledImage;
       } else {
          info = pDescriptorInfo->data.pInputAttachmentImage;
+      }
+
+      if (track_desc_buffer_minmax &&
+          (type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+          info && info->sampler != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_sampler, sampler, info->sampler);
+         if (unlikely(sampler && sampler->minmax_flags)) {
+            struct hk_physical_device *pdev = hk_device_physical(dev);
+            if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
+                                     __ATOMIC_ACQ_REL)) {
+               __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                                  __ATOMIC_ACQ_REL);
+            }
+         }
       }
 
       if (type != VK_DESCRIPTOR_TYPE_SAMPLER && info &&
@@ -3304,4 +3393,13 @@ hk_GetDescriptorEXT(VkDevice _device,
       memset(pDescriptor, 0, dataSize);
       return;
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_GetDescriptorEXT(VkDevice _device,
+                    const VkDescriptorGetInfoEXT *pDescriptorInfo,
+                    size_t dataSize, void *pDescriptor)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   hk_get_descriptor(dev, pDescriptorInfo, dataSize, pDescriptor, true);
 }

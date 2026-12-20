@@ -827,10 +827,61 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
 }
 
 void
+hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
+                                  struct hk_lazy_twin_site *site,
+                                  const struct hk_descriptor_state *desc,
+                                  uint16_t minmax_set_mask)
+{
+   site->minmax_scoped = true;
+   site->minmax_desc_buf = false;
+   site->patched_minmax = false;
+   site->minmax_uab_count = 0;
+   site->minmax_uab_first = 0;
+
+   if (!site->needs_minmax || !minmax_set_mask) {
+      site->needs_minmax = false;
+      return;
+   }
+
+   const uint16_t non_embedded_buf =
+      ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask) &
+      minmax_set_mask;
+   site->minmax_desc_buf = non_embedded_buf != 0;
+
+   const uint16_t uab_mask = desc->uab_sets_mask & minmax_set_mask;
+   if (unlikely(uab_mask)) {
+      const uint32_t first = util_dynarray_num_elements(
+         &cmd->lazy_twin_minmax_uab_sets, const struct hk_descriptor_set *);
+      uint8_t count = 0;
+      u_foreach_bit(s, uab_mask) {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set)
+            continue;
+         const struct hk_descriptor_set **slot = util_dynarray_grow(
+            &cmd->lazy_twin_minmax_uab_sets, const struct hk_descriptor_set *, 1);
+         if (!slot) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+         *slot = set;
+         count++;
+      }
+      site->minmax_uab_first = first;
+      site->minmax_uab_count = count;
+   }
+
+   if (!site->minmax_desc_buf && !site->minmax_uab_count)
+      site->needs_minmax = false;
+}
+
+void
 hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                   const struct hk_lazy_twin_site *site)
 {
    if (!site || !site->record)
+      return;
+   if (!site->needs_border && !site->needs_minmax && !site->needs_lod_bias &&
+       !site->needs_long_texel && !site->min_lod_unemulated_mask)
       return;
    if (site->kind == HK_LAZY_TWIN_SITE_FS2CS) {
       if (!site->fs2cs.vs_ref || !site->fs2cs.fs_ref)
@@ -877,6 +928,7 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
       }
    }
    util_dynarray_clear(&cmd->lazy_twin_sites);
+   util_dynarray_clear(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, bo)
       agx_bo_unreference(&dev->dev, *bo);
    util_dynarray_clear(&cmd->lazy_twin_bos);
@@ -887,14 +939,48 @@ hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd)
    cmd->lazy_twin_min_lod_mask = 0;
    p_atomic_set(&cmd->lazy_twin_patched_border, 0);
    p_atomic_set(&cmd->lazy_twin_patched_minmax, 0);
+   p_atomic_set(&cmd->lazy_twin_minmax_checked_gen, 0);
    p_atomic_set(&cmd->lazy_twin_patched_lod_bias, 0);
    p_atomic_set(&cmd->lazy_twin_patched_long_texel, 0);
    p_atomic_set(&cmd->lazy_twin_patched_min_lod_mask, 0);
 }
 
 static bool
+hk_lazy_twin_site_minmax_triggered(const struct hk_physical_device *pdev,
+                                   const struct hk_cmd_buffer *cmd,
+                                   const struct hk_lazy_twin_site *site,
+                                   bool force_full)
+{
+   if (!site->needs_minmax ||
+       __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE))
+      return false;
+   if (force_full)
+      return true;
+   if (!site->minmax_scoped)
+      return p_atomic_read(&pdev->minmax_emulation) != 0;
+   if (p_atomic_read(&pdev->minmax_emulation) == 0)
+      return false;
+   if (site->minmax_desc_buf &&
+       p_atomic_read(&pdev->minmax_desc_buffer_used) != 0)
+      return true;
+   if (site->minmax_uab_count) {
+      const struct hk_descriptor_set *const *sets =
+         (const struct hk_descriptor_set *const *)
+            cmd->lazy_twin_minmax_uab_sets.data;
+      for (uint32_t i = 0; i < site->minmax_uab_count; ++i) {
+         const struct hk_descriptor_set *set =
+            sets[site->minmax_uab_first + i];
+         if (set &&
+             __atomic_load_n(&set->has_minmax_sampler, __ATOMIC_ACQUIRE))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
-                                    const struct hk_cmd_buffer *cmd,
+                                    struct hk_cmd_buffer *cmd,
                                     bool force_full, bool *need_border_out,
                                     bool *need_minmax_out,
                                     bool *need_lod_bias_out,
@@ -909,10 +995,34 @@ hk_cmd_buffer_needs_lazy_twin_patch(const struct hk_device *dev,
       cmd->lazy_twin_needs_border &&
       (force_full || p_atomic_read_relaxed(&pdev->border_emulation) != 0) &&
       !p_atomic_read(&cmd->lazy_twin_patched_border);
-   const bool need_minmax =
-      cmd->lazy_twin_needs_minmax &&
-      (force_full || p_atomic_read_relaxed(&pdev->minmax_emulation) != 0) &&
-      !p_atomic_read(&cmd->lazy_twin_patched_minmax);
+   bool need_minmax = false;
+   if (cmd->lazy_twin_needs_minmax &&
+       !p_atomic_read(&cmd->lazy_twin_patched_minmax) &&
+       (force_full || p_atomic_read_relaxed(&pdev->minmax_emulation) != 0)) {
+      if (force_full) {
+         need_minmax = true;
+      } else {
+         uint32_t gen_token =
+            __atomic_load_n(&pdev->minmax_desc_update_gen, __ATOMIC_ACQUIRE) +
+            1u;
+         if (!gen_token)
+            gen_token = 1u;
+         if (__atomic_load_n(&cmd->lazy_twin_minmax_checked_gen,
+                             __ATOMIC_ACQUIRE) != gen_token) {
+            util_dynarray_foreach(&cmd->lazy_twin_sites,
+                                  struct hk_lazy_twin_site, site) {
+               if (hk_lazy_twin_site_minmax_triggered(pdev, cmd, site, false)) {
+                  need_minmax = true;
+                  break;
+               }
+            }
+            if (!need_minmax) {
+               __atomic_store_n(&cmd->lazy_twin_minmax_checked_gen, gen_token,
+                                __ATOMIC_RELEASE);
+            }
+         }
+      }
+   }
    const bool need_lod_bias =
       cmd->lazy_twin_needs_lod_bias &&
       (force_full || p_atomic_read_relaxed(&pdev->lod_bias_emulation) != 0) &&
@@ -983,10 +1093,9 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       return VK_SUCCESS;
    }
 
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
    const uint32_t prev_patched_border =
       p_atomic_read(&cmd->lazy_twin_patched_border);
-   const uint32_t prev_patched_minmax =
-      p_atomic_read(&cmd->lazy_twin_patched_minmax);
    const uint32_t prev_patched_lod_bias =
       p_atomic_read(&cmd->lazy_twin_patched_lod_bias);
    const uint32_t prev_patched_long_texel =
@@ -994,24 +1103,22 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    const uint32_t prev_patched_min_lod =
       p_atomic_read(&cmd->lazy_twin_patched_min_lod_mask);
    const bool border_active =
-      force_full ||
-      p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
-   const bool minmax_active =
-      force_full ||
-      p_atomic_read(&hk_device_physical(dev)->minmax_emulation) != 0;
+      force_full || p_atomic_read(&pdev->border_emulation) != 0;
    const bool lod_bias_active =
-      force_full ||
-      p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation) != 0;
+      force_full || p_atomic_read(&pdev->lod_bias_emulation) != 0;
    const bool long_texel_active =
-      force_full ||
-      p_atomic_read(&hk_device_physical(dev)->long_texel_buffer) != 0;
+      force_full || p_atomic_read(&pdev->long_texel_buffer) != 0;
 
    const unsigned site_count =
       util_dynarray_num_elements(&cmd->lazy_twin_sites,
                                  struct hk_lazy_twin_site);
    struct hk_lazy_twin_staged_patch *staged =
       calloc(site_count, sizeof(*staged));
-   if (!staged) {
+   struct hk_lazy_twin_site **staged_minmax_sites =
+      calloc(site_count, sizeof(*staged_minmax_sites));
+   if (!staged || !staged_minmax_sites) {
+      free(staged);
+      free(staged_minmax_sites);
       simple_mtx_unlock(&dev->lazy_twin_patch_lock);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
@@ -1023,13 +1130,17 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    };
 
    unsigned staged_count = 0;
+   unsigned staged_minmax_count = 0;
    VkResult res = VK_SUCCESS;
 
    util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, site) {
       const bool site_need_border =
          site->needs_border && border_active && !prev_patched_border;
       const bool site_need_minmax =
-         site->needs_minmax && minmax_active && !prev_patched_minmax;
+         hk_lazy_twin_site_minmax_triggered(pdev, cmd, site, force_full);
+      const bool site_use_minmax =
+         site_need_minmax ||
+         __atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE);
       const bool site_need_lod_bias =
          site->needs_lod_bias && lod_bias_active && !prev_patched_lod_bias;
       const bool site_need_long_texel =
@@ -1070,10 +1181,12 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
             }
             continue;
          }
-         struct hk_api_shader *vs_twin =
-            hk_resolve_emulation_twin(dev, vs_orig, force_full);
+         struct hk_api_shader *vs_twin = hk_resolve_emulation_twin_ex(
+            dev, vs_orig, force_full, site_use_minmax);
          struct hk_api_shader *fs_twin =
-            vs_twin ? hk_resolve_emulation_twin(dev, fs_orig, force_full) : NULL;
+            vs_twin ? hk_resolve_emulation_twin_ex(dev, fs_orig, force_full,
+                                                   site_use_minmax)
+                    : NULL;
          if (!vs_twin || !fs_twin) {
             if (vs_ref == fs_ref) {
                simple_mtx_unlock(&vs_ref->lock);
@@ -1106,8 +1219,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
             continue;
          }
 
-         struct hk_api_shader *twin =
-            hk_resolve_emulation_twin(dev, orig, force_full);
+         struct hk_api_shader *twin = hk_resolve_emulation_twin_ex(
+            dev, orig, force_full, site_use_minmax);
          if (!twin) {
             simple_mtx_unlock(&site->ref->lock);
             res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1133,6 +1246,8 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
          res = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          break;
       }
+      if (site_need_minmax)
+         staged_minmax_sites[staged_minmax_count++] = site;
       staged_count++;
    }
 
@@ -1196,10 +1311,27 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
    }
 
    if (res == VK_SUCCESS) {
+      for (unsigned i = 0; i < staged_minmax_count; ++i) {
+         __atomic_store_n(&staged_minmax_sites[i]->patched_minmax, true,
+                          __ATOMIC_RELEASE);
+      }
       if (need_border || (cmd->lazy_twin_needs_border && border_active))
          __atomic_store_n(&cmd->lazy_twin_patched_border, 1u, __ATOMIC_RELEASE);
-      if (need_minmax || (cmd->lazy_twin_needs_minmax && minmax_active))
-         __atomic_store_n(&cmd->lazy_twin_patched_minmax, 1u, __ATOMIC_RELEASE);
+      if (cmd->lazy_twin_needs_minmax) {
+         bool any_unpatched_minmax = false;
+         util_dynarray_foreach(&cmd->lazy_twin_sites,
+                               struct hk_lazy_twin_site, site) {
+            if (site->needs_minmax &&
+                !__atomic_load_n(&site->patched_minmax, __ATOMIC_ACQUIRE)) {
+               any_unpatched_minmax = true;
+               break;
+            }
+         }
+         if (!any_unpatched_minmax) {
+            __atomic_store_n(&cmd->lazy_twin_patched_minmax, 1u,
+                             __ATOMIC_RELEASE);
+         }
+      }
       if (need_lod_bias || (cmd->lazy_twin_needs_lod_bias && lod_bias_active))
          __atomic_store_n(&cmd->lazy_twin_patched_lod_bias, 1u, __ATOMIC_RELEASE);
       if (need_long_texel ||
@@ -1213,6 +1345,7 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
       }
    }
 
+   free(staged_minmax_sites);
    free(staged);
    simple_mtx_unlock(&dev->lazy_twin_patch_lock);
    return res;
@@ -1305,6 +1438,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->cover_copies);
    util_dynarray_fini(&cmd->lazy_twin_sites);
    util_dynarray_fini(&cmd->lazy_twin_bos);
+   util_dynarray_fini(&cmd->lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
@@ -1359,6 +1493,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->cover_copies = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_sites = UTIL_DYNARRAY_INIT;
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
+   cmd->lazy_twin_minmax_uab_sets = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
@@ -3965,6 +4100,11 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                desc->uab_sets_mask |= (uint16_t)bit;
             else
                desc->uab_sets_mask &= (uint16_t)~bit;
+            if (unlikely(__atomic_load_n(&set->has_minmax_sampler,
+                                         __ATOMIC_ACQUIRE)))
+               desc->minmax_sets_mask |= (uint16_t)bit;
+            else
+               desc->minmax_sets_mask &= (uint16_t)~bit;
          } else {
             non_dynbuf_root_changed |= desc->root.sets[s] != 0;
             desc->root.sets[s] = 0;
@@ -3972,8 +4112,10 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
             desc->set_update_seq[s] = 0;
             desc->bound_sets_mask &= (uint16_t)~bit;
             desc->uab_sets_mask &= (uint16_t)~bit;
+            desc->minmax_sets_mask &= (uint16_t)~bit;
             desc->dynbuf_valid_mask &= (uint16_t)~bit;
          }
+         desc->embedded_samplers_mask &= (uint16_t)~bit;
          desc->sets[s] = set;
          desc->sets_dirty |= bit;
          desc->fast_sets_dirty |= (uint16_t)bit;
@@ -3984,6 +4126,11 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
             set_updated = true;
             set_dynbufs_unchanged = false;
             desc->set_update_seq[s] = seq;
+            if (unlikely(__atomic_load_n(&set->has_minmax_sampler,
+                                         __ATOMIC_ACQUIRE)))
+               desc->minmax_sets_mask |= (uint16_t)bit;
+            else
+               desc->minmax_sets_mask &= (uint16_t)~bit;
             desc->sets_dirty |= bit;
             desc->fast_sets_dirty |= (uint16_t)bit;
          }
@@ -3994,6 +4141,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
          desc->push_active &= ~bit;
          desc->push_dirty &= ~bit;
          desc->buffer_active &= ~bit;
+         desc->embedded_samplers_mask &= (uint16_t)~bit;
       }
       if (unlikely(desc->push[s] != NULL))
          hk_push_descriptor_set_reset_upload(desc->push[s]);
@@ -4385,6 +4533,8 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
    desc->set_update_seq[s] = 0;
    desc->bound_sets_mask &= (uint16_t)~bit;
    desc->uab_sets_mask &= (uint16_t)~bit;
+   desc->minmax_sets_mask &= (uint16_t)~bit;
+   desc->embedded_samplers_mask &= (uint16_t)~bit;
    desc->dynbuf_valid_mask &= (uint16_t)~bit;
    desc->sets_dirty |= bit;
    desc->fast_sets_dirty |= (uint16_t)bit;
@@ -4421,6 +4571,7 @@ hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
       const uint32_t bit = BITFIELD_BIT(s);
 
       if ((desc->buffer_active & bit) && !(desc->push_active & bit) &&
+          !(desc->embedded_samplers_mask & bit) &&
           desc->sets[s] == NULL && desc->root.sets[s] == addr &&
           desc->set_sizes[s] == size &&
           desc->root.set_dynamic_buffer_start[s] ==
@@ -4495,6 +4646,9 @@ hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
    const uint32_t s = info->set;
    const uint32_t bit = BITFIELD_BIT(s);
    if ((desc->buffer_active & bit) && !(desc->push_active & bit) &&
+       (desc->embedded_samplers_mask & bit) &&
+       !!(desc->minmax_sets_mask & bit) ==
+          set_layout->has_minmax_immutable_sampler &&
        desc->sets[s] == NULL && desc->root.sets[s] == addr &&
        desc->set_sizes[s] == size &&
        desc->root.set_dynamic_buffer_start[s] ==
@@ -4502,6 +4656,9 @@ hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
       return false;
 
    hk_bind_buffer_set(desc, pipeline_layout, s, addr, size);
+   desc->embedded_samplers_mask |= (uint16_t)bit;
+   if (unlikely(set_layout->has_minmax_immutable_sampler))
+      desc->minmax_sets_mask |= (uint16_t)bit;
    hk_root_mark_sets_dirty(desc);
    desc->generation++;
    desc->non_push_generation++;
@@ -4574,7 +4731,9 @@ hk_cmd_finish_push_descriptors(struct hk_descriptor_state *desc, uint32_t set,
    const uint32_t bit = BITFIELD_BIT(set);
    const uint32_t size = MAX2(push_set->size, HK_MIN_UBO_ALIGNMENT);
    if (!push_set->data_dirty && (desc->push_active & bit) &&
-       !(desc->push_dirty & bit) && push_set->last_gpu_addr != 0 &&
+       !(desc->push_dirty & bit) &&
+       !!(desc->minmax_sets_mask & bit) == push_set->has_minmax_sampler &&
+       push_set->last_gpu_addr != 0 &&
        desc->root.sets[set] == push_set->last_gpu_addr &&
        desc->set_sizes[set] == size)
       return;
@@ -4584,6 +4743,11 @@ hk_cmd_finish_push_descriptors(struct hk_descriptor_state *desc, uint32_t set,
    desc->set_update_seq[set] = 0;
    desc->bound_sets_mask &= (uint16_t)~bit;
    desc->uab_sets_mask &= (uint16_t)~bit;
+   desc->embedded_samplers_mask &= (uint16_t)~bit;
+   if (unlikely(push_set->has_minmax_sampler))
+      desc->minmax_sets_mask |= (uint16_t)bit;
+   else
+      desc->minmax_sets_mask &= (uint16_t)~bit;
    desc->dynbuf_valid_mask &= (uint16_t)~bit;
    desc->buffer_active &= ~bit;
    desc->push_dirty |= bit;
@@ -10030,13 +10194,17 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
             : NULL;
       const bool vs_late_lazy =
          vs_api && vs_api->late_desc_lazy_twin &&
-         (vs_api->border_source || vs_api->minmax_source ||
+         (vs_api->border_source ||
+          (vs_api->minmax_source &&
+           hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
           vs_api->min_lod_source || vs_api->lod_bias_source ||
           vs_api->long_texel_source);
       const struct hk_api_shader *fs_api = hk_bound_fs_obj(gfx);
       const bool fs_late_lazy =
          !cmd->in_meta && fs_api && fs_api->late_desc_lazy_twin &&
-         (fs_api->border_source || fs_api->minmax_source ||
+         (fs_api->border_source ||
+          (fs_api->minmax_source &&
+           hk_descriptor_state_may_need_late_minmax(desc, fs_api->minmax_set_mask)) ||
           fs_api->min_lod_source || fs_api->lod_bias_source ||
           fs_api->long_texel_source);
       need_root_upload = !fast->root_growth_ok || other_non_sets ||
@@ -10236,7 +10404,9 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
       !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH] &&
       vs_api && vs_api->late_desc_lazy_twin &&
-      (vs_api->border_source || vs_api->minmax_source ||
+      (vs_api->border_source ||
+       (vs_api->minmax_source &&
+        hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
        vs_api->min_lod_source || vs_api->lod_bias_source ||
        vs_api->long_texel_source);
    if (vs_late_lazy &&

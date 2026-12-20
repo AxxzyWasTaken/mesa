@@ -438,6 +438,21 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
    struct hk_physical_device *pdev = hk_device_physical(dev);
    const uint32_t vs_fs_mask =
       BITFIELD_BIT(MESA_SHADER_VERTEX) | BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   struct hk_api_shader *vs_orig =
+      vs_api->tier0_origin ? vs_api->tier0_origin : vs_api;
+   struct hk_api_shader *fs_orig =
+      fs_api->tier0_origin ? fs_api->tier0_origin : fs_api;
+   const uint16_t minmax_sets =
+      (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
+       p_atomic_read_relaxed(&pdev->minmax_emulation))
+         ? hk_descriptor_state_minmax_mask(pdev, &gfx->descriptors)
+         : 0;
+   const bool vs_need_minmax =
+      vs_orig->minmax_source != NULL &&
+      (vs_orig->minmax_set_mask & minmax_sets) != 0;
+   const bool fs_need_minmax =
+      fs_orig->minmax_source != NULL &&
+      (fs_orig->minmax_set_mask & minmax_sets) != 0;
    bool needs_promote =
       (unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->sparse_bda_residency)) ||
@@ -445,8 +460,7 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
        p_atomic_read_relaxed(&pdev->lod_bias_emulation)) ||
       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
-      (unlikely(gfx->minmax_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->minmax_emulation)) ||
+      vs_need_minmax || fs_need_minmax ||
       (unlikely(gfx->border_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->border_emulation));
    if (!needs_promote && unlikely(gfx->min_lod_free_stages & vs_fs_mask) &&
@@ -457,14 +471,12 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
          hk_api_shader_needs_min_lod_twin_relaxed(pdev, fs_api);
    }
    if (unlikely(needs_promote)) {
-      struct hk_api_shader *vs_orig =
-         vs_api->tier0_origin ? vs_api->tier0_origin : vs_api;
-      struct hk_api_shader *fs_orig =
-         fs_api->tier0_origin ? fs_api->tier0_origin : fs_api;
       struct hk_api_shader *vs_twin =
-         hk_resolve_emulation_twin(dev, vs_orig, false);
+         hk_resolve_emulation_twin_ex(dev, vs_orig, false, vs_need_minmax);
       struct hk_api_shader *fs_twin =
-         vs_twin ? hk_resolve_emulation_twin(dev, fs_orig, false) : NULL;
+         vs_twin ? hk_resolve_emulation_twin_ex(dev, fs_orig, false,
+                                                fs_need_minmax)
+                 : NULL;
       if (!vs_twin || !fs_twin)
          return false;
       if (!cmd->state.fs2cs.pending) {
@@ -1566,6 +1578,15 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             .local_size = {(uint16_t)wg_sz, (uint16_t)wg_sz, 1u},
          },
       };
+      const uint16_t fs2cs_minmax_mask =
+         (vs_api->late_desc_lazy_twin && vs_api->minmax_source
+             ? vs_api->minmax_set_mask
+             : 0) |
+         (fs_api->late_desc_lazy_twin && fs_api->minmax_source
+             ? fs_api->minmax_set_mask
+             : 0);
+      hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+                                        fs2cs_minmax_mask);
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
    }
 

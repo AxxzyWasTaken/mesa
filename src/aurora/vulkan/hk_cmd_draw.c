@@ -11329,16 +11329,6 @@ hk_bind_graphics_shader_promote_late_emulation_slow(
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
-    * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
-   if (shader->minmax_source && p_atomic_read(&phys->minmax_emulation)) {
-      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
-      if (twin)
-         shader = twin;
-      else
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
    /* A shader compiled without custom-border emulation is replaced by its
     * emulating twin once the device has created a sampler that needs it. */
    if (shader->border_source && p_atomic_read(&phys->border_emulation)) {
@@ -11412,8 +11402,6 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
                  p_atomic_read_relaxed(&phys->long_texel_buffer)) ||
                 (shader->min_lod_source &&
                  hk_api_shader_needs_min_lod_twin_relaxed(phys, shader)) ||
-                (shader->minmax_source &&
-                 p_atomic_read_relaxed(&phys->minmax_emulation)) ||
                 (shader->border_source &&
                  p_atomic_read_relaxed(&phys->border_emulation)))) {
             shader =
@@ -15982,6 +15970,8 @@ hk_cmd_note_fs_lazy_twin_site(
    };
    if (hal200_fields)
       site.fs.hal200_fields = *hal200_fields;
+   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+                                     api->minmax_set_mask);
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
@@ -19720,6 +19710,8 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       site.vs.selector_valid = key->selector_valid;
       site.vs.selector = key->selector;
    }
+   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+                                     api->minmax_set_mask);
    hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
 }
 
@@ -23664,6 +23656,28 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
 }
 
 static inline bool
+hk_gfx_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
+                                 const struct hk_graphics_state *gfx)
+{
+   if (likely(!gfx->minmax_free_stages ||
+              !p_atomic_read_relaxed(&phys->minmax_emulation)))
+      return false;
+   const uint16_t minmax_sets =
+      hk_descriptor_state_minmax_mask(phys, &gfx->descriptors);
+   if (likely(!minmax_sets))
+      return false;
+   u_foreach_bit(stage, gfx->minmax_free_stages) {
+      const struct hk_api_shader *s = gfx->shaders[stage];
+      if (!s)
+         continue;
+      const struct hk_api_shader *src = s->tier0_origin ? s->tier0_origin : s;
+      if (src->minmax_source && (src->minmax_set_mask & minmax_sets))
+         return true;
+   }
+   return false;
+}
+
+static inline bool
 hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
                                     const struct hk_graphics_state *gfx)
 {
@@ -23677,8 +23691,7 @@ hk_gfx_needs_late_emulation_upgrade(const struct hk_physical_device *phys,
       (gfx->min_lod_free_stages &&
        (hk_physical_device_min_lod_mask_relaxed(phys) &
         gfx->min_lod_unemulated_mask)) ||
-      (gfx->minmax_free_stages &&
-       p_atomic_read_relaxed(&phys->minmax_emulation)) ||
+      hk_gfx_needs_minmax_twin_relaxed(phys, gfx) ||
       (gfx->border_free_stages &&
        p_atomic_read_relaxed(&phys->border_emulation)));
 }
@@ -23712,8 +23725,25 @@ hk_flush_gfx_late_emulation_slow(struct hk_cmd_buffer *cmd)
       }
    }
    if (gfx->minmax_free_stages && p_atomic_read(&phys->minmax_emulation)) {
-      u_foreach_bit(stage, gfx->minmax_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+      const uint16_t minmax_sets =
+         hk_descriptor_state_minmax_mask(phys, &gfx->descriptors);
+      if (minmax_sets) {
+         const uint32_t free_stages = gfx->minmax_free_stages;
+         u_foreach_bit(stage, free_stages) {
+            struct hk_api_shader *s = gfx->shaders[stage];
+            if (!s)
+               continue;
+            struct hk_api_shader *src = s->tier0_origin ? s->tier0_origin : s;
+            if (src->minmax_source && (src->minmax_set_mask & minmax_sets)) {
+               struct hk_api_shader *twin = hk_minmax_twin(dev, src);
+               if (twin)
+                  hk_cmd_bind_graphics_shader(cmd, stage, twin);
+               else
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+         }
+      }
    }
    if (gfx->border_free_stages && p_atomic_read(&phys->border_emulation)) {
       u_foreach_bit(stage, gfx->border_free_stages)
@@ -26209,8 +26239,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
             fast->min_lod_unemulated_mask)) ||
           (fast->border_free_stages &&
            p_atomic_read_relaxed(&phys->border_emulation)) ||
-          (fast->minmax_free_stages &&
-           p_atomic_read_relaxed(&phys->minmax_emulation))))
+          hk_gfx_needs_minmax_twin_relaxed(phys, gfx)))
       return false;
 
    if (fast->is_native_agx3) {

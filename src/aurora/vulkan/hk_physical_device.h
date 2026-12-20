@@ -154,11 +154,24 @@ struct hk_physical_device {
 
    /* Set once a device of this GPU creates a non-point MIN/MAX sampler on a
     * Gen4/Gen4_HAL200 chip without native hardware sampler reduction
-    * (hk_CreateSampler). Shaders compiled before then leave minmax lowering
-    * out and switch to emulating twins when bound or drawn/dispatched
-    * (hk_minmax_twin). Gen5 chips (M5/M6) keep native hardware minmax and
-    * never set this flag. */
+    * (hk_CreateSampler). Acts as a fast-path guard: when zero, no draw or
+    * dispatch can bind an emulated MIN/MAX sampler; once set, draws and
+    * dispatches promote to hk_minmax_twin() only when a bound descriptor set
+    * intersecting the shader's minmax_set_mask carries a MIN/MAX sampler.
+    * Gen5 chips (M5/M6) keep native hardware minmax and never set this flag. */
    uint32_t minmax_emulation;
+
+   /* Set atomically once an emulated MIN/MAX sampler is serialized into a
+    * VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a non-embedded
+    * descriptor-buffer set layout's immutable sampler. Draws/dispatches with
+    * non-embedded descriptor-buffer sets overlapping minmax_set_mask then
+    * promote to hk_minmax_twin(). */
+   uint32_t minmax_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set first gains
+    * a MIN/MAX sampler or minmax_desc_buffer_used flips to 1, so repeated
+    * submits can skip rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t minmax_desc_update_gen;
 
    /* Set once a device of this GPU with Gen4 samplers creates a sampler with
     * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
@@ -224,8 +237,6 @@ bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
-void hk_minmax_emulation_recall(struct hk_physical_device *pdev);
-void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);

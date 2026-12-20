@@ -134,6 +134,7 @@ hk_copy_push_descriptor_set(struct hk_push_descriptor_set *dst,
    memcpy(dst->layout_hash, src->layout_hash, sizeof(dst->layout_hash));
    dst->layout_flags = src->layout_flags;
    dst->size = src->size;
+   dst->has_minmax_sampler = src->has_minmax_sampler;
    if (src->size > dst->dirty_size)
       dst->dirty_size = src->size;
    hk_push_descriptor_set_reset_upload(dst);
@@ -177,6 +178,8 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->has_push_desc0 = desc->push[0];
    save->push_active0 = !!(desc->push_active & BITFIELD_BIT(0));
    save->buffer_active0 = !!(desc->buffer_active & BITFIELD_BIT(0));
+   save->minmax_set0 = !!(desc->minmax_sets_mask & BITFIELD_BIT(0));
+   save->embedded_samplers0 = !!(desc->embedded_samplers_mask & BITFIELD_BIT(0));
    save->buffer_set0 = desc->root.sets[0];
    save->buffer_set_size0 = desc->set_sizes[0];
    if (save->has_push_desc0) {
@@ -189,11 +192,14 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       void *dst = util_dynarray_grow_bytes(&cmd->meta_push_saves, 1, bytes);
       if (dst != NULL) {
          hk_copy_push_descriptor_set(dst, src);
+         desc->push[0]->has_minmax_sampler = false;
       } else {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          save->has_push_desc0 = false;
       }
    }
+   desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push));
    memcpy(save->push, desc->root.push, sizeof(save->push));
@@ -301,6 +307,14 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
          hk_push_descriptor_set_reset_upload(desc->push[0]);
       desc->push_active &= ~BITFIELD_BIT(0);
    }
+   if (save->minmax_set0)
+      desc->minmax_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->embedded_samplers0)
+      desc->embedded_samplers_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
    desc->non_push_generation++;
    desc->non_dynbuf_generation++;
 

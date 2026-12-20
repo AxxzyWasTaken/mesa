@@ -1418,7 +1418,12 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
             p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
             struct hk_api_shader *all_fresh = compile_compute_with_layouts(
                dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
-            CHECK(instrs(eager_s) == instrs(all_fresh));
+            /* Descriptor-scoped minmax stays lazy even when minmax_emulation=1. */
+            CHECK(!all_fresh->minmax_emulating && all_fresh->minmax_source != NULL);
+            struct hk_api_shader *all_with_minmax =
+               hk_minmax_twin(dev, all_fresh);
+            CHECK(all_with_minmax && all_with_minmax->minmax_emulating);
+            CHECK(instrs(eager_s) == instrs(all_with_minmax));
             hk_api_shader_destroy(&dev->vk, &all_fresh->vk, &dev->vk.alloc);
             p_atomic_set(&pdev->border_emulation, 0);
             p_atomic_set(&pdev->minmax_emulation, 0);
@@ -1919,9 +1924,14 @@ check_classic_lazy_sparse(enum agx_chip chip, bool soft_fault)
       p_atomic_set(&pdev->min_lod_emulation_mask, 0);
       p_atomic_set(&pdev->minmax_emulation, 1);
       p_atomic_set(&pdev->sparse_bda_residency, 1);
-      struct hk_api_shader *mm_both_fresh = compile_compute_with_layouts(
+      struct hk_api_shader *mm_both_base = compile_compute_with_layouts(
          dev, build_minmax_texel_compute_shader(), 2, mm_layouts);
-      CHECK(mm_both_fresh->minmax_emulating && mm_both_fresh->sparse_bda_guarded);
+      /* Fresh compile keeps minmax lazy even when minmax_emulation=1. */
+      CHECK(!mm_both_base->minmax_emulating && mm_both_base->minmax_source != NULL &&
+            mm_both_base->sparse_bda_guarded);
+      struct hk_api_shader *mm_both_fresh = hk_minmax_twin(dev, mm_both_base);
+      CHECK(mm_both_fresh && mm_both_fresh->minmax_emulating &&
+            mm_both_fresh->sparse_bda_guarded);
 
       p_atomic_set(&pdev->minmax_emulation, 0);
       p_atomic_set(&pdev->sparse_bda_residency, 0);
@@ -1970,7 +1980,7 @@ check_classic_lazy_sparse(enum agx_chip chip, bool soft_fault)
       p_atomic_set(&pdev->minmax_emulation, 0);
       hk_api_shader_destroy(&dev->vk, &mm_lazy_rev->vk, &dev->vk.alloc);
       hk_api_shader_destroy(&dev->vk, &mm_lazy->vk, &dev->vk.alloc);
-      hk_api_shader_destroy(&dev->vk, &mm_both_fresh->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &mm_both_base->vk, &dev->vk.alloc);
       free(cs_layout);
    }
 

@@ -71,6 +71,53 @@ hk_nir_has_minmax_candidates(const nir_shader *nir)
    return false;
 }
 
+static uint16_t
+tex_minmax_sampler_set_mask(const nir_tex_instr *tex)
+{
+   int src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (src_idx < 0)
+      src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (src_idx < 0)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   const nir_deref_instr *deref = nir_src_as_deref(tex->src[src_idx].src);
+   while (deref && (deref->deref_type == nir_deref_type_array ||
+                    deref->deref_type == nir_deref_type_struct))
+      deref = nir_deref_instr_parent(deref);
+
+   if (!deref || deref->deref_type != nir_deref_type_var || !deref->var)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   const uint32_t set = deref->var->data.descriptor_set;
+   if (set >= HK_MAX_SETS)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   return (uint16_t)BITFIELD_BIT(set);
+}
+
+uint16_t
+hk_nir_minmax_candidate_set_mask(const nir_shader *nir)
+{
+   uint16_t mask = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!hk_nir_tex_is_minmax_op(tex))
+               continue;
+            mask |= tex_minmax_sampler_set_mask(tex);
+            if (mask == (uint16_t)BITFIELD_MASK(HK_MAX_SETS))
+               return mask;
+         }
+      }
+   }
+
+   return mask;
+}
+
 static bool
 sampler_deref_known_no_minmax(const nir_deref_instr *deref,
                               struct vk_descriptor_set_layout *const *vk_layouts,

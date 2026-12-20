@@ -432,6 +432,7 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
+   util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
 
    f->ioto_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
    f->main_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -495,6 +496,7 @@ fixture_finish(struct patch_fixture *f)
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
+   util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
    util_dynarray_fini(&f->cmd.large_bos);
