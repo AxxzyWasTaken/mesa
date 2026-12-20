@@ -112,7 +112,8 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, unsigned idx,
                            void *data, size_t data_size)
 {
-   (void)cmd;
+   if (idx == LIBAGX_AGX3_DECOMPRESS(0, 0))
+      assert(!cmd->tiled_upload_pending.count);
    precomp_dispatches++;
    if (data && data_size == sizeof(struct libagx_copy_image_args)) {
       const struct libagx_copy_image_args *args = data;
@@ -1917,6 +1918,144 @@ verify_tiled_upload_bit_exact(const struct test_tiled_upload_key *key,
    free(src);
 }
 
+/* A barrier can itself dispatch a shader that rewrites compressed storage.
+ * The transfer in its first scope must already have read the staging bytes. */
+static void
+test_tiled_upload_before_decompress(struct hk_cmd_buffer *cmd,
+                                    struct hk_cmd_pool *pool,
+                                    struct hk_device *dev, struct hk_buffer *buf)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_BC7_SRGB_BLOCK,
+      .extent = {256, 256, 1},
+      .mipLevels = 9,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage texture, storage;
+   assert(hk_CreateImage(device, &ci, NULL, &texture) == VK_SUCCESS);
+   struct agx_bo bo = {0};
+   struct hk_device_memory mem = {.bo = &bo};
+   struct hk_image *tex = hk_image_from_handle(texture);
+   tex->planes[0].addr = 0x20000000;
+   tex->planes[0].mem = &mem;
+   buf->storage_backing_handle = 1;
+
+   ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+   ci.mipLevels = 1;
+   ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   assert(hk_CreateImage(device, &ci, NULL, &storage) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(storage);
+   assert(img->g17p_storage_decomp);
+   struct hk_device_memory mixed = {.has_buffer_binding = 1};
+   img->planes[0].mem = &mixed;
+   img->planes[0].addr = buf->vk.device_address;
+   hk_g17p_storage_note_storage_view(dev, img);
+   struct agx_va va = {.addr = 0x50000000};
+   struct agx_bo samplers = {.va = &va};
+   dev->samplers.table.bo = &samplers;
+
+   const VkBufferImageCopy2 regions[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {256, 256, 1},
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .bufferOffset = 65536,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 4, 0, 1},
+         .imageExtent = {16, 16, 1},
+      },
+   };
+   const VkCopyBufferToImageInfo2 copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(buf),
+      .dstImage = texture,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = ARRAY_SIZE(regions),
+      .pRegions = regions,
+   };
+   const VkImageMemoryBarrier2 image = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = storage,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   const VkMemoryBarrier2 memory = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+   };
+   const VkBufferMemoryBarrier2 buffer = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = memory.srcStageMask,
+      .srcAccessMask = memory.srcAccessMask,
+      .dstStageMask = memory.dstStageMask,
+      .dstAccessMask = memory.dstAccessMask,
+      .buffer = copy.srcBuffer,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkDependencyInfo deps[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &image,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &memory,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &buffer,
+      },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(deps); ++i) {
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+      hk_g17p_storage_cmd_mark_dirty(cmd, img, 0, 1, 0, 1);
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      hk_CmdCopyBufferToImage2(cb, &copy);
+      assert(cmd->tiled_upload_pending.count == 2);
+      assert(cmd->tiled_upload_pending.single_address_ok);
+      assert(agx2_compute_dispatches == 0);
+      hk_CmdPipelineBarrier2(cb, &deps[i]);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(precomp_dispatches == 1);
+      assert(cmd->g17p_storage.decompresses.size);
+      assert(agx2_compute_dispatches == 1);
+      assert(!cmd->tiled_upload_pending.count);
+      hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+      free(cmd->tiled_upload_regions);
+      free(cmd->tiled_upload_attach);
+      vk_object_base_finish(&cmd->vk.base);
+   }
+   cmd->tiled_upload_regions = NULL;
+   cmd->tiled_upload_attach = NULL;
+   dev->samplers.table.bo = NULL;
+   buf->storage_backing_handle = 0;
+   hk_DestroyImage(device, storage, NULL);
+   hk_DestroyImage(device, texture, NULL);
+}
+
 static void
 test_compressed_tiled_upload(enum agx_chip chip)
 {
@@ -1956,6 +2095,11 @@ test_compressed_tiled_upload(enum agx_chip chip)
    vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
    buf.vk.size = 4 * 1024 * 1024;
    buf.vk.device_address = 0x10000000ull;
+
+   hk_g17p_storage_decomp_device_init(dev, chip);
+   if (dev->g17p_storage_decomp.enabled)
+      test_tiled_upload_before_decompress(cmd, pool, dev, &buf);
+   hk_g17p_storage_decomp_device_finish(dev);
 
    const struct {
       VkFormat format;

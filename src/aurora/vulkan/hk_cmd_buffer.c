@@ -3179,6 +3179,13 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
        !hk_dependency_is_coherent_xfer_barrier(dep))
       return false;
 
+   /* brl_discard_init_prepare() can turn a buffer or memory barrier
+    * into a dispatch that rewrites aliased storage. A synthetic dependency
+    * after the batch cannot order its staging reads before that dispatch. */
+   if ((dep->bufferMemoryBarrierCount || dep->memoryBarrierCount) &&
+       hk_g17p_storage_dep_needs_buf_alias_flush(cmd, dep))
+      return false;
+
    VkPipelineStageFlags2 dst_stages = 0;
    VkAccessFlags2 dst_access = 0;
    bool crossed = false;
@@ -3201,6 +3208,12 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    }
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      /* GENERAL can decompress the image in place even when the
+       * transition needs no metadata initialization. */
+      VK_FROM_HANDLE(hk_image, image, b->image);
+      if (image && image->g17p_storage_decomp &&
+          b->newLayout == VK_IMAGE_LAYOUT_GENERAL)
+         return false;
       bool acquire = false;
       if (brl_barrier_needs_metadata_init(cmd, b, &acquire) || acquire)
          return false;
