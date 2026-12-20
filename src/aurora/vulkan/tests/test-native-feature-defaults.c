@@ -22,7 +22,6 @@ test_zls_depth_only(void)
 {
    static_assert(DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY == (1ULL << 58),
                  "DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY matches kernel UAPI");
-   unsetenv("AURORA_ENABLE_ZLS_DEPTH_ONLY");
 
    static const struct {
       enum agx_chip chip;

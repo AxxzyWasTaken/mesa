@@ -2678,18 +2678,6 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * zeroed metadata does not decode as zero), so layout-only/WAR transitions
  * without availability or visibility accesses do not require a strong cache
  * flush. */
-static bool
-hk_g17p_defer_xfer_barrier_disabled(void)
-{
-   static int disabled = -1;
-   int v = p_atomic_read_relaxed(&disabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_NO_DEFER_XFER_BARRIER", false) ? 1 : 0;
-      p_atomic_set(&disabled, v);
-   }
-   return v != 0;
-}
-
 static int hk_cdm_war_exec_only_cache = -1;
 
 bool
@@ -3198,7 +3186,7 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
    struct hk_tiled_upload_pending *p = &cmd->tiled_upload_pending;
    struct hk_cs *cs = cmd->current_cs.cs;
    if (!p->single_address_ok || !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ||
-       HK_PERF(dev, FULLCDMBARRIER) || hk_g17p_defer_xfer_barrier_disabled() ||
+       HK_PERF(dev, FULLCDMBARRIER) ||
        !hk_cdm_flush_recorded(dev) || cmd->sync.in_pass ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.as_build_recording ||
@@ -3600,7 +3588,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
-              !hk_g17p_defer_xfer_barrier_disabled() &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
               !cmd->state.as_build_recording && !cs->as_build &&
               !cmd->copy_pending.batch.count && !cs->imm_writes.size &&
@@ -3620,7 +3607,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !cmd->state.cs.cdm_stream_has_images &&
               agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
-              !hk_g17p_defer_xfer_barrier_disabled() &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
               !cmd->state.as_build_recording && !cs->as_build &&
               !cs->imm_writes.size &&
@@ -12118,25 +12104,6 @@ hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                   NULL, NULL);
 }
 
-static int hk_defer_clear_multi_cache = -1;
-
-bool
-hk_defer_clear_multi_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_defer_clear_multi_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_DEFER_CLEAR_MULTI", true) ? 1 : 0;
-      p_atomic_set(&hk_defer_clear_multi_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_defer_clear_multi_set_for_test(int value)
-{
-   p_atomic_set(&hk_defer_clear_multi_cache, value);
-}
-
 static bool
 hk_deferred_clear_layout_att_only(VkImageLayout layout,
                                   VkImageAspectFlags aspects)
@@ -12546,7 +12513,7 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       }
 
       if (e->from_gfx) {
-         bool split_batch = !hk_defer_clear_multi_enabled();
+         bool split_batch = false;
          for (unsigned b = 0; !split_batch && b < gfx_batch_count; ++b) {
             if (entries[gfx_batch[b]].image == e->image ||
                 hk_images_va_overlap_exact(entries[gfx_batch[b]].image,
@@ -12697,7 +12664,7 @@ hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
    if (!cmd->state.deferred_clear_count || cmd->state.deferred_clear_flushing)
       return;
 
-   if (!info || !hk_defer_clear_multi_enabled() || cmd->in_meta ||
+   if (!info || cmd->in_meta ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (info->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||

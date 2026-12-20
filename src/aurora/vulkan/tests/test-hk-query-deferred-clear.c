@@ -53,9 +53,8 @@ record_render(struct hk_cmd_buffer *cmd)
 }
 
 static void
-test_query_after_clear(bool preceding_render, bool reset, bool batch_multi)
+test_query_after_clear(bool preceding_render, bool reset)
 {
-   hk_defer_clear_multi_set_for_test(batch_multi ? 1 : 0);
    struct hk_device dev = {0};
    dev.dev.chip = AGX_CHIP_G17S;
    dev.dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
@@ -121,14 +120,13 @@ test_query_after_clear(bool preceding_render, bool reset, bool batch_multi)
    struct hk_cmd_buffer *cmds[] = {&cmd};
    assert(hk_sync_resolve_submit(&queue, cmds, 1, false, false, 0, NULL));
 
-   const unsigned expected_clear_cdms = batch_multi ? 1u : ARRAY_SIZE(images);
+   const unsigned expected_clear_cdms = 1u;
    assert(queue.sync.submitted[HK_SYNC_VDM] == (unsigned)preceding_render);
    assert(queue.sync.submitted[HK_SYNC_CDM] == expected_clear_cdms + 1);
    assert(query->sync.resolved.barrier[HK_SYNC_VDM] ==
           (render ? render->sync.resolved.index : DRM_ASAHI_BARRIER_NONE));
    assert(query->sync.dep[HK_SYNC_VDM].cut == render);
    assert(query->sync.resolved.barrier[HK_SYNC_CDM] == expected_clear_cdms);
-   hk_defer_clear_multi_set_for_test(1);
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
       list_del(&cs->node);
@@ -2329,7 +2327,6 @@ test_disjoint_multi_clear_accumulation(void)
    hk_render_pack_reset(&cmd.render_pack);
 
    struct hk_device_memory local_mem = {0};
-   hk_defer_clear_multi_set_for_test(1);
 
    /* 5 disjoint 3216x2080 placed ALIAS_BIT GBuffer RTs (SceneColor + GBufferA..D). */
    struct hk_image gbuf[5];
@@ -2670,28 +2667,7 @@ test_disjoint_multi_clear_accumulation(void)
    hk_cs_destroy(cs_alias);
    hk_sync_reset(&cmd);
 
-   /* 6. Runtime A/B toggle HK_DEFER_CLEAR_MULTI=0 flushes disjoint ClearRTV
-    * immediately on the next vkCmdBeginRendering. */
-   hk_defer_clear_multi_set_for_test(0);
-   struct hk_cs *cs_off = record_render(&cmd);
-   cs_off->g17p_pass_ends = true;
-   cs_off->cr.width = 3216;
-   cs_off->cr.height = 2080;
-   cs_off->tib.nr_samples = 1;
-   cmd.current_cs.gfx = cs_off;
-   cmd.sync.pass_vdm = cs_off;
-   cmd.state.gfx.render.color_att[0].iview = &gbuf_views[0];
-   assert(!hk_optimize_empty_vdm(&cmd));
-   cmd.current_cs.gfx = NULL;
-   assert(cmd.state.deferred_clear_count == 1);
-   hk_flush_deferred_clears_for_render(&cmd, &render_b_rp);
-   assert(cmd.state.deferred_clear_count == 0);
-   hk_defer_clear_multi_set_for_test(1);
-   list_del(&cs_off->node);
-   hk_cs_destroy(cs_off);
-   hk_sync_reset(&cmd);
-
-   /* 7. Two images X and Z sharing overlapping VkDeviceMemory WITHOUT
+   /* 6. Two images X and Z sharing overlapping VkDeviceMemory WITHOUT
     * VK_IMAGE_CREATE_ALIAS_BIT (legal transient render-graph aliasing):
     *   Case A: ClearRTV(X) -> Render(Z) MUST flush X BEFORE Render(Z) (never
     *     reordered after Z), and a barrier on Z marks X non_att_visible.
@@ -3075,12 +3051,9 @@ test_disjoint_multi_clear_accumulation(void)
 int
 main(void)
 {
-   test_query_after_clear(false, false, false);
-   test_query_after_clear(true, false, false);
-   test_query_after_clear(false, true, false);
-   test_query_after_clear(false, false, true);
-   test_query_after_clear(true, false, true);
-   test_query_after_clear(false, true, true);
+   test_query_after_clear(false, false);
+   test_query_after_clear(true, false);
+   test_query_after_clear(false, true);
    test_pending_timestamp_before_query_reset(false);
    test_pending_timestamp_before_query_reset(true);
    test_g18g_deferred_clear_and_empty_render();

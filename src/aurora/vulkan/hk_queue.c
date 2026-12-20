@@ -64,7 +64,6 @@
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
-#include "util/u_call_once.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -75,9 +74,6 @@
 #include "vk_fence.h"
 #include "vk_semaphore.h"
 #include "vk_sync.h"
-
-DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
-                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
 
 /* Signal scope includes all earlier commands on this Vulkan queue. A DRM
  * timeline point retains its predecessor fence chain; an individual submit's
@@ -1031,10 +1027,6 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
     * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
-      return;
-
-   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B chips. */
-   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
@@ -9003,54 +8995,26 @@ hk_pack_attachment_limit(const struct hk_device *dev)
 /* Streams with global atomics are packed only where no other kernel queue
  * of the device can run beside the packet. On AGX3/HAL300 (G17P, M5, and
  * G18G), two kernel queues running packed atomic chains on the same memory
- * can lose updates, so packed atomics are enabled by default (disable with
- * HK_PACK_ATOMICS=0) whenever the single-kernel-queue invariant holds: no
- * sibling kernel queue is in flight (hk_sibling_in_flight()), sibling routing
- * stays off until any packed atomic submission completes
- * (packed_atomic_point), no other non-emulated VkQueue or host-AS queue exists
- * on the device, and no compute-kick queue has been activated (while dormant,
- * kick activation is deferred by hk_compute_kick_pack_atomics_{begin,end}()).
- * Because kernel queues are admitted lazily on first submission, checking only
- * whether another Vulkan queue already has a kernel queue ID leaves a race
- * where a second queue admits and submits concurrently before an in-flight
- * packed atomic chain finishes (and waiting for packed_atomic_point at
- * admission would deadlock valid wait-before-signal timeline semaphore
- * submits). The G16 kernel puts every compute command of a VM on its one
- * firmware compute queue and never runs one beside another VM's: several
- * commands of one VM may be in flight there, but the firmware runs them one
- * after another, never beside a packet. G16G packs them unless
- * HK_PACK_ATOMICS=0. That is a property of the G16 kernel, the only one for
- * G16G, which no uAPI feature reports yet; the chip stands for it until one
- * does (hk_pack_atomics_choice()). */
-DEBUG_GET_ONCE_OPTION(brl_pack_atomics_opt, "BRL_PACK_ATOMICS", NULL)
-/* LEGACY-ASAHI(2027-02-28): keep legacy env var fallbacks. */
-DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
-DEBUG_GET_ONCE_OPTION(aurora_m5_pack_atomics_opt, "AURORA_M5_PACK_ATOMICS", NULL)
-DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
-
-static util_once_flag hk_pack_atomics_opt_once = UTIL_ONCE_FLAG_INIT;
-static const char *hk_pack_atomics_opt_cached;
-
-static void
-hk_pack_atomics_opt_init(void)
-{
-   const char *opt = debug_get_option_brl_pack_atomics_opt();
-   if (!opt)
-      opt = debug_get_option_hk_pack_atomics_opt();
-   if (!opt)
-      opt = debug_get_option_aurora_m5_pack_atomics_opt();
-   if (!opt)
-      opt = debug_get_option_m5_pack_atomics_opt();
-   hk_pack_atomics_opt_cached = opt;
-}
-
+ * can lose updates, so packed atomics are enabled whenever the
+ * single-kernel-queue invariant holds: no sibling kernel queue is in flight
+ * (hk_sibling_in_flight()), sibling routing stays off until any packed atomic
+ * submission completes (packed_atomic_point), no other non-emulated VkQueue or
+ * host-AS queue exists on the device, and no compute-kick queue has been
+ * activated (while dormant, kick activation is deferred by
+ * hk_compute_kick_pack_atomics_{begin,end}()). Because kernel queues are
+ * admitted lazily on first submission, checking only whether another Vulkan
+ * queue already has a kernel queue ID leaves a race where a second queue
+ * admits and submits concurrently before an in-flight packed atomic chain
+ * finishes (and waiting for packed_atomic_point at admission would deadlock
+ * valid wait-before-signal timeline semaphore submits). The G16 kernel puts
+ * every compute command of a VM on its one firmware compute queue and never
+ * runs one beside another VM's: several commands of one VM may be in flight
+ * there, but the firmware runs them one after another, never beside a packet,
+ * unless DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL is advertised. */
 static bool
 hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
                                struct hk_queue_done_cache *done_cache)
 {
-   util_call_once(&hk_pack_atomics_opt_once, hk_pack_atomics_opt_init);
-   const char *opt = hk_pack_atomics_opt_cached;
-
    const struct hk_queue *as = dev->host_as.queue;
    if (as && as != queue && !vk_queue_is_emulated(&as->vk))
       return false;
@@ -9058,14 +9022,12 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
    if (agx_chip_native_agx3(dev->dev.chip) &&
        agx_chip_submission_model(dev->dev.chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL))
-      return hk_pack_atomics_choice(true, opt, queue->sib.count);
+      return true;
 
-   /* Check the chip default / option and cheap in-memory queue/kick guards
-    * before querying the syncobj for sibling activity so multi-queue or
-    * disabled callers never pay a drmSyncobjQuery ioctl. */
-   const bool default_on =
-      agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip);
-   if (!hk_pack_atomics_choice(default_on, opt, 1))
+   /* Check chip support and cheap in-memory queue/kick guards before querying
+    * the syncobj for sibling activity so multi-queue callers never pay a
+    * drmSyncobjQuery ioctl. */
+   if (!agx_chip_agx3_path(dev->dev.chip) && !agx_chip_is_agx2(dev->dev.chip))
       return false;
    if (queue->kick.watched &&
        (!dev->compute_kick || p_atomic_read(&dev->compute_kick_queues)))

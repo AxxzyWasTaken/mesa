@@ -795,32 +795,6 @@ test_boundary(void)
         hk_pack_admits_strong_tail(HK_PACK_BOUNDARY_STRONG_FLUSH));
 }
 
-/* HK_PACK_ATOMICS: on by default where the kernel runs a VM's compute
- * commands one after another (G16G), opt-in elsewhere with one kernel queue;
- * an unparsable value keeps the default. */
-static void
-test_atomics_choice(void)
-{
-   T("G16G: atomics packed by default", hk_pack_atomics_choice(true, NULL, 1));
-   T("G16G: HK_PACK_ATOMICS=0 keeps them apart",
-     !hk_pack_atomics_choice(true, "0", 1));
-   T("G16G: HK_PACK_ATOMICS=1", hk_pack_atomics_choice(true, "1", 1));
-   T("G16G: an unparsable value keeps the default",
-     hk_pack_atomics_choice(true, "maybe", 1));
-   T("G16G: HK_PACK_ATOMICS=off keeps them apart",
-     !hk_pack_atomics_choice(true, "off", 1) &&
-        !hk_pack_atomics_choice(true, "OFF", 1));
-   T("M5: atomics apart by default", !hk_pack_atomics_choice(false, NULL, 1));
-   T("M5: HK_PACK_ATOMICS=1 with one kernel queue",
-     hk_pack_atomics_choice(false, "1", 1));
-   T("M5: HK_PACK_ATOMICS=1 with two kernel queues",
-     !hk_pack_atomics_choice(false, "1", 2));
-   T("M5: an unparsable value keeps the default",
-     !hk_pack_atomics_choice(false, "maybe", 1));
-   T("M5: HK_PACK_ATOMICS=on with one kernel queue",
-     hk_pack_atomics_choice(false, "on", 1));
-}
-
 /* hk_sync_forget_stream() leaves a command buffer's latest render of a kind
  * on a render of another kind: the resolver counts the kind as run, and so
  * does the planner, which reads the same fields. */
@@ -3125,7 +3099,6 @@ main(int argc, char **argv)
       return failures ? EXIT_FAILURE : EXIT_SUCCESS;
    }
    test_boundary();
-   test_atomics_choice();
    test_alias_stream_copy();
    test_rejections();
    test_m5_tails();

@@ -6323,11 +6323,6 @@ void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
 void hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
                                          const VkRenderingInfo *info);
 
-/* Runtime toggle for multi-pass disjoint deferred-clear accumulation
- * (HK_DEFER_CLEAR_MULTI, default enabled). */
-bool hk_defer_clear_multi_enabled(void);
-void hk_defer_clear_multi_set_for_test(int value);
-
 /* Aspects of the depth/stencil image of the pending store are overwritten as a
  * whole before anything read them: drop those aspect stores (see
  * hk_take_pending_z_store()). */

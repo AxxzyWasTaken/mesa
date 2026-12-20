@@ -6,11 +6,9 @@
 #include "hk_pack.h"
 
 #include <string.h>
-#include <strings.h>
 
 #include "util/bitscan.h"
 #include "util/u_atomic.h"
-#include "util/u_debug.h"
 #include "util/macros.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -125,28 +123,6 @@ bool
 hk_pack_admits_strong_tail(enum hk_pack_boundary boundary)
 {
    return boundary != HK_PACK_BOUNDARY_NONE;
-}
-
-/* debug_parse_bool_option(), plus "on" and "off", which it does not know:
- * HK_PACK_ATOMICS=off must not leave G16G's default on. */
-static bool
-hk_pack_parse_bool(const char *opt, bool dfault)
-{
-   if (!opt)
-      return dfault;
-   if (!strcasecmp(opt, "off"))
-      return false;
-   if (!strcasecmp(opt, "on"))
-      return true;
-   return debug_parse_bool_option(opt, dfault);
-}
-
-bool
-hk_pack_atomics_choice(bool serial_kernel, const char *opt, unsigned queues)
-{
-   if (serial_kernel)
-      return opt ? hk_pack_parse_bool(opt, true) : true;
-   return opt && hk_pack_parse_bool(opt, false) && queues <= 1;
 }
 
 bool
