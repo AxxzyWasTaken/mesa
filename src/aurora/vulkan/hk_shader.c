@@ -254,12 +254,29 @@ hk_fs_structure_key_bits(void)
                        AGX_FS_STRUCTURE_INLINE_BLEND) << 30;
 }
 
+/* hk_d3d_nearest_mip changes the LOD query code hk_nir_lower_descriptors_ex()
+ * emits. driconf sets it per engine and users can override it, but the disk
+ * cache is shared, so the option has to be part of the cache identity.
+ */
+static uint64_t
+hk_drirc_key_bits(const struct hk_physical_device *pdev)
+{
+   const struct hk_instance *instance =
+      (const struct hk_instance *)pdev->vk.instance;
+
+   return (uint64_t)instance->drirc.misc.d3d_nearest_mip << 32;
+}
+
 uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 {
+   static_assert(sizeof(pdev->dev.debug) <= sizeof(uint32_t),
+                 "hk_drirc_key_bits() starts at bit 32");
+
    /* This could be optimized but it doesn't matter. */
    return pdev->dev.debug |
-          hk_fs_structure_key_bits();
+          hk_fs_structure_key_bits() |
+          hk_drirc_key_bits(pdev);
 }
 
 uint32_t
