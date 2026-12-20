@@ -1579,7 +1579,7 @@ endif
 libvulkan_aurora = shared_library(
   'vulkan_aurora',
   link_whole : [libhk],
-  link_args: [ld_args_build_id, borealis_lto_link],
+  link_args: [ld_args_build_id, ld_args_nodelete, borealis_lto_link],
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
