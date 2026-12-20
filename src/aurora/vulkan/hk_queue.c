@@ -14009,10 +14009,92 @@ struct hk_render_pack_run {
    /* First member already donated its head edge to the immediately preceding
     * run (chained multi-stream CB). */
    bool first_after_head;
-   /* The members whose scissor and depth-bias arrays serve every member's
-    * draws (hk_render_pack_array_prefix()). */
+   /* The members whose scissor and depth-bias arrays serve the prefix at
+    * offset 0 (hk_render_pack_array_prefix()), plus merged-table byte counts
+    * when later Classic/HAL200 members concatenate differing tables. */
    const struct hk_cs *scissor, *zbias;
+   size_t scissor_bytes, zbias_bytes;
+   bool merge_scissor, merge_zbias;
 };
+
+struct hk_rpack_table_rebase {
+   struct hk_cs *cs;
+   uint16_t scissor_off;
+   uint16_t dbias_off;
+};
+
+static bool
+hk_render_pack_table_plan_member(const struct hk_device *dev,
+                                 const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *bs, bool is_scissor,
+                                 const struct hk_cs **base_cs_io,
+                                 bool *merge_io, size_t *bytes_io)
+{
+   const struct util_dynarray *arr =
+      is_scissor ? &bs->scissor : &bs->depth_bias;
+   const struct util_dynarray *base_arr =
+      is_scissor ? &(*base_cs_io)->scissor : &(*base_cs_io)->depth_bias;
+   const size_t elem_size =
+      is_scissor ? AGX_SCISSOR_LENGTH : AGX_DEPTH_BIAS_LENGTH;
+
+   if (arr->size == 0)
+      return true;
+
+   if (!*merge_io) {
+      const struct util_dynarray *longer = NULL;
+      if (hk_render_pack_array_prefix(base_arr, arr, &longer)) {
+         if (longer == arr) {
+            *base_cs_io = bs;
+            *bytes_io = arr->size;
+         }
+         return true;
+      }
+   } else if (arr->size <= base_arr->size && base_arr->data && arr->data &&
+              !memcmp(base_arr->data, arr->data, arr->size)) {
+      return true;
+   }
+
+   /* Concatenating differing tables requires rebasing this member's
+    * DEPTH_BIAS_SCISSOR words at submit time and uploading a merged BO. */
+   if (!dev->dev.ops.bo_alloc ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       bs->dbias_scissor_sites_oom ||
+       (bs->stats.cmds > 0 && bs->dbias_scissor_sites.size == 0) ||
+       !arr->data || (base_arr->size && !base_arr->data) ||
+       (arr->size % elem_size) != 0 || (*bytes_io % elem_size) != 0)
+      return false;
+
+   const size_t new_bytes = *bytes_io + arr->size;
+   if (new_bytes < *bytes_io || new_bytes / elem_size > UINT16_MAX)
+      return false;
+
+   *merge_io = true;
+   *bytes_io = new_bytes;
+   return true;
+}
+
+static bool
+hk_render_pack_patch_dbias_scissor_sites(struct hk_cs *cs, uint16_t sc_off,
+                                         uint16_t db_off, bool cached)
+{
+   if (cs->rpack_scissor_off == sc_off && cs->rpack_dbias_off == db_off)
+      return false;
+
+   util_dynarray_foreach(&cs->dbias_scissor_sites,
+                         struct hk_dbias_scissor_site, site) {
+      assert((uint32_t)site->scissor + sc_off <= UINT16_MAX);
+      assert((uint32_t)site->depth_bias + db_off <= UINT16_MAX);
+      const uint32_t packed =
+         (uint32_t)(uint16_t)(site->scissor + sc_off) |
+         ((uint32_t)(uint16_t)(site->depth_bias + db_off) << 16);
+      memcpy(site->word, &packed, sizeof(packed));
+      if (cached)
+         util_flush_range_no_fence(site->word, sizeof(packed));
+   }
+   cs->rpack_scissor_off = sc_off;
+   cs->rpack_dbias_off = db_off;
+   return true;
+}
 
 static void
 hk_queue_rpack_free_packet_array(struct hk_queue *queue)
@@ -14251,6 +14333,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
       queue->rpack.pre_bo = NULL;
    }
+   if (queue->rpack.table_bo) {
+      agx_bo_unreference(&dev->dev, queue->rpack.table_bo);
+      queue->rpack.table_bo = NULL;
+   }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
    const bool enabled = n >= 2 && !submit->buffer_bind_count &&
@@ -14260,7 +14346,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
    bool linked = false;
    for (unsigned i = 0; i < n && !linked; ++i)
-      linked = cmds[i]->render_pack.linked != 0;
+      linked = cmds[i]->render_pack.linked != 0 ||
+               cmds[i]->render_pack.has_rebased_tables;
    if (!enabled && !linked)
       return false;
 
@@ -14301,6 +14388,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          .first_after_head = prev_head_consumed,
          .scissor = first,
          .zbias = first,
+         .scissor_bytes = first ? first->scissor.size : 0,
+         .zbias_bytes = first ? first->depth_bias.size : 0,
       };
       unsigned prev = i;
       enum u_tristate dbias = first ? first->cr.dbias_is_int : U_TRISTATE_UNSET;
@@ -14468,12 +14557,19 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             why = "pre-graphics count";
          if (!why && bs_post && run_post >= HK_HEAP_SLOTS)
             why = "post-graphics count";
-         const struct util_dynarray *scissor = NULL, *zbias = NULL;
+         const struct hk_cs *tmp_scissor = run.scissor;
+         const struct hk_cs *tmp_zbias = run.zbias;
+         bool tmp_merge_scissor = run.merge_scissor;
+         bool tmp_merge_zbias = run.merge_zbias;
+         size_t tmp_scissor_bytes = run.scissor_bytes;
+         size_t tmp_zbias_bytes = run.zbias_bytes;
          if (!why && !hk_render_pack_inline_scissor_dbias(dev->dev.chip) &&
-             (!hk_render_pack_array_prefix(&run.scissor->scissor,
-                                           &bs->scissor, &scissor) ||
-              !hk_render_pack_array_prefix(&run.zbias->depth_bias,
-                                           &bs->depth_bias, &zbias)))
+             (!hk_render_pack_table_plan_member(
+                 dev, cmds[b], bs, true, &tmp_scissor, &tmp_merge_scissor,
+                 &tmp_scissor_bytes) ||
+              !hk_render_pack_table_plan_member(
+                 dev, cmds[b], bs, false, &tmp_zbias, &tmp_merge_zbias,
+                 &tmp_zbias_bytes)))
             why = "scissor or depth bias array";
          if (!why && bs->cr.dbias_is_int != U_TRISTATE_UNSET &&
              dbias != U_TRISTATE_UNSET && bs->cr.dbias_is_int != dbias)
@@ -14552,10 +14648,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          memcpy(run_post_tail_req, tmp_post_tail_req,
                 sizeof(run_post_tail_req));
          targets[prev] = target;
-         if (scissor == &bs->scissor)
-            run.scissor = bs;
-         if (zbias == &bs->depth_bias)
-            run.zbias = bs;
+         run.scissor = tmp_scissor;
+         run.zbias = tmp_zbias;
+         run.merge_scissor = tmp_merge_scissor;
+         run.merge_zbias = tmp_merge_zbias;
+         run.scissor_bytes = tmp_scissor_bytes;
+         run.zbias_bytes = tmp_zbias_bytes;
          if (dbias == U_TRISTATE_UNSET)
             dbias = bs->cr.dbias_is_int;
          if (bs->sync.heap_slot)
@@ -14740,6 +14838,37 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          run_count = 0;
    }
 
+   struct agx_bo *table_bo = NULL;
+   uint8_t *table_map = NULL;
+   size_t table_total_bytes = 0;
+   size_t table_bo_off = 0;
+   const bool table_cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   util_dynarray_clear(&queue->rpack.table_rebases);
+   if (run_count) {
+      for (unsigned r = 0; r < run_count; ++r) {
+         if (runs[r].merge_scissor)
+            table_total_bytes += ALIGN_POT(runs[r].scissor_bytes, 64u);
+         if (runs[r].merge_zbias)
+            table_total_bytes += ALIGN_POT(runs[r].zbias_bytes, 64u);
+      }
+      if (table_total_bytes > 0) {
+         const enum agx_bo_flags table_flags =
+            (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_LOW_VA : 0) |
+            (table_cached ? AGX_BO_WRITEBACK : 0);
+         table_bo = agx_bo_create(&dev->dev, ALIGN_POT(table_total_bytes, 4096u),
+                                  0, table_flags, "Render pack scissor/dbias");
+
+         table_map = table_bo ? agx_bo_map(table_bo) : NULL;
+         if (!table_bo || !table_map || !table_bo->va) {
+            if (table_bo) {
+               agx_bo_unreference(&dev->dev, table_bo);
+               table_bo = NULL;
+            }
+            run_count = 0;
+         }
+      }
+   }
+
    unsigned out = 0, slice_idx = 0, slice_cs_off = 0, aux_cs_off = 0, pos = 0;
    bool pending_suffix = false;
    for (unsigned r = 0; r < run_count; ++r) {
@@ -14833,6 +14962,27 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       uint16_t lead_prior[HK_SYNC_NUM_SQ] = {0};
       bool detached_lead = false;
       bool ok = true;
+      uint8_t *run_sc_dst = NULL, *run_db_dst = NULL;
+      uint64_t run_sc_gpu = 0, run_db_gpu = 0;
+      size_t run_sc_cur = 0, run_db_cur = 0;
+      if (run->merge_scissor) {
+         assert(table_bo && table_map);
+         run_sc_dst = table_map + table_bo_off;
+         run_sc_gpu = table_bo->va->addr + table_bo_off;
+         table_bo_off += ALIGN_POT(run->scissor_bytes, 64u);
+         run_sc_cur = run->scissor->scissor.size;
+         if (run_sc_cur)
+            memcpy(run_sc_dst, run->scissor->scissor.data, run_sc_cur);
+      }
+      if (run->merge_zbias) {
+         assert(table_bo && table_map);
+         run_db_dst = table_map + table_bo_off;
+         run_db_gpu = table_bo->va->addr + table_bo_off;
+         table_bo_off += ALIGN_POT(run->zbias_bytes, 64u);
+         run_db_cur = run->zbias->depth_bias.size;
+         if (run_db_cur)
+            memcpy(run_db_dst, run->zbias->depth_bias.data, run_db_cur);
+      }
       for (unsigned m = 0; ok && m < run->count; ++m) {
          const struct hk_cmd_buffer *source = cmds[run->first + m];
          if (hk_render_pack_is_empty_bridge(source)) {
@@ -14897,6 +15047,49 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          }
          if (!item)
             item = list_first_entry(&source->control_streams, struct hk_cs, node);
+         if (run->merge_scissor || run->merge_zbias) {
+            uint16_t sc_off = 0, db_off = 0;
+            if (run->merge_scissor && item->scissor.size > 0) {
+               const struct util_dynarray *base = &run->scissor->scissor;
+               const bool is_prefix =
+                  item->scissor.size <= base->size &&
+                  !memcmp(base->data, item->scissor.data, item->scissor.size);
+               if (!is_prefix) {
+                  sc_off = (uint16_t)(run_sc_cur / AGX_SCISSOR_LENGTH);
+                  memcpy(run_sc_dst + run_sc_cur, item->scissor.data,
+                         item->scissor.size);
+                  run_sc_cur += item->scissor.size;
+               }
+            }
+            if (run->merge_zbias && item->depth_bias.size > 0) {
+               const struct util_dynarray *base = &run->zbias->depth_bias;
+               const bool is_prefix =
+                  item->depth_bias.size <= base->size &&
+                  !memcmp(base->data, item->depth_bias.data,
+                          item->depth_bias.size);
+               if (!is_prefix) {
+                  db_off = (uint16_t)(run_db_cur / AGX_DEPTH_BIAS_LENGTH);
+                  memcpy(run_db_dst + run_db_cur, item->depth_bias.data,
+                         item->depth_bias.size);
+                  run_db_cur += item->depth_bias.size;
+               }
+            }
+            if (sc_off || db_off) {
+               if (!util_dynarray_ensure_cap(
+                      &queue->rpack.table_rebases,
+                      queue->rpack.table_rebases.size +
+                         sizeof(struct hk_rpack_table_rebase))) {
+                  ok = false;
+                  break;
+               }
+               struct hk_rpack_table_rebase rb = {
+                  .cs = (struct hk_cs *)item,
+                  .scissor_off = sc_off,
+                  .dbias_off = db_off,
+               };
+               util_dynarray_append(&queue->rpack.table_rebases, rb);
+            }
+         }
          struct hk_cs *packed_pre = NULL, *packed_post = NULL;
          if (pre) {
             assert(n_pre < run->pre_cap);
@@ -15072,8 +15265,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       assert(n_stamps == run->overflow_stamps);
       if (run->ends_pass)
          p->cs.g17p_pass_ends = true;
-      p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
-      p->cs.uploaded_zbias = run->zbias->uploaded_zbias;
+      if (run->merge_scissor)
+         assert(run_sc_cur == run->scissor_bytes);
+      if (run->merge_zbias)
+         assert(run_db_cur == run->zbias_bytes);
+      p->cs.uploaded_scissor =
+         run->merge_scissor ? run_sc_gpu : run->scissor->uploaded_scissor;
+      p->cs.uploaded_zbias =
+         run->merge_zbias ? run_db_gpu : run->zbias->uploaded_zbias;
       p->pre_count = n_pre;
       p->post_count = n_post;
       hk_render_pack_finish(&p->cmd, &p->cs);
@@ -15284,11 +15483,25 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
-   /* The tails, for this submission. */
+   if (!run_count) {
+      if (table_bo) {
+         agx_bo_unreference(&dev->dev, table_bo);
+         table_bo = NULL;
+      }
+      util_dynarray_clear(&queue->rpack.table_rebases);
+   } else if (table_bo) {
+      assert(table_bo_off == table_total_bytes);
+      if (table_cached)
+         util_flush_range_no_fence(table_map, table_total_bytes);
+      queue->rpack.table_bo = table_bo;
+   }
+
+   /* The tails and rebased scissor/depth-bias selector words, for this
+    * submission. */
    if (!run_count && targets)
       memset(targets, 0, n * sizeof(*targets));
    const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
-   bool written = false;
+   bool written = table_bo != NULL && table_cached;
    for (unsigned i = 0; i < n; ++i) {
       struct hk_render_pack_edges *e = &cmds[i]->render_pack;
       const uint64_t target = targets ? targets[i] : 0;
@@ -15303,6 +15516,36 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                          : AGX_VDM_STREAM_TERMINATE_LENGTH)
                : AGX_VDM_STREAM_LINK_CORE_LENGTH);
       written = true;
+   }
+
+   const unsigned n_rebases = util_dynarray_num_elements(
+      &queue->rpack.table_rebases, struct hk_rpack_table_rebase);
+   const struct hk_rpack_table_rebase *rebases =
+      util_dynarray_begin(&queue->rpack.table_rebases);
+   for (unsigned j = 0; j < n_rebases; ++j)
+      rebases[j].cs->cmd->render_pack.has_rebased_tables = true;
+   for (unsigned i = 0; i < n; ++i) {
+      if (!cmds[i]->render_pack.has_rebased_tables)
+         continue;
+      bool any_rebased = false;
+      list_for_each_entry(struct hk_cs, cs, &cmds[i]->control_streams, node) {
+         if (cs->type != HK_CS_VDM)
+            continue;
+         uint16_t sc_off = 0, db_off = 0;
+         for (unsigned j = 0; j < n_rebases; ++j) {
+            if (rebases[j].cs == cs) {
+               sc_off = rebases[j].scissor_off;
+               db_off = rebases[j].dbias_off;
+               break;
+            }
+         }
+         if (hk_render_pack_patch_dbias_scissor_sites(cs, sc_off, db_off,
+                                                      cached))
+            written = true;
+         if (cs->rpack_scissor_off || cs->rpack_dbias_off)
+            any_rebased = true;
+      }
+      cmds[i]->render_pack.has_rebased_tables = any_rebased;
    }
    if (written) {
       __sync_synchronize();
@@ -15368,6 +15611,10 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
    if (queue->rpack.pre_bo) {
       agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
       queue->rpack.pre_bo = NULL;
+   }
+   if (queue->rpack.table_bo) {
+      agx_bo_unreference(&dev->dev, queue->rpack.table_bo);
+      queue->rpack.table_bo = NULL;
    }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
@@ -15749,7 +15996,8 @@ static VkResult
 queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
                             struct vk_queue_submit *submit,
                             struct vk_queue_submit *original,
-                            struct agx_bo *rpack_pre_bo,
+                            struct agx_bo *const *rpack_bos,
+                            unsigned rpack_bo_count,
                             bool allow_gpu_waits, bool allow_atomics,
                             bool *packed_atomics, bool *untouched)
 {
@@ -15824,15 +16072,16 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
                                         allow_gpu_waits, untouched);
       }
       /* Fallback on scratch OOM: submit unpacked original recordings. */
-      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
-                                     &done_cache, allow_gpu_waits, untouched);
+      return queue_submit_recordings(dev, queue, submit, original, rpack_bos,
+                                     rpack_bo_count, &done_cache,
+                                     allow_gpu_waits, untouched);
    }
 
    const uint64_t prev_pt = queue->drm.timeline_value;
    if (!have_runs) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
-         rpack_pre_bo ? 1 : 0, &done_cache, allow_gpu_waits, untouched);
+         dev, queue, submit, original, rpack_bos, rpack_bo_count, &done_cache,
+         allow_gpu_waits, untouched);
       if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
           queue->drm.timeline_value > prev_pt)
          hk_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
@@ -15840,11 +16089,13 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       return result;
    }
 
-   if (rpack_pre_bo && !hk_pack_add_bo(runs.extra_bos, rpack_pre_bo)) {
-      hk_packed_runs_free(dev, &runs);
-      return queue_submit_recordings(dev, queue, submit, original,
-                                     &rpack_pre_bo, 1, &done_cache,
-                                     allow_gpu_waits, untouched);
+   for (unsigned i = 0; i < rpack_bo_count; ++i) {
+      if (!hk_pack_add_bo(runs.extra_bos, rpack_bos[i])) {
+         hk_packed_runs_free(dev, &runs);
+         return queue_submit_recordings(dev, queue, submit, original, rpack_bos,
+                                        rpack_bo_count, &done_cache,
+                                        allow_gpu_waits, untouched);
+      }
    }
 
    struct vk_queue_submit effective = *submit;
@@ -15880,6 +16131,9 @@ hk_queue_trim_scratch(struct hk_queue *queue)
       util_dynarray_fini(&queue->rpack.slice_cs);
    if (unlikely(queue->rpack.aux_cs.capacity > HK_QUEUE_CS_SCRATCH_MAX_RETAIN))
       util_dynarray_fini(&queue->rpack.aux_cs);
+   if (unlikely(queue->rpack.table_rebases.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->rpack.table_rebases);
    if (unlikely(queue->pack.packets_cap > HK_QUEUE_PACK_PACKETS_MAX_RETAIN))
       hk_queue_pack_free_packets(queue);
    if (unlikely(queue->ts_mat.cbs.capacity >
@@ -15924,8 +16178,16 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
       hk_render_pack_runs(dev, queue, submit, &rendered);
    if (did_rpack)
       submit = &rendered;
-   struct agx_bo *rpack_pre_bo = queue->rpack.pre_bo;
-   queue->rpack.pre_bo = NULL;
+   struct agx_bo *rpack_bos[2];
+   unsigned rpack_bo_count = 0;
+   if (queue->rpack.pre_bo) {
+      rpack_bos[rpack_bo_count++] = queue->rpack.pre_bo;
+      queue->rpack.pre_bo = NULL;
+   }
+   if (queue->rpack.table_bo) {
+      rpack_bos[rpack_bo_count++] = queue->rpack.table_bo;
+      queue->rpack.table_bo = NULL;
+   }
 
    /* Detach deferred graphics-scoped leading timestamps on remaining unpacked
     * heavy renders without mutating recorded command buffers. */
@@ -15946,9 +16208,10 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
        submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count || !hk_pack_runs_enabled(dev)) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
-         rpack_pre_bo ? 1 : 0, NULL, allow_gpu_waits, untouched);
-      agx_bo_unreference(&dev->dev, rpack_pre_bo);
+         dev, queue, submit, original, rpack_bo_count ? rpack_bos : NULL,
+         rpack_bo_count, NULL, allow_gpu_waits, untouched);
+      for (unsigned i = 0; i < rpack_bo_count; ++i)
+         agx_bo_unreference(&dev->dev, rpack_bos[i]);
       hk_queue_trim_scratch(queue);
       return result;
    }
@@ -15960,10 +16223,12 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t before = queue->drm.timeline_value;
    bool packed_atomics = false;
    VkResult result = queue_submit_packed_segment(
-      dev, queue, submit, original, rpack_pre_bo, allow_gpu_waits,
+      dev, queue, submit, original, rpack_bo_count ? rpack_bos : NULL,
+      rpack_bo_count, allow_gpu_waits,
       has_cdm_atomics && (!queue->kick.watched || guard),
       &packed_atomics, untouched);
-   agx_bo_unreference(&dev->dev, rpack_pre_bo);
+   for (unsigned i = 0; i < rpack_bo_count; ++i)
+      agx_bo_unreference(&dev->dev, rpack_bos[i]);
    if (guard) {
       const uint64_t after = queue->drm.timeline_value;
       hk_compute_kick_pack_atomics_end(
@@ -17094,6 +17359,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    agx_bo_unreference(&dev->dev, queue->host_flush_bo);
    agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
    queue->rpack.pre_bo = NULL;
+   agx_bo_unreference(&dev->dev, queue->rpack.table_bo);
+   queue->rpack.table_bo = NULL;
    hk_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
    util_dynarray_fini(&queue->qcopy_remap);
@@ -17108,6 +17375,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->rpack.targets);
    util_dynarray_fini(&queue->rpack.slice_cs);
    util_dynarray_fini(&queue->rpack.aux_cs);
+   util_dynarray_fini(&queue->rpack.table_rebases);
    util_dynarray_fini(&queue->ts_mat.commands);
    util_dynarray_fini(&queue->ts_mat.cbs);
    util_dynarray_fini(&queue->ts_mat.cs_buf);

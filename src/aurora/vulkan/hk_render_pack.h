@@ -209,6 +209,10 @@ struct hk_render_pack_edges {
     * terminate is in place). */
    uint8_t *terminate;
    uint64_t linked;
+   /* True while any VDM control stream in this command buffer carries non-zero
+    * submit-time render-pack scissor/depth-bias index rebasing that must be
+    * restored on an unpacked submission. */
+   bool has_rebased_tables;
 
    /* Guarded tail payloads skipped by hk_render_pack_reset(): read only when
     * head / tail / empty_resume / empty_suspend / transition_count are set,
