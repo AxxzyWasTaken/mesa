@@ -9751,15 +9751,8 @@ struct global_load_lowering {
 };
 
 static bool
-is_eligible_physical_sparse_load(const nir_instr *instr)
+is_eligible_physical_sparse_deref(const nir_intrinsic_instr *intr)
 {
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-
-   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (intr->intrinsic != nir_intrinsic_load_deref)
-      return false;
-
    const nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
    if (!leaf || leaf->modes != nir_var_mem_global)
       return false;
@@ -9772,6 +9765,315 @@ is_eligible_physical_sparse_load(const nir_instr *instr)
                    root->parent.ssa->bit_size == 64;
    nir_deref_path_finish(&path);
    return ok;
+}
+
+static bool
+is_eligible_physical_sparse_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   return is_eligible_physical_sparse_deref(intr);
+}
+
+static bool
+is_eligible_physical_sparse_store(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_store_deref &&
+       intr->intrinsic != nir_intrinsic_store_deref_block_intel)
+      return false;
+
+   return is_eligible_physical_sparse_deref(intr);
+}
+
+static bool
+is_eligible_physical_sparse_atomic(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_deref_atomic &&
+       intr->intrinsic != nir_intrinsic_deref_atomic_swap)
+      return false;
+
+   return is_eligible_physical_sparse_deref(intr);
+}
+
+/* Under hk_sparse_buffer_unmapped(), unbound pages are left unmapped and
+ * soft faults read them as zero, so a BDA store only needs a residency guard
+ * when the shader can read buffer memory back in the same dispatch. */
+static bool
+shader_has_sparse_buffer_reads(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+                  return true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_load_deref_block_intel:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap: {
+               const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (d && (d->modes & (nir_var_mem_global | nir_var_mem_ssbo |
+                                     nir_var_mem_ubo)))
+                  return true;
+               break;
+            }
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap: {
+               const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (d) {
+                  const struct glsl_type *t = glsl_without_array(d->type);
+                  if (glsl_type_is_image(t) &&
+                      glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+                     return true;
+               }
+               break;
+            }
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+               if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                  return true;
+               break;
+            case nir_intrinsic_load_global_constant_bounded:
+               return true;
+            case nir_intrinsic_load_global_constant:
+               if (nir_intrinsic_access(intr) & ACCESS_UBO_GRANULE_64_AGX)
+                  return true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static nir_def *
+build_physical_sparse_nonresident(nir_builder *b, nir_def *map,
+                                  nir_def *heap_base, nir_def *heap_size,
+                                  nir_def *ptr)
+{
+   nir_def *relative = nir_isub(b, ptr, heap_base);
+   nir_def *valid = nir_ult(b, relative, heap_size);
+   nir_def *page = nir_ushr_imm(b, relative, 14);
+   nir_def *word = nir_bcsel(b, valid, nir_ushr_imm(b, page, 5),
+                             nir_imm_int64(b, 0));
+   nir_def *entry_addr =
+      nir_iadd_imm(b, nir_iadd(b, map, nir_ishl_imm(b, word, 2)), 16);
+   nir_def *entry =
+      nir_load_global_constant(b, 1, 32, entry_addr, .align_mul = 4);
+   nir_def *mask = nir_ishl(b, nir_imm_int(b, 1),
+                            nir_iand_imm(b, nir_u2u32(b, page), 31));
+   return nir_iand(b, valid, nir_ine_imm(b, nir_iand(b, entry, mask), 0));
+}
+
+/* On M5 with soft faults (hk_sparse_buffer_unmapped()), unbound sparse pages
+ * are left unmapped and hardware soft faults return 0 on read. Only dropped
+ * stores (which can linger in cache for a same-dispatch read) and atomics
+ * need physical_sparse_map guards. */
+static bool
+hk_nir_lower_physical_sparse_stores(nir_shader *nir)
+{
+   const bool has_reads = shader_has_sparse_buffer_reads(nir);
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray targets = UTIL_DYNARRAY_INIT;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (is_eligible_physical_sparse_atomic(instr) ||
+                (has_reads && is_eligible_physical_sparse_store(instr))) {
+               util_dynarray_append(&targets, nir_instr_as_intrinsic(instr));
+            }
+         }
+      }
+
+      if (util_dynarray_num_elements(&targets, nir_intrinsic_instr *) == 0) {
+         util_dynarray_fini(&targets);
+         continue;
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&targets, nir_intrinsic_instr *, intrp) {
+         nir_intrinsic_instr *intr = *intrp;
+         nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+         nir_deref_path path;
+         nir_deref_path_init(&path, leaf, NULL);
+
+         b.cursor = nir_before_instr(&intr->instr);
+         nir_def *table = nir_load_root_agx(&b);
+#define MAP_FIELD(field) nir_load_global_constant( \
+   &b, 1, 64, nir_iadd_imm(&b, table, hk_root_descriptor_offset(field)), \
+   .align_mul = 8)
+         nir_def *map = MAP_FIELD(physical_sparse_map);
+         nir_def *heap_base = MAP_FIELD(physical_sparse_base);
+         nir_def *heap_size = MAP_FIELD(physical_sparse_size);
+#undef MAP_FIELD
+         nir_def *address = path.path[0]->parent.ssa;
+         for (unsigned i = 1; path.path[i]; i++)
+            address = nir_explicit_io_address_from_deref(
+               &b, path.path[i], address, nir_address_format_64bit_global);
+
+         const bool is_atomic =
+            intr->intrinsic == nir_intrinsic_deref_atomic ||
+            intr->intrinsic == nir_intrinsic_deref_atomic_swap;
+
+         if (is_atomic) {
+            nir_def *count =
+               nir_load_global_constant(&b, 1, 32, map, .align_mul = 4);
+            nir_if *map_if = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+            nir_def *mapped_res = nir_inot(
+               &b, build_physical_sparse_nonresident(&b, map, heap_base,
+                                                     heap_size, address));
+            nir_push_else(&b, map_if);
+            nir_def *direct_res = nir_imm_true(&b);
+            nir_pop_if(&b, map_if);
+            nir_def *resident = nir_if_phi(&b, mapped_res, direct_res);
+
+            const bool return_value = !nir_def_is_unused(&intr->def);
+            nir_def old_result;
+            if (return_value) {
+               old_result = intr->def;
+               list_replace(&intr->def.uses, &old_result.uses);
+               nir_def_init(&intr->instr, &intr->def,
+                            old_result.num_components, old_result.bit_size);
+            }
+
+            nir_if *nif = nir_push_if(&b, resident);
+            nir_instr_remove(&intr->instr);
+            nir_builder_instr_insert(&b, &intr->instr);
+            if (return_value) {
+               nir_push_else(&b, nif);
+               nir_def *zero = nir_imm_zero(&b, old_result.num_components,
+                                            old_result.bit_size);
+               nir_pop_if(&b, nif);
+               nir_def *res = nir_if_phi(&b, &intr->def, zero);
+               res->divergent = old_result.divergent;
+               nir_def_rewrite_uses(&old_result, res);
+            } else {
+               nir_pop_if(&b, nif);
+            }
+         } else {
+            nir_def *val = intr->src[1].ssa;
+            const unsigned bits = val->bit_size;
+            const unsigned memory_bits = bits == 1 ? 32 : bits;
+            const unsigned num_comps = val->num_components;
+            const unsigned write_mask =
+               intr->intrinsic == nir_intrinsic_store_deref
+                  ? nir_intrinsic_write_mask(intr)
+                  : nir_component_mask(num_comps);
+            const unsigned stride =
+               intr->intrinsic == nir_intrinsic_store_deref
+                  ? glsl_get_explicit_stride(leaf->type)
+                  : 0;
+            const unsigned comp_stride = stride ? stride : memory_bits / 8;
+            uint32_t align_mul, align_offset;
+            if (!nir_get_explicit_deref_align(leaf, true, &align_mul,
+                                              &align_offset)) {
+               align_mul = memory_bits / 8;
+               align_offset = 0;
+            }
+            const unsigned total_B = num_comps * comp_stride;
+            const uint32_t eff_align =
+               util_is_power_of_two_nonzero(align_mul)
+                  ? MIN2(align_mul, (uint32_t)AIL_PAGESIZE)
+                  : 0;
+            const uint32_t eff_off = eff_align ? (align_offset & (eff_align - 1)) : 0;
+            const bool single_page =
+               total_B <= 1 ||
+               (eff_align != 0 && (uint64_t)eff_off + total_B <= eff_align);
+
+            if (single_page) {
+               nir_def *count =
+                  nir_load_global_constant(&b, 1, 32, map, .align_mul = 4);
+               nir_if *map_if = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+               nir_def *mapped_res = nir_inot(
+                  &b, build_physical_sparse_nonresident(&b, map, heap_base,
+                                                        heap_size, address));
+               nir_push_else(&b, map_if);
+               nir_def *direct_res = nir_imm_true(&b);
+               nir_pop_if(&b, map_if);
+               nir_def *resident = nir_if_phi(&b, mapped_res, direct_res);
+
+               nir_if *nif = nir_push_if(&b, resident);
+               nir_instr_remove(&intr->instr);
+               nir_builder_instr_insert(&b, &intr->instr);
+               nir_pop_if(&b, nif);
+            } else {
+               const bool atomic64 =
+                  memory_bits == 64 &&
+                  (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+               const unsigned units = (memory_bits == 64 && !atomic64) ? 2 : 1;
+               const unsigned unit_bits = atomic64 ? 64 : MIN2(memory_bits, 32);
+               nir_def *count =
+                  nir_load_global_constant(&b, 1, 32, map, .align_mul = 4);
+               nir_if *map_if = nir_push_if(&b, nir_ine_imm(&b, count, 0));
+               for (unsigned c = 0; c < num_comps; c++) {
+                  if (!(write_mask & BITFIELD_BIT(c)))
+                     continue;
+                  nir_def *comp = nir_channel(&b, val, c);
+                  if (bits == 1)
+                     comp = nir_b2i32(&b, comp);
+                  nir_def *parts[2] = {comp, NULL};
+                  if (units == 2) {
+                     parts[0] = nir_unpack_64_2x32_split_x(&b, comp);
+                     parts[1] = nir_unpack_64_2x32_split_y(&b, comp);
+                  }
+                  for (unsigned u = 0; u < units; u++) {
+                     const unsigned byte = c * comp_stride + u * (unit_bits / 8);
+                     nir_def *ptr = nir_iadd_imm(&b, address, byte);
+                     nir_def *res = nir_inot(
+                        &b, build_physical_sparse_nonresident(
+                               &b, map, heap_base, heap_size, ptr));
+                     nir_if *uif = nir_push_if(&b, res);
+                     nir_store_global(
+                        &b, parts[u], ptr, .write_mask = 1,
+                        .align_mul = MIN2(align_mul, unit_bits / 8),
+                        .align_offset =
+                           (align_offset + byte) % MIN2(align_mul, unit_bits / 8),
+                        .access = nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS);
+                     nir_pop_if(&b, uif);
+                  }
+               }
+               nir_push_else(&b, map_if);
+               nir_instr_remove(&intr->instr);
+               nir_builder_instr_insert(&b, &intr->instr);
+               nir_pop_if(&b, map_if);
+            }
+         }
+
+         nir_deref_path_finish(&path);
+         progress = true;
+      }
+
+      util_dynarray_fini(&targets);
+      nir_progress(true, impl, nir_metadata_none);
+   }
+
+   return progress;
 }
 
 static bool
@@ -9911,12 +10213,18 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
 
 static bool
 lower_sparse_refit_condition(nir_builder *b, nir_intrinsic_instr *intr,
-                             UNUSED void *data)
+                             void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_physical_sparse_nonempty_agx)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
+   if ((bool)(uintptr_t)data) {
+      /* With hk_sparse_buffer_unmapped(), unbound pages soft-fault to 0 on
+       * read, so the direct-refit read path never needs software bitmap checks. */
+      nir_def_replace(&intr->def, nir_imm_false(b));
+      return true;
+   }
    nir_def *slot = nir_iadd_imm(b, nir_load_root_agx(b),
                               hk_root_descriptor_offset(physical_sparse_map));
    nir_def *map = nir_load_global_constant(b, 1, 64, slot, .align_mul = 8);
@@ -12787,16 +13095,28 @@ hk_sparse_bda_guarded(struct hk_device *dev)
 static bool
 hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 {
-   /* Physical BDA sparse load lowering reads dev->physical_sparse_map, which
-    * only M5 allocates and lowers (hk_lower_nir_ex()). */
-   const bool check_phys = agx_chip_g17_m5(dev->dev.chip);
+   /* Physical BDA sparse lowering reads dev->physical_sparse_map, which only
+    * M5 allocates and lowers (hk_lower_nir_ex()). With soft faults leaving
+    * unbound pages unmapped, BDA loads read zero in hardware and only BDA
+    * atomics and read-back BDA stores need guards. */
+   const bool check_phys_load =
+      agx_chip_g17_m5(dev->dev.chip) && !hk_sparse_buffer_unmapped(&dev->dev);
+   const bool check_phys_write =
+      agx_chip_g17_m5(dev->dev.chip) && hk_sparse_buffer_unmapped(&dev->dev);
    const bool check_ssbo = hk_sparse_buffer_unmapped(&dev->dev);
+   bool phys_store = false;
    bool ssbo_store = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (check_phys && is_eligible_physical_sparse_load(instr))
+            if (check_phys_load && is_eligible_physical_sparse_load(instr))
                return true;
+            if (check_phys_write) {
+               if (is_eligible_physical_sparse_atomic(instr))
+                  return true;
+               if (!phys_store && is_eligible_physical_sparse_store(instr))
+                  phys_store = true;
+            }
 
             if (instr->type == nir_instr_type_tex) {
                if (nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF)
@@ -12849,6 +13169,9 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
          }
       }
    }
+
+   if (phys_store && shader_has_sparse_buffer_reads(nir))
+      return true;
 
    /* A store takes a residency guard only when the shader can read its
     * binding back (hk_nir_lower_descriptors_ex()), also in a compile after the
@@ -13122,8 +13445,12 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
 
    if (lower_sparse) {
       if (agx_chip_g17_m5(dev->dev.chip)) {
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_physical_sparse_load,
-                  nir_metadata_none, NULL);
+         if (hk_sparse_buffer_unmapped(&dev->dev)) {
+            NIR_PASS(_, nir, hk_nir_lower_physical_sparse_stores);
+         } else {
+            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                     lower_physical_sparse_load, nir_metadata_none, NULL);
+         }
       }
       if (hk_sparse_buffer_unmapped(&dev->dev)) {
          NIR_PASS(_, nir, hk_nir_lower_sparse_ssbo_derefs, ssbo_addr_format,
@@ -14004,11 +14331,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (dev->vk.enabled_features.sparseResidencyBuffer &&
        agx_chip_g17_m5(dev->dev.chip)) {
       if (!defer_sparse_bda) {
-         NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
-                  lower_physical_sparse_load, nir_metadata_none, NULL);
+         const bool soft_unmapped = hk_sparse_buffer_unmapped(&dev->dev);
+         if (soft_unmapped) {
+            NIR_PASS(lowered_complex, nir, hk_nir_lower_physical_sparse_stores);
+         } else {
+            NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+                     lower_physical_sparse_load, nir_metadata_none, NULL);
+         }
          if (nir->info.internal) {
             NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
-                     lower_sparse_refit_condition, nir_metadata_none, NULL);
+                     lower_sparse_refit_condition, nir_metadata_none,
+                     (void *)(uintptr_t)soft_unmapped);
          }
       }
    }

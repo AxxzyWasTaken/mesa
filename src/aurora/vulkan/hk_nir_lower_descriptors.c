@@ -2804,7 +2804,18 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
                   continue;
 
                nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-               if (!deref || !(deref->modes & nir_var_mem_ssbo))
+               if (!deref)
+                  continue;
+
+               /* A BDA load or atomic can alias any storage buffer in the
+                * shader, so every SSBO store must be guarded when the shader
+                * also reads through nir_var_mem_global. */
+               if (pass == 0 && load && (deref->modes & nir_var_mem_global)) {
+                  read_unknown = true;
+                  continue;
+               }
+
+               if (!(deref->modes & nir_var_mem_ssbo))
                   continue;
 
                const int64_t binding = ssbo_deref_binding(deref);
