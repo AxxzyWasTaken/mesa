@@ -30658,6 +30658,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   if (!nir->info.internal && !key->secondary && !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      bool remat_bc = false;
+      NIR_PASS(remat_bc, nir, agx_nir_opt_remat_branch_cones);
+      if (remat_bc) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (uses_scs && agx_nir_dce_unused_scs_loads(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
