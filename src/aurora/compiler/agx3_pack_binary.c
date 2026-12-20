@@ -11508,7 +11508,7 @@ agx3_g17p_local_read_protocol(agx_context *ctx)
    if (!agx_chip_local_read_tilebuffer(ctx->key->dev.chip) ||
        (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
         !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !ctx->key->dev.emit_agx3d && ctx->key->fs.nr_samples <= 8)) ||
+          ctx->key->fs.nr_samples <= (ctx->key->dev.emit_agx3d ? 1 : 8))) ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
        ctx->key->secondary || ctx->key->fs.ignore_tib_dependencies ||
        ctx->key->no_stop || ctx->key->g17p_emrt ||
@@ -14694,7 +14694,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    }
 
    if (ctx->key->agx3_local_read &&
-       !agx_chip_local_read_tilebuffer(ctx->key->dev.chip))
+       (!agx_chip_local_read_tilebuffer(ctx->key->dev.chip) ||
+        (ctx->key->dev.emit_agx3d && ctx->key->fs.nr_samples > 1)))
       AGX3_PACK_FAIL();
 
    /* The valid G17P colour-only corpus has one class-12 wait/store bracket.
@@ -14702,7 +14703,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
     * partition and release each partition in descending order. */
    const struct agx3_g17p_mrt_protocol g17p_mrt =
       agx3_g17p_mrt_protocol(ctx);
-   ctx->agx3_g18_mixed_protocol = g17p_mrt.valid && g17p_mrt.native_mixed;
+   ctx->agx3_g18_mixed_protocol =
+      g17p_mrt.valid &&
+      (g17p_mrt.native_mixed ||
+       (g17p_mrt.local_read_combined && ctx->key->dev.emit_agx3d &&
+        !g17p_mrt.multisample));
    const bool g17p_multi_background = agx3_g17p_multi_background_protocol(ctx);
    const unsigned g17p_msaa_background_targets =
       agx3_g17p_sample_store_protocol(ctx, false);

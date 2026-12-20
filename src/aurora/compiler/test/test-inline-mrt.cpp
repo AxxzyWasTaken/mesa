@@ -518,27 +518,29 @@ TEST(LocalRead, CapabilityPredicateAndChipGating)
    EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G17G));
    EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G17S));
    EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G17C));
+   EXPECT_TRUE(agx_chip_local_read_tilebuffer(AGX_CHIP_G18G));
 
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G14G));
-   EXPECT_FALSE(agx_chip_local_read_tilebuffer(AGX_CHIP_G18G));
 
    struct chip_gate_case {
       enum agx_isa_encoding enc;
       enum agx_chip chip;
       bool emit_agx3d;
+      unsigned nr_samples;
       bool expected_ok;
       const char *name;
    };
    const chip_gate_case cases[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, false, true, "G15G"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false, true, "G15S"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true, "G16G"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false, true, "G16S"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16C, false, true, "G16C"},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true, "G17P"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, true, "G17S"},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, false, "G18G"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G, false, 1, true, "G15G"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, false, 1, true, "G15S"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, 1, true, "G16G"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, false, 1, true, "G16S"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16C, false, 1, true, "G16C"},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, 1, true, "G17P"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, 1, true, "G17S"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, 1, true, "G18G-1x"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, 4, false, "G18G-4x"},
    };
 
    /* Load-only tilebuffer read (no ST_TILE) is admitted solely by the on-chip
@@ -554,7 +556,7 @@ TEST(LocalRead, CapabilityPredicateAndChipGating)
       key.no_preamble = true;
       key.reserved_preamble = 8;
       key.agx3_local_read = true;
-      key.fs.nr_samples = 1;
+      key.fs.nr_samples = c.nr_samples;
 
       BITSET_SET(key.g17p_tile_partitions, 0);
       nir_def *smask = nir_imm_intN_t(&b, 0xff, 16);

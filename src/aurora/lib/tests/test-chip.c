@@ -184,7 +184,7 @@ static unsigned checks;
    ROW(agx_chip_has_agx3_ray_opcodes(c), "0000 01111 1111 111111 0 0")          \
    ROW(agx_chip_needs_scheduling_stalls(c), "0000 01000 0000 000000 0 0")       \
    ROW(agx_chip_cooperative_matrix_supported(c), "1111 01111 1111 111111 1 0")  \
-   ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 0 0")         \
+   ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 1 0")         \
    ROW(agx_chip_is_admitted(c), "1111 01110 0100 101111 1 0")                   \
    ROW(agx_chip_has_sparse_binding(c), "1111 01110 0100 101111 1 0")            \
    ROW(agx_chip_has_sparse_residency_3d(c), "1111 01110 0100 101111 1 0")       \

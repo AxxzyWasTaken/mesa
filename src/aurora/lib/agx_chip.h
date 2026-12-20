@@ -2050,15 +2050,15 @@ agx_chip_has_unified_image_layouts(enum agx_chip chip)
  * (VK_KHR_dynamic_rendering_local_read and in-subpass self-dependencies) in
  * on-chip tile memory via the monolithic local-read pixel-class protocol.
  *
- * Selected directly by ISA encoding: all AGX3B (M3 / M4 / A18 Pro) and AGX3C
- * (M5) GPUs share the monolithic AGX3B/AGX3C pixel-class tilebuffer protocol.
- * AGX2 and AGX3D (G18G, no AGX3D local-read encoder) remain on the DRAM
- * fallback path.
+ * Selected directly by ISA encoding: AGX3B (M3 / M4 / A18 Pro), AGX3C (M5),
+ * and AGX3D (G18G, transcoded from AGX3C) all share the monolithic
+ * pixel-class tilebuffer protocol. AGX2 uses its own tilebuffer path.
  */
 static inline bool
 agx_chip_local_read_tilebuffer(enum agx_chip chip)
 {
-   return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
+   const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
+   return agx_isa_is_agx3(enc) || enc == AGX_ISA_ENCODING_AGX3D;
 }
 
 /*
