@@ -199,11 +199,12 @@ opt_peel_loop_initial_if(nir_loop *loop)
    }
 
    /* We're about to re-arrange a bunch of blocks so make sure that we don't
-    * have deref uses which cross block boundaries.  We don't want a deref
-    * accidentally ending up in a phi.
+    * have deref or barycentric uses which cross block boundaries.  We don't
+    * want a deref or barycentric token accidentally ending up in a phi.
     */
-   nir_rematerialize_derefs_in_use_blocks_impl(
-      nir_cf_node_get_function(&loop->cf_node));
+   nir_function_impl *impl = nir_cf_node_get_function(&loop->cf_node);
+   nir_rematerialize_derefs_in_use_blocks_impl(impl);
+   nir_rematerialize_barycentrics_in_use_blocks_impl(impl);
 
    /* Before we do anything, convert the loop to LCSSA.  We're about to
     * replace a bunch of SSA defs with registers and this will prevent any of
