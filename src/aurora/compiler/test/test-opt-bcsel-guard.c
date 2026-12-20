@@ -559,6 +559,165 @@ test_aligned_cmp_stride4_and_overflow_guards(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_compound_boolean_queries(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_compound_bool");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *ca = nir_ine_imm(&b, x, 0);
+   nir_def *cb = nir_ine_imm(&b, y, 0);
+
+   nir_intrinsic_instr *st_or, *st_and_not, *st_and, *st_xor;
+   nir_push_if(&b, ca);
+   {
+      nir_def *s_or = nir_bcsel(&b, nir_ior(&b, ca, cb), x, y);
+      st_or = nir_store_agx(&b, s_or, base, nir_imm_int(&b, 0),
+                            .format = PIPE_FORMAT_R32_UINT);
+
+      nir_def *s_an = nir_bcsel(&b, nir_iand(&b, nir_inot(&b, ca), cb), x, y);
+      st_and_not = nir_store_agx(&b, s_an, base, nir_imm_int(&b, 1),
+                                 .format = PIPE_FORMAT_R32_UINT);
+
+      nir_push_if(&b, cb);
+      {
+         nir_def *s_and = nir_bcsel(&b, nir_iand(&b, ca, cb), x, z);
+         st_and = nir_store_agx(&b, s_and, base, nir_imm_int(&b, 2),
+                                .format = PIPE_FORMAT_R32_UINT);
+         nir_def *s_xor = nir_bcsel(&b, nir_ixor(&b, ca, cb), x, z);
+         st_xor = nir_store_agx(&b, s_xor, base, nir_imm_int(&b, 3),
+                                .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 4);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "compound_bool");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   CHECK(st_or->src[0].ssa == x);
+   CHECK(st_and_not->src[0].ssa == y);
+   CHECK(st_and->src[0].ssa == x);
+   CHECK(st_xor->src[0].ssa == z);
+   ralloc_free(b.shader);
+}
+
+static void
+test_comparison_implication_int_and_float_nan_safety(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_cmp_impl");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *fx = nir_u2f32(&b, x);
+   nir_def *fy = nir_u2f32(&b, y);
+
+   nir_intrinsic_instr *st_ige, *st_ieq, *st_ine, *st_swap_ige, *st_ult;
+   nir_push_if(&b, nir_ilt(&b, x, y));
+   {
+      st_ige = nir_store_agx(&b, nir_bcsel(&b, nir_ige(&b, x, y), x, z), base,
+                             nir_imm_int(&b, 0),
+                             .format = PIPE_FORMAT_R32_UINT);
+      st_ieq = nir_store_agx(&b, nir_bcsel(&b, nir_ieq(&b, x, y), x, z), base,
+                             nir_imm_int(&b, 1),
+                             .format = PIPE_FORMAT_R32_UINT);
+      st_ine = nir_store_agx(&b, nir_bcsel(&b, nir_ine(&b, x, y), x, z), base,
+                             nir_imm_int(&b, 2),
+                             .format = PIPE_FORMAT_R32_UINT);
+      st_swap_ige = nir_store_agx(&b, nir_bcsel(&b, nir_ige(&b, y, x), x, z),
+                                  base, nir_imm_int(&b, 3),
+                                  .format = PIPE_FORMAT_R32_UINT);
+      /* Signed ilt must NOT imply unsigned ult. */
+      st_ult = nir_store_agx(&b, nir_bcsel(&b, nir_ult(&b, x, y), x, z), base,
+                             nir_imm_int(&b, 4),
+                             .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_intrinsic_instr *st_fge_t, *st_fge_swap, *st_fneu_t, *st_fge_nan;
+   nir_push_if(&b, nir_flt(&b, fx, fy));
+   {
+      st_fge_t = nir_store_agx(&b, nir_bcsel(&b, nir_fge(&b, fx, fy), x, z),
+                               base, nir_imm_int(&b, 5),
+                               .format = PIPE_FORMAT_R32_UINT);
+      st_fge_swap = nir_store_agx(&b, nir_bcsel(&b, nir_fge(&b, fy, fx), x, z),
+                                  base, nir_imm_int(&b, 6),
+                                  .format = PIPE_FORMAT_R32_UINT);
+      st_fneu_t = nir_store_agx(&b, nir_bcsel(&b, nir_fneu(&b, fx, fy), x, z),
+                                base, nir_imm_int(&b, 7),
+                                .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_push_else(&b, NULL);
+   {
+      /* flt == false must NOT prove fge == true (both are false on NaN). */
+      st_fge_nan = nir_store_agx(&b, nir_bcsel(&b, nir_fge(&b, fx, fy), x, z),
+                                 base, nir_imm_int(&b, 8),
+                                 .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 9);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "cmp_implication");
+
+   /* Only st_ult and st_fge_nan survive (2 bcsels). */
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 2);
+   CHECK(st_ige->src[0].ssa == z);
+   CHECK(st_ieq->src[0].ssa == z);
+   CHECK(st_ine->src[0].ssa == x);
+   CHECK(st_swap_ige->src[0].ssa == x);
+   CHECK(nir_def_is_alu(st_ult->src[0].ssa) &&
+         nir_def_as_alu(st_ult->src[0].ssa)->op == nir_op_bcsel);
+   CHECK(st_fge_t->src[0].ssa == z);
+   CHECK(st_fge_swap->src[0].ssa == x);
+   CHECK(st_fneu_t->src[0].ssa == x);
+   CHECK(nir_def_is_alu(st_fge_nan->src[0].ssa) &&
+         nir_def_as_alu(st_fge_nan->src[0].ssa)->op == nir_op_bcsel);
+   ralloc_free(b.shader);
+}
+
+static void
+test_cross_block_zero_pressure_bypass(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_cross_block");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_def *sel = nir_bcsel(&b, cond, zero, x);
+   nir_store_agx(&b, sel, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_def *sum = NULL;
+   nir_push_if(&b, cond);
+   {
+      sum = nir_iadd(&b, sel, y);
+      nir_store_agx(&b, sum, base, nir_imm_int(&b, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "cross_block_bypass");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 1);
+   CHECK(nir_def_as_alu(sum)->src[0].src.ssa == zero);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -584,6 +743,9 @@ main(void)
    test_divergent_handle_keeps_non_uniform();
    test_aligned_cmp_even_odd_lut_tree();
    test_aligned_cmp_stride4_and_overflow_guards();
+   test_compound_boolean_queries();
+   test_comparison_implication_int_and_float_nan_safety();
+   test_cross_block_zero_pressure_bypass();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
       return EXIT_FAILURE;

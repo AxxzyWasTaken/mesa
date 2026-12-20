@@ -47,27 +47,319 @@ agx_bcsel_guard_lookup_raw(const struct agx_bcsel_guard_set *set,
    return false;
 }
 
-static inline bool
-agx_bcsel_guard_lookup(const struct agx_bcsel_guard_set *set,
-                       const nir_def *cond, bool *val)
+enum agx_cmp_domain {
+   AGX_CMP_NONE = 0,
+   AGX_CMP_INT_EQ, /* ieq / ine: compatible with signed and unsigned */
+   AGX_CMP_SINT,   /* ilt / ige */
+   AGX_CMP_UINT,   /* ult / uge */
+   AGX_CMP_FLOAT,  /* feq / fneu / flt / fge (IEEE-754 with UNORDERED bit) */
+};
+
+static inline uint8_t
+agx_swap_cmp_mask(uint8_t m)
 {
-   if (set->conflicting)
+   return (m & 0xau) | ((m & 0x1u) << 2) | ((m & 0x4u) >> 2);
+}
+
+/* Classify a scalar comparison into its domain and 4-bit truth mask over
+ * {bit 0: LT, bit 1: EQ, bit 2: GT, bit 3: UNORDERED (float only)}. */
+static bool
+agx_classify_cmp(const nir_alu_instr *alu, enum agx_cmp_domain *dom,
+                 uint8_t *true_mask, uint8_t *all_mask,
+                 nir_scalar *lhs, nir_scalar *rhs)
+{
+   if (alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_ieq:
+      *dom = AGX_CMP_INT_EQ;
+      *true_mask = 0x2;
+      *all_mask = 0x7;
+      break;
+   case nir_op_ine:
+      *dom = AGX_CMP_INT_EQ;
+      *true_mask = 0x5;
+      *all_mask = 0x7;
+      break;
+   case nir_op_ilt:
+      *dom = AGX_CMP_SINT;
+      *true_mask = 0x1;
+      *all_mask = 0x7;
+      break;
+   case nir_op_ige:
+      *dom = AGX_CMP_SINT;
+      *true_mask = 0x6;
+      *all_mask = 0x7;
+      break;
+   case nir_op_ult:
+      *dom = AGX_CMP_UINT;
+      *true_mask = 0x1;
+      *all_mask = 0x7;
+      break;
+   case nir_op_uge:
+      *dom = AGX_CMP_UINT;
+      *true_mask = 0x6;
+      *all_mask = 0x7;
+      break;
+   case nir_op_feq:
+      *dom = AGX_CMP_FLOAT;
+      *true_mask = 0x2;
+      *all_mask = 0xf;
+      break;
+   case nir_op_fneu:
+      *dom = AGX_CMP_FLOAT;
+      *true_mask = 0xd;
+      *all_mask = 0xf;
+      break;
+   case nir_op_flt:
+      *dom = AGX_CMP_FLOAT;
+      *true_mask = 0x1;
+      *all_mask = 0xf;
+      break;
+   case nir_op_fge:
+      *dom = AGX_CMP_FLOAT;
+      *true_mask = 0x6;
+      *all_mask = 0xf;
+      break;
+   default:
+      return false;
+   }
+
+   *lhs = nir_scalar_chase_movs(nir_get_scalar(alu->src[0].src.ssa,
+                                               alu->src[0].swizzle[0]));
+   *rhs = nir_scalar_chase_movs(nir_get_scalar(alu->src[1].src.ssa,
+                                               alu->src[1].swizzle[0]));
+   return true;
+}
+
+static bool
+agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
+                           nir_def *const *ssa_defs,
+                           unsigned ssa_defs_count,
+                           const nir_alu_instr *qalu, bool *val)
+{
+   enum agx_cmp_domain qdom;
+   uint8_t qtrue, qall;
+   nir_scalar qlhs, qrhs;
+   if (!agx_classify_cmp(qalu, &qdom, &qtrue, &qall, &qlhs, &qrhs))
+      return false;
+
+   uint8_t possible = qall;
+   bool any_ordered_fact = false;
+   bool proven_true = false, proven_false = false;
+
+   for (unsigned i = 0; i < set->count; ++i) {
+      const uint32_t fidx = set->facts[i] >> 1;
+      if (fidx >= ssa_defs_count)
+         continue;
+      nir_def *fdef = ssa_defs[fidx];
+      if (!fdef)
+         continue;
+      nir_instr *fi = nir_def_instr(fdef);
+      if (fi->type != nir_instr_type_alu)
+         continue;
+
+      enum agx_cmp_domain fdom;
+      uint8_t ftrue, fall;
+      nir_scalar flhs, frhs;
+      if (!agx_classify_cmp(nir_instr_as_alu(fi), &fdom, &ftrue, &fall,
+                            &flhs, &frhs))
+         continue;
+
+      if (fdom != qdom &&
+          !(fdom == AGX_CMP_INT_EQ &&
+            (qdom == AGX_CMP_SINT || qdom == AGX_CMP_UINT)) &&
+          !(qdom == AGX_CMP_INT_EQ &&
+            (fdom == AGX_CMP_SINT || fdom == AGX_CMP_UINT)))
+         continue;
+
+      const bool direct =
+         nir_scalar_equal(flhs, qlhs) && nir_scalar_equal(frhs, qrhs);
+      const bool swapped =
+         !direct &&
+         nir_scalar_equal(flhs, qrhs) && nir_scalar_equal(frhs, qlhs);
+      if (!direct && !swapped)
+         continue;
+
+      const bool fval = (set->facts[i] & 1u) != 0;
+      uint8_t fmask = fval ? ftrue : (fall & ~ftrue);
+      if (swapped)
+         fmask = agx_swap_cmp_mask(fmask);
+
+      if (qdom == AGX_CMP_INT_EQ) {
+         /* Keep signed and unsigned facts separate so SLT/ULT bits never mix. */
+         if ((fmask & qtrue) == fmask)
+            proven_true = true;
+         else if ((fmask & qtrue) == 0)
+            proven_false = true;
+      } else {
+         possible &= fmask;
+         any_ordered_fact = true;
+      }
+   }
+
+   if (qdom == AGX_CMP_INT_EQ) {
+      if (proven_true == proven_false)
+         return false;
+      *val = proven_true;
+      return true;
+   }
+
+   if (!any_ordered_fact || possible == 0)
+      return false;
+   if ((possible & qtrue) == possible) {
+      *val = true;
+      return true;
+   }
+   if ((possible & qtrue) == 0) {
+      *val = false;
+      return true;
+   }
+   return false;
+}
+
+static bool
+agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
+                             nir_def *const *ssa_defs,
+                             unsigned ssa_defs_count,
+                             const nir_def *cond, bool *val, unsigned depth)
+{
+   if (set->conflicting || !cond || cond->bit_size != 1 ||
+       cond->num_components != 1)
       return false;
 
    if (agx_bcsel_guard_lookup_raw(set, cond, val))
       return true;
 
    nir_instr *ci = nir_def_instr((nir_def *)cond);
-   if (ci->type == nir_instr_type_alu &&
-       nir_instr_as_alu(ci)->op == nir_op_inot) {
-      const nir_def *inner = nir_instr_as_alu(ci)->src[0].src.ssa;
-      if (inner->bit_size == 1 && inner->num_components == 1 &&
-          agx_bcsel_guard_lookup_raw(set, inner, val)) {
+   if (ci->type == nir_instr_type_load_const) {
+      *val = nir_instr_as_load_const(ci)->value[0].b;
+      return true;
+   }
+
+   if (ci->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(ci);
+   if (ssa_defs &&
+       agx_bcsel_guard_lookup_cmp(set, ssa_defs, ssa_defs_count, alu, val))
+      return true;
+
+   if (depth >= AGX_BCSEL_GUARD_MAX_DEPTH)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_mov:
+      if (alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1)
+         return agx_bcsel_guard_lookup_depth(
+            set, ssa_defs, ssa_defs_count, alu->src[0].src.ssa, val, depth + 1);
+      return false;
+   case nir_op_inot:
+      if (alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1 &&
+          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                       alu->src[0].src.ssa, val, depth + 1)) {
          *val = !*val;
          return true;
       }
+      return false;
+   case nir_op_iand: {
+      bool v0, v1;
+      bool k0 = alu->src[0].src.ssa->bit_size == 1 &&
+                alu->src[0].src.ssa->num_components == 1 &&
+                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                             alu->src[0].src.ssa, &v0,
+                                             depth + 1);
+      if (k0 && !v0) {
+         *val = false;
+         return true;
+      }
+      bool k1 = alu->src[1].src.ssa->bit_size == 1 &&
+                alu->src[1].src.ssa->num_components == 1 &&
+                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                             alu->src[1].src.ssa, &v1,
+                                             depth + 1);
+      if (k1 && !v1) {
+         *val = false;
+         return true;
+      }
+      if (k0 && k1) {
+         *val = true;
+         return true;
+      }
+      return false;
    }
-   return false;
+   case nir_op_ior: {
+      bool v0, v1;
+      bool k0 = alu->src[0].src.ssa->bit_size == 1 &&
+                alu->src[0].src.ssa->num_components == 1 &&
+                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                             alu->src[0].src.ssa, &v0,
+                                             depth + 1);
+      if (k0 && v0) {
+         *val = true;
+         return true;
+      }
+      bool k1 = alu->src[1].src.ssa->bit_size == 1 &&
+                alu->src[1].src.ssa->num_components == 1 &&
+                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                             alu->src[1].src.ssa, &v1,
+                                             depth + 1);
+      if (k1 && v1) {
+         *val = true;
+         return true;
+      }
+      if (k0 && k1) {
+         *val = false;
+         return true;
+      }
+      return false;
+   }
+   case nir_op_ixor:
+   case nir_op_ieq:
+   case nir_op_ine: {
+      bool v0, v1;
+      if (alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1 &&
+          alu->src[1].src.ssa->bit_size == 1 &&
+          alu->src[1].src.ssa->num_components == 1 &&
+          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                       alu->src[0].src.ssa, &v0, depth + 1) &&
+          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                       alu->src[1].src.ssa, &v1, depth + 1)) {
+         *val = (alu->op == nir_op_ieq) ? (v0 == v1) : (v0 != v1);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_bcsel: {
+      bool vc;
+      if (alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1 &&
+          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                       alu->src[0].src.ssa, &vc, depth + 1)) {
+         const nir_def *arm = alu->src[vc ? 1 : 2].src.ssa;
+         if (arm->bit_size == 1 && arm->num_components == 1)
+            return agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                                                arm, val, depth + 1);
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static inline bool
+agx_bcsel_guard_lookup(const struct agx_bcsel_guard_set *set,
+                       nir_def *const *ssa_defs,
+                       unsigned ssa_defs_count,
+                       const nir_def *cond, bool *val)
+{
+   return agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count, cond, val,
+                                       0);
 }
 
 static void
@@ -267,7 +559,26 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
       struct agx_bcsel_guard_set *guards = NULL;
       unsigned capacity = 0;
 
+      const unsigned ssa_defs_count = impl->ssa_alloc;
+      nir_def **ssa_defs =
+         ssa_defs_count ? calloc(ssa_defs_count, sizeof(*ssa_defs)) : NULL;
+      if (ssa_defs) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->def.bit_size == 1 && alu->def.num_components == 1 &&
+                   alu->def.index < ssa_defs_count)
+                  ssa_defs[alu->def.index] = &alu->def;
+            }
+         }
+      }
+
       nir_foreach_block(block, impl) {
+         struct agx_bcsel_guard_set cf_guards;
+         agx_collect_cf_guards(block, &cf_guards);
+
          /* SSA indices are consecutive within each block. Only ALU uses
           * in this block consult the table, so reuse it across blocks.
           */
@@ -280,6 +591,16 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             first = MIN2(first, alu->def.index);
             last = alu->def.index;
             candidate |= agx_has_scalar_guard(alu) || agx_bcsel_arms_equal(alu);
+            if (!candidate && cf_guards.count > 0) {
+               unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+               for (unsigned s = 0; s < num_inputs; ++s) {
+                  if (nir_def_is_alu(alu->src[s].src.ssa) &&
+                      agx_has_scalar_guard(nir_def_as_alu(alu->src[s].src.ssa))) {
+                     candidate = true;
+                     break;
+                  }
+               }
+            }
          }
 
          if (!candidate)
@@ -293,9 +614,6 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                break;
             capacity = size;
          }
-
-         struct agx_bcsel_guard_set cf_guards;
-         agx_collect_cf_guards(block, &cf_guards);
 
          /* Walk backwards so the set for every local ALU use is initialized
           * before its sources. An escape retains only enclosing guards.
@@ -360,6 +678,8 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             if (agx_bcsel_arms_equal(alu)) {
                nir_builder b = nir_builder_at(nir_before_instr(instr));
                nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[1]);
+               if (ssa_defs && alu->def.index < ssa_defs_count)
+                  ssa_defs[alu->def.index] = NULL;
                nir_instr_remove(instr);
                impl_progress = true;
                continue;
@@ -367,7 +687,8 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
 
             if (agx_has_scalar_guard(alu)) {
                bool val;
-               if (agx_bcsel_guard_lookup(g, alu->src[0].src.ssa, &val)) {
+               if (agx_bcsel_guard_lookup(g, ssa_defs, ssa_defs_count,
+                                          alu->src[0].src.ssa, &val)) {
                   /* The proof covers every use. Compose the arm's swizzle
                    * into ALU consumers. Insert any move for other uses before
                    * the select so this walk skips the new definition, which
@@ -376,6 +697,8 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   nir_builder b = nir_builder_at(nir_before_instr(instr));
                   nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
                                                     alu->src[val ? 1 : 2]);
+                  if (ssa_defs && alu->def.index < ssa_defs_count)
+                     ssa_defs[alu->def.index] = NULL;
                   nir_instr_remove(instr);
                   impl_progress = true;
                   continue;
@@ -388,7 +711,7 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                if (!nir_def_is_alu(src->src.ssa))
                   continue;
                nir_alu_instr *sel = nir_def_as_alu(src->src.ssa);
-               if (!agx_has_scalar_guard(sel) || sel->instr.block != block)
+               if (!agx_has_scalar_guard(sel))
                   continue;
 
                struct agx_bcsel_guard_set eg = *g;
@@ -396,7 +719,8 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   agx_bcsel_guard_add(&eg, alu->src[0].src.ssa, s == 1, 0);
 
                bool val;
-               if (!agx_bcsel_guard_lookup(&eg, sel->src[0].src.ssa, &val))
+               if (!agx_bcsel_guard_lookup(&eg, ssa_defs, ssa_defs_count,
+                                           sel->src[0].src.ssa, &val))
                   continue;
 
                /* Other uses keep this select live. Bypass only arms
@@ -415,6 +739,7 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          }
       }
 
+      free(ssa_defs);
       free(guards);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
