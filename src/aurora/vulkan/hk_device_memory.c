@@ -518,16 +518,15 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (pAllocateInfo->allocationSize > UINT64_MAX - (alignment - 1))
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   /* No size beyond the heap can be satisfied. Refuse it before creating a
-    * BO: a request whose page rounding below wraps to 0 would otherwise
-    * reach agx_bo_create() as a 0-byte BO and fail in the kernel. */
-   if (!(fd_info && fd_info->handleType) &&
-       pAllocateInfo->allocationSize > heap->allocation_limit) {
+   /* VUID-vkAllocateMemory-pAllocateInfo-01713 applies to each request.
+    * Cumulative allocations are checked separately against UMA capacity.
+    */
+   if (pAllocateInfo->allocationSize > heap->size) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "allocationSize %" PRIu64 " exceeds heap %u allocation limit "
+                       "allocationSize %" PRIu64 " exceeds heap %u size "
                        "(%" PRIu64 " bytes)",
-                       (uint64_t)pAllocateInfo->allocationSize,
-                       type->heapIndex, (uint64_t)heap->allocation_limit);
+                       (uint64_t)pAllocateInfo->allocationSize, type->heapIndex,
+                       (uint64_t)heap->size);
    }
 
    /* The spec requires allocationSize > 0 when nothing is imported

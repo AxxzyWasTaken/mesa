@@ -383,6 +383,7 @@ main(void)
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    pdev->mem_heaps[0].size = 8 * 1024 * MIB;
    pdev->mem_heaps[0].allocation_limit = pdev->mem_heaps[0].size;
+   pdev->mem_heaps[0].capacity = pdev->mem_heaps[0].size;
    pdev->mem_type_count = 1;
    pdev->mem_heap_count = 1;
    pdev->mem_heaps[0].used = &heap_usage.used[0];

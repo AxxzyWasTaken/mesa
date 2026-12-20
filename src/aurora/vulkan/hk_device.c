@@ -1210,7 +1210,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_dispatch_table_from_entrypoints(
       &dev->cmd_dispatch, &vk_common_device_entrypoints, false);
 
-   hk_code_heap_init(&dev->code_heap, pdev->mem_heaps[0].size);
+   const uint64_t heap_capacity = pdev->mem_heaps[0].capacity;
+   hk_code_heap_init(&dev->code_heap, heap_capacity);
    dev->dev.code_alloc = hk_code_alloc_linked;
 
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo,
@@ -1532,7 +1533,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
-   dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
+   dev->heap_slot_max_B = hk_geometry_heap_max_size_B(heap_capacity);
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
@@ -1540,7 +1541,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        * them, such as vkd3d-proton's, each created with its own empty cache.
        * 1/256 of the heap: 144 MiB of a 36 GiB heap.
        */
-      .lru_bytes = pdev->mem_heaps[0].size / 256,
+      .lru_bytes = heap_capacity / 256,
    };
    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
    if (dev->vk.mem_cache == NULL) {

@@ -59,6 +59,9 @@
 #include <xf86drm.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#if DETECT_OS_LINUX
+#include <sys/sysinfo.h>
+#endif
 
 static uint32_t
 hk_get_vk_version()
@@ -2554,33 +2557,55 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 #endif
 }
 
-uint64_t
-hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit)
+static bool
+hk_system_is_swapless(void)
 {
-   if (pdev->sysmem) {
-      *allocation_limit = pdev->sysmem;
-      return pdev->sysmem;
+#if DETECT_OS_LINUX
+   struct sysinfo info;
+   return sysinfo(&info) == 0 && info.totalswap == 0;
+#else
+   return false;
+#endif
+}
+
+void
+hk_init_sysmem_heap(struct hk_physical_device *pdev,
+                    struct hk_memory_heap *heap, bool swapless,
+                    uint64_t sysmem_override)
+{
+   uint64_t total_ram_B = 0;
+   if (!os_get_total_physical_memory(&total_ram_B)) {
+      heap->size = 0;
+      return;
    }
 
-   uint64_t total_ram_B = 0;
-   if (!os_get_total_physical_memory(&total_ram_B))
-      return 0;
+   const struct agx_device *dev = &pdev->dev;
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   const float pct = instance->drirc.misc.heap_memory_percent;
+   heap->capacity = hk_resolve_uma_sysmem_heap(
+      total_ram_B, pct, dev->has_memory_limits, dev->params.memory_limit,
+      dev->params.client_memory_limit);
 
-   struct hk_instance *instance = hk_physical_device_instance(pdev);
-   const uint64_t heap = hk_resolve_uma_sysmem_heap(
-      total_ram_B, instance->drirc.misc.heap_memory_percent,
-      pdev->dev.has_memory_limits, pdev->dev.params.memory_limit,
-      pdev->dev.params.client_memory_limit);
-   /* Without an advertised cap, preserve the pre-all-RAM admission limit.
-    * The heap property still describes the entire addressable UMA heap. */
-   bool uncapped = !pdev->dev.has_memory_limits ||
-                   (!pdev->dev.params.memory_limit &&
-                    !pdev->dev.params.client_memory_limit);
-   bool heuristic = instance->drirc.misc.heap_memory_percent <= OS_GPU_HEAP_SIZE_HEURISTIC;
-   *allocation_limit = uncapped && heuristic
-                          ? ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20)
-                          : heap;
-   return heap;
+   /* Preserve the legacy app-only limit when the kernel exports no cap. */
+   const bool uncapped =
+      !dev->has_memory_limits ||
+      (!dev->params.memory_limit && !dev->params.client_memory_limit);
+   const bool heuristic = pct <= OS_GPU_HEAP_SIZE_HEURISTIC;
+   const uint64_t half_ram = ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20);
+   heap->allocation_limit = uncapped && heuristic ? half_ram : heap->capacity;
+
+   /* Games size pools from DEVICE_LOCAL as if it were dedicated VRAM.
+    * Without swap, leave half of RAM for CPU allocations and the desktop.
+    * drm/aurora reports the capacity of reclaimable private BOs, while
+    * drm/asahi can report an explicitly raised memory limit. Respect that
+    * setting and don't infer host pressure from a virtio guest's swap.
+    */
+   heap->size = heap->capacity;
+   if (sysmem_override)
+      heap->size = MIN2(heap->capacity, sysmem_override);
+   else if (heuristic && swapless && !dev->is_virtio &&
+            (dev->aurora_v2 || uncapped))
+      heap->size = MIN2(heap->capacity, half_ram);
 }
 
 static simple_mtx_t hk_heap_usage_lock = SIMPLE_MTX_INITIALIZER;
@@ -2632,28 +2657,6 @@ hk_heap_usage_put(struct hk_heap_usage *usage)
    }
 
    simple_mtx_unlock(&hk_heap_usage_lock);
-}
-
-static uint64_t
-hk_memory_heap_allocated(const struct hk_memory_heap *heap)
-{
-   return p_atomic_read(heap->used) + hk_heap_internal(heap);
-}
-
-static uint64_t
-hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
-{
-   assert(pdev->sysmem);
-
-   uint64_t total_used = 0;
-   for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
-      const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-      uint64_t used = hk_memory_heap_allocated(heap) +
-                      p_atomic_read(&heap->cached->value);
-      total_used += used;
-   }
-
-   return total_used < pdev->sysmem ? pdev->sysmem - total_used : 0;
 }
 
 void
@@ -2947,20 +2950,20 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    /* Prefer BRL_SYSMEM; fall back to legacy HK_SYSMEM when unset
     * (LEGACY-ASAHI(2027-02-28)). Explicit empty BRL_SYSMEM suppresses an
-    * inherited HK_SYSMEM without zeroing pdev->sysmem. */
+    * inherited HK_SYSMEM. */
+   uint64_t sysmem_override = 0;
    const char *hk_sysmem = os_get_option("BRL_SYSMEM");
    if (hk_sysmem == NULL)
       hk_sysmem = os_get_option("HK_SYSMEM");
    if (hk_sysmem && *hk_sysmem) {
-      uint64_t sysmem = strtoll(hk_sysmem, NULL, 10);
-      if (sysmem != LLONG_MIN && sysmem != LLONG_MAX) {
-         pdev->sysmem = sysmem;
-      }
+      long long sysmem = strtoll(hk_sysmem, NULL, 10);
+      if (sysmem > 0 && sysmem < LLONG_MAX)
+         sysmem_override = sysmem;
    }
 
-   uint64_t allocation_limit;
-   uint64_t sysmem_size_B = hk_get_sysmem_heap_size(pdev, &allocation_limit);
-   if (sysmem_size_B == 0) {
+   struct hk_memory_heap sysmem = {0};
+   hk_init_sysmem_heap(pdev, &sysmem, hk_system_is_swapless(), sysmem_override);
+   if (sysmem.size == 0) {
       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                          "Failed to query total system memory");
       goto fail_disk_cache;
@@ -2973,14 +2976,11 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    }
 
    uint32_t sysmem_heap_idx = pdev->mem_heap_count++;
-   pdev->mem_heaps[sysmem_heap_idx] = (struct hk_memory_heap){
-      .size = sysmem_size_B,
-      .allocation_limit = allocation_limit,
-      .used = &pdev->heap_usage->used[sysmem_heap_idx],
-      .internal = &pdev->heap_usage->internal[sysmem_heap_idx],
-      .cached = &pdev->heap_usage->cached[sysmem_heap_idx],
-      .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
-   };
+   sysmem.used = &pdev->heap_usage->used[sysmem_heap_idx];
+   sysmem.internal = &pdev->heap_usage->internal[sysmem_heap_idx];
+   sysmem.cached = &pdev->heap_usage->cached[sysmem_heap_idx];
+   sysmem.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+   pdev->mem_heaps[sysmem_heap_idx] = sysmem;
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    hk_init_memory_types(pdev, sysmem_heap_idx);
@@ -3221,9 +3221,6 @@ hk_GetPhysicalDeviceMemoryProperties2(
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = ext;
 
-         uint64_t sysmem_budget =
-            pdev->sysmem ? hk_get_sysmem_heap_available(pdev) : 0;
-
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
             /* Sample internal bytes once for both usage and the limit. */
@@ -3246,40 +3243,25 @@ hk_GetPhysicalDeviceMemoryProperties2(
              */
             p->heapUsage[i] = allocated;
 
-            /* Set the budget at 90% to avoid thrashing. */
-            float percent = 0.9f;
-
-            uint64_t budget;
-            if (sysmem_budget) {
-               budget = MIN2(sysmem_budget + used, heap->size);
-               budget = ROUND_DOWN_TO((uint64_t)(budget * percent), 1 << 20);
-            } else {
-               /* vkAllocateMemory refuses what would leave less than
-                * hk_memory_reserve() free, after freeing the idle cached
-                * BOs. Count only free memory above the reserve, and the
-                * cached BOs once they make up any shortfall below it.
-                * heap->size and allocation_limit already enforce the heap cap,
-                * so keep percent at 0.9f rather than scaling free RAM a second
-                * time by the heap fraction. */
-               uint64_t available;
-               budget = 0;
-               const uint64_t reserve = hk_memory_reserve();
-               if (hk_budget_available(pdev, reserve, &available)) {
-                  uint64_t shortfall = reserve - MIN2(reserve, available);
-                  budget = vk_physical_device_heap_budget(
-                     available - MIN2(available, reserve), percent,
-                     heap->size, used - MIN2(cached, shortfall));
-               }
-            }
-
-            /* The budget includes what the application already holds, also
-             * on a failed query and when rounding down to MiB would drop
-             * below it. Every advertised heap needs a positive budget, even
-             * when it is empty. Include internal bytes on both sides of
-             * the headroom calculation.
+            /* A failed query promises no additional memory. With a valid
+             * sample, reclaim idle BOs first. Any remaining reserve deficit
+             * needs live allocations to be freed, so usage can exceed budget.
              */
-            uint64_t limit = hk_heap_app_limit(heap, internal) + internal;
-            budget = MAX2(MIN2(budget, limit), allocated);
+            uint64_t budget = allocated;
+            const uint64_t reserve = hk_memory_reserve();
+            uint64_t available;
+            if (hk_budget_available(pdev, reserve, &available)) {
+               if (available < reserve) {
+                  budget = used - MIN2(used, reserve - available);
+               } else {
+                  /* Round only the additional headroom to MiB. */
+                  const uint64_t headroom = vk_physical_device_heap_budget(
+                     available - reserve, 0.9f, heap->size, 0);
+                  budget = used + headroom;
+               }
+               const uint64_t app_limit = hk_heap_app_limit(heap, internal);
+               budget = MIN2(budget, app_limit + internal);
+            }
             p->heapBudget[i] = MAX2(1, MIN2(budget, heap->size));
          }
 

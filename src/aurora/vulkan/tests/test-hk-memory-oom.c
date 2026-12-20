@@ -460,11 +460,9 @@ swapchain_attempt(struct hk_device *dev, uint64_t image_size)
    assert(!kernel_oom_attempts);
 }
 
-/* heapBudget - heapUsage: what VK_EXT_memory_budget says the application can
- * still allocate. Also checks what CTS and the spec need: a non-zero budget no
- * larger than the heap, usage as allocated, and a budget covering the usage. */
+/* Validate budget and usage independently, including over-budget cases. */
 static uint64_t
-budget_headroom(struct hk_physical_device *pdev)
+heap_budget(struct hk_physical_device *pdev)
 {
    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
@@ -478,8 +476,16 @@ budget_headroom(struct hk_physical_device *pdev)
    assert(budget.heapBudget[0] > 0);
    assert(budget.heapBudget[0] <= props.memoryProperties.memoryHeaps[0].size);
    assert(budget.heapUsage[0] == *pdev->mem_heaps[0].used);
-   assert(budget.heapBudget[0] >= budget.heapUsage[0]);
-   return budget.heapBudget[0] - budget.heapUsage[0];
+   return budget.heapBudget[0];
+}
+
+static uint64_t
+budget_headroom(struct hk_physical_device *pdev)
+{
+   const uint64_t budget = heap_budget(pdev);
+   const uint64_t used = *pdev->mem_heaps[0].used;
+   assert(budget >= used);
+   return budget - used;
 }
 
 /* The budget must not promise memory vkAllocateMemory refuses, so a fresh
@@ -540,7 +546,7 @@ test_budget_admission(struct hk_device *dev)
    heap->size = hk_resolve_uma_sysmem_heap(fake_total,
                                            OS_GPU_HEAP_SIZE_HEURISTIC, true,
                                            5007 * MIB, 3738 * MIB);
-   heap->allocation_limit = heap->size;
+   heap->capacity = heap->allocation_limit = heap->size;
    const float pct = 0.9f;
    uint64_t reserve = gib;
 
@@ -582,6 +588,28 @@ test_budget_admission(struct hk_device *dev)
    assert(alloc(dev, 17 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    agx_bo_cache_evict_all(&dev->dev);
 
+   /* BRL_SYSMEM caps a single allocation and the budget. Two allocations
+    * can exceed it together, subject to the live reserve and hard limit.
+    */
+   const struct hk_memory_heap original = *heap;
+   hk_init_sysmem_heap(pdev, heap, true, 256 * MIB);
+   assert(heap->size == 256 * MIB && heap->allocation_limit == 4 * gib);
+   fake_available = 4 * gib;
+   unsigned before = bo_calls;
+   assert(alloc(dev, heap->size + 1, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before);
+   assert(alloc(dev, heap->size, &held) == VK_SUCCESS);
+   assert(alloc(dev, heap->size, &memory) == VK_SUCCESS);
+   assert(*heap->used == 2 * heap->size);
+   assert(heap_budget(pdev) == heap->size);
+   fake_available = reserve;
+   assert(alloc(dev, MIB, &small) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   hk_FreeMemory(hk_device_to_handle(dev), held, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   *heap = original;
+   pdev->budget_sample.when_ns = 0;
+
    /* Usage above the reserve stays in the budget, counted once. */
    fake_available = UINT64_C(64) * 1024 * MIB;
    assert(alloc(dev, 2 * gib, &held) == VK_SUCCESS);
@@ -589,13 +617,13 @@ test_budget_admission(struct hk_device *dev)
    check_budget(dev, "8 GiB RAM, 2 GiB in use, 512 MiB above the reserve",
                 vk_physical_device_heap_budget(512 * MIB, pct, heap->size,
                                                2 * gib) - 2 * gib);
+   agx_bo_cache_evict_all(&dev->dev);
    fake_available = 512 * MIB;
-   check_budget(dev, "8 GiB RAM, 2 GiB in use, 512 MiB free", 0);
+   assert(heap_budget(pdev) == 2 * gib - 512 * MIB);
 
-   /* Allocations under 1 MiB always pass. The budget still covers a usage
-    * that is not a whole number of MiB. */
+   /* Sub-MiB allocations can still succeed when over budget. */
    assert(alloc(dev, 64 * 1024, &small) == VK_SUCCESS);
-   check_budget(dev, "8 GiB RAM, 2 GiB + 64 KiB in use, 512 MiB free", 0);
+   assert(heap_budget(pdev) == 2 * gib + 64 * 1024 - 512 * MIB);
    hk_FreeMemory(hk_device_to_handle(dev), small, &allocator);
    hk_FreeMemory(hk_device_to_handle(dev), held, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
@@ -605,6 +633,7 @@ test_budget_admission(struct hk_device *dev)
    heap->size = hk_resolve_uma_sysmem_heap(fake_total,
                                            OS_GPU_HEAP_SIZE_HEURISTIC, false,
                                            0, 0);
+   heap->capacity = heap->size;
    heap->allocation_limit = heap->size / 2;
    reserve = fake_total / 50;
    fake_available = 2 * gib;
@@ -616,7 +645,7 @@ test_budget_admission(struct hk_device *dev)
 
    dev->dev.bo_cache.size_counter = NULL;
    pdev->mem_heap_count = 0;
-   heap->size = heap->allocation_limit = 8 * gib;
+   heap->capacity = heap->size = heap->allocation_limit = 8 * gib;
    free_returns_available = false;
    fake_total = UINT64_C(32) * 1024 * MIB;
    fake_available = UINT64_C(64) * 1024 * MIB;
@@ -638,7 +667,7 @@ test_cgroup_memory_budget(struct hk_device *dev)
    pdev->mem_heap_count = 1;
    fake_total = 32 * gib;
    fake_available = 64 * gib;
-   heap->size = heap->allocation_limit = 8 * gib;
+   heap->capacity = heap->size = heap->allocation_limit = 8 * gib;
    sibling_snapshot = 0;
    limited = true;
 
@@ -743,6 +772,7 @@ main(void)
    pdev->mem_types[0].heapIndex = 0;
    pdev->mem_heaps[0].size = 8 * 1024 * MIB;
    pdev->mem_heaps[0].allocation_limit = pdev->mem_heaps[0].size;
+   pdev->mem_heaps[0].capacity = pdev->mem_heaps[0].size;
    pdev->mem_heaps[0].used = &heap_usage.used[0];
    pdev->mem_heaps[0].cached = &heap_usage.cached[0];
    simple_mtx_init(&dev->dev.bo_map_lock, mtx_plain);

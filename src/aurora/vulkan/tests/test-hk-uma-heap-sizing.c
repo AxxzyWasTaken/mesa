@@ -3,11 +3,12 @@
  */
 #undef NDEBUG
 
+#include "aurora/lib/agx_device_aurora.h"
+#include "util/os_time.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_memory_budget.h"
 #include "hk_physical_device.h"
-#include "util/os_time.h"
 
 #include <assert.h>
 #include <stddef.h>
@@ -165,7 +166,7 @@ test_resolve_uma_sysmem_heap(void)
    assert(hk_resolve_uma_sysmem_heap(GIB(64), 0.0f, false, GIB(48), GIB(48)) ==
           GIB(64));
 
-   /* Default Aurora kernel (mem_limit_pct = 67, client_mem_limit_pct = 50)
+   /* Fixed pin limits (mem_limit_pct = 67, client_mem_limit_pct = 50)
     * sizes the heap to the 50% per-client admission limit.
     */
    for (unsigned i = 0; i < ARRAY_SIZE(tiers); i++) {
@@ -314,12 +315,10 @@ test_memory_budget_multi_pdev(void)
 
    pdev_b.dev.has_memory_limits = false;
 
-   pdev_a.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev_a, &pdev_a.mem_heaps[0].allocation_limit);
+   hk_init_sysmem_heap(&pdev_a, &pdev_a.mem_heaps[0], false, 0);
    assert(instance.drirc.misc.heap_memory_percent ==
           OS_GPU_HEAP_SIZE_HEURISTIC);
-   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev_b, &pdev_b.mem_heaps[0].allocation_limit);
+   hk_init_sysmem_heap(&pdev_b, &pdev_b.mem_heaps[0], false, 0);
    assert(instance.drirc.misc.heap_memory_percent ==
           OS_GPU_HEAP_SIZE_HEURISTIC);
 
@@ -330,7 +329,8 @@ test_memory_budget_multi_pdev(void)
    assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
    pdev_b.dev.has_memory_limits = true;
    pdev_b.dev.params.memory_limit = pdev_b.dev.params.client_memory_limit = 0;
-   assert(hk_get_sysmem_heap_size(&pdev_b, &pdev_b.mem_heaps[0].allocation_limit) == GIB(64));
+   hk_init_sysmem_heap(&pdev_b, &pdev_b.mem_heaps[0], false, 0);
+   assert(pdev_b.mem_heaps[0].size == GIB(64));
    assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
 
    usage_a.used[0] = GIB(2);
@@ -376,12 +376,9 @@ test_memory_budget_multi_pdev(void)
       assert(budget_b.heapBudget[0] == MIN2(expected_b, GIB(32)));
    }
 
-   /* HK_SYSMEM override: fallback branch when used >= sysmem still reports a
-    * budget equal to the capped heap.
-    */
-   pdev_b.sysmem = GIB(8);
-   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev_b, &pdev_b.mem_heaps[0].allocation_limit);
+   /* BRL_SYSMEM caps reporting without replacing the legacy app limit. */
+   hk_init_sysmem_heap(&pdev_b, &pdev_b.mem_heaps[0], false, GIB(8));
+   assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
    assert(pdev_b.mem_heaps[0].size == GIB(8));
    usage_b.used[0] = GIB(8);
    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_sysmem = {
@@ -395,7 +392,6 @@ test_memory_budget_multi_pdev(void)
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    assert(budget_sysmem.heapBudget[0] == GIB(8));
 
-   pdev_b.sysmem = 0;
    /* Give the two devices independent samples even at the same time. */
    unsigned reads = mem_reads;
    sample_time += 499999;
@@ -513,6 +509,96 @@ query_budget(struct hk_physical_device *pdev)
 }
 
 static void
+test_swapless_uma(void)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev;
+   struct hk_heap_usage usage;
+   struct agx_aurora_v2_state aurora = {0};
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   vk_instance_to_handle(&instance.vk);
+   init_mock_pdev(&pdev, &instance, &usage);
+   simple_mtx_init(&pdev.budget_sample.lock, mtx_plain);
+   struct hk_memory_heap *heap = &pdev.mem_heaps[0];
+
+   /* drm/aurora GET_INFO on a 24 GB Mac with a reclaimable private heap
+    * reserves 1/8 of RAM for the OS and another 1/32 for other clients.
+    */
+   fake_total_ram_B = MIB(23644);
+   fake_avail_ram_B = MIB(20172);
+   fake_meminfo_ok = true;
+   pdev.dev.aurora_v2 = &aurora;
+   pdev.dev.has_memory_limits = true;
+   pdev.dev.params.memory_limit = fake_total_ram_B - fake_total_ram_B / 8;
+   pdev.dev.params.client_memory_limit =
+      pdev.dev.params.memory_limit - fake_total_ram_B / 32;
+   hk_init_sysmem_heap(&pdev, heap, false, 0);
+   assert(heap->size == MIB(19949));
+   hk_init_sysmem_heap(&pdev, heap, true, 0);
+   assert(heap->size == MIB(11822));
+   assert(heap->capacity == MIB(19949));
+   assert(heap->allocation_limit == MIB(19949));
+   assert(hk_heap_app_limit(heap, GIB(1)) == MIB(19949) - GIB(1));
+   assert(query_budget(&pdev).heapBudget[0] == heap->size);
+
+   /* A reserve deficit consumes cached BOs before live allocations. */
+   usage.used[0] = GIB(9);
+   p_atomic_set(&usage.internal[0].value, MIB(512));
+   p_atomic_set(&usage.cached[0].value, MIB(128));
+   fake_avail_ram_B = MIB(512);
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(&pdev);
+   assert(b.heapUsage[0] == GIB(9) + MIB(512));
+   assert(b.heapBudget[0] == b.heapUsage[0] - MIB(384));
+   fake_meminfo_ok = false;
+   assert(query_budget(&pdev).heapBudget[0] == b.heapUsage[0]);
+   fake_meminfo_ok = true;
+   fake_avail_ram_B = GIB(1);
+   p_atomic_set(&usage.cached[0].value, 0);
+   usage.used[0] += 65536;
+   b = query_budget(&pdev);
+   assert(b.heapBudget[0] == b.heapUsage[0]);
+   p_atomic_set(&usage.cached[0].value, MIB(128));
+   fake_avail_ram_B = MIB(20172);
+   usage.used[0] = GIB(12);
+   b = query_budget(&pdev);
+   assert(b.heapUsage[0] == GIB(12) + MIB(512));
+   assert(b.heapBudget[0] == heap->size);
+
+   /* Explicit settings may raise the advertised share up to admission. */
+   hk_init_sysmem_heap(&pdev, heap, true, GIB(8));
+   assert(heap->size == GIB(8) && heap->allocation_limit == MIB(19949));
+   assert(query_budget(&pdev).heapBudget[0] == GIB(8));
+   usage.used[0] = GIB(3);
+   fake_avail_ram_B = 0;
+   assert(query_budget(&pdev).heapBudget[0] == GIB(2) + MIB(640));
+   hk_init_sysmem_heap(&pdev, heap, true, GIB(32));
+   assert(heap->size == MIB(19949));
+   instance.drirc.misc.heap_memory_percent = 0.75f;
+   hk_init_sysmem_heap(&pdev, heap, true, 0);
+   assert(heap->size == MIB(17733) && heap->allocation_limit == heap->size);
+
+   /* Preserve configured drm/asahi limits and ignore guest swap state. */
+   instance.drirc.misc.heap_memory_percent = OS_GPU_HEAP_SIZE_HEURISTIC;
+   pdev.dev.aurora_v2 = NULL;
+   pdev.dev.params.memory_limit = kernel_pct_of(fake_total_ram_B, 85);
+   pdev.dev.params.client_memory_limit = kernel_pct_of(fake_total_ram_B, 82);
+   hk_init_sysmem_heap(&pdev, heap, true, 0);
+   assert(heap->size ==
+          ROUND_DOWN_TO(pdev.dev.params.client_memory_limit, MIB(1)));
+   pdev.dev.has_memory_limits = false;
+   hk_init_sysmem_heap(&pdev, heap, true, 0);
+   assert(heap->size == MIB(11822) && heap->capacity == fake_total_ram_B);
+   assert(hk_heap_app_limit(heap, GIB(1)) == MIB(11822));
+   pdev.dev.is_virtio = true;
+   hk_init_sysmem_heap(&pdev, heap, true, 0);
+   assert(heap->size == fake_total_ram_B);
+
+   simple_mtx_destroy(&pdev.budget_sample.lock);
+   vk_object_base_finish(&pdev.vk.base);
+   vk_object_base_finish(&instance.vk.base);
+}
+
+static void
 test_memory_budget_no_double_scaling(void)
 {
    struct hk_instance instance = {0};
@@ -529,7 +615,7 @@ test_memory_budget_no_double_scaling(void)
    sample_time = 1;
    fake_meminfo_ok = true;
 
-   /* 1. 24 GB M4 mini (~23.09 GiB usable RAM) with default 67%/50% kernel
+   /* 1. 24 GB Mac (~23.09 GiB usable RAM) with fixed 67%/50% kernel
     * limits (heap.size = 11822 MiB ~= 11.54 GiB, reserve = 1 GiB) and ~19.7 GiB
     * free at idle. The budget must not double-scale free RAM by the 50% heap
     * fraction (which depressed startup budget to ~8.41 GiB and caused budget
@@ -539,8 +625,7 @@ test_memory_budget_no_double_scaling(void)
    pdev.dev.has_memory_limits = true;
    pdev.dev.params.memory_limit = kernel_pct_of(fake_total_ram_B, 67);
    pdev.dev.params.client_memory_limit = kernel_pct_of(fake_total_ram_B, 50);
-   pdev.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev, &pdev.mem_heaps[0].allocation_limit);
+   hk_init_sysmem_heap(&pdev, &pdev.mem_heaps[0], false, 0);
    assert(pdev.mem_heaps[0].size == MIB(11822));
    assert(pdev.mem_heaps[0].allocation_limit == MIB(11822));
 
@@ -586,8 +671,7 @@ test_memory_budget_no_double_scaling(void)
    fake_total_ram_B = GIB(16);
    pdev.dev.params.memory_limit = kernel_pct_of(fake_total_ram_B, 67);
    pdev.dev.params.client_memory_limit = kernel_pct_of(fake_total_ram_B, 50);
-   pdev.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev, &pdev.mem_heaps[0].allocation_limit);
+   hk_init_sysmem_heap(&pdev, &pdev.mem_heaps[0], false, 0);
    assert(pdev.mem_heaps[0].size == GIB(8));
    usage.used[0] = 0;
 
@@ -609,8 +693,7 @@ test_memory_budget_no_double_scaling(void)
    fake_total_ram_B = GIB(8);
    pdev.dev.params.memory_limit = kernel_pct_of(fake_total_ram_B, 67);
    pdev.dev.params.client_memory_limit = kernel_pct_of(fake_total_ram_B, 50);
-   pdev.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev, &pdev.mem_heaps[0].allocation_limit);
+   hk_init_sysmem_heap(&pdev, &pdev.mem_heaps[0], false, 0);
    assert(pdev.mem_heaps[0].size == GIB(4));
    fake_avail_ram_B = GIB(4);
    {
@@ -630,8 +713,7 @@ test_memory_budget_no_double_scaling(void)
    fake_total_ram_B = GIB(24);
    pdev.dev.params.memory_limit = kernel_pct_of(fake_total_ram_B, 67);
    pdev.dev.params.client_memory_limit = kernel_pct_of(fake_total_ram_B, 50);
-   pdev.mem_heaps[0].size = hk_get_sysmem_heap_size(
-      &pdev, &pdev.mem_heaps[0].allocation_limit);
+   hk_init_sysmem_heap(&pdev, &pdev.mem_heaps[0], false, 0);
    assert(pdev.mem_heaps[0].size == GIB(6));
 
    fake_avail_ram_B = GIB(20);
@@ -660,6 +742,7 @@ main(void)
    test_get_params_tail_detection();
    test_resolve_uma_sysmem_heap();
    test_memory_budget_multi_pdev();
+   test_swapless_uma();
    test_memory_budget_no_double_scaling();
 
    puts("uma heap sizing: ok");
