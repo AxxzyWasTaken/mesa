@@ -213,6 +213,7 @@ fixture_init(struct test_fixture *f)
 static void
 fixture_fini(struct test_fixture *f)
 {
+   vk_free(&f->pool.vk.alloc, f->pool.mesh_bodies);
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->mesh_linked);
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->obj_linked);
    util_dynarray_fini(&f->cmd.large_bos);
@@ -1177,7 +1178,7 @@ test_m5_mesh_upload(void)
    memset(usc->map, 0xa5, usc->capacity);
    usc->offset = 1;
 
-   const struct agx3_ioto_uniform_range mesh[] = {
+   struct agx3_ioto_uniform_range mesh[] = {
       {4, 12, f.cmd.state.gfx.root},
       {64, 8, f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
    };
@@ -1189,11 +1190,25 @@ test_m5_mesh_upload(void)
    check_m5_upload(&f, true, false, object, ARRAY_SIZE(object));
    CHECK(memcmp(f.main_map, &f.cmd.state.gfx.mesh.grid, sizeof(uint64_t)) == 0);
    f.obj_s.b.info.local_size = 64;
-   const struct agx3_ioto_uniform_range task[] = {
+   struct agx3_ioto_uniform_range task[] = {
       {0, 4, f.cmd.state.gfx.root},
       {16, 4, f.obj_code_va.addr + f.obj_s.b.info.rodata.offset},
    };
    check_m5_upload(&f, true, true, task, ARRAY_SIZE(task));
+
+   CHECK(f.pool.mesh_bodies && f.pool.mesh_bodies[0].size &&
+         f.pool.mesh_bodies[1].size);
+   for (unsigned i = 1; i <= 32; ++i) {
+      f.cmd.state.gfx.root += 256;
+      mesh[0].address = task[0].address = f.cmd.state.gfx.root;
+      f.mesh_linked.b.entry_offset = (i & 1) ? 0x80 : 0x100;
+      f.obj_s.b.info.local_size = (i & 1) ? 128 : 64;
+      check_m5_upload(&f, false, false, mesh, ARRAY_SIZE(mesh));
+      check_m5_upload(&f, true, true, task, ARRAY_SIZE(task));
+   }
+   /* Reuse should keep the original CPU template intact. */
+   CHECK(f.pool.mesh_bodies[0].ranges[0].address == UINT64_C(0x60000000));
+   CHECK(f.pool.mesh_bodies[1].ranges[0].address == UINT64_C(0x60000000));
 
    /* A linked binary extending past its BO must fail before allocation. */
    const uint32_t before = usc->offset;

@@ -730,6 +730,8 @@ static void
 hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
 {
    struct hk_device *dev = hk_cmd_pool_device(pool);
+   vk_free(&pool->vk.alloc, pool->mesh_bodies);
+   pool->mesh_bodies = NULL;
    for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
       list_for_each_entry_safe(struct hk_cmd_bo, bo, &pool->free_bos[type],
                                link)

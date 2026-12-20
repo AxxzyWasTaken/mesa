@@ -33,11 +33,78 @@ struct g17g_program_body {
    size_t size, bound, first_copy, relocation_count;
 };
 
+/* Every range must own its base. Neither its first load nor any later
+ * chunk may reach another range with a signed 16-bit displacement. This
+ * keeps register allocation and intra-range displacements independent of
+ * the addresses, even if two ranges exchange order between draws.
+ */
+static bool
+mesh_body_independent(const struct agx3_ioto_uniform_program_desc *desc)
+{
+   for (size_t i = 0; i < desc->range_count; ++i) {
+      for (size_t j = 0; j < i; ++j) {
+         const struct agx3_ioto_uniform_range *a = &desc->ranges[i];
+         const struct agx3_ioto_uniform_range *b = &desc->ranges[j];
+         if (a->address < b->address) {
+            if (b->address - a->address <= INT16_MAX + 2u * a->size_halfs)
+               return false;
+         } else if (a->address - b->address <= INT16_MAX + 2u * b->size_halfs) {
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+mesh_body_reuse(enum agx_chip chip,
+                const struct agx3_ioto_uniform_program_desc *desc,
+                const struct agx3_g17g_mesh_body_cache *entry,
+                struct g17g_program_body *body)
+{
+   STATIC_ASSERT(sizeof(entry->bytes) <= sizeof(body->bytes));
+   if (!entry->size || entry->size > sizeof(entry->bytes) ||
+       entry->first_copy > entry->size || entry->chip != chip ||
+       entry->count != desc->range_count)
+      return false;
+
+   memcpy(body->bytes, entry->bytes, entry->size);
+   for (size_t i = 0; i < entry->count; ++i) {
+      const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
+      if (range->start_halfs != entry->ranges[i].start_halfs ||
+          range->size_halfs != entry->ranges[i].size_halfs)
+         return false;
+
+      const struct agx_ioto_load_relocation *r = &entry->relocations[i];
+      if (r->offset > entry->size ||
+          r->low_length + r->high_length > entry->size - r->offset ||
+          r->address != entry->ranges[i].address)
+         return false;
+      if (r->address == range->address)
+         continue;
+
+      /* Short and long LDIMMs are not interchangeable in the schedule. */
+      uint8_t imm[AGX_IOTO_LOAD_LDIMM_MAX_SIZE], len;
+      if (!agx_ioto_load_pack_ldimm(chip, r->dest_half, (uint32_t)range->address,
+                                    imm, &len) || len != r->low_length)
+         return false;
+      memcpy(body->bytes + r->offset, imm, len);
+      if (!agx_ioto_load_pack_ldimm(chip, r->dest_half + 2, range->address >> 32,
+                                    imm, &len) || len != r->high_length)
+         return false;
+      memcpy(body->bytes + r->offset + r->low_length, imm, len);
+   }
+   body->first_copy = entry->first_copy;
+   body->size = entry->size;
+   return true;
+}
+
 static bool
 g17g_program_body_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    enum agx_ioto_g17g_program_stage stage,
    struct agx3_g17p_graphics_program_template *template,
+   struct agx3_g17g_mesh_body_cache *entry,
    struct g17g_program_body *body)
 {
    const bool mesh = stage == AGX_IOTO_G17G_PROGRAM_MESH ||
@@ -161,7 +228,7 @@ g17g_program_body_generate(
       .cprog_inputs = desc->cprog_inputs,
    };
    body->first_copy = 0;
-   const struct agx3_ioto_uniform_program_workspace workspace = {
+   struct agx3_ioto_uniform_program_workspace workspace = {
       .body = body->bytes, .body_capacity = sizeof(body->bytes),
       .loads = loads, .load_capacity = ARRAY_SIZE(loads),
       .sort = sort, .sort_capacity = ARRAY_SIZE(sort),
@@ -182,9 +249,42 @@ g17g_program_body_generate(
       body->bound = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
 
    body->tail = tail;
+   /* Only native mesh uploads supply an entry. Cache the uniform body
+    * alone, keeping all state packing and USC composition per draw. */
+   if (entry && !desc->patchable && load_desc.range_count &&
+       load_desc.range_count <= ARRAY_SIZE(entry->ranges) &&
+       input_chunks <= ARRAY_SIZE(entry->relocations) &&
+       mesh_body_independent(&load_desc)) {
+      if (mesh_body_reuse(chip, &load_desc, entry, body))
+         return true;
+
+      /* One relocation at most per load chunk, including round rollover. */
+      entry->size = 0;
+      workspace.relocations = entry->relocations;
+      workspace.relocation_capacity = ARRAY_SIZE(entry->relocations);
+   } else {
+      entry = NULL;
+   }
+
    size_t copy_offset;
-   return agx3_ioto_uniform_program_body_generate(
-      chip, &load_desc, workspace, &body->size, &copy_offset);
+   if (!agx3_ioto_uniform_program_body_generate(
+          chip, &load_desc, workspace, &body->size, &copy_offset))
+      return false;
+
+   if (entry && body->relocation_count == load_desc.range_count &&
+       body->size <= sizeof(entry->bytes)) {
+      for (size_t i = 0; i < load_desc.range_count; ++i) {
+         if (entry->relocations[i].address != load_desc.ranges[i].address)
+            return true;
+         entry->ranges[i] = load_desc.ranges[i];
+      }
+      memcpy(entry->bytes, body->bytes, body->size);
+      entry->chip = chip;
+      entry->count = load_desc.range_count;
+      entry->first_copy = body->first_copy;
+      entry->size = body->size;
+   }
+   return true;
 }
 
 static bool
@@ -195,7 +295,8 @@ g17g_graphics_program_generate(
    struct agx3_g17p_graphics_program_template *template)
 {
    struct g17g_program_body body;
-   if (!program || !g17g_program_body_generate(chip, desc, stage, template, &body))
+   if (!program ||
+       !g17g_program_body_generate(chip, desc, stage, template, NULL, &body))
       return false;
 
    size_t written;
@@ -275,21 +376,33 @@ g17g_graphics_program_generate(
 bool
 agx3_g17g_mesh_program_upload(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   bool object, void *dst, size_t capacity, size_t *written)
+   bool object, struct agx3_g17g_mesh_body_cache *cache,
+   void *dst, size_t capacity, size_t *written)
 {
    /* Reject wrapping spans and a length store inside the USC allocation
     * before the composer can publish any bytes. */
    const uintptr_t start = (uintptr_t)dst, len = (uintptr_t)written;
    if (!desc || desc->cprog_inputs || desc->constant_program.code_size ||
        desc->preshader || !dst || !written || capacity > UINTPTR_MAX - start ||
-       len > UINTPTR_MAX - sizeof(*written) ||
+       len % _Alignof(size_t) || len > UINTPTR_MAX - sizeof(*written) ||
        (start < len + sizeof(*written) && len < start + capacity))
       return false;
+
+   /* A miss may populate the scratch even when composition later fails.
+    * Never let that change either output. */
+   if (cache) {
+      const uintptr_t base = (uintptr_t)cache;
+      if (base % _Alignof(struct agx3_g17g_mesh_body_cache) ||
+          base > UINTPTR_MAX - sizeof(*cache) ||
+          (start < base + sizeof(*cache) && base < start + capacity) ||
+          (len < base + sizeof(*cache) && base < len + sizeof(*written)))
+         return false;
+   }
 
    const enum agx_ioto_g17g_program_stage stage =
       object ? AGX_IOTO_G17G_PROGRAM_OBJECT : AGX_IOTO_G17G_PROGRAM_MESH;
    struct g17g_program_body body;
-   if (!g17g_program_body_generate(chip, desc, stage, NULL, &body))
+   if (!g17g_program_body_generate(chip, desc, stage, NULL, cache, &body))
       return false;
 
    /* No suffix fixups or relocations. The composer checks both limits

@@ -330,6 +330,10 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
+
+   /* Two CPU-only uniform schedules, one each for mesh and object/task.
+    * Externally synchronized with command recording on this pool. */
+   struct agx3_g17g_mesh_body_cache *mesh_bodies;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,

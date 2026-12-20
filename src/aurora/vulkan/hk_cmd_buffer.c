@@ -7908,7 +7908,14 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       return 0;
    d.program_va = allocation.gpu;
    size_t written;
-   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object,
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+   if (!pool->mesh_bodies)
+      pool->mesh_bodies = vk_zalloc(&pool->vk.alloc,
+                                    2 * sizeof(*pool->mesh_bodies), 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   struct agx3_g17g_mesh_body_cache *cache =
+      pool->mesh_bodies ? &pool->mesh_bodies[object] : NULL;
+   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object, cache,
                                       allocation.cpu, bound, &written))
       goto refused;
 
