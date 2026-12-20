@@ -1873,3 +1873,67 @@ TEST(OptLicm, FastOutPathsAndKeyOverflowFallback)
       ralloc_free(mem);
    }
 }
+
+/* M5 high-pressure compute loops sink pure thread-constant coordinate DAGs
+ * (GET_SR + uniforms + pure ALU) that are dead inside the loop into the
+ * post-loop dominator block, deduplicating shared sub-expressions and leaving
+ * non-M5 targets and uniform-writing shaders untouched. */
+TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
+{
+   struct Case {
+      enum agx_isa_encoding enc;
+      bool write_uniform;
+      bool expect_sink;
+   };
+   const Case cases[] = {
+      {AGX_ISA_ENCODING_AGX3C, false, true},
+      {AGX_ISA_ENCODING_AGX3B, false, false},
+      {AGX_ISA_ENCODING_AGX3C, true, false},
+   };
+
+   for (const Case &tc : cases) {
+      Loop l;
+      agx_builder *b = l.b;
+      l.key.dev.encoding = tc.enc;
+      if (tc.enc == AGX_ISA_ENCODING_AGX3C)
+         l.key.dev.chip = AGX_CHIP_G17C;
+
+      b->cursor = agx_after_block(l.entry);
+      /* Hold >= 64 live-in halves across the loop body. */
+      agx_index live_vals[34];
+      for (unsigned i = 0; i < 34; ++i) {
+         live_vals[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_preload_to(b, live_vals[i], agx_register(i * 2, AGX_SIZE_32));
+      }
+      if (tc.write_uniform) {
+         agx_mov_to(b, agx_uniform(0, AGX_SIZE_32), live_vals[0]);
+      }
+
+      /* Two dead-in-loop epilogue coordinate values sharing GET_SR + IMAD. */
+      agx_index wg = agx_get_sr(b, 32, AGX_SR_THREADGROUP_POSITION_IN_GRID_X);
+      agx_index base = agx_imad(b, wg, agx_immediate(64),
+                                agx_uniform(4, AGX_SIZE_32), 0);
+      agx_index c0 = agx_iadd(b, base, agx_immediate(1), 0);
+      agx_index c1 = agx_iadd(b, base, agx_immediate(2), 0);
+
+      b->cursor = agx_after_block(l.body);
+      agx_index acc = live_vals[0];
+      for (unsigned i = 1; i < 34; ++i)
+         acc = agx_iadd(b, acc, live_vals[i], 0);
+
+      b->cursor = agx_after_block(l.exit);
+      agx_index out = agx_iadd(b, acc, agx_iadd(b, c0, c1, 0), 0);
+      agx_unit_test(b, out);
+
+      EXPECT_EQ(agx_opt_sink_immediates(b->shader), tc.expect_sink);
+      if (tc.expect_sink) {
+         agx_dce(b->shader, true);
+         /* Shared GET_SR + IMAD cloned once into exit; entry copies DCE'd. */
+         EXPECT_EQ(count(l.entry, AGX_OPCODE_GET_SR), 0u);
+         EXPECT_EQ(count(l.exit, AGX_OPCODE_GET_SR), 1u);
+         EXPECT_EQ(count(l.exit, AGX_OPCODE_IMAD), 1u);
+      } else {
+         EXPECT_EQ(count(l.exit, AGX_OPCODE_GET_SR), 0u);
+      }
+   }
+}

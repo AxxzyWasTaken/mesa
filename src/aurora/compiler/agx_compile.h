@@ -402,6 +402,7 @@ struct agx_shader_info {
    bool has_dense_sample_block;
    bool has_pure_load_block;
    bool fs_spill_ra_hoist_rescued;
+   bool m5_matmad_ilp_capped;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed

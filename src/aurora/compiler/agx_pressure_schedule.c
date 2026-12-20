@@ -5356,6 +5356,28 @@ agx_ilp_schedule(agx_context *ctx)
                      cs_strict_ra = true;
                   }
                }
+               /* On M5 cooperative-matrix compute loops, cap ILP growth to one
+                * matmad16 alignment group (16 halves) below the next occupancy
+                * tier ceiling when enough headroom exists (>= 12 halves) so
+                * loads stagger into waves and independent matmad pairs
+                * interleave without overflowing RA into a lower occupancy tier.
+                */
+               signed m5_matmad_ra_cap = 0;
+               if (m5_compute && !ctx->key->dev.emit_agx3d &&
+                   block_has_matmad && in_loop[block->index] &&
+                   !ctx->ra_budget_cut && ra_size16 && cs_ra_peak > 128 &&
+                   device_loads >= 6 && device_loads <= 12) {
+                  const signed tier_top =
+                     (signed)agx_occupancy_for_register_count(
+                        MIN2(cs_ra_peak + 16, 256)).max_registers;
+                  const signed cap = tier_top - 16;
+                  if (cap >= cs_ra_peak + 12) {
+                     m5_matmad_ra_cap = cap;
+                     cs_hard_cap = cap;
+                     cs_cap_sizes = ra_size16;
+                     cs_strict_ra = true;
+                  }
+               }
                const bool wide_flat =
                   !agx3_subpeak_load_mode &&
                   ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -5536,9 +5558,12 @@ agx_ilp_schedule(agx_context *ctx)
                      continue;
 
                   const bool occ_cap = windows[w] > 4 || small_loop_loads;
-                  const signed w_growth =
+                  signed w_growth =
                      occ_cap ? MIN2(load_growth, MAX2(step_cap - peak, 0))
                              : load_growth;
+                  if (m5_matmad_ra_cap > 0) {
+                     w_growth = MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
+                  }
                   if (occ_cap && w_growth <= 0)
                      continue;
                   for (unsigned pass = 0; pass < 2 && !scheduled; ++pass) {
@@ -5549,6 +5574,12 @@ agx_ilp_schedule(agx_context *ctx)
                         false, true, true, false, false, pass == 0, chained,
                         false, false, cs_strict_ra, false, &dag_state);
                   }
+               }
+               if (scheduled && m5_matmad_ra_cap > 12) {
+                  if (!ctx->m5_hoist_ra_cap)
+                     ctx->m5_hoist_ra_cap = (unsigned)(m5_matmad_ra_cap - 12);
+                  if (ctx->out)
+                     ctx->out->m5_matmad_ilp_capped = true;
                }
                if (!scheduled && m5_dense_sample_trial &&
                    !in_loop[block->index] && !copy &&

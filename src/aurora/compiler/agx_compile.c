@@ -27891,6 +27891,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       return true;
    }
 
+   /* Non-spilling M5 cooperative-matrix compute loops scheduled under the
+    * occupancy-tier-aligned ILP cap already balance load staggering, matmad
+    * interleaving, and occupancy; skip aggressive occupancy-squeeze retries
+    * that otherwise serialize loads and break matmad overlap. */
+   if (compiled && out->m5_matmad_ilp_capped &&
+       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+       out->stats.loop_cf_drains == 0 &&
+       agx_occupancy_for_register_count(out->nr_gprs).max_threads >= 576u) {
+      ralloc_free(snap.ctx);
+      return true;
+   }
+
    const unsigned max_threads_hoist =
       agx_occupancy_for_register_count(0).max_threads;
    const bool can_retry =
