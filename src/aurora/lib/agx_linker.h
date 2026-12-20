@@ -405,12 +405,20 @@ static_assert(sizeof(struct agx_fs_epilog_link_info) == 8, "packed");
 /* Keep the API sample-rate and Z/S contracts even when unrolling or
  * splitting the shader removed them from the compiled main. */
 static inline bool
-agx_hal200_msaa_tri_merge_disable(unsigned samples,
-                                 const struct agx_linked_shader *linked,
-                                 const struct agx_fs_epilog_link_info *link)
+agx_msaa_tri_merge_disable(unsigned samples,
+                           const struct agx_linked_shader *linked,
+                           const struct agx_fs_epilog_link_info *link)
 {
    return samples > 1 && (!linked->msaa_tri_merge_safe || link->sample_shading ||
                           link->write_z || link->write_s);
+}
+
+static inline bool
+agx_hal200_msaa_tri_merge_disable(unsigned samples,
+                                  const struct agx_linked_shader *linked,
+                                  const struct agx_fs_epilog_link_info *link)
+{
+   return agx_msaa_tri_merge_disable(samples, linked, link);
 }
 
 enum agx_epilog_clear_fill {

@@ -9,6 +9,7 @@
 #include "agx_ppp_hal200_graphics_core.h"
 #include "util/u_debug.h"
 extern "C" {
+#include "agx_ppp_hal300_graphics_core.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx_debug.h"
 extern "C" {
@@ -141,6 +142,79 @@ TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMerging)
       free(part.binary);
       ralloc_free(b.shader);
    }
+}
+
+TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMergingHal300AndAgx2)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17G, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      struct agx_ppp_hal300_graphics_fields base = {};
+      base.fragment_program = UINT64_C(0x10000170700);
+      base.object_type = agx_ppp_hal300_graphics_fields::AGX_PPP_HAL300_TRIANGLES;
+      base.viewport_count = 1;
+      base.uvs_words = 4;
+
+      agx_linked_shader linked = {};
+      agx_fs_epilog_link_info link = {};
+
+      /* Single-sample never disables triangle merging via the MSAA guard. */
+      linked.msaa_tri_merge_safe = false;
+      base.disable_tri_merging = agx_msaa_tri_merge_disable(1, &linked, &link);
+      EXPECT_FALSE(base.disable_tri_merging);
+      struct agx_ppp_hal300_graphics_core out = {};
+      ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+      const uint8_t *isp = out.bytes + out.offsets[5] + 4;
+      uint32_t word = isp[0] | ((uint32_t)isp[1] << 8) |
+                      ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+      EXPECT_EQ(word & 0x04000000u, 0u);
+
+      /* Multisample with non-invariant varying/primitive state disables it. */
+      base.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
+      EXPECT_TRUE(base.disable_tri_merging);
+      ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+      isp = out.bytes + out.offsets[5] + 4;
+      word = isp[0] | ((uint32_t)isp[1] << 8) |
+             ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+      EXPECT_NE(word & 0x04000000u, 0u);
+
+      /* Invariant multisample shaders keep triangle merging unless sample
+       * shading or Z/S export forces per-primitive shading. */
+      linked.msaa_tri_merge_safe = true;
+      base.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
+      EXPECT_FALSE(base.disable_tri_merging);
+      ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+      isp = out.bytes + out.offsets[5] + 4;
+      word = isp[0] | ((uint32_t)isp[1] << 8) |
+             ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+      EXPECT_EQ(word & 0x04000000u, 0u);
+
+      for (int reason = 0; reason < 3; ++reason) {
+         agx_fs_epilog_link_info forced = {};
+         forced.sample_shading = reason == 0;
+         forced.write_z = reason == 1;
+         forced.write_s = reason == 2;
+         base.disable_tri_merging =
+            agx_msaa_tri_merge_disable(4, &linked, &forced);
+         EXPECT_TRUE(base.disable_tri_merging);
+         ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
+         isp = out.bytes + out.offsets[5] + 4;
+         word = isp[0] | ((uint32_t)isp[1] << 8) |
+                ((uint32_t)isp[2] << 16) | ((uint32_t)isp[3] << 24);
+         EXPECT_NE(word & 0x04000000u, 0u);
+      }
+   }
+
+   /* AGX2 merges the MSAA disable bit into FRAGMENT_CONTROL word 0 bit 26. */
+   agx_linked_shader linked = {};
+   agx_fs_epilog_link_info link = {};
+   struct AGX_FRAGMENT_CONTROL cfg_1x = {}, cfg_4x = {};
+   cfg_1x.disable_tri_merging = agx_msaa_tri_merge_disable(1, &linked, &link);
+   cfg_4x.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
+   struct agx_fragment_control_packed fc_1x = {}, fc_4x = {};
+   AGX_FRAGMENT_CONTROL_pack(fc_1x.opaque, &cfg_1x);
+   AGX_FRAGMENT_CONTROL_pack(fc_4x.opaque, &cfg_4x);
+   EXPECT_EQ(fc_1x.opaque[0] & BITFIELD_BIT(26), 0u);
+   EXPECT_NE(fc_4x.opaque[0] & BITFIELD_BIT(26), 0u);
 }
 
 TEST_F(G17PMSAAEpilog, SharedEdgeColourEpilog)
