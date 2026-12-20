@@ -200,7 +200,7 @@ static unsigned checks;
    ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 1 0")             \
    ROW(agx_chip_has_fragment_shader_barycentric(c),                             \
        "1111 01110 0100 101111 1 0")                                            \
-   ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 0 0")                \
+   ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 1 0")                \
    ROW(agx_chip_max_vgt_output_components(c) == 128,                            \
        "0000 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_max_uvs_user_words(c) == 125, "0000 01110 0100 101111 1 0")     \
