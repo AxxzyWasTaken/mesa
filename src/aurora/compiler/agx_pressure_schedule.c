@@ -5344,34 +5344,53 @@ agx_ilp_schedule(agx_context *ctx)
                   (dyn_growth <= 0 ||
                    (small_loop_loads && device_load_cap == 0) ||
                    agx3_subpeak_nonloop_loads);
+               /* Pure threadgroup local_load blocks on AGX3B have low on-chip
+                * latency and do not justify dropping an occupancy tier when
+                * step headroom is tight; keep them inside the current
+                * occupancy step ceiling. */
+               const bool agx3b_local_only =
+                  dynamic && agx3b_compute && !agx3b_coop_load_loop &&
+                  device_loads == 0 && samples == 0;
                const signed load_growth =
                   agx3b_coop_load_loop
                      ? MAX2(loop_load_cap - peak, 0)
                      : (agx3_subpeak_load_mode
                            ? MIN2(agx3_cs_step_ra_cap - cs_ra_peak,
                                   AGX_ILP_FS_SAMPLE_HALVES)
-                           : ((dynamic &&
-                               (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-                                (m5_compute && !ctx->key->dev.emit_agx3d && !m5_load_loop)) &&
-                               chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM)
-                                 ? MIN2(dyn_growth, chained_step_cap - peak)
-                                 : dyn_growth));
+                           : (agx3b_local_only
+                                 ? MIN2(dyn_growth,
+                                        MAX2(chained_step_cap - peak, 0))
+                                 : ((dynamic &&
+                                     (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                                      (m5_compute && !ctx->key->dev.emit_agx3d && !m5_load_loop)) &&
+                                     chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM)
+                                       ? MIN2(dyn_growth, chained_step_cap - peak)
+                                       : dyn_growth)));
                const bool agx3b_cs_step_clamp =
                   dynamic && agx3b_compute &&
                   !agx3b_coop_load_loop &&
-                  (chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM ||
+                  (agx3b_local_only ||
+                   chained_step_cap - peak >= AGX_ILP_M5_LOAD_HEADROOM ||
                    (!in_loop[block->index] && m5_cs_ra_cap > 0 && ra_size16));
                if (agx3_subpeak_load_mode) {
                   cs_hard_cap = agx3_cs_step_ra_cap;
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
                } else if ((m5_cs_step_clamp || agx3b_cs_step_clamp) &&
-                          m5_cs_ra_cap > 0 && ra_size16) {
-                  if (m5_cs_ra_cap >= cs_ra_peak) {
-                     cs_hard_cap = m5_cs_ra_cap;
-                     cs_cap_sizes = ra_size16;
-                     cs_strict_ra = true;
-                  }
+                          m5_cs_ra_cap > 0 && m5_cs_ra_cap >= cs_ra_peak &&
+                          ra_size16) {
+                  cs_hard_cap = m5_cs_ra_cap;
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
+               } else if (agx3b_local_only && ra_size16) {
+                  const signed step_top =
+                     MIN2((signed)agx_occupancy_for_register_count(
+                             MAX2(program_ra_peak, cs_ra_peak))
+                             .max_registers,
+                          (signed)load_budget);
+                  cs_hard_cap = MAX2(step_top - 4, cs_ra_peak);
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
                }
                /* On M5 cooperative-matrix compute loops, cap ILP growth to one
                 * matmad16 alignment group (16 halves) below the next occupancy

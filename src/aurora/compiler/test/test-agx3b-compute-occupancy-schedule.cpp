@@ -2173,3 +2173,76 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx2SpillingBlockRetriesLoadReordering)
 
    ralloc_free(memctx);
 }
+
+/* On AGX3B compute, a low-headroom block near the 1024-thread ceiling (~102
+ * halves) with pure threadgroup local_loads (device_loads == 0 && samples == 0)
+ * must stay inside the 104-half occupancy step instead of hoisting multiple
+ * vec4 local_loads past 128 halves (768 threads). A matching block with
+ * device_loads > 0 retains the existing low-headroom multi-load hoisting. */
+TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockStaysInOccupancyStep)
+{
+   for (unsigned use_device = 0; use_device < 2; ++use_device) {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G17P, 64);
+      agx_context *ctx = b->shader;
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *body = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      /* Hold live 32-bit values across the loop so baseline peak is ~102 halves
+       * (inside the 104-half 1024-thread tier with tight step headroom). */
+      const unsigned nr_held = use_device ? 44 : 46;
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < nr_held; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      b->cursor = agx_after_block(body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         if (use_device) {
+            agx_device_load_to(b, v, base, agx_immediate(i * 4), AGX_FORMAT_I32,
+                               0xf, 0, false);
+         } else {
+            agx_local_load_to(b, v, agx_immediate(i * 16), agx_immediate(0),
+                              AGX_FORMAT_I32, 0xf);
+         }
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = agx_fadd(b, acc, sp->dest[c]);
+      }
+      agx_unit_test(b, acc);
+      agx_jmp_exec_any(b, body);
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = acc;
+      for (unsigned i = 0; i < nr_held; ++i)
+         out = agx_fadd(b, out, held[i]);
+      agx_unit_test(b, out);
+      agx_stop(b);
+
+      agx_validate(ctx, "before agx3b local_load step clamp");
+      const int before = block_peak_halves(ctx, body);
+      ASSERT_GE(before, 98);
+      ASSERT_LE(before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after agx3b local_load step clamp");
+
+      const int after = block_peak_halves(ctx, body);
+      if (!use_device) {
+         EXPECT_LE(after, 104);
+      } else {
+         EXPECT_GT(after, 104);
+      }
+   }
+}
