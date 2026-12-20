@@ -44,9 +44,23 @@ cost_instr(const agx_context *ctx, agx_instr *I)
    /* TODO: Better heuristic */
    switch (I->op) {
    case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_STACK_STORE:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_LOCAL_ATOMIC:
       return 10;
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_INTERSECT_RAY_GEN1:
+   case AGX_OPCODE_CONTINUE_RAY_GEN1:
+   case AGX_OPCODE_INTERSECT_RAY_M5:
+   case AGX_OPCODE_CONTINUE_RAY_M5:
+   case AGX_OPCODE_ENTER_QUERY_M5:
       return 50;
    case AGX_OPCODE_RSQRT:
    case AGX_OPCODE_SRSQRT:
