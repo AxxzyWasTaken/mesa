@@ -373,12 +373,30 @@ find_sink_target(nir_instr *load, bool can_reorder,
    return NULL;
 }
 
+static bool
+cf_list_has_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if)
+         return true;
+      if (node->type == nir_cf_node_loop &&
+          cf_list_has_if(&nir_cf_node_as_loop(node)->body))
+         return true;
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_sink_conditional_loads(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_if(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       /* Reuse existing divergence metadata when already valid instead of
        * invoking nir_divergence_analysis(), which asserts on nir_jump_return
        * and backend-specific AGX intrinsics present in post-lowering NIR. */
