@@ -4692,6 +4692,11 @@ agx3_sample_stages_on_own_slot(enum agx_isa_encoding enc, bool emit_agx3d,
 #define AGX3_SAMPLE_RESULTS_PER_SLOT 2
 /* Allocator join class shared only by these samples. */
 #define AGX3_SAMPLE_JOIN_CLASS 2
+/* Allocator join class shared by AGX3B static TPS spill stores (COPY to TPS).
+ * Apple's own G17P constant-program input and ioto spill-store packers issue
+ * back-to-back static TPS COPY stores onto one shared scoreboard slot. */
+#define AGX3_SPILL_STORE_JOIN_CLASS 3
+#define AGX3_SPILL_STORE_JOIN_LIMIT 8
 
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
@@ -15459,6 +15464,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                for (unsigned t = first; t < ns && t < 32; ++t)
                   e->late_src_mask |= UINT32_C(1) << t;
                e->war_by_carrier = true;
+               e->join_class = AGX3_SPILL_STORE_JOIN_CLASS;
+               e->join_limit = AGX3_SPILL_STORE_JOIN_LIMIT;
+               e->prefer_join = true;
             }
          }
          if (I->op == AGX_OPCODE_LOAD_CPROG_AGX3) {
@@ -15703,7 +15711,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             exports_pending = false;
          else if (ordered[i]->op == AGX_OPCODE_STORE_UVB_M5)
             exports_pending = true;
-         else if (exports_pending && sl[i].is_async &&
+         else if (exports_pending &&
+                  ordered[i]->op == AGX_OPCODE_STACK_STORE &&
+                  sl[i].join_class == AGX3_SPILL_STORE_JOIN_CLASS) {
+            sl[i].join_class = 0;
+            sl[i].join_limit = 0;
+            sl[i].prefer_join = false;
+            sl[i].max_slot = 1;
+         } else if (exports_pending && sl[i].is_async &&
                   !sl[i].preferred_slot && !sl[i].transient_slots &&
                   !sl[i].reissues_live_slot && !sl[i].join_class) {
             /* Unlinked mesh interfaces load UVS selectors from the root

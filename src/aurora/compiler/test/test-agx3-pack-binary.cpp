@@ -28250,3 +28250,54 @@ TEST_F(AGX3PackBinary, G18GSharedPayloadMrtClearsF13BeforeLastUse)
          << (why ? why : "?");
    }
 }
+
+TEST_F(AGX3PackBinary, AGX3BStaticSpillStoresJoinSharedSlot)
+{
+   /* Consecutive AGX3B static TPS spill stores join onto one scoreboard slot,
+    * so redefining both source registers retires both stores with a single
+    * war_mask wait carrier instead of two separate carriers. */
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G16S;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_stack_store(b, agx_register(4, AGX_SIZE_32), agx_immediate(16),
+                   AGX_FORMAT_I32, 1);
+   agx_stack_store(b, agx_register(6, AGX_SIZE_32), agx_immediate(20),
+                   AGX_FORMAT_I32, 1);
+   agx_mov_imm_to(b, agx_register(4, AGX_SIZE_32), 0x3f800000u);
+   agx_mov_imm_to(b, agx_register(6, AGX_SIZE_32), 0x40000000u);
+   agx_stop(b);
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+      << agx3_last_pack_refusal();
+   EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+
+   /* On Gen1 mesh with pending UVB exports, STACK_STORE must stay unjoined on
+    * slot 1 so it never touches the observed UVST phase channels (slots 2+). */
+   agx_builder *mb = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G17P;
+   mb->shader->stage = MESA_SHADER_MESH;
+   agx_allocate_uvb_m5(mb, agx_register(8, AGX_SIZE_16),
+                       agx_register(10, AGX_SIZE_16));
+   agx_index desc = agx_register(12, AGX_SIZE_32);
+   desc.channels_m1 = 1;
+   agx_mov_imm_to(mb, agx_register(12, AGX_SIZE_32), 0);
+   agx_mov_imm_to(mb, agx_register(14, AGX_SIZE_32), 256);
+   agx_store_uvb_m5(mb, desc, 1);
+   agx_fence_uvb_gen1(mb, AGX_MESH_EXPORT_FENCE_INDICES);
+   agx_store_uvb_m5(mb, desc, 0);
+   agx_stack_store(mb, agx_register(4, AGX_SIZE_32), agx_immediate(16),
+                   AGX_FORMAT_I32, 1);
+   agx_stack_store(mb, agx_register(6, AGX_SIZE_32), agx_immediate(20),
+                   AGX_FORMAT_I32, 1);
+   agx_fence_uvb_gen1(mb, AGX_MESH_EXPORT_FENCE_VERTEX_BATCH);
+   agx_stop(mb);
+
+   struct util_dynarray mbin;
+   util_dynarray_init(&mbin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_binary(mb->shader, &mbin))
+      << agx3_last_pack_refusal();
+   EXPECT_GT(mbin.size, 0u);
+}

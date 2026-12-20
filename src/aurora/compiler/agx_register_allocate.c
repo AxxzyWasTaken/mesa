@@ -200,6 +200,13 @@ struct ra_ctx {
    unsigned g17p_tier_cap;
    bool g17p_has_loop;
    bool any_bank_constrained;
+
+   /* AGX3B: per-half sequence number of the last async spill store reading
+    * each GPR in the current block, used to avoid immediate WAR stalls and
+    * wait carriers on static spill stores without growing GPR count. */
+   uint32_t *spill_store_seq;
+   uint32_t block_seq;
+   bool has_spill_store_cool;
 };
 
 /*
@@ -1788,6 +1795,18 @@ g17p_align8_block_is_empty(const struct ra_ctx *rctx, unsigned reg)
    return !BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], base, 8u);
 }
 
+static inline uint32_t
+g17p_spill_store_recency(const struct ra_ctx *rctx, unsigned reg,
+                         unsigned count)
+{
+   if (!rctx->has_spill_store_cool)
+      return 0;
+   uint32_t newest = 0;
+   for (unsigned i = 0; i < count; ++i)
+      newest = MAX2(newest, rctx->spill_store_seq[reg + i]);
+   return newest;
+}
+
 static unsigned
 g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
                         unsigned count, unsigned align, unsigned lo,
@@ -1799,13 +1818,14 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
    const bool check_phi_targets =
       phi_targets && BITSET_TEST_COUNT(phi_targets, first_reg, count);
    const bool has_coread = rctx->g17p_coread && rctx->g17p_coread[ssa].nr > 0;
-   if (!has_coread && !check_phi_targets)
+   uint32_t best_spill = g17p_spill_store_recency(rctx, first_reg, count);
+   if (!has_coread && !check_phi_targets && !best_spill)
       return first_reg;
 
    uint32_t best_cost =
       has_coread ? g17p_coread_bank_cost(rctx, ssa, first_reg) : 0;
    bool best_hits_phi = check_phi_targets;
-   if (best_cost == 0 && !best_hits_phi)
+   if (best_cost == 0 && !best_hits_phi && !best_spill)
       return first_reg;
 
    unsigned best_reg = first_reg;
@@ -1819,31 +1839,44 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
           (avoid_mask && BITSET_TEST_COUNT(avoid_mask, cand, count)))
          continue;
       uint32_t c = has_coread ? g17p_coread_bank_cost(rctx, ssa, cand) : 0;
+      uint32_t sp = g17p_spill_store_recency(rctx, cand, count);
       bool hits_phi = phi_targets && BITSET_TEST_COUNT(phi_targets, cand, count);
       bool splits_vec4 = count <= 4 && g17p_align8_block_is_empty(rctx, cand);
       /* Never steal an enclosing loop-header phi target for a bank-conflict
        * detour: breaking loop-phi coalescing inserts permanent mov1 copies on
-       * every loop iteration. */
-      if ((best_hits_phi && !hits_phi) ||
-          (hits_phi == best_hits_phi &&
-           (c < best_cost ||
-            (c == best_cost && best_splits_vec4 && !splits_vec4)))) {
+       * every loop iteration. Prefer registers not recently read by an async
+       * AGX3B static spill store to avoid immediate WAR carriers and stalls. */
+      bool better = false;
+      if (best_hits_phi != hits_phi) {
+         better = !hits_phi;
+      } else if (sp != best_spill) {
+         better = sp < best_spill;
+      } else if (c != best_cost) {
+         better = c < best_cost;
+      } else if (best_splits_vec4 && !splits_vec4) {
+         better = true;
+      }
+      if (better) {
          best_cost = c;
+         best_spill = sp;
          best_reg = cand;
          best_hits_phi = hits_phi;
          best_splits_vec4 = splits_vec4;
-         if (best_cost == 0 && !best_hits_phi && !best_splits_vec4)
+         if (best_cost == 0 && !best_hits_phi && !best_spill && !best_splits_vec4)
             return best_reg;
       }
    }
 
-   if (best_cost == 0 && !best_hits_phi)
+   if (best_cost == 0 && !best_hits_phi && !best_spill)
       return best_reg;
 
    /* In straight-line shaders with no loops, or for low-weight outside-loop
     * conflicts, keep bank-free tie-breaking within the existing high-water
-    * mark above without growing the shader's GPR footprint. */
-   if (!rctx->g17p_has_loop || best_cost < 8u)
+    * mark above without growing the shader's GPR footprint. For a cooling
+    * static spill store, allow stepping strictly inside the active occupancy
+    * tier ceiling below so we can avoid an immediate WAR stall without ever
+    * crossing an occupancy cliff. */
+   if (!best_spill && (!rctx->g17p_has_loop || best_cost < 8u))
       return best_reg;
 
    /* Still conflicted in a hot loop: allow at most 2 extra aligned steps
@@ -1868,17 +1901,26 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
           (avoid_mask && BITSET_TEST_COUNT(avoid_mask, cand, count)))
          continue;
       uint32_t c = has_coread ? g17p_coread_bank_cost(rctx, ssa, cand) : 0;
+      uint32_t sp = g17p_spill_store_recency(rctx, cand, count);
       bool hits_phi = phi_targets && BITSET_TEST_COUNT(phi_targets, cand, count);
       bool splits_vec4 = count <= 4 && g17p_align8_block_is_empty(rctx, cand);
-      if ((best_hits_phi && !hits_phi) ||
-          (hits_phi == best_hits_phi &&
-           (c < best_cost ||
-            (c == best_cost && best_splits_vec4 && !splits_vec4)))) {
+      bool better = false;
+      if (best_hits_phi != hits_phi) {
+         better = !hits_phi;
+      } else if (sp != best_spill) {
+         better = sp < best_spill;
+      } else if (c != best_cost) {
+         better = c < best_cost;
+      } else if (best_splits_vec4 && !splits_vec4) {
+         better = true;
+      }
+      if (better) {
          best_cost = c;
+         best_spill = sp;
          best_reg = cand;
          best_hits_phi = hits_phi;
          best_splits_vec4 = splits_vec4;
-         if (best_cost == 0 && !best_hits_phi && !best_splits_vec4)
+         if (best_cost == 0 && !best_hits_phi && !best_spill && !best_splits_vec4)
             return best_reg;
       }
    }
@@ -1913,7 +1955,9 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
       return transient;
    }
    if (simple) {
-      if (cls == RA_GPR && (rctx->g17p_coread || rctx->loop_phi_targets)) {
+      if (cls == RA_GPR &&
+          (rctx->g17p_coread || rctx->loop_phi_targets ||
+           rctx->has_spill_store_cool)) {
          const unsigned lo = high_bank ? G17P_LOW_BANK_HALVES : minimum;
          const unsigned hi =
             high_bank ? MIN2(*rctx->count[cls], limit) : limit;
@@ -2365,13 +2409,28 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
     * footprint (collect_align, e.g. 8 halves for a 3-channel f32 tuple) is
     * free inside both our limits, the collect's own bank limits, and the
     * current occupancy bucket. */
+   unsigned best_reg = ~0u;
+   uint32_t best_spill = UINT32_MAX;
    for (unsigned base = base_start;
         base + collect_align <= scan_lim; base += collect_align) {
       if (base + offset >= minimum && base + offset + count <= fallback_lim &&
           !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_align)) {
-         *out = base + offset;
-         return true;
+         unsigned cand = base + offset;
+         uint32_t sp =
+            cls == RA_GPR ? g17p_spill_store_recency(rctx, cand, count) : 0;
+         if (!sp) {
+            *out = cand;
+            return true;
+         }
+         if (sp < best_spill) {
+            best_spill = sp;
+            best_reg = cand;
+         }
       }
+   }
+   if (best_reg != ~0u) {
+      *out = best_reg;
+      return true;
    }
    if (collect_span < collect_align) {
       for (unsigned base = base_start;
@@ -2379,9 +2438,22 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
          if (base + offset >= minimum &&
              base + offset + count <= fallback_lim &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
-            *out = base + offset;
-            return true;
+            unsigned cand = base + offset;
+            uint32_t sp =
+               cls == RA_GPR ? g17p_spill_store_recency(rctx, cand, count) : 0;
+            if (!sp) {
+               *out = cand;
+               return true;
+            }
+            if (sp < best_spill) {
+               best_spill = sp;
+               best_reg = cand;
+            }
          }
+      }
+      if (best_reg != ~0u) {
+         *out = best_reg;
+         return true;
       }
    }
    if (collect_align > align) {
@@ -2389,9 +2461,21 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
            reg += collect_align) {
          if (reg >= minimum && reg + count <= fallback_lim &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
-            *out = reg;
-            return true;
+            uint32_t sp =
+               cls == RA_GPR ? g17p_spill_store_recency(rctx, reg, count) : 0;
+            if (!sp) {
+               *out = reg;
+               return true;
+            }
+            if (sp < best_spill) {
+               best_spill = sp;
+               best_reg = reg;
+            }
          }
+      }
+      if (best_reg != ~0u) {
+         *out = best_reg;
+         return true;
       }
    }
    return false;
@@ -3324,6 +3408,15 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    }
    rctx->used_regs[RA_GPR] = used_regs_gpr;
    rctx->used_regs[RA_MEM] = used_regs_mem;
+   uint32_t spill_store_seq[AGX_NUM_REGS];
+   const bool track_spill_store_cool =
+      rctx->bound[RA_MEM] > 0 && rctx->shader->key &&
+      rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   if (track_spill_store_cool)
+      memset(spill_store_seq, 0, sizeof(spill_store_seq));
+   rctx->spill_store_seq = track_spill_store_cool ? spill_store_seq : NULL;
+   rctx->block_seq = 0;
+   rctx->has_spill_store_cool = false;
    bool recorded_header_phis = false;
    if (rctx->loop_phi_targets) {
       memcpy(loop_phi_targets, rctx->loop_phi_targets, sizeof(loop_phi_targets));
@@ -3719,6 +3812,57 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       agx_foreach_ssa_src(I, s) {
          if (I->src[s].kill) {
             kill_source(rctx, I, s);
+         }
+      }
+
+      if (rctx->spill_store_seq) {
+         if (I->op != AGX_OPCODE_PHI && I->op != AGX_OPCODE_SPLIT &&
+             I->op != AGX_OPCODE_COLLECT)
+            rctx->block_seq++;
+         if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3) {
+            if (rctx->has_spill_store_cool) {
+               memset(rctx->spill_store_seq, 0,
+                      AGX_NUM_REGS * sizeof(*rctx->spill_store_seq));
+               rctx->has_spill_store_cool = false;
+            }
+         } else if (I->op == AGX_OPCODE_MOV && I->nr_dests == 1 &&
+                    I->dest[0].memory && I->nr_srcs >= 1 &&
+                    I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory) {
+            unsigned reg = rctx->ssa_to_reg[I->src[0].value];
+            unsigned nr = rctx->ncomps[I->src[0].value];
+            if (reg + nr <= AGX_NUM_REGS) {
+               for (unsigned k = 0; k < nr; ++k)
+                  rctx->spill_store_seq[reg + k] = rctx->block_seq;
+               rctx->has_spill_store_cool = true;
+            }
+         } else if (rctx->has_spill_store_cool && I->op != AGX_OPCODE_PHI) {
+            /* Overwriting a cooled register retires the joined spill-store
+             * scoreboard slot via war_mask, clearing its WAR cooldown and any
+             * earlier stores sharing that joined batch. */
+            uint32_t retired_seq = 0;
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory) {
+                  unsigned reg = rctx->ssa_to_reg[I->dest[d].value];
+                  unsigned nr = rctx->ncomps[I->dest[d].value];
+                  if (reg + nr <= AGX_NUM_REGS) {
+                     for (unsigned k = 0; k < nr; ++k) {
+                        retired_seq =
+                           MAX2(retired_seq, rctx->spill_store_seq[reg + k]);
+                        rctx->spill_store_seq[reg + k] = 0;
+                     }
+                  }
+               }
+            }
+            if (retired_seq) {
+               bool any = false;
+               for (unsigned r = 0; r < AGX_NUM_REGS; ++r) {
+                  if (rctx->spill_store_seq[r] <= retired_seq)
+                     rctx->spill_store_seq[r] = 0;
+                  else
+                     any = true;
+               }
+               rctx->has_spill_store_cool = any;
+            }
          }
       }
 
