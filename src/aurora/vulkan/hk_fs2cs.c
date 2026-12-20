@@ -1438,6 +1438,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                                    agx2 ? AGX_CDM_BARRIER_LENGTH
                                         : AGX3_CDM_BARRIER_SIZE);
             hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+         } else {
+            open_cs->app_dispatch_end = NULL;
+            open_cs->overlap_precomp_end = NULL;
          }
          if (!agx2 && !alias_scope)
             hk_cdm_note_alias_site(cmd, open_cs);

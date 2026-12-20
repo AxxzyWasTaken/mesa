@@ -2664,6 +2664,107 @@ test_g18g_fs2cs_uniform_dma_no_duplicate(void)
    free(f);
 }
 
+/* On G18G, consecutive independent FS2CS dispatches elide the preceding
+ * launch's trailing flags=5 CDM barrier, matching standalone G18G app
+ * dispatches (#3227) and M5 FS2CS. Clearing app_dispatch_end (barrier or
+ * overlapping attachment) or pinning the barrier (alias_pin) preserves it, and
+ * hitting HK_G18_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
+static void
+test_g18g_fs2cs_barrier_elision(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   CHECK(agx_chip_elide_app_dispatch_barrier(f->dev.dev.chip));
+
+   struct agx_bo *code_bo =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_EXEC | AGX_BO_LOW_VA);
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = code_bo;
+   linked.b.size = 64;
+   linked.b.nr_gprs = 16;
+
+   struct hk_shader shader = {0};
+   shader.info.stage = MESA_SHADER_COMPUTE;
+   shader.b.info.stage = MESA_SHADER_COMPUTE;
+   shader.b.info.agx3_staging_known = true;
+   shader.info.agx3_root_uniform = 0;
+   shader.only_linked = &linked;
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   /* 1. First FS2CS dispatch emits launch + trailing flags=5 strong barrier and
+    *    arms app_dispatch_end. */
+   void *rec1 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec1));
+   CHECK(rec1 == f->cs.start);
+   uint8_t *after1 = (uint8_t *)f->cs.current;
+   const size_t one_len = (size_t)(after1 - (uint8_t *)f->cs.start);
+   CHECK(one_len > AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.strong_flush_end == after1);
+   CHECK(f->cs.app_dispatch_end == after1);
+   CHECK(f->cs.memory_flush_end == NULL);
+   CHECK(f->cs.stats.cmds == 1);
+
+   /* 2. Consecutive independent FS2CS dispatch rewinds the 4-byte trailing
+    *    barrier from dispatch 1 and re-arms app_dispatch_end. */
+   void *rec2 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec2));
+   CHECK(rec2 == after1 - AGX3_CDM_BARRIER_SIZE);
+   uint8_t *after2 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after2 - after1) == one_len - AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.strong_flush_end == after2);
+   CHECK(f->cs.app_dispatch_end == after2);
+   CHECK(f->cs.stats.cmds == 2);
+
+   /* 3. Disarming app_dispatch_end (as a barrier or overlapping FS2CS pass
+    *    does) keeps dispatch 2's trailing flags=5 barrier intact. */
+   f->cs.app_dispatch_end = NULL;
+   void *rec3 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec3));
+   CHECK(rec3 == after2);
+   uint8_t *after3 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after3 - after2) == one_len);
+   CHECK(f->cs.strong_flush_end == after3);
+   CHECK(f->cs.app_dispatch_end == after3);
+   CHECK(f->cs.stats.cmds == 3);
+
+   /* 4. Pinning the trailing barrier with alias_pin also preserves it. */
+   f->cs.alias_pin = after3;
+   void *rec4 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec4));
+   CHECK(rec4 == after3);
+   uint8_t *after4 = (uint8_t *)f->cs.current;
+   CHECK((size_t)(after4 - after3) == one_len);
+   CHECK(f->cs.strong_flush_end == after4);
+   CHECK(f->cs.app_dispatch_end == after4);
+   CHECK(f->cs.stats.cmds == 4);
+
+   /* 5. Reaching HK_G18_BATCH_LAUNCHES seals the stream, appends terminate,
+    *    and disarms app_dispatch_end. */
+   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   void *rec5 = NULL;
+   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
+                              root_alloc.gpu, 4, 4, 8, &rec5));
+   CHECK(rec5 == after4 - AGX3_CDM_BARRIER_SIZE);
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.app_dispatch_end == NULL);
+   CHECK((uint8_t *)f->cs.current ==
+         (uint8_t *)f->cs.strong_flush_end + AGX3_CDM_STREAM_TERMINATE_SIZE);
+
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -2703,6 +2804,7 @@ main(void)
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
                                                  HK_FS2CS_BLOCK_F16_4);
    test_g18g_fs2cs_uniform_dma_no_duplicate();
+   test_g18g_fs2cs_barrier_elision();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

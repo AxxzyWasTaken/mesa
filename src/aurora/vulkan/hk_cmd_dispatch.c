@@ -4028,17 +4028,48 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (s->b.info.local_size)
          launch.launch_template.word0 |= UINT32_C(1) << 23;
 
+      const bool can_overlap =
+         agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+         !HK_PERF(dev, FULLCDMBARRIER) && !s->b.info.uses_ray_traversal &&
+         desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B;
+      void *saved_cur = NULL;
+      void *saved_mem_flush_end = cs->memory_flush_end;
+      if (can_overlap && cs->stats.cmds &&
+          cs->app_dispatch_end == cs->current &&
+          cs->current == cs->strong_flush_end &&
+          cs->current != cs->alias_pin) {
+         saved_cur = cs->current;
+         cs->current =
+            (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+         sink.data = (uint8_t *)cs->current;
+         sink.capacity += AGX3_CDM_BARRIER_SIZE;
+         cs->strong_flush_end = NULL;
+         cs->memory_flush_end = NULL;
+      }
+
       const bool flush_mem = hk_cmd_alias_scope(cmd);
       if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
-                                                       flush_mem, &sink))
+                                                       flush_mem, &sink)) {
+         if (saved_cur) {
+            cs->current = saved_cur;
+            cs->strong_flush_end = saved_cur;
+            cs->memory_flush_end = saved_mem_flush_end;
+         }
          return false;
+      }
 
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       if (cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES) {
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
          if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
-             sink.capacity - sink.length < sizeof(terminate))
+             sink.capacity - sink.length < sizeof(terminate)) {
+            if (saved_cur) {
+               cs->current = saved_cur;
+               cs->strong_flush_end = saved_cur;
+               cs->memory_flush_end = saved_mem_flush_end;
+            }
             return false;
+         }
          memcpy(sink.data + sink.length, terminate, sizeof(terminate));
          sink.length += sizeof(terminate);
          cs->g18_dispatch_sealed = true;
@@ -4048,8 +4079,12 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          *record_out = sink.data;
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       cs->strong_flush_end = after_launch;
+      cs->memory_flush_end = flush_mem ? after_launch : NULL;
       cs->weak_barrier_end = NULL;
-      cs->app_dispatch_end = NULL;
+      cs->app_dispatch_end =
+         (can_overlap && cs->stats.cmds + 1 < HK_G18_BATCH_LAUNCHES)
+            ? after_launch
+            : NULL;
       cs->overlap_precomp_end = NULL;
       const struct drm_asahi_g18_compute_resources launch_res = {
          .version = 2,
