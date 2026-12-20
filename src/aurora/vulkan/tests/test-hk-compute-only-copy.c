@@ -2307,6 +2307,71 @@ test_fill_uint4_vectorized_64b_tails(void)
       assert(fill_dispatches[0].args.layer_stride_uint4 == n + 3);
    }
 
+   /* Verify hk_clear_image preserves both 32-bit halves of 64-bit integer
+    * clears (R64_UINT and R64_SINT) for both uncompressed fills and compressed
+    * fast clears. */
+   const enum pipe_format r64_fmts[] = {
+      PIPE_FORMAT_R64_UINT,
+      PIPE_FORMAT_R64_SINT,
+   };
+   const VkFormat r64_vk_fmts[] = {
+      VK_FORMAT_R64_UINT,
+      VK_FORMAT_R64_SINT,
+   };
+   const uint32_t r64_val[4] = {0x7fffffffu, 0xffffffffu, 0x11111111u, 0x22222222u};
+   for (unsigned fi = 0; fi < ARRAY_SIZE(r64_fmts); ++fi) {
+      for (unsigned comp = 0; comp < 2; ++comp) {
+         struct hk_image r64_img = {0};
+         r64_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         r64_img.vk.format = r64_vk_fmts[fi];
+         r64_img.vk.image_type = VK_IMAGE_TYPE_2D;
+         r64_img.vk.extent = (VkExtent3D){32, 32, 1};
+         r64_img.vk.mip_levels = 1;
+         r64_img.vk.array_layers = 1;
+         r64_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         r64_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+         r64_img.plane_count = 1;
+         r64_img.planes[0].addr = UINT64_C(0x90000000);
+         r64_img.planes[0].layout = (struct ail_layout){
+            .width_px = 32,
+            .height_px = 32,
+            .depth_px = 1,
+            .levels = 1,
+            .sample_count_sa = 1,
+            .tiling = AIL_TILING_GPU,
+            .compressed = comp != 0,
+            .format = r64_fmts[fi],
+         };
+         ail_make_miptree(&r64_img.planes[0].layout);
+         VkImageSubresourceRange r64_range = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         };
+         reset_counters();
+         hk_clear_image(cmd, &r64_img, PIPE_FORMAT_NONE, r64_val, &r64_range, true);
+         if (ail_is_level_logically_compressed(&r64_img.planes[0].layout, 0)) {
+            assert(fast_clear_dispatch_count == 1);
+            assert(fill_dispatch_count == 0);
+            assert(fast_clear_dispatches[0].args.a == r64_val[0]);
+            assert(fast_clear_dispatches[0].args.b == r64_val[1]);
+            assert(fast_clear_dispatches[0].args.c == r64_val[0]);
+            assert(fast_clear_dispatches[0].args.d == r64_val[1]);
+            assert(fast_clear_dispatches[0].args.solid_mode ==
+                   (uint32_t)ail_tile_mode_solid(r64_fmts[fi]));
+         } else {
+            assert(fill_dispatch_count == 1);
+            assert(fast_clear_dispatch_count == 0);
+            assert(fill_dispatches[0].args.a == r64_val[0]);
+            assert(fill_dispatches[0].args.b == r64_val[1]);
+            assert(fill_dispatches[0].args.c == r64_val[0]);
+            assert(fill_dispatches[0].args.d == r64_val[1]);
+         }
+      }
+   }
+
    vk_object_base_finish(&buf.vk.base);
    vk_object_base_finish(&cmd->vk.base);
    vk_object_base_finish(&pool->vk.base);
