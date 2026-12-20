@@ -10445,6 +10445,35 @@ hk_conservative_rast_mesh_active(const struct hk_cmd_buffer *cmd)
 }
 
 static inline bool
+hk_m5_mesh_per_vertex_active(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta ||
+       !agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+      return false;
+
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   struct hk_api_shader *fs =
+      gfx->fbl_fs ? gfx->fbl_fs : gfx->shaders[MESA_SHADER_FRAGMENT];
+   if (!mesh || !fs || !hk_sw_mesh_variant(mesh)->compiled ||
+       !hk_any_variant(fs)->info.fs.per_vertex_inputs)
+      return false;
+
+   struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+   if (task && hk_sw_task_variant(task)->b.info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   return true;
+}
+
+static inline bool
+hk_mesh_sw_active(const struct hk_cmd_buffer *cmd)
+{
+   return hk_conservative_rast_mesh_active(cmd) ||
+          hk_m5_mesh_per_vertex_active(cmd);
+}
+
+static inline bool
 hk_conservative_rast_active(const struct hk_cmd_buffer *cmd)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -23354,7 +23383,8 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    if (!mesh)
       return;
 
-   if (!hk_conservative_rast_mesh_active(cmd)) {
+   const bool conservative = hk_conservative_rast_mesh_active(cmd);
+   if (!conservative && !hk_m5_mesh_per_vertex_active(cmd)) {
       if (gfx->conservative_gs != NULL) {
          gfx->conservative_gs = NULL;
          gfx->shaders_dirty |=
@@ -23390,7 +23420,7 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    size_t key_size = poly_passthrough_gs_key_size(0);
    struct poly_passthrough_gs_key *key = alloca(key_size);
    *key = (struct poly_passthrough_gs_key){
-      .prim = MESA_PRIM_TRIANGLES,
+      .prim = mesh_sw->info.mesh.prim,
       .outputs = mesh_sw->b.info.outputs & ~per_vertex,
       .clip_distance_array_size = mesh_sw->info.clip_distance_array_size,
       .cull_distance_array_size = mesh_sw->info.cull_distance_array_size,
@@ -23418,8 +23448,9 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    }
 
    VkResult result;
-   struct hk_api_shader *cons_gs =
-      hk_meta_shader(dev, HK_META_GS_CONSERVATIVE, key, &result);
+   struct hk_api_shader *cons_gs = hk_meta_shader(
+      dev, conservative ? HK_META_GS_CONSERVATIVE : HK_META_GS_NATIVE, key,
+      &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -27869,11 +27900,32 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    hk_root_mark_dirty(desc);
    gfx->mesh.grid = grid;
 
-   const enum agx_index_size index_size =
-      agx_translate_index_size(poly_gs_index_size(cons_gsi->shape));
-   struct agx_draw draw2 = agx_draw_indexed_indirect(
-      gp2.gpu + offsetof(struct poly_geometry_params, draw),
-      hk_heap_base(cmd), hk_heap_size(cmd), index_size, true);
+   const enum mesa_prim sw_prim = mesh_sw->info.mesh.prim;
+   struct agx_draw draw2;
+   uint64_t geom_index_buffer = 0;
+   uint32_t geom_index_count = 0;
+   if (poly_gs_indexed(cons_gsi->shape)) {
+      const enum agx_index_size index_size =
+         agx_translate_index_size(poly_gs_index_size(cons_gsi->shape));
+      if (cons_gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+         geom_index_buffer = hk_pool_upload(cmd, cons_gsi->topology,
+                                            cons_gsi->max_indices * 4, 4);
+         if (!geom_index_buffer) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         geom_index_count = cons_gsi->max_indices * 4;
+      } else {
+         geom_index_buffer = hk_heap_base(cmd);
+         geom_index_count = hk_heap_size(cmd);
+      }
+      draw2 = agx_draw_indexed_indirect(
+         gp2.gpu + offsetof(struct poly_geometry_params, draw),
+         geom_index_buffer, geom_index_count, index_size, true);
+   } else {
+      draw2 = agx_draw_indirect(gp2.gpu +
+                                offsetof(struct poly_geometry_params, draw));
+   }
 
    hk_g17p_note_depth_use(cmd);
    bool robust = false, tail = false;
@@ -27886,8 +27938,12 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
     * case the flush split the render pass and leased a new heap slot. */
    if (!hk_cmd_ensure_geometry_heap(cmd))
       return;
-   draw2.index_buffer = hk_heap_base(cmd);
-   draw2.index_buffer_range_B = hk_heap_size(cmd);
+   if (cons_gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      geom_index_buffer = hk_heap_base(cmd);
+      geom_index_count = hk_heap_size(cmd);
+      draw2.index_buffer = geom_index_buffer;
+      draw2.index_buffer_range_B = geom_index_count;
+   }
 
    /* Populate vp2/gp2 after hk_flush_gfx_state() so hk_bound_fs() reflects any
     * flat-varying twin selected on Gen1 mesh chips. */
@@ -27901,7 +27957,7 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    struct poly_geometry_params gp_cpu;
-   poly_geometry_params_init(&gp_cpu, MESA_PRIM_TRIANGLES, wg_size);
+   poly_geometry_params_init(&gp_cpu, sw_prim, wg_size);
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
    if (dyn->vp.viewport_count > 0) {
       const VkViewport *vp = &dyn->vp.viewports[0];
@@ -27942,6 +27998,7 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
       .local_x = mesh_sw->b.info.workgroup_size[0],
       .local_y = mesh_sw->b.info.workgroup_size[1],
       .local_z = mesh_sw->b.info.workgroup_size[2],
+      .verts_per_prim = mesa_vertices_per_prim(sw_prim),
    };
    const uint64_t prep_info_gpu =
       hk_pool_upload(cmd, &prep_info, sizeof(prep_info), 16);
@@ -27990,7 +28047,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
 
    libagx_mesh_conservative_finish(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
                                    draw_cmd.gpu, vp2.gpu, gp2.gpu, hk_heap(cmd),
-                                   cons_gsi->max_indices, cons_gsi->shape);
+                                   cons_gsi->max_indices, cons_gsi->shape,
+                                   sw_prim);
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
@@ -28008,8 +28066,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
-   cmd->geom_index_buffer = hk_heap_base(cmd);
-   cmd->geom_index_count = hk_heap_size(cmd);
+   cmd->geom_index_buffer = geom_index_buffer;
+   cmd->geom_index_count = geom_index_count;
    cmd->geom_instance_count = 0;
 
    cs->g17p_primitive_bound = UINT64_MAX;
@@ -28056,7 +28114,7 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    if (hk_gfx_needs_late_emulation_upgrade(hk_device_physical(dev), gfx))
       hk_flush_gfx_late_emulation_slow(cmd);
-   if (hk_conservative_rast_mesh_active(cmd)) {
+   if (hk_mesh_sw_active(cmd)) {
       hk_draw_mesh_conservative(cmd, grid, cpu_grid, draw_id, count_address);
       return;
    }

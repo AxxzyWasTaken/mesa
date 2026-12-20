@@ -332,19 +332,20 @@ libagx_mesh_conservative_prep(
       }
    }
 
+   uint32_t vpp = info->verts_per_prim;
    uint64_t total_wgs = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz;
    uint64_t max_tris = total_wgs * (uint64_t)info->max_primitives_out;
    uint64_t threads_x = (uint64_t)gx * (uint64_t)info->local_x;
    uint64_t threads_y = (uint64_t)gy * (uint64_t)info->local_y;
    uint64_t threads_z = (uint64_t)gz * (uint64_t)info->local_z;
-   bool ok = total_wgs != 0 && max_tris != 0 &&
-             max_tris <= (UINT32_MAX / 3u) &&
+   bool ok = vpp != 0 && total_wgs != 0 && max_tris != 0 &&
+             max_tris <= (UINT32_MAX / vpp) &&
              threads_x <= UINT32_MAX && threads_y <= UINT32_MAX &&
              threads_z <= UINT32_MAX;
 
    uint32_t out_offs = 0, stage_offs = 0;
    if (ok) {
-      uint64_t out_bytes = max_tris * 3u * (uint64_t)info->vert_stride_B;
+      uint64_t out_bytes = max_tris * (uint64_t)vpp * (uint64_t)info->vert_stride_B;
       ok &= poly_heap_try_alloc_offs(heap, out_bytes, &out_offs);
       if (ok && info->staging_stride_B) {
          uint64_t stage_bytes = total_wgs * (uint64_t)info->staging_stride_B;
@@ -359,6 +360,7 @@ libagx_mesh_conservative_prep(
    }
 
    uint64_t out_buf = (uint64_t)(uintptr_t)heap->base + out_offs;
+   draw_cmd[0] = ok ? (uint32_t)(max_tris * (uint64_t)vpp) : 0u;
    params->output_buffer = out_buf;
    params->staging_buffer =
       info->staging_stride_B ? ((uint64_t)(uintptr_t)heap->base + stage_offs)
@@ -383,13 +385,14 @@ libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
                                 global struct poly_vertex_params *vp,
                                 global struct poly_geometry_params *p,
                                 global struct poly_heap *heap,
-                                uint32_t max_indices, uint32_t shape_u32)
+                                uint32_t max_indices, uint32_t shape_u32,
+                                uint32_t prim_u32)
 {
    enum poly_gs_shape shape = (enum poly_gs_shape)shape_u32;
+   enum mesa_prim prim = (enum mesa_prim)prim_u32;
    uint32_t vertex_count = draw_cmd[0];
    poly_vertex_params_set_draw(vp, vertex_count, 1);
-   poly_geometry_params_set_draw(p, MESA_PRIM_TRIANGLES, shape, max_indices,
-                                 vertex_count, 1);
+   poly_geometry_params_set_draw(p, prim, shape, max_indices, vertex_count, 1);
 
    uint64_t primitives = (uint64_t)p->grid[0];
    uint32_t index_offs = 0;
@@ -404,8 +407,7 @@ libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
       index_offs = 0;
       p->draw.index_count = 0;
       poly_vertex_params_set_draw(vp, 0, 0);
-      poly_geometry_params_set_draw(p, MESA_PRIM_TRIANGLES, shape, max_indices,
-                                    0, 0);
+      poly_geometry_params_set_draw(p, prim, shape, max_indices, 0, 0);
    }
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {

@@ -1837,8 +1837,10 @@ struct libagx_mesh_conservative_prep_info {
    uint32_t local_x;
    uint32_t local_y;
    uint32_t local_z;
+   uint32_t verts_per_prim;
+   uint32_t pad;
 };
-static_assert(sizeof(struct libagx_mesh_conservative_prep_info) == 64,
+static_assert(sizeof(struct libagx_mesh_conservative_prep_info) == 72,
               "mesh conservative prep info host/device ABI");
 
 static inline unsigned

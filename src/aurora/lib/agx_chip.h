@@ -2257,14 +2257,15 @@ agx_chip_zclear_depth_load(enum agx_chip chip)
 /*
  * Whether OUTPUT_SELECT bit 22 makes the clipper interpolate the barycentric
  * words like a varying (measured on G17P, G15G, G17G, and G18G), and fragment
- * shaders read PerVertexKHR inputs from what the stage before stored. G18G
- * uses this path cleanly; the M5 parts (G17G/S/D) keep explicit-vertex flat
- * bindings until M5 mesh shaders also store per-vertex values.
+ * shaders read PerVertexKHR inputs from what the stage before stored. Enabled
+ * across all chips (including M5 G17G/S/C/D, where mesh shaders with
+ * PerVertexKHR inputs route through HK_MESH_VARIANT_SW + passthrough GS).
  */
 static inline bool
 agx_chip_clipped_barycentrics(enum agx_chip chip)
 {
-   return !agx_chip_g17_m5(chip);
+   (void)chip;
+   return true;
 }
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate

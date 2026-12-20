@@ -20579,6 +20579,7 @@ hk_lower_mesh_sw_task_record(nir_shader *nir)
 
 struct hk_mesh_sw_lower_state {
    uint32_t max_v, max_p;
+   uint32_t vpp;
    uint64_t vertex_outputs;
    uint64_t prim_outputs;
    uint32_t v_slots, p_slots;
@@ -20668,7 +20669,7 @@ hk_mesh_sw_lower_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          unsigned base_c = nir_intrinsic_component(intr);
          unsigned wmask = nir_intrinsic_write_mask(intr);
          nir_def *base =
-            nir_iadd_imm(b, nir_imul_imm(b, p_idx, 3), st->indices_base);
+            nir_iadd_imm(b, nir_imul_imm(b, p_idx, st->vpp), st->indices_base);
          u_foreach_bit(c, wmask) {
             nir_def *idx_byte = nir_u2u8(b, nir_channel(b, intr->src[0].ssa, c));
             nir_store_shared(b, idx_byte, nir_iadd_imm(b, base, base_c + c),
@@ -20720,10 +20721,10 @@ hk_mesh_sw_lower_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
-/* Lower a triangle MESA_SHADER_MESH shader into a pure compute shader
- * (HK_MESH_VARIANT_SW) that stages outputs in shared memory (or per-workgroup
- * global staging when > 32 KiB) and emits compacted unwelded triangles into
- * poly_vertex_params::output_buffer for hk_nir_passthrough_gs_conservative(). */
+/* Lower a MESA_SHADER_MESH shader (points, lines, or triangles) into a pure
+ * compute shader (HK_MESH_VARIANT_SW) that stages outputs in shared memory (or
+ * per-workgroup global staging when > 32 KiB) and emits compacted unwelded
+ * primitives into poly_vertex_params::output_buffer for a passthrough GS. */
 static bool
 hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
                      uint32_t *staging_stride_B_out)
@@ -20733,8 +20734,13 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
                             s->info.workgroup_size[2];
    const uint32_t max_v = s->info.mesh.max_vertices_out;
    const uint32_t max_p = s->info.mesh.max_primitives_out;
-   if (s->info.stage != MESA_SHADER_MESH ||
-       s->info.mesh.primitive_type != MESA_PRIM_TRIANGLES ||
+   const enum mesa_prim prim_type = s->info.mesh.primitive_type;
+   const uint32_t vpp =
+      (prim_type == MESA_PRIM_POINTS || prim_type == MESA_PRIM_LINES ||
+       prim_type == MESA_PRIM_TRIANGLES)
+         ? mesa_vertices_per_prim(prim_type)
+         : 0;
+   if (s->info.stage != MESA_SHADER_MESH || vpp == 0 ||
        s->info.workgroup_size_variable || threads == 0 || threads > 1024 ||
        max_v == 0 || max_v > 256 || max_p == 0 || max_p > 256 ||
        s->info.shared_size > 32768)
@@ -20755,8 +20761,10 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
       }
    }
 
+   const uint64_t psiz_drop =
+      prim_type == MESA_PRIM_POINTS ? 0 : VARYING_BIT_PSIZ;
    const uint64_t vertex_outputs =
-      s->info.outputs_written & ~s->info.per_primitive_outputs & ~VARYING_BIT_PSIZ;
+      s->info.outputs_written & ~s->info.per_primitive_outputs & ~psiz_drop;
    const uint64_t prim_outputs =
       s->info.per_primitive_outputs & s->info.outputs_written &
       ~(VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE);
@@ -20771,7 +20779,7 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
    const uint32_t ctrl_base = ALIGN_POT(s->info.shared_size, 16);
    const uint32_t counts_base = ctrl_base;
    const uint32_t indices_base = counts_base + 16;
-   const uint32_t cull_base = indices_base + ALIGN_POT(max_p * 3, 4);
+   const uint32_t cull_base = indices_base + ALIGN_POT(max_p * vpp, 4);
    const uint32_t kept_base = cull_base + (has_cull ? ALIGN_POT(max_p, 4) : 0);
    const uint32_t stage_start =
       ALIGN_POT(kept_base + (has_cull ? ALIGN_POT(max_p, 4) : 0), 16);
@@ -20786,6 +20794,7 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
    struct hk_mesh_sw_lower_state st = {
       .max_v = max_v,
       .max_p = max_p,
+      .vpp = vpp,
       .vertex_outputs = vertex_outputs,
       .prim_outputs = prim_outputs,
       .v_slots = v_slots,
@@ -20807,6 +20816,32 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
       &bp, 1, 64, nir_iadd_imm(&bp, nir_load_root_agx(&bp), cons_vp_root_B),
       .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
 
+   nir_def *wg = nir_load_workgroup_id(&bp);
+   nir_def *wg_lin;
+   if (has_task) {
+      nir_def *rec = hk_task_record_addr(&bp);
+      nir_def *max_children = nir_load_global(
+         &bp, 1, 32, rec, .align_mul = 16, .access = ACCESS_NON_WRITEABLE);
+      wg_lin = nir_iadd(&bp, nir_channel(&bp, wg, 0),
+                        nir_imul(&bp, nir_channel(&bp, wg, 1), max_children));
+   } else {
+      nir_def *grid_ptr = nir_load_global_constant(
+         &bp, 1, 64,
+         nir_iadd_imm(&bp, nir_load_root_agx(&bp),
+                      hk_root_descriptor_offset(mesh_grid_addr)),
+         .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
+      nir_def *g = nir_load_global_constant(&bp, 2, 32, grid_ptr,
+                                            .align_mul = 4,
+                                            .access = ACCESS_CAN_SPECULATE);
+      nir_def *gx = nir_channel(&bp, g, 0);
+      nir_def *gy = nir_channel(&bp, g, 1);
+      wg_lin = nir_iadd(
+         &bp, nir_channel(&bp, wg, 0),
+         nir_imul(&bp, gx,
+                  nir_iadd(&bp, nir_channel(&bp, wg, 1),
+                           nir_imul(&bp, gy, nir_channel(&bp, wg, 2)))));
+   }
+
    if (use_global_staging) {
       nir_def *stage_buf = nir_load_global_constant(
          &bp, 1, 64,
@@ -20814,31 +20849,6 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
                       offsetof(struct libagx_mesh_conservative_params,
                                staging_buffer)),
          .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
-      nir_def *wg = nir_load_workgroup_id(&bp);
-      nir_def *wg_lin;
-      if (has_task) {
-         nir_def *rec = hk_task_record_addr(&bp);
-         nir_def *max_children = nir_load_global(
-            &bp, 1, 32, rec, .align_mul = 16, .access = ACCESS_NON_WRITEABLE);
-         wg_lin = nir_iadd(&bp, nir_channel(&bp, wg, 0),
-                           nir_imul(&bp, nir_channel(&bp, wg, 1), max_children));
-      } else {
-         nir_def *grid_ptr = nir_load_global_constant(
-            &bp, 1, 64,
-            nir_iadd_imm(&bp, nir_load_root_agx(&bp),
-                         hk_root_descriptor_offset(mesh_grid_addr)),
-            .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
-         nir_def *g = nir_load_global_constant(&bp, 2, 32, grid_ptr,
-                                               .align_mul = 4,
-                                               .access = ACCESS_CAN_SPECULATE);
-         nir_def *gx = nir_channel(&bp, g, 0);
-         nir_def *gy = nir_channel(&bp, g, 1);
-         wg_lin = nir_iadd(
-            &bp, nir_channel(&bp, wg, 0),
-            nir_imul(&bp, gx,
-                     nir_iadd(&bp, nir_channel(&bp, wg, 1),
-                              nir_imul(&bp, gy, nir_channel(&bp, wg, 2)))));
-      }
       st.stage_base = nir_iadd(
          &bp, stage_buf,
          nir_imul(&bp, nir_u2u64(&bp, wg_lin),
@@ -20921,27 +20931,6 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
          p_kept = p_cnt;
       }
 
-      nir_def *base_vert = nir_imm_int(&b, 0);
-      nir_push_if(&b, nir_ine_imm(&b, p_kept, 0));
-      {
-         nir_def *draw_cmd = nir_load_global_constant(
-            &b, 1, 64,
-            nir_iadd_imm(&b, params_ptr,
-                         offsetof(struct libagx_mesh_conservative_params,
-                                  draw_cmd)),
-            .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
-         nir_def *added = nir_global_atomic(
-            &b, 32, draw_cmd, nir_imul_imm(&b, p_kept, 3),
-            .atomic_op = nir_atomic_op_iadd);
-         nir_store_shared(&b, added, nir_imm_int(&b, counts_base + 8),
-                          .write_mask = 1, .align_mul = 4);
-      }
-      nir_push_else(&b, NULL);
-      {
-         nir_store_shared(&b, base_vert, nir_imm_int(&b, counts_base + 8),
-                          .write_mask = 1, .align_mul = 4);
-      }
-      nir_pop_if(&b, NULL);
       nir_store_shared(&b, p_kept, nir_imm_int(&b, counts_base + 12),
                        .write_mask = 1, .align_mul = 4);
    }
@@ -20952,8 +20941,6 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
                .memory_semantics = NIR_MEMORY_ACQ_REL,
                .memory_modes = nir_var_mem_shared);
 
-   nir_def *base_vert = nir_load_shared(
-      &b, 1, 32, nir_imm_int(&b, counts_base + 8), .align_mul = 4);
    nir_def *p_kept = nir_load_shared(
       &b, 1, 32, nir_imm_int(&b, counts_base + 12), .align_mul = 4);
    nir_def *out_buf = nir_load_global_constant(
@@ -20968,72 +20955,98 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
                    offsetof(struct libagx_mesh_conservative_params,
                             max_triangles)),
       .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
-   nir_def *base_tri = nir_udiv_imm(&b, base_vert, 3);
+   nir_def *base_tri = nir_imul_imm(&b, wg_lin, max_p);
+   nir_def *base_vert = nir_imul_imm(&b, base_tri, vpp);
 
    for (unsigned base = 0; base < max_p; base += threads) {
       nir_def *t = nir_iadd_imm(&b, lid_e, base);
       nir_def *tri_idx = nir_iadd(&b, base_tri, t);
-      nir_push_if(&b, nir_iand(&b, nir_ult(&b, t, p_kept),
+      nir_push_if(&b, nir_iand(&b, nir_ult_imm(&b, t, max_p),
                                nir_ult(&b, tri_idx, max_tris)));
       {
-         nir_def *prim = has_cull
-            ? nir_u2u32(&b, nir_load_shared(&b, 1, 8,
-                                            nir_iadd_imm(&b, t, kept_base),
-                                            .align_mul = 1))
-            : t;
-         for (unsigned k = 0; k < 3; ++k) {
-            nir_def *c_idx = nir_umin(
-               &b,
-               nir_u2u32(&b, nir_load_shared(
-                                &b, 1, 8,
-                                nir_iadd_imm(&b, nir_imul_imm(&b, prim, 3),
-                                             indices_base + k),
-                                .align_mul = 1)),
-               nir_imm_int(&b, max_v - 1));
-            nir_def *out_vtx =
-               nir_iadd_imm(&b, nir_iadd(&b, base_vert, nir_imul_imm(&b, t, 3)),
-                            k);
-            nir_def *out_vtx_base = nir_iadd(
-               &b, out_buf,
-               nir_ishl_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, out_vtx, all_slots)),
-                            4));
+         nir_push_if(&b, nir_ult(&b, t, p_kept));
+         {
+            nir_def *prim = has_cull
+               ? nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+                                               nir_iadd_imm(&b, t, kept_base),
+                                               .align_mul = 1))
+               : t;
+            for (unsigned k = 0; k < vpp; ++k) {
+               nir_def *c_idx = nir_umin(
+                  &b,
+                  nir_u2u32(&b, nir_load_shared(
+                                   &b, 1, 8,
+                                   nir_iadd_imm(&b, nir_imul_imm(&b, prim, vpp),
+                                                indices_base + k),
+                                   .align_mul = 1)),
+                  nir_imm_int(&b, max_v - 1));
+               nir_def *out_vtx =
+                  nir_iadd_imm(&b, nir_iadd(&b, base_vert, nir_imul_imm(&b, t, vpp)),
+                               k);
+               nir_def *out_vtx_base = nir_iadd(
+                  &b, out_buf,
+                  nir_ishl_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, out_vtx, all_slots)),
+                               4));
 
-            u_foreach_bit64(slot, vertex_outputs) {
-               const unsigned src_slot =
-                  util_bitcount64(vertex_outputs & BITFIELD64_MASK(slot));
-               const unsigned dst_slot =
-                  util_bitcount64(all_outputs & BITFIELD64_MASK(slot));
-               nir_def *src_off = nir_iadd_imm(
-                  &b, nir_ishl_imm(&b, nir_imul_imm(&b, c_idx, v_slots), 4),
-                  st.verts_base + src_slot * 16);
-               nir_def *v4 = use_global_staging
-                  ? nir_load_global(&b, 4, 32,
-                                    nir_iadd(&b, st.stage_base,
-                                             nir_u2u64(&b, src_off)),
-                                    .align_mul = 4)
-                  : nir_load_shared(&b, 4, 32, src_off, .align_mul = 4);
-               nir_store_global(&b, v4, nir_iadd_imm(&b, out_vtx_base, dst_slot * 16),
-                                .write_mask = 0xf, .align_mul = 4);
-            }
+               u_foreach_bit64(slot, vertex_outputs) {
+                  const unsigned src_slot =
+                     util_bitcount64(vertex_outputs & BITFIELD64_MASK(slot));
+                  const unsigned dst_slot =
+                     util_bitcount64(all_outputs & BITFIELD64_MASK(slot));
+                  nir_def *src_off = nir_iadd_imm(
+                     &b, nir_ishl_imm(&b, nir_imul_imm(&b, c_idx, v_slots), 4),
+                     st.verts_base + src_slot * 16);
+                  nir_def *v4 = use_global_staging
+                     ? nir_load_global(&b, 4, 32,
+                                       nir_iadd(&b, st.stage_base,
+                                                nir_u2u64(&b, src_off)),
+                                       .align_mul = 4)
+                     : nir_load_shared(&b, 4, 32, src_off, .align_mul = 4);
+                  nir_store_global(&b, v4, nir_iadd_imm(&b, out_vtx_base, dst_slot * 16),
+                                   .write_mask = 0xf, .align_mul = 4);
+               }
 
-            u_foreach_bit64(slot, prim_outputs) {
-               const unsigned src_slot =
-                  util_bitcount64(prim_outputs & BITFIELD64_MASK(slot));
-               const unsigned dst_slot =
-                  util_bitcount64(all_outputs & BITFIELD64_MASK(slot));
-               nir_def *src_off = nir_iadd_imm(
-                  &b, nir_ishl_imm(&b, nir_imul_imm(&b, prim, p_slots), 4),
-                  st.prims_base + src_slot * 16);
-               nir_def *v4 = use_global_staging
-                  ? nir_load_global(&b, 4, 32,
-                                    nir_iadd(&b, st.stage_base,
-                                             nir_u2u64(&b, src_off)),
-                                    .align_mul = 4)
-                  : nir_load_shared(&b, 4, 32, src_off, .align_mul = 4);
-               nir_store_global(&b, v4, nir_iadd_imm(&b, out_vtx_base, dst_slot * 16),
-                                .write_mask = 0xf, .align_mul = 4);
+               u_foreach_bit64(slot, prim_outputs) {
+                  const unsigned src_slot =
+                     util_bitcount64(prim_outputs & BITFIELD64_MASK(slot));
+                  const unsigned dst_slot =
+                     util_bitcount64(all_outputs & BITFIELD64_MASK(slot));
+                  nir_def *src_off = nir_iadd_imm(
+                     &b, nir_ishl_imm(&b, nir_imul_imm(&b, prim, p_slots), 4),
+                     st.prims_base + src_slot * 16);
+                  nir_def *v4 = use_global_staging
+                     ? nir_load_global(&b, 4, 32,
+                                       nir_iadd(&b, st.stage_base,
+                                                nir_u2u64(&b, src_off)),
+                                       .align_mul = 4)
+                     : nir_load_shared(&b, 4, 32, src_off, .align_mul = 4);
+                  nir_store_global(&b, v4, nir_iadd_imm(&b, out_vtx_base, dst_slot * 16),
+                                   .write_mask = 0xf, .align_mul = 4);
+               }
             }
          }
+         nir_push_else(&b, NULL);
+         {
+            if (all_outputs & VARYING_BIT_POS) {
+               const unsigned pos_slot =
+                  util_bitcount64(all_outputs & BITFIELD64_MASK(VARYING_SLOT_POS));
+               nir_def *nan4 = nir_imm_ivec4(&b, 0x7fc00000, 0x7fc00000,
+                                             0x7fc00000, 0x7fc00000);
+               for (unsigned k = 0; k < vpp; ++k) {
+                  nir_def *out_vtx =
+                     nir_iadd_imm(&b, nir_iadd(&b, base_vert, nir_imul_imm(&b, t, vpp)),
+                                  k);
+                  nir_def *out_vtx_base = nir_iadd(
+                     &b, out_buf,
+                     nir_ishl_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, out_vtx, all_slots)),
+                                  4));
+                  nir_store_global(&b, nan4,
+                                   nir_iadd_imm(&b, out_vtx_base, pos_slot * 16),
+                                   .write_mask = 0xf, .align_mul = 4);
+               }
+            }
+         }
+         nir_pop_if(&b, NULL);
       }
       nir_pop_if(&b, NULL);
    }
@@ -22913,8 +22926,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * and load_mesh_payload_address_agx onto the software task record. */
       if (!mesh_sw_nir && !nir->info.internal &&
           agx_chip_g17_m5(dev->dev.chip) &&
-          nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
-          conservative_mode != 0) {
+          ((nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
+            conservative_mode != 0) ||
+           per_vertex_slots != 0 ||
+           (keep_mesh_source && hk_may_meet_per_vertex(dev, vk_features)))) {
          mesh_sw_nir = nir_shader_clone(nir, nir);
       }
       if (agx_chip_g17_m5(dev->dev.chip))
@@ -23277,10 +23292,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          } else if (agx_chip_g17_m5(dev->dev.chip) && mesh_has_task) {
             hk_lower_mesh_sw_task_record(mesh_sw_nir);
          }
+         if (mesh_sw_nir->info.mesh.primitive_type == MESA_PRIM_POINTS &&
+             !(mesh_sw_nir->info.outputs_written & VARYING_BIT_PSIZ))
+            NIR_PASS(_, mesh_sw_nir, nir_shader_intrinsics_pass,
+                     hk_mesh_default_point_size, nir_metadata_control_flow,
+                     NULL);
          nir_shader_gather_info(mesh_sw_nir,
                                 nir_shader_get_entrypoint(mesh_sw_nir));
 
          uint32_t sw_staging_stride_B = 0;
+         const enum mesa_prim sw_prim = mesh_sw_nir->info.mesh.primitive_type;
          const uint8_t sw_clip_size = mesh_sw_nir->info.clip_distance_array_size;
          const uint8_t sw_cull_size = mesh_sw_nir->info.cull_distance_array_size;
          const uint16_t sw_max_prims = mesh_sw_nir->info.mesh.max_primitives_out;
@@ -23313,7 +23334,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             mesh_sw->b.info.outputs = sw_outputs;
             mesh_sw->info.mesh.max_vertices = sw_max_verts;
             mesh_sw->info.mesh.max_primitives = sw_max_prims;
-            mesh_sw->info.mesh.prim = MESA_PRIM_TRIANGLES;
+            mesh_sw->info.mesh.prim = sw_prim;
             mesh_sw->info.mesh.reads_draw_id = mesh_reads_draw_id;
             mesh_sw->info.mesh.reads_num_workgroups = mesh_reads_num_workgroups;
             mesh_sw->info.mesh.sw_staging_stride_B = sw_staging_stride_B;
@@ -23359,7 +23380,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       nir_shader *task_sw = NULL;
       unsigned task_sw_stride_B = 0;
       if (!nir->info.internal && agx_chip_g17_m5(dev->dev.chip) &&
-          conservative_mode != 0) {
+          (conservative_mode != 0 || per_vertex_slots != 0 ||
+           (keep_mesh_source && hk_may_meet_per_vertex(dev, vk_features)))) {
          task_sw = nir_shader_clone(NULL, nir);
          task_sw_stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
                             ALIGN_POT(nir->info.task_payload_size, 16);
@@ -26681,7 +26703,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          const bool keep_mesh_source =
             stage_info.stage == MESA_SHADER_FRAGMENT
                ? !has_pre_raster
-            : stage_info.stage == MESA_SHADER_MESH ||
+            : stage_info.stage == MESA_SHADER_TASK ||
+                  stage_info.stage == MESA_SHADER_MESH ||
                   stage_info.stage == MESA_SHADER_GEOMETRY
                ? pre_raster_unlinked
             : (stage_info.stage == MESA_SHADER_VERTEX ||
@@ -26708,6 +26731,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    deferred_long_texel[i], long_texel_lowered[i],
                                    HK_TWIN_BORDER, false, &pack_loop_bounds[i],
                                    can_post_lower[i],
+                                   stage_info.stage == MESA_SHADER_TASK ||
                                    stage_info.stage == MESA_SHADER_MESH ||
                                    stage_info.stage == MESA_SHADER_GEOMETRY
                                       ? (has_fragment ? fs_per_vertex_slots : 0)
