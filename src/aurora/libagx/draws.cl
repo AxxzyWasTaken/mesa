@@ -807,28 +807,19 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
  * be copied to for the kernels to read, or zero when the record already holds
  * them.  `handles` lists each kernel's raygen handle index.
  */
-/* Same non-wrapping round-up as hk_rt_launch_group_count_for_wg: 8x8 tiles for
- * 2D/3D launches (height > 1) with 64-lane workgroups, 8x4 tiles for 32-lane
- * workgroups, and flat strips for 1D launches. */
+/* Same non-wrapping round-up as hk_rt_launch_group_count: 8x4 tiles for
+ * 2D/3D launches (height > 1) and flat 32-lane strips for 1D launches. */
 static inline uint2
-libagx_trace_rays_group_count(uint32_t width, uint32_t height,
-                              uint32_t local_size_x_log2)
+libagx_trace_rays_group_count(uint32_t width, uint32_t height)
 {
-   if (local_size_x_log2 == 6u && height > 1u) {
-      return (uint2)(
-         (width >> 3u) + ((width & 7u) ? 1u : 0u),
-         (height >> 3u) + ((height & 7u) ? 1u : 0u)
-      );
-   }
-   if (local_size_x_log2 == 5u && height > 1u) {
+   if (height > 1u) {
       return (uint2)(
          (width >> 3u) + ((width & 7u) ? 1u : 0u),
          (height >> 2u) + ((height & 3u) ? 1u : 0u)
       );
    }
-   const uint32_t mask = (1u << local_size_x_log2) - 1u;
    return (uint2)(
-      (width >> local_size_x_log2) + ((width & mask) ? 1u : 0u),
+      (width >> 5u) + ((width & 31u) ? 1u : 0u),
       height
    );
 }
@@ -839,8 +830,7 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
                                global VkDispatchIndirectCommand *out_groups,
                                constant uint32_t *in_dims,
                                constant uint32_t *handles,
-                               uint32_t kernel_count,
-                               uint32_t local_size_x_log2)
+                               uint32_t kernel_count)
 {
    uint32_t width = in_dims[0];
    uint32_t height = in_dims[1];
@@ -852,8 +842,7 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
       out_record_dims[2] = depth;
    }
 
-   const uint2 groups_xy =
-      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+   const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
 
    constant uint32_t *raygen_handle = (constant uint32_t *)(uintptr_t)record[0];
    const uint32_t selected =
@@ -891,8 +880,7 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
                                 constant uint32_t *handles,
                                 constant uint32_t *templates,
                                 global uint32_t *slot,
-                                uint32_t kernel_count,
-                                uint32_t local_size_x_log2)
+                                uint32_t kernel_count)
 {
    uint32_t width = in_dims[0];
    uint32_t height = in_dims[1];
@@ -904,8 +892,7 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       out_record_dims[2] = depth;
    }
 
-   const uint2 groups_xy =
-      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+   const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
    const uint32_t groups_x = groups_xy.x;
    const uint32_t groups_y = groups_xy.y;
 
@@ -934,7 +921,7 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
    slot[2] = t[1];
    slot[3] = t[2];
    slot[4] = t[3];
-   slot[5] = run ? (groups_x << local_size_x_log2) : 0u;
+   slot[5] = run ? (groups_x << 5u) : 0u;
    slot[6] = run ? groups_y : 0u;
    slot[7] = run ? depth : 0u;
    slot[8] = run ? t[7] : 0u;
@@ -946,8 +933,7 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
 KERNEL(1)
 libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
                                  global VkDispatchIndirectCommand *out_groups,
-                                 constant uint32_t *in_dims,
-                                 uint32_t local_size_x_log2)
+                                 constant uint32_t *in_dims)
 {
    uint32_t width = in_dims[0];
    uint32_t height = in_dims[1];
@@ -975,8 +961,7 @@ libagx_trace_rays_indirect_setup(global uint32_t *out_record_dims,
     * test-hk-ray-tracing-core pins the two together at the top of the range;
     * the first version of this kernel used the wrapping form and that test is
     * what caught it. */
-   const uint2 groups_xy =
-      libagx_trace_rays_group_count(width, height, local_size_x_log2);
+   const uint2 groups_xy = libagx_trace_rays_group_count(width, height);
    *out_groups = (VkDispatchIndirectCommand){
       .x = groups_xy.x,
       .y = groups_xy.y,

@@ -440,7 +440,6 @@ struct hk_rt_compiler {
    bool used_single_hit;
    uint32_t ahit_used_hit_fields;
    uint32_t chit_used_hit_fields;
-   uint32_t wg_size_x_log2;
 
    struct {
       uint32_t miss_index;
@@ -3433,20 +3432,14 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       nir_def *wg = nir_load_workgroup_id(b);
       nir_def *lid = nir_load_local_invocation_index(b);
       nir_def *tile_2d = nir_ugt_imm(b, launch_size_y, 1);
-      const uint32_t wg_log2 = compiler->wg_size_x_log2;
-      const bool wg_64 = wg_log2 == HK_RT_WORKGROUP_SIZE_X_64_LOG2;
-      const uint32_t tile_x_log2 =
-         wg_64 ? HK_RT_TILE_2D_X_64_LOG2 : HK_RT_TILE_2D_X_32_LOG2;
-      const uint32_t tile_y_log2 =
-         wg_64 ? HK_RT_TILE_2D_Y_64_LOG2 : HK_RT_TILE_2D_Y_32_LOG2;
       nir_def *x_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
-                                               tile_x_log2),
-                               nir_iand_imm(b, lid, (1u << tile_x_log2) - 1));
+                                               HK_RT_TILE_2D_X_LOG2),
+                               nir_iand_imm(b, lid, HK_RT_TILE_2D_X - 1));
       nir_def *y_2d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 1),
-                                               tile_y_log2),
-                               nir_ushr_imm(b, lid, tile_x_log2));
+                                               HK_RT_TILE_2D_Y_LOG2),
+                               nir_ushr_imm(b, lid, HK_RT_TILE_2D_X_LOG2));
       nir_def *x_1d = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, wg, 0),
-                                               wg_log2),
+                                               HK_RT_WORKGROUP_SIZE_X_LOG2),
                                lid);
       nir_def *y_1d = nir_channel(b, wg, 1);
       def = nir_vec3(b, nir_bcsel(b, tile_2d, x_2d, x_1d),
@@ -4425,8 +4418,7 @@ hk_rt_estimate_stack_size(const struct hk_rt_compiler *compiler,
 }
 
 static void
-hk_rt_lower_scratch_to_global(nir_shader *nir, uint32_t stride,
-                              uint32_t wg_size_x)
+hk_rt_lower_scratch_to_global(nir_shader *nir, uint32_t stride)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -4439,7 +4431,7 @@ hk_rt_lower_scratch_to_global(nir_shader *nir, uint32_t stride,
    nir_def *tid = nir_iadd(
       &b,
       nir_imul_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0),
-                   wg_size_x),
+                   HK_RT_WORKGROUP_SIZE_X),
       nir_load_local_invocation_index(&b));
    nir_def *slot_base = nir_iadd(
       &b, base_addr, nir_imul_imm(&b, nir_u2u64(&b, tid), (uint64_t)stride));
@@ -4523,12 +4515,7 @@ hk_compile_rt_kernel_as(
     * spills into a scratch allocation that does not exist. */
    b->shader->info.internal = false;
 
-   uint32_t wg_size_x_log2 = hk_rt_workgroup_size_x_log2();
-   if (dev->m5_rt.enabled && dev->m5_rt.layout.cliques < 2)
-      wg_size_x_log2 = HK_RT_WORKGROUP_SIZE_X_32_LOG2;
-   const uint32_t wg_size_x = 1u << wg_size_x_log2;
-
-   b->shader->info.workgroup_size[0] = wg_size_x;
+   b->shader->info.workgroup_size[0] = HK_RT_WORKGROUP_SIZE_X;
    b->shader->info.workgroup_size[1] = HK_RT_WORKGROUP_SIZE_Y;
    b->shader->info.workgroup_size[2] = HK_RT_WORKGROUP_SIZE_Z;
 
@@ -4571,7 +4558,6 @@ hk_compile_rt_kernel_as(
       .has_miss = has_miss,
       .ahit_used_hit_fields = ahit_used_hit_fields,
       .chit_used_hit_fields = chit_used_hit_fields,
-      .wg_size_x_log2 = wg_size_x_log2,
       .max_depth = create_info->maxPipelineRayRecursionDepth,
    };
    hk_ray_tracing_state_init(b->shader, &compiler);
@@ -4664,11 +4650,11 @@ hk_compile_rt_kernel_as(
       nir_def *tid = nir_iadd(
          b,
          nir_imul_imm(b, nir_channel(b, nir_load_workgroup_id(b), 0),
-                      wg_size_x),
+                      HK_RT_WORKGROUP_SIZE_X),
          nir_load_local_invocation_index(b));
       gs_stride = nir_imul_imm(
          b, nir_channel(b, nir_load_num_workgroups(b), 0),
-         wg_size_x);
+         HK_RT_WORKGROUP_SIZE_X);
       nir_def *init_qy = nir_udiv(b, tid, gs_w);
       gs_x = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_x");
       gs_y = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_y");
@@ -4923,7 +4909,7 @@ hk_compile_rt_kernel_as(
 
    if (compiler.global_stack && total_scratch > 0) {
       const uint32_t stride = ALIGN_POT(total_scratch, 16u);
-      hk_rt_lower_scratch_to_global(b->shader, stride, wg_size_x);
+      hk_rt_lower_scratch_to_global(b->shader, stride);
       pipeline->global_stack_stride =
          MAX2(pipeline->global_stack_stride, stride);
    }
@@ -5255,14 +5241,11 @@ hk_rt_pipeline_key(struct hk_device *dev,
    _mesa_blake3_update(&hash, &dev_features, sizeof(dev_features));
    const bool m5_hw_rq = dev->m5_rt.enabled && dev->m5_as_table_va &&
                          dev->m5_rt.as_table_uniform;
-   const bool wg_64 =
-      hk_rt_wg_64_enabled() && (!dev->m5_rt.enabled || dev->m5_rt.layout.cliques >= 2);
    const uint32_t rt_mode =
       (dev->m5_native_as ? BITFIELD_BIT(0) : 0) |
       (dev->m5_rt.enabled ? BITFIELD_BIT(1) : 0) |
       (m5_hw_rq ? BITFIELD_BIT(2) : 0) |
-      ((dev->gen1_native_rq && dev->gen1_rq_instances) ? BITFIELD_BIT(3) : 0) |
-      (wg_64 ? BITFIELD_BIT(4) : 0);
+      ((dev->gen1_native_rq && dev->gen1_rq_instances) ? BITFIELD_BIT(3) : 0);
    _mesa_blake3_update(&hash, &rt_mode, sizeof(rt_mode));
    if (dev->m5_rt.enabled) {
       const uint64_t m5_layout[] = {
