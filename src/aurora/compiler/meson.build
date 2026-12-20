@@ -900,6 +900,7 @@ if with_tests
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
          'test/test-pressure-cse.cpp',
+         'test/test-remat-high-pressure-chains.cpp',
          'test/test-ilp-cprog-cap.cpp',
          'test/test-agx3b-compute-occupancy-schedule.cpp',
          'test/test-rte-fma.cpp',

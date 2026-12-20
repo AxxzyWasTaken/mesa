@@ -7979,9 +7979,14 @@ agx_remat_high_pressure_chains(agx_context *ctx)
          if (root_end <= (int32_t)i)
             continue;
 
-         /* Gather sorted unique use instruction positions of v in [i+1 .. last_use[v]]. */
+         /* Gather each use instruction once. For a single source operand
+          * last_use already identifies the only possible instruction.
+          * Recheck the operand as with a multi-use value.
+          */
          util_dynarray_clear(&uses_pos);
-         for (unsigned p = i + 1; p <= (unsigned)last_use[v]; ++p) {
+         const unsigned last = last_use[v];
+         const unsigned first = use_count[v] == 1 ? last : i + 1;
+         for (unsigned p = first; p <= last; ++p) {
             const agx_instr *U = ins_arr[p];
             bool reads_v = false;
             agx_foreach_ssa_src(U, s) {
@@ -8002,6 +8007,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
          /* Find best gap (gap_start, gap_end) where v and root overlap across a
           * pressure peak > local_budget. */
          unsigned best_gap_start = 0, best_gap_end = 0;
+         unsigned best_use = 0;
          signed best_overlap_peak = local_budget;
 
          for (unsigned g = 0; g < nu; ++g) {
@@ -8053,6 +8059,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             best_overlap_peak = overlap_peak;
             best_gap_start = gs;
             best_gap_end = ge;
+            best_use = g;
          }
 
          if (best_overlap_peak <= local_budget)
@@ -8109,9 +8116,13 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             cur_val = next_dst;
          }
 
-         /* Rewrite all uses of v at or after best_gap_end to cur_val. */
-         for (unsigned p = best_gap_end; p < nr_ins; ++p) {
-            agx_instr *U = ins_arr[p];
+         /* Cloning inserts new instructions without changing ins_arr.
+          * Revisit just the recorded uses in the chosen suffix. Rewrite
+          * every matching operand, including tied sources.
+          */
+         assert(best_use < nu && uarr[best_use] == best_gap_end);
+         for (unsigned u = best_use; u < nu; ++u) {
+            agx_instr *U = ins_arr[uarr[u]];
             agx_foreach_ssa_src(U, s) {
                if (U->src[s].value == v) {
                   U->src[s].value = cur_val.value;
