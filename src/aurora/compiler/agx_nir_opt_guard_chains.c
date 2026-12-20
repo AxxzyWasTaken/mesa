@@ -281,20 +281,40 @@ instr_is_lane_dependent(const nir_intrinsic_instr *intr)
    }
 }
 
-/* Whether a CF node has no side effects, early exits, synchronization, or
- * lane-mask-dependent operations, so code after it post-dominates it with the
- * same memory state and active execution mask. */
+/* Maximum non-constant/non-phi instructions inside an `if` body across which
+ * hoist_independent_blocks_in_list() may hoist subsequent independent loads.
+ * Hoisting across large or loop-containing `if` bodies extends live ranges
+ * across high-pressure regions and increases spills without meaningful wait
+ * reduction. */
+#define MAX_HOIST_ACROSS_IF_INSTRS 64
+
 static bool
-cf_node_is_pure_read_only(nir_cf_node *node)
+cf_node_is_pure_read_only_bounded(nir_cf_node *node, unsigned *instrs)
 {
-   nir_foreach_block_in_cf_node(block, node) {
+   switch (node->type) {
+   case nir_cf_node_loop:
+      return false;
+   case nir_cf_node_if: {
+      nir_if *nif = nir_cf_node_as_if(node);
+      struct exec_list *lists[2] = {&nif->then_list, &nif->else_list};
+      for (unsigned i = 0; i < 2; ++i) {
+         foreach_list_typed(nir_cf_node, child, node, lists[i]) {
+            if (!cf_node_is_pure_read_only_bounded(child, instrs))
+               return false;
+         }
+      }
+      return true;
+   }
+   case nir_cf_node_block: {
+      nir_block *block = nir_cf_node_as_block(node);
       nir_foreach_instr(instr, block) {
          switch (instr->type) {
          case nir_instr_type_alu:
+            break;
          case nir_instr_type_load_const:
          case nir_instr_type_undef:
          case nir_instr_type_phi:
-            break;
+            continue;
          case nir_instr_type_tex:
             if (nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
                return false;
@@ -315,9 +335,24 @@ cf_node_is_pure_read_only(nir_cf_node *node)
          default:
             return false;
          }
+         if (++(*instrs) > MAX_HOIST_ACROSS_IF_INSTRS)
+            return false;
       }
+      return true;
    }
-   return true;
+   default:
+      return false;
+   }
+}
+
+/* Whether a CF node has no side effects, early exits, synchronization, loops,
+ * lane-mask-dependent operations, or excessive body size, so hoisting
+ * independent loads across it preserves semantics without blowing live ranges. */
+static bool
+cf_node_is_pure_read_only(nir_cf_node *node)
+{
+   unsigned instrs = 0;
+   return cf_node_is_pure_read_only_bounded(node, &instrs);
 }
 
 /* Match `cond` as `a != b` (or `!(a == b)`). */

@@ -607,6 +607,136 @@ TEST(GuardChains, HoistPreservesDominanceAcrossUnhoistedMidBlock)
    ralloc_free(b.shader);
 }
 
+TEST(GuardChains, HoistSkipsLargeAndLoopContainingIfBodies)
+{
+   /* 1. Large (> 64 ALU instrs) if body must not have subsequent loads hoisted
+    * across it. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-skip-large-if");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *a0 = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+      nir_def *a1 = nir_iadd(
+         &b, base, nir_ishl_imm(&b, nir_u2u64(&b, nir_iadd_imm(&b, tid, 32)), 2));
+
+      nir_def *v0 = make_load_global(&b, 1, 32, a0, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_flt(&b, v0, nir_imm_float(&b, 1.0f)));
+      nir_def *acc = v0;
+      for (unsigned i = 0; i < 70; ++i)
+         acc = nir_fmul(&b, acc, nir_imm_float(&b, 1.01f + 0.001f * i));
+      nir_pop_if(&b, NULL);
+      nir_def *p0 = nir_if_phi(&b, acc, v0);
+
+      nir_def *v1 = make_load_global(&b, 1, 32, a1, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_flt(&b, v1, nir_imm_float(&b, 1.0f)));
+      nir_def *r1 = nir_frsq(&b, v1);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, r1, p0);
+
+      make_store_global(&b, p1, a0, 4);
+
+      agx_nir_opt_guard_chains(b.shader);
+      nir_validate_shader(b.shader, "after hoist-skip-large-if");
+
+      nir_block *entry = nir_start_block(b.impl);
+      unsigned entry_loads = 0;
+      nir_foreach_instr(instr, entry) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
+            entry_loads++;
+      }
+      EXPECT_EQ(entry_loads, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Pure if body containing a loop must not be hoisted across. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-skip-loop-if");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *a0 = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+      nir_def *a1 = nir_iadd(
+         &b, base, nir_ishl_imm(&b, nir_u2u64(&b, nir_iadd_imm(&b, tid, 32)), 2));
+
+      nir_def *v0 = make_load_global(&b, 1, 32, a0, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_flt(&b, v0, nir_imm_float(&b, 1.0f)));
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *tmp = nir_fmul(&b, v0, nir_imm_float(&b, 0.5f));
+      nir_break_if(&b, nir_flt(&b, tmp, nir_imm_float(&b, 0.25f)));
+      nir_pop_loop(&b, loop);
+      nir_pop_if(&b, NULL);
+
+      nir_def *v1 = make_load_global(&b, 1, 32, a1, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_flt(&b, v1, nir_imm_float(&b, 1.0f)));
+      nir_def *r1 = nir_frsq(&b, v1);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, r1, v0);
+
+      make_store_global(&b, p1, a0, 4);
+
+      agx_nir_opt_guard_chains(b.shader);
+      nir_validate_shader(b.shader, "after hoist-skip-loop-if");
+
+      nir_block *entry = nir_start_block(b.impl);
+      unsigned entry_loads = 0;
+      nir_foreach_instr(instr, entry) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
+            entry_loads++;
+      }
+      EXPECT_EQ(entry_loads, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Small (<= 64 instrs, loop-free) unrolled guard chain still hoists. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-allow-small-if");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *a0 = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+      nir_def *a1 = nir_iadd(
+         &b, base, nir_ishl_imm(&b, nir_u2u64(&b, nir_iadd_imm(&b, tid, 32)), 2));
+
+      nir_def *v0 = make_load_global(&b, 1, 32, a0, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_flt(&b, v0, nir_imm_float(&b, 1.0f)));
+      nir_def *acc = v0;
+      for (unsigned i = 0; i < 8; ++i)
+         acc = nir_fmul(&b, acc, nir_imm_float(&b, 1.01f + 0.001f * i));
+      nir_pop_if(&b, NULL);
+      nir_def *p0 = nir_if_phi(&b, acc, v0);
+
+      nir_def *v1 = make_load_global(&b, 1, 32, a1, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_flt(&b, v1, nir_imm_float(&b, 1.0f)));
+      nir_def *r1 = nir_frsq(&b, v1);
+      nir_pop_if(&b, NULL);
+      nir_def *p1 = nir_if_phi(&b, r1, p0);
+
+      make_store_global(&b, p1, a0, 4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+      nir_validate_shader(b.shader, "after hoist-allow-small-if");
+
+      nir_block *entry = nir_start_block(b.impl);
+      unsigned entry_loads = 0;
+      nir_foreach_instr(instr, entry) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
+            entry_loads++;
+      }
+      EXPECT_EQ(entry_loads, 2u);
+      ralloc_free(b.shader);
+   }
+}
+
 static unsigned
 count_alu_op_in_block(const nir_block *block, nir_op op)
 {
