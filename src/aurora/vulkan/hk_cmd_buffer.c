@@ -3341,11 +3341,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             hk_flush_deferred_clears(cmd);
       }
 
-      /* G18G classifies in-pass barriers identically to native AGX3 and M5:
-       * keep local attachment and non-splitting barriers inside the active
-       * physical render pass, and split only when hk_classify_pass_barrier()
-       * reports a real split reason. */
-      if (agx_chip_is_agx3d(dev->dev.chip) && cmd->sync.in_pass) {
+      /* Classify in-pass barriers identically to native AGX3 and M5: keep
+       * local attachment, BY_REGION local-read, and other non-splitting
+       * barriers inside the active physical render pass, and split only when
+       * hk_classify_pass_barrier() reports a real split reason. */
+      if (cmd->sync.in_pass) {
          bool used_local_read = false;
          const uint32_t reasons =
             hk_classify_pass_barrier(cmd, pDependencyInfo, &used_local_read);
@@ -3364,25 +3364,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          /* Ending an empty render can replace its clear with a CDM job.
           * Capture the first scope only after that replacement has its
           * physical stream. */
-         hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
-                                       hk_sync_image_class(cmd));
-         if (cmd->current_cs.cs) {
-            cmd->current_cs.cs->app_dispatch_end = NULL;
-            cmd->current_cs.cs->overlap_precomp_end = NULL;
-         }
-         return;
-      }
-
-      /* A BY_REGION colour input may stay in this render. The consuming
-       * draw checks the bound descriptors and compiled tile-read program
-       * before emitting geometry. A failed check splits the render. */
-      bool local_read = false;
-      if (cmd->sync.in_pass && cmd->current_cs.gfx &&
-          (pDependencyInfo->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) &&
-          !hk_classify_pass_barrier(cmd, pDependencyInfo, &local_read) &&
-          local_read) {
-         cmd->state.gfx.render.kept_local_read_barrier = true;
-         cmd->state.barrier_stats.kept++;
          hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
          if (cmd->current_cs.cs) {

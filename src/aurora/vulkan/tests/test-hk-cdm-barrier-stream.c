@@ -1648,33 +1648,10 @@ test_g18g_inpass_and_render_pack_barriers(void)
    uint8_t gfx_buf[0x1000];
    struct hk_cs gfx_cs;
 
-   /* 1. In-pass COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT (BY_REGION)
-    *    stays in the active G18G render pass without splitting. */
-   uint8_t upload_buf[0x1000];
-   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
-   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
-   list_inithead(&f.cmd.control_streams);
-   f.cmd.uploader.main.map = upload_buf;
-   f.cmd.uploader.main.base = UINT64_C(0x100000);
-   f.cmd.uploader.main.capacity = sizeof(upload_buf);
-   f.cmd.current_cs.cs = NULL;
-   memset(&gfx_cs, 0, sizeof(gfx_cs));
-   memset(gfx_buf, 0, sizeof(gfx_buf));
-   gfx_cs.cmd = &f.cmd;
-   gfx_cs.type = HK_CS_VDM;
-   gfx_cs.start = gfx_buf;
-   gfx_cs.current = gfx_buf;
-   gfx_cs.end = gfx_buf + sizeof(gfx_buf);
-   gfx_cs.stats.cmds = 1;
-   gfx_cs.sync.seq = 1;
-   gfx_cs.sync.kind = HK_SYNC_GFX;
-   list_addtail(&gfx_cs.node, &f.cmd.control_streams);
-   f.cmd.current_cs.gfx = &gfx_cs;
-   f.cmd.sync.in_pass = true;
-   f.cmd.sync.pass_start_seq = 0;
-   f.cmd.sync.next_seq = 2;
-   f.cmd.sync.last[HK_SYNC_VDM][util_logbase2(HK_SYNC_GFX)] = &gfx_cs;
-
+   /* 1-2. In-pass barriers on G18G and AGX2 (G13G/G14G):
+    *      COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT (BY_REGION) stays
+    *      in the active render pass without splitting, while a non-local
+    *      sampled read splits the render pass and records pass_req. */
    const VkMemoryBarrier2 local_mb = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1689,27 +1666,6 @@ test_g18g_inpass_and_render_pack_barriers(void)
       .memoryBarrierCount = 1,
       .pMemoryBarriers = &local_mb,
    };
-   const uint32_t epoch_before = f.cmd.sync.epoch;
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
-   assert(f.cmd.current_cs.gfx == &gfx_cs);
-   assert(f.cmd.state.barrier_stats.kept == 1);
-   assert(f.cmd.state.barrier_stats.splits == 0);
-   assert(!f.cmd.state.gfx.render.kept_local_read_barrier);
-   assert(f.cmd.sync.epoch == epoch_before + 1);
-
-   /* 2. In-pass non-local barrier (COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER
-    *    sampled read) still splits the active G18G render pass and records
-    *    pass_req against the closed stream. */
-   struct hk_image att_img = {0};
-   att_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
-   struct hk_image_view att_view = {0};
-   att_view.vk.image = &att_img.vk;
-   f.cmd.state.gfx.render.color_att_count = 1;
-   f.cmd.state.gfx.render.color_att[0].iview = &att_view;
-   f.cmd.state.gfx.render.color_att[0].layout =
-      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-   f.cmd.state.gfx.render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
-
    const VkMemoryBarrier2 split_mb = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1722,13 +1678,68 @@ test_g18g_inpass_and_render_pack_barriers(void)
       .memoryBarrierCount = 1,
       .pMemoryBarriers = &split_mb,
    };
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
-   assert(f.cmd.current_cs.gfx == NULL);
-   assert(f.cmd.state.barrier_stats.splits == 1);
-   assert(f.cmd.sync.pass_req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
-          &gfx_cs);
-   list_del(&gfx_cs.node);
-   fixture_fini(&f);
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned rev;
+   } inpass_chips[] = {
+      {AGX_CHIP_G18G, 18, 0},
+      {AGX_CHIP_G13G, 13, 0},
+      {AGX_CHIP_G14G, 14, 0},
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(inpass_chips); ++ci) {
+      uint8_t upload_buf[0x1000];
+      fixture_init(&f, inpass_chips[ci].chip, inpass_chips[ci].gen,
+                   inpass_chips[ci].rev);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      list_inithead(&f.cmd.control_streams);
+      f.cmd.uploader.main.map = upload_buf;
+      f.cmd.uploader.main.base = UINT64_C(0x100000);
+      f.cmd.uploader.main.capacity = sizeof(upload_buf);
+      f.cmd.current_cs.cs = NULL;
+      memset(&gfx_cs, 0, sizeof(gfx_cs));
+      memset(gfx_buf, 0, sizeof(gfx_buf));
+      gfx_cs.cmd = &f.cmd;
+      gfx_cs.type = HK_CS_VDM;
+      gfx_cs.start = gfx_buf;
+      gfx_cs.current = gfx_buf;
+      gfx_cs.end = gfx_buf + sizeof(gfx_buf);
+      gfx_cs.stats.cmds = 1;
+      gfx_cs.sync.seq = 1;
+      gfx_cs.sync.kind = HK_SYNC_GFX;
+      list_addtail(&gfx_cs.node, &f.cmd.control_streams);
+      f.cmd.current_cs.gfx = &gfx_cs;
+      f.cmd.sync.in_pass = true;
+      f.cmd.sync.pass_start_seq = 0;
+      f.cmd.sync.next_seq = 2;
+      f.cmd.sync.last[HK_SYNC_VDM][util_logbase2(HK_SYNC_GFX)] = &gfx_cs;
+
+      const uint32_t epoch_before = f.cmd.sync.epoch;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
+      assert(f.cmd.current_cs.gfx == &gfx_cs);
+      assert(f.cmd.state.barrier_stats.kept == 1);
+      assert(f.cmd.state.barrier_stats.splits == 0);
+      assert(!f.cmd.state.gfx.render.kept_local_read_barrier);
+      assert(f.cmd.sync.epoch == epoch_before + 1);
+
+      struct hk_image att_img = {0};
+      att_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      struct hk_image_view att_view = {0};
+      att_view.vk.image = &att_img.vk;
+      f.cmd.state.gfx.render.color_att_count = 1;
+      f.cmd.state.gfx.render.color_att[0].iview = &att_view;
+      f.cmd.state.gfx.render.color_att[0].layout =
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      f.cmd.state.gfx.render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
+      assert(f.cmd.current_cs.gfx == NULL);
+      assert(f.cmd.state.barrier_stats.splits == 1);
+      assert(f.cmd.sync.pass_req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+             &gfx_cs);
+      list_del(&gfx_cs.node);
+      fixture_fini(&f);
+   }
 
    /* 3. Outside-pass render-pack edge barriers on non-AGX3BC pass-merge chips
     *    (G18G and AGX2 G13G/G14G): framebuffer-local barrier keeps
