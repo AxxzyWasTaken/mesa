@@ -2503,6 +2503,9 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    if (agx_chip_is_agx3d(dev->dev.chip)) {
       hk_g18_note_render_resources(cmd, cs);
+      if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
+                   gfx->render.m5_attachments_reach_memory))
+         hk_sync_note_memory_write(cmd, cs);
       return;
    }
    if (!agx_chip_g17_m5(dev->dev.chip)) {

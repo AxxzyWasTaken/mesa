@@ -11619,6 +11619,41 @@ test_pass_footprints_reverse_scan(void)
    }
 }
 
+static void
+test_g18g_native_barrier_narrowing(void)
+{
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G18G, true);
+   ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = true;
+   T("G18G enables hk_sync_image_class()", hk_sync_image_class(cmd));
+
+   /* Render 1 (attachment write only, no external memory write). */
+   struct hk_cs *r1 = add(cmd, false);
+
+   /* COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER | VERTEX_SHADER memory barrier
+    * narrows vertex tiling away from r1 (r1 wrote only attachments) while
+    * ordering r2's fragment stage after r1. */
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep, hk_sync_image_class(cmd));
+
+   struct hk_cs *r2 = add(cmd, false);
+   T("G18G COLOR_ATTACHMENT_OUTPUT -> VS|FS keeps r2 TA free of r1",
+     r2->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+   T("G18G COLOR_ATTACHMENT_OUTPUT -> VS|FS orders r2 fragment after r1",
+     r2->sync.dep[HK_SYNC_VDM].cut == r1);
+}
+
 int
 main(void)
 {
@@ -13461,6 +13496,7 @@ main(void)
    test_alias_bit_exact_va_bloom();
    test_m5_fs2cs_compute_coalesce();
    test_pass_footprints_reverse_scan();
+   test_g18g_native_barrier_narrowing();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

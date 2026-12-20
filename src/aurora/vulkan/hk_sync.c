@@ -1974,7 +1974,7 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    if ((src_kinds & render_kinds) &&
        (dst_kinds & (HK_SYNC_GFX | vtx_gate_kinds)) &&
-       agx_chip_agx3bc_path(chip)) {
+       agx_chip_agx3_path(chip)) {
       struct hk_sync_dep vtx = dep[HK_SYNC_VDM];
       vtx.cut = memory_cut(vtx.cut);
       if (vtx.prior & HK_SYNC_GFX)

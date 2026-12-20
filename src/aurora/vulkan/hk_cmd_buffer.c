@@ -3413,8 +3413,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
-      if (agx_chip_command_stream_generation(dev->dev.chip) ==
-          AGX_CS_GENERATION_AGX2)
+      if (agx_chip_is_agx3d(dev->dev.chip))
+         hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
+                                       hk_sync_image_class(cmd));
+      else if (agx_chip_command_stream_generation(dev->dev.chip) ==
+               AGX_CS_GENERATION_AGX2)
          hk_sync_barrier(cmd, src_kinds, dst_kinds);
       else
          hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
