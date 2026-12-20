@@ -138,7 +138,7 @@ static unsigned checks;
    ROW(agx_chip_native_indirect_compute(c), "0000 01110 0100 100000 0 0")       \
    ROW(agx_chip_indirect_geometry_flush(c), "0000 01110 0000 000000 0 0")       \
    ROW(agx_chip_cdm_wide_visibility(c), "0000 01110 0000 000000 0 0")           \
-   ROW(agx_chip_elide_app_dispatch_barrier(c), "0000 01110 0100 101111 0 0")    \
+   ROW(agx_chip_elide_app_dispatch_barrier(c), "0000 01110 0100 101111 1 0")    \
    ROW(agx_chip_usc_helper_table_slots(c, 0), "aaaa aaaaa aaaa 6aaaaa a a")     \
    ROW(agx_chip_usc_helper_table_slots(c, 6), "aaaa aaaaa aaaa 6aaaaa a a")     \
    ROW(agx_chip_usc_helper_table_slots(c, 10), "aaaa aaaaa aaaa aaaaaa a a")    \

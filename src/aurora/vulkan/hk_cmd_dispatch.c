@@ -981,6 +981,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       const bool upgrade_strong = cs->current == cs->strong_flush_end;
       if (upgrade_strong &&
           (!memory_scope || cs->current == cs->memory_flush_end)) {
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          cs->pending_ssbo_barrier_end = NULL;
          cs->pending_ssbo_image_flush = false;
          cs->has_unflushed_xfer_write = false;
@@ -1026,6 +1028,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                 sizeof(packed));
          cs->strong_flush_end = cs->current;
          cs->weak_barrier_end = NULL;
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          cs->pending_ssbo_barrier_end = NULL;
          cs->pending_ssbo_image_flush = false;
          cs->has_unflushed_xfer_write = false;
@@ -1308,8 +1312,11 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
       if (!full_cdm_barrier && !gfx_open && cs && cs->stats.cmds > 0 &&
           !cs->g18_dispatch_sealed && !cs->imm_writes.size &&
           !cs->query_reset_pending && !cs->timestamp.end.handle &&
-          !host_barrier)
+          !host_barrier) {
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          return false;
+      }
    }
 
    if (agx_chip_g17_m5(dev->dev.chip) && hk_fs2cs_enabled() &&
@@ -5323,7 +5330,32 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          rt_replay->word0_or = word0_or;
       }
    }
+   const bool is_trace_rays =
+      cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
+   const bool app_dispatch =
+      g18 && !rt_replay && !cmd->in_meta && !is_trace_rays &&
+      !HK_PERF(dev, FULLCDMBARRIER) &&
+      MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+           linked->b.agx3_spectpr_scratch_size) <=
+         HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   void *saved_cur = NULL;
+   if (app_dispatch && cs->app_dispatch_end &&
+       cs->current == cs->app_dispatch_end &&
+       cs->current == cs->strong_flush_end &&
+       cs->current != cs->alias_pin) {
+      saved_cur = cs->current;
+      cs->current =
+         (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      sink.data = (uint8_t *)cs->current;
+      sink.capacity += AGX3_CDM_BARRIER_SIZE;
+      cs->strong_flush_end = NULL;
+   }
    if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink)) {
+      if (saved_cur) {
+         cs->current = saved_cur;
+         cs->strong_flush_end = saved_cur;
+      }
       free(rt_replay);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -5332,7 +5364,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (g18) {
       /* Every G18G native launch ends in an inline flags=5 strong cache
        * flush. Record strong_flush_end so submit packing and visibility-flush
-       * checks see the trailing strong barrier. */
+       * checks see the trailing strong barrier, and app_dispatch_end so a
+       * following independent application dispatch can elide it. */
       cs->strong_flush_end = after_launch;
       cs->weak_barrier_end = NULL;
       /* Dependent dispatches share one stream (the strong barrier between
@@ -5343,6 +5376,10 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * rotates to a fresh stream (dispatch_grid's g18_dispatch_sealed
        * check). */
       const uint32_t batch_limit = HK_G18_BATCH_LAUNCHES;
+      cs->app_dispatch_end =
+         (app_dispatch && cs->stats.cmds + 1 < batch_limit) ? after_launch
+                                                            : NULL;
+      cs->overlap_precomp_end = NULL;
       /* rel31 (w7C's plan rule + w7P's validator semantics): the kernel
        * sizes the stream's compute plan (pool/SMA/counters) from these
        * resource words alone, and last-wins under-sizes a stream whose

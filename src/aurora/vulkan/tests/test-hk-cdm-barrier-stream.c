@@ -4670,6 +4670,56 @@ test_agx3_indirect_vdm_deferred_flush(void)
    }
 }
 
+static void
+test_g18g_app_dispatch_barrier_elision_guards(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   assert(agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G18G));
+
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cs.current = f.stream + 64;
+   f.cs.stats.cmds = 1;
+   f.cs.strong_flush_end = f.cs.current;
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+
+   /* 1. Pipeline barrier keeps an unsealed G18G compute stream open while
+    *    preserving the trailing strong flush and preventing the next
+    *    application dispatch from eliding it. */
+   VkMemoryBarrier2 mb;
+   VkDependencyInfo dep = make_ssbo_dep(&mb);
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(f.cmd.current_cs.cs == &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+
+   /* 2. hk_cdm_cache_flush() likewise keeps the existing strong flush in place
+    *    and clears app_dispatch_end so a following independent dispatch cannot
+    *    rewind across the flush. */
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   hk_cdm_cache_flush(&f.dev, &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+
+   /* 3. Full vkCmdPipelineBarrier2 outside a render pass clears
+    *    app_dispatch_end on an open unsealed G18G stream. */
+   f.cs.app_dispatch_end = f.cs.current;
+   f.cs.overlap_precomp_end = f.cs.current;
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+   assert(f.cmd.current_cs.cs == &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == NULL);
+   assert(f.cs.overlap_precomp_end == NULL);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -4684,6 +4734,7 @@ main(void)
    test_stream_open_limits();
    test_g18g_merge_control_streams_preserves_barrier_splits();
    test_g18g_inpass_and_render_pack_barriers();
+   test_g18g_app_dispatch_barrier_elision_guards();
    test_g17p_query_reset_skips_alias_site();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);

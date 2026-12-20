@@ -3359,6 +3359,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           * physical stream. */
          hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
+         if (cmd->current_cs.cs) {
+            cmd->current_cs.cs->app_dispatch_end = NULL;
+            cmd->current_cs.cs->overlap_precomp_end = NULL;
+         }
          return;
       }
 
@@ -3374,6 +3378,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cmd->state.barrier_stats.kept++;
          hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
                                        hk_sync_image_class(cmd));
+         if (cmd->current_cs.cs) {
+            cmd->current_cs.cs->app_dispatch_end = NULL;
+            cmd->current_cs.cs->overlap_precomp_end = NULL;
+         }
          return;
       }
 
@@ -10807,6 +10815,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       cs->strong_flush_end = after_launch;
       cs->weak_barrier_end = NULL;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &prog_res);
       if (cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES) {
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
@@ -12557,6 +12567,10 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
     * hk_CmdPipelineBarrier2() does outside a render pass. */
    if (any_xfer || any_gfx) {
       struct hk_cs *cs = cmd->current_cs.cs;
+      if (cs) {
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
+      }
       const bool alias_scope = hk_cmd_alias_scope(cmd);
       if (cs && hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);

@@ -1399,13 +1399,13 @@ agx_chip_start_stamps_ordered(enum agx_chip chip)
  * ordering barrier between them.  Vulkan orders dispatches only through
  * explicit barriers; every other record (internal launch, non-M5 indirect
  * launch, cache flush, link, stream end) still follows a barrier.  On the
- * native AGX3 CDM (G15, HAL200 and M5 HAL300) the barrier holds the next
+ * AGX3 CDM (G15, HAL200, M5 HAL300, and G18G) the barrier holds the next
  * launch until every kernel launched before it has finished; without it the
  * threadgroups of consecutive launches run side by side. */
 static inline bool
 agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 {
-   return agx_chip_agx3bc_path(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether Borealis exposes sparseResidency2Samples and sparseResidency4Samples.

@@ -2530,7 +2530,8 @@ main(void)
                                            true);
    test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,
                                            false);
-   test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_ALL, false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_OVERLAP,
+                                           false);
    test_fill_uint4_vectorized_64b_tails();
    test_zero_init_compressed_transition(AGX_CHIP_G14G);
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
