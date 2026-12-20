@@ -10704,6 +10704,64 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
    return true;
 }
 
+/* On AGX2 (layer_as_varying == false), interpolate_at_offset() must test the
+ * hardware constant-plane marker in A (exponent <= 1 && significand != 0)
+ * rather than nir_fisnormal(cf.xy), which falsely drops horizontal/vertical
+ * line gradients where B == 0.0 and A has bit 0 set. */
+static bool
+test_agx2_interpolate_at_offset_uses_cf_constant_marker(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2-interp-offset-marker");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_def *bary = nir_load_barycentric_at_offset(
+      &b, 32, nir_imm_vec2(&b, 0.25f, -0.25f),
+      .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+   nir_def *val = nir_load_interpolated_input(
+      &b, 1, 32, bary, nir_imm_int(&b, 0),
+      .dest_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   fs_store_colour(&b, nir_vec4(&b, val, val, val, nir_imm_float(&b, 1.0f)));
+
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
+
+   bool saw_fisnormal = false;
+   bool saw_exp_mask = false;
+   bool saw_sig_mask = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_fisnormal)
+               saw_fisnormal = true;
+            if (alu->op == nir_op_iand) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  if (!nir_src_is_const(alu->src[s].src))
+                     continue;
+                  uint32_t imm = nir_src_as_uint(alu->src[s].src);
+                  if (imm == 0x7f800000u)
+                     saw_exp_mask = true;
+                  if (imm == 0x007fffffu)
+                     saw_sig_mask = true;
+               }
+            }
+         }
+      }
+   }
+
+   ralloc_free(b.shader);
+   if (saw_fisnormal || !saw_exp_mask || !saw_sig_mask) {
+      fprintf(stderr, "agx2 interpolate_at_offset marker: fisnormal=%d exp=%d sig=%d\n",
+              saw_fisnormal, saw_exp_mask, saw_sig_mask);
+      return false;
+   }
+   return true;
+}
+
 static bool
 compile_agx3b_fs_part(nir_shader *s, struct agx_shader_part *part)
 {
@@ -12024,6 +12082,7 @@ main(int argc, char **argv)
    RUN(test_agx3_vertex_set_pointer_uniform_halfs);
    RUN(test_agx3_packed_byte_word_tile_store);
    RUN(test_agx3_native_interpolate_at_offset_pixel_coord);
+   RUN(test_agx2_interpolate_at_offset_uses_cf_constant_marker);
    RUN(test_agx3d_texture_early_lowering);
    RUN(test_g17p_buffer_image_bounds);
    RUN(test_agx3c_vbo_packed_zero_select);
