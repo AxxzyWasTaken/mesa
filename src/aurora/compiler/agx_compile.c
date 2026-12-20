@@ -11143,6 +11143,32 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          agx_index val = nir_src_is_const(instr->src[1].src) ? s2 : s1;
          return agx_mov_to(b, dst, val);
       }
+
+      /* Late control-flow simplification can reintroduce a 64-bit select
+       * after nir_lower_int64. ICMPSEL only selects up to one 32-bit word.
+       * Keep the predicate and arm order identical for both words.
+       */
+      if (sz == 64) {
+         agx_index words[2];
+         for (unsigned i = 0; i < 2; ++i) {
+            agx_index arm[2] = {s1, s2};
+            for (unsigned j = 0; j < 2; ++j) {
+               if (nir_src_is_const(instr->src[j + 1].src)) {
+                  uint64_t imm = nir_alu_src_as_uint(instr->src[j + 1]);
+                  arm[j] = agx_mov_imm(b, 32, (uint32_t)(imm >> (32 * i)));
+               } else {
+                  agx_index src = arm[j];
+                  arm[j] = agx_temp(b->shader, AGX_SIZE_32);
+                  agx_subdivide_to(b, arm[j], src, i);
+               }
+            }
+
+            words[i] = agx_temp(b->shader, AGX_SIZE_32);
+            agx_icmpsel_to(b, words[i], s0, i0, arm[1], arm[0], AGX_ICOND_UEQ);
+         }
+         return agx_emit_collect_to(b, dst, 2, words);
+      }
+
       return agx_icmpsel_to(b, dst, s0, i0, s2, s1, AGX_ICOND_UEQ);
 
    case nir_op_i2i32: {
