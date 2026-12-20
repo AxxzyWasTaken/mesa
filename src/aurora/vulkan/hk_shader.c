@@ -18845,6 +18845,9 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
+         case nir_intrinsic_image_deref_input_attachment_load:
+         case nir_intrinsic_image_deref_depth_input_attachment_load:
+         case nir_intrinsic_image_deref_stencil_input_attachment_load:
          case nir_intrinsic_image_deref_load:
          case nir_intrinsic_image_deref_sparse_load:
          case nir_intrinsic_image_deref_store:
@@ -18876,7 +18879,9 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
          if (!eligible)
             continue;
 
-         if (intr->intrinsic != nir_intrinsic_image_deref_load) {
+         const bool is_ia_load =
+            intr->intrinsic == nir_intrinsic_image_deref_input_attachment_load;
+         if (!is_ia_load && intr->intrinsic != nir_intrinsic_image_deref_load) {
             eligible = false;
             continue;
          }
@@ -18888,7 +18893,17 @@ hk_nir_scan_input_attachments(const nir_shader *nir,
             continue;
          }
 
-         const unsigned ia_idx = base_var->data.index + elem;
+         unsigned ia_idx;
+         if (is_ia_load) {
+            if (!nir_src_is_const(intr->src[3])) {
+               eligible = false;
+               continue;
+            }
+            ia_idx = (unsigned)nir_intrinsic_base(intr) +
+                     nir_src_as_uint(intr->src[3]);
+         } else {
+            ia_idx = base_var->data.index + elem;
+         }
          if (ia_idx >= HK_MAX_RTS || base_var->data.descriptor_set >= HK_MAX_SETS ||
              base_var->data.binding > UINT16_MAX) {
             eligible = false;
@@ -18985,7 +19000,9 @@ hk_nir_lower_input_attachments_to_outputs(nir_shader *nir)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_image_deref_load)
+         const bool is_ia_load =
+            intr->intrinsic == nir_intrinsic_image_deref_input_attachment_load;
+         if (!is_ia_load && intr->intrinsic != nir_intrinsic_image_deref_load)
             continue;
 
          nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
@@ -19023,7 +19040,11 @@ hk_nir_lower_input_attachments_to_outputs(nir_shader *nir)
             break;
          }
 
-         const unsigned ia_idx = var->data.index + elem;
+         const unsigned ia_idx =
+            is_ia_load
+               ? (unsigned)nir_intrinsic_base(intr) +
+                    nir_src_as_uint(intr->src[3])
+               : var->data.index + elem;
          nir_io_semantics sem = {
             .location = FRAG_RESULT_DATA0 + ia_idx,
             .num_slots = 1,
