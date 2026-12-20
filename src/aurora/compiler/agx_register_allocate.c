@@ -1467,69 +1467,135 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
       return NULL;
 
    unsigned nr_blocks = 0;
-   agx_foreach_block(ctx, block)
-      nr_blocks = MAX2(nr_blocks, block->index + 1);
-
-   bool *in_loop = calloc(MAX2(nr_blocks, 1u), sizeof(bool));
-   uint16_t *alu_uses = calloc(ctx->alloc, sizeof(uint16_t));
-   uint32_t *split_parent = malloc(ctx->alloc * sizeof(uint32_t));
-   uint8_t *split_offset = calloc(ctx->alloc, sizeof(uint8_t));
-   uint32_t *phi_init = malloc(ctx->alloc * sizeof(uint32_t));
-   struct g17p_coread_entry *table =
-      calloc(ctx->alloc, sizeof(struct g17p_coread_entry));
-   if (!in_loop || !alu_uses || !split_parent || !split_offset || !phi_init ||
-       !table) {
-      free(in_loop);
-      free(alu_uses);
-      free(split_parent);
-      free(split_offset);
-      free(phi_init);
-      free(table);
-      return NULL;
-   }
-
-   for (unsigned i = 0; i < ctx->alloc; ++i) {
-      split_parent[i] = UINT32_MAX;
-      phi_init[i] = UINT32_MAX;
-   }
-
    bool any_loop = false;
+   bool has_split = false;
+   bool has_multi_src_alu = false;
    agx_foreach_block(ctx, block) {
-      agx_foreach_successor(block, succ) {
-         if (succ->loop_header && succ->index <= block->index) {
-            any_loop = true;
-            for (unsigned i = succ->index; i <= block->index && i < nr_blocks; ++i)
-               in_loop[i] = true;
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+      if (!any_loop) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index <= block->index) {
+               any_loop = true;
+               break;
+            }
          }
       }
-      if (block->loop_header) {
-         agx_foreach_phi_in_block(block, phi) {
-            if (phi->dest[0].type != AGX_INDEX_NORMAL || phi->dest[0].memory ||
-                classes[phi->dest[0].value] != RA_GPR)
-               continue;
-            unsigned pred_idx = 0;
-            agx_foreach_predecessor(block, pred) {
-               if ((*pred)->index < block->index && pred_idx < phi->nr_srcs) {
-                  agx_index s = phi->src[pred_idx];
-                  if (s.type == AGX_INDEX_NORMAL && !s.memory &&
-                      classes[s.value] == RA_GPR &&
-                      ncomps[s.value] == ncomps[phi->dest[0].value]) {
-                     phi_init[phi->dest[0].value] = s.value;
-                     break;
-                  }
-               }
-               pred_idx++;
+      if (!has_split || !has_multi_src_alu) {
+         agx_foreach_instr_in_block(block, I) {
+            if (!has_split && I->op == AGX_OPCODE_SPLIT &&
+                I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                classes[I->src[0].value] == RA_GPR) {
+               has_split = true;
             }
+            if (!has_multi_src_alu && agx_is_alu(I) && I->nr_srcs >= 2)
+               has_multi_src_alu = true;
+            if (has_split && has_multi_src_alu)
+               break;
          }
       }
    }
    if (has_loop_out)
       *has_loop_out = any_loop;
+   if (!has_multi_src_alu)
+      return NULL;
+
+   const unsigned blk_sz = MAX2(nr_blocks, 1u);
+   bool stack_in_loop[128];
+   uint16_t stack_alu_uses[1024];
+   uint32_t stack_split_parent[1024];
+   uint8_t stack_split_offset[1024];
+   uint32_t stack_phi_init[1024];
+
+   bool *in_loop = !any_loop ? NULL
+                             : (blk_sz <= ARRAY_SIZE(stack_in_loop)
+                                   ? stack_in_loop
+                                   : calloc(blk_sz, sizeof(bool)));
+   uint16_t *alu_uses = ctx->alloc <= ARRAY_SIZE(stack_alu_uses)
+                           ? stack_alu_uses
+                           : calloc(ctx->alloc, sizeof(uint16_t));
+   uint32_t *split_parent =
+      !has_split ? NULL
+                 : (ctx->alloc <= ARRAY_SIZE(stack_split_parent)
+                       ? stack_split_parent
+                       : malloc(ctx->alloc * sizeof(uint32_t)));
+   uint8_t *split_offset =
+      !has_split ? NULL
+                 : (ctx->alloc <= ARRAY_SIZE(stack_split_offset)
+                       ? stack_split_offset
+                       : calloc(ctx->alloc, sizeof(uint8_t)));
+   uint32_t *phi_init =
+      !any_loop ? NULL
+                : (ctx->alloc <= ARRAY_SIZE(stack_phi_init)
+                      ? stack_phi_init
+                      : malloc(ctx->alloc * sizeof(uint32_t)));
+   struct g17p_coread_entry *table =
+      calloc(ctx->alloc, sizeof(struct g17p_coread_entry));
+   if ((any_loop && (!in_loop || !phi_init)) || !alu_uses ||
+       (has_split && (!split_parent || !split_offset)) || !table) {
+      if (in_loop != stack_in_loop)
+         free(in_loop);
+      if (alu_uses != stack_alu_uses)
+         free(alu_uses);
+      if (split_parent != stack_split_parent)
+         free(split_parent);
+      if (split_offset != stack_split_offset)
+         free(split_offset);
+      if (phi_init != stack_phi_init)
+         free(phi_init);
+      free(table);
+      return NULL;
+   }
+
+   if (in_loop == stack_in_loop)
+      memset(stack_in_loop, 0, blk_sz * sizeof(bool));
+   if (alu_uses == stack_alu_uses)
+      memset(stack_alu_uses, 0, ctx->alloc * sizeof(uint16_t));
+   if (split_offset == stack_split_offset)
+      memset(stack_split_offset, 0, ctx->alloc * sizeof(uint8_t));
+   if (has_split) {
+      for (unsigned i = 0; i < ctx->alloc; ++i)
+         split_parent[i] = UINT32_MAX;
+   }
+   if (any_loop) {
+      for (unsigned i = 0; i < ctx->alloc; ++i)
+         phi_init[i] = UINT32_MAX;
+
+      agx_foreach_block(ctx, block) {
+         agx_foreach_successor(block, succ) {
+            if (succ->loop_header && succ->index <= block->index) {
+               for (unsigned i = succ->index; i <= block->index && i < nr_blocks;
+                    ++i)
+                  in_loop[i] = true;
+            }
+         }
+         if (block->loop_header) {
+            agx_foreach_phi_in_block(block, phi) {
+               if (phi->dest[0].type != AGX_INDEX_NORMAL ||
+                   phi->dest[0].memory ||
+                   classes[phi->dest[0].value] != RA_GPR)
+                  continue;
+               unsigned pred_idx = 0;
+               agx_foreach_predecessor(block, pred) {
+                  if ((*pred)->index < block->index && pred_idx < phi->nr_srcs) {
+                     agx_index s = phi->src[pred_idx];
+                     if (s.type == AGX_INDEX_NORMAL && !s.memory &&
+                         classes[s.value] == RA_GPR &&
+                         ncomps[s.value] == ncomps[phi->dest[0].value]) {
+                        phi_init[phi->dest[0].value] = s.value;
+                        break;
+                     }
+                  }
+                  pred_idx++;
+               }
+            }
+         }
+      }
+   }
 
    /* Count ALU reads per SSA (re-read operands carry the highest conflict cost)
     * and map SPLIT destinations back to their vector producer + half offset. */
    agx_foreach_instr_global(ctx, I) {
-      if (I->op == AGX_OPCODE_SPLIT &&
+      if (has_split && I->op == AGX_OPCODE_SPLIT &&
           I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
           classes[I->src[0].value] == RA_GPR) {
          unsigned width = agx_size_align_16(agx_split_width(I));
@@ -1554,7 +1620,8 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
    }
 
    agx_foreach_block(ctx, block) {
-      const bool block_in_loop = block->index < nr_blocks && in_loop[block->index];
+      const bool block_in_loop =
+         any_loop && block->index < nr_blocks && in_loop[block->index];
       const uint16_t base_w = block_in_loop ? 8u : 1u;
       unsigned prev_dst = UINT32_MAX;
       unsigned prev_acc = UINT32_MAX;
@@ -1657,10 +1724,10 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 
                /* Propagate to vector producers of SPLIT lanes so multi-word
                 * loads (e.g. vec4 weights) choose non-conflicting alignments. */
-               if (split_parent[a] != UINT32_MAX)
+               if (has_split && split_parent[a] != UINT32_MAX)
                   g17p_coread_add_edge(table, split_parent[a], b,
                                        split_offset[a], w);
-               if (split_parent[b] != UINT32_MAX)
+               if (has_split && split_parent[b] != UINT32_MAX)
                   g17p_coread_add_edge(table, split_parent[b], a,
                                        split_offset[b], w);
             }
@@ -1668,11 +1735,16 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
       }
    }
 
-   free(in_loop);
-   free(alu_uses);
-   free(split_parent);
-   free(split_offset);
-   free(phi_init);
+   if (in_loop != stack_in_loop)
+      free(in_loop);
+   if (alu_uses != stack_alu_uses)
+      free(alu_uses);
+   if (split_parent != stack_split_parent)
+      free(split_parent);
+   if (split_offset != stack_split_offset)
+      free(split_offset);
+   if (phi_init != stack_phi_init)
+      free(phi_init);
    return table;
 }
 
@@ -2866,9 +2938,14 @@ texture_region_retired(struct ra_ctx *rctx, agx_instr *I, unsigned reg,
              value.reg >= reg + count ||
              reg >= value.reg + rctx->ncomps[value.value])
             continue;
-         BITSET_WORD *alias = BITSET_CALLOC(rctx->shader->alloc);
+         BITSET_DECLARE(stack_alias, 1024);
+         BITSET_WORD *alias = rctx->shader->alloc <= 1024
+                                 ? stack_alias
+                                 : BITSET_CALLOC(rctx->shader->alloc);
          if (!alias)
             return false;
+         if (alias == stack_alias)
+            memset(stack_alias, 0, BITSET_BYTES(rctx->shader->alloc));
          BITSET_SET(alias, value.value);
          bool retired = false;
          for (struct list_head *node = producer->link.next; node != &I->link;
@@ -2899,7 +2976,8 @@ texture_region_retired(struct ra_ctx *rctx, agx_instr *I, unsigned reg,
                break;
             }
          }
-         free(alias);
+         if (alias != stack_alias)
+            free(alias);
          if (!retired)
             return false;
       }
@@ -2917,12 +2995,22 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    model.used_regs[RA_GPR] = used;
    model.touched_ssa = NULL;
    model.touched_async = NULL;
-   model.ssa_to_reg = mem_dup(rctx->ssa_to_reg,
-                             rctx->shader->alloc * sizeof(uint16_t));
-   model.visited = mem_dup(rctx->visited,
-                           BITSET_BYTES(rctx->shader->alloc));
-   model.phi_web = mem_dup(rctx->phi_web,
-                           rctx->shader->alloc * sizeof(struct phi_web_node));
+   const unsigned alloc = rctx->shader->alloc;
+   uint16_t stack_ssa_to_reg[1024];
+   BITSET_DECLARE(stack_visited, 1024);
+   struct phi_web_node stack_phi_web[1024];
+   if (alloc <= ARRAY_SIZE(stack_ssa_to_reg)) {
+      memcpy(stack_ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
+      model.ssa_to_reg = stack_ssa_to_reg;
+      memcpy(stack_visited, rctx->visited, BITSET_BYTES(alloc));
+      model.visited = stack_visited;
+      memcpy(stack_phi_web, rctx->phi_web, alloc * sizeof(struct phi_web_node));
+      model.phi_web = stack_phi_web;
+   } else {
+      model.ssa_to_reg = mem_dup(rctx->ssa_to_reg, alloc * sizeof(uint16_t));
+      model.visited = mem_dup(rctx->visited, BITSET_BYTES(alloc));
+      model.phi_web = mem_dup(rctx->phi_web, alloc * sizeof(struct phi_web_node));
+   }
    unsigned footprint = *rctx->count[RA_GPR], moves = 0;
    model.count[RA_GPR] = &footprint;
    model.transient_texture_used = true;
@@ -3033,9 +3121,12 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    *peak = footprint;
    *copies = moves;
 done:
-   free(model.ssa_to_reg);
-   free(model.visited);
-   free(model.phi_web);
+   if (model.ssa_to_reg != stack_ssa_to_reg)
+      free(model.ssa_to_reg);
+   if (model.visited != stack_visited)
+      free(model.visited);
+   if (model.phi_web != stack_phi_web)
+      free(model.phi_web);
    return ok;
 }
 
@@ -3098,12 +3189,22 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    model.used_regs[RA_GPR] = used;
    model.touched_ssa = NULL;
    model.touched_async = NULL;
-   model.ssa_to_reg = mem_dup(rctx->ssa_to_reg,
-                             rctx->shader->alloc * sizeof(uint16_t));
-   model.visited = mem_dup(rctx->visited,
-                           BITSET_BYTES(rctx->shader->alloc));
-   model.phi_web = mem_dup(rctx->phi_web,
-                           rctx->shader->alloc * sizeof(struct phi_web_node));
+   const unsigned alloc = rctx->shader->alloc;
+   uint16_t stack_ssa_to_reg[1024];
+   BITSET_DECLARE(stack_visited, 1024);
+   struct phi_web_node stack_phi_web[1024];
+   if (alloc <= ARRAY_SIZE(stack_ssa_to_reg)) {
+      memcpy(stack_ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
+      model.ssa_to_reg = stack_ssa_to_reg;
+      memcpy(stack_visited, rctx->visited, BITSET_BYTES(alloc));
+      model.visited = stack_visited;
+      memcpy(stack_phi_web, rctx->phi_web, alloc * sizeof(struct phi_web_node));
+      model.phi_web = stack_phi_web;
+   } else {
+      model.ssa_to_reg = mem_dup(rctx->ssa_to_reg, alloc * sizeof(uint16_t));
+      model.visited = mem_dup(rctx->visited, BITSET_BYTES(alloc));
+      model.phi_web = mem_dup(rctx->phi_web, alloc * sizeof(struct phi_web_node));
+   }
    unsigned footprint = *rctx->count[RA_GPR];
    model.count[RA_GPR] = &footprint;
    bool ok = false;
@@ -3164,9 +3265,12 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       assign_regs(&model, next->dest[0], chosen);
    }
 done:
-   free(model.ssa_to_reg);
-   free(model.visited);
-   free(model.phi_web);
+   if (model.ssa_to_reg != stack_ssa_to_reg)
+      free(model.ssa_to_reg);
+   if (model.visited != stack_visited)
+      free(model.visited);
+   if (model.phi_web != stack_phi_web)
+      free(model.phi_web);
    if (ok) {
       unsigned candidate_peak, baseline_peak, candidate_copies, baseline_copies;
       ok = standard != ~0u &&
@@ -3732,7 +3836,12 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
       unsigned pred_index = agx_predecessor_index(succ, block);
 
       /* Create a parallel copy lowering all the phi nodes */
-      struct agx_copy *copies = calloc(sizeof(*copies), nr_phi);
+      struct agx_copy stack_copies[64];
+      struct agx_copy *copies = nr_phi <= ARRAY_SIZE(stack_copies)
+                                   ? stack_copies
+                                   : calloc(sizeof(*copies), nr_phi);
+      if (copies == stack_copies)
+         memset(stack_copies, 0, nr_phi * sizeof(*copies));
 
       unsigned i = 0;
 
@@ -3816,7 +3925,8 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
 
       agx_emit_parallel_copies_temp(&b, copies, nr_phi, temp);
 
-      free(copies);
+      if (copies != stack_copies)
+         free(copies);
    }
 }
 
@@ -4120,9 +4230,13 @@ pair_peer_publication_consumed_early(agx_context *ctx, unsigned value)
          if (agx_texture_resource(sample) != P->imm || sample->nr_dests != 1 ||
              sample->dest[0].type != AGX_INDEX_NORMAL)
             continue;
-         BITSET_WORD *result = BITSET_CALLOC(ctx->alloc);
+         BITSET_DECLARE(stack_result, 1024);
+         BITSET_WORD *result =
+            ctx->alloc <= 1024 ? stack_result : BITSET_CALLOC(ctx->alloc);
          if (!result)
             return false;
+         if (result == stack_result)
+            memset(stack_result, 0, BITSET_BYTES(ctx->alloc));
          BITSET_SET(result, sample->dest[0].value);
          for (struct list_head *next_node = sample->link.next;
               next_node != &block->instructions; next_node = next_node->next) {
@@ -4144,7 +4258,8 @@ pair_peer_publication_consumed_early(agx_context *ctx, unsigned value)
                        use_info->schedule_class == AGX_SCHEDULE_CLASS_NONE;
             break;
          }
-         free(result);
+         if (result != stack_result)
+            free(result);
          break;
       }
       if (!consumed)
@@ -4990,24 +5105,51 @@ agx_ra(agx_context *ctx)
    if (ctx->alloc > 0 && !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);
-         if (block->loop_header)
-            any_loop_header = true;
+         if (block->loop_header && !any_loop_header) {
+            agx_foreach_phi_in_block(block, phi) {
+               any_loop_header = true;
+               break;
+            }
+         }
       }
    }
 
    agx_instr **rmw_phi = NULL;
    unsigned *loop_last = NULL;
    if (any_loop_header) {
+      const unsigned blk_sz = MAX2(nr_blocks, 1u);
+      int32_t stack_innermost_hdr[128];
+      unsigned stack_innermost_span[128];
+      agx_instr *stack_rmw_defs[1024];
+      unsigned stack_def_blk[1024];
+      uint32_t stack_use_cnt[1024];
+
       rmw_phi = calloc(ctx->alloc, sizeof(*rmw_phi));
-      loop_last = calloc(MAX2(nr_blocks, 1u), sizeof(unsigned));
-      int32_t *innermost_hdr = malloc(MAX2(nr_blocks, 1u) * sizeof(int32_t));
-      unsigned *innermost_span = malloc(MAX2(nr_blocks, 1u) * sizeof(unsigned));
-      agx_instr **rmw_defs = calloc(ctx->alloc, sizeof(*rmw_defs));
-      unsigned *def_blk = calloc(ctx->alloc, sizeof(unsigned));
-      uint32_t *use_cnt = calloc(ctx->alloc, sizeof(uint32_t));
+      loop_last = calloc(blk_sz, sizeof(unsigned));
+      int32_t *innermost_hdr = blk_sz <= ARRAY_SIZE(stack_innermost_hdr)
+                                  ? stack_innermost_hdr
+                                  : malloc(blk_sz * sizeof(int32_t));
+      unsigned *innermost_span = blk_sz <= ARRAY_SIZE(stack_innermost_span)
+                                    ? stack_innermost_span
+                                    : malloc(blk_sz * sizeof(unsigned));
+      agx_instr **rmw_defs = ctx->alloc <= ARRAY_SIZE(stack_rmw_defs)
+                                ? stack_rmw_defs
+                                : calloc(ctx->alloc, sizeof(*rmw_defs));
+      unsigned *def_blk = ctx->alloc <= ARRAY_SIZE(stack_def_blk)
+                             ? stack_def_blk
+                             : calloc(ctx->alloc, sizeof(unsigned));
+      uint32_t *use_cnt = ctx->alloc <= ARRAY_SIZE(stack_use_cnt)
+                             ? stack_use_cnt
+                             : calloc(ctx->alloc, sizeof(uint32_t));
       if (rmw_phi && loop_last && innermost_hdr && innermost_span && rmw_defs &&
           def_blk && use_cnt) {
-         for (unsigned i = 0; i < MAX2(nr_blocks, 1u); ++i) {
+         if (rmw_defs == stack_rmw_defs)
+            memset(stack_rmw_defs, 0, ctx->alloc * sizeof(*rmw_defs));
+         if (def_blk == stack_def_blk)
+            memset(stack_def_blk, 0, ctx->alloc * sizeof(unsigned));
+         if (use_cnt == stack_use_cnt)
+            memset(stack_use_cnt, 0, ctx->alloc * sizeof(uint32_t));
+         for (unsigned i = 0; i < blk_sz; ++i) {
             innermost_hdr[i] = -1;
             innermost_span[i] = UINT_MAX;
          }
@@ -5185,11 +5327,16 @@ agx_ra(agx_context *ctx)
             }
          }
       }
-      free(innermost_hdr);
-      free(innermost_span);
-      free(rmw_defs);
-      free(def_blk);
-      free(use_cnt);
+      if (innermost_hdr != stack_innermost_hdr)
+         free(innermost_hdr);
+      if (innermost_span != stack_innermost_span)
+         free(innermost_span);
+      if (rmw_defs != stack_rmw_defs)
+         free(rmw_defs);
+      if (def_blk != stack_def_blk)
+         free(def_blk);
+      if (use_cnt != stack_use_cnt)
+         free(use_cnt);
    }
 
    /* Group the phi webs that make up the operands of matrix multiplies */
@@ -5197,12 +5344,21 @@ agx_ra(agx_context *ctx)
    util_dynarray_init(&matrix_groups, NULL);
    uint16_t *web_matrix_group = NULL;
    bool any_matrix = false;
-   agx_foreach_instr_global(ctx, I)
-      any_matrix |= I->op == AGX_OPCODE_MATMAD16_AGX3 ||
-                    I->op == AGX_OPCODE_MATMAD8_AGX3;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MATMAD16_AGX3 ||
+          I->op == AGX_OPCODE_MATMAD8_AGX3) {
+         any_matrix = true;
+         break;
+      }
+   }
 
    if (any_matrix) {
-      agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
+      agx_instr *stack_defs[1024];
+      agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                            ? stack_defs
+                            : calloc(ctx->alloc, sizeof(*defs));
+      if (defs == stack_defs)
+         memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
       web_matrix_group = calloc(ctx->alloc, sizeof(*web_matrix_group));
 
       agx_foreach_instr_global(ctx, I) {
@@ -5266,7 +5422,8 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      free(defs);
+      if (defs != stack_defs)
+         free(defs);
    }
 
    unsigned max_ncomps = 1;
@@ -5662,9 +5819,13 @@ agx_ra(agx_context *ctx)
     * to a NIR invariant, so we do not need special handling for this.
     */
    BITSET_WORD *dest_read = any_enter_query_m5 ? agx_values_read(ctx) : NULL;
+   uint16_t stack_pred_ssa_to_reg[1024];
    uint16_t *pred_ssa_to_reg =
-      !list_is_singular(&ctx->blocks) ? malloc(ctx->alloc * sizeof(uint16_t))
-                                      : NULL;
+      list_is_singular(&ctx->blocks)
+         ? NULL
+         : (ctx->alloc <= ARRAY_SIZE(stack_pred_ssa_to_reg)
+               ? stack_pred_ssa_to_reg
+               : malloc(ctx->alloc * sizeof(uint16_t)));
    BITSET_WORD *hdr_phi_targets =
       (any_loop_header && loop_last && nr_blocks)
          ? calloc((size_t)nr_blocks * BITSET_WORDS(AGX_NUM_REGS),
@@ -5935,7 +6096,8 @@ cleanup:
       util_dynarray_fini(&touched_ra[0]);
       free(touched_ra);
    }
-   free(pred_ssa_to_reg);
+   if (pred_ssa_to_reg != stack_pred_ssa_to_reg)
+      free(pred_ssa_to_reg);
    free(rmw_phi);
    free(loop_last);
    free(hdr_phi_targets);
