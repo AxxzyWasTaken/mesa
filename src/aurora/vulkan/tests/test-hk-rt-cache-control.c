@@ -2191,10 +2191,8 @@ test_rt_small_readonly_array_bcsel(void)
    ci.pGroups = groups;
    ci.maxPipelineRayRecursionDepth = 1;
 
-   /* 1. Default HK_M5_RT_SMALL_ARRAY_BCSEL=1 eliminates all scratch from both
-    * stages (0 load_scratch/store_scratch, scratch_size == 0) and populates
-    * the pipeline cache. */
-   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   /* 1. Always-on small-array bcsel lowering eliminates all scratch from both
+    * stages (0 load_scratch/store_scratch, scratch_size == 0). */
    VkPipeline p = VK_NULL_HANDLE;
    capture_last_nir = true;
    CHECK(create(pch, &ci, &p) == VK_SUCCESS);
@@ -2221,28 +2219,9 @@ test_rt_small_readonly_array_bcsel(void)
    captured_nir = NULL;
    destroy(p);
 
-   /* 2. Switching to HK_M5_RT_SMALL_ARRAY_BCSEL=0 MUST miss the cache (distinct
-    * cache key) and keep the dynamic scratch arrays. */
-   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   /* 2. Verify pipeline cache hit on FAIL on the cache-supported default chip. */
    VkRayTracingPipelineCreateInfoKHR fail_ci = ci;
    fail_ci.flags = FAIL;
-   CHECK(create(pch, &fail_ci, &p) == VK_PIPELINE_COMPILE_REQUIRED);
-
-   capture_last_nir = true;
-   CHECK(create(pch, &ci, &p) == VK_SUCCESS);
-   capture_last_nir = false;
-   CHECK(captured_nir != NULL);
-   CHECK(captured_nir->scratch_size >= 32);
-   CHECK(rt(p)->stages[0]->bcsel_exp == 0);
-   CHECK(rt(p)->stages[1]->bcsel_exp == 0);
-   ralloc_free(captured_nir);
-   captured_nir = NULL;
-   destroy(p);
-
-   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
-
-   /* 3. Verify cache-key isolation on the cache-supported default chip (G17P):
-    * HK_M5_RT_SMALL_ARRAY_BCSEL=1 hits on FAIL, while =0 must miss. */
    dev.dev.chip = saved_chip;
    dev.m5_native_as = saved_m5_as;
    dev.m5_rt = saved_m5_rt;
@@ -2250,14 +2229,11 @@ test_rt_small_readonly_array_bcsel(void)
    destroy(p);
    CHECK(create(pch, &fail_ci, &p) == VK_SUCCESS);
    destroy(p);
-   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
-   CHECK(create(pch, &fail_ci, &p) == VK_PIPELINE_COMPILE_REQUIRED);
-   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
 
    vk_pipeline_cache_destroy(pc, NULL);
    ralloc_free(rgen_nir);
    ralloc_free(chit_nir);
-   puts("PASS: RT stage small read-only-dynamic array bcsel lowering and cache key");
+   puts("PASS: RT stage small read-only-dynamic array bcsel lowering and pipeline cache");
 }
 
 static void

@@ -137,10 +137,6 @@ bool hk_nir_lower_m5_ray_queries_ex(struct nir_shader *shader,
                                     const struct hk_m5_rt_hw_config *hw,
                                     bool short_stack);
 
-/* Opt-out toggle for small read-only-dynamic RT array bcsel expansion
- * (HK_M5_RT_SMALL_ARRAY_BCSEL, default true). */
-bool hk_m5_rt_small_array_bcsel_enabled(void);
-
 /* Lower small read-only-dynamic function_temp arrays (<= 4 elements, <= 64 B,
  * zero dynamic stores, no escaping deref uses) into direct loads combined via
  * bcsel so nir_lower_vars_to_ssa can eliminate them before explicit-type

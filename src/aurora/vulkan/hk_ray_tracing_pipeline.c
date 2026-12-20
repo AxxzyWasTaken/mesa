@@ -3918,8 +3918,6 @@ hk_park_ray_query_vars(nir_shader *nir, bool park)
 
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_partial_scratch_promo,
                            "HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)
-DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_large_constants,
-                           "HK_M5_RT_LARGE_CONSTANTS", true)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
                            "HK_M5_RT_SCRATCH_STATS", false)
 
@@ -4080,18 +4078,15 @@ hk_compile_ray_tracing_stages(
        * them as scratch slots, matching ordinary compute shaders in
        * hk_preprocess_nir_internal().  hk_call_ray_tracing_stage() merges each
        * stage's constant_data into the megakernel and rebases load_constant. */
-      if (debug_get_option_hk_m5_rt_large_constants()) {
-         NIR_PASS(_, nir, nir_opt_large_constants,
-                  glsl_get_natural_size_align_bytes, 32);
-      }
+      NIR_PASS(_, nir, nir_opt_large_constants,
+               glsl_get_natural_size_align_bytes, 32);
 
       /* Lower small read-only-dynamic runtime temp arrays (<= 4 elements,
        * <= 64 B, 0 dynamic stores) to bcsel ladders before explicit-type
        * lowering claims them as thread-private scratch slots, matching
        * agx_preprocess_nir()'s small-array lowering for compute/graphics. */
       unsigned stage_bcsel_exp = 0;
-      if (hk_m5_rt_small_array_bcsel_enabled() &&
-          hk_nir_lower_small_readonly_temp_arrays(nir, &stage_bcsel_exp)) {
+      if (hk_nir_lower_small_readonly_temp_arrays(nir, &stage_bcsel_exp)) {
          NIR_PASS(_, nir, nir_lower_vars_to_ssa);
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -5470,13 +5465,6 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
                                 sizeof(lib->groups[g].handle.index));
       }
    }
-   const uint8_t rt_large_constants =
-      debug_get_option_hk_m5_rt_large_constants() ? 1 : 0;
-   _mesa_blake3_update(&hash, &rt_large_constants, sizeof(rt_large_constants));
-   const uint8_t rt_small_array_bcsel =
-      hk_m5_rt_small_array_bcsel_enabled() ? 1 : 0;
-   _mesa_blake3_update(&hash, &rt_small_array_bcsel,
-                       sizeof(rt_small_array_bcsel));
    _mesa_blake3_final(&hash, key);
 }
 
