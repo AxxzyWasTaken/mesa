@@ -4827,7 +4827,7 @@ agx_ra(agx_context *ctx)
          uint64_t weighted_spill_ops = 0, weighted_samples = 0;
          bool excessive = false;
          const bool reject_loop_spill =
-            ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+            ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
             !ctx->key->dev.emit_agx3d;
 
@@ -6285,13 +6285,12 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
                continue;
 
             const unsigned comps = util_bitcount(I->mask);
-            /* An optional tight occupancy cap never pays for hot-loop TPS
-             * spills or reloads: reject any RA spill/fill inside a loop on
-             * DENSE/TIGHT caps so the shader retries at LOOSE (160 halves /
-             * 640 threads), while LOOSE keeps its weighted spill ceiling
-             * instead of dropping all the way to OFF. */
+            /* An optional occupancy cap never pays for hot-loop TPS spills or
+             * reloads on AGX3C: reject any RA spill/fill inside a loop on
+             * DENSE, TIGHT, and LOOSE caps so loop-heavy shaders compile from
+             * the whole file instead of spilling inside hot loops. */
             if (depth > 0 &&
-                ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+                ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
                 ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                 !ctx->key->dev.emit_agx3d) {
                free(loop_depth);
