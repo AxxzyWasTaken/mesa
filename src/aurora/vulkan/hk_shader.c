@@ -1505,18 +1505,6 @@ hk_lazy_border_min_lod_supported(enum agx_chip chip)
 }
 
 static bool
-hk_fold_passthrough_gs_enabled(void)
-{
-   static int enabled = -1;
-   int v = p_atomic_read_relaxed(&enabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_FOLD_PASSTHROUGH_GS", true) ? 1 : 0;
-      p_atomic_set(&enabled, v);
-   }
-   return v != 0;
-}
-
-static bool
 hk_fold_passthrough_gs_static_first_provoking_tri_list(
    const struct vk_graphics_pipeline_state *state)
 {
@@ -1579,16 +1567,13 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &is_multiview, sizeof(is_multiview));
    }
 
-   /* Folding a 1:1 passthrough GS depends on the HK_FOLD_PASSTHROUGH_GS toggle
-    * and, when reading in[0] from a non-uniform per-vertex varying on
-    * triangles, on static FIRST_VERTEX provoking-vertex mode combined with
-    * static VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST. */
+   /* Folding a 1:1 passthrough GS when reading in[0] from a non-uniform
+    * per-vertex varying on triangles depends on static FIRST_VERTEX
+    * provoking-vertex mode combined with static
+    * VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST. */
    if (state &&
        (stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) ==
           (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) {
-      const bool fold_passthrough_gs = hk_fold_passthrough_gs_enabled();
-      _mesa_blake3_update(&blake3_ctx, &fold_passthrough_gs,
-                          sizeof(fold_passthrough_gs));
       const bool static_first_provoking_tri_list =
          hk_fold_passthrough_gs_static_first_provoking_tri_list(state);
       _mesa_blake3_update(&blake3_ctx, &static_first_provoking_tri_list,
@@ -14192,12 +14177,6 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                .levels = rt->layout.levels,
                .user_B = rt->layout.user_B,
                .driver_B = rt->layout.driver_B,
-               .force_callback =
-                  debug_get_bool_option("HK_M5_RT_FORCE_CALLBACK", false),
-               .disable_first_hit =
-                  !debug_get_bool_option("HK_M5_RT_FIRST_HIT", true),
-               .disable_demand_cands =
-                  !debug_get_bool_option("HK_M5_RT_DEMAND_CANDS", true),
             };
             m5_hw_ptr = &m5_hw;
          }
@@ -26452,8 +26431,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * optimization, so the pipeline executes natively without GS compute
     * pre-passes or scratch buffers. */
    uint32_t folded_gs_idx = UINT32_MAX;
-   if (hk_fold_passthrough_gs_enabled() &&
-       !(state && state->mv && state->mv->view_mask != 0)) {
+   if (!(state && state->mv && state->mv->view_mask != 0)) {
       uint32_t vs_idx = UINT32_MAX, gs_idx = UINT32_MAX, fs_idx = UINT32_MAX;
       bool disqualifying_stage = false;
       for (uint32_t i = 0; i < shader_count; i++) {

@@ -127,11 +127,6 @@ struct hk_m5_rt_hw_config {
    uint32_t levels;
    uint32_t user_B;
    uint32_t driver_B;
-   /* Opt-out toggles for A/B testing (HK_M5_RT_FORCE_CALLBACK, HK_M5_RT_FIRST_HIT,
-    * HK_M5_RT_DEMAND_CANDS). */
-   bool force_callback;
-   bool disable_first_hit;
-   bool disable_demand_cands;
 };
 
 /* VK_KHR_ray_query on the native M5 acceleration-structure format

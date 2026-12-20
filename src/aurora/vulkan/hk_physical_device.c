@@ -231,8 +231,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric =
-         agx_chip_has_fragment_shader_barycentric(dev->chip) &&
-         debug_get_bool_option("AURORA_ENABLE_BARYCENTRIC", true),
+         agx_chip_has_fragment_shader_barycentric(dev->chip),
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
       .KHR_image_format_list = true,

@@ -10,8 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_device.h"
@@ -957,125 +955,8 @@ round_trip_shader(struct fixture *f, struct hk_api_shader *shader)
    return container_of(deser, struct hk_api_shader, vk);
 }
 
-/* Run HK_FOLD_PASSTHROUGH_GS=0 in a forked child before the parent ever reads
- * the cached static toggle, verifying both that hk_hash_graphics_state changes
- * and that folding is disabled cleanly during E2E compilation. */
 static void
-test_e2e_disabled_override(enum agx_chip chip, blake3_hash h_disabled_out)
-{
-   int pipefd[2];
-   CHECK(pipe(pipefd) == 0);
-   fflush(stdout);
-   fflush(stderr);
-
-   pid_t pid = fork();
-   CHECK(pid >= 0);
-
-   if (pid == 0) {
-      close(pipefd[0]);
-      CHECK(setenv("HK_FOLD_PASSTHROUGH_GS", "0", 1) == 0);
-
-      struct fixture f;
-      fixture_init(&f, chip);
-
-      struct vk_input_assembly_state ia = {
-         .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-      };
-      struct vk_rasterization_state rs_first = {
-         .provoking_vertex = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
-      };
-      struct vk_multisample_state ms = {
-         .rasterization_samples = 1,
-      };
-      struct vk_render_pass_state rp = {
-         .color_attachment_count = 1,
-         .color_attachment_formats = {VK_FORMAT_R16G16B16A16_SFLOAT},
-      };
-      struct vk_multiview_state mv = {
-         .view_mask = 0,
-      };
-      struct vk_color_blend_state cb = {
-         .attachment_count = 1,
-         .attachments = {{.write_mask = 0xf}},
-      };
-      struct vk_color_attachment_location_state cal = {
-         .color_map = {0},
-      };
-      struct vk_graphics_pipeline_state state = {
-         .ia = &ia,
-         .rs = &rs_first,
-         .ms = &ms,
-         .rp = &rp,
-         .mv = &mv,
-         .cb = &cb,
-         .cal = &cal,
-      };
-
-      blake3_hash h_disabled;
-      hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
-                                      &f.dev->vk.enabled_features,
-                                      VK_SHADER_STAGE_VERTEX_BIT |
-                                         VK_SHADER_STAGE_GEOMETRY_BIT,
-                                      h_disabled);
-      CHECK(write(pipefd[1], h_disabled, sizeof(h_disabled)) ==
-            (ssize_t)sizeof(h_disabled));
-      close(pipefd[1]);
-
-      struct vk_shader_compile_info infos[3] = {
-         {
-            .stage = MESA_SHADER_VERTEX,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = VK_SHADER_STAGE_GEOMETRY_BIT,
-            .nir = build_deref_vs(true),
-            .robustness = &vk_robustness_disabled,
-         },
-         {
-            .stage = MESA_SHADER_GEOMETRY,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .nir = build_deref_gs(false),
-            .robustness = &vk_robustness_disabled,
-         },
-         {
-            .stage = MESA_SHADER_FRAGMENT,
-            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
-            .next_stage_mask = 0,
-            .nir = build_deref_fs(),
-            .robustness = &vk_robustness_disabled,
-         },
-      };
-      struct vk_shader *out[3] = {NULL};
-      VkResult res = hk_device_shader_ops.compile(
-         &f.dev->vk, 3, infos, &state, &f.dev->vk.enabled_features,
-         &f.dev->vk.alloc, out);
-      CHECK(res == VK_SUCCESS);
-
-      struct hk_api_shader *vs = container_of(out[0], struct hk_api_shader, vk);
-      struct hk_api_shader *gs = container_of(out[1], struct hk_api_shader, vk);
-      CHECK(!gs->folded_passthrough_gs);
-      CHECK(gs->variants[HK_GS_VARIANT_RAST].compiled);
-      CHECK(gs->variants[HK_GS_VARIANT_MAIN].compiled);
-      CHECK(vs->variants[HK_VS_VARIANT_SW].compiled);
-
-      for (unsigned i = 0; i < 3; ++i)
-         vk_shader_destroy(&f.dev->vk, out[i], &f.dev->vk.alloc);
-
-      fixture_fini(&f);
-      _exit(0);
-   }
-
-   close(pipefd[1]);
-   CHECK(read(pipefd[0], h_disabled_out, sizeof(blake3_hash)) ==
-         (ssize_t)sizeof(blake3_hash));
-   close(pipefd[0]);
-
-   int status = 0;
-   CHECK(waitpid(pid, &status, 0) == pid);
-   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
-static void
-test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
+test_e2e_compile_and_bind(enum agx_chip chip)
 {
    struct fixture f;
    fixture_init(&f, chip);
@@ -1116,18 +997,15 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
       .cal = &cal,
    };
 
-   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX,
-    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology, and
-    * HK_FOLD_PASSTHROUGH_GS=1 vs HK_FOLD_PASSTHROUGH_GS=0 when VS+GS are
-    * compiled together. */
-   unsetenv("HK_FOLD_PASSTHROUGH_GS");
+   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX and
+    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology when
+    * VS+GS are compiled together. */
    blake3_hash h_first, h_last, h_strip, h_fan, h_dyn_topo;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
                                    VK_SHADER_STAGE_VERTEX_BIT |
                                       VK_SHADER_STAGE_GEOMETRY_BIT,
                                    h_first);
-   CHECK(memcmp(h_first, h_disabled, sizeof(h_first)) != 0);
    state.rs = &rs_last;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
@@ -1163,7 +1041,7 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    CHECK(memcmp(h_first, h_dyn_topo, sizeof(h_first)) != 0);
    BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
 
-   /* 1. Positive E2E fold with HK_FOLD_PASSTHROUGH_GS enabled (default). */
+   /* 1. Positive E2E fold. */
    {
       struct vk_shader_compile_info infos[3] = {
          {
@@ -1763,15 +1641,9 @@ main(void)
    test_nir_positive_cases();
    test_nir_negative_cases();
 
-   /* Collect HK_FOLD_PASSTHROUGH_GS=0 hashes and verify disabled compilation in
-    * forked children before the parent caches the env toggle in a static. */
    const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G14G};
-   blake3_hash h_disabled[ARRAY_SIZE(chips)];
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
-      test_e2e_disabled_override(chips[i], h_disabled[i]);
-
-   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
-      test_e2e_compile_and_bind(chips[i], h_disabled[i]);
+      test_e2e_compile_and_bind(chips[i]);
 
 #ifdef ENABLE_SHADER_CACHE
    test_generated_gs_keys();

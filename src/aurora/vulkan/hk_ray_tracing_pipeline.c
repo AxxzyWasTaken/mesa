@@ -1721,9 +1721,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
    bool drain_only = false;
    nir_def *query_flags = hk_m5_rt_trace_ray_query_flags(
       b, flags, pipeline_skip_aabbs, pipeline_skip_triangles, &has_isec,
-      &has_ahit,
-      debug_get_bool_option("HK_M5_RT_PIPELINE_PROMOTE_OPAQUE", true),
-      &drain_only);
+      &has_ahit, true, &drain_only);
 
    /* On native RT targets (agx3b Gen1 and agx3c M5) without intersection
     * shaders, give each TraceRay site its own function-local query variable so
