@@ -613,13 +613,17 @@ unroll_const_loop_in_place(const struct const_counted_loop *cl, unsigned factor)
 
       nir_cf_list copies[2 * 16];
       assert(factor <= 16);
+      struct hash_table *remap =
+         factor > 1 ? _mesa_pointer_hash_table_create(NULL) : NULL;
       for (unsigned i = 0; i + 1 < factor; ++i) {
-         struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+         if (i > 0)
+            _mesa_hash_table_clear(remap, NULL);
          nir_cf_list_clone(&copies[2 * i], &body_part, &loop->cf_node, remap);
          nir_cf_list_clone(&copies[2 * i + 1], &latch_stores, &loop->cf_node,
                            remap);
-         _mesa_hash_table_destroy(remap, NULL);
       }
+      if (remap)
+         _mesa_hash_table_destroy(remap, NULL);
 
       for (unsigned i = 0; i + 1 < factor; ++i) {
          nir_cf_reinsert(&copies[2 * i], nir_before_cf_node(&cl->nif->cf_node));
@@ -640,12 +644,16 @@ unroll_const_loop_in_place(const struct const_counted_loop *cl, unsigned factor)
 
       nir_cf_list copies[2 * 16];
       assert(factor <= 16);
+      struct hash_table *remap =
+         factor > 1 ? _mesa_pointer_hash_table_create(NULL) : NULL;
       for (unsigned i = 1; i < factor; ++i) {
-         struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+         if (i > 1)
+            _mesa_hash_table_clear(remap, NULL);
          nir_cf_list_clone(&copies[2 * i], &head, &loop->cf_node, remap);
          nir_cf_list_clone(&copies[2 * i + 1], &rest, &loop->cf_node, remap);
-         _mesa_hash_table_destroy(remap, NULL);
       }
+      if (remap)
+         _mesa_hash_table_destroy(remap, NULL);
 
       nir_cf_reinsert(&head, nir_before_cf_node(&cl->nif->cf_node));
       nir_cf_reinsert(&rest, nir_after_cf_list(&loop->body));
