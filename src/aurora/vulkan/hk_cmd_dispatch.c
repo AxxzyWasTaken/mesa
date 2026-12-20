@@ -6072,12 +6072,12 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       MAX3(s->b.info.scratch_size, linked->b.scratch_size,
            linked->b.agx3_spectpr_scratch_size);
    const bool overlap_meta =
-      g18 && !rt_replay && cmd->state.meta_overlap && !is_trace_rays &&
-      !HK_PERF(dev, FULLCDMBARRIER) &&
+      g18 && !rt_replay && !internal && cmd->state.meta_overlap &&
+      !is_trace_rays && !HK_PERF(dev, FULLCDMBARRIER) &&
       scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
-      g18 && !rt_replay &&
+      g18 && !rt_replay && !internal &&
       (!cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.meta_overlap) &&
       !is_trace_rays && !HK_PERF(dev, FULLCDMBARRIER) &&

@@ -43,9 +43,11 @@ struct hk_tess_batch {
    /* Draws recorded into the side streams since the last flush. */
    unsigned draws;
 
-   /* Where the weak barrier hk_tess_batch_stage() last dropped from each
+   /* Where the trailing barrier hk_tess_batch_stage() last dropped from each
     * stage ended, so it can come back if no launch takes its place. */
    void *dropped[HK_TESS_STAGES];
+   bool dropped_mem[HK_TESS_STAGES];
+   bool last_overlap[HK_TESS_STAGES];
 
    /* The pre-graphics stream is being fetched for a batched draw, which must
     * not flush the batch. */
@@ -62,15 +64,17 @@ struct hk_tess_batch {
  * pipeline/clipper/primitives-generated counters may join the batch; indirect
  * and primitive-restart draws use GPU setup/unroll kernels.
  * Admitted: native AGX3 (G15/G16/G17P), which share the direct CDM launch and
- * weak-barrier upgrade path, and M5 HAL300 (AGX3C). G17P measured on M4 Pro /
- * T6040 (27 ms -> 1 ms on 1024 draws, barrier elision verified by
- * vulkan-tess-batch-order). Closed: AGX3D (untested).
+ * weak-barrier upgrade path, M5 HAL300 (AGX3C), and G18G HAL400 (AGX3D, which
+ * batches inline within HK_G18_BATCH_LAUNCHES and elides trailing inline
+ * flags=5 barriers between independent launches in the same stage). G17P
+ * measured on M4 Pro / T6040 (27 ms -> 1 ms on 1024 draws, barrier elision
+ * verified by vulkan-tess-batch-order).
  */
 static inline bool
 hk_tess_batchable(enum agx_chip chip, struct agx_draw draw, bool geometry,
                   bool counters)
 {
-   return agx_chip_agx3bc_path(chip) &&
+   return agx_chip_agx3_path(chip) &&
           !agx_is_indirect(draw.b) && !draw.restart && !geometry && !counters;
 }
 
@@ -120,6 +124,7 @@ struct hk_gs_batch {
    struct hk_cs *stages[HK_GS_STAGES];
    unsigned draws;
    void *dropped[HK_GS_STAGES];
+   bool dropped_mem[HK_GS_STAGES];
    bool last_overlap[HK_GS_STAGES];
    struct util_dynarray setup_jobs;
    bool recording;
@@ -128,14 +133,16 @@ struct hk_gs_batch {
 /*
  * Geometry-shader draws without transform feedback, pipeline/primitives
  * counters, or ray traversal may join the batch. Admitted: native AGX3
- * (G15/G16/G17P) and M5 HAL300 (AGX3C), matching hk_tess_batchable().
- * Closed: AGX3D (separate dispatch path, untested).
+ * (G15/G16/G17P), M5 HAL300 (AGX3C), and direct GS draws on G18G HAL400
+ * (AGX3D; indirect G18G launches emit helper+exec stream pairs directly onto
+ * pre_gfx and stay unbatched).
  */
 static inline bool
-hk_gs_batchable(enum agx_chip chip, bool xfb, bool counters,
+hk_gs_batchable(enum agx_chip chip, bool indirect, bool xfb, bool counters,
                 bool ray_traversal)
 {
-   return agx_chip_agx3bc_path(chip) &&
+   return (agx_chip_agx3bc_path(chip) ||
+           (agx_chip_is_agx3d(chip) && !indirect)) &&
           !xfb && !counters && !ray_traversal;
 }
 

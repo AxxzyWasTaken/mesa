@@ -179,6 +179,25 @@ stage_of(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 static unsigned m5_dispatches;
+static unsigned g18_dispatches;
+
+static void
+launch_g18(struct hk_cs *cs, unsigned draw, unsigned stage)
+{
+   assert(!cs->stream_linked && !cs->g18_dispatch_sealed);
+   assert(cs->stats.cmds + 1 < HK_G18_BATCH_LAUNCHES);
+   put(cs, LAUNCH | draw << 4 | stage);
+   put(cs, STRONG);
+   cs->strong_flush_end = cs->current;
+   cs->memory_flush_end = stub_alias_scope ? cs->current : NULL;
+   cs->weak_barrier_end = NULL;
+   cs->app_dispatch_end = cs->current;
+   cs->g18_compute_resources.version = 2;
+   cs->g18_compute_resources.flags = 1u;
+   cs->g18_compute_resources.registers_16 =
+      MAX2(cs->g18_compute_resources.registers_16, 16u + stage);
+   cs->stats.cmds++;
+}
 
 /* The VS and TCS/GS launches. */
 void
@@ -202,6 +221,20 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (agx_is_indirect(grid) || grid.count[0]) {
       m5_dispatches++;
       launch(cs, cur_draw, stage_of(cmd, cs));
+   }
+}
+
+void
+hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        struct hk_shader *s, struct agx_grid grid,
+                        struct agx_workgroup local_size)
+{
+   (void)s;
+   (void)local_size;
+   assert(!agx_is_indirect(grid));
+   if (grid.count[0]) {
+      g18_dispatches++;
+      launch_g18(cs, cur_draw, stage_of(cmd, cs));
    }
 }
 
@@ -232,7 +265,10 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    }
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   launch(cs, cur_draw, stage_of(cmd, cs));
+   if (agx_chip_is_agx3d(hk_cmd_buffer_device(cmd)->dev.chip))
+      launch_g18(cs, cur_draw, stage_of(cmd, cs));
+   else
+      launch(cs, cur_draw, stage_of(cmd, cs));
 }
 
 static uint8_t test_pool_buf[65536];
@@ -699,9 +735,14 @@ main(void)
    T("batchable: not with queries counting",
      !hk_tess_batchable(AGX_CHIP_G17P, direct, false, true) &&
      !hk_tess_batchable(AGX_CHIP_G17S, direct, false, true));
-   T("batchable: not on AGX2 or AGX3D",
-     !hk_tess_batchable(AGX_CHIP_G13G, direct, false, false) &&
-     !hk_tess_batchable(AGX_CHIP_G18G, direct, false, false));
+   T("batchable: direct (G18G)",
+     hk_tess_batchable(AGX_CHIP_G18G, direct, false, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, indirect, false, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, direct_restart, false, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, direct, true, false) &&
+        !hk_tess_batchable(AGX_CHIP_G18G, direct, false, true));
+   T("batchable: not on AGX2",
+     !hk_tess_batchable(AGX_CHIP_G13G, direct, false, false));
 
    /* Batched indirect GS draws on G17P: 1 batched setup launch (3 threads) ->
     * 1 strong flush -> 3 low-scratch indirect-local SW VS overlapped ->
@@ -747,13 +788,19 @@ main(void)
            last_precomp_idx == LIBAGX_GS_SETUP_INDIRECT_BATCH &&
            last_precomp_threads == 3);
       T("gs batchable predicates",
-        hk_gs_batchable(AGX_CHIP_G17P, false, false, false) &&
-           hk_gs_batchable(AGX_CHIP_G17S, false, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G17P, true, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G17P, false, true, false) &&
-           !hk_gs_batchable(AGX_CHIP_G17P, false, false, true) &&
-           !hk_gs_batchable(AGX_CHIP_G13G, false, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G18G, false, false, false));
+        hk_gs_batchable(AGX_CHIP_G17P, false, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17P, true, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17S, false, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17S, true, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G18G, false, false, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, true, false, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, true, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, false, true, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, false, false, true) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, true, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, false, true, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, false, false, true) &&
+           !hk_gs_batchable(AGX_CHIP_G13G, false, false, false, false));
 
       /* Direct GS draws overlap without separating weak barriers and skip the
        * empty SETUP stage. */
@@ -968,6 +1015,123 @@ main(void)
       hk_tess_batch_reset(mc_spill);
       hk_tess_batch_reset(mc_one);
       hk_tess_batch_reset(mc_cmd);
+   }
+
+   /* G18G (AGX3D) direct tessellation and direct GS batching:
+    * - inline flags=5 barriers are dropped between overlapping launches within
+    *   a stage and preserved at stage boundaries (5 strong flushes, 0 weak).
+    * - high-scratch shaders keep their trailing strong barrier.
+    * - batches > HK_G18_BATCH_LAUNCHES-1 auto-flush and rotate pre_gfx streams
+    *   without chunk links or exceeding HK_G18_BATCH_LAUNCHES per stream. */
+   {
+      struct hk_cmd_buffer *g18_cmd = new_cmd();
+      hk_cmd_buffer_device(g18_cmd)->dev.chip = AGX_CHIP_G18G;
+      struct hk_cs *g18_pre = open_pre_gfx(g18_cmd);
+      g18_dispatches = 0;
+      for (unsigned d = 0; d < 3; ++d)
+         record_draw(g18_cmd, d, 0);
+      hk_tess_batch_flush(g18_cmd);
+      n = decode(g18_pre, r, MAX_RECORDS, &link_ok);
+      T("G18G 3 draws: stage-major with 5 strong flushes and merged resources",
+        link_ok && !g18_pre->stream_linked && g18_dispatches == 6 &&
+           g18_pre->stats.cmds == 15 &&
+           g18_pre->g18_compute_resources.registers_16 ==
+              16u + HK_TESS_STAGE_TESSELLATE &&
+           stage_major_ex(r, n, 0, 3, 0, false) &&
+           count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
+      hk_tess_batch_reset(g18_cmd);
+
+      /* G18G 70 tessellation draws: auto-flushes at 63 draws and rotates
+       * unlinked pre_gfx streams within HK_G18_BATCH_LAUNCHES each. */
+      struct hk_cmd_buffer *g18_big = new_cmd();
+      hk_cmd_buffer_device(g18_big)->dev.chip = AGX_CHIP_G18G;
+      open_pre_gfx(g18_big);
+      for (unsigned d = 0; d < 70; ++d)
+         record_draw(g18_big, d, 0);
+      hk_tess_batch_flush(g18_big);
+      unsigned total_cmds = 0, total_recs = 0, streams = 0;
+      bool bounds_ok = true;
+      list_for_each_entry(struct hk_cs, s, &g18_big->control_streams, node) {
+         streams++;
+         bounds_ok &= !s->stream_linked && s->stats.cmds > 0 &&
+                      s->stats.cmds <= HK_G18_BATCH_LAUNCHES;
+         total_cmds += s->stats.cmds;
+         unsigned k = decode(s, r + total_recs, MAX_RECORDS - total_recs, &link_ok);
+         bounds_ok &= link_ok;
+         total_recs += k;
+      }
+      const unsigned first_batch = HK_G18_BATCH_LAUNCHES - 1;
+      const unsigned second_batch = 70 - first_batch;
+      const unsigned first_recs = first_batch * HK_TESS_STAGES + HK_TESS_STAGES;
+      T("G18G 70 draws: auto-flush + pre_gfx rotation within HK_G18_BATCH_LAUNCHES",
+        bounds_ok && streams >= 6 && total_cmds == 70 * HK_TESS_STAGES &&
+           total_recs == first_recs + second_batch * HK_TESS_STAGES + HK_TESS_STAGES &&
+           stage_major_ex(r, first_recs, 0, first_batch, 0, false) &&
+           stage_major_ex(r + first_recs, total_recs - first_recs, first_batch,
+                          second_batch, 0, false));
+      hk_tess_batch_reset(g18_big);
+
+      /* G18G direct GS batching (low-scratch overlaps, high-scratch keeps STRONG). */
+      struct hk_cmd_buffer *g18_gs = new_cmd();
+      hk_cmd_buffer_device(g18_gs)->dev.chip = AGX_CHIP_G18G;
+      struct hk_cs *g18_gs_pre = open_pre_gfx(g18_gs);
+      static struct hk_shader g18_vs, g18_main, g18_vs_spill;
+      g18_vs.b.info.stats.instrs = g18_main.b.info.stats.instrs =
+         g18_vs_spill.b.info.stats.instrs = 2;
+      g18_vs_spill.b.info.scratch_size = HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+      const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+      g18_dispatches = 0;
+      cur_draw = 0;
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs_spill, &g18_main,
+                           agx_1d(64), agx_1d(32), wg);
+      cur_draw = 1;
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, &g18_main,
+                           agx_1d(64), agx_1d(32), wg);
+      cur_draw = 2;
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, &g18_main,
+                           agx_1d(64), agx_1d(32), wg);
+      cur_draw = 0;
+      hk_tess_batch_flush(g18_gs);
+      n = decode(g18_gs_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_g18_gs[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+      };
+      T("G18G direct GS batch: high-scratch VS keeps STRONG, low-scratch overlaps",
+        link_ok && !g18_gs_pre->stream_linked && g18_dispatches == 6 &&
+           n == ARRAY_SIZE(exp_g18_gs) &&
+           memcmp(r, exp_g18_gs, sizeof(exp_g18_gs)) == 0);
+      hk_tess_batch_reset(g18_gs);
+
+      /* G18G 64 direct GS draws pack into exactly 2 unlinked 64-launch streams
+       * (32 VS + 32 GS each) instead of rotating between stages. */
+      struct hk_cmd_buffer *g18_gs64 = new_cmd();
+      hk_cmd_buffer_device(g18_gs64)->dev.chip = AGX_CHIP_G18G;
+      open_pre_gfx(g18_gs64);
+      for (unsigned d = 0; d < 64; ++d) {
+         cur_draw = d;
+         hk_launch_gs_batched(g18_gs64, NULL, &g18_vs, &g18_main,
+                              agx_1d(64), agx_1d(32), wg);
+      }
+      cur_draw = 0;
+      hk_tess_batch_flush(g18_gs64);
+      unsigned gs_streams = 0, gs_cmds = 0;
+      bool gs_bounds = true;
+      list_for_each_entry(struct hk_cs, s, &g18_gs64->control_streams, node) {
+         gs_streams++;
+         gs_bounds &= !s->stream_linked && s->stats.cmds == HK_G18_BATCH_LAUNCHES;
+         gs_cmds += s->stats.cmds;
+      }
+      T("G18G 64 direct GS draws pack into 2x 64-launch streams",
+        gs_bounds && gs_streams == 2 && gs_cmds == 128);
+      hk_tess_batch_reset(g18_gs64);
    }
 
    for (unsigned i = 0; i < nchunks; ++i)

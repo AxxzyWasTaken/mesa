@@ -27132,7 +27132,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          const struct hk_shader *gs_vs =
             hk_bound_sw_vs_before_gs(&cmd->state.gfx);
          gs_batch = hk_gs_batchable(
-            dev->dev.chip, gs_main->info.gs.xfb, hk_gs_queries_active(cmd),
+            dev->dev.chip, agx_is_indirect(draw.b), gs_main->info.gs.xfb,
+            hk_gs_queries_active(cmd),
             gs_vs->b.info.uses_ray_traversal ||
                gs_main->b.info.uses_ray_traversal);
       }
