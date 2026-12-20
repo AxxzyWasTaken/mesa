@@ -2706,6 +2706,13 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
+  test('hk_render_flags', executable('hk_render_flags_test',
+    files('tests/test-hk-render-flags.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
   test('hk_byte_stencil', executable('hk_byte_stencil_test',
     files('tests/test-hk-byte-stencil.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

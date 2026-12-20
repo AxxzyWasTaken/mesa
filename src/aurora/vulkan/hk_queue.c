@@ -1141,9 +1141,9 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
        cs->g17p_mesh_output)
       c->flags |= DRM_ASAHI_RENDER_MESH_OUTPUT;
 
-   if (agx_chip_hal300_path(dev->dev.chip))
-      c->flags |= hk_m5_shader_write_class_flags(dev->dev.params.features,
-                                                cs->m5_shader_writes_memory);
+   c->flags |= hk_m5_shader_write_class_flags(
+      dev->dev.params.features,
+      cs->m5_shader_writes_memory || (cs->sync.kind & HK_SYNC_GFX_MEM));
 
    if ((dev->dev.debug & AGX_DBG_NOCLUSTER) &&
        !agx_chip_native_hal200(dev->dev.chip)) {
@@ -1213,11 +1213,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
-   /* Only a render that is its whole API pass: the streams hk splits one
-    * pass into carry no barrier between them and rely on the kernel's
-    * attachment ordering. */
+   /* Only a render that is its whole API pass with a complete, untruncated
+    * fragment attachment list: the streams hk splits one pass into carry no
+    * barrier between them, and prefix narrowing relies on the attachment list
+    * covering every written attachment. */
    if (cs->cr.whole_attachments && cs->g17p_pass_begins &&
        cs->g17p_pass_ends && !cs->m5_continued_pass &&
+       cs->fragment_attachments.complete &&
+       cs->fragment_attachments.count <= dev->dev.params.max_attachments &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS))
       c->flags |= DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS;
 
