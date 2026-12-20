@@ -1306,9 +1306,11 @@ struct libagx_indirect_vdm_desc {
    uint32_t ioto_copy_dwords;
    uint32_t ioto_stride_B;
    uint32_t reloc_count;
+   uint32_t draw_id_base;
+   uint32_t _pad;
    struct libagx_indirect_ioto_reloc relocs[LIBAGX_INDIRECT_VDM_MAX_RELOCS];
 };
-static_assert(sizeof(struct libagx_indirect_vdm_desc) == 296,
+static_assert(sizeof(struct libagx_indirect_vdm_desc) == 304,
               "indirect VDM builder host/device ABI");
 
 static inline uint64_t
@@ -1428,7 +1430,7 @@ libagx_build_indirect_vdm_sublane_slice(
       if (desc->draw_ids_out && sublane == 0) {
          GLOBAL uint32_t *draw_ids =
             (GLOBAL uint32_t *)(uintptr_t)desc->draw_ids_out;
-         draw_ids[draw] = draw;
+         draw_ids[draw] = desc->draw_id_base + draw;
       }
 
       prog_va = ioto_out_base + (uint64_t)draw * desc->ioto_stride_B;
@@ -1598,8 +1600,11 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
    if (desc->count_buffer) {
       uint32_t raw_count =
          *(const GLOBAL uint32_t *)(uintptr_t)desc->count_buffer;
-      if (raw_count < count)
-         count = raw_count;
+      uint32_t rem = raw_count > desc->draw_id_base
+                        ? raw_count - desc->draw_id_base
+                        : 0u;
+      if (rem < count)
+         count = rem;
    }
 
    libagx_build_indirect_vdm_sublane_slice(
@@ -1618,7 +1623,7 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
  * chunk).
  */
 #define LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE       256u
-#define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     65536u
+#define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     131072u
 #define LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS 32u
 
 #ifdef __OPENCL_VERSION__
@@ -1642,7 +1647,7 @@ struct libagx_indirect_vdm_coalesce_desc {
    /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 320,
+static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 328,
               "coalesced indirect VDM builder host/device ABI");
 
 struct libagx_indirect_cmd_u32 {
@@ -1715,8 +1720,11 @@ libagx_indirect_vdm_coalesce_count(
    if (desc->base.count_buffer) {
       uint32_t raw_count =
          *(const GLOBAL uint32_t *)(uintptr_t)desc->base.count_buffer;
-      if (raw_count < count)
-         count = raw_count;
+      uint32_t rem = raw_count > desc->base.draw_id_base
+                        ? raw_count - desc->base.draw_id_base
+                        : 0u;
+      if (rem < count)
+         count = rem;
    }
    return count;
 }

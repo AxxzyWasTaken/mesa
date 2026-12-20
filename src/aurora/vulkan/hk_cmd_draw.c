@@ -29353,8 +29353,9 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 /* Bound per-call and per-command-buffer GPU indirect VDM/Ioto scratch so a
  * large maxDrawCount or many indirect calls cannot exhaust the 4 GiB LOW_VA
  * USC exec window; larger calls fall back to the CPU loop cleanly. */
-#define HK_INDIRECT_VDM_MAX_DRAWS                 65536u
-#define HK_INDIRECT_VDM_MAX_IOTO_BYTES            (16u * 1024u * 1024u)
+#define HK_INDIRECT_VDM_MAX_DRAWS                 131072u
+#define HK_INDIRECT_VDM_MAX_SLICES                8u
+#define HK_INDIRECT_VDM_MAX_IOTO_BYTES            (64u * 1024u * 1024u)
 #define HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS 16u
 
 static void
@@ -29543,11 +29544,10 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    struct hk_vdm_allocation *draw_ids_span = NULL;
    struct hk_vdm_allocation *coalesced_cmds_span = NULL;
    struct hk_vdm_allocation *sub_ioto_span = NULL;
-   struct hk_vdm_allocation *sub_vdm_span = NULL;
+   struct hk_vdm_allocation *sub_vdm_spans[HK_INDIRECT_VDM_MAX_SLICES] = {0};
    struct agx_bo *sub_ioto_bo = NULL;
    struct hk_linked_shader *linked_hw_vs = NULL;
 
-   uint64_t sub_vdm_gpu = 0;
    uint64_t coalesced_cmds_gpu = 0;
    uint64_t ioto_out_gpu = 0;
    uint64_t draw_ids_gpu = 0;
@@ -29557,6 +29557,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    size_t total_ioto_B = 0;
    struct libagx_indirect_ioto_reloc relocs[LIBAGX_INDIRECT_VDM_MAX_RELOCS];
    uint32_t reloc_count = 0;
+   uint32_t num_slices = 0;
 
    if (require_coalesce && !coalesce)
       goto fallback;
@@ -29691,13 +29692,15 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
 
    if (republishes) {
       if (uses_draw_id) {
+         const size_t draw_ids_B = (size_t)max_draw_count * sizeof(uint32_t);
          struct agx_ptr draw_ids;
-         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU,
-                                    (size_t)max_draw_count * sizeof(uint32_t),
-                                    64, &draw_ids, &draw_ids_span) !=
-             VK_SUCCESS)
+         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU, draw_ids_B, 64,
+                                    &draw_ids, &draw_ids_span) != VK_SUCCESS)
             goto fallback;
          draw_ids_gpu = draw_ids.gpu;
+         if (!draw_ids_gpu || draw_ids_gpu >= va_limit ||
+             draw_ids_B > va_limit - draw_ids_gpu)
+            goto fallback;
       }
 
       if (!hk_agx3_indirect_ioto_prepare(
@@ -29739,77 +29742,126 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          goto fallback;
    }
 
-   const uint32_t coalesce_wgs =
-      coalesce ? DIV_ROUND_UP(max_draw_count,
-                              LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE)
-               : 0u;
-   const uint32_t chunk_draws =
-      coalesce ? MIN2(max_draw_count, LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE)
-               : 0u;
-   const uint32_t chunk_vdm_stride_B =
-      coalesce
-         ? (uint32_t)ALIGN_POT((size_t)chunk_draws * vdm_pos +
-                                  AGX_VDM_STREAM_LINK_CORE_LENGTH,
-                               16u)
-         : 0u;
-   const size_t sub_vdm_bytes =
-      coalesce ? ((size_t)coalesce_wgs * chunk_vdm_stride_B +
-                  HK_CS_SPACE_PADDING)
-               : ((size_t)max_draw_count * vdm_pos +
-                  AGX_VDM_STREAM_LINK_CORE_LENGTH + HK_CS_SPACE_PADDING);
-   if (sub_vdm_bytes > HK_CMD_SLAB_MAX_SIZE)
+   uint32_t max_draws_per_slice = 0;
+   if (coalesce) {
+      const uint32_t full_chunk_stride_B = (uint32_t)ALIGN_POT(
+         (size_t)LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE * vdm_pos +
+            AGX_VDM_STREAM_LINK_CORE_LENGTH,
+         16u);
+      const uint32_t max_wgs_per_slice =
+         (uint32_t)((HK_CMD_SLAB_MAX_SIZE - HK_CS_SPACE_PADDING) /
+                    full_chunk_stride_B);
+      max_draws_per_slice =
+         max_wgs_per_slice * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
+   } else {
+      max_draws_per_slice =
+         (uint32_t)((HK_CMD_SLAB_MAX_SIZE - HK_CS_SPACE_PADDING -
+                     AGX_VDM_STREAM_LINK_CORE_LENGTH) /
+                    vdm_pos);
+   }
+   if (max_draws_per_slice == 0)
       goto fallback;
 
-   struct agx_ptr sub_vdm;
-   if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_VDM_GPU, sub_vdm_bytes, 256,
-                              &sub_vdm, &sub_vdm_span) != VK_SUCCESS)
+   num_slices = DIV_ROUND_UP(max_draw_count, max_draws_per_slice);
+   if (num_slices > HK_INDIRECT_VDM_MAX_SLICES)
       goto fallback;
-   sub_vdm_gpu = sub_vdm.gpu;
 
-   uint64_t sub_vdm_compact = 0;
-   const uint64_t last_chunk_off =
-      coalesce && coalesce_wgs > 1u
-         ? (uint64_t)(coalesce_wgs - 1u) * chunk_vdm_stride_B
-         : 0u;
-   if (hk_g17p_vdm_low_window_enabled(&dev->dev)) {
-      if (sub_vdm_span->alias) {
-         uint32_t alias_compact = 0;
-         if (!agx_g17p_vdm_alias_compact(sub_vdm_span->alias, &alias_compact))
-            goto fallback;
-         if (last_chunk_off &&
-             (!agx_g17p_vdm_alias_range_valid(sub_vdm_span->alias,
-                                              sub_vdm_bytes) ||
-              (uint64_t)alias_compact + last_chunk_off > UINT32_MAX))
-            goto fallback;
-         /* Write and fetch the sub-stream through the same GPU VA so CDM
-          * writes and VDM reads stay coherent without dual-VA aliasing. */
-         sub_vdm_gpu = sub_vdm_span->alias;
-         sub_vdm_compact = alias_compact;
+   struct {
+      uint32_t draw_base;
+      uint32_t draws;
+      uint32_t coalesce_wgs;
+      uint32_t chunk_vdm_stride_B;
+      uint64_t sub_vdm_gpu;
+      uint64_t sub_vdm_compact;
+      uint64_t desc_gpu;
+   } slices[HK_INDIRECT_VDM_MAX_SLICES] = {0};
+
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      const uint32_t draw_base = s * max_draws_per_slice;
+      const uint32_t slice_draws =
+         MIN2(max_draw_count - draw_base, max_draws_per_slice);
+      const uint32_t slice_wgs =
+         coalesce ? DIV_ROUND_UP(slice_draws,
+                                 LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE)
+                  : 0u;
+      const uint32_t slice_chunk_draws =
+         coalesce ? MIN2(slice_draws, LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE)
+                  : 0u;
+      const uint32_t slice_chunk_vdm_stride_B =
+         coalesce
+            ? (uint32_t)ALIGN_POT((size_t)slice_chunk_draws * vdm_pos +
+                                     AGX_VDM_STREAM_LINK_CORE_LENGTH,
+                                  16u)
+            : 0u;
+      const size_t slice_vdm_bytes =
+         coalesce ? ((size_t)slice_wgs * slice_chunk_vdm_stride_B +
+                     HK_CS_SPACE_PADDING)
+                  : ((size_t)slice_draws * vdm_pos +
+                     AGX_VDM_STREAM_LINK_CORE_LENGTH + HK_CS_SPACE_PADDING);
+      if (slice_vdm_bytes > HK_CMD_SLAB_MAX_SIZE)
+         goto fallback;
+
+      struct agx_ptr sub_vdm;
+      if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_VDM_GPU, slice_vdm_bytes,
+                                 256, &sub_vdm, &sub_vdm_spans[s]) !=
+          VK_SUCCESS)
+         goto fallback;
+
+      uint64_t slice_vdm_gpu = sub_vdm.gpu;
+      uint64_t slice_vdm_compact = 0;
+      const uint64_t last_chunk_off =
+         coalesce && slice_wgs > 1u
+            ? (uint64_t)(slice_wgs - 1u) * slice_chunk_vdm_stride_B
+            : 0u;
+      if (hk_g17p_vdm_low_window_enabled(&dev->dev)) {
+         if (sub_vdm_spans[s]->alias) {
+            uint32_t alias_compact = 0;
+            if (!agx_g17p_vdm_alias_compact(sub_vdm_spans[s]->alias,
+                                            &alias_compact))
+               goto fallback;
+            if (last_chunk_off &&
+                (!agx_g17p_vdm_alias_range_valid(sub_vdm_spans[s]->alias,
+                                                 slice_vdm_bytes) ||
+                 (uint64_t)alias_compact + last_chunk_off > UINT32_MAX))
+               goto fallback;
+            /* Write and fetch the sub-stream through the same GPU VA so CDM
+             * writes and VDM reads stay coherent without dual-VA aliasing. */
+            slice_vdm_gpu = sub_vdm_spans[s]->alias;
+            slice_vdm_compact = alias_compact;
+         } else {
+            uint64_t end_compact = 0;
+            if (!agx_g17p_vdm_payload_compact(slice_vdm_gpu,
+                                              &slice_vdm_compact) ||
+                slice_vdm_compact >= (UINT64_C(1) << 40))
+               goto fallback;
+            if (last_chunk_off &&
+                (!agx_g17p_vdm_payload_compact(slice_vdm_gpu + last_chunk_off,
+                                               &end_compact) ||
+                 end_compact != slice_vdm_compact + last_chunk_off ||
+                 end_compact >= (UINT64_C(1) << 40)))
+               goto fallback;
+         }
       } else {
          uint64_t end_compact = 0;
-         if (!agx_g17p_vdm_payload_compact(sub_vdm_gpu, &sub_vdm_compact) ||
-             sub_vdm_compact >= (UINT64_C(1) << 40))
+         if (!hk_agx3_vdm_stream_target(cmd, slice_vdm_gpu, &slice_vdm_compact))
             goto fallback;
          if (last_chunk_off &&
-             (!agx_g17p_vdm_payload_compact(sub_vdm_gpu + last_chunk_off,
-                                            &end_compact) ||
-              end_compact != sub_vdm_compact + last_chunk_off ||
-              end_compact >= (UINT64_C(1) << 40)))
+             (!hk_agx3_vdm_stream_target(cmd, slice_vdm_gpu + last_chunk_off,
+                                         &end_compact) ||
+              end_compact != slice_vdm_compact + last_chunk_off))
             goto fallback;
       }
-   } else {
-      uint64_t end_compact = 0;
-      if (!hk_agx3_vdm_stream_target(cmd, sub_vdm_gpu, &sub_vdm_compact))
-         goto fallback;
-      if (last_chunk_off &&
-          (!hk_agx3_vdm_stream_target(cmd, sub_vdm_gpu + last_chunk_off,
-                                      &end_compact) ||
-           end_compact != sub_vdm_compact + last_chunk_off))
-         goto fallback;
+
+      slices[s].draw_base = draw_base;
+      slices[s].draws = slice_draws;
+      slices[s].coalesce_wgs = slice_wgs;
+      slices[s].chunk_vdm_stride_B = slice_chunk_vdm_stride_B;
+      slices[s].sub_vdm_gpu = slice_vdm_gpu;
+      slices[s].sub_vdm_compact = slice_vdm_compact;
    }
 
    struct agx_vdm_stream_link_core jump_link;
-   if (!agx_vdm_stream_link_core_pack(dev->dev.chip, sub_vdm_compact,
+   if (!agx_vdm_stream_link_core_pack(dev->dev.chip, slices[0].sub_vdm_compact,
                                       &jump_link))
       goto fallback;
 
@@ -29817,46 +29869,57 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    if (!vdm_template_gpu)
       goto fallback;
 
-   struct libagx_indirect_vdm_desc desc = {
-      .sub_vdm = sub_vdm_gpu,
-      .vdm_template = vdm_template_gpu,
-      .in_buffer = in,
-      .count_buffer = count_addr,
-      .return_link_compact = return_compact,
-      .ioto_out = ioto_out_gpu,
-      .ioto_template = ioto_template_gpu,
-      .draw_ids_out = draw_ids_gpu,
-      .max_draw_count = max_draw_count,
-      .in_stride_B = stride,
-      .vdm_record_dwords = vdm_record_dwords,
-      .vdm_indirect_word_off = vdm_indirect_word_off,
-      .vdm_pipeline_word_off = vdm_pipeline_word_off,
-      .vdm_pipeline_raw_template = vdm_pipeline_raw_template,
-      .param_offset_B = param_offset_B,
-      .ioto_copy_dwords = ioto_copy_dwords,
-      .ioto_stride_B = ioto_stride_B,
-      .reloc_count = reloc_count,
-   };
-   if (reloc_count)
-      memcpy(desc.relocs, relocs, reloc_count * sizeof(relocs[0]));
-
-   uint64_t desc_gpu = 0;
-   if (coalesce) {
-      struct libagx_indirect_vdm_coalesce_desc cdesc = {
-         .base = desc,
-         .coalesced_cmds_out = coalesced_cmds_gpu,
-         .sub_vdm_compact = sub_vdm_compact,
-         .chunk_vdm_stride_B = chunk_vdm_stride_B,
-         .indexed =
-            (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
-            (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      const uint32_t draw_base = slices[s].draw_base;
+      const uint64_t slice_return_compact =
+         (s + 1u < num_slices) ? slices[s + 1u].sub_vdm_compact : return_compact;
+      struct libagx_indirect_vdm_desc desc = {
+         .sub_vdm = slices[s].sub_vdm_gpu,
+         .vdm_template = vdm_template_gpu,
+         .in_buffer = in + (uint64_t)draw_base * stride,
+         .count_buffer = count_addr,
+         .return_link_compact = slice_return_compact,
+         .ioto_out =
+            ioto_out_gpu ? (ioto_out_gpu + (uint64_t)draw_base * ioto_stride_B)
+                         : 0,
+         .ioto_template = ioto_template_gpu,
+         .draw_ids_out =
+            draw_ids_gpu
+               ? (draw_ids_gpu + (uint64_t)draw_base * sizeof(uint32_t))
+               : 0,
+         .max_draw_count = slices[s].draws,
+         .in_stride_B = stride,
+         .vdm_record_dwords = vdm_record_dwords,
+         .vdm_indirect_word_off = vdm_indirect_word_off,
+         .vdm_pipeline_word_off = vdm_pipeline_word_off,
+         .vdm_pipeline_raw_template = vdm_pipeline_raw_template,
+         .param_offset_B = param_offset_B,
+         .ioto_copy_dwords = ioto_copy_dwords,
+         .ioto_stride_B = ioto_stride_B,
+         .reloc_count = reloc_count,
+         .draw_id_base = draw_base,
       };
-      desc_gpu = hk_pool_upload(cmd, &cdesc, sizeof(cdesc), 8);
-   } else {
-      desc_gpu = hk_pool_upload(cmd, &desc, sizeof(desc), 8);
+      if (reloc_count)
+         memcpy(desc.relocs, relocs, reloc_count * sizeof(relocs[0]));
+
+      if (coalesce) {
+         struct libagx_indirect_vdm_coalesce_desc cdesc = {
+            .base = desc,
+            .coalesced_cmds_out =
+               coalesced_cmds_gpu + (uint64_t)draw_base * cmd_size,
+            .sub_vdm_compact = slices[s].sub_vdm_compact,
+            .chunk_vdm_stride_B = slices[s].chunk_vdm_stride_B,
+            .indexed =
+               (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
+               (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
+         };
+         slices[s].desc_gpu = hk_pool_upload(cmd, &cdesc, sizeof(cdesc), 8);
+      } else {
+         slices[s].desc_gpu = hk_pool_upload(cmd, &desc, sizeof(desc), 8);
+      }
+      if (!slices[s].desc_gpu)
+         goto fallback;
    }
-   if (!desc_gpu)
-      goto fallback;
 
    /* Commit allocations and main-stream jump. */
    if (draw_ids_span)
@@ -29865,8 +29928,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       list_addtail(&coalesced_cmds_span->link, &cmd->vdm_allocations);
    if (sub_ioto_span)
       list_addtail(&sub_ioto_span->link, &cmd->vdm_allocations);
-   if (sub_vdm_span)
-      list_addtail(&sub_vdm_span->link, &cmd->vdm_allocations);
+   for (uint32_t s = 0; s < num_slices; ++s)
+      list_addtail(&sub_vdm_spans[s]->link, &cmd->vdm_allocations);
    if (sub_ioto_bo)
       util_dynarray_append(&cmd->large_bos, sub_ioto_bo);
    cmd->state.indirect_vdm_ioto_bytes += total_ioto_B;
@@ -29906,14 +29969,23 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
    cmd->state.indirect_vdm_recording = true;
-   if (coalesce) {
-      libagx_build_indirect_vdm_coalesce(
-         cmd, agx_1d(coalesce_wgs * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),
-         barrier, desc_gpu);
-   } else {
-      libagx_build_indirect_vdm(
-         cmd, agx_1d((max_draw_count + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
-         barrier, desc_gpu);
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      /* Slices write disjoint VDM/Ioto/draw-ID/coalesced spans; overlap
+       * earlier slices and carry the caller's barrier policy on the last. */
+      const enum agx_barrier slice_bar =
+         (s + 1u == num_slices) ? barrier : (AGX_PREGFX | AGX_BARRIER_OVERLAP);
+      if (coalesce) {
+         libagx_build_indirect_vdm_coalesce(
+            cmd,
+            agx_1d(slices[s].coalesce_wgs *
+                   LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),
+            slice_bar, slices[s].desc_gpu);
+      } else {
+         libagx_build_indirect_vdm(
+            cmd,
+            agx_1d((slices[s].draws + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
+            slice_bar, slices[s].desc_gpu);
+      }
    }
    cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (overlap && cmd->current_cs.pre_gfx)
@@ -29935,8 +30007,10 @@ fallback:
       hk_device_free_span(dev, coalesced_cmds_span);
    if (sub_ioto_span)
       hk_device_free_span(dev, sub_ioto_span);
-   if (sub_vdm_span)
-      hk_device_free_span(dev, sub_vdm_span);
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      if (sub_vdm_spans[s])
+         hk_device_free_span(dev, sub_vdm_spans[s]);
+   }
    if (sub_ioto_bo)
       agx_bo_unreference(&dev->dev, sub_ioto_bo);
    hk_agx3_close_dangling_bind_tail(cmd, cs, tail_emitted);
@@ -29949,8 +30023,10 @@ fallback_err:
       hk_device_free_span(dev, coalesced_cmds_span);
    if (sub_ioto_span)
       hk_device_free_span(dev, sub_ioto_span);
-   if (sub_vdm_span)
-      hk_device_free_span(dev, sub_vdm_span);
+   for (uint32_t s = 0; s < num_slices; ++s) {
+      if (sub_vdm_spans[s])
+         hk_device_free_span(dev, sub_vdm_spans[s]);
+   }
    if (sub_ioto_bo)
       agx_bo_unreference(&dev->dev, sub_ioto_bo);
    return true;
