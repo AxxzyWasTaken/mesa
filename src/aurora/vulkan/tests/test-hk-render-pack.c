@@ -4732,7 +4732,8 @@ static void
 init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
                    uint8_t *buf, size_t launch_bytes, uint8_t fill_byte,
                    uint32_t bar_word, const uint8_t term[4],
-                   bool robust_only, bool visible_completion, uint8_t heap_slot,
+                   bool robust_only, bool visible_completion,
+                   bool memory_scope, uint8_t heap_slot,
                    uint16_t precomp_prog, uint64_t threads)
 {
    memset(cs, 0, sizeof(*cs));
@@ -4753,7 +4754,8 @@ init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
    cs->current = buf + launch_bytes + 8;
    cs->end = buf + launch_bytes + 8;
    cs->strong_flush_end = buf + launch_bytes + 4;
-   cs->memory_flush_end = visible_completion ? cs->strong_flush_end : NULL;
+   cs->memory_flush_end =
+      (visible_completion && memory_scope) ? cs->strong_flush_end : NULL;
    cs->visible_completion = visible_completion;
    cs->anatomy_precomp[0].program = precomp_prog;
    cs->anatomy_precomp[0].dispatches = 1;
@@ -4770,8 +4772,13 @@ test_robust_index_pre_cs_coalesce(void)
    struct hk_device dev = {0};
    dev.dev.chip = chip;
    const bool m5 = agx_chip_g17_m5(chip);
-   if (m5)
-      dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   const bool g18 = agx_chip_is_agx3d(chip);
+   const bool vis = m5 || g18;
+   if (vis)
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   if (g18)
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   const bool mem_scope = hk_cdm_memory_scope_form(&dev);
    const uint32_t strong_bar = 0xdeadbeefu;
 
    /* 1. Three consecutive inline robust-index pre_cs streams coalesce into 1
@@ -4784,11 +4791,11 @@ test_robust_index_pre_cs_coalesce(void)
       struct hk_cs post = {0};
       uint8_t b0[128], b1[128], b2[128];
       init_rpack_pre_cdm(&pre[0], pkt, b0, 20, 0x11, strong_bar, term, true,
-                         m5, 0, 82, 64);
+                         vis, mem_scope, 0, 82, 64);
       init_rpack_pre_cdm(&pre[1], pkt, b1, 24, 0x22, strong_bar, term, true,
-                         m5, 0, 82, 288);
+                         vis, mem_scope, 0, 82, 288);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x33, strong_bar, term, true,
-                         m5, 0, 82, 128);
+                         vis, mem_scope, 0, 82, 128);
       pre[0].sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
       pre[1].sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
       pre[2].sync.dep[HK_SYNC_VDM].prior = HK_SYNC_XFER;
@@ -4836,6 +4843,9 @@ test_robust_index_pre_cs_coalesce(void)
       T("3 inline pre_cs coalesce to 1 CDM stream", new_n == 1);
       T("coalesced pre_cs updates addr, stats, and merged anatomy_precomp",
         pre[0].addr == UINT64_C(0x50000000) && pre[0].stats.cmds == 3 &&
+        pre[0].visible_completion == vis &&
+        pre[0].memory_flush_end ==
+           ((vis && mem_scope) ? pre[0].strong_flush_end : NULL) &&
         pre[0].anatomy_precomp[0].program == 82 &&
         pre[0].anatomy_precomp[0].dispatches == 3 &&
         pre[0].anatomy_precomp[0].threads == 64 + 288 + 128 &&
@@ -4867,13 +4877,13 @@ test_robust_index_pre_cs_coalesce(void)
       struct hk_cs pre[4];
       uint8_t b0[128], b1[128], b2[128], b3[128];
       init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x01, strong_bar, term, false,
-                         m5, 0, 10, 32);
+                         vis, mem_scope, 0, 10, 32);
       init_rpack_pre_cdm(&pre[1], pkt, b1, 20, 0x02, strong_bar, term, true,
-                         m5, 0, 82, 32);
+                         vis, mem_scope, 0, 82, 32);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 24, 0x03, strong_bar, term, true,
-                         m5, 0, 82, 64);
+                         vis, mem_scope, 0, 82, 64);
       init_rpack_pre_cdm(&pre[3], pkt, b3, 16, 0x04, strong_bar, term, false,
-                         m5, 0, 11, 32);
+                         vis, mem_scope, 0, 11, 32);
       pre[1].sync.dep[HK_SYNC_CDM].cut = &pre[0];
       pre[2].sync.dep[HK_SYNC_CDM].cut = &pre[1]; /* internal cut -> keep barrier! */
       pre[3].sync.dep[HK_SYNC_CDM].cut = &pre[2];
@@ -4916,11 +4926,11 @@ test_robust_index_pre_cs_coalesce(void)
       struct hk_cs pre[3];
       uint8_t b0[128], b1[128], b2[128];
       init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x41, strong_bar, term, true,
-                         m5, 1, 82, 32);
+                         vis, mem_scope, 1, 82, 32);
       init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x42, strong_bar, term, true,
-                         m5, 1, 82, 32);
+                         vis, mem_scope, 1, 82, 32);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x43, strong_bar, term, true,
-                         m5, 2, 82, 32);
+                         vis, mem_scope, 2, 82, 32);
       struct hk_rpack_pre_group groups[4];
       unsigned ng = 0;
       hk_render_pack_pre_cs_plan(&dev, pre, 3, term, sizeof(term), false, 0,
@@ -4938,6 +4948,86 @@ test_robust_index_pre_cs_coalesce(void)
       T("patched alias_sites with alias_scope admits pre_cs coalescing",
         hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
                                                 sizeof(term), true));
+   }
+
+   /* 4. G18G: merge g18_compute_resources across coalesced pre_cs streams and
+    *    split groups at HK_G18_BATCH_LAUNCHES. */
+   if (g18) {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs pre[3];
+      uint8_t b0[128], b1[128], b2[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x51, strong_bar, term, true,
+                         true, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x52, strong_bar, term, true,
+                         true, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x53, strong_bar, term, true,
+                         true, mem_scope, 0, 82, 32);
+      pre[0].stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+      pre[1].stats.cmds = 1;
+      pre[2].stats.cmds = 1;
+      pre[0].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+         .version = 1,
+         .registers_16 = 4,
+         .scratch_bytes = 256,
+         .local_size = {32, 1, 1},
+      };
+      pre[1].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+         .version = 1,
+         .registers_16 = 8,
+         .scratch_bytes = 64,
+         .local_bytes = 1024,
+         .local_size = {64, 1, 1},
+      };
+      pre[2].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
+         .version = 1,
+         .registers_16 = 16,
+      };
+      list_inithead(&pkt->control_streams);
+      for (unsigned i = 0; i < 3; ++i)
+         list_addtail(&pre[i].node, &pkt->control_streams);
+
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev, pre, 3, term, sizeof(term), false, 0, groups, &ng);
+      T("G18G pre_cs plan splits at HK_G18_BATCH_LAUNCHES",
+        ng == 1 && groups[0].first == 0 && groups[0].count == 2 && plan_B > 0);
+
+      uint8_t out_buf[4096];
+      assert(plan_B <= sizeof(out_buf));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev, pkt, NULL, pre, 3, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x70000000), term, sizeof(term));
+      T("G18G pre_cs coalesce merges g18_compute_resources and seals at cap",
+        new_n == 2 && pre[0].stats.cmds == HK_G18_BATCH_LAUNCHES &&
+        pre[0].g18_dispatch_sealed &&
+        pre[0].g18_compute_resources.version == 1 &&
+        pre[0].g18_compute_resources.registers_16 == 8 &&
+        pre[0].g18_compute_resources.scratch_bytes == 256 &&
+        pre[0].g18_compute_resources.local_bytes == 1024 &&
+        pre[0].g18_compute_resources.local_size[0] == 64 &&
+        pre[1].g18_compute_resources.registers_16 == 16);
+
+      /* Without DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION, G18G falls back
+       * to a strong-flush boundary (visible_completion = false). */
+      struct hk_device dev_novis = dev;
+      dev_novis.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x61, strong_bar, term, true,
+                         false, false, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x62, strong_bar, term, true,
+                         false, false, 0, 82, 32);
+      list_inithead(&pkt->control_streams);
+      list_addtail(&pre[0].node, &pkt->control_streams);
+      list_addtail(&pre[1].node, &pkt->control_streams);
+      ng = 0;
+      const size_t plan_novis = hk_render_pack_pre_cs_plan(
+         &dev_novis, pre, 2, term, sizeof(term), false, 0, groups, &ng);
+      const unsigned novis_n = hk_render_pack_pre_cs_coalesce(
+         &dev_novis, pkt, NULL, pre, 2, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x71000000), term, sizeof(term));
+      T("G18G without visible_completion coalesces on strong-flush boundary",
+        plan_novis > 0 && ng == 1 && novis_n == 1 &&
+        !pre[0].visible_completion && pre[0].memory_flush_end == NULL);
    }
 }
 
@@ -4970,7 +5060,7 @@ main(int argc, char **argv)
    }
 
    static const enum agx_chip chips[] = {
-      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G,
    };
    test_tail_cs_alive();
    test_stamp_compatibility();

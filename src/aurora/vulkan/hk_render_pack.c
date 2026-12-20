@@ -2888,13 +2888,19 @@ static bool
 rpack_pre_cs_chip_boundary(const struct hk_device *dev,
                            bool *visible_completion_out)
 {
-   if (!dev || !agx_chip_agx3bc_path(dev->dev.chip))
+   if (!dev || !agx_chip_agx3_path(dev->dev.chip))
       return false;
 
    if (agx_chip_g17_m5(dev->dev.chip)) {
       if (!(dev->dev.params.features &
             DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION))
          return false;
+      if (visible_completion_out)
+         *visible_completion_out = true;
+      return true;
+   }
+
+   if (agx_chip_is_agx3d(dev->dev.chip) && hk_cdm_visible_completion(dev)) {
       if (visible_completion_out)
          *visible_completion_out = true;
       return true;
@@ -2978,7 +2984,8 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
 
    if (cs->strong_flush_end != end)
       return false;
-   if (visible_completion && cs->memory_flush_end != end)
+   if (visible_completion && hk_cdm_memory_scope_form(dev) &&
+       cs->memory_flush_end != end)
       return false;
 
    return true;
@@ -3009,6 +3016,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
       return 0;
 
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
+   const bool g18_res = agx_g18_compute_resources(&dev->dev);
    size_t total = 0;
    unsigned ng = 0;
 
@@ -3023,6 +3031,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
       const struct hk_cs *res_ref =
          pre_cs[i].compute_resources.size ? &pre_cs[i] : NULL;
       uint32_t max_wg = pre_cs[i].m5_max_workgroup_threads;
+      uint32_t group_cmds = pre_cs[i].stats.cmds;
       unsigned j = i + 1;
       while (j < n_pre &&
              hk_render_pack_pre_cs_coalesce_eligible(dev, &pre_cs[j], terminate,
@@ -3030,6 +3039,8 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
                                                      alias_scope) &&
              pre_cs[j].sync.heap_slot == pre_cs[i].sync.heap_slot &&
              (!res_ref || rpack_pre_cs_resources_compatible(res_ref, &pre_cs[j]))) {
+         if (g18_res && group_cmds + pre_cs[j].stats.cmds > HK_G18_BATCH_LAUNCHES)
+            break;
          const uint32_t next_wg =
             MAX2(max_wg, pre_cs[j].m5_max_workgroup_threads);
          if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -3038,6 +3049,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
          if (!res_ref && pre_cs[j].compute_resources.size)
             res_ref = &pre_cs[j];
          max_wg = next_wg;
+         group_cmds += pre_cs[j].stats.cmds;
          ++j;
       }
 
@@ -3175,7 +3187,8 @@ hk_render_pack_pre_cs_coalesce(
          merged.strong_flush_end = p - terminate_size;
          merged.weak_barrier_end = NULL;
          merged.memory_flush_end =
-            visible_completion ? merged.strong_flush_end : NULL;
+            (visible_completion && hk_cdm_memory_scope_form(dev))
+               ? merged.strong_flush_end : NULL;
          merged.visible_completion = visible_completion;
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;
@@ -3201,6 +3214,8 @@ hk_render_pack_pre_cs_coalesce(
             merged.m5_max_workgroup_threads =
                MAX2(merged.m5_max_workgroup_threads,
                     s->m5_max_workgroup_threads);
+            hk_g18_merge_compute_resources(&merged.g18_compute_resources,
+                                           &s->g18_compute_resources);
             if (!merged.compute_resources.size && s->compute_resources.size)
                merged.compute_resources = s->compute_resources;
             rpack_merge_precomp_anatomy(&merged, s);
@@ -3224,6 +3239,9 @@ hk_render_pack_pre_cs_coalesce(
             max_cut_old >= 0 ? &pre_cs[pre_map[max_cut_old]] : NULL;
          merged.sync.dep_ta[HK_SYNC_CDM].cut =
             max_cut_ta_old >= 0 ? &pre_cs[pre_map[max_cut_ta_old]] : NULL;
+         if (agx_g18_compute_resources(&dev->dev) &&
+             merged.stats.cmds >= HK_G18_BATCH_LAUNCHES)
+            merged.g18_dispatch_sealed = true;
 
          pre_cs[new_n] = merged;
          for (unsigned m = 0; m < g->count; ++m)
