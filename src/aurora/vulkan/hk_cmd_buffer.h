@@ -2781,6 +2781,10 @@ struct hk_cs {
     * robust-index repair launch; materialized before any non-robust-index
     * dispatch on pre_gfx or at stream close. */
    bool pending_robust_index_flush;
+   /* Deferred device-scoped strong CDM visibility flush after an overlapping
+    * indirect VDM build launch; materialized before any non-indirect-VDM
+    * dispatch on pre_gfx or at stream close. */
+   bool pending_indirect_vdm_flush;
    /* AGX3 CDM: set alongside pending_xfer_visibility_flush when a transfer
     * barrier carried TRANSFER/ALL_COMMANDS/MEMORY_RW accesses (keeping the
     * weak 0x60000160 ordering barrier without overlap). Only coherent
