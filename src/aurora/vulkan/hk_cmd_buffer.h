@@ -4892,6 +4892,9 @@ struct hk_cmd_buffer {
 
       uint8_t deferred_clear_count;
       bool deferred_clear_flushing;
+      /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
+       * commands can interleave writes before the emitted fast clear. */
+      bool deferred_clear_flushing_at_end;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
 

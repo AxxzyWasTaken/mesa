@@ -197,7 +197,7 @@ static unsigned checks;
    ROW(agx_chip_cdm_batched_indirect(c), "0000 01110 0100 100000 0 0")          \
    ROW(agx_chip_cdm_pure_ssbo_weak(c), "0000 01110 0100 101110 0 0")            \
    ROW(agx_chip_vdm_usc_inval_elide(c), "0000 01110 0100 101110 0 0")           \
-   ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 0 0")             \
+   ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 1 0")             \
    ROW(agx_chip_has_fragment_shader_barycentric(c),                             \
        "1111 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_zls_depth_only(c), "0000 01110 0100 101111 0 0")                \

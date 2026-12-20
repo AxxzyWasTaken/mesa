@@ -2506,6 +2506,12 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
+      if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
+                   gfx->shaders[MESA_SHADER_MESH] ||
+                   gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+                   gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+                   gfx->shaders[MESA_SHADER_GEOMETRY]))
+         hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
       return;
    }
    if (!agx_chip_g17_m5(dev->dev.chip)) {

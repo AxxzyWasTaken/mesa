@@ -271,13 +271,15 @@ hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
 {
    struct hk_zclear_state *z = &cmd->zclear;
 
-   /* Only a clear recorded on its own: one that runs inside other work (a
-    * deferred clear flushed by the work that follows it, a clear a meta
-    * operation makes on the way, or a layout-transition metadata init) may
-    * be followed by writes that were noted before it. */
+   /* Only a clear recorded on its own (or flushed at vkEndCommandBuffer(),
+    * where no later command in this buffer can overwrite it): one that runs
+    * inside other work (a deferred clear flushed by work that follows it, a
+    * clear a meta operation makes on the way, or a layout-transition metadata
+    * init) may be followed by writes that were noted before it. */
    if (!z->enabled || z->internal_depth != 1 || cmd->sync.xfer_depth > 1 ||
-       cmd->state.deferred_clear_flushing || cmd->in_meta ||
-       cmd->sync.brl_transition_active)
+       (cmd->state.deferred_clear_flushing &&
+        !cmd->state.deferred_clear_flushing_at_end) ||
+       cmd->in_meta || cmd->sync.brl_transition_active)
       return;
    /* Nor a clear recorded while a pass is open (the load-op clears of a
     * stream that ended empty in the middle of its pass, hk_optimize_empty_vdm()):

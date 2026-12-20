@@ -2550,7 +2550,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+   cmd->state.deferred_clear_flushing_at_end = true;
    hk_flush_deferred_clears(cmd);
+   cmd->state.deferred_clear_flushing_at_end = false;
    hk_flush_oq_merges(cmd);
    hk_sync_flush_stamp_copies(cmd);
    hk_sync_flush_pending_timestamp(cmd);

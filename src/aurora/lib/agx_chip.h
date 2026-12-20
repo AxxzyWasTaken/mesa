@@ -2245,14 +2245,13 @@ agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 
 /* Compressed single-sample depth layers holding a tracked uniform clear value
  * may start subsequent full-area depth-only LOAD passes from isp_bgobjdepth
- * with z_load cleared (hk_zclear.c). Enabled across all native AGX3 and M5
- * chips (all carry the draw-write invalidation hook in
- * hk_m5_note_render_resources()); G18G stays off until wired into
- * hk_g18_note_render_resources(). */
+ * with z_load cleared (hk_zclear.c). Enabled across all AGX3 path chips
+ * (native AGX3, M5, and G18G, all carrying the draw-write invalidation hook in
+ * hk_m5_note_render_resources()). */
 static inline bool
 agx_chip_zclear_depth_load(enum agx_chip chip)
 {
-   return agx_chip_agx3bc_path(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /*
