@@ -17,6 +17,7 @@
  * ranges of surviving selects.
  */
 
+#include <math.h>
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 
@@ -134,6 +135,149 @@ agx_classify_cmp(const nir_alu_instr *alu, enum agx_cmp_domain *dom,
 }
 
 static bool
+agx_split_var_const(nir_scalar lhs, nir_scalar rhs, nir_scalar *var_out,
+                    nir_scalar *const_out, bool *swapped_out)
+{
+   const bool lc = nir_scalar_is_const(lhs);
+   const bool rc = nir_scalar_is_const(rhs);
+   if (lc == rc)
+      return false;
+
+   if (rc) {
+      *var_out = lhs;
+      *const_out = rhs;
+      *swapped_out = false;
+   } else {
+      *var_out = rhs;
+      *const_out = lhs;
+      *swapped_out = true;
+   }
+   return true;
+}
+
+/* Project a 3-bit relation mask for (x vs cf) onto (x vs cq) in unsigned
+ * bits-wide integer arithmetic. */
+static uint8_t
+agx_project_uint_const_cmp(uint8_t fmask, uint64_t cf, uint64_t cq,
+                           unsigned bits)
+{
+   const uint64_t max_u = BITFIELD64_MASK(bits);
+   if (cf == 0)
+      fmask &= ~0x1u;
+   if (cf == max_u)
+      fmask &= ~0x4u;
+   if (cf == cq)
+      return fmask;
+
+   uint8_t qmask = 0;
+   if (cf < cq) {
+      if (fmask & 0x3u)
+         qmask |= 0x1u;
+      if (fmask & 0x4u) {
+         qmask |= 0x2u;
+         if (cq < max_u)
+            qmask |= 0x4u;
+         if (cq - cf > 1u)
+            qmask |= 0x1u;
+      }
+   } else {
+      if (fmask & 0x6u)
+         qmask |= 0x4u;
+      if (fmask & 0x1u) {
+         qmask |= 0x2u;
+         if (cq > 0)
+            qmask |= 0x1u;
+         if (cf - cq > 1u)
+            qmask |= 0x4u;
+      }
+   }
+   return qmask;
+}
+
+/* Project a 3-bit relation mask for (x vs cf) onto (x vs cq) in signed
+ * bits-wide integer arithmetic. */
+static uint8_t
+agx_project_sint_const_cmp(uint8_t fmask, int64_t cf, int64_t cq, unsigned bits)
+{
+   const int64_t max_s = (int64_t)((UINT64_C(1) << (bits - 1)) - 1u);
+   const int64_t min_s = -max_s - 1;
+   if (cf == min_s)
+      fmask &= ~0x1u;
+   if (cf == max_s)
+      fmask &= ~0x4u;
+   if (cf == cq)
+      return fmask;
+
+   uint8_t qmask = 0;
+   if (cf < cq) {
+      if (fmask & 0x3u)
+         qmask |= 0x1u;
+      if (fmask & 0x4u) {
+         qmask |= 0x2u;
+         if (cq < max_s)
+            qmask |= 0x4u;
+         if ((uint64_t)cq - (uint64_t)cf > 1u)
+            qmask |= 0x1u;
+      }
+   } else {
+      if (fmask & 0x6u)
+         qmask |= 0x4u;
+      if (fmask & 0x1u) {
+         qmask |= 0x2u;
+         if (cq > min_s)
+            qmask |= 0x1u;
+         if ((uint64_t)cf - (uint64_t)cq > 1u)
+            qmask |= 0x4u;
+      }
+   }
+   return qmask;
+}
+
+static bool
+agx_float_const_is_subnormal(nir_scalar c)
+{
+   const uint64_t raw = nir_scalar_as_uint(c);
+   switch (c.def->bit_size) {
+   case 16:
+      return (raw & 0x7c00u) == 0 && (raw & 0x03ffu) != 0;
+   case 32:
+      return (raw & 0x7f800000u) == 0 && (raw & 0x007fffffu) != 0;
+   case 64:
+      return (raw & UINT64_C(0x7ff0000000000000)) == 0 &&
+             (raw & UINT64_C(0x000fffffffffffff)) != 0;
+   default:
+      return true;
+   }
+}
+
+/* Project a 4-bit IEEE-754 relation mask (preserving UNORDERED/NaN bit 0x8)
+ * for (x vs cf) onto (x vs cq) for non-NaN constants cf and cq. */
+static uint8_t
+agx_project_float_const_cmp(uint8_t fmask, double cf, double cq)
+{
+   if (cf == -INFINITY)
+      fmask &= ~0x1u;
+   if (cf == INFINITY)
+      fmask &= ~0x4u;
+   if (cf == cq)
+      return fmask;
+
+   uint8_t qmask = fmask & 0x8u;
+   if (cf < cq) {
+      if (fmask & 0x3u)
+         qmask |= 0x1u;
+      if (fmask & 0x4u)
+         qmask |= (cq == INFINITY ? 0x3u : 0x7u);
+   } else {
+      if (fmask & 0x6u)
+         qmask |= 0x4u;
+      if (fmask & 0x1u)
+         qmask |= (cq == -INFINITY ? 0x6u : 0x7u);
+   }
+   return qmask;
+}
+
+static bool
 agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
                            nir_def *const *ssa_defs,
                            unsigned ssa_defs_count,
@@ -145,9 +289,15 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
    if (!agx_classify_cmp(qalu, &qdom, &qtrue, &qall, &qlhs, &qrhs))
       return false;
 
+   nir_scalar qvar = {0}, qconst = {0};
+   bool q_swapped = false;
+   const bool q_has_const =
+      agx_split_var_const(qlhs, qrhs, &qvar, &qconst, &q_swapped);
+
    uint8_t possible = qall;
    bool any_ordered_fact = false;
-   bool proven_true = false, proven_false = false;
+   uint8_t possible_uint = 0x7, possible_sint = 0x7;
+   bool any_uint = false, any_sint = false;
 
    for (unsigned i = 0; i < set->count; ++i) {
       const uint32_t fidx = set->facts[i] >> 1;
@@ -174,32 +324,122 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
             (fdom == AGX_CMP_SINT || fdom == AGX_CMP_UINT)))
          continue;
 
+      const bool fval = (set->facts[i] & 1u) != 0;
+      uint8_t fmask = fval ? ftrue : (fall & ~ftrue);
+
       const bool direct =
          nir_scalar_equal(flhs, qlhs) && nir_scalar_equal(frhs, qrhs);
       const bool swapped =
          !direct &&
          nir_scalar_equal(flhs, qrhs) && nir_scalar_equal(frhs, qlhs);
-      if (!direct && !swapped)
+      if (direct || swapped) {
+         if (swapped)
+            fmask = agx_swap_cmp_mask(fmask);
+
+         if (qdom == AGX_CMP_INT_EQ) {
+            /* Keep signed and unsigned facts separate so SLT/ULT bits never mix. */
+            if (fdom == AGX_CMP_UINT || fdom == AGX_CMP_INT_EQ) {
+               possible_uint &= fmask;
+               any_uint = true;
+            }
+            if (fdom == AGX_CMP_SINT || fdom == AGX_CMP_INT_EQ) {
+               possible_sint &= fmask;
+               any_sint = true;
+            }
+         } else {
+            possible &= fmask;
+            any_ordered_fact = true;
+         }
+         continue;
+      }
+
+      if (!q_has_const)
          continue;
 
-      const bool fval = (set->facts[i] & 1u) != 0;
-      uint8_t fmask = fval ? ftrue : (fall & ~ftrue);
-      if (swapped)
+      nir_scalar fvar = {0}, fconst = {0};
+      bool f_swapped = false;
+      if (!agx_split_var_const(flhs, frhs, &fvar, &fconst, &f_swapped) ||
+          !nir_scalar_equal(fvar, qvar) ||
+          fconst.def->bit_size != qconst.def->bit_size)
+         continue;
+
+      if (f_swapped)
          fmask = agx_swap_cmp_mask(fmask);
 
-      if (qdom == AGX_CMP_INT_EQ) {
-         /* Keep signed and unsigned facts separate so SLT/ULT bits never mix. */
-         if ((fmask & qtrue) == fmask)
-            proven_true = true;
-         else if ((fmask & qtrue) == 0)
-            proven_false = true;
-      } else {
-         possible &= fmask;
+      if (qdom == AGX_CMP_FLOAT) {
+         if (agx_float_const_is_subnormal(fconst) ||
+             agx_float_const_is_subnormal(qconst))
+            continue;
+         const double cf = nir_scalar_as_float(fconst);
+         const double cq = nir_scalar_as_float(qconst);
+         if (isnan(cf) || isnan(cq))
+            continue;
+         uint8_t qmask = agx_project_float_const_cmp(fmask, cf, cq);
+         if (q_swapped)
+            qmask = agx_swap_cmp_mask(qmask);
+         possible &= qmask;
          any_ordered_fact = true;
+         continue;
+      }
+
+      const unsigned bits = qconst.def->bit_size;
+      if (bits < 1 || bits > 64)
+         continue;
+
+      if (qdom == AGX_CMP_UINT) {
+         uint8_t qmask = agx_project_uint_const_cmp(
+            fmask, nir_scalar_as_uint(fconst), nir_scalar_as_uint(qconst),
+            bits);
+         if (q_swapped)
+            qmask = agx_swap_cmp_mask(qmask);
+         possible &= qmask;
+         any_ordered_fact = true;
+      } else if (qdom == AGX_CMP_SINT) {
+         uint8_t qmask = agx_project_sint_const_cmp(
+            fmask, nir_scalar_as_int(fconst), nir_scalar_as_int(qconst), bits);
+         if (q_swapped)
+            qmask = agx_swap_cmp_mask(qmask);
+         possible &= qmask;
+         any_ordered_fact = true;
+      } else {
+         if (fdom == AGX_CMP_UINT || fdom == AGX_CMP_INT_EQ) {
+            uint8_t um = agx_project_uint_const_cmp(
+               fmask, nir_scalar_as_uint(fconst), nir_scalar_as_uint(qconst),
+               bits);
+            if (q_swapped)
+               um = agx_swap_cmp_mask(um);
+            possible_uint &= um;
+            any_uint = true;
+         }
+         if (fdom == AGX_CMP_SINT || fdom == AGX_CMP_INT_EQ) {
+            uint8_t sm = agx_project_sint_const_cmp(
+               fmask, nir_scalar_as_int(fconst), nir_scalar_as_int(qconst),
+               bits);
+            if (q_swapped)
+               sm = agx_swap_cmp_mask(sm);
+            possible_sint &= sm;
+            any_sint = true;
+         }
       }
    }
 
    if (qdom == AGX_CMP_INT_EQ) {
+      if ((any_uint && possible_uint == 0) ||
+          (any_sint && possible_sint == 0))
+         return false;
+      bool proven_true = false, proven_false = false;
+      if (any_uint) {
+         if ((possible_uint & qtrue) == possible_uint)
+            proven_true = true;
+         else if ((possible_uint & qtrue) == 0)
+            proven_false = true;
+      }
+      if (any_sint) {
+         if ((possible_sint & qtrue) == possible_sint)
+            proven_true = true;
+         else if ((possible_sint & qtrue) == 0)
+            proven_false = true;
+      }
       if (proven_true == proven_false)
          return false;
       *val = proven_true;
