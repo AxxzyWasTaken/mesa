@@ -927,9 +927,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->cdm_flush_pending = false;
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
+         cs->app_dispatch_end = NULL;
+         cs->fs2cs_dirty_att_bloom = 0;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
+            cs->cmd->state.cs.cdm_barrier_pending = false;
+            cs->cmd->state.cs.cdm_barrier_full_needed = false;
+            cs->cmd->state.cs.cdm_barrier_war_only = false;
          }
          return;
       }
@@ -956,9 +961,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
              mask == AGX_CDM_BARRIER_FULL_WORD) {
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
+            cs->app_dispatch_end = NULL;
+            cs->fs2cs_dirty_att_bloom = 0;
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
                cs->cmd->state.cs.cdm_stream_has_as_build = false;
+               cs->cmd->state.cs.cdm_barrier_pending = false;
+               cs->cmd->state.cs.cdm_barrier_full_needed = false;
+               cs->cmd->state.cs.cdm_barrier_war_only = false;
             }
          }
 
@@ -1267,6 +1277,16 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
 
    const bool host_barrier = hk_sync_dependency_has_host_access(dep);
    if (track) {
+      struct hk_cs *open_cs = cmd->current_cs.cs;
+      if (!host_barrier && !gfx_open && open_cs && open_cs->stats.cmds > 0 &&
+          (open_cs->sync.kind & HK_SYNC_GFX) &&
+          !(open_cs->sync.kind & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
+          !open_cs->imm_writes.size &&
+          hk_sync_dependency_is_disjoint_att_only(cmd, dep,
+                                                  open_cs->fs2cs_dirty_att_bloom)) {
+         open_cs->app_dispatch_end = NULL;
+         return false;
+      }
       const bool war_exec_only =
          hk_cdm_war_exec_only_enabled() && !host_barrier &&
          !(hk_cdm_flush_narrow_enabled() && !gfx_open
@@ -4138,6 +4158,70 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
    if (cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
+   return true;
+}
+
+bool
+hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       struct hk_shader *s, uint64_t root_gpu,
+                       uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
+   if (!agx_chip_is_agx2(dev->dev.chip) || !cs || !s || !linked ||
+       !linked->b.bo || !linked->b.bo->va || !linked->b.size ||
+       !linked->usc.size || !root_gpu || !tiles_x || !tiles_y ||
+       (wg_sz != 8u && wg_sz != 16u))
+      return false;
+
+   /* Single USC uniform loads 4 * (1 + set_count) halfs (max 64 halfs). */
+   if (s->info.set_count + 1 > 16)
+      return false;
+
+   const size_t usc_size = AGX_USC_UNIFORM_LENGTH + linked->usc.size;
+   struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
+   if (!t.cpu)
+      return false;
+
+   struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+   agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), root_gpu);
+   agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+   const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+
+   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+   if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+      hk_cmd_buffer_retain_bo(cmd, s->bo);
+
+   cmd->used_cs = true;
+   hk_reserve_scratch(cmd, cs, s);
+
+   if (cs == cmd->current_cs.cs && !HK_PERF(dev, FULLCDMBARRIER)) {
+      if (cs->pending_ssbo_image_flush) {
+         cmd->state.cs.cdm_barrier_pending = true;
+         cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
+      } else if (!cmd->state.cs.cdm_barrier_war_only) {
+         cmd->state.cs.cdm_barrier_full_needed = true;
+      }
+   }
+
+   struct agx_cdm_launch_word_0_packed launch;
+   agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+      cfg.texture_state_register_count = s->b.info.texture_state_count;
+      cfg.sampler_state_register_count =
+         agx_translate_sampler_state_count(s->b.info.sampler_state_count, false);
+      cfg.uniform_register_count = s->b.info.push_count;
+      cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+   }
+
+   const struct agx_grid grid =
+      agx_3d(tiles_x * wg_sz, tiles_y * wg_sz, 1u);
+   const struct agx_workgroup wg = agx_workgroup(wg_sz, wg_sz, 1u);
+   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, wg, true);
+
+   if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end)
+      cmd->state.cs.cdm_stream_has_images = true;
+   cs->app_dispatch_end = cs->current;
    return true;
 }
 

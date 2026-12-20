@@ -1806,7 +1806,10 @@ emit_fs2cs_txf_dst(nir_builder *b, unsigned rt, const struct hk_fs2cs_key *key,
    STATIC_ASSERT((HK_FS2CS_TEX_DESC_OFF(0) & 7u) == 0);
    STATIC_ASSERT(HK_FS2CS_TEX_DESC_OFF(0) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET ==
                  offsetof(struct hk_fs2cs_desc_table, tex_heap[0].index));
-   unsigned desc_off = HK_FS2CS_TEX_DESC_OFF(rt);
+   unsigned desc_off =
+      key->raw_tex_desc
+         ? (unsigned)offsetof(struct hk_fs2cs_desc_table, tex[rt])
+         : HK_FS2CS_TEX_DESC_OFF(rt);
    nir_def *handle =
       nir_bindless_image_agx(b, nir_imm_int(b, desc_off), .desc_set = key->pbe_set);
    nir_def *coord =
@@ -1998,10 +2001,16 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       return NULL;
    }
 
-   /* Lower VS VBO fetches before inlining. */
+   /* Lower VS VBO fetches before inlining. AGX2 uses legacy VBO lowering
+    * (agx_nir_lower_vbo); AGX3 uses raw device loads (agx_nir_lower_vbo_raw)
+    * which emit AGX_NIR_MEMORY_PACKED_COUNT_MASK unsupported on AGX2. */
    if (key->attribs_read != 0) {
-      agx_nir_lower_vbo_raw(vs, key->attribs, vbo_rs,
-                            key->dynamic_strides != 0);
+      if (key->legacy_vbo)
+         agx_nir_lower_vbo(vs, key->attribs, vbo_rs,
+                           key->dynamic_strides != 0);
+      else
+         agx_nir_lower_vbo_raw(vs, key->attribs, vbo_rs,
+                               key->dynamic_strides != 0);
       NIR_PASS(_, vs, nir_shader_intrinsics_pass, lower_vs_vbo_intrinsics,
                nir_metadata_control_flow, NULL);
    }

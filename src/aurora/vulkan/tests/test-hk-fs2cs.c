@@ -2330,6 +2330,202 @@ check_unwritten_rt_suppression(void)
    ralloc_free(vs);
 }
 
+static void
+check_agx2_raw_tex_desc_and_chip_gate(void)
+{
+   CHECK(hk_fs2cs_supported_chip(AGX_CHIP_G13G));
+   CHECK(hk_fs2cs_supported_chip(AGX_CHIP_G14G));
+   CHECK(hk_fs2cs_supported_chip(AGX_CHIP_G17G));
+   CHECK(hk_fs2cs_supported_chip(AGX_CHIP_G18G));
+   CHECK(!hk_fs2cs_supported_chip(AGX_CHIP_G15G));
+   CHECK(!hk_fs2cs_supported_chip(AGX_CHIP_G16G));
+
+   nir_shader *vs = make_fullscreen_vs();
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_agx2_blend_mrt");
+   nir_def *c0 = nir_imm_vec4(&fb, 0.25f, 0.5f, 0.75f, 0.5f);
+   nir_def *c1 = nir_imm_vec4(&fb, 1.0f, 0.0f, 0.0f, 1.0f);
+   nir_store_output(&fb, c0, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_store_output(&fb, c1, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA1, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_fs2cs_key key = {
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 2,
+      .needs_dst_read = 1,
+      .raw_tex_desc = 1,
+      .pbe_set = 2,
+      .rts = {
+         {
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+            .blend_enable = 1,
+            .color_op = VK_BLEND_OP_ADD,
+            .alpha_op = VK_BLEND_OP_ADD,
+            .src_color = VK_BLEND_FACTOR_ONE,
+            .dst_color = VK_BLEND_FACTOR_ONE,
+            .src_alpha = VK_BLEND_FACTOR_ONE,
+            .dst_alpha = VK_BLEND_FACTOR_ZERO,
+         },
+         {
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0x5,
+            .fs_loc = 1,
+         },
+      },
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs = hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs != NULL);
+   nir_validate_shader(cs, "fs2cs_agx2_raw_tex_desc");
+
+   uint32_t seen_rt_mask = 0;
+   unsigned load_count = 0;
+   nir_foreach_function_impl(impl, cs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_load)
+               continue;
+            load_count++;
+            nir_intrinsic_instr *h = nir_src_as_intrinsic(intr->src[0]);
+            CHECK(h && h->intrinsic == nir_intrinsic_bindless_image_agx);
+            CHECK(nir_intrinsic_desc_set(h) == key.pbe_set);
+            CHECK(nir_src_is_const(h->src[0]));
+            uint32_t off = nir_src_as_uint(h->src[0]);
+            bool matched = false;
+            for (unsigned rt = 0; rt < key.rt_count; ++rt) {
+               if (off == offsetof(struct hk_fs2cs_desc_table, tex[rt])) {
+                  seen_rt_mask |= BITFIELD_BIT(rt);
+                  matched = true;
+               }
+            }
+            CHECK(matched);
+         }
+      }
+   }
+   CHECK(load_count >= 2);
+   CHECK(seen_rt_mask == 0x3u);
+
+   ralloc_free(cs);
+   ralloc_free(fb.shader);
+   ralloc_free(vs);
+}
+
+static unsigned
+count_packed_vbo_loads(const nir_shader *s)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_agx ||
+                 intr->intrinsic == nir_intrinsic_load_constant_agx) &&
+                (nir_intrinsic_base(intr) & AGX_NIR_MEMORY_PACKED_COUNT_MASK))
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+check_agx2_legacy_vbo_lowering(void)
+{
+   /* Build a fullscreen VS reading a packed R8G8_UINT vertex attribute (as in
+    * dEQP-VK.draw.renderpass.output_location.array.r8g8-uint-mediump-output-uint).
+    * With legacy_vbo=1 (AGX2), hk_nir_build_fs2cs() must use agx_nir_lower_vbo()
+    * and emit zero AGX_NIR_MEMORY_PACKED_COUNT_MASK loads so AGX2 backend
+    * compilation succeeds without asserting in agx_emit_load(). */
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vs_agx2_r8g8_uint");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *x = nir_bcsel(&vb, nir_ieq_imm(&vb, vid, 1),
+                          nir_imm_float(&vb, 3.0f), nir_imm_float(&vb, -1.0f));
+   nir_def *y = nir_bcsel(&vb, nir_ieq_imm(&vb, vid, 2),
+                          nir_imm_float(&vb, 3.0f), nir_imm_float(&vb, -1.0f));
+   nir_def *pos =
+      nir_vec4(&vb, x, y, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_def *attr = nir_load_input(
+      &vb, 2, 16, nir_imm_int(&vb, 0),
+      .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1},
+      .dest_type = nir_type_uint16);
+   nir_store_output(&vb, nir_u2u32(&vb, attr), nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+                    .write_mask = 0x3, .src_type = nir_type_uint32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_agx2_r8g8_uint");
+   nir_def *v = nir_load_input(
+      &fb, 2, 32, nir_imm_int(&fb, 0),
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+      .dest_type = nir_type_uint32);
+   nir_def *out = nir_vec4(&fb, nir_channel(&fb, v, 0), nir_channel(&fb, v, 1),
+                           nir_imm_int(&fb, 0), nir_imm_int(&fb, 1));
+   nir_store_output(&fb, out, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_uint32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_fs2cs_key key = {
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .attribs_read = BITFIELD_BIT(0),
+      .attribs = {
+         [0] = {
+            .format = PIPE_FORMAT_R8G8_UINT,
+         },
+      },
+      .dynamic_strides = 1,
+      .legacy_vbo = 1,
+      .rt_count = 1,
+      .pbe_set = 0,
+      .rts = {
+         {
+            .base_type = HK_FS2CS_RT_UINT,
+            .clamp_mode = HK_FS2CS_CLAMP_NONE,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+         },
+      },
+   };
+   struct agx_robustness vbo_rs = {0};
+   nir_shader *cs_agx2 = hk_nir_build_fs2cs(vb.shader, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs_agx2 != NULL);
+   CHECK(count_packed_vbo_loads(cs_agx2) == 0);
+   agx_preprocess_nir_for_encoding(cs_agx2, AGX_ISA_ENCODING_AGX2);
+   nir_validate_shader(cs_agx2, "fs2cs_agx2_legacy_vbo");
+   CHECK(count_packed_vbo_loads(cs_agx2) == 0);
+
+   /* Contrast: AGX3 path (legacy_vbo=0) uses raw packed VBO loads. */
+   key.legacy_vbo = 0;
+   nir_shader *cs_agx3 = hk_nir_build_fs2cs(vb.shader, fb.shader, &key, vbo_rs, NULL);
+   CHECK(cs_agx3 != NULL);
+   CHECK(count_packed_vbo_loads(cs_agx3) > 0);
+
+   ralloc_free(cs_agx3);
+   ralloc_free(cs_agx2);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
 int
 main(void)
 {
@@ -2355,6 +2551,8 @@ main(void)
    check_lod_bias_min_lod_lowering();
    check_fs2cs_raster_and_deriv_regressions();
    check_unwritten_rt_suppression();
+   check_agx2_raw_tex_desc_and_chip_gate();
+   check_agx2_legacy_vbo_lowering();
 
    glsl_type_singleton_decref();
    return 0;

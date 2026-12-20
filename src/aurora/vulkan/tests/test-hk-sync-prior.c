@@ -10368,9 +10368,10 @@ test_m5_fs2cs_compute_coalesce(void)
     *    HAL300 (M5 and G18G): hk_sync_stream_created() and
     *    hk_sync_first_render_stream() defer closing the plain compute stream
     *    so FS2CS can coalesce into it. */
-   const enum agx_chip hal300_chips[] = {AGX_CHIP_G17S, AGX_CHIP_G18G};
-   for (unsigned ci = 0; ci < ARRAY_SIZE(hal300_chips); ++ci) {
-      struct hk_cmd_buffer *cmd = timestamp_cmd(hal300_chips[ci], true);
+   const enum agx_chip fs2cs_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G,
+                                        AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(fs2cs_chips); ++ci) {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(fs2cs_chips[ci], true);
       cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
       struct hk_cs *cs = add(cmd, true);
       cmd->current_cs.cs = cs;

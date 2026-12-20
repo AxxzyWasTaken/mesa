@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "agx_chip.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
@@ -119,13 +120,16 @@ struct hk_fs2cs_key {
    uint64_t fs_id;
    uint32_t attribs_read;
    struct agx_velem_key attribs[AGX_MAX_ATTRIBS];
-   uint8_t num_verts;       /* 3, 4, or 6 */
-   uint8_t topology;        /* enum hk_fs2cs_topology */
-   uint8_t indexed;         /* 0 or 1 */
-   uint8_t rt_count;        /* 1..HK_FS2CS_MAX_RTS */
-   uint8_t needs_dst_read;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
-   uint8_t dynamic_strides; /* 0 or 1 */
-   uint8_t pbe_set;         /* descriptor set slot carrying RT PBEs (+ texs) */
+   uint8_t num_verts;           /* 3, 4, or 6 */
+   uint8_t topology;            /* enum hk_fs2cs_topology */
+   uint8_t indexed : 1;         /* 0 or 1 */
+   uint8_t needs_dst_read : 1;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
+   uint8_t dynamic_strides : 1; /* 0 or 1 */
+   uint8_t raw_tex_desc : 1;    /* 0 = HAL300 heap index, 1 = AGX2 raw tex desc */
+   uint8_t legacy_vbo : 1;      /* 0 = agx_nir_lower_vbo_raw (AGX3), 1 = agx_nir_lower_vbo (AGX2) */
+   uint8_t _flags_pad : 3;
+   uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
+   uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t _pad;
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
@@ -181,7 +185,13 @@ struct hk_fs2cs_pending {
    bool has_saved_vi;
 };
 
-/* Runtime environment gates (default ON on M5; HK_FS2CS=0 disables). */
+/* Runtime environment gates (default ON on AGX2/HAL300; HK_FS2CS=0 disables). */
+static inline bool
+hk_fs2cs_supported_chip(enum agx_chip chip)
+{
+   return agx_chip_hal300_path(chip) || agx_chip_is_agx2(chip);
+}
+
 bool hk_fs2cs_enabled(void);
 bool hk_fs2cs_stats_enabled(void);
 
@@ -202,17 +212,22 @@ nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
 /* Descriptor table uploaded into root.sets[key.pbe_set].
  *
  * Hardware PBE stores read raw 32-byte descriptors at pbe[rt] (offset rt * 32).
- * On M5, agx_nir_lower_g17g_indexed_reads() rewrites bindless_image_load(off)
- * to load a 32-bit dev->sampled_images heap index from
- * set + off + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET (+64 B) and requires 8-byte
- * alignment on off. Placing each RT's heap index at tex_heap[rt].index
- * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned). */
+ * On HAL300 (raw_tex_desc == 0), agx_nir_lower_g17g_indexed_reads() rewrites
+ * bindless_image_load(off) to load a 32-bit dev->sampled_images heap index
+ * from set + off + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET (+64 B) and requires
+ * 8-byte alignment on off. Placing each RT's heap index at tex_heap[rt].index
+ * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned).
+ * On AGX2 (raw_tex_desc == 1), bindless_image_load(off) reads a raw texture
+ * descriptor directly from set + off, placed at tex[rt] (offset 128 + rt * 32). */
 struct hk_fs2cs_desc_table {
    struct hk_native_pbe_descriptor pbe[HK_FS2CS_MAX_RTS];
-   struct {
-      uint32_t index;
-      uint32_t _pad;
-   } tex_heap[HK_FS2CS_MAX_RTS];
+   union {
+      struct {
+         uint32_t index;
+         uint32_t _pad;
+      } tex_heap[HK_FS2CS_MAX_RTS];
+      struct hk_native_texture_descriptor tex[HK_FS2CS_MAX_RTS];
+   };
 };
 
 #define HK_FS2CS_TEX_DESC_OFF(rt)                                              \
@@ -272,12 +287,15 @@ void hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
                                const struct hk_shader *vs,
                                const struct vk_dynamic_graphics_state *dyn);
 
-/* Implemented in hk_cmd_dispatch.c: M5 native CDM launch with graphics root. */
+/* Implemented in hk_cmd_dispatch.c: native CDM launches with graphics root. */
 bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           struct hk_shader *s,
                           const struct hk_root_descriptor_table *root_copy,
                           uint64_t root_gpu, uint32_t tiles_x,
                           uint32_t tiles_y, uint32_t wg_sz, void **record_out);
+bool hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            struct hk_shader *s, uint64_t root_gpu,
+                            uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz);
 
 /* Lookup or compile a fused FS2CS compute shader for (vs, fs, key). */
 struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,

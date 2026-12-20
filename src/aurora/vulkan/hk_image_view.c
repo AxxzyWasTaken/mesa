@@ -19,6 +19,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
+#include "hk_agx3b_compression.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
@@ -1030,7 +1031,8 @@ hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
       return false;
 
    return pack_pbe(dev, (struct hk_image_view *)view, 0, HK_DESC_USAGE_FS2CS,
-                   out, NULL, NULL, false);
+                   out, NULL, NULL,
+                   !hk_chip_supports_compressed_storage_pbe(dev->dev.chip));
 }
 
 bool

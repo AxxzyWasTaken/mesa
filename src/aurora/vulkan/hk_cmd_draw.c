@@ -28296,7 +28296,7 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                        instanceCount == 1 && vertexCount >= 3 &&
                        vertexCount <= 6 && cmd->current_cs.gfx &&
                        cmd->current_cs.gfx->stats.cmds == 0 &&
-                       agx_chip_hal300_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
+                       hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
                        hk_fs2cs_try_defer_draw(cmd, false, vertexCount,
                                                instanceCount, firstVertex, 0,
                                                firstInstance))) {
@@ -28407,7 +28407,7 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                        instanceCount == 1 && indexCount >= 3 &&
                        indexCount <= 6 && cmd->current_cs.gfx &&
                        cmd->current_cs.gfx->stats.cmds == 0 &&
-                       agx_chip_hal300_path(hk_cmd_buffer_device(cmd)->dev.chip) &&
+                       hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
                        hk_fs2cs_try_defer_draw(cmd, true, indexCount,
                                                instanceCount, firstIndex,
                                                vertexOffset,
