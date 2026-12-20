@@ -135,6 +135,57 @@ feedback_triggers_suboptimal(const struct wsi_image_info *info,
 }
 
 static void
+test_xwayland_importable_modifiers(void)
+{
+   const uint64_t window[] = { MOD_UNSUPPORTED, MOD_TILED_COMP, MOD_TILED };
+   const uint64_t screen[] = { MOD_TILED, MOD_TILED_COMP, DRM_FORMAT_MOD_LINEAR };
+   const uint64_t gpu[] = { MOD_UNSUPPORTED, MOD_TILED, MOD_TILED_COMP,
+                            DRM_FORMAT_MOD_LINEAR };
+   const uint64_t *lists[] = { window, screen };
+   uint32_t counts[] = { ARRAY_SIZE(window), ARRAY_SIZE(screen) };
+   const struct wsi_drm_image_params params = {
+      .base.image_type = WSI_IMAGE_TYPE_DRM,
+      .same_gpu = true,
+      .num_modifier_lists = 2,
+      .num_modifiers = counts,
+      .modifiers = lists,
+      .linear_scanout_fallback = true,
+      .xwayland = true,
+   };
+   struct wsi_swapchain chain;
+   struct wsi_device wsi;
+   const VkImageDrmFormatModifierListCreateInfoEXT *list =
+      &chain.image_info.drm_mod_list;
+
+   configure_native_swapchain(gpu, ARRAY_SIZE(gpu), &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 2 &&
+           list->pDrmFormatModifiers[0] == MOD_TILED_COMP &&
+           list->pDrmFormatModifiers[1] == MOD_TILED,
+           "keep the window order among importable modifiers");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+
+   counts[0] = 1;
+   configure_native_swapchain(gpu, ARRAY_SIZE(gpu), &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 1 &&
+           list->pDrmFormatModifiers[0] == DRM_FORMAT_MOD_LINEAR,
+           "prefer screen LINEAR for a scanout-only window layout");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+
+   configure_native_swapchain(gpu, 3, &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 2 &&
+           list->pDrmFormatModifiers[0] == MOD_TILED &&
+           list->pDrmFormatModifiers[1] == MOD_TILED_COMP,
+           "try screen layouts when the device cannot use LINEAR");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+
+   configure_native_swapchain(gpu, 1, &params, &chain, &wsi);
+   require(list->drmFormatModifierCount == 1 &&
+           list->pDrmFormatModifiers[0] == MOD_UNSUPPORTED,
+           "keep the window layout when no screen layout is usable");
+   wsi_destroy_image_info(&chain, &chain.image_info);
+}
+
+static void
 test_scanout_fallback_lifecycle(void)
 {
    const uint64_t gpu_mods[] = { MOD_TILED_COMP, MOD_TILED, DRM_FORMAT_MOD_LINEAR };
@@ -432,5 +483,6 @@ main(void)
    test_non_scanout_tranche_does_not_force_linear();
    test_linear_unavailable_falls_through();
    test_linear_in_third_list_and_mixed_scanout();
+   test_xwayland_importable_modifiers();
    return 0;
 }
