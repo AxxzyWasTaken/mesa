@@ -1089,6 +1089,304 @@ test_bcsel_guard_no_bcsel_fast_out(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_pool_growth_over_32_distinct_guards(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_pool_growth");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+
+   const unsigned count = 48;
+   nir_def *mids[48];
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *cond = nir_ine_imm(&b, x, (int)(i + 1));
+      nir_def *inner = nir_bcsel(&b, cond, y, z);
+      mids[i] = nir_iadd(&b, inner, x);
+      nir_def *outer = nir_bcsel(&b, cond, mids[i], z);
+      acc = nir_ixor(&b, acc, outer);
+   }
+   nir_store_agx(&b, acc, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == count * 2);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "pool_growth");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == count);
+   for (unsigned i = 0; i < count; ++i)
+      CHECK(nir_def_as_alu(mids[i])->src[0].src.ssa == y);
+   ralloc_free(b.shader);
+}
+
+static void
+test_alu_chain_guard_id_sharing(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_chain_share");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+
+   /* Single-use ALU chain propagating guard ID across 16 steps without
+    * allocating distinct pool slots. */
+   nir_def *inner = nir_bcsel(&b, cond, y, z);
+   nir_def *step0 = nir_iadd(&b, inner, x);
+   nir_def *cur = step0;
+   for (unsigned i = 1; i < 16; ++i) {
+      if ((i & 1u) == 0)
+         cur = nir_iadd(&b, cur, x);
+      else
+         cur = nir_ixor(&b, cur, cur);
+   }
+   nir_def *outer = nir_bcsel(&b, cond, cur, z);
+   nir_store_agx(&b, outer, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   /* Chain with an intermediate escape: inner_esc must NOT fold because its
+    * guard collapses to cf_guards in O(1). */
+   nir_def *inner_esc = nir_bcsel(&b, cond, y, z);
+   nir_def *step_esc = nir_iadd(&b, inner_esc, x);
+   nir_store_agx(&b, step_esc, base, nir_imm_int(&b, 1),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_def *outer_esc = nir_bcsel(&b, cond, nir_iadd(&b, step_esc, y), z);
+   nir_store_agx(&b, outer_esc, base, nir_imm_int(&b, 2),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 4);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "chain_share");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 3);
+   CHECK(nir_def_as_alu(step0)->src[0].src.ssa == y);
+   CHECK(nir_def_as_alu(step_esc)->src[0].src.ssa == inner_esc);
+   ralloc_free(b.shader);
+}
+
+static void
+test_large_block_span_heap_fallback(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_heap_span");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+
+   nir_def *c_lt4 = nir_ult_imm(&b, x, 4);
+   nir_def *c_lt8 = nir_ult_imm(&b, x, 8);
+   nir_def *early_inner = nir_bcsel(&b, c_lt8, y, z);
+   nir_def *early_outer = nir_bcsel(&b, c_lt4, early_inner, z);
+
+   /* Push SSA span well past stack_guard_id[2048] and stack_ssa_defs[1024]. */
+   nir_def *acc = early_outer;
+   for (unsigned i = 0; i < 2200; ++i)
+      acc = nir_iadd_imm(&b, acc, 1);
+
+   nir_def *late_cond = nir_ine_imm(&b, y, 0);
+   nir_def *late_inner = nir_bcsel(&b, late_cond, acc, z);
+   nir_def *late_sum = nir_iadd(&b, late_inner, x);
+   nir_def *late_outer = nir_bcsel(&b, late_cond, late_sum, z);
+   nir_store_agx(&b, late_outer, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 4);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "heap_span");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 2);
+   CHECK(nir_def_as_alu(early_outer)->src[1].src.ssa == y);
+   CHECK(nir_def_as_alu(late_sum)->src[0].src.ssa == acc);
+   ralloc_free(b.shader);
+}
+
+static void
+test_conflicting_and_non_conflicting_merge(void)
+{
+   /* Subcase 1 & 2: conflicting use merged with valid guarded use in both
+    * orders must retain the valid guard and fold inner. */
+   for (unsigned order = 0; order < 2; ++order) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "bcsel_guard_conflict_merge");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *y = nir_channel(&b, gid, 1);
+      nir_def *z = nir_channel(&b, gid, 2);
+      nir_def *cond = nir_ine_imm(&b, x, 0);
+      nir_def *never = nir_iand(&b, cond, nir_inot(&b, cond));
+
+      nir_def *inner = nir_bcsel(&b, cond, y, z);
+      nir_def *u_conflict, *u_valid;
+      if (order == 0) {
+         u_conflict = nir_bcsel(&b, never, inner, x);
+         u_valid = nir_bcsel(&b, cond, inner, z);
+      } else {
+         u_valid = nir_bcsel(&b, cond, inner, z);
+         u_conflict = nir_bcsel(&b, never, inner, x);
+      }
+      nir_store_agx(&b, nir_iadd(&b, u_conflict, u_valid), base,
+                    nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+      CHECK(agx_nir_opt_bcsel_guard(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "conflict_merge");
+      CHECK(nir_def_as_alu(u_conflict)->src[1].src.ssa == y);
+      CHECK(nir_def_as_alu(u_valid)->src[1].src.ssa == y);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 3: conflicting use + unguarded ALU use -> collapses to cf_guards,
+    * must NOT fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "bcsel_guard_conflict_unguarded");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *y = nir_channel(&b, gid, 1);
+      nir_def *z = nir_channel(&b, gid, 2);
+      nir_def *cond = nir_ine_imm(&b, x, 0);
+      nir_def *never = nir_iand(&b, cond, nir_inot(&b, cond));
+
+      nir_def *inner = nir_bcsel(&b, cond, y, z);
+      nir_def *u_conflict = nir_bcsel(&b, never, inner, x);
+      nir_def *u_plain = nir_iadd(&b, inner, z);
+      nir_store_agx(&b, nir_iadd(&b, u_conflict, u_plain), base,
+                    nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+      CHECK(!agx_nir_opt_bcsel_guard(b.shader));
+      nir_validate_shader(b.shader, "conflict_unguarded");
+      CHECK(nir_def_as_alu(u_plain)->src[0].src.ssa == inner);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 4: two conflicting uses stay conflicting and must NOT fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "bcsel_guard_two_conflicts");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *y = nir_channel(&b, gid, 1);
+      nir_def *z = nir_channel(&b, gid, 2);
+      nir_def *cond = nir_ine_imm(&b, x, 0);
+      nir_def *never1 = nir_iand(&b, cond, nir_inot(&b, cond));
+      nir_def *never2 = nir_iand(&b, nir_inot(&b, cond), cond);
+
+      nir_def *inner = nir_bcsel(&b, cond, y, z);
+      nir_def *u1 = nir_bcsel(&b, never1, inner, x);
+      nir_def *u2 = nir_bcsel(&b, never2, inner, z);
+      nir_store_agx(&b, nir_iadd(&b, u1, u2), base, nir_imm_int(&b, 0),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      CHECK(!agx_nir_opt_bcsel_guard(b.shader));
+      nir_validate_shader(b.shader, "two_conflicts");
+      CHECK(nir_def_as_alu(u1)->src[1].src.ssa == inner);
+      CHECK(nir_def_as_alu(u2)->src[1].src.ssa == inner);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 5: conflicting enclosing cf_guards must not fold guarded bcsel,
+    * while still folding identical-arm bcsel. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "bcsel_guard_cf_conflict");
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *y = nir_channel(&b, gid, 1);
+      nir_def *z = nir_channel(&b, gid, 2);
+      nir_def *cond = nir_ine_imm(&b, x, 0);
+
+      nir_intrinsic_instr *st_guarded = NULL, *st_ident = NULL;
+      nir_push_if(&b, cond);
+      {
+         nir_push_if(&b, cond);
+         nir_push_else(&b, NULL);
+         {
+            nir_def *s_guarded = nir_bcsel(&b, cond, y, z);
+            nir_def *s_ident = nir_bcsel(&b, cond, y, y);
+            st_guarded = nir_store_agx(&b, s_guarded, base, nir_imm_int(&b, 0),
+                                       .format = PIPE_FORMAT_R32_UINT);
+            st_ident = nir_store_agx(&b, s_ident, base, nir_imm_int(&b, 1),
+                                     .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+
+      CHECK(agx_nir_opt_bcsel_guard(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "cf_conflict");
+      CHECK(count_alu_op(b.shader, nir_op_bcsel) == 1);
+      CHECK(nir_def_is_alu(st_guarded->src[0].ssa) &&
+            nir_def_as_alu(st_guarded->src[0].ssa)->op == nir_op_bcsel);
+      CHECK(st_ident->src[0].ssa == y);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_lazy_ssa_defs_after_bcsel_removal(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_lazy_ssa_defs");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *c0 = nir_ine_imm(&b, y, 0);
+   nir_def *b0 = nir_ine_imm(&b, z, 0);
+
+   /* Block 1 removes 1-bit bcsels before ssa_defs is lazily built. */
+   nir_push_if(&b, c0);
+   {
+      nir_def *ident1 = nir_bcsel(&b, c0, b0, b0);
+      nir_def *raw1 = nir_bcsel(&b, c0, ident1, nir_imm_bool(&b, false));
+      nir_store_agx(&b, nir_b2i32(&b, raw1), base, nir_imm_int(&b, 0),
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Block 2 triggers lazy ssa_defs via comparison implication, then removes
+    * another 1-bit bcsel and runs a second comparison implication query. */
+   nir_intrinsic_instr *st_cmp1 = NULL, *st_cmp2 = NULL;
+   nir_push_if(&b, nir_ult_imm(&b, x, 4));
+   {
+      nir_def *s1 = nir_bcsel(&b, nir_ult_imm(&b, x, 8), y, z);
+      st_cmp1 = nir_store_agx(&b, s1, base, nir_imm_int(&b, 1),
+                              .format = PIPE_FORMAT_R32_UINT);
+
+      nir_def *ident2 = nir_bcsel(&b, c0, b0, b0);
+      nir_store_agx(&b, nir_b2i32(&b, ident2), base, nir_imm_int(&b, 2),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_def *s2 = nir_bcsel(&b, nir_uge_imm(&b, x, 8), y, z);
+      st_cmp2 = nir_store_agx(&b, s2, base, nir_imm_int(&b, 3),
+                              .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 5);
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "lazy_ssa_defs");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   CHECK(st_cmp1->src[0].ssa == y);
+   CHECK(st_cmp2->src[0].ssa == z);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1122,6 +1420,11 @@ main(void)
    test_const_bound_int_implications();
    test_const_bound_float_implications_nan_safe();
    test_bcsel_guard_no_bcsel_fast_out();
+   test_pool_growth_over_32_distinct_guards();
+   test_alu_chain_guard_id_sharing();
+   test_large_block_span_heap_fallback();
+   test_conflicting_and_non_conflicting_merge();
+   test_lazy_ssa_defs_after_bcsel_removal();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
       return EXIT_FAILURE;
