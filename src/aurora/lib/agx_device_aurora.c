@@ -355,6 +355,20 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
    if (info.feat_compat & DRM_AURORA_FEAT_ZLS_DEPTH_ONLY)
       f |= DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+   /* HAL400 (G18G) writes ppp_multisamplectl (0x10019) directly without
+    * restricting sample positions and forces depth store (bit 19) on partial
+    * renders whenever depth_base != 0. Kernels reporting a 128 KiB tile buffer
+    * (aurora-silicon/linux#7044) also admit 40/56/72 B 1x native mixed tiles
+    * and 96 KiB (48 B/sample) layered 2x/4x MSAA tiles with scaled
+    * isp_sample_ctrl. */
+   if (info.hal_generation >= 400) {
+      f |= DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
+           DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
+      if (info.max_tile_buffer_bytes >= 131072) {
+         f |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
+              DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
+      }
+   }
    p->features = f;
 
    return sizeof(*p);
