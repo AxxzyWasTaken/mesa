@@ -3558,3 +3558,54 @@ TEST(InBoundsCheckedOffsets, FullCompileAGX3BMixedBDAAndRobustSSBO)
    free(out.binary);
    ralloc_free(b.shader);
 }
+
+TEST(InBoundsCheckedOffsets, Wave6FastOutsPreserveMetadata)
+{
+   /* 1. Loop-free shader with no eligible global loads/stores: all wave-6
+    * passes must fast-out without computing dominance/divergence/block_index. */
+   {
+      nir_builder b = compute_shader("wave6-fastout-straight");
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *y = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_store_shared(&b, nir_iadd(&b, x, y), nir_imm_int(&b, 0),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_validate_shader(b.shader, "wave6 straight");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 4, NULL));
+      EXPECT_FALSE(agx_nir_opt_u8_absdiff_fp(b.shader));
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_checked(b.shader, true, true, true));
+      EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads_ex(b.shader, true));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_dominance | nir_metadata_divergence |
+                            nir_metadata_block_index)),
+                0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Single-loop if-free shader: unroll_and_jam must skip dominance/index
+    * (no nested loop), and unroll_runtime_loops_ex must skip divergence
+    * analysis (no if inside the loop). */
+   {
+      nir_builder b = compute_shader("wave6-fastout-single-loop");
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_store_shared(&b, x, nir_imm_int(&b, 0), .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "wave6 single loop");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 4, NULL));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata &
+                           (nir_metadata_dominance | nir_metadata_block_index)),
+                0u);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false));
+      EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
+      ralloc_free(b.shader);
+   }
+}

@@ -2258,6 +2258,19 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
    struct util_dynarray loops;
    util_dynarray_init(&loops, NULL);
    collect_loops(&impl->body, &loops);
+
+   bool any_nested = false;
+   util_dynarray_foreach(&loops, nir_loop *, lp) {
+      if (enclosing_loop(&(*lp)->cf_node)) {
+         any_nested = true;
+         break;
+      }
+   }
+   if (!any_nested) {
+      util_dynarray_fini(&loops);
+      return false;
+   }
+
    struct set *done = _mesa_pointer_set_create(NULL);
    bool progress = false;
 
@@ -2742,6 +2755,19 @@ specialize_exact_nested(nir_function_impl *impl, unsigned factor,
    struct util_dynarray loops;
    util_dynarray_init(&loops, NULL);
    collect_loops(&impl->body, &loops);
+
+   bool any_nested = false;
+   util_dynarray_foreach(&loops, nir_loop *, lp) {
+      if (enclosing_loop(&(*lp)->cf_node)) {
+         any_nested = true;
+         break;
+      }
+   }
+   if (!any_nested) {
+      util_dynarray_fini(&loops);
+      return false;
+   }
+
    struct set *done = _mesa_pointer_set_create(NULL);
    bool progress = false;
 
@@ -3018,12 +3044,33 @@ cf_node_has_jump(nir_cf_node *node)
  * before the first exit always execute on iteration 0 and hoist directly to
  * the preheader (capped at 16 dwords); unconditional body loads after a single
  * top exit hoist into a non-speculative `if (!init_exit)` guard before it. */
+static bool
+cf_list_has_loop(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, cf, node, cf_list) {
+      if (cf->type == nir_cf_node_loop)
+         return true;
+      if (cf->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(cf);
+         if (cf_list_has_loop(&nif->then_list) ||
+             cf_list_has_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
 {
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_dominance);
       bool progress = false;
       struct util_dynarray loops;
@@ -3046,7 +3093,7 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
           * first jump/exit directly to the preheader (always executed at least
           * once), bounded to 16 dwords to preserve register occupancy. */
          unsigned hoisted_dwords = 0;
-         struct hash_table *hremap = _mesa_pointer_hash_table_create(NULL);
+         struct hash_table *hremap = NULL;
          foreach_list_typed(nir_cf_node, cf, node, &loop->body) {
             if (cf->type == nir_cf_node_block) {
                nir_block *blk = nir_cf_node_as_block(cf);
@@ -3072,6 +3119,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                   if (hoisted_dwords + dwords > 16)
                      continue;
 
+                  if (!hremap)
+                     hremap = _mesa_pointer_hash_table_create(NULL);
                   nir_builder b = nir_builder_at(nir_after_block_before_jump(pre));
                   nir_def *addr = remat_outer(&b, intr->src[0].ssa, loop, hremap);
                   nir_src_rewrite(&intr->src[0], addr);
@@ -3086,7 +3135,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                break;
             }
          }
-         _mesa_hash_table_destroy(hremap, NULL);
+         if (hremap)
+            _mesa_hash_table_destroy(hremap, NULL);
 
          /* 2. For a single-top-exit loop, hoist unconditional body loads
           * guarded by `if (!init_exit)` around the loop (zero speculation). */
@@ -3395,12 +3445,30 @@ unswitch_uniform_ifs(nir_function_impl *impl)
    struct util_dynarray loops;
    util_dynarray_init(&loops, NULL);
    collect_loops(&impl->body, &loops);
-   if (!util_dynarray_num_elements(&loops, nir_loop *)) {
+
+   bool any_loop_if = false;
+   util_dynarray_foreach(&loops, nir_loop *, lp) {
+      foreach_list_typed(nir_cf_node, node, node, &(*lp)->body) {
+         if (node->type == nir_cf_node_if) {
+            any_loop_if = true;
+            break;
+         }
+      }
+      if (any_loop_if)
+         break;
+   }
+   if (!any_loop_if) {
       util_dynarray_fini(&loops);
       return false;
    }
 
-   nir_divergence_analysis(impl->function->shader);
+   if (!(impl->valid_metadata & nir_metadata_divergence)) {
+      const nir_divergence_options div_opts =
+         impl->function->shader->options
+            ? impl->function->shader->options->divergence_analysis_options
+            : 0;
+      nir_divergence_analysis_impl(impl, div_opts);
+   }
 
    struct set *done = _mesa_pointer_set_create(NULL);
    unsigned unswitches = 0;
@@ -3557,6 +3625,11 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
    assert(factor >= 2 && factor <= 16);
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl,
                            nir_metadata_block_index | nir_metadata_dominance);
       nir_index_ssa_defs(impl);
