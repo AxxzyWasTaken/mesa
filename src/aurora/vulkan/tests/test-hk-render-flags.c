@@ -80,18 +80,18 @@ test_chip_flags(enum agx_chip chip)
    init_dev(chip, both_feats, 16);
 
    init_whole_render_cs(&cs, 1, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES));
    assert(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
 
    init_whole_render_cs(&cs, 1, true);
    cs.m5_shader_writes_memory = true;
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES);
 
    init_whole_render_cs(&cs, 1, true);
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES);
 
    /* 2. Feature absent: never emit DRM_ASAHI_RENDER_SHADER_WRITES. */
@@ -99,7 +99,7 @@ test_chip_flags(enum agx_chip chip)
    init_whole_render_cs(&cs, 1, true);
    cs.m5_shader_writes_memory = true;
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES));
 
    /* 3. DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS requires fragment_attachments.complete
@@ -108,23 +108,23 @@ test_chip_flags(enum agx_chip chip)
 
    /* Incomplete attachment set must clear WHOLE_ATTACHMENTS. */
    init_whole_render_cs(&cs, 1, false);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
 
    /* Exact limit is accepted. */
    init_whole_render_cs(&cs, 16, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
 
    /* Exceeding max_attachments (truncated on submit) must clear WHOLE_ATTACHMENTS. */
    init_whole_render_cs(&cs, 17, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
 
    /* max_attachments == 0 with non-zero attachments must clear WHOLE_ATTACHMENTS. */
    init_dev(chip, both_feats, 0);
    init_whole_render_cs(&cs, 1, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
 }
 
