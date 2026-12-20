@@ -16621,8 +16621,9 @@ pre_preamble:
     * control flow after two matching loops into a short ALU prefix. Retry
     * before lowering any new 64-bit selects.
     */
-   if (m5 && !g18_scans && preamble_size && !nir->info.internal &&
-       !late_single_block && nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if ((m5 || byte_indices) && !g18_scans && preamble_size &&
+       !nir->info.internal && !late_single_block &&
+       nir->info.stage == MESA_SHADER_FRAGMENT) {
       bool merged = false;
       NIR_PASS(merged, nir, agx_nir_opt_tail_merge_loop_pair);
       if (merged) {
