@@ -48,6 +48,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_tail_merge_if.c',
   'agx_nir_opt_narrow_subword_loads.c',
   'agx_nir_opt_guard_chains.c',
+  'agx_nir_opt_workgroup_origin.c',
   'agx_nir_opt_pack_byte_lut_select.c',
   'agx_nir_opt_select_load.c',
   'agx_nir_opt_guard_selected_loads.c',
@@ -1046,6 +1047,7 @@ if with_tests
          'test/test-shared-phase-cse.cpp',
          'test/test-u8x4-hsum.cpp',
          'test/test-guard-chains.cpp',
+      'test/test-workgroup-origin.cpp',
          'test/test-hoist-loads.cpp',
       'test/test-insert-waits.cpp',
          # agx_chip_isa_encoding() (test-native-form-regressions.cpp) lives
