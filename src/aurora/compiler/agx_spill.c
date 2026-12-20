@@ -513,14 +513,15 @@ remat_load_elem_bytes(const agx_instr *L)
 static bool
 can_remat_load(const agx_context *ctx, const agx_instr *L)
 {
-   if (!ctx->key ||
-       (!agx_isa_is_agx3(ctx->key->dev.encoding) &&
-        (agx_channels(L->dest[0]) != 1 || L->memory_byte_offset != 0)) ||
-       L->op != AGX_OPCODE_DEVICE_LOAD || !L->memory_can_reorder ||
-       L->coherent || L->memory_is_packed || ctx->is_preamble ||
-       L->nr_dests != 1 || L->dest[0].type != AGX_INDEX_NORMAL ||
+   /* Check the opcode and destination count before reading dest[0]: this is
+    * called for every instruction, and most have no destination. */
+   if (!ctx->key || L->op != AGX_OPCODE_DEVICE_LOAD || L->nr_dests != 1 ||
+       !L->memory_can_reorder || L->coherent || L->memory_is_packed ||
+       ctx->is_preamble || L->dest[0].type != AGX_INDEX_NORMAL ||
        L->dest[0].memory ||
-       L->mask != BITFIELD_MASK(agx_channels(L->dest[0])))
+       L->mask != BITFIELD_MASK(agx_channels(L->dest[0])) ||
+       (!agx_isa_is_agx3(ctx->key->dev.encoding) &&
+        (agx_channels(L->dest[0]) != 1 || L->memory_byte_offset != 0)))
       return false;
 
    /* One memory element per register component */

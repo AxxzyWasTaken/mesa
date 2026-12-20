@@ -613,3 +613,52 @@ TEST(UniformRemat, Agx2RematerializesUniformCopiesAndRepeatsScalarLoads)
    EXPECT_EQ(b->shader->scratch_size_B, 0u);
    ralloc_free(mem);
 }
+
+TEST(UniformRemat, Agx2RematScanSkipsInstructionsWithoutDestinations)
+{
+   /* The AGX2 spiller asks can_remat_load() about every instruction. It must
+    * check the opcode and destination count before reading dest[0]: an
+    * instruction without destinations owns no dest[0], so reading it is past
+    * the end of the instruction. Give the destination-less instructions no
+    * destination storage at all and spill a G13G and a G14G shader. */
+   for (auto chip : {AGX_CHIP_G13G, AGX_CHIP_G14G}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.dev.chip = chip;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index loads[12];
+      for (unsigned i = 0; i < 12; ++i) {
+         agx_instr *ld = agx_device_load_to(
+            b, agx_temp(b->shader, AGX_SIZE_32), base, agx_immediate(i * 4),
+            AGX_FORMAT_I32, 0x1, 0, false);
+         ld->memory_can_reorder = true;
+         loads[i] = agx_iadd(b, ld->dest[0], agx_immediate(1), 0);
+      }
+      for (agx_index v : loads)
+         agx_unit_test(b, v);
+      agx_stop(b);
+
+      unsigned without_dests = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->nr_dests == 0) {
+            I->dest = NULL;
+            without_dests++;
+         }
+      }
+      ASSERT_GT(without_dests, 0u);
+
+      agx_compute_liveness(b->shader);
+      ASSERT_GT(agx_calc_register_demand(b->shader, false), 16u);
+      agx_spill(b->shader, 16, false);
+
+      /* Read-only scalar loads are still repeated instead of spilled. */
+      EXPECT_EQ(b->shader->scratch_size_B, 0u);
+      ralloc_free(mem);
+   }
+}
