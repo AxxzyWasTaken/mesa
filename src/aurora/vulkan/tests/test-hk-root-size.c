@@ -799,7 +799,8 @@ int main(int argc, char **argv)
          const bool expected_single = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
                                       c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
                                       c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                                      c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+                                      c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
+                                      c == AGX_CHIP_G18G;
          assert(agx_chip_is_agx3_single_die(c) == expected_single);
          assert(hk_chip_coalesces_workgroups(c) ==
                 (agx_chip_agx3_path(c) || agx_chip_is_agx2(c)));

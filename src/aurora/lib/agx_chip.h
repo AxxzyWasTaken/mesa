@@ -926,13 +926,15 @@ agx_chip_g17_m5(enum agx_chip chip)
 }
 
 /* Admitted single-die AGX3 chips: all AGX3B (M3/M4/A18 Pro) and single-die
- * AGX3C (M5 G17G/S/C), excluding multi-die G17D and bring-up AGX3D (G18G). */
+ * HAL300 chips (M5 G17G/S/C and M6 G18G), excluding multi-die G17D. */
 static inline bool
 agx_chip_is_agx3_single_die(enum agx_chip chip)
 {
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
    return agx_chip_native_agx3(chip) ||
-          (agx_chip_g17_m5(chip) &&
-           !(agx_chip_info(chip)->quirks & AGX_QUIRK_MULTI_DIE));
+          (info->path == AGX_CHIP_PATH_HAL300 &&
+           !(info->quirks & AGX_QUIRK_MULTI_DIE));
 }
 
 /* The flag word the AGX2 CDM barrier record carries when every bit is set:
@@ -2211,19 +2213,20 @@ agx_chip_cdm_batched_indirect(enum agx_chip chip)
 /* Pure compute-stream SSBO dependencies (no VA aliasing, no prior image
  * writes, no open graphics/transfer/AS work) stay coherent under the weak
  * 0x60000160 CDM ordering record while deferring strong visibility flushes on
- * single-die AGX3B/AGX3C chips. Dual-die G17D and G18G keep immediate strong
- * flushes. */
+ * single-die AGX3B/AGX3C chips. Dual-die G17D and G18G (where weak flag-free
+ * CDM chains do not provide write visibility and hang CDM; agx3_cmdstream.h)
+ * keep immediate strong flushes. */
 static inline bool
 agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip);
+   return agx_chip_is_agx3_single_die(chip) && !agx_chip_is_agx3d(chip);
 }
 
 /* Clean render passes ordered after an earlier clean render in the same
  * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
  * barrier word (hk_sync_stream_created()). Enabled on all single-die
- * AGX3B/AGX3C chips (G15G/S/C, G16G, G17P, G17G/S/C); dual-die G17D and
- * bring-up AGX3D G18G keep unconditional USC invalidates. */
+ * AGX3B/AGX3C/AGX3D chips (G15G/S/C, G16G, G17P, G17G/S/C, G18G); dual-die
+ * G17D keeps unconditional USC invalidates. */
 static inline bool
 agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 {
