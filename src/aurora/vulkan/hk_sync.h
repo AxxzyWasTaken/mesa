@@ -683,6 +683,13 @@ struct hk_sync_stream {
     * potentially aliased/unsafe images are read), used to preserve WAR
     * execution ordering across narrowed COLOR_ATTACHMENT_OUTPUT barriers. */
    uint64_t read_img_bloom;
+   /* Memoized descriptor generation (desc->non_dynbuf_generation + 1, or 0
+    * when not yet scanned) whose non-push/non-dynbuf sets have already been
+    * folded into read_img_bloom on this render stream, plus the deferred
+    * image-barrier generation (cmd->sync.def_img_barrier_gen + 1) already
+    * checked against read_img_bloom for fragment-stage draws. */
+   uint64_t read_img_desc_gen;
+   uint32_t read_img_def_gen;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -803,6 +810,22 @@ struct hk_sync_frag_img_barrier {
    struct hk_cs *vdm_cut;
    uint64_t img_bloom;
    bool vtx_img;
+};
+
+#define HK_SYNC_CDM_RO_IMG_BARRIERS 16
+
+#define HK_SYNC_CDM_RO_STAGE_FRAG (1u << 0)
+#define HK_SYNC_CDM_RO_STAGE_VTX  (1u << 1)
+#define HK_SYNC_CDM_RO_STAGE_ALL  (HK_SYNC_CDM_RO_STAGE_FRAG | HK_SYNC_CDM_RO_STAGE_VTX)
+
+struct hk_sync_cdm_ro_img_barrier {
+   struct hk_cs *cdm_cut;
+   uint64_t img_bloom;
+   /* Exact non-aliased single-plane GPU VA when this slot tracks one image,
+    * or 0 when multiple images collided/coalesced into this slot. */
+   uint64_t img_va;
+   uint16_t cdm_prior;
+   uint8_t pending_stages;
 };
 
 /* Per-command-buffer state. */
@@ -993,6 +1016,28 @@ struct hk_sync_state {
    uint64_t frag_img_barrier_bloom;
    struct hk_cs *frag_img_barrier_max_vdm;
    struct hk_cs *frag_img_barrier_vtx_max_vdm;
+   /* Monotonic generation incremented whenever frag_img_barriers[] or
+    * cdm_ro_img_barriers[] changes, for O(1) draw-time memoization. */
+   uint32_t def_img_barrier_gen;
+   /* Bounded deferred table for compute-write -> read-only layout transitions
+    * whose dstStageMask omits graphics stages. Entries stay deferred until a
+    * draw's read_img_bloom or vertex image bloom matches
+    * (hk_sync_frag_images() / hk_sync_vertex_images*()), a meta/out-of-pass
+    * render runs, a later barrier covers their pending stages or transitions
+    * the image out of read-only layout, the table overflows, or
+    * hk_sync_fold_cdm_ro_img_barriers() folds them at command-buffer end. */
+   uint8_t cdm_ro_img_barrier_count;
+   uint8_t cdm_ro_img_barrier_frag_count;
+   uint8_t cdm_ro_img_barrier_vtx_count;
+   uint16_t cdm_ro_img_barrier_prior;
+   uint16_t cdm_ro_img_barrier_frag_prior;
+   uint16_t cdm_ro_img_barrier_vtx_prior;
+   uint64_t cdm_ro_img_barrier_bloom;
+   uint64_t cdm_ro_img_barrier_frag_bloom;
+   uint64_t cdm_ro_img_barrier_vtx_bloom;
+   struct hk_cs *cdm_ro_img_barrier_max_cdm;
+   struct hk_cs *cdm_ro_img_barrier_frag_max_cdm;
+   struct hk_cs *cdm_ro_img_barrier_vtx_max_cdm;
    /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
     * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,
     * srcStageMask = NONE or attachment-only paired with a color-attachment
@@ -1062,6 +1107,8 @@ struct hk_sync_state {
    struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
    struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
    struct hk_sync_frag_img_barrier frag_img_barriers[HK_SYNC_FRAG_IMG_BARRIERS];
+   struct hk_sync_cdm_ro_img_barrier
+      cdm_ro_img_barriers[HK_SYNC_CDM_RO_IMG_BARRIERS];
 };
 
 #define HK_SYNC_RETIRED_RING 64
@@ -1566,6 +1613,7 @@ void hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
                                uint64_t va_start, uint64_t va_end);
 void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
+void hk_sync_fold_cdm_ro_img_barriers(struct hk_cmd_buffer *cmd);
 void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
