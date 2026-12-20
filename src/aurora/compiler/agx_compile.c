@@ -21879,6 +21879,61 @@ after_pre_ilp:
             hoist_max_dist_out, attempt, snap, pack_gate);
       }
 
+      /* If ILP scheduling or load hoisting expanded live ranges past the
+       * register file or a constrained sub-bank (such as AGX3C's 128-half
+       * texture_gpr bank in unrolled vertex image-copy blocks, where total
+       * demand stays below the spill threshold), try pressure-first with load
+       * hoisting disabled before cutting the spill budget or refusing the
+       * shader. Keep this trial non-destructive so shaders that still require
+       * ra_budget_cut spilling fall through cleanly. */
+      if (!occupancy_remat_cap && !ra_budget_cut &&
+          sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+          !ctx->is_preamble && !key->fast_compile &&
+          !(agx_compiler_debug & AGX_DBG_NOSCHED)) {
+         struct util_dynarray trial = {0};
+         bool ok = true;
+         if (initial_binary_size) {
+            void *data =
+               util_dynarray_grow_bytes(&trial, initial_binary_size, 1);
+            ok = data != NULL;
+            if (ok)
+               memcpy(data, binary->data, initial_binary_size);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info trial_out = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned trial_offset = 0;
+         bool trial_shifted = false;
+         unsigned trial_hoist_dist = 0;
+         struct agx_compile_attempt trial_attempt = {0};
+         if (ok && agx_compile_function_nir_ex(
+                nir, impl, &trial_key, &trial, &trial_out, &trial_offset, 0,
+                sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
+                did_select_shifted_half ? &trial_shifted : NULL, 0, false,
+                AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 0, 0, 0,
+                hoist_max_dist_out ? &trial_hoist_dist : NULL,
+                attempt ? &trial_attempt : NULL, snap, pack_gate)) {
+            ralloc_free(ctx);
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *out = trial_out;
+            *key = trial_key;
+            *offset_out = trial_offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = trial_shifted;
+            if (hoist_max_dist_out)
+               *hoist_max_dist_out = trial_hoist_dist;
+            if (attempt)
+               *attempt = trial_attempt;
+            return true;
+         }
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+      }
+
       /* Spilling only targets total demand; pinned values can still leave the
        * shuffle no room. Recompile with an ever smaller spill budget unless
        * RA_MEM itself was exhausted, where cutting the GPR budget only forces
