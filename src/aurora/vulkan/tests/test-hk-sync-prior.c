@@ -557,14 +557,6 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
-static bool test_fs2cs_enabled = false;
-
-bool
-hk_fs2cs_enabled(void)
-{
-   return test_fs2cs_enabled;
-}
-
 void
 hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
@@ -10215,7 +10207,6 @@ test_robust_index_pre_gfx_sync(void)
 static void
 test_m5_fs2cs_compute_coalesce_for_chip(enum agx_chip chip)
 {
-   test_fs2cs_enabled = true;
    /* 1. COMPUTE -> barrier(COMPUTE -> GFX) -> empty primary render pass:
     *    hk_sync_stream_created() and hk_sync_first_render_stream() defer
     *    closing the plain compute stream so FS2CS can coalesce into it. */
@@ -10409,7 +10400,6 @@ test_m5_fs2cs_compute_coalesce_for_chip(enum agx_chip chip)
       T("FS2CS unsafe compute stream closes immediately before render",
         cmd->current_cs.cs == NULL);
    }
-   test_fs2cs_enabled = false;
 }
 
 static void

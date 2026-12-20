@@ -45,6 +45,7 @@ enum hk_fs2cs_topology {
 };
 
 #define HK_FS2CS_MAX_COALESCED_BATCH 512u
+#define HK_FS2CS_MAX_PIXELS 600000u
 
 #define HK_FS2CS_MAX_RTS 4
 
@@ -223,8 +224,7 @@ hk_fs2cs_supported_chip(enum agx_chip chip)
 unsigned hk_fs2cs_pbe_set(const struct hk_shader *vs,
                           const struct hk_shader *fs);
 
-/* Runtime environment gates (default ON on supported chips; HK_FS2CS=0 disables). */
-bool hk_fs2cs_enabled(void);
+/* Diagnostic stats reporting (HK_FS2CS_STATS / HK_FS2CS_STATS_FILE). */
 bool hk_fs2cs_stats_enabled(void);
 
 /* AGX3B compressed block-store format mapping helpers. */

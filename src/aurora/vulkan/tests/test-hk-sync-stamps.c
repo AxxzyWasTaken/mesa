@@ -165,12 +165,6 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
-bool
-hk_fs2cs_enabled(void)
-{
-   return false;
-}
-
 void
 hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {

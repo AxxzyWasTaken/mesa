@@ -28,11 +28,9 @@
 #include "util/u_math.h"
 #include "vk_format.h"
 
-static int hk_fs2cs_env_cache = -1;
 static int hk_fs2cs_stats_env_cache = -1;
 static int hk_fs2cs_stats_file_init = 0;
 static const char *hk_fs2cs_stats_file_cache = NULL;
-static int64_t hk_fs2cs_max_pixels_cache = -1;
 static uint64_t hk_fs2cs_stats_ticks = 0;
 
 static const char *
@@ -96,30 +94,6 @@ fs2cs_maybe_periodic_dump(struct hk_device *dev)
       if ((t & 16383u) == 0)
          hk_fs2cs_dump_stats(&dev->fs2cs.stats, " periodic");
    }
-}
-
-static uint64_t
-hk_fs2cs_max_pixels(void)
-{
-   int64_t v = p_atomic_read_relaxed(&hk_fs2cs_max_pixels_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_num_option("HK_FS2CS_MAX_PIXELS", 600000);
-      if (v < 0)
-         v = 0;
-      p_atomic_set(&hk_fs2cs_max_pixels_cache, v);
-   }
-   return (uint64_t)v;
-}
-
-bool
-hk_fs2cs_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_fs2cs_env_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_FS2CS", true) ? 1 : 0;
-      p_atomic_set(&hk_fs2cs_env_cache, v);
-   }
-   return v != 0;
 }
 
 bool
@@ -556,7 +530,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                         int32_t vertex_offset, uint32_t first_instance)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!hk_fs2cs_supported_chip(dev->dev.chip) || !hk_fs2cs_enabled())
+   if (!hk_fs2cs_supported_chip(dev->dev.chip))
       return false;
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -737,50 +711,47 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
 
    /* Early pixel-budget check before copying saved_dyn so oversized passes
     * fall straight through to the normal VDM path without mid-pass flush cost. */
-   const uint64_t max_px = hk_fs2cs_max_pixels();
-   if (max_px > 0) {
-      const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)rt_w);
-      const int32_t ra_y0 = CLAMP(render->area.offset.y, 0, (int32_t)rt_h);
-      const int32_t ra_x1 =
-         CLAMP((int64_t)render->area.offset.x + render->area.extent.width,
-               ra_x0, (int64_t)rt_w);
-      const int32_t ra_y1 =
-         CLAMP((int64_t)render->area.offset.y + render->area.extent.height,
-               ra_y0, (int64_t)rt_h);
-      int32_t disp_x0, disp_y0, disp_x1, disp_y1;
-      if (any_load_clear) {
-         disp_x0 = ra_x0;
-         disp_y0 = ra_y0;
-         disp_x1 = ra_x1;
-         disp_y1 = ra_y1;
-      } else {
-         const VkRect2D sc = dyn->vp.scissors[0];
-         const int32_t sc_x0 = CLAMP(sc.offset.x, ra_x0, ra_x1);
-         const int32_t sc_y0 = CLAMP(sc.offset.y, ra_y0, ra_y1);
-         const int32_t sc_x1 =
-            CLAMP((int64_t)sc.offset.x + sc.extent.width, sc_x0, (int64_t)ra_x1);
-         const int32_t sc_y1 =
-            CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
-         const VkViewport vp = dyn->vp.viewports[0];
-         const int32_t vpx0 = (int32_t)floorf(MIN2(vp.x, vp.x + vp.width));
-         const int32_t vpy0 = (int32_t)floorf(MIN2(vp.y, vp.y + vp.height));
-         const int32_t vpx1 = (int32_t)ceilf(MAX2(vp.x, vp.x + vp.width));
-         const int32_t vpy1 = (int32_t)ceilf(MAX2(vp.y, vp.y + vp.height));
-         disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
-         disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
-         disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
-         disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
-      }
-      const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
-      const uint32_t disp_h = (uint32_t)MAX2(disp_y1 - disp_y0, 0);
-      if (disp_w == 0 || disp_h == 0) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
-         return false;
-      }
-      if ((uint64_t)disp_w * (uint64_t)disp_h > max_px) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
-         return false;
-      }
+   const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)rt_w);
+   const int32_t ra_y0 = CLAMP(render->area.offset.y, 0, (int32_t)rt_h);
+   const int32_t ra_x1 =
+      CLAMP((int64_t)render->area.offset.x + render->area.extent.width,
+            ra_x0, (int64_t)rt_w);
+   const int32_t ra_y1 =
+      CLAMP((int64_t)render->area.offset.y + render->area.extent.height,
+            ra_y0, (int64_t)rt_h);
+   int32_t disp_x0, disp_y0, disp_x1, disp_y1;
+   if (any_load_clear) {
+      disp_x0 = ra_x0;
+      disp_y0 = ra_y0;
+      disp_x1 = ra_x1;
+      disp_y1 = ra_y1;
+   } else {
+      const VkRect2D sc = dyn->vp.scissors[0];
+      const int32_t sc_x0 = CLAMP(sc.offset.x, ra_x0, ra_x1);
+      const int32_t sc_y0 = CLAMP(sc.offset.y, ra_y0, ra_y1);
+      const int32_t sc_x1 =
+         CLAMP((int64_t)sc.offset.x + sc.extent.width, sc_x0, (int64_t)ra_x1);
+      const int32_t sc_y1 =
+         CLAMP((int64_t)sc.offset.y + sc.extent.height, sc_y0, (int64_t)ra_y1);
+      const VkViewport vp = dyn->vp.viewports[0];
+      const int32_t vpx0 = (int32_t)floorf(MIN2(vp.x, vp.x + vp.width));
+      const int32_t vpy0 = (int32_t)floorf(MIN2(vp.y, vp.y + vp.height));
+      const int32_t vpx1 = (int32_t)ceilf(MAX2(vp.x, vp.x + vp.width));
+      const int32_t vpy1 = (int32_t)ceilf(MAX2(vp.y, vp.y + vp.height));
+      disp_x0 = CLAMP(vpx0, sc_x0, sc_x1);
+      disp_y0 = CLAMP(vpy0, sc_y0, sc_y1);
+      disp_x1 = CLAMP(vpx1, disp_x0, sc_x1);
+      disp_y1 = CLAMP(vpy1, disp_y0, sc_y1);
+   }
+   const uint32_t disp_w = (uint32_t)MAX2(disp_x1 - disp_x0, 0);
+   const uint32_t disp_h = (uint32_t)MAX2(disp_y1 - disp_y0, 0);
+   if (disp_w == 0 || disp_h == 0) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+      return false;
+   }
+   if ((uint64_t)disp_w * (uint64_t)disp_h > HK_FS2CS_MAX_PIXELS) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
+      return false;
    }
 
    /* Snapshot dynamic graphics state and defer draw until EndRendering. */
@@ -1181,8 +1152,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
    const uint64_t disp_px = (uint64_t)disp_w * (uint64_t)disp_h;
-   const uint64_t max_px = hk_fs2cs_max_pixels();
-   if (max_px > 0 && disp_px > max_px) {
+   if (disp_px > HK_FS2CS_MAX_PIXELS) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }

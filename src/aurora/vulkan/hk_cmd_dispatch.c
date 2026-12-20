@@ -1350,7 +1350,7 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (hk_fs2cs_supported_chip(dev->dev.chip) && hk_fs2cs_enabled() &&
+   if (hk_fs2cs_supported_chip(dev->dev.chip) &&
        !full_cdm_barrier && !gfx_open && cs && cs->stats.cmds > 0 &&
        (cs->sync.kind & HK_SYNC_GFX) && !cs->g18_dispatch_sealed &&
        !cs->imm_writes.size && !cs->query_reset_pending &&
