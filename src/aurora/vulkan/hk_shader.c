@@ -30321,7 +30321,10 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
             b->slot == VARYING_SLOT_CLIP_DIST1 ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
-            b->slot == AGX_LINE_STIPPLE_SLOT;
+            b->slot == AGX_LINE_STIPPLE_SLOT ||
+            b->slot == POLY_VERTEX_INDEX_SLOT ||
+            b->slot == POLY_BARYCENTRIC_SLOT ||
+            b->slot == POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT;
          if (!(b->slot == VARYING_SLOT_POS || user ||
                b->barycentric ||
                b->slot == VARYING_SLOT_PNTC ||
