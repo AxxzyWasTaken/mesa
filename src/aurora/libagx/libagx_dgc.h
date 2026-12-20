@@ -1894,6 +1894,31 @@ struct libagx_mesh_conservative_prep_info {
 static_assert(sizeof(struct libagx_mesh_conservative_prep_info) == 72,
               "mesh conservative prep info host/device ABI");
 
+/* Batched conservative-mesh prep job (libagx_mesh_conservative_prep_batch). */
+struct libagx_mesh_conservative_prep_job {
+   uint64_t params;
+   uint64_t vp;
+   uint64_t out_dispatch;
+   uint64_t heap;
+   uint64_t info;
+};
+static_assert(sizeof(struct libagx_mesh_conservative_prep_job) == 40,
+              "mesh conservative prep job host/device ABI");
+
+/* Batched conservative-mesh finish job (libagx_mesh_conservative_finish_batch). */
+struct libagx_mesh_conservative_finish_job {
+   uint64_t draw_cmd;
+   uint64_t vp;
+   uint64_t p;
+   uint64_t heap;
+   uint32_t max_indices;
+   uint32_t shape_u32;
+   uint32_t prim_u32;
+   uint32_t pad;
+};
+static_assert(sizeof(struct libagx_mesh_conservative_finish_job) == 48,
+              "mesh conservative finish job host/device ABI");
+
 static inline unsigned
 libagx_remap_adj_count(unsigned count, enum mesa_prim prim)
 {

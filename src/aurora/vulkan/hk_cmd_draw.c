@@ -28108,64 +28108,103 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
       return;
    }
 
-   if (task_sw) {
-      hk_dispatch_task_kernel(cmd, task_sw, task_record, grid, cpu_grid,
-                              draw_id, count_address, conditional,
-                              task_gpu_setup, task_pool_entries);
+   const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
+   const bool mesh_cons_batch = hk_mesh_cons_batchable(
+      dev->dev.chip, task_sw != NULL,
+      mesh_sw->b.info.uses_ray_traversal ||
+         cons_main->b.info.uses_ray_traversal);
+
+   if (mesh_cons_batch) {
+      cmd->mesh_cons_batch.recording = true;
+      struct hk_cs *ccs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      cmd->mesh_cons_batch.recording = false;
+      if (!ccs)
+         return;
+
+      const struct libagx_mesh_conservative_prep_job prep_job = {
+         .params = cons_params.gpu,
+         .vp = vp2.gpu,
+         .out_dispatch = mesh_dispatch.gpu,
+         .heap = hk_heap(cmd),
+         .info = prep_info_gpu,
+      };
+      const struct libagx_mesh_conservative_finish_job finish_job = {
+         .draw_cmd = draw_cmd.gpu,
+         .vp = vp2.gpu,
+         .p = gp2.gpu,
+         .heap = hk_heap(cmd),
+         .max_indices = cons_gsi->max_indices,
+         .shape_u32 = cons_gsi->shape,
+         .prim_u32 = sw_prim,
+      };
+      hk_launch_mesh_cons_batched(
+         cmd, &prep_job, &finish_job, mesh_sw, cons_main,
+         agx_grid_indirect_local(mesh_dispatch.gpu),
+         agx_workgroup(mwg[0], mwg[1], mwg[2]),
+         agx_grid_indirect_local(
+            gp2.gpu + offsetof(struct poly_geometry_params, grid)));
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   } else {
+      if (task_sw) {
+         hk_dispatch_task_kernel(cmd, task_sw, task_record, grid, cpu_grid,
+                                 draw_id, count_address, conditional,
+                                 task_gpu_setup, task_pool_entries);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+
+      libagx_mesh_conservative_prep(
+         cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, cons_params.gpu, vp2.gpu,
+         mesh_dispatch.gpu, hk_heap(cmd), prep_info_gpu);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      struct hk_cs *ccs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      if (!ccs)
+         return;
+      ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
+      if (!ccs)
+         return;
+      hk_dispatch_with_local_size(
+         cmd, ccs, mesh_sw, agx_grid_indirect_local(mesh_dispatch.gpu),
+         agx_workgroup(mwg[0], mwg[1], mwg[2]));
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      /* Make draw_cmd[0] and output_buffer writes visible to finish + GS. */
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (!ccs->g18_dispatch_sealed &&
+          hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
+         hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, ccs, alias_scope);
+      }
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, ccs);
+
+      libagx_mesh_conservative_finish(
+         cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, draw_cmd.gpu, vp2.gpu,
+         gp2.gpu, hk_heap(cmd), cons_gsi->max_indices, cons_gsi->shape,
+         sw_prim);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+
+      ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      if (!ccs)
+         return;
+      ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
+      if (!ccs)
+         return;
+      hk_dispatch_with_local_size(
+         cmd, ccs, cons_main,
+         agx_grid_indirect_local(gp2.gpu +
+                                 offsetof(struct poly_geometry_params, grid)),
+         agx_workgroup(64, 1, 1));
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
    }
-
-   libagx_mesh_conservative_prep(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                                 cons_params.gpu, vp2.gpu, mesh_dispatch.gpu,
-                                 hk_heap(cmd), prep_info_gpu);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-
-   struct hk_cs *ccs =
-      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   if (!ccs)
-      return;
-   ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
-   if (!ccs)
-      return;
-   const uint16_t *mwg = mesh_sw->b.info.workgroup_size;
-   hk_dispatch_with_local_size(
-      cmd, ccs, mesh_sw, agx_grid_indirect_local(mesh_dispatch.gpu),
-      agx_workgroup(mwg[0], mwg[1], mwg[2]));
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-
-   /* Make draw_cmd[0] and output_buffer writes visible to finish + GS. */
-   const bool alias_scope = hk_cmd_alias_scope(cmd);
-   if (!ccs->g18_dispatch_sealed &&
-       hk_cdm_visibility_flush_needed(dev, ccs, alias_scope)) {
-      hk_ensure_cs_has_space(cmd, ccs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_visibility_flush(dev, ccs, alias_scope);
-   }
-   if (!alias_scope)
-      hk_cdm_note_alias_site(cmd, ccs);
-
-   libagx_mesh_conservative_finish(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                                   draw_cmd.gpu, vp2.gpu, gp2.gpu, hk_heap(cmd),
-                                   cons_gsi->max_indices, cons_gsi->shape,
-                                   sw_prim);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-
-   ccs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   if (!ccs)
-      return;
-   ccs = hk_refresh_pre_gfx_cs(cmd, ccs);
-   if (!ccs)
-      return;
-   hk_dispatch_with_local_size(
-      cmd, ccs, cons_main,
-      agx_grid_indirect_local(gp2.gpu +
-                              offsetof(struct poly_geometry_params, grid)),
-      agx_workgroup(64, 1, 1));
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
 
    cmd->geom_index_buffer = geom_index_buffer;
    cmd->geom_index_count = geom_index_count;

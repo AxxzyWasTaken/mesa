@@ -171,6 +171,10 @@ stage_of(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cmd->gs_batch.stages[i] == cs)
          return i;
    }
+   for (unsigned i = 0; i < HK_MESH_CONS_STAGES; ++i) {
+      if (cmd->mesh_cons_batch.stages[i] == cs)
+         return i;
+   }
    abort();
 }
 
@@ -203,6 +207,9 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 static uint32_t last_precomp_threads;
 static enum libagx_program last_precomp_idx;
+static unsigned precomp_log_count;
+static enum libagx_program precomp_log_idx[8];
+static uint32_t precomp_log_threads[8];
 
 /* The precompiled kernels, through the pre-graphics getter as the driver's
  * hk_dispatch_precomp_g17p(); a batched launch asks for no flush. */
@@ -218,6 +225,11 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       return;
    last_precomp_idx = idx;
    last_precomp_threads = grid.count[0];
+   if (precomp_log_count < ARRAY_SIZE(precomp_log_idx)) {
+      precomp_log_idx[precomp_log_count] = idx;
+      precomp_log_threads[precomp_log_count] = grid.count[0];
+      precomp_log_count++;
+   }
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
    launch(cs, cur_draw, stage_of(cmd, cs));
@@ -812,6 +824,150 @@ main(void)
       hk_tess_batch_reset(gs_mix);
 
       hk_tess_batch_reset(gs_cmd);
+
+      /* Conservative-mesh batching: 3 draws emit 1 batched prep (3 threads) ->
+       * 1 strong flush -> 3 overlapping SW mesh launches -> 1 strong flush ->
+       * 1 batched finish (3 threads) -> 1 strong flush -> 3 overlapping GS
+       * launches -> 1 strong flush. */
+      static struct hk_shader mc_mesh, mc_gs;
+      mc_mesh.b.info.stats.instrs = mc_gs.b.info.stats.instrs = 2;
+      const struct libagx_mesh_conservative_prep_job pj = {
+         .params = 0x1000, .vp = 0x2000, .out_dispatch = 0x3000,
+         .heap = 0x4000, .info = 0x5000,
+      };
+      const struct libagx_mesh_conservative_finish_job fj = {
+         .draw_cmd = 0x6000, .vp = 0x2000, .p = 0x7000,
+         .heap = 0x4000, .max_indices = 3, .shape_u32 = 0, .prim_u32 = 4,
+      };
+      struct hk_cmd_buffer *mc_cmd = new_cmd();
+      struct hk_cs *mc_pre = open_pre_gfx(mc_cmd);
+      for (unsigned d = 0; d < 3; ++d) {
+         cur_draw = d;
+         hk_launch_mesh_cons_batched(mc_cmd, &pj, &fj, &mc_mesh, &mc_gs,
+                                     agx_grid_indirect_local(0x3000 + d * 64),
+                                     agx_workgroup(32, 1, 1),
+                                     agx_grid_indirect_local(0x7000 + d * 64));
+      }
+      cur_draw = 0;
+      T("mesh_cons batch: pending before flush",
+        mc_cmd->mesh_cons_batch.draws == 3 && mc_pre->stats.cmds == 0);
+
+      /* Queueing a G17P mesh-skip job must NOT prematurely flush an open
+       * conservative-mesh batch. */
+      mc_cmd->state.g17p_mesh_skip_recording = true;
+      struct hk_cs *skip_pre =
+         hk_cmd_buffer_get_cs_general(mc_cmd, &mc_cmd->current_cs.pre_gfx, true);
+      mc_cmd->state.g17p_mesh_skip_recording = false;
+      T("mesh_cons batch: g17p_mesh_skip_recording does not flush",
+        skip_pre == mc_pre && mc_cmd->mesh_cons_batch.draws == 3 &&
+           mc_pre->stats.cmds == 0);
+
+      precomp_log_count = 0;
+      hk_tess_batch_flush(mc_cmd);
+      n = decode(mc_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mc[] = {
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_PREP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_MESH,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_MESH,
+         LAUNCH | (2u << 4) | HK_MESH_CONS_STAGE_MESH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_FINISH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_GS,
+         LAUNCH | (2u << 4) | HK_MESH_CONS_STAGE_GS,
+         STRONG,
+      };
+      T("mesh_cons batch: 3 draws splice into 4 stages with batched prep/finish",
+        link_ok && mc_cmd->mesh_cons_batch.draws == 0 &&
+           n == ARRAY_SIZE(exp_mc) && memcmp(r, exp_mc, sizeof(exp_mc)) == 0 &&
+           precomp_log_count == 2 &&
+           precomp_log_idx[0] == LIBAGX_MESH_CONSERVATIVE_PREP_BATCH &&
+           precomp_log_threads[0] == 3 &&
+           precomp_log_idx[1] == LIBAGX_MESH_CONSERVATIVE_FINISH_BATCH &&
+           precomp_log_threads[1] == 3);
+
+      /* Single draw uses the 1-thread prep/finish kernels directly without a
+       * batch job upload. */
+      struct hk_cmd_buffer *mc_one = new_cmd();
+      struct hk_cs *mc_one_pre = open_pre_gfx(mc_one);
+      cur_draw = 0;
+      hk_launch_mesh_cons_batched(mc_one, &pj, &fj, &mc_mesh, &mc_gs,
+                                  agx_grid_indirect_local(0x3000),
+                                  agx_workgroup(32, 1, 1),
+                                  agx_grid_indirect_local(0x7000));
+      precomp_log_count = 0;
+      hk_tess_batch_flush(mc_one);
+      n = decode(mc_one_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mc_one[] = {
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_PREP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_MESH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_FINISH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_GS,
+         STRONG,
+      };
+      T("mesh_cons batch: single draw uses single-job prep and finish",
+        link_ok && n == ARRAY_SIZE(exp_mc_one) &&
+           memcmp(r, exp_mc_one, sizeof(exp_mc_one)) == 0 &&
+           precomp_log_count == 2 &&
+           precomp_log_idx[0] == LIBAGX_MESH_CONSERVATIVE_PREP &&
+           precomp_log_threads[0] == 1 &&
+           precomp_log_idx[1] == LIBAGX_MESH_CONSERVATIVE_FINISH &&
+           precomp_log_threads[1] == 1);
+
+      /* High-scratch SW mesh keeps a weak ordering barrier before the next
+       * draw while still sharing batched prep/finish and strong stage flushes. */
+      static struct hk_shader mc_mesh_spill;
+      mc_mesh_spill.b.info.stats.instrs = 2;
+      mc_mesh_spill.b.info.scratch_size = HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+      struct hk_cmd_buffer *mc_spill = new_cmd();
+      struct hk_cs *mc_spill_pre = open_pre_gfx(mc_spill);
+      cur_draw = 0;
+      hk_launch_mesh_cons_batched(mc_spill, &pj, &fj, &mc_mesh_spill, &mc_gs,
+                                  agx_grid_indirect_local(0x3000),
+                                  agx_workgroup(32, 1, 1),
+                                  agx_grid_indirect_local(0x7000));
+      cur_draw = 1;
+      hk_launch_mesh_cons_batched(mc_spill, &pj, &fj, &mc_mesh, &mc_gs,
+                                  agx_grid_indirect_local(0x3040),
+                                  agx_workgroup(32, 1, 1),
+                                  agx_grid_indirect_local(0x7040));
+      cur_draw = 0;
+      hk_tess_batch_flush(mc_spill);
+      n = decode(mc_spill_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mc_spill[] = {
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_PREP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_MESH,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_MESH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_FINISH,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_MESH_CONS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_MESH_CONS_STAGE_GS,
+         STRONG,
+      };
+      T("mesh_cons batch: high-scratch mesh keeps weak barrier before next draw",
+        link_ok && n == ARRAY_SIZE(exp_mc_spill) &&
+           memcmp(r, exp_mc_spill, sizeof(exp_mc_spill)) == 0);
+
+      T("mesh_cons batch: eligibility rejects task, ray traversal, non-AGX3BC",
+        hk_mesh_cons_batchable(AGX_CHIP_G17P, false, false) &&
+           hk_mesh_cons_batchable(AGX_CHIP_G16G, false, false) &&
+           hk_mesh_cons_batchable(AGX_CHIP_G17S, false, false) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G17P, true, false) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G17P, false, true) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G13G, false, false) &&
+           !hk_mesh_cons_batchable(AGX_CHIP_G18G, false, false));
+
+      hk_tess_batch_reset(mc_spill);
+      hk_tess_batch_reset(mc_one);
+      hk_tess_batch_reset(mc_cmd);
    }
 
    for (unsigned i = 0; i < nchunks; ++i)

@@ -213,8 +213,8 @@ grid_is_empty_direct(struct agx_grid grid)
 }
 
 static void
-hk_gs_batch_dispatch_shader(struct hk_cmd_buffer *cmd,
-                            struct hk_gs_batch *batch, enum hk_gs_stage stage,
+stage_batch_dispatch_shader(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
+                            void **dropped, bool *last_overlap, unsigned stage,
                             struct hk_shader *shader, struct agx_grid grid,
                             struct agx_workgroup wg, bool m5)
 {
@@ -238,8 +238,8 @@ hk_gs_batch_dispatch_shader(struct hk_cmd_buffer *cmd,
        !shader->b.info.uses_ray_traversal &&
        scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B);
 
-   struct hk_cs *cs = stage_batch_prepare(cmd, batch->stages, batch->dropped,
-                                          stage, can_overlap && batch->last_overlap[stage]);
+   struct hk_cs *cs = stage_batch_prepare(
+      cmd, stages, dropped, stage, can_overlap && last_overlap[stage]);
    const uint32_t cmds_before = cs->stats.cmds;
    if (m5) {
       hk_dispatch_m5_native(cmd, cs, shader, grid, wg);
@@ -251,7 +251,7 @@ hk_gs_batch_dispatch_shader(struct hk_cmd_buffer *cmd,
     * error or empty dispatch cannot overwrite a preceding non-overlapping
     * launch's last_overlap=false and drop its required weak ordering barrier. */
    if (cs->stats.cmds != cmds_before)
-      batch->last_overlap[stage] = can_overlap;
+      last_overlap[stage] = can_overlap;
 }
 
 void
@@ -292,9 +292,60 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
       };
    }
 
-   hk_gs_batch_dispatch_shader(cmd, batch, HK_GS_STAGE_VS, vs, grid_vs, wg, m5);
-   hk_gs_batch_dispatch_shader(cmd, batch, HK_GS_STAGE_GS, main, grid_gs, wg,
-                               m5);
+   stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
+                               batch->last_overlap, HK_GS_STAGE_VS, vs, grid_vs,
+                               wg, m5);
+   stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
+                               batch->last_overlap, HK_GS_STAGE_GS, main,
+                               grid_gs, wg, m5);
+
+   batch->draws++;
+}
+
+void
+hk_launch_mesh_cons_batched(
+   struct hk_cmd_buffer *cmd,
+   const struct libagx_mesh_conservative_prep_job *prep_job,
+   const struct libagx_mesh_conservative_finish_job *finish_job,
+   struct hk_shader *mesh_sw, struct hk_shader *cons_main,
+   struct agx_grid grid_mesh, struct agx_workgroup wg_mesh,
+   struct agx_grid grid_gs)
+{
+   struct hk_mesh_cons_batch *batch = &cmd->mesh_cons_batch;
+   if (!stage_batch_open(cmd, batch->stages, HK_MESH_CONS_STAGES))
+      return;
+
+   struct libagx_mesh_conservative_prep_job *pj = util_dynarray_grow(
+      &batch->prep_jobs, struct libagx_mesh_conservative_prep_job, 1);
+   if (unlikely(pj == NULL)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct libagx_mesh_conservative_finish_job *fj = util_dynarray_grow(
+      &batch->finish_jobs, struct libagx_mesh_conservative_finish_job, 1);
+   if (unlikely(fj == NULL)) {
+      batch->prep_jobs.size -= sizeof(*pj);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   *pj = *prep_job;
+   *fj = *finish_job;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+
+   stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
+                               batch->last_overlap, HK_MESH_CONS_STAGE_MESH,
+                               mesh_sw, grid_mesh, wg_mesh, m5);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
+                               batch->last_overlap, HK_MESH_CONS_STAGE_GS,
+                               cons_main, grid_gs, agx_workgroup(64, 1, 1), m5);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
 
    batch->draws++;
 }
@@ -362,6 +413,75 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
       stage_batch_flush(cmd, gs->stages, gs->dropped, gs->last_overlap,
                         HK_GS_STAGES, false);
    }
+
+   struct hk_mesh_cons_batch *mc = &cmd->mesh_cons_batch;
+   if (mc->draws && !mc->recording) {
+      mc->draws = 0;
+      struct hk_cs *pre_gfx = cmd->current_cs.pre_gfx;
+      mc->recording = true;
+
+      const uint32_t prep_count = util_dynarray_num_elements(
+         &mc->prep_jobs, struct libagx_mesh_conservative_prep_job);
+      if (prep_count) {
+         cmd->current_cs.pre_gfx = mc->stages[HK_MESH_CONS_STAGE_PREP];
+         if (prep_count == 1) {
+            const struct libagx_mesh_conservative_prep_job *j =
+               mc->prep_jobs.data;
+            libagx_mesh_conservative_prep(cmd, agx_1d(1), AGX_PREGFX,
+                                          j->params, j->vp, j->out_dispatch,
+                                          j->heap, j->info);
+         } else {
+            const size_t bytes =
+               (size_t)prep_count *
+               sizeof(struct libagx_mesh_conservative_prep_job);
+            const struct agx_ptr jobs = hk_pool_alloc(cmd, bytes, 8);
+            if (!jobs.cpu) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            } else {
+               memcpy(jobs.cpu, mc->prep_jobs.data, bytes);
+               libagx_mesh_conservative_prep_batch(cmd, agx_1d(prep_count),
+                                                   AGX_PREGFX, jobs.gpu,
+                                                   prep_count);
+            }
+         }
+         util_dynarray_clear(&mc->prep_jobs);
+      }
+
+      const uint32_t finish_count = util_dynarray_num_elements(
+         &mc->finish_jobs, struct libagx_mesh_conservative_finish_job);
+      if (finish_count) {
+         cmd->current_cs.pre_gfx = mc->stages[HK_MESH_CONS_STAGE_FINISH];
+         if (finish_count == 1) {
+            const struct libagx_mesh_conservative_finish_job *j =
+               mc->finish_jobs.data;
+            libagx_mesh_conservative_finish(cmd, agx_1d(1), AGX_PREGFX,
+                                            j->draw_cmd, j->vp, j->p, j->heap,
+                                            j->max_indices, j->shape_u32,
+                                            j->prim_u32);
+         } else {
+            const size_t bytes =
+               (size_t)finish_count *
+               sizeof(struct libagx_mesh_conservative_finish_job);
+            const struct agx_ptr jobs = hk_pool_alloc(cmd, bytes, 8);
+            if (!jobs.cpu) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            } else {
+               memcpy(jobs.cpu, mc->finish_jobs.data, bytes);
+               libagx_mesh_conservative_finish_batch(cmd, agx_1d(finish_count),
+                                                     AGX_PREGFX, jobs.gpu,
+                                                     finish_count);
+            }
+         }
+         util_dynarray_clear(&mc->finish_jobs);
+      }
+
+      cmd->current_cs.pre_gfx = pre_gfx;
+      mc->recording = false;
+      stage_batch_flush(cmd, mc->stages, mc->dropped, mc->last_overlap,
+                        HK_MESH_CONS_STAGES, false);
+   }
 }
 
 void
@@ -373,4 +493,9 @@ hk_tess_batch_reset(struct hk_cmd_buffer *cmd)
    util_dynarray_fini(&cmd->gs_batch.setup_jobs);
    stage_batch_reset(cmd->gs_batch.stages, HK_GS_STAGES);
    cmd->gs_batch = (struct hk_gs_batch){0};
+
+   util_dynarray_fini(&cmd->mesh_cons_batch.prep_jobs);
+   util_dynarray_fini(&cmd->mesh_cons_batch.finish_jobs);
+   stage_batch_reset(cmd->mesh_cons_batch.stages, HK_MESH_CONS_STAGES);
+   cmd->mesh_cons_batch = (struct hk_mesh_cons_batch){0};
 }

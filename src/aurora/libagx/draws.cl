@@ -291,8 +291,8 @@ libagx_task_setup(global struct libagx_task_record *rec,
  * workgroup grid (from a software task record or an indirect/predicated mesh
  * grid), allocate the unwelded vertex buffer (and optional staging buffer) from
  * the geometry heap, zero the draw command, and write the indirect-local grid. */
-KERNEL(1)
-libagx_mesh_conservative_prep(
+static inline void
+mesh_conservative_prep_one(
    global struct libagx_mesh_conservative_params *params,
    global struct poly_vertex_params *vp,
    global uint32_t *out_dispatch,
@@ -377,16 +377,41 @@ libagx_mesh_conservative_prep(
    out_dispatch[5] = info->local_z;
 }
 
-/* Finalize poly_vertex_params and poly_geometry_params after HK_MESH_VARIANT_SW
- * has atomically accumulated its unwelded triangle vertex count into draw_cmd[0].
- * Preserves vp->output_buffer (already populated by the compute mesh shader). */
 KERNEL(1)
-libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
-                                global struct poly_vertex_params *vp,
-                                global struct poly_geometry_params *p,
-                                global struct poly_heap *heap,
-                                uint32_t max_indices, uint32_t shape_u32,
-                                uint32_t prim_u32)
+libagx_mesh_conservative_prep(
+   global struct libagx_mesh_conservative_params *params,
+   global struct poly_vertex_params *vp,
+   global uint32_t *out_dispatch,
+   global struct poly_heap *heap,
+   constant struct libagx_mesh_conservative_prep_info *info)
+{
+   mesh_conservative_prep_one(params, vp, out_dispatch, heap, info);
+}
+
+KERNEL(64)
+libagx_mesh_conservative_prep_batch(
+   constant struct libagx_mesh_conservative_prep_job *jobs, uint32_t count)
+{
+   uint idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   struct libagx_mesh_conservative_prep_job j = jobs[idx];
+   mesh_conservative_prep_one(
+      (global struct libagx_mesh_conservative_params *)(uintptr_t)j.params,
+      (global struct poly_vertex_params *)(uintptr_t)j.vp,
+      (global uint32_t *)(uintptr_t)j.out_dispatch,
+      (global struct poly_heap *)(uintptr_t)j.heap,
+      (constant struct libagx_mesh_conservative_prep_info *)(uintptr_t)j.info);
+}
+
+static inline void
+mesh_conservative_finish_one(constant uint32_t *draw_cmd,
+                             global struct poly_vertex_params *vp,
+                             global struct poly_geometry_params *p,
+                             global struct poly_heap *heap,
+                             uint32_t max_indices, uint32_t shape_u32,
+                             uint32_t prim_u32)
 {
    enum poly_gs_shape shape = (enum poly_gs_shape)shape_u32;
    enum mesa_prim prim = (enum mesa_prim)prim_u32;
@@ -414,6 +439,38 @@ libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
       p->draw.first_index = index_offs / 4u;
       p->output_index_buffer = (global uint *)(heap->base + index_offs);
    }
+}
+
+/* Finalize poly_vertex_params and poly_geometry_params after HK_MESH_VARIANT_SW
+ * has atomically accumulated its unwelded triangle vertex count into draw_cmd[0].
+ * Preserves vp->output_buffer (already populated by the compute mesh shader). */
+KERNEL(1)
+libagx_mesh_conservative_finish(constant uint32_t *draw_cmd,
+                                global struct poly_vertex_params *vp,
+                                global struct poly_geometry_params *p,
+                                global struct poly_heap *heap,
+                                uint32_t max_indices, uint32_t shape_u32,
+                                uint32_t prim_u32)
+{
+   mesh_conservative_finish_one(draw_cmd, vp, p, heap, max_indices, shape_u32,
+                                prim_u32);
+}
+
+KERNEL(64)
+libagx_mesh_conservative_finish_batch(
+   constant struct libagx_mesh_conservative_finish_job *jobs, uint32_t count)
+{
+   uint idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   struct libagx_mesh_conservative_finish_job j = jobs[idx];
+   mesh_conservative_finish_one(
+      (constant uint32_t *)(uintptr_t)j.draw_cmd,
+      (global struct poly_vertex_params *)(uintptr_t)j.vp,
+      (global struct poly_geometry_params *)(uintptr_t)j.p,
+      (global struct poly_heap *)(uintptr_t)j.heap,
+      j.max_indices, j.shape_u32, j.prim_u32);
 }
 
 KERNEL(1)

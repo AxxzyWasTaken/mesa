@@ -444,7 +444,9 @@ target_supports_program(const char *target, const nir_function *func)
            * a heap allocation and global stores into the task record. */
           !strcmp(func->name, "libagx_task_setup") ||
           !strcmp(func->name, "libagx_mesh_conservative_prep") ||
+          !strcmp(func->name, "libagx_mesh_conservative_prep_batch") ||
           !strcmp(func->name, "libagx_mesh_conservative_finish") ||
+          !strcmp(func->name, "libagx_mesh_conservative_finish_batch") ||
           (target_is_native_agx3(target) &&
            !strcmp(func->name, "libagx_g17p_patch_mesh_skip")) ||
           (!strcmp(target, "g18g") &&

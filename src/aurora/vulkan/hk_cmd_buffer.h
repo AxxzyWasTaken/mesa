@@ -5111,9 +5111,10 @@ struct hk_cmd_buffer {
       struct hk_cs *post_gfx;
    } current_cs;
 
-   /* Tessellation stages of the current render's draws, not yet in pre_gfx */
+   /* Tessellation/GS/conservative-mesh stages not yet spliced into pre_gfx */
    struct hk_tess_batch tess_batch;
    struct hk_gs_batch gs_batch;
+   struct hk_mesh_cons_batch mesh_cons_batch;
 
    /* Recorded dependencies between control streams, see hk_sync.h. */
    struct hk_sync_state sync;
@@ -6708,11 +6709,14 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
         (hk_sync_general_cs_kind(cmd) & ~(*ptr)->sync.kind)))
       hk_sync_check_cs(cmd);
 
-   /* Work for the pre-graphics stream follows batched tessellation or geometry
-    * stages of the draws recorded before it. */
+   /* Work for the pre-graphics stream follows batched tessellation, geometry,
+    * or conservative-mesh stages of the draws recorded before it. Queueing a
+    * G17P mesh-skip job only appends CPU metadata without emitting CDM work. */
    if (ptr == &cmd->current_cs.pre_gfx &&
+       !cmd->state.g17p_mesh_skip_recording &&
        ((cmd->tess_batch.draws && !cmd->tess_batch.recording) ||
-        (cmd->gs_batch.draws && !cmd->gs_batch.recording)))
+        (cmd->gs_batch.draws && !cmd->gs_batch.recording) ||
+        (cmd->mesh_cons_batch.draws && !cmd->mesh_cons_batch.recording)))
       hk_tess_batch_flush(cmd);
 
    /* Drain queued imm_writes on the general compute stream before any non-imm
