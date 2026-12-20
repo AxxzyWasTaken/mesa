@@ -117,10 +117,77 @@ enum hk_vs_cover_winding {
    HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
 };
 
+/* Register 0..3 is the vertex attribute. Constants and unique UBO words
+ * follow, then one register per instruction in topological order. Keep
+ * enough leaves for two complete transforms and their literal operands. */
+#define HK_POS_WORDS 40
+#define HK_POS_OPS 64
+#define HK_POS_FIRST_OP (4 + HK_POS_WORDS)
+#define HK_POS_UBOS 2
+
+enum hk_position_op {
+   HK_POS_NEG, HK_POS_ABS, HK_POS_SAT, HK_POS_ADD, HK_POS_SUB, HK_POS_MUL,
+   HK_POS_FMA, HK_POS_MIN, HK_POS_MAX, HK_POS_DIV, HK_POS_RCP,
+};
+
+struct hk_position_instr {
+   uint8_t op, a, b, c;
+};
+
+struct hk_position_program {
+   struct hk_position_instr ops[HK_POS_OPS];
+   uint32_t word[HK_POS_WORDS]; /* Float bits or relative byte offset. */
+   uint64_t loads[HK_POS_UBOS];
+   uint8_t words, count, output[4];
+};
+
+struct hk_position_ubo {
+   uint16_t set, binding;
+   /* Compiled layout offset + 1. Zero means no proven push binding. */
+   uint16_t push_ubo;
+   /* Byte step per firstInstance, UINT32_MAX for zero-only expressions. */
+   uint32_t instance_stride;
+   uint32_t offset;
+};
+
+struct hk_vs_position {
+   struct hk_position_program program;
+   struct hk_position_ubo ubos[HK_POS_UBOS];
+   uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
+   uint8_t attrib;
+};
+
+enum hk_vs_position_miss {
+   HK_POS_UNKNOWN, HK_POS_OUTPUTS, HK_POS_SIDE_EFFECT, HK_POS_NO_INPUT,
+   HK_POS_CONTROL_FLOW, HK_POS_STORE, HK_POS_MISSING, HK_POS_INPUT,
+   HK_POS_TERMS, HK_POS_ATTRIBUTE, HK_POS_COEFFICIENT,
+};
+
+enum hk_position_term_miss {
+   HK_TERM_OK, HK_TERM_DEPTH, HK_TERM_WIDTH, HK_TERM_LIMIT,
+   HK_TERM_MIXED_ATTR, HK_TERM_BAD_COL, HK_TERM_NO_ATTR, HK_TERM_OP, HK_TERM_UBO,
+};
+
+/* Stored in shader binaries, so never retain pointers into the scratch NIR. */
+struct hk_vs_position_note {
+   uint8_t term_miss, term_row;
+   uint8_t vs_miss_reason;
+   uint16_t pos_ops[4];
+   uint16_t coeff_op, ubo_off_op, deref_idx_op, descriptor_op;
+};
+
 struct hk_vs_cover_info {
+   struct hk_vs_position position;
+   struct hk_vs_position_note note;
    uint8_t mask;    /* enum hk_vs_cover_mask */
    uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
 };
+
+struct hk_vs_position hk_vs_match_position(nir_shader *s);
+struct hk_vs_position hk_vs_match_position_ex(nir_shader *s,
+                                              struct hk_vs_position_note *note);
+bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
+                           enum hk_vs_cover_winding *winding);
 
 struct hk_shader_info {
    union {
@@ -146,11 +213,11 @@ struct hk_shader_info {
           * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
          bool instance_index_only;
          /* Detailed clip-space coverage shapes, independence flags and
-          * per-shape clip-space winding (struct hk_vs_cover_info). Packed into
-          * the trailing padding bytes to preserve hk_shader_info layout. */
+          * per-shape clip-space winding (struct hk_vs_cover_info). */
          uint8_t covers_clip_mask;
          uint8_t covers_clip_winding;
-         uint8_t _pad;
+         struct hk_vs_position position;
+         struct hk_vs_position_note note;
       } vs;
 
       struct {
@@ -820,6 +887,10 @@ struct hk_api_shader {
    /* Monotonic flag set whenever any published variant of this API shader
     * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
    bool any_variant_combined_sampler;
+
+   /* Proven from original API NIR, before lowering descriptors to global
+    * addresses. Missing evidence (including native imports) is unsafe. */
+   bool cover_no_physical;
 
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late

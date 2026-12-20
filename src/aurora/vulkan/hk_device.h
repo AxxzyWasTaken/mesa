@@ -16,6 +16,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_device.h"
 #include "util/rwlock.h"
+#include "util/rb_tree.h"
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
@@ -196,6 +197,13 @@ struct hk_device {
     * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
     * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
    simple_mtx_t image_va_binds_lock;
+   /* Direct allocations by VA, including descriptor targets.
+    * Protected by image_va_binds_lock. */
+   struct rb_tree cover_inputs;
+   /* Sticky across queues and recordings, including cached shaders. */
+   uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
+   bool cover_physical_writes;
+   bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
     * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed

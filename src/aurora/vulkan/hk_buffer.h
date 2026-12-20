@@ -80,7 +80,32 @@ struct hk_buffer {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+   struct hk_fa_cover_reject *cover_reject;
 };
+
+/* Tracked direct bindings keep their memory link until destruction/free.
+ * An untracked or alternate VA poisons the entire allocation at bind time. */
+static inline void
+hk_cover_buffer_write_range(const struct hk_buffer *buffer, uint64_t offset,
+                            uint64_t size, enum hk_cover_write_cause cause)
+{
+   if (!buffer || !buffer->va_bind_mem)
+      return;
+   struct hk_device_memory *mem = buffer->va_bind_mem;
+   if (offset >= buffer->vk.size || offset > UINT64_MAX - buffer->va_bind_lo) {
+      hk_cover_note_write(mem, cause);
+      return;
+   }
+   if (size == VK_WHOLE_SIZE)
+      size = buffer->vk.size - offset;
+   hk_cover_note_range(mem, buffer->va_bind_lo + offset, size, cause);
+}
+
+static inline void
+hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause cause)
+{
+   hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
+}
 
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)

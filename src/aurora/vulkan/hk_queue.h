@@ -312,6 +312,9 @@ struct hk_queue {
     * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
     * host-qreset, and submit-body wait checks for the same submit wait list. */
    bool waits_known_internal_active;
+   struct hk_cover_shadow *cover_pending;
+   const struct vk_queue_submit *cover_submit;
+   bool cover_inputs_ready; /* No pending host or external dependencies. */
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
 

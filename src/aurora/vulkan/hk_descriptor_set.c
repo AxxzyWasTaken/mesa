@@ -1280,7 +1280,7 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
 
 static struct hk_storage_buffer_address
 get_storage_buffer_address(const VkDescriptorBufferInfo *const info,
-                           bool read_only)
+                           bool read_only, bool dynamic)
 {
    if (!info) {
       return (struct hk_storage_buffer_address){
@@ -1295,6 +1295,12 @@ get_storage_buffer_address(const VkDescriptorBufferInfo *const info,
       };
    }
 
+   /* Dynamic offsets are supplied later. Any byte from the descriptor
+    * offset to the end of this buffer could become a destination. */
+   if (!read_only)
+      hk_cover_buffer_write_range(buffer, info->offset,
+                                  dynamic ? VK_WHOLE_SIZE : info->range,
+                                  HK_COVER_WRITE_STORAGE);
    const uint64_t avail = buffer->vk.size - info->offset;
    const uint64_t range =
       info->range == VK_WHOLE_SIZE ? avail : MIN2(info->range, avail);
@@ -1367,7 +1373,7 @@ write_buffer_desc(struct hk_descriptor_set *set,
       hk_descriptor_set_note_alias_fd_buffer(set, buf);
    }
    const struct hk_storage_buffer_address desc =
-      get_storage_buffer_address(info, read_only);
+      get_storage_buffer_address(info, read_only, false);
    if (elem >= binding_layout->array_size) {
       hk_invalidate_storage_backings(set);
    } else if (ordinary_storage_binding(set, binding) && elem == 0) {
@@ -1462,7 +1468,7 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
       }
       const struct hk_storage_buffer_address desc =
-         get_storage_buffer_address(info, read_only);
+         get_storage_buffer_address(info, read_only, false);
       const void *src_ptr =
          entry_size == sizeof(desc) ? (const void *)&desc : (const void *)&desc.base;
       memcpy(dst + (size_t)i * entry_size, src_ptr, entry_size);
@@ -1505,7 +1511,7 @@ write_dynamic_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
          hk_descriptor_set_note_alias_fd_buffer(set, buf);
       }
       const struct hk_storage_buffer_address desc =
-         get_storage_buffer_address(info, read_only);
+         get_storage_buffer_address(info, read_only, true);
       dst[i] = desc.base;
       if (set->dynamic_buffer_sizes)
          set->dynamic_buffer_sizes[dyn_start + i] = desc.size64;
@@ -1658,6 +1664,10 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
          if (gfx_binding)
             __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
          VK_FROM_HANDLE(hk_buffer_view, view, bv);
+         if (storage && view->vk.buffer)
+            hk_cover_buffer_write_range(
+               container_of(view->vk.buffer, struct hk_buffer, vk),
+               view->vk.offset, view->vk.range, HK_COVER_WRITE_STORAGE);
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
       }
    }
@@ -3134,6 +3144,7 @@ hk_GetDescriptorEXT(VkDevice _device,
          .base.base_addr = AGX_ZERO_PAGE_ADDRESS,
       };
       if (info != NULL && info->address != 0 && info->range != 0) {
+         hk_cover_address_write(dev, info->address, info->range);
          desc = (struct hk_storage_buffer_address){
             .base = {
                .base_addr = info->address,
@@ -3279,6 +3290,8 @@ hk_GetDescriptorEXT(VkDevice _device,
                  agx_chip_descriptor_generation(dev->dev.chip))
                  .stride;
       if (likely(record_size <= dataSize)) {
+         if (storage && info)
+            hk_cover_address_write(dev, info->address, info->range);
          hk_texel_buffer_descriptor(dev, info, storage, pDescriptor);
          hk_get_descriptor_zero_tail(pDescriptor, record_size, dataSize);
       } else {

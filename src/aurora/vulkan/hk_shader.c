@@ -16,6 +16,7 @@
 #include "hk_nir_match_pointwise_clamp.h"
 #include "hk_nir_opt_ordered_tile_reduction.h"
 #include "hk_buffer.h"
+#include "hk_draw_coverage.h"
 #include "hk_frame_anatomy.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_nir_lower_gs.h"
@@ -16705,6 +16706,554 @@ hk_fs_may_kill(const nir_shader *fs)
    return false;
 }
 
+/* Match the position expression before descriptor lowering. Locations here
+ * are API locations, before compacting the vertex fetch slots. */
+static int
+hk_position_input(nir_scalar s, unsigned *channel)
+{
+   if (s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s) ||
+       nir_scalar_intrinsic_op(s) != nir_intrinsic_load_input)
+      return -1;
+
+   nir_intrinsic_instr *in = nir_def_as_intrinsic(s.def);
+   unsigned loc = nir_intrinsic_io_semantics(in).location;
+   if (loc < VERT_ATTRIB_GENERIC0 || loc - VERT_ATTRIB_GENERIC0 >= 32 ||
+       !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]))
+      return -1;
+
+   *channel = nir_intrinsic_component(in) + s.comp;
+   return loc - VERT_ATTRIB_GENERIC0;
+}
+
+static uint16_t
+hk_position_op(nir_scalar s)
+{
+   if (!s.def)
+      return 0;
+   return nir_scalar_is_alu(s) ? 1 + nir_scalar_alu_op(s)
+      : nir_scalar_is_intrinsic(s)
+         ? 1 + nir_num_opcodes + nir_scalar_intrinsic_op(s)
+      : nir_scalar_is_const(s) ? UINT16_MAX : UINT16_MAX - 1;
+}
+
+/* For a single instance, load_instance_id is zero. Evaluate the constant
+ * part at base instance zero, tracking any dependence on firstInstance.
+ * Reject wrapping arithmetic and lossy conversions at each NIR width. */
+static bool
+hk_position_eval_zero_instance_index(nir_scalar s, unsigned depth, int64_t *val,
+                                     bool *uses_base)
+{
+   const unsigned bits = s.def->bit_size;
+   if (!depth || (bits != 1 && bits != 32 && bits != 64))
+      return false;
+   if (nir_scalar_is_const(s)) {
+      *val = nir_scalar_as_int(s);
+      return true;
+   }
+   if (nir_scalar_is_intrinsic(s)) {
+      *uses_base |= nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
+      *val = 0;
+      return nir_scalar_intrinsic_op(s) == nir_intrinsic_load_instance_id ||
+             nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_bcsel) {
+      int64_t cond;
+      if (!hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 0),
+                                                 depth - 1, &cond, uses_base))
+         return false;
+      return hk_position_eval_zero_instance_index(
+         nir_scalar_chase_alu_src(s, cond ? 1 : 2), depth - 1, val, uses_base);
+   }
+   if (op != nir_op_iadd && op != nir_op_isub && op != nir_op_imul &&
+       op != nir_op_amul && op != nir_op_ior && op != nir_op_iand &&
+       op != nir_op_ishl && op != nir_op_ushr && op != nir_op_ishr &&
+       op != nir_op_umin && op != nir_op_imax && op != nir_op_ineg &&
+       op != nir_op_ieq && op != nir_op_ine && op != nir_op_ult &&
+       op != nir_op_uge && op != nir_op_ilt && op != nir_op_ige &&
+       op != nir_op_i2i32 && op != nir_op_i2i64 &&
+       op != nir_op_u2u32 && op != nir_op_u2u64)
+      return false;
+
+   int64_t a, b = 0;
+   if (!hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 0),
+                                              depth - 1, &a, uses_base) ||
+       (nir_op_infos[op].num_inputs == 2 &&
+        !hk_position_eval_zero_instance_index(nir_scalar_chase_alu_src(s, 1),
+                                               depth - 1, &b, uses_base)))
+      return false;
+
+   switch (op) {
+   case nir_op_iadd:
+      if (__builtin_add_overflow(a, b, val))
+         return false;
+      break;
+   case nir_op_isub:
+      if (__builtin_sub_overflow(a, b, val))
+         return false;
+      break;
+   case nir_op_ineg:
+      if (__builtin_sub_overflow(0, a, val))
+         return false;
+      break;
+   case nir_op_ior:
+      *val = a | b;
+      break;
+   case nir_op_iand:
+      *val = a & b;
+      break;
+   case nir_op_amul:
+      if (a < 0 || b < 0 || a >= (1 << 24) || b >= (1 << 24))
+         return false;
+      FALLTHROUGH;
+   case nir_op_imul:
+      if (__builtin_mul_overflow(a, b, val))
+         return false;
+      break;
+   case nir_op_ieq: *val = -(a == b); return true;
+   case nir_op_ine: *val = -(a != b); return true;
+   case nir_op_ilt: *val = -(a < b); return true;
+   case nir_op_ige: *val = -(a >= b); return true;
+   case nir_op_ult: *val = -((uint64_t)a < (uint64_t)b); return true;
+   case nir_op_uge: *val = -((uint64_t)a >= (uint64_t)b); return true;
+   case nir_op_umin:
+      *val = (uint64_t)a < (uint64_t)b ? a : b;
+      break;
+   case nir_op_imax:
+      *val = MAX2(a, b);
+      break;
+   case nir_op_ishr:
+   case nir_op_ushr:
+      if (b < 0 || b >= bits)
+         return false;
+      if (op == nir_op_ishr || !b)
+         *val = a >> b;
+      else
+         *val = bits == 32 ? (uint32_t)a >> b : (uint64_t)a >> b;
+      break;
+   case nir_op_ishl:
+      if (a < 0 || b < 0 || b >= bits || a > (INT64_MAX >> b))
+         return false;
+      *val = a << b;
+      break;
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+      if (a < 0)
+         return false;
+      FALLTHROUGH;
+   case nir_op_i2i32:
+   case nir_op_i2i64:
+      *val = a;
+      break;
+   default:
+      return false;
+   }
+   return bits == 64 || (*val >= INT32_MIN && *val <= INT32_MAX);
+}
+
+/* Prove a nonnegative affine index for base instances up to UINT16_MAX.
+ * Check each intermediate at the upper endpoint so no NIR operation wraps.
+ * Clamps, selects and other nonlinear forms retain their zero-base proof. */
+static bool
+hk_position_affine(nir_scalar s, unsigned depth, uint32_t *base, uint32_t *step)
+{
+   if (!depth || (s.def->bit_size != 32 && s.def->bit_size != 64))
+      return false;
+   if (nir_scalar_is_const(s)) {
+      uint64_t value = nir_scalar_as_uint(s);
+      if (value > INT32_MAX)
+         return false;
+      *base = value;
+      *step = 0;
+      return true;
+   }
+   if (nir_scalar_is_intrinsic(s)) {
+      *base = 0;
+      *step = nir_scalar_intrinsic_op(s) == nir_intrinsic_load_base_instance;
+      return *step || nir_scalar_intrinsic_op(s) == nir_intrinsic_load_instance_id;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   uint32_t a, b, x, y;
+   if (!hk_position_affine(nir_scalar_chase_alu_src(s, 0), depth - 1, &a, &x))
+      return false;
+   if (op == nir_op_u2u32 || op == nir_op_u2u64 ||
+       op == nir_op_i2i32 || op == nir_op_i2i64) {
+      *base = a;
+      *step = x;
+      return true;
+   }
+   if ((op != nir_op_iadd && op != nir_op_imul && op != nir_op_ishl) ||
+       !hk_position_affine(nir_scalar_chase_alu_src(s, 1), depth - 1, &b, &y))
+      return false;
+   if (op == nir_op_ishl) {
+      if (y || b >= 31)
+         return false;
+      b = 1u << b;
+   }
+   if (op == nir_op_iadd) {
+      *base = a + b;
+      *step = x + y;
+   } else {
+      if ((x && y) || (uint64_t)a * b > INT32_MAX ||
+          (uint64_t)a * y + (uint64_t)b * x > INT32_MAX)
+         return false;
+      *base = a * b;
+      *step = a * y + b * x;
+   }
+   return *base + (uint64_t)*step * UINT16_MAX <= INT32_MAX;
+}
+
+static bool
+hk_position_add_offset(uint32_t *offset, uint32_t *step, nir_src index,
+                       unsigned stride)
+{
+   int64_t i;
+   bool uses_base = false;
+   nir_scalar s = nir_scalar_resolved(index.ssa, 0);
+   if (!stride || !hk_position_eval_zero_instance_index(s, 14, &i, &uses_base) ||
+       i < 0 || i > (UINT32_MAX - *offset) / stride)
+      return false;
+   *offset += (uint32_t)i * stride;
+   if (uses_base) {
+      uint32_t base, delta;
+      if (!hk_position_affine(s, 14, &base, &delta) || base != i ||
+          delta > (UINT32_MAX - *step) / stride)
+         *step = UINT32_MAX;
+      else
+         *step += delta * stride;
+   }
+   return true;
+}
+
+/* Follow explicit byte offsets back to descriptor element zero. Reject
+ * casts inside the path, pointer arithmetic and strided vector loads. */
+static bool
+hk_position_load(nir_scalar s, struct hk_position_ubo *ubo,
+                 struct hk_vs_position_note *note)
+{
+   if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s))
+      return false;
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+   uint32_t offset = 4 * s.comp, step = 0;
+   nir_intrinsic_instr *desc = NULL;
+   nir_variable *var = NULL;
+   if (load->intrinsic == nir_intrinsic_load_ubo) {
+      if (!hk_position_add_offset(&offset, &step, load->src[1], 1)) {
+         if (note)
+            note->ubo_off_op =
+               hk_position_op(nir_scalar_resolved(load->src[1].ssa, 0));
+         return false;
+      }
+      desc = nir_src_as_intrinsic(load->src[0]);
+   } else if (load->intrinsic == nir_intrinsic_load_deref) {
+      nir_deref_instr *d = nir_src_as_deref(load->src[0]);
+      if (!d || d->modes != nir_var_mem_ubo ||
+          (glsl_get_explicit_stride(d->type) &&
+           glsl_get_explicit_stride(d->type) != 4))
+         return false;
+
+      while (d->deref_type != nir_deref_type_cast &&
+             d->deref_type != nir_deref_type_var) {
+         nir_deref_instr *parent = nir_deref_instr_parent(d);
+         if (!parent)
+            return false;
+         if (d->deref_type == nir_deref_type_struct) {
+            int field = glsl_get_struct_field_offset(parent->type, d->strct.index);
+            if (field < 0 || (unsigned)field > UINT32_MAX - offset)
+               return false;
+            offset += field;
+         } else if (d->deref_type == nir_deref_type_array) {
+            if (!hk_position_add_offset(&offset, &step, d->arr.index,
+                                        nir_deref_instr_array_stride(d))) {
+               if (note)
+                  note->deref_idx_op =
+                     hk_position_op(nir_scalar_resolved(d->arr.index.ssa, 0));
+               return false;
+            }
+         } else {
+            return false;
+         }
+         d = parent;
+      }
+      if (d->deref_type == nir_deref_type_var)
+         var = d->var;
+      else
+         desc = nir_src_as_intrinsic(d->parent);
+   } else {
+      return false;
+   }
+
+   if (nir_intrinsic_access(load) & ACCESS_VOLATILE)
+      return false;
+   unsigned set, binding;
+   if (var) {
+      if (!glsl_type_is_struct_or_ifc(var->type) ||
+          (var->data.access & ACCESS_VOLATILE))
+         return false;
+      set = var->data.descriptor_set;
+      binding = var->data.binding;
+   } else {
+      if (desc && desc->intrinsic == nir_intrinsic_load_vulkan_descriptor &&
+          nir_intrinsic_desc_type(desc) == nir_descriptor_type_uniform_buffer)
+         desc = nir_src_as_intrinsic(desc->src[0]);
+      int64_t descriptor;
+      bool uses_base = false;
+      if (!desc || desc->intrinsic != nir_intrinsic_vulkan_resource_index ||
+          nir_intrinsic_desc_type(desc) != nir_descriptor_type_uniform_buffer ||
+          !hk_position_eval_zero_instance_index(
+             nir_scalar_resolved(desc->src[0].ssa, 0), 14, &descriptor, &uses_base) ||
+          descriptor) {
+         if (note && desc)
+            note->descriptor_op = hk_position_op(nir_scalar_resolved(
+               desc->intrinsic == nir_intrinsic_vulkan_resource_index ?
+                  desc->src[0].ssa : &desc->def, 0));
+         return false;
+      }
+      if (uses_base)
+         step = UINT32_MAX;
+      set = nir_intrinsic_desc_set(desc);
+      binding = nir_intrinsic_binding(desc);
+   }
+
+   if (offset > UINT32_MAX - 4 || (offset & 3) ||
+       set > UINT16_MAX || binding > UINT16_MAX)
+      return false;
+   *ubo = (struct hk_position_ubo){
+      .set = set, .binding = binding, .offset = offset, .instance_stride = step,
+   };
+   return true;
+}
+
+struct hk_position_builder {
+   struct hk_vs_position *position;
+   struct hk_vs_position_note *note;
+   nir_scalar defs[HK_POS_OPS];
+   uint8_t inputs;
+};
+
+static enum hk_position_term_miss
+hk_position_word(struct hk_position_builder *b, nir_scalar s, uint8_t *reg)
+{
+   struct hk_vs_position *p = b->position;
+   struct hk_position_program *prog = &p->program;
+   uint64_t candidates;
+   uint32_t word;
+   unsigned slot = 0;
+   if (nir_scalar_is_const(s)) {
+      word = nir_scalar_as_uint(s);
+      if (!isfinite(uif(word)))
+         return HK_TERM_OP;
+      candidates = ~(prog->loads[0] | prog->loads[1]) & BITFIELD64_MASK(prog->words);
+   } else {
+      struct hk_position_ubo ubo;
+      if (!hk_position_load(s, &ubo, b->note))
+         return HK_TERM_UBO;
+      for (; slot < HK_POS_UBOS; ++slot) {
+         struct hk_position_ubo *bound = &p->ubos[slot];
+         if (!prog->loads[slot]) {
+            *bound = ubo;
+            break;
+         }
+         if (bound->set == ubo.set && bound->binding == ubo.binding) {
+            if (bound->instance_stride != ubo.instance_stride)
+               bound->instance_stride = UINT32_MAX;
+            bound->offset = MIN2(bound->offset, ubo.offset);
+            break;
+         }
+      }
+      if (slot == HK_POS_UBOS)
+         return HK_TERM_LIMIT;
+      candidates = prog->loads[slot];
+      word = ubo.offset;
+   }
+
+   u_foreach_bit64(i, candidates) {
+      if (prog->word[i] == word) {
+         *reg = 4 + i;
+         return HK_TERM_OK;
+      }
+   }
+   if (prog->words == HK_POS_WORDS)
+      return HK_TERM_LIMIT;
+   if (!nir_scalar_is_const(s))
+      prog->loads[slot] |= BITFIELD64_BIT(prog->words);
+   *reg = 4 + prog->words;
+   prog->word[prog->words++] = word;
+   return HK_TERM_OK;
+}
+
+/* Memoize SSA components across all four outputs. Limit recursion separately
+ * since a long chain has no emitted instructions on its first descent. */
+static enum hk_position_term_miss
+hk_position_emit(struct hk_position_builder *b, nir_scalar s, unsigned depth,
+                 uint8_t *reg)
+{
+   struct hk_vs_position *p = b->position;
+   struct hk_position_program *prog = &p->program;
+   if (b->note)
+      b->note->coeff_op = hk_position_op(s);
+   if (s.def->bit_size != 32)
+      return HK_TERM_WIDTH;
+   unsigned channel;
+   int attrib = hk_position_input(s, &channel);
+   if (attrib >= 0) {
+      if (channel >= 4)
+         return HK_TERM_BAD_COL;
+      if (b->inputs && p->attrib != attrib)
+         return HK_TERM_MIXED_ATTR;
+      p->attrib = attrib;
+      b->inputs |= BITFIELD_BIT(channel);
+      *reg = channel;
+      return HK_TERM_OK;
+   }
+   if (nir_scalar_is_const(s) || nir_scalar_is_intrinsic(s))
+      return hk_position_word(b, s, reg);
+   if (!nir_scalar_is_alu(s))
+      return HK_TERM_OP;
+   for (unsigned i = 0; i < prog->count; ++i) {
+      if (nir_scalar_equal(s, b->defs[i])) {
+         *reg = HK_POS_FIRST_OP + i;
+         return HK_TERM_OK;
+      }
+   }
+   if (!depth)
+      return HK_TERM_DEPTH;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   enum hk_position_op code;
+   switch (op) {
+   case nir_op_fneg: code = HK_POS_NEG; break;
+   case nir_op_fabs: code = HK_POS_ABS; break;
+   case nir_op_fsat: code = HK_POS_SAT; break;
+   case nir_op_fadd: code = HK_POS_ADD; break;
+   case nir_op_fsub: code = HK_POS_SUB; break;
+   case nir_op_fmul: code = HK_POS_MUL; break;
+   case nir_op_ffma:
+   case nir_op_ffma_weak: code = HK_POS_FMA; break;
+   case nir_op_fmin: code = HK_POS_MIN; break;
+   case nir_op_fmax: code = HK_POS_MAX; break;
+   case nir_op_fdiv: code = HK_POS_DIV; break;
+   case nir_op_frcp: code = HK_POS_RCP; break;
+   case nir_op_fdot2:
+   case nir_op_fdot3:
+   case nir_op_fdot4: code = HK_POS_MUL; break;
+   default: return HK_TERM_OP;
+   }
+
+   /* Expand a dot product to MUL followed by FMAs. Only the last register
+    * corresponds to the original SSA definition. */
+   const unsigned lanes = MAX2(1, nir_op_infos[op].input_sizes[0]);
+   uint8_t src[3] = {0};
+   for (unsigned lane = 0; lane < lanes; ++lane) {
+      for (unsigned i = 0; i < nir_op_infos[op].num_inputs; ++i) {
+         const nir_alu_src *in = &nir_scalar_as_alu(s)->src[i];
+         nir_scalar child = nir_scalar_resolved(in->src.ssa,
+                                               in->swizzle[lanes > 1 ? lane : s.comp]);
+         enum hk_position_term_miss miss = hk_position_emit(b, child, depth - 1,
+                                                          &src[i]);
+         if (miss)
+            return miss;
+      }
+      if (prog->count == HK_POS_OPS)
+         return HK_TERM_LIMIT;
+      unsigned i = prog->count++;
+      prog->ops[i] = (struct hk_position_instr){
+         lane ? HK_POS_FMA : code, src[0], src[1], src[2],
+      };
+      *reg = HK_POS_FIRST_OP + i;
+      src[2] = *reg;
+   }
+   b->defs[prog->count - 1] = s;
+   return HK_TERM_OK;
+}
+
+static struct hk_vs_position
+hk_position_miss(struct hk_vs_position_note *note, enum hk_vs_position_miss why,
+                 const nir_scalar pos[4])
+{
+   if (unlikely(note != NULL)) {
+      note->vs_miss_reason = why;
+      for (unsigned c = 0; c < 4; ++c)
+         note->pos_ops[c] = hk_position_op(pos[c]);
+   }
+   return (struct hk_vs_position){0};
+}
+
+/* The caller owns a scratch clone. Only accept a single straight-line
+ * position store (possibly split into components). */
+struct hk_vs_position
+hk_vs_match_position_ex(nir_shader *s, struct hk_vs_position_note *note)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_scalar pos[4] = {0};
+   if (nir_start_block(impl) != nir_impl_last_block(impl))
+      return hk_position_miss(note, HK_POS_CONTROL_FLOW, pos);
+
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+      if (store->intrinsic != nir_intrinsic_store_output ||
+          nir_intrinsic_io_semantics(store).location != VARYING_SLOT_POS)
+         continue;
+      if (!nir_src_is_const(store->src[1]) || nir_src_as_uint(store->src[1]) ||
+          store->src[0].ssa->bit_size != 32)
+         return hk_position_miss(note, HK_POS_STORE, pos);
+      u_foreach_bit(i, nir_intrinsic_write_mask(store)) {
+         unsigned c = i + nir_intrinsic_component(store);
+         if (c >= 4 || pos[c].def)
+            return hk_position_miss(note, HK_POS_STORE, pos);
+         pos[c] = nir_scalar_resolved(store->src[0].ssa, i);
+      }
+   }
+   for (unsigned c = 0; c < 4; ++c) {
+      if (!pos[c].def)
+         return hk_position_miss(note, HK_POS_MISSING, pos);
+   }
+
+   if (s->info.float_controls_execution_mode & FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32)
+      return hk_position_miss(note, HK_POS_TERMS, pos);
+
+   struct hk_vs_position p = {0};
+   struct hk_position_builder b = {.position = &p, .note = note};
+   for (unsigned r = 0; r < 4; ++r) {
+      enum hk_position_term_miss miss =
+         hk_position_emit(&b, pos[r], HK_POS_OPS, &p.program.output[r]);
+      if (miss) {
+         if (note) {
+            note->term_miss = miss;
+            note->term_row = r;
+         }
+         return hk_position_miss(note, miss == HK_TERM_UBO ? HK_POS_COEFFICIENT
+                                                           : HK_POS_TERMS, pos);
+      }
+   }
+   if ((b.inputs & 3) != 3) {
+      if (note)
+         note->term_miss = HK_TERM_NO_ATTR;
+      return hk_position_miss(note, HK_POS_TERMS, pos);
+   }
+   p.components = util_last_bit(b.inputs);
+   for (unsigned j = 0; j < HK_POS_UBOS; ++j) {
+      u_foreach_bit64(i, p.program.loads[j])
+         p.program.word[i] -= p.ubos[j].offset;
+   }
+   if (note)
+      note->coeff_op = 0;
+   return p;
+}
+
+struct hk_vs_position
+hk_vs_match_position(nir_shader *s)
+{
+   return hk_vs_match_position_ex(s, NULL);
+}
+
 /* The clip-space position a vertex shader stores for zero-based vertex k of
  * instance 0 of a direct non-indexed draw, when it folds to a constant once
  * the vertex index is known: written once, at the top level of the shader,
@@ -16719,7 +17268,8 @@ hk_fs_may_kill(const nir_shader *fs)
 static bool
 hk_vs_constant_position(const nir_shader *vs, unsigned k,
                         bool subst_first_vertex, bool subst_first_instance,
-                        float pos[4])
+                        float pos[4], struct hk_vs_position *position,
+                        struct hk_vs_position_note *note)
 {
    nir_shader *s = nir_shader_clone(NULL, vs);
    /* The shader as the front end produced it: system values still read from
@@ -16731,6 +17281,22 @@ hk_vs_constant_position(const nir_shader *vs, unsigned k,
    NIR_PASS(_, s, nir_lower_variable_initializers,
             nir_var_function_temp | nir_var_shader_temp);
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+
+   /* Inspect the original SSA expression before substituting VertexIndex
+    * or draw parameters. Reuse the first constant-folding probe's clone. */
+   if (position && vs->info.inputs_read && !hk_shader_writes_external_memory(s)) {
+      NIR_PASS(_, s, nir_lower_io, nir_var_shader_in, glsl_type_size, 0);
+      NIR_PASS(_, s, nir_lower_vars_to_ssa);
+      NIR_PASS(_, s, nir_opt_copy_prop);
+      NIR_PASS(_, s, nir_opt_constant_folding);
+      *position = hk_vs_match_position_ex(s, note);
+      if (position->components) {
+         ralloc_free(s);
+         return false;
+      }
+   } else if (unlikely(note != NULL)) {
+      note->vs_miss_reason = vs->info.inputs_read ? HK_POS_SIDE_EFFECT : HK_POS_NO_INPUT;
+   }
 
    /* Substitute the draw's system values. */
    nir_foreach_function_impl(fimpl, s) {
@@ -16844,14 +17410,14 @@ hk_vs_constant_position(const nir_shader *vs, unsigned k,
    return ok && written == 0xf;
 }
 
-static inline float
-hk_clip_cross(float ax, float ay, float bx, float by, float cx, float cy)
+static inline double
+hk_clip_cross(double ax, double ay, double bx, double by, double cx, double cy)
 {
    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
 static inline enum hk_vs_cover_winding
-hk_clip_winding_from_area(float area)
+hk_clip_winding_from_area(double area)
 {
    if (area > 0.0f)
       return HK_VS_COVER_WINDING_CW;
@@ -16866,7 +17432,7 @@ hk_tri_covers_clip_square(const float *x, const float *y, unsigned i0,
                           enum hk_vs_cover_winding *winding_out)
 {
    const unsigned idx[3] = {i0, i1, i2};
-   const float area = hk_clip_cross(x[i0], y[i0], x[i1], y[i1], x[i2], y[i2]);
+   const double area = hk_clip_cross(x[i0], y[i0], x[i1], y[i1], x[i2], y[i2]);
    if (area == 0.0f || !isfinite(area))
       return false;
 
@@ -16874,12 +17440,12 @@ hk_tri_covers_clip_square(const float *x, const float *y, unsigned i0,
     * opposite vertex (or on the edge). */
    for (unsigned e = 0; e < 3; ++e) {
       const unsigned a = idx[e], b2 = idx[(e + 1) % 3], o = idx[(e + 2) % 3];
-      const float side = hk_clip_cross(x[a], y[a], x[b2], y[b2], x[o], y[o]);
+      const double side = hk_clip_cross(x[a], y[a], x[b2], y[b2], x[o], y[o]);
       if (side == 0.0f)
          return false;
       for (unsigned c = 0; c < 4; ++c) {
          const float cx = (c & 1) ? 1.0f : -1.0f, cy = (c & 2) ? 1.0f : -1.0f;
-         const float d = hk_clip_cross(x[a], y[a], x[b2], y[b2], cx, cy);
+         const double d = hk_clip_cross(x[a], y[a], x[b2], y[b2], cx, cy);
          if (d * side < 0.0f)
             return false;
       }
@@ -16911,8 +17477,8 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
    if (hk_tri_covers_clip_square(x, y, b0, b1, b2, winding_out))
       return true;
 
-   const float area_a = hk_clip_cross(x[a0], y[a0], x[a1], y[a1], x[a2], y[a2]);
-   const float area_b = hk_clip_cross(x[b0], y[b0], x[b1], y[b1], x[b2], y[b2]);
+   const double area_a = hk_clip_cross(x[a0], y[a0], x[a1], y[a1], x[a2], y[a2]);
+   const double area_b = hk_clip_cross(x[b0], y[b0], x[b1], y[b1], x[b2], y[b2]);
    if (area_a == 0.0f || area_b == 0.0f || !isfinite(area_a) ||
        !isfinite(area_b))
       return false;
@@ -16933,8 +17499,8 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
          if (!same_dir && !opp_dir)
             continue;
 
-         const float sa = hk_clip_cross(x[pa], y[pa], x[qa], y[qa], x[ra], y[ra]);
-         const float sb = hk_clip_cross(x[pa], y[pa], x[qa], y[qa], x[rb], y[rb]);
+         const double sa = hk_clip_cross(x[pa], y[pa], x[qa], y[qa], x[ra], y[ra]);
+         const double sb = hk_clip_cross(x[pa], y[pa], x[qa], y[qa], x[rb], y[rb]);
          if (!(sa * sb < 0.0f))
             continue;
 
@@ -16944,8 +17510,8 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
          for (unsigned e = 0; e < 4 && ok; ++e) {
             const unsigned v0 = q[e], v1 = q[(e + 1) % 4];
             const unsigned v2 = q[(e + 2) % 4], v3 = q[(e + 3) % 4];
-            const float s2 = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], x[v2], y[v2]);
-            const float s3 = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], x[v3], y[v3]);
+            const double s2 = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], x[v2], y[v2]);
+            const double s3 = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], x[v3], y[v3]);
             if (!(s2 * s3 > 0.0f)) {
                ok = false;
                break;
@@ -16953,7 +17519,7 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
             for (unsigned c = 0; c < 4; ++c) {
                const float cx = (c & 1) ? 1.0f : -1.0f;
                const float cy = (c & 2) ? 1.0f : -1.0f;
-               const float d = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], cx, cy);
+               const double d = hk_clip_cross(x[v0], y[v0], x[v1], y[v1], cx, cy);
                if (d * s2 < 0.0f) {
                   ok = false;
                   break;
@@ -16972,6 +17538,43 @@ hk_quad_covers_clip_square(const float pos[6][4], const float *x, const float *y
    return false;
 }
 
+/* Keep each cross product exact in double. A small dyadic grid admits
+ * ordinary fullscreen coordinates without relying on a coverage epsilon.
+ * Multiply back in double to prove both perspective divisions exact. */
+bool
+hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
+                      enum hk_vs_cover_winding *winding)
+{
+   const unsigned count = shape == HK_VS_COVER_TRI3 ? 3 :
+                          shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4;
+   float x[6], y[6];
+   for (unsigned i = 0; i < count; ++i) {
+      const float w = pos[i][3];
+      if (!(w >= 0x1p-16f && w <= 0x1p16f) ||
+          !(pos[i][2] >= 0 && pos[i][2] <= w))
+         return false;
+      x[i] = pos[i][0] / w;
+      y[i] = pos[i][1] / w;
+      if ((double)x[i] * w != pos[i][0] || (double)y[i] * w != pos[i][1] ||
+          !(fabsf(x[i]) <= 8 && fabsf(y[i]) <= 8) ||
+          truncf(x[i] * 65536) != x[i] * 65536 ||
+          truncf(y[i] * 65536) != y[i] * 65536)
+         return false;
+   }
+   switch (shape) {
+   case HK_VS_COVER_TRI3:
+      return hk_tri_covers_clip_square(x, y, 0, 1, 2, winding);
+   case HK_VS_COVER_QUAD4_STRIP:
+      return hk_quad_covers_clip_square(pos, x, y, 0, 1, 2, 2, 1, 3, winding);
+   case HK_VS_COVER_QUAD4_FAN:
+      return hk_quad_covers_clip_square(pos, x, y, 0, 1, 2, 0, 2, 3, winding);
+   case HK_VS_COVER_QUAD6_LIST:
+      return hk_quad_covers_clip_square(pos, x, y, 0, 1, 2, 3, 4, 5, winding);
+   default:
+      return false;
+   }
+}
+
 static bool
 hk_vs_eval_positions(const nir_shader *vs, unsigned count,
                      bool subst_first_vertex, bool subst_first_instance,
@@ -16980,7 +17583,7 @@ hk_vs_eval_positions(const nir_shader *vs, unsigned count,
    for (unsigned k = 0; k < count; ++k) {
       float pos[4];
       if (!hk_vs_constant_position(vs, k, subst_first_vertex,
-                                   subst_first_instance, pos) ||
+                                   subst_first_instance, pos, NULL, NULL) ||
           !(pos[3] > 0.0f) ||
           !(pos[2] >= (allow_neg_z ? -pos[3] : 0.0f) && pos[2] <= pos[3]))
          return false;
@@ -17001,7 +17604,7 @@ hk_vs_eval_positions(const nir_shader *vs, unsigned count,
  * Clip, cull, layer, or viewport outputs could cut or redirect the primitive,
  * so a shader writing them never qualifies. */
 static struct hk_vs_cover_info
-hk_vs_analyze_coverage(const nir_shader *vs)
+hk_vs_analyze_coverage(const nir_shader *vs, bool notes)
 {
    const uint64_t excluded_outputs =
       VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
@@ -17010,15 +17613,20 @@ hk_vs_analyze_coverage(const nir_shader *vs)
       VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK;
    struct hk_vs_cover_info out = {0};
    if (vs->info.stage != MESA_SHADER_VERTEX ||
-       (vs->info.outputs_written & excluded_outputs))
+       (vs->info.outputs_written & excluded_outputs)) {
+      if (unlikely(notes))
+         out.note.vs_miss_reason = HK_POS_OUTPUTS;
       return out;
+   }
 
    float pos[6][4];
    float x[6], y[6];
    bool neg_z[6] = {false};
    unsigned valid = 0;
    for (unsigned k = 0; k < 6; ++k) {
-      if (!hk_vs_constant_position(vs, k, true, true, pos[k]) ||
+      if (!hk_vs_constant_position(vs, k, true, true, pos[k],
+                                   k == 0 ? &out.position : NULL,
+                                   notes && !k ? &out.note : NULL) ||
           !(pos[k][3] > 0.0f) || !(pos[k][2] >= -pos[k][3] && pos[k][2] <= pos[k][3]))
          break;
       neg_z[k] = pos[k][2] < 0.0f;
@@ -22160,7 +22768,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       vs_covers ? *vs_covers
       : ((agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)) &&
          info->stage == MESA_SHADER_VERTEX && !info->nir->info.io_lowered)
-           ? hk_vs_analyze_coverage(info->nir)
+           ? hk_vs_analyze_coverage(info->nir, dev->cover_notes)
            : (struct hk_vs_cover_info){0};
    enum hk_feature_key features =
       twin_of ? twin_of->features
@@ -24213,6 +24821,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             (vs_cover.mask & HK_VS_COVER_SHAPES_MASK) != 0;
          shader->info.vs.covers_clip_mask = vs_cover.mask;
          shader->info.vs.covers_clip_winding = vs_cover.winding;
+         shader->info.vs.position = vs_cover.position;
+         shader->info.vs.note = vs_cover.note;
+         struct hk_vs_position *pos = &shader->info.vs.position;
+         for (unsigned j = 0; j < HK_POS_UBOS; ++j) {
+            struct hk_position_ubo *ubo = &pos->ubos[j];
+            if (pos->program.loads[j] && ubo->set < info->set_layout_count &&
+                info->set_layouts[ubo->set])
+               ubo->push_ubo = hk_cover_push_ubo(
+                  vk_to_hk_descriptor_set_layout(info->set_layouts[ubo->set]),
+                  ubo->binding);
+         }
          if (hw && may_need_compute && !sw_variant) {
             sw_variant = hk_vertex_scratch_needs_compute(&dev->dev, shader);
             if (!sw_variant) {
@@ -26400,6 +27019,44 @@ hk_create_folded_passthrough_gs(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+/* PhysicalStorageBuffer pointers are global derefs in Vulkan NIR. Treat
+ * even reads through them as unknown, and reject already explicit global
+ * stores and atomics. Inspect every function before descriptor lowering. */
+static bool
+hk_cover_no_physical(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref &&
+                nir_deref_mode_may_be(nir_instr_as_deref(instr),
+                                      nir_var_mem_global))
+               return false;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_writes_external_memory(intr))
+               continue;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
 static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -26434,6 +27091,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    struct hk_local_read_info lr_infos[shader_count];
    bool has_ias[shader_count];
    struct hk_vs_cover_info vs_covers[shader_count];
+   bool cover_no_physical[shader_count];
    bool vs_reads_external_memory[shader_count];
    bool vs_reads_ubo[shader_count];
    struct hk_byte_stencil_candidate bs_cands[shader_count];
@@ -26475,6 +27133,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(can_post_lower, 0, sizeof(can_post_lower));
    for (uint32_t i = 0; i < shader_count; i++) {
       vs_covers[i] = (struct hk_vs_cover_info){0};
+      cover_no_physical[i] = hk_cover_no_physical(infos[i].nir);
       vs_reads_external_memory[i] = true;
       vs_reads_ubo[i] = true;
    }
@@ -26525,7 +27184,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       if (nir->info.stage == MESA_SHADER_VERTEX) {
          if (agx_chip_agx3_path(dev->dev.chip) ||
              agx_chip_is_agx2(dev->dev.chip))
-            vs_covers[i] = hk_vs_analyze_coverage(nir);
+            vs_covers[i] = hk_vs_analyze_coverage(nir, dev->cover_notes);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
          vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
       }
@@ -27220,6 +27879,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
          return result;
       }
+      struct hk_api_shader *api =
+         container_of(shaders_out[i], struct hk_api_shader, vk);
+      api->cover_no_physical = cover_no_physical[i];
    }
 
    if (identity_copy4) {
@@ -28950,6 +29612,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
             p_atomic_inc_return(&dev->fs2cs.next_shader_id);
       }
    }
+   obj->cover_no_physical = blob_read_uint8(blob) == 1;
    cache_key tier1_key;
    if (has_tier1_cache_key) {
       blob_copy_bytes(blob, tier1_key, sizeof(tier1_key));
@@ -29328,6 +29991,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
 
    obj->is_passthrough = src_obj->is_passthrough;
    obj->folded_passthrough_gs = src_obj->folded_passthrough_gs;
+   obj->cover_no_physical = src_obj->cover_no_physical;
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
    obj->any_variant_combined_sampler =
       p_atomic_read_relaxed(&src_obj->any_variant_combined_sampler);
@@ -30144,6 +30808,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       }
    }
 
+   blob_write_uint8(blob, obj->cover_no_physical);
    if (has_tier1_key)
       blob_write_bytes(blob, obj->tier1_cache_key,
                        sizeof(obj->tier1_cache_key));

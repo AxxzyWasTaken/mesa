@@ -2202,6 +2202,13 @@ test_fill_uint4_vectorized_64b_tails(void)
 
    struct hk_buffer buf = {0};
    vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   struct hk_device_memory fill_mem = {
+      .vk.size = 4 * 1024 * 1024, .cover_notes = true,
+   };
+   simple_mtx_init(&fill_mem.shader_reach.lock, mtx_plain);
+   buf.va_bind_mem = &fill_mem;
+   buf.va_bind_lo = 4096;
+   buf.vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
    buf.vk.size = 2 * 1024 * 1024;
    buf.vk.device_address = UINT64_C(0x40000000);
 
@@ -2216,6 +2223,9 @@ test_fill_uint4_vectorized_64b_tails(void)
       reset_counters();
       hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf),
                        0, (VkDeviceSize)n * 16, fill_val[0]);
+      assert(!strcmp(hk_cover_range_miss(&fill_mem, 4095, 2), "gpu_written(fill)"));
+      assert(!hk_cover_range_miss(&fill_mem, 0, 4096));
+      assert(!hk_cover_range_miss(&fill_mem, 4096 + n * 16, 1));
       assert(fill_dispatch_count == 1);
       assert(fill_dispatches[0].grid.count[0] == agx_fill_uint4_threads_x(n));
       assert(fill_dispatches[0].grid.count[1] == 1);
@@ -2250,6 +2260,23 @@ test_fill_uint4_vectorized_64b_tails(void)
             assert(memcmp(mem[k], sentinel, 16) == 0);
       }
    }
+
+   util_dynarray_fini(&fill_mem.cover_writes);
+   simple_mtx_destroy(&fill_mem.shader_reach.lock);
+   buf.va_bind_lo = 0;
+
+   /* Small updates take the immediate-write path on an existing stream. */
+   struct hk_device_memory update_mem = {.cover_notes = true};
+   buf.va_bind_mem = &update_mem;
+   struct hk_cs update_cs = {.cmd = cmd, .type = HK_CS_CDM, .sync.kind = HK_SYNC_XFER};
+   cmd->current_cs.cs = &update_cs;
+   hk_CmdUpdateBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf),
+                      0, sizeof(uint32_t), fill_val);
+   assert(update_mem.cover_gpu_written && update_cs.imm_writes.size);
+   assert(!strcmp(hk_cover_range_miss(&update_mem, 0, 4), "gpu_written(update)"));
+   util_dynarray_fini(&update_cs.imm_writes);
+   cmd->current_cs.cs = NULL;
+   buf.va_bind_mem = NULL;
 
    /* Also verify count_uint4 == 0 writes nothing. */
    uint32_t zero_mem[8][4];
@@ -2629,6 +2656,12 @@ main(void)
          src.vk.device_address = cases[i].src_addr;
          dst.vk.size = cases[i].size + cases[i].dst_offset + 16;
          dst.vk.device_address = cases[i].dst_addr;
+         struct hk_device_memory slab = {
+            .vk.size = 512ull << 20, .cover_notes = true,
+         };
+         simple_mtx_init(&slab.shader_reach.lock, mtx_plain);
+         src.va_bind_mem = dst.va_bind_mem = &slab;
+         dst.va_bind_lo = cases[i].dst_addr - cases[i].src_addr;
          dst.gpu_cached = cases[i].dst_gpu_cached;
          if (cases[i].dst_sparse)
             dst.va = &dummy_va;
@@ -2651,6 +2684,13 @@ main(void)
          init_cmd(cmd, pool, dev);
          vk_meta_object_list_init(&cmd->vk.meta_objects);
          hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+         uint64_t lo = dst.va_bind_lo + region.dstOffset;
+         assert(!hk_cover_range_miss(&slab, 0, lo));
+         assert(!strcmp(hk_cover_range_miss(&slab, lo - 1, 2), "gpu_written(copy)"));
+         assert(hk_cover_range_miss(&slab, lo + region.size - 1, 2));
+         assert(!hk_cover_range_miss(&slab, lo + region.size, 16));
+         util_dynarray_fini(&slab.cover_writes);
+         simple_mtx_destroy(&slab.shader_reach.lock);
          assert(cmd->vk.record_result == VK_SUCCESS);
 
          if (cases[i].expect_pbe) {

@@ -20,6 +20,7 @@
 #include "hk_copy_opt.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_draw_coverage.h"
 #include "hk_entrypoints.h"
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_decompress.h"
@@ -11104,6 +11105,10 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       VK_FROM_HANDLE(hk_buffer, src_buf, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst_buf, info->dstBuffer);
       hk_cmd_note_alias_fd_buffer(cmd, src_buf);
+      if (dst_buf && dst_buf->va_bind_mem) {
+         for (uint32_t i = 0; i < info->regionCount; i++)
+            hk_cover_note_copy(cmd, src_buf, dst_buf, &info->pRegions[i]);
+      }
       hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    }
 
@@ -11231,6 +11236,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    VK_FROM_HANDLE(hk_buffer, dst_buf, pCopyImageToBufferInfo->dstBuffer);
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageToBufferInfo->srcImage);
+   hk_cover_buffer_write(dst_buf, HK_COVER_WRITE_COPY);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    hk_cmd_note_alias_fd_image(cmd, src_image);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
@@ -11304,6 +11310,7 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_buffer, dst_buf, dstBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    const uint64_t fill_range = vk_buffer_range(&dst_buf->vk, dstOffset, dstRange);
+   hk_cover_note_fill(cmd, dst_buf, dstOffset, fill_range);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));
    hk_xfer_begin_buffer(cmd, dstBuffer, dstOffset, dstOffset + fill_range);
@@ -11335,6 +11342,7 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_buffer, dst_buf, dstBuffer);
+   hk_cover_note_update(cmd, dst_buf, dstOffset, dstRange, pData);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));
@@ -11361,6 +11369,8 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
+   hk_cover_buffer_write_range(buffer, dstOffset, sizeof(uint32_t),
+                               HK_COVER_WRITE_MARKER);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
 
    const uint16_t src_kinds = hk_sync_kinds_src(stage);
@@ -11461,6 +11471,8 @@ hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
 
    VK_FROM_HANDLE(hk_buffer, buffer, handle);
    buffer->vk.device_address = address;
+   /* Raw address commands can bypass a VkBuffer destination entirely. */
+   p_atomic_set(&dev->cover_physical_writes, true);
    buffer->raw_addr_wrapper = true;
    return handle;
 }

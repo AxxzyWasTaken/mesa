@@ -2607,6 +2607,14 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      /* An allocator can put staging buffers beside images in the same
+       * slab. Retain every direct plane, including its metadata, for the
+       * lifetime of the allocation. Sparse binds still veto the whole BO. */
+      if (dev->dev.ops.bo_mmap_independent) {
+         hk_cover_note_range(mem, bo_offset_B, plane->layout.size_B,
+                             HK_COVER_WRITE_IMAGE);
+         p_atomic_set(&mem->cover_image_ranges, true);
+      }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
       if (!p_atomic_read(&mem->has_image_binding)) {
