@@ -429,11 +429,171 @@ collect_ifs(struct exec_list *list, struct util_dynarray *ifs)
    }
 }
 
+/* Return true if `nif` has the shape nir_opt_collapse_if() can collapse with a
+ * child if (<block> <child_if> <block> and empty else_list on both).
+ */
+static bool
+if_may_collapse(nir_if *nif)
+{
+   if (exec_list_length(&nif->then_list) != 3 ||
+       !nir_cf_list_is_empty_block(&nif->else_list))
+      return false;
+
+   nir_cf_node *mid = nir_cf_node_next(&nir_if_first_then_block(nif)->cf_node);
+   if (!mid || mid->type != nir_cf_node_if)
+      return false;
+
+   return nir_cf_list_is_empty_block(&nir_cf_node_as_if(mid)->else_list);
+}
+
+static bool
+alu_is_counted_by_peephole_select(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_fsat:
+   case nir_op_mov:
+   case nir_op_fneg:
+   case nir_op_ineg:
+   case nir_op_fabs:
+   case nir_op_iabs:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_vec5:
+   case nir_op_vec8:
+   case nir_op_vec16:
+   case nir_op_fmul:
+   case nir_op_fmulz:
+      return false;
+   default:
+      return true;
+   }
+}
+
+/* Return true if `block` contains an instruction that neither nir_opt_preamble
+ * can hoist nor nir_opt_peephole_select(flatten) can flatten (or pushes the
+ * count of divergent counted ALU instructions strictly above `alu_limit`).
+ */
+static bool
+block_prevents_flatten(nir_block *block,
+                       const nir_opt_peephole_select_options *flatten,
+                       bool count_div_alu, unsigned alu_limit,
+                       unsigned *div_alu_count)
+{
+   const bool unlimited = flatten->limit == ~0u;
+
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_jump:
+      case nir_instr_type_call:
+      case nir_instr_type_cmat_call:
+         return true;
+      case nir_instr_type_tex:
+         if (!unlimited && nir_instr_as_tex(instr)->def.divergent)
+            return true;
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+            if (!unlimited && !flatten->discard_ok)
+               return true;
+            break;
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_agx:
+         case nir_intrinsic_load_shared:
+         case nir_intrinsic_load_scratch:
+         case nir_intrinsic_image_load:
+         case nir_intrinsic_bindless_image_load:
+         case nir_intrinsic_image_deref_load:
+            if (!unlimited && intr->def.divergent)
+               return true;
+            break;
+         default:
+            /* Any side-effecting intrinsic (stores, atomics, barriers, etc.)
+             * cannot be hoisted into the preamble or flattened. */
+            if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+                  NIR_INTRINSIC_CAN_ELIMINATE))
+               return true;
+            break;
+         }
+         break;
+      }
+      case nir_instr_type_alu:
+         if (count_div_alu) {
+            const nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.divergent && alu_is_counted_by_peephole_select(alu)) {
+               if (++(*div_alu_count) > alu_limit)
+                  return true;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+static bool
+if_provably_survives_flatten(nir_if *nif,
+                             const nir_opt_peephole_select_options *flatten);
+
+static bool
+cf_list_has_surviving_cf(struct exec_list *list,
+                         const nir_opt_peephole_select_options *flatten)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if &&
+          if_provably_survives_flatten(nir_cf_node_as_if(node), flatten))
+         return true;
+   }
+   return false;
+}
+
+/* Return true if `nif` is guaranteed to remain a branch after nir_opt_preamble
+ * followed by nir_opt_peephole_select(flatten), without cloning the shader.
+ */
+static bool
+if_provably_survives_flatten(nir_if *nif,
+                             const nir_opt_peephole_select_options *flatten)
+{
+   if (if_may_collapse(nif))
+      return false;
+
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   if (nir_if_last_then_block(nif) != then_block ||
+       nir_if_last_else_block(nif) != else_block) {
+      return cf_list_has_surviving_cf(&nif->then_list, flatten) ||
+             cf_list_has_surviving_cf(&nif->else_list, flatten);
+   }
+
+   const bool unlimited = flatten->limit == ~0u;
+   const bool count_div_alu =
+      !unlimited && nif->control != nir_selection_control_flatten;
+   const unsigned alu_limit =
+      nif->control == nir_selection_control_dont_flatten ? 0u : flatten->limit;
+   unsigned div_alu_count = 0;
+
+   return block_prevents_flatten(then_block, flatten, count_div_alu, alu_limit,
+                                 &div_alu_count) ||
+          block_prevents_flatten(else_block, flatten, count_div_alu, alu_limit,
+                                 &div_alu_count);
+}
+
 /* The ifs of the main program that are still branches once flatten, the
  * nir_opt_peephole_select that runs after the constant program is formed,
  * has seen it. Found by forming an unweighted constant program on a clone and
- * flattening that, so the rule is the select pass's own. Without flatten,
- * every if is a branch. */
+ * flattening that, so the rule is the select pass's own. Without flatten, or
+ * when every if is provably un-flattenable, skip the shader clone and return
+ * every if directly. */
 static struct set *
 surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
                    const unsigned *sizes,
@@ -446,8 +606,19 @@ surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
       return NULL;
    }
 
-   struct set *branches = NULL;
+   bool all_survive = !flatten;
    if (flatten) {
+      all_survive = true;
+      util_dynarray_foreach(&ifs, nir_if *, nif) {
+         if (!if_provably_survives_flatten(*nif, flatten)) {
+            all_survive = false;
+            break;
+         }
+      }
+   }
+
+   struct set *branches = NULL;
+   if (!all_survive) {
       struct util_dynarray clone_ifs = UTIL_DYNARRAY_INIT;
       struct util_dynarray left = UTIL_DYNARRAY_INIT;
       unsigned used[nir_preamble_num_classes];
