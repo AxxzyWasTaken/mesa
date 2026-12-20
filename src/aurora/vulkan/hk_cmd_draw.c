@@ -15580,8 +15580,8 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
       fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
       (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
        render->tilebuffer.nr_samples > 1) ||
-      agx_hal200_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
-                                       &linked_fs->b, &fs->info.fs.epilog_key);
+      agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
+                                 &linked_fs->b, &fs->info.fs.epilog_key);
 
    /* This describes the program actually launched by the Index List.
     * Ordinary draws use the API vertex shader, while GS/XFB draws use the
@@ -17403,7 +17403,10 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(21)) != 0,
          .fragment_writes_depth = fs->info.fs.epilog_key.write_z,
          .fragment_pass = gfx->effective_fragment_pass_type,
-         .disable_tri_merging = fc.disable_tri_merging,
+         .disable_tri_merging =
+            fc.disable_tri_merging ||
+            agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
+                                       &linked->b, &fs->info.fs.epilog_key),
          .front_face_ccw = front_face_ccw,
          .point_size_output =
             (hw_vs->info.uvs.osel.opaque[0] & 0x40000) != 0,
@@ -17793,7 +17796,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.tag_write_disable =
             (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(21)) != 0;
       fields.disable_tri_merging =
-            (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0;
+            (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0 ||
+            agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
+                                       &linked->b, &fs->info.fs.epilog_key);
       fields.fragment_writes_depth = fs->info.fs.epilog_key.write_z;
       fields.fragment_depth_mode = agx_ppp_fragment_depth_mode(
             agx_translate_depth_layout(fs->b.info.depth_layout),
@@ -17865,7 +17870,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          IS_DIRTY(RS_DEPTH_BIAS_ENABLE) || gfx->dirty & HK_DIRTY_OCCLUSION,
 
       .fragment_control_2 =
-         IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) || linked_fs_dirty,
+         IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
+         IS_DIRTY(MS_RASTERIZATION_SAMPLES) || fs_dirty || linked_fs_dirty,
 
       .fragment_front_face = face_dirty,
       .fragment_front_face_2 = fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
@@ -17945,6 +17951,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
                           linked_fs->b.fragment_control) {
 
          cfg.tag_write_disable = hk_rast_discard(cmd);
+         cfg.disable_tri_merging = agx_msaa_tri_merge_disable(
+            render->tilebuffer.nr_samples, &linked_fs->b,
+            &fs->info.fs.epilog_key);
       }
    }
 
