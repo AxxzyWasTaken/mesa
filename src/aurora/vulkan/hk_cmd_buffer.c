@@ -1562,7 +1562,9 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.g17p_bind_tail_memo.fs_record_words[0] = 0;
       cmd->state.gfx.g17p_vdm_update_memo.valid = false;
       cmd->state.gfx.fast_link_vs.valid = false;
+      cmd->state.gfx.fast_link_vs.recent_count = 0;
       cmd->state.gfx.fast_link_fs.valid = false;
+      cmd->state.gfx.fast_link_fs.recent_count = 0;
       cmd->state.gfx.fast_link_fs.color_written = 0;
       cmd->state.gfx.fast_link_fs.app_color_written = 0;
       if (cmd->g17p_gfx_caches_used) {

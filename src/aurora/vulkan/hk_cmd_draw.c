@@ -354,7 +354,9 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail_memo.fs_record_words[0] = 0;
    gfx->g17p_vdm_update_memo.valid = false;
    gfx->fast_link_vs.valid = false;
+   gfx->fast_link_vs.recent_count = 0;
    gfx->fast_link_fs.valid = false;
+   gfx->fast_link_fs.recent_count = 0;
    gfx->fast_link_fs.color_written = 0;
    gfx->fast_link_fs.app_color_written = 0;
    if (cmd->g17p_gfx_caches_used) {
@@ -14477,38 +14479,82 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    mesa_shader_stage stage = shader->info.stage;
+   struct hk_fast_link_recent_entry *recent;
+   uint8_t *recent_count;
    size_t key_size;
+   bool active_key_checked = false;
 
    if (stage == MESA_SHADER_VERTEX) {
       key_size = sizeof(gfx->fast_link_vs.key);
-      if (gfx->fast_link_vs.valid && gfx->fast_link_vs.shader == shader &&
-          memcmp(&gfx->fast_link_vs.key, key, key_size) == 0 &&
-          gfx->linked[stage] != NULL)
-         return true;
+      if (gfx->fast_link_vs.valid && gfx->fast_link_vs.shader == shader) {
+         active_key_checked = true;
+         if (memcmp(&gfx->fast_link_vs.key, key, key_size) == 0 &&
+             gfx->linked[stage] != NULL)
+            return true;
+      }
+      recent = gfx->fast_link_vs.recent;
+      recent_count = &gfx->fast_link_vs.recent_count;
    } else {
       assert(stage == MESA_SHADER_FRAGMENT);
       key_size = sizeof(gfx->fast_link_fs.key);
-      if (gfx->fast_link_fs.valid && gfx->fast_link_fs.shader == shader &&
-          memcmp(&gfx->fast_link_fs.key, key, key_size) == 0 &&
-          gfx->linked[stage] != NULL)
-         return true;
+      if (gfx->fast_link_fs.valid && gfx->fast_link_fs.shader == shader) {
+         active_key_checked = true;
+         if (memcmp(&gfx->fast_link_fs.key, key, key_size) == 0 &&
+             gfx->linked[stage] != NULL)
+            return true;
+      }
+      recent = gfx->fast_link_fs.recent;
+      recent_count = &gfx->fast_link_fs.recent_count;
    }
 
-   uint32_t key_hash = 0;
-   bool key_hash_valid = false;
-   struct hk_linked_shader *new =
-      hk_shader_fast_link_lookup_lockfree_hashed(shader, key, key_size,
-                                                 &key_hash, &key_hash_valid);
-   if (unlikely(!new)) {
-      struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      new = hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                    true, true);
-      if (!new) {
-         mesa_loge("failed to compile or link required %s shader parts",
-                   _mesa_shader_stage_to_string(stage));
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return false;
+   struct hk_linked_shader *new = NULL;
+   const uint8_t count = *recent_count;
+   for (unsigned i = 0; i < count; ++i) {
+      if (recent[i].shader != shader)
+         continue;
+      if (i == 0 && active_key_checked &&
+          recent[0].linked == gfx->linked[stage])
+         continue;
+      if (memcmp(&recent[i].linked->fast_key, key, key_size) == 0) {
+         new = recent[i].linked;
+         if (i > 0) {
+            const struct hk_fast_link_recent_entry hit = recent[i];
+            for (unsigned j = i; j > 0; --j)
+               recent[j] = recent[j - 1];
+            recent[0] = hit;
+         }
+         break;
       }
+   }
+
+   if (!new) {
+      uint32_t key_hash = 0;
+      bool key_hash_valid = false;
+      new = hk_shader_fast_link_lookup_lockfree_hashed(
+         shader, key, key_size, &key_hash, &key_hash_valid);
+      if (unlikely(!new)) {
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         new = hk_get_fast_linked_slow(dev, shader, key, key_hash,
+                                       key_hash_valid, true, true);
+         if (!new) {
+            mesa_loge("failed to compile or link required %s shader parts",
+                      _mesa_shader_stage_to_string(stage));
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+      }
+
+      const unsigned shift =
+         count < HK_FAST_LINK_RECENT_MAX ? count : HK_FAST_LINK_RECENT_MAX - 1;
+      for (unsigned j = shift; j > 0; --j)
+         recent[j] = recent[j - 1];
+      recent[0] = (struct hk_fast_link_recent_entry){
+         .shader = shader,
+         .linked = new,
+      };
+      if (count < HK_FAST_LINK_RECENT_MAX)
+         *recent_count = count + 1;
    }
 
    if (gfx->linked[stage] != new) {
@@ -18503,53 +18549,95 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
    }
 
    if (sw_vs->info.vs.use_prolog) {
-      agx_fill_velem_keys(vi, sw_vs->info.vs.attribs_read,
-                          key->prolog.attribs);
-
-      u_foreach_bit(a, vi->attributes_valid) {
-         if (!(sw_vs->info.vs.attribs_read & BITFIELD64_BIT(a)))
-            continue;
-
-         unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
-                                         BITFIELD64_MASK(a));
-         key->prolog.attribs[slot].stride =
-            vi_binding_strides[vi->attributes[a].binding];
-      }
-
-      if (vb) {
-         u_foreach_bit(slot, hk_vi_unaligned_slots(vi, vi_binding_strides, vb,
-                                                   sw_vs->info.vs.attribs_read))
-            key->prolog.attribs[slot].unaligned = true;
-      }
-
+      static_assert(AGX_MAX_ATTRIBS <= 32 && AGX_MAX_VBUFS <= 32,
+                    "32-bit attribute/binding masks");
+      const uint64_t attribs_read = sw_vs->info.vs.attribs_read;
       /* Coalescing reads 32-bit-aligned chunks across adjacent attributes in
        * one binding: require non-robust vertex inputs (matching Vulkan OOB
        * rules without runtime per-attribute clamp equality), disabled
        * legacyVertexAttributes (so dynamic VB rebinds cannot drop 4-byte
        * alignment without invalidating the fast-link key), and a binding
        * guaranteed 4-byte aligned by Vulkan format alignment rules. */
+      const bool check_align4 =
+         key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
+         !dev->vk.enabled_features.legacyVertexAttributes;
       uint32_t binding_align4_mask = 0;
-      if (key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
-          !dev->vk.enabled_features.legacyVertexAttributes) {
-         u_foreach_bit(a, vi->attributes_valid) {
-            const struct vk_vertex_attribute_state attr = vi->attributes[a];
-            if (attr.binding >= 32 || (attr.offset & 3u) != 0)
-               continue;
-            const enum pipe_format pfmt = hk_format_to_pipe_format(attr.format);
-            const enum pipe_format ifmt = agx_vbo_internal_format(pfmt);
+      uint32_t has_offset_slots = 0;
+      uint32_t used_bindings_mask = 0;
+
+      /* Single fused pass over vi->attributes_valid: fills velem keys with
+       * dynamic strides, checks optional legacy unaligned slots, and computes
+       * binding_align4_mask (calling format/blocksize helpers at most once per
+       * attribute and stopping per binding as soon as 4-byte alignment is
+       * established). */
+      u_foreach_bit(a, vi->attributes_valid) {
+         const struct vk_vertex_attribute_state attr = vi->attributes[a];
+         const bool read = (attribs_read & BITFIELD64_BIT(a)) != 0;
+         const bool need_align4 =
+            check_align4 && attr.binding < 32 && (attr.offset & 3u) == 0 &&
+            !(binding_align4_mask & BITFIELD_BIT(attr.binding));
+         if (!read && !need_align4)
+            continue;
+
+         const enum pipe_format pfmt = hk_format_to_pipe_format(attr.format);
+         enum pipe_format ifmt = PIPE_FORMAT_NONE;
+         bool have_ifmt = false;
+
+         if (need_align4) {
+            ifmt = agx_vbo_internal_format(pfmt);
+            have_ifmt = true;
             if (ifmt != PIPE_FORMAT_NONE &&
                 util_format_get_blocksize(ifmt) >= 4)
                binding_align4_mask |= BITFIELD_BIT(attr.binding);
          }
-      }
-      u_foreach_bit(a, vi->attributes_valid) {
-         if (!(sw_vs->info.vs.attribs_read & BITFIELD64_BIT(a)))
+
+         if (!read)
             continue;
-         unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
-                                         BITFIELD64_MASK(a));
-         const unsigned b = vi->attributes[a].binding;
-         if (b >= 32 || !(binding_align4_mask & BITFIELD_BIT(b)))
-            key->prolog.attribs[slot].has_offset = false;
+
+         assert(vi->bindings_valid & BITFIELD_BIT(attr.binding));
+         const struct vk_vertex_binding_state binding =
+            vi->bindings[attr.binding];
+         const unsigned slot =
+            util_bitcount64(attribs_read & BITFIELD64_MASK(a));
+         assert(slot < AGX_MAX_ATTRIBS);
+
+         bool unaligned = false;
+         if (unlikely(vb != NULL)) {
+            if (!have_ifmt)
+               ifmt = agx_vbo_internal_format(pfmt);
+            if (ifmt != PIPE_FORMAT_NONE) {
+               const unsigned align_B = util_format_get_blocksize(ifmt);
+               const uint64_t bits = (vb[attr.binding].addr + attr.offset) |
+                                     vi_binding_strides[attr.binding];
+               unaligned = (bits & (align_B - 1)) != 0;
+            }
+         }
+
+         const bool has_offset =
+            check_align4 && attr.binding < 32 && attr.offset <= UINT16_MAX;
+         key->prolog.attribs[slot] = (struct agx_velem_key){
+            .format = pfmt,
+            .stride = vi_binding_strides[attr.binding],
+            .divisor = binding.divisor,
+            .instanced = binding.input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
+            .binding = attr.binding,
+            .has_binding = attr.binding < 32,
+            .offset = attr.offset,
+            .has_offset = has_offset,
+            .unaligned = unaligned,
+         };
+         if (has_offset) {
+            has_offset_slots |= BITFIELD_BIT(slot);
+            used_bindings_mask |= BITFIELD_BIT(attr.binding);
+         }
+      }
+
+      if (unlikely((used_bindings_mask & ~binding_align4_mask) != 0)) {
+         u_foreach_bit(slot, has_offset_slots) {
+            const unsigned b = key->prolog.attribs[slot].binding;
+            if (!(binding_align4_mask & BITFIELD_BIT(b)))
+               key->prolog.attribs[slot].has_offset = false;
+         }
       }
    }
 }

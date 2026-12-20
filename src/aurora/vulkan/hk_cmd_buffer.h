@@ -1910,6 +1910,12 @@ struct hk_agx3_direct_draw_fast {
  * set if a workload nests deeper. */
 #define HK_MAX_ACTIVE_OCCLUSION_QUERIES 16
 
+#define HK_FAST_LINK_RECENT_MAX 4
+struct hk_fast_link_recent_entry {
+   struct hk_shader *shader;
+   struct hk_linked_shader *linked;
+};
+
 struct hk_graphics_state {
    /* The slot pool of mesh shaders that spill their outputs, as the root
     * gives it to them (hk_cmd_bind_mesh_spill()); zero until one is bound. */
@@ -2239,18 +2245,23 @@ struct hk_graphics_state {
       bool valid;
    } g17p_vdm_update_memo;
 
-   /* Last complete fast-link selection for this command buffer. The shader
-    * identity is part of the cache key: identical bytes owned by a different
-    * shader may have a different lifetime. Guarded by .valid (cleared on reset). */
+   /* Last complete fast-link selection and 4-entry MRU for this command
+    * buffer. The shader identity is part of the cache key: identical bytes
+    * owned by a different shader may have a different lifetime. Guarded by
+    * .valid / .recent_count (cleared on reset). */
    struct {
       struct hk_shader *shader;
       struct hk_fast_link_key_vs key;
+      struct hk_fast_link_recent_entry recent[HK_FAST_LINK_RECENT_MAX];
+      uint8_t recent_count;
       bool valid;
    } fast_link_vs;
    struct {
       struct hk_shader *shader;
       struct hk_fast_link_key_fs key;
+      struct hk_fast_link_recent_entry recent[HK_FAST_LINK_RECENT_MAX];
       uint64_t desc_gen;
+      uint8_t recent_count;
       bool valid;
       /* Colour attachments the linked fragment program writes (including any
        * epilog clear-fill targets), those written by the application shader
