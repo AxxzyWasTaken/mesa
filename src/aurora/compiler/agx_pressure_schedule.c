@@ -38,7 +38,6 @@ struct sched_ctx {
    struct util_dynarray *touched_defs;
    struct util_dynarray *touched_uses;
    BITSET_WORD *defined_in_dag;
-   BITSET_WORD *live_after_dag;
 };
 
 struct sched_node {
@@ -634,6 +633,23 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_SET(s->live, v);
 
+   /* The DAG ends before the fixed control-flow and export suffix.  Walk
+    * that suffix from live_out so the candidate and the original order
+    * account for the same uses, peak and over-budget instructions.
+    */
+   signed max_pressure = 0;
+   int64_t sched_excess = 0;
+   pressure = 0;
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (!instr_after_logical_end(I))
+         break;
+      pressure += calculate_pressure_delta_dense(I, s->live);
+      max_pressure = MAX2(pressure, max_pressure);
+      if (break_peak_ties && live_out_halves + pressure > spill_budget)
+         sched_excess += (int64_t)(live_out_halves + pressure - spill_budget);
+      sched_liveness_update_dense(s->live, I);
+   }
+
    /* Initialize per-node deltas and incremental def/use tables */
    util_dynarray_foreach(s->touched_defs, unsigned, v)
       s->def_node[*v] = NULL;
@@ -690,11 +706,6 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       node->delta = delta;
    }
 
-   /* off by a constant, that's ok */
-   signed max_pressure = 0;
-   int64_t sched_excess = 0;
-   pressure = 0;
-
    if (defer_live_in) {
       /* Identify SSA values live-in to block and dead on exit (live-in kills).
        * A pure subtree whose descendants kill more live-in halves than its
@@ -702,19 +713,9 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
        * (scheduled last in bottom-up order). */
       if (!s->defined_in_dag)
          s->defined_in_dag = BITSET_CALLOC(ctx->alloc);
-      if (!s->live_after_dag)
-         s->live_after_dag = BITSET_CALLOC(ctx->alloc);
       BITSET_WORD *defined_in_dag = s->defined_in_dag;
-      BITSET_WORD *live_after_dag = s->live_after_dag;
       uint16_t *kill_in = calloc(nr_dag, sizeof(*kill_in));
-      if (defined_in_dag && live_after_dag && kill_in) {
-         U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
-            BITSET_SET(live_after_dag, v);
-         agx_foreach_instr_in_block_rev(block, I) {
-            if (!instr_after_logical_end(I))
-               break;
-            sched_liveness_update_dense(live_after_dag, I);
-         }
+      if (defined_in_dag && kill_in) {
          util_dynarray_foreach(all_nodes, struct sched_node *, np) {
             const agx_instr *I = (*np)->instr;
             agx_foreach_ssa_dest(I, d)
@@ -745,7 +746,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                      continue;
                   const unsigned sv = I->src[src].value;
                   if (!BITSET_TEST(defined_in_dag, sv) &&
-                      !BITSET_TEST(live_after_dag, sv) &&
+                      !BITSET_TEST(s->live, sv) &&
                       s->def_size[sv] > 0) {
                      kh += s->def_size[sv];
                   }
@@ -765,7 +766,6 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             agx_foreach_ssa_dest(I, d)
                BITSET_CLEAR(defined_in_dag, I->dest[d].value);
          }
-         clear_block_live(live_after_dag, block);
       }
       free(kill_in);
    }
@@ -1411,7 +1411,6 @@ agx_pressure_schedule(agx_context *ctx)
          I->src[s].kill = false;
    }
 
-   free(sctx.live_after_dag);
    free(sctx.defined_in_dag);
    util_dynarray_fini(&touched_uses);
    util_dynarray_fini(&touched_defs);

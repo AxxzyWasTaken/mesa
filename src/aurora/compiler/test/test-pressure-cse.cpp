@@ -395,6 +395,57 @@ TEST(PressureSchedule, IncrementalDeltaMatchesWithDuplicateModifierSources)
    ralloc_free(mem);
 }
 
+static void
+check_fixed_suffix_pressure(bool branch)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   b->shader->key = &key;
+
+   /* Both sums share a.  Ignoring suffix uses makes the scheduler sink the
+    * definition of x past the second sum.  Then a, c, that sum and x are
+    * live together approaching the first sum instead of just a, x and c.
+    */
+   agx_index a = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index x = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index c = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
+   agx_index first = agx_fadd(b, a, x);
+   agx_index second = agx_fadd(b, a, c);
+
+   if (branch) {
+      /* Only first is live out. The comparison also needs c and second. */
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(agx_start_block(b->shader), exit);
+      agx_if_fcmp(b, c, second, 1, AGX_FCOND_LT, false, exit);
+      b->cursor = agx_after_block(exit);
+      agx_pop_exec(b, 1);
+      agx_export(b, first, 10);
+   } else {
+      agx_export(b, c, 8);
+      agx_export(b, first, 10);
+      agx_export(b, second, 12);
+   }
+   agx_stop(b);
+
+   /* peak_pressure includes both sources and the result of an add. */
+   EXPECT_EQ(peak_pressure(b->shader), 8u);
+   agx_pressure_schedule(b->shader);
+   EXPECT_LE(peak_pressure(b->shader), 8u);
+   ralloc_free(mem);
+}
+
+TEST(PressureSchedule, AccountsForFixedExportUses)
+{
+   check_fixed_suffix_pressure(false);
+}
+
+TEST(PressureSchedule, AccountsForFixedBranchUses)
+{
+   check_fixed_suffix_pressure(true);
+}
+
 TEST(RegisterAllocate, FindRegsSimpleWordBoundaryMasks)
 {
    auto ref_find = [](const BITSET_WORD *used, unsigned count, unsigned align,
