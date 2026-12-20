@@ -3336,6 +3336,7 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
    }
 
    BITSET_WORD *live = BITSET_CALLOC(ctx->n);
+   struct util_dynarray touched = UTIL_DYNARRAY_INIT;
    unsigned peak = 0;
 
    agx_foreach_block_from(ctx->shader, header, block) {
@@ -3343,13 +3344,13 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
          break;
 
       const struct spill_block *sb = spill_block(ctx, block);
-      memset(live, 0, BITSET_BYTES(ctx->n));
       unsigned count = 0;
       U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
          if (v < ctx->n && !BITSET_TEST(through, v) && !ctx->remat[v] &&
              !is_evictable_post_loop_repeat(
                 ctx, v, search_next_uses(&sb->next_use_out, v))) {
             BITSET_SET(live, v);
+            util_dynarray_append(&touched, v);
             count += node_size(ctx, v);
          }
       }
@@ -3379,6 +3380,7 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
                here += node_size(ctx, v);
                if (!ctx->remat[v]) {
                   BITSET_SET(live, v);
+                  util_dynarray_append(&touched, v);
                   count += node_size(ctx, v);
                }
             }
@@ -3396,8 +3398,13 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
 
          peak = MAX2(peak, here);
       }
+
+      util_dynarray_foreach(&touched, unsigned, vp)
+         BITSET_CLEAR(live, *vp);
+      util_dynarray_clear(&touched);
    }
 
+   util_dynarray_fini(&touched);
    free(live);
    free(through);
    return ctx->k > peak ? ctx->k - peak : 0;
