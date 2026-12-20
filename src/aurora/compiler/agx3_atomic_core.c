@@ -138,7 +138,7 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
       (desc.is_64bit || desc.op == AGX3_ATOMIC_CMPXCHG) ? 4u : 2u;
 
    if (desc.is_64bit &&
-       (enc != AGX_ISA_ENCODING_AGX3B || desc.returns_value ||
+       (!agx_isa_is_agx3(enc) || desc.returns_value ||
         desc.op < AGX3_ATOMIC_UMIN || desc.op > AGX3_ATOMIC_IMAX))
       return false;
 
@@ -251,7 +251,7 @@ agx3_atomic_encode_device(enum agx_isa_encoding enc,
       f[n++] = (struct agx3_field_kv)KV(67, 1);
       f[n++] = (struct agx3_field_kv)KV(73, 6);
       f[n++] = (struct agx3_field_kv)KV(
-         74, desc.op == AGX3_ATOMIC_CMPXCHG ? 3 : 1);
+         74, (desc.is_64bit || desc.op == AGX3_ATOMIC_CMPXCHG) ? 3 : 1);
    }
 
    /* On AGX3b, f76 also selects the elected/partial-execution arithmetic

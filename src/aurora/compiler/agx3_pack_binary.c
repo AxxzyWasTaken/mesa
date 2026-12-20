@@ -6802,12 +6802,13 @@ agx3_translate_device_atomic(const agx_instr *I,
    const agx_index value = I->src[0];
    const bool is_64bit = value.size == AGX_SIZE_64;
    if (is_64bit) {
-      if (enc != AGX_ISA_ENCODING_AGX3B ||
+      const unsigned file_halves = agx_encoding_is_g17_class(enc) ? 256u : 192u;
+      if (!agx_isa_is_agx3(enc) ||
           d->op < AGX3_ATOMIC_UMIN || d->op > AGX3_ATOMIC_IMAX ||
           !agx3_src_is_register(value) || value.memory || value.abs ||
           value.neg || value.kill || (value.cache && value.discard) ||
           agx_channels(value) != 1 || (value.value & 1) != 0 ||
-          value.value + 4 > 192)
+          value.value + 4 > file_halves)
          return false;
       d->is_64bit = true;
    } else {

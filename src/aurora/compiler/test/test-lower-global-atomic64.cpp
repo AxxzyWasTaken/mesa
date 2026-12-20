@@ -563,10 +563,13 @@ TEST(GlobalAtomic64, DeadPhiWrapperStillEnablesMinMaxEarlyOut)
    }
 }
 
-TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
+TEST(GlobalAtomic64, NativeAgx3MinMaxEndToEnd)
 {
-   const ChipTarget g16g = {"G16G", AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B,
-                            false};
+   static const ChipTarget targets[] = {
+      {"G16G", AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
+      {"G17G", AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, false},
+      {"G18G", AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+   };
    static const nir_atomic_op ops[] = {
       nir_atomic_op_umin,
       nir_atomic_op_imin,
@@ -574,81 +577,94 @@ TEST(GlobalAtomic64, NativeAgx3bMinMaxEndToEnd)
       nir_atomic_op_imax,
    };
 
-   for (nir_atomic_op op : ops) {
-      /* Compute shader with dynamic index, small constant offset, large
-       * constant offset (> INT16_MAX bytes), and dead nir_if_phi wrapper. */
-      nir_builder b = make_cs("native_agx3b_minmax_cs");
-      nir_def *idx = nir_load_local_invocation_index(&b);
-      nir_def *base = nir_imm_int64(&b, 0x2000000);
-      nir_def *val = nir_pack_64_2x32_split(&b, idx, nir_iadd_imm(&b, idx, 7));
+   for (const ChipTarget &t : targets) {
+      for (nir_atomic_op op : ops) {
+         /* Compute shader with dynamic index, small constant offset, large
+          * constant offset (> INT16_MAX bytes), and dead nir_if_phi wrapper. */
+         nir_builder b = make_cs("native_agx3_minmax_cs");
+         nir_def *idx = nir_load_local_invocation_index(&b);
+         nir_def *base = nir_imm_int64(&b, 0x2000000);
+         nir_def *val = nir_pack_64_2x32_split(&b, idx, nir_iadd_imm(&b, idx, 7));
 
-      nir_def *addr_dyn = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, idx, 3)));
-      nir_global_atomic(&b, 64, addr_dyn, val, .atomic_op = op);
-      nir_global_atomic(&b, 64, nir_iadd_imm(&b, base, 40), val, .atomic_op = op);
-      nir_global_atomic(&b, 64, nir_iadd_imm(&b, base, 262149 * 8), val,
-                        .atomic_op = op);
+         nir_def *addr_dyn =
+            nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, idx, 3)));
+         nir_global_atomic(&b, 64, addr_dyn, val, .atomic_op = op);
+         nir_global_atomic(&b, 64, nir_iadd_imm(&b, base, 40), val,
+                           .atomic_op = op);
+         nir_global_atomic(&b, 64, nir_iadd_imm(&b, base, 262149 * 8), val,
+                           .atomic_op = op);
 
-      nir_def *zero = nir_imm_int64(&b, 0);
-      nir_push_if(&b, nir_ine_imm(&b, idx, 0));
-      nir_def *pred = nir_global_atomic(&b, 64, addr_dyn, val, .atomic_op = op);
-      nir_pop_if(&b, NULL);
-      (void)nir_if_phi(&b, pred, zero);
+         nir_def *zero = nir_imm_int64(&b, 0);
+         nir_push_if(&b, nir_ine_imm(&b, idx, 0));
+         nir_def *pred =
+            nir_global_atomic(&b, 64, addr_dyn, val, .atomic_op = op);
+         nir_pop_if(&b, NULL);
+         (void)nir_if_phi(&b, pred, zero);
 
-      /* Dead phi use is rewritten to undef, while all 4 atomics stay native. */
-      ASSERT_TRUE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true))
-         << op;
-      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 4u) << op;
-      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 0u)
-         << op;
-      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_root_agx), 0u) << op;
-      nir_validate_shader(b.shader, "native_agx3b_minmax_cs");
+         /* Dead phi use is rewritten to undef, while all 4 atomics stay native. */
+         ASSERT_TRUE(
+            agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true))
+            << t.name << " op=" << op;
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 4u)
+            << t.name << " op=" << op;
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic_swap, 32), 0u)
+            << t.name << " op=" << op;
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_root_agx), 0u)
+            << t.name << " op=" << op;
+         nir_validate_shader(b.shader, "native_agx3_minmax_cs");
 
-      preprocess_for_target(b.shader, g16g);
-      struct agx_shader_key key = {};
-      key.dev.chip = g16g.chip;
-      key.dev.encoding = g16g.encoding;
-      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
-      key.reserved_preamble = 16;
-      key.no_preamble = true;
-      struct agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << "op=" << op << ": " << agx_last_compile_refusal();
-      ASSERT_NE(part.binary, nullptr) << op;
-      EXPECT_TRUE(part.info.uses_global_atomics) << op;
-      free(part.binary);
-      ralloc_free(b.shader);
-   }
+         preprocess_for_target(b.shader, t);
+         struct agx_shader_key key = {};
+         key.dev.chip = t.chip;
+         key.dev.encoding = t.encoding;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+         key.reserved_preamble = 16;
+         key.no_preamble = true;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << t.name << " op=" << op << ": " << agx_last_compile_refusal();
+         ASSERT_NE(part.binary, nullptr) << t.name << " op=" << op;
+         EXPECT_TRUE(part.info.uses_global_atomics) << t.name << " op=" << op;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
 
-   /* Fragment shader with native unused-result 64-bit umax compiles cleanly
-    * with helper-write protection. */
-   {
-      nir_builder b = make_fs("native_agx3b_minmax_fs");
-      nir_def *addr = nir_imm_int64(&b, 0x2000000);
-      nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 0x123456789abcdef0ull),
-                        .atomic_op = nir_atomic_op_umax);
-      b.shader->info.writes_memory = true;
+      /* Fragment shader with native unused-result 64-bit umax compiles cleanly
+       * with helper-write protection. */
+      {
+         nir_builder b = make_fs("native_agx3_minmax_fs");
+         nir_def *addr = nir_imm_int64(&b, 0x2000000);
+         nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 0x123456789abcdef0ull),
+                           .atomic_op = nir_atomic_op_umax);
+         b.shader->info.writes_memory = true;
 
-      EXPECT_FALSE(agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true));
-      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 1u);
-      preprocess_for_target(b.shader, g16g);
-      nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
-                                 nir_metadata_control_flow, nullptr);
-      agx_nir_lower_discard_zs_emit(b.shader);
-      agx_nir_lower_sample_mask(b.shader);
+         EXPECT_FALSE(
+            agx_nir_lower_global_atomic64_ex(b.shader, kLockRootOffset, true))
+            << t.name;
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_global_atomic, 64), 1u)
+            << t.name;
+         preprocess_for_target(b.shader, t);
+         nir_shader_intrinsics_pass(b.shader, lower_root_for_compile,
+                                    nir_metadata_control_flow, nullptr);
+         agx_nir_lower_discard_zs_emit(b.shader);
+         agx_nir_lower_sample_mask(b.shader);
 
-      struct agx_shader_key key = {};
-      key.dev.chip = g16g.chip;
-      key.dev.encoding = g16g.encoding;
-      key.dev.needs_g13x_coherency = U_TRISTATE_NO;
-      key.reserved_preamble = 16;
-      key.no_preamble = true;
-      struct agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << agx_last_compile_refusal();
-      ASSERT_NE(part.binary, nullptr);
-      EXPECT_TRUE(part.info.uses_global_atomics);
-      free(part.binary);
-      ralloc_free(b.shader);
+         struct agx_shader_key key = {};
+         key.dev.chip = t.chip;
+         key.dev.encoding = t.encoding;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+         key.reserved_preamble = 16;
+         key.no_preamble = true;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << t.name << ": " << agx_last_compile_refusal();
+         ASSERT_NE(part.binary, nullptr) << t.name;
+         EXPECT_TRUE(part.info.uses_global_atomics) << t.name;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
    }
 
    /* Mixed shader (unused-result umax + returning iadd) must lower BOTH
