@@ -2292,10 +2292,11 @@ static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
 static void
 hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_pool *pool,
-                          struct hk_descriptor_set *set, bool recycle)
+                          struct hk_descriptor_set *set, bool recycle,
+                          bool free_vma)
 {
    list_del(&set->link);
-   if (set->size > 0 && !pool->linear)
+   if (free_vma && set->size > 0 && !pool->linear)
       hk_descriptor_pool_free(pool, set->addr, set->size);
    const bool can_recycle =
       recycle && pool->recycle_sets && set->layout &&
@@ -2318,7 +2319,7 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
                            struct hk_descriptor_pool *pool)
 {
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set, false);
+      hk_descriptor_set_destroy(dev, pool, set, false, false);
 
    if (pool->recycle_sets) {
       list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->free_sets,
@@ -2799,7 +2800,7 @@ hk_AllocateDescriptorSets(VkDevice device,
       for (uint32_t j = 0; j < i; j++) {
          VK_FROM_HANDLE(hk_descriptor_set, rolled, pDescriptorSets[j]);
          if (rolled)
-            hk_descriptor_set_destroy(dev, pool, rolled, false);
+            hk_descriptor_set_destroy(dev, pool, rolled, false, true);
       }
       if (pool->linear) {
          if (pool->linear_offset > saved_linear_offset && pool->mapped_ptr &&
@@ -2841,7 +2842,7 @@ hk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
       VK_FROM_HANDLE(hk_descriptor_set, set, pDescriptorSets[i]);
 
       if (set)
-         hk_descriptor_set_destroy(dev, pool, set, true);
+         hk_descriptor_set_destroy(dev, pool, set, true, true);
    }
    return VK_SUCCESS;
 }
@@ -2869,7 +2870,14 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
       return VK_SUCCESS;
 
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set, true);
+      hk_descriptor_set_destroy(dev, pool, set, true, false);
+   if (!pool->linear) {
+      util_vma_heap_finish(&pool->heap);
+      if (pool->bo && pool->bo->va && pool->bo->size > 0)
+         util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
+      else
+         util_vma_heap_init(&pool->heap, 0, 0);
+   }
    if (pool->linear && pool->linear_offset > 0 && pool->mapped_ptr &&
        agx_chip_native_agx3(dev->dev.chip)) {
       const size_t used =
