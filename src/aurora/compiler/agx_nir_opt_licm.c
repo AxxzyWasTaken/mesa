@@ -51,6 +51,8 @@ struct licm_estimate {
    BITSET_WORD *live;
    unsigned ssa_alloc;
    unsigned live_halves;
+   bool live_clean;
+   struct util_dynarray *touched;
 };
 
 static bool
@@ -237,6 +239,8 @@ set_live(struct licm_estimate *est, unsigned index)
    if (!BITSET_TEST(est->live, index)) {
       BITSET_SET(est->live, index);
       est->live_halves += est->halves[index];
+      if (est->touched)
+         util_dynarray_append(est->touched, index);
    }
 }
 
@@ -285,18 +289,28 @@ block_peak_instrs(struct licm_estimate *est, nir_block *block,
                   unsigned nr_instrs)
 {
    const unsigned words = BITSET_WORDS(est->ssa_alloc);
-   if (dense_live_out) {
-      memcpy(est->live, dense_live_out, words * sizeof(BITSET_WORD));
-   } else {
-      memset(est->live, 0, words * sizeof(BITSET_WORD));
-      U_SPARSE_BITSET_FOREACH_SET(sparse_live_out, i)
-         BITSET_SET(est->live, i);
-   }
-
+   struct util_dynarray touched = UTIL_DYNARRAY_INIT;
    est->live_halves = 0;
-   unsigned idx;
-   BITSET_FOREACH_SET(idx, est->live, est->ssa_alloc)
-      est->live_halves += est->halves[idx];
+
+   if (dense_live_out) {
+      est->live_clean = false;
+      est->touched = NULL;
+      memcpy(est->live, dense_live_out, words * sizeof(BITSET_WORD));
+      unsigned idx;
+      BITSET_FOREACH_SET(idx, est->live, est->ssa_alloc)
+         est->live_halves += est->halves[idx];
+   } else {
+      if (!est->live_clean) {
+         memset(est->live, 0, words * sizeof(BITSET_WORD));
+         est->live_clean = true;
+      }
+      est->touched = &touched;
+      U_SPARSE_BITSET_FOREACH_SET(sparse_live_out, i) {
+         BITSET_SET(est->live, i);
+         est->live_halves += est->halves[i];
+         util_dynarray_append(&touched, i);
+      }
+   }
 
    /* Unread RT-completion SCS loads stay live from their write to block exit;
     * seeding them at exit keeps them live through the reverse walk until
@@ -356,6 +370,13 @@ block_peak_instrs(struct licm_estimate *est, nir_block *block,
          BITSET_CLEAR(est->live, def->index);
          est->live_halves -= est->halves[def->index];
       }
+   }
+
+   if (est->touched) {
+      util_dynarray_foreach(&touched, unsigned, idx)
+         BITSET_CLEAR(est->live, *idx);
+      util_dynarray_fini(&touched);
+      est->touched = NULL;
    }
 
    return peak;
