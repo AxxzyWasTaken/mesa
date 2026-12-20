@@ -28,9 +28,10 @@
  *  - smp, from the five G17G/G18G sample pairs (a fragment sample, level-zero
  *    array samples, and array texel reads with uniform and register indices):
  *    G18G always sets f57 = 1 and f158 = 4; f56 = 2 where f77 is 0 and
- *    f19 = 4 where f77 is 2; and where G17G sets f69 it sets f62 instead.
- *    Mesa's tile reload has f62 = f69 = 0, a pair no witness shows; it is
- *    kept 0 on the reading that f69 folds into f62.
+ *    f19 = 4 where f77 is 2. All eight scoreboard wait fields f62..f69
+ *    (slots 1..8) keep their G17G meaning unchanged: in the two indexed-array
+ *    witnesses where G17G waits on f69 and G18G waits on f62, Apple's two
+ *    compilers simply allocated the preceding staging op to slot 8 vs slot 1.
  *  - imgwci, from Apple's image_write(texture2d<uint, access::write>) --
  *    the kernel native run112 kick 19 ran on the J873 -- compiled by
  *    metal-nt 27.1.266.1 for both machines. The G18G text
@@ -457,8 +458,6 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
          fields[19] = AGX3_TEX_G18G_GRADIENT_X;
          fields[56] = 0;
       }
-      fields[62] |= fields[69];
-      fields[69] = 0;
    }
    if (mnemonic == AGX3_MN_imgwci && !apply_imgwci_rule(fields, why))
       return false;

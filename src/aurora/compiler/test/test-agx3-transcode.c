@@ -345,6 +345,93 @@ check_ioto_range_patch(void)
    return failures;
 }
 
+/* All eight smp scoreboard wait fields (f62..f69, slots 1..8) must survive
+ * AGX3C -> AGX3D transcoding unchanged. In particular, slot 8 (f69) must not
+ * fold into slot 1 (f62). */
+static unsigned
+check_smp_wait_slots(void)
+{
+   unsigned failures = 0;
+
+   static const struct {
+      const char *name;
+      unsigned len;
+      uint8_t bytes[24];
+   } templates[] = {
+      {"sample_array_level_zero", 22,
+       {0x0f, 0x04, 0x12, 0x00, 0x05, 0x84, 0x60, 0x28, 0x89, 0x08, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00}},
+      {"read_array_uniform", 10,
+       {0x0f, 0x06, 0x1a, 0x00, 0x41, 0x80, 0x60, 0x28, 0x08, 0x00}},
+   };
+   static const uint8_t masks[] = {
+      0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x81, 0xc0,
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(templates); ++t) {
+      uint64_t base[AGX3_MAX_FIELDS];
+      if (agx3_decode(&agx3c_table, templates[t].bytes, templates[t].len,
+                      AGX3_MN_smp, base) < 0) {
+         fprintf(stderr, "smp_wait_slots: failed to decode %s template\n",
+                 templates[t].name);
+         failures++;
+         continue;
+      }
+
+      for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+         uint64_t fin[AGX3_MAX_FIELDS];
+         memcpy(fin, base, sizeof(fin));
+         for (unsigned bit = 0; bit < 8; ++bit)
+            fin[62 + bit] = (masks[m] >> bit) & 1u;
+
+         uint8_t g17g[32];
+         const int32_t form =
+            agx3_compose_apple_order(&agx3c_table, AGX3_MN_smp, fin, g17g);
+         if (form < 0) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x failed AGX3C compose\n",
+                    templates[t].name, masks[m]);
+            failures++;
+            continue;
+         }
+
+         uint8_t out[64];
+         unsigned out_len = 0;
+         const char *why = NULL;
+         if (!transcode(g17g, agx3c_table.forms[form].size, NULL, out, &out_len,
+                        &why)) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x transcode failed: %s\n",
+                    templates[t].name, masks[m], why ? why : "?");
+            failures++;
+            continue;
+         }
+
+         uint64_t fout[AGX3_MAX_FIELDS];
+         if (agx3_decode(&agx3d_table, out, out_len, AGX3_MN_smp, fout) < 0) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x AGX3D decode failed\n",
+                    templates[t].name, masks[m]);
+            failures++;
+            continue;
+         }
+
+         uint8_t got_mask = 0;
+         for (unsigned bit = 0; bit < 8; ++bit)
+            got_mask |= (uint8_t)((fout[62 + bit] != 0) << bit);
+
+         if (got_mask != masks[m]) {
+            fprintf(stderr,
+                    "smp_wait_slots: %s mask 0x%02x decoded as 0x%02x\n",
+                    templates[t].name, masks[m], got_mask);
+            failures++;
+         }
+      }
+   }
+
+   return failures;
+}
+
 int
 main(void)
 {
@@ -568,6 +655,7 @@ main(void)
 
    failures += check_ioto_find_ldimm_u32();
    failures += check_ioto_range_patch();
+   failures += check_smp_wait_slots();
 
    printf("agx3_transcode: %u Apple vectors, %u branches in %u programs, "
           "%u failures\n",
