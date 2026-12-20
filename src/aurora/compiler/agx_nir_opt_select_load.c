@@ -4,6 +4,7 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "util/u_math.h"
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_intrinsics.h"
@@ -37,12 +38,33 @@
  * Also handles:
  *  - load_agx / load_constant_agx differing in base pointer (same index), or
  *    both base and index for multi-channel loads when both inputs die;
- *  - reorderable load_shared differing in offset;
- *  - same-block explicit-LOD derivative-free texture fetches (txf, txf_ms,
- *    txl, non-implicit tg4) differing only in coord/lod/comparator/ms_index
- *    with identical resource handles and no intervening barrier/store;
+ *  - reorderable load_shared differing in offset and/or alignment-preserving
+ *    constant base (e.g. shared ping-pong buffers);
+ *  - same-block explicit-LOD/gradient derivative-free texture fetches (txf,
+ *    txf_ms, txl, txd, non-implicit tg4) differing in coord/lod/ddx/ddy/
+ *    min_lod/comparator/ms_index regardless of src[] order, with identical
+ *    resource handles and no intervening barrier/store;
+ *  - scalarized multi-channel sibling bcsels (including inot-inverted
+ *    conditions) rewritten together to one merged load/tex fetch so two loads
+ *    or texture fetches never duplicate into three or more;
  *  - avoiding load duplication when BOTH input loads have surviving other uses.
  */
+
+#define MAX_SELECT_SIBLINGS 16u
+
+static nir_scalar
+normalize_cond(nir_scalar cond, bool *inverted)
+{
+   bool inv = false;
+   cond = nir_scalar_chase_movs(cond);
+   while (cond.def->bit_size == 1 && nir_scalar_is_alu(cond) &&
+          nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_alu_src(cond, 0);
+      inv = !inv;
+   }
+   *inverted = inv;
+   return cond;
+}
 
 static nir_intrinsic_instr *
 reorderable_load(nir_scalar s)
@@ -68,8 +90,41 @@ reorderable_load(nir_scalar s)
 }
 
 static bool
-def_used_only_by_matching_bcsel(nir_def *def, nir_scalar cond,
-                                const nir_def *other, bool is_true_side,
+bcsel_matches_pair(const nir_alu_instr *ualu, nir_scalar norm_cond,
+                   const nir_def *t_def, const nir_def *f_def,
+                   unsigned *swizzle_out)
+{
+   if (ualu->op != nir_op_bcsel)
+      return false;
+
+   for (unsigned c = 0; c < ualu->def.num_components; ++c) {
+      bool lane_inv = false;
+      nir_scalar lc = normalize_cond(
+         nir_get_scalar(ualu->src[0].src.ssa, ualu->src[0].swizzle[c]),
+         &lane_inv);
+      if (!nir_scalar_equal(lc, norm_cond))
+         return false;
+
+      nir_scalar s1 =
+         nir_scalar_resolved(ualu->src[1].src.ssa, ualu->src[1].swizzle[c]);
+      nir_scalar s2 =
+         nir_scalar_resolved(ualu->src[2].src.ssa, ualu->src[2].swizzle[c]);
+      nir_scalar eff_t = lane_inv ? s2 : s1;
+      nir_scalar eff_f = lane_inv ? s1 : s2;
+
+      if (eff_t.def != t_def || eff_f.def != f_def || eff_t.comp != eff_f.comp)
+         return false;
+
+      if (swizzle_out)
+         swizzle_out[c] = eff_t.comp;
+   }
+
+   return true;
+}
+
+static bool
+def_used_only_by_matching_bcsel(nir_def *def, nir_scalar norm_cond,
+                                const nir_def *t_def, const nir_def *f_def,
                                 unsigned depth)
 {
    if (depth > 2)
@@ -82,9 +137,11 @@ def_used_only_by_matching_bcsel(nir_def *def, nir_scalar cond,
       if (user->type != nir_instr_type_alu)
          return false;
       nir_alu_instr *ualu = nir_instr_as_alu(user);
+      if (list_is_empty(&ualu->def.uses))
+         continue;
       if (nir_op_is_vec_or_mov(ualu->op)) {
-         if (!def_used_only_by_matching_bcsel(&ualu->def, cond, other,
-                                              is_true_side, depth + 1))
+         if (!def_used_only_by_matching_bcsel(&ualu->def, norm_cond, t_def,
+                                              f_def, depth + 1))
             return false;
          continue;
       }
@@ -92,41 +149,155 @@ def_used_only_by_matching_bcsel(nir_def *def, nir_scalar cond,
          return false;
       nir_alu_src *asrc = container_of(use, nir_alu_src, src);
       unsigned src_idx = asrc - ualu->src;
-      if (src_idx != (is_true_side ? 1u : 2u))
+      if (src_idx != 1u && src_idx != 2u)
          return false;
-      for (unsigned c = 0; c < ualu->def.num_components; ++c) {
-         nir_scalar uc =
-            nir_get_scalar(ualu->src[0].src.ssa, ualu->src[0].swizzle[c]);
-         if (!nir_scalar_equal(uc, cond))
-            return false;
-         nir_scalar partner = nir_scalar_resolved(
-            ualu->src[is_true_side ? 2 : 1].src.ssa,
-            ualu->src[is_true_side ? 2 : 1].swizzle[c]);
-         if (partner.def != other)
-            return false;
-      }
+      if (!bcsel_matches_pair(ualu, norm_cond, t_def, f_def, NULL))
+         return false;
    }
 
    return true;
 }
 
 static bool
-same_load_shape(const nir_intrinsic_instr *a, const nir_intrinsic_instr *b)
+instr_precedes_in_block(nir_instr *a, const nir_instr *b)
+{
+   for (nir_instr *i = nir_instr_next(a); i; i = nir_instr_next(i)) {
+      if (i == b)
+         return true;
+   }
+   return false;
+}
+
+static bool
+collect_matching_bcsels(nir_def *def, nir_scalar norm_cond,
+                        const nir_def *t_def, const nir_def *f_def,
+                        nir_alu_instr **out, unsigned *count, unsigned depth)
+{
+   if (depth > 2)
+      return false;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *ualu = nir_instr_as_alu(user);
+      if (list_is_empty(&ualu->def.uses))
+         continue;
+      if (nir_op_is_vec_or_mov(ualu->op)) {
+         if (!collect_matching_bcsels(&ualu->def, norm_cond, t_def, f_def, out,
+                                      count, depth + 1))
+            return false;
+         continue;
+      }
+      if (!bcsel_matches_pair(ualu, norm_cond, t_def, f_def, NULL))
+         continue;
+
+      bool dup = false;
+      for (unsigned i = 0; i < *count; ++i) {
+         if (out[i] == ualu) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+      if (*count >= MAX_SELECT_SIBLINGS)
+         return false;
+      out[(*count)++] = ualu;
+   }
+
+   return true;
+}
+
+static void
+rewrite_dominated_siblings(nir_builder *b, nir_alu_instr *alu, nir_def *merged,
+                           nir_scalar norm_cond, const nir_def *t_def,
+                           const nir_def *f_def, nir_alu_instr **sibs,
+                           unsigned num_sibs, const bool *sib_dom)
+{
+   for (unsigned i = 0; i < num_sibs; ++i) {
+      nir_alu_instr *sib = sibs[i];
+      if (sib == alu || !sib_dom[i])
+         continue;
+      unsigned sib_swizzle[NIR_MAX_VEC_COMPONENTS];
+      if (!bcsel_matches_pair(sib, norm_cond, t_def, f_def, sib_swizzle))
+         continue;
+      b->cursor = nir_before_instr(&sib->instr);
+      /* Leave sib linked in its block so nir_foreach_instr_safe's saved next
+       * pointer stays valid; opt_select_load skips dead bcsels and DCE removes
+       * them. */
+      nir_def_rewrite_uses(
+         &sib->def, nir_swizzle(b, merged, sib_swizzle, sib->def.num_components));
+   }
+}
+
+static bool
+shared_base_delta_units(const nir_shader *shader, const nir_intrinsic_instr *a,
+                        const nir_intrinsic_instr *b, uint64_t *delta_a_out,
+                        uint64_t *delta_b_out)
+{
+   int base_a = nir_intrinsic_base(a);
+   int base_b = nir_intrinsic_base(b);
+   if (base_a == base_b) {
+      *delta_a_out = 0;
+      *delta_b_out = 0;
+      return true;
+   }
+   if (base_a < 0 || base_b < 0)
+      return false;
+
+   const uint64_t delta_bytes =
+      (uint64_t)(base_a > base_b ? (int64_t)base_a - (int64_t)base_b
+                                 : (int64_t)base_b - (int64_t)base_a);
+   const unsigned align_mul = nir_intrinsic_align_mul(a);
+   if (align_mul != 0 && (delta_bytes % align_mul) != 0)
+      return false;
+
+   /* After agx_nir_lower_shared_element_index(), load_shared->src[0] is an
+    * element index (bytes >> log2(bit_size / 8)) while base remains in bytes. */
+   unsigned elem_bytes = 1;
+   if (shader->info.shared_element_index_agx) {
+      if (a->def.bit_size < 8 || (a->def.bit_size % 8) != 0)
+         return false;
+      elem_bytes = a->def.bit_size / 8;
+      if ((delta_bytes % elem_bytes) != 0)
+         return false;
+   }
+
+   const uint64_t delta_units = delta_bytes / elem_bytes;
+   const unsigned off_bits = a->src[0].ssa->bit_size;
+   if (off_bits < 32 && delta_units > BITFIELD64_MASK(off_bits))
+      return false;
+
+   *delta_a_out = base_a > base_b ? delta_units : 0;
+   *delta_b_out = base_b > base_a ? delta_units : 0;
+   return true;
+}
+
+static bool
+same_load_shape(const nir_shader *shader, const nir_intrinsic_instr *a,
+                const nir_intrinsic_instr *b)
 {
    if (a->intrinsic != b->intrinsic ||
        a->def.num_components != b->def.num_components ||
        a->def.bit_size != b->def.bit_size ||
        a->src[0].ssa->bit_size != b->src[0].ssa->bit_size ||
-       nir_intrinsic_base(a) != nir_intrinsic_base(b) ||
        nir_intrinsic_access(a) != nir_intrinsic_access(b))
       return false;
 
    if (a->intrinsic == nir_intrinsic_load_shared) {
-      return nir_intrinsic_align_mul(a) == nir_intrinsic_align_mul(b) &&
-             nir_intrinsic_align_offset(a) == nir_intrinsic_align_offset(b);
+      if (nir_intrinsic_align_mul(a) != nir_intrinsic_align_mul(b) ||
+          nir_intrinsic_align_offset(a) != nir_intrinsic_align_offset(b))
+         return false;
+
+      uint64_t dummy_a, dummy_b;
+      return shared_base_delta_units(shader, a, b, &dummy_a, &dummy_b);
    }
 
-   return a->src[1].ssa->bit_size == b->src[1].ssa->bit_size &&
+   return nir_intrinsic_base(a) == nir_intrinsic_base(b) &&
+          a->src[1].ssa->bit_size == b->src[1].ssa->bit_size &&
           nir_intrinsic_format(a) == nir_intrinsic_format(b) &&
           nir_intrinsic_sign_extend(a) == nir_intrinsic_sign_extend(b);
 }
@@ -137,6 +308,9 @@ tex_src_selectable(nir_tex_src_type type)
    switch (type) {
    case nir_tex_src_coord:
    case nir_tex_src_lod:
+   case nir_tex_src_ddx:
+   case nir_tex_src_ddy:
+   case nir_tex_src_min_lod:
    case nir_tex_src_comparator:
    case nir_tex_src_ms_index:
       return true;
@@ -155,6 +329,7 @@ same_selectable_tex(const nir_tex_instr *a, const nir_tex_instr *b)
    case nir_texop_txf:
    case nir_texop_txf_ms:
    case nir_texop_txl:
+   case nir_texop_txd:
    case nir_texop_tg4:
       break;
    default:
@@ -190,17 +365,18 @@ same_selectable_tex(const nir_tex_instr *a, const nir_tex_instr *b)
 
    unsigned diff_count = 0;
    for (unsigned i = 0; i < a->num_srcs; ++i) {
-      if (a->src[i].src_type != b->src[i].src_type)
+      int j = nir_tex_instr_src_index(b, a->src[i].src_type);
+      if (j < 0)
          return false;
-      if (a->src[i].src.ssa == b->src[i].src.ssa)
+      if (a->src[i].src.ssa == b->src[j].src.ssa)
          continue;
       if (!tex_src_selectable(a->src[i].src_type))
          return false;
       if (a->src[i].src.ssa->num_components !=
-             b->src[i].src.ssa->num_components ||
-          a->src[i].src.ssa->bit_size != b->src[i].src.ssa->bit_size)
+             b->src[j].src.ssa->num_components ||
+          a->src[i].src.ssa->bit_size != b->src[j].src.ssa->bit_size)
          return false;
-      if (++diff_count > 2)
+      if (++diff_count > 4)
          return false;
    }
 
@@ -223,7 +399,7 @@ block_range_has_sync_or_store(nir_instr *start, nir_instr *end)
 }
 
 static bool
-try_opt_select_tex(nir_builder *b, nir_alu_instr *alu, nir_scalar cond,
+try_opt_select_tex(nir_builder *b, nir_alu_instr *alu, nir_scalar norm_cond,
                    nir_scalar t, nir_scalar f, const unsigned *swizzle,
                    unsigned components)
 {
@@ -243,30 +419,57 @@ try_opt_select_tex(nir_builder *b, nir_alu_instr *alu, nir_scalar cond,
 
    /* Strictly require both texture fetches to die so we turn 2 fetches into 1,
     * and never move across a store, atomic, barrier, or discard/demote. */
-   if (!def_used_only_by_matching_bcsel(&tex_t->def, cond, &tex_f->def, true,
-                                        0) ||
-       !def_used_only_by_matching_bcsel(&tex_f->def, cond, &tex_t->def, false,
-                                        0))
+   if (!def_used_only_by_matching_bcsel(&tex_t->def, norm_cond, &tex_t->def,
+                                        &tex_f->def, 0) ||
+       !def_used_only_by_matching_bcsel(&tex_f->def, norm_cond, &tex_t->def,
+                                        &tex_f->def, 0))
       return false;
 
    if (block_range_has_sync_or_store(&tex_t->instr, &alu->instr) ||
        block_range_has_sync_or_store(&tex_f->instr, &alu->instr))
       return false;
 
+   /* Collect all matching sibling bcsels and ensure the single cloned fetch
+    * inserted at alu dominates every one of them (any use outside alu's block
+    * is strictly dominated by alu's block because tex_t is defined here). */
+   nir_alu_instr *sibs[MAX_SELECT_SIBLINGS];
+   bool sib_dom[MAX_SELECT_SIBLINGS];
+   unsigned num_sibs = 0;
+   if (!collect_matching_bcsels(&tex_t->def, norm_cond, &tex_t->def,
+                                &tex_f->def, sibs, &num_sibs, 0))
+      return false;
+
+   for (unsigned i = 0; i < num_sibs; ++i) {
+      if (sibs[i] == alu) {
+         sib_dom[i] = true;
+      } else if (sibs[i]->instr.block == alu->instr.block) {
+         if (!instr_precedes_in_block(&alu->instr, &sibs[i]->instr))
+            return false;
+         sib_dom[i] = true;
+      } else {
+         sib_dom[i] = true;
+      }
+   }
+
    b->cursor = nir_before_instr(&alu->instr);
-   nir_def *c = nir_channel(b, cond.def, cond.comp);
+   nir_def *c = nir_channel(b, norm_cond.def, norm_cond.comp);
    nir_tex_instr *cloned =
       nir_instr_as_tex(nir_instr_clone(b->shader, &tex_t->instr));
 
    for (unsigned i = 0; i < cloned->num_srcs; ++i) {
-      if (tex_t->src[i].src.ssa != tex_f->src[i].src.ssa) {
+      int j = nir_tex_instr_src_index(tex_f, tex_t->src[i].src_type);
+      assert(j >= 0);
+      if (tex_t->src[i].src.ssa != tex_f->src[j].src.ssa) {
          nir_def *sel_src =
-            nir_bcsel(b, c, tex_t->src[i].src.ssa, tex_f->src[i].src.ssa);
+            nir_bcsel(b, c, tex_t->src[i].src.ssa, tex_f->src[j].src.ssa);
          cloned->src[i].src = nir_src_for_ssa(sel_src);
       }
    }
 
    nir_builder_instr_insert(b, &cloned->instr);
+   rewrite_dominated_siblings(b, alu, &cloned->def, norm_cond, &tex_t->def,
+                              &tex_f->def, sibs, num_sibs, sib_dom);
+   b->cursor = nir_before_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_swizzle(b, &cloned->def, swizzle, components));
    return true;
 }
@@ -274,64 +477,111 @@ try_opt_select_tex(nir_builder *b, nir_alu_instr *alu, nir_scalar cond,
 static bool
 opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
-   if (alu->op != nir_op_bcsel)
+   if (alu->op != nir_op_bcsel || list_is_empty(&alu->def.uses))
       return false;
 
    const unsigned components = alu->def.num_components;
-   nir_scalar cond = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
-   nir_scalar t = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
-   nir_scalar f = nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+   bool inv = false;
+   nir_scalar norm_cond = normalize_cond(
+      nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]), &inv);
+   nir_scalar s1 =
+      nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+   nir_scalar s2 =
+      nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+   nir_scalar t = inv ? s2 : s1;
+   nir_scalar f = inv ? s1 : s2;
    if (t.comp != f.comp)
       return false;
 
-   unsigned swizzle[NIR_MAX_VEC_COMPONENTS] = {t.comp};
+   unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
+   if (!bcsel_matches_pair(alu, norm_cond, t.def, f.def, swizzle))
+      return false;
 
-   /* One address/index/coord is selected for the whole vector, so every
-    * component must agree on the condition and read the same component of each
-    * load.
-    */
-   for (unsigned c = 1; c < components; ++c) {
-      nir_scalar tc =
-         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[c]);
-      nir_scalar fc =
-         nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[c]);
-
-      if (alu->src[0].swizzle[c] != cond.comp || tc.def != t.def ||
-          fc.def != f.def || tc.comp != fc.comp)
-         return false;
-
-      swizzle[c] = tc.comp;
-   }
-
-   if (try_opt_select_tex(b, alu, cond, t, f, swizzle, components))
+   if (try_opt_select_tex(b, alu, norm_cond, t, f, swizzle, components))
       return true;
 
    nir_intrinsic_instr *load_t = reorderable_load(t);
    nir_intrinsic_instr *load_f = reorderable_load(f);
 
-   if (!load_t || !load_f || load_t == load_f || !same_load_shape(load_t, load_f))
+   if (!load_t || !load_f || load_t == load_f ||
+       !same_load_shape(b->shader, load_t, load_f))
       return false;
 
    const bool t_dies = def_used_only_by_matching_bcsel(
-      &load_t->def, cond, &load_f->def, true, 0);
+      &load_t->def, norm_cond, &load_t->def, &load_f->def, 0);
    const bool f_dies = def_used_only_by_matching_bcsel(
-      &load_f->def, cond, &load_t->def, false, 0);
+      &load_f->def, norm_cond, &load_t->def, &load_f->def, 0);
    /* Never emit a 3rd load when both original loads have surviving uses. */
    if (!t_dies && !f_dies)
       return false;
 
+   /* Collect matching sibling bcsels before replacing alu so scalarized vec
+    * selects share a single emitted load and address select. */
+   nir_alu_instr *sibs[MAX_SELECT_SIBLINGS];
+   bool sib_dom[MAX_SELECT_SIBLINGS];
+   unsigned num_sibs = 0;
+   if (!collect_matching_bcsels(&load_t->def, norm_cond, &load_t->def,
+                                &load_f->def, sibs, &num_sibs, 0))
+      return false;
+
+   const bool def_in_alu_block = load_t->instr.block == alu->instr.block &&
+                                 load_f->instr.block == alu->instr.block;
+   for (unsigned i = 0; i < num_sibs; ++i) {
+      if (sibs[i] == alu)
+         sib_dom[i] = true;
+      else if (sibs[i]->instr.block == alu->instr.block)
+         sib_dom[i] = instr_precedes_in_block(&alu->instr, &sibs[i]->instr);
+      else
+         sib_dom[i] = def_in_alu_block;
+   }
+
    if (load_t->intrinsic == nir_intrinsic_load_shared) {
-      if (load_t->src[0].ssa == load_f->src[0].ssa)
+      int base_t = nir_intrinsic_base(load_t);
+      int base_f = nir_intrinsic_base(load_f);
+      const bool diff_base = base_t != base_f;
+      const bool diff_off = load_t->src[0].ssa != load_f->src[0].ssa;
+      if (!diff_base && !diff_off)
          return false;
+      if (diff_base && (!t_dies || !f_dies))
+         return false;
+
+      uint64_t delta_t = 0, delta_f = 0;
+      if (!shared_base_delta_units(b->shader, load_t, load_f, &delta_t,
+                                   &delta_f))
+         return false;
+
       b->cursor = nir_before_instr(&alu->instr);
-      nir_def *off = nir_bcsel(b, nir_channel(b, cond.def, cond.comp),
-                               load_t->src[0].ssa, load_f->src[0].ssa);
+      nir_def *c = nir_channel(b, norm_cond.def, norm_cond.comp);
+      int common_base = MIN2(base_t, base_f);
+      nir_def *off;
+
+      if (!diff_base) {
+         off = nir_bcsel(b, c, load_t->src[0].ssa, load_f->src[0].ssa);
+      } else if (!diff_off) {
+         unsigned off_bits = load_t->src[0].ssa->bit_size;
+         nir_def *delta =
+            nir_bcsel(b, c, nir_imm_intN_t(b, delta_t, off_bits),
+                      nir_imm_intN_t(b, delta_f, off_bits));
+         off = nir_iadd(b, load_t->src[0].ssa, delta);
+      } else {
+         nir_def *off_t =
+            delta_t == 0 ? load_t->src[0].ssa
+                         : nir_iadd_imm(b, load_t->src[0].ssa, delta_t);
+         nir_def *off_f =
+            delta_f == 0 ? load_f->src[0].ssa
+                         : nir_iadd_imm(b, load_f->src[0].ssa, delta_f);
+         off = nir_bcsel(b, c, off_t, off_f);
+      }
+
       nir_def *load = nir_load_shared(
          b, load_t->def.num_components, load_t->def.bit_size, off,
-         .base = nir_intrinsic_base(load_t),
+         .base = common_base,
          .access = nir_intrinsic_access(load_t),
          .align_mul = nir_intrinsic_align_mul(load_t),
          .align_offset = nir_intrinsic_align_offset(load_t));
+      rewrite_dominated_siblings(b, alu, load, norm_cond, &load_t->def,
+                                 &load_f->def, sibs, num_sibs, sib_dom);
+      b->cursor = nir_before_instr(&alu->instr);
       nir_def_replace(&alu->def, nir_swizzle(b, load, swizzle, components));
       return true;
    }
@@ -346,7 +596,7 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 
    /* Both loads dominate the select, so a base/index selected here does too. */
    b->cursor = nir_before_instr(&alu->instr);
-   nir_def *c = nir_channel(b, cond.def, cond.comp);
+   nir_def *c = nir_channel(b, norm_cond.def, norm_cond.comp);
 
    nir_def *base = diff_base
                       ? nir_bcsel(b, c, load_t->src[0].ssa, load_f->src[0].ssa)
@@ -370,6 +620,9 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
                         .format = nir_intrinsic_format(load_t),
                         .sign_extend = nir_intrinsic_sign_extend(load_t));
 
+   rewrite_dominated_siblings(b, alu, load, norm_cond, &load_t->def,
+                              &load_f->def, sibs, num_sibs, sib_dom);
+   b->cursor = nir_before_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_swizzle(b, load, swizzle, components));
    return true;
 }
