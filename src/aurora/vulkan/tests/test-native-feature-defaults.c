@@ -537,8 +537,10 @@ main(void)
       assert(!hk_queue_sibling_compute_supported(&qdev, true));
    }
 
-   /* Serialized AGX2 queues have exact_prior == false and never open siblings;
-    * chips without INDEPENDENT_QUEUES (other than legacy G17P) stay off. */
+   /* Legacy serialized AGX2 queues have exact_prior == false and never open
+    * siblings (aurora_v2 AGX2 queues pass exact_prior == true and open
+    * siblings); chips without INDEPENDENT_QUEUES (other than legacy G17P) stay
+    * off. */
    struct agx_device g16_no_indep = {
       .chip = AGX_CHIP_G16G,
       .params.features = DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |

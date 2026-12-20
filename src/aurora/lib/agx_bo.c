@@ -44,14 +44,22 @@ agx_bo_cache_max_size(const struct agx_device *dev)
    return AGX_BO_CACHE_MAX_SIZE;
 }
 
+static size_t
+agx_bo_cache_max_bo_size(size_t max_cache)
+{
+   /* Cap any single cached BO at half the cache ceiling so 4K compressed
+    * RGBA8 render targets (64.5 MiB) and 4K uncompressed FP16 attachments
+    * (128 MiB) stay cache-eligible when purgeable (max_cache = 256 MiB),
+    * while leaving half the ceiling available for other allocations. */
+   return max_cache / 2;
+}
+
 static bool
 agx_bo_cache_eligible(const struct agx_device *dev, size_t size, uint32_t flags)
 {
    const size_t max_cache = agx_bo_cache_max_size(dev);
-   /* Cap any single cached BO at a quarter of the cache ceiling so one large
-    * allocation cannot evict the entire working set or monopolize the cache. */
    return !(flags & (AGX_BO_SHARED | AGX_BO_NO_CACHE | AGX_BO_HOST_PTR)) &&
-          size <= max_cache / 4;
+          size <= agx_bo_cache_max_bo_size(max_cache);
 }
 
 /* Helper to calculate the bucket index of a BO */
@@ -232,7 +240,8 @@ agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
       /* Drop entries that went stale or exceed capacity (e.g. concurrent puts
        * filled the cache or -ENOTTY lowered max_cache) instead of evicting
        * newer warm BOs to make room for an aged entry. */
-      if (now_sec - entry->last_used > 2 || entry->size > max_cache / 4 ||
+      if (now_sec - entry->last_used > 2 ||
+          entry->size > agx_bo_cache_max_bo_size(max_cache) ||
           dev->bo_cache.size > max_cache - entry->size) {
          list_addtail(&entry->bucket_link, &overflow);
          continue;
@@ -605,7 +614,7 @@ agx_bo_cache_put_collect(struct agx_device *dev, struct agx_bo *bo,
    /* Re-check capacity ceiling under bo_cache.lock in case a concurrent
     * bo_madvise(-ENOTTY) lowered agx_bo_cache_max_size(). */
    const size_t max_cache = agx_bo_cache_max_size(dev);
-   if (bo->size > max_cache / 4) {
+   if (bo->size > agx_bo_cache_max_bo_size(max_cache)) {
       simple_mtx_unlock(&dev->bo_cache.lock);
       return false;
    }

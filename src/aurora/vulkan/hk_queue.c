@@ -17180,14 +17180,17 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
    queue->sync.serialize =
+      !dev->dev.aurora_v2 &&
       agx_chip_command_stream_generation(dev->dev.chip) ==
-      AGX_CS_GENERATION_AGX2;
-   /* A serialized queue orders every command after both engines' complete
-    * prefixes, earlier submissions included. The legacy header encodes that
-    * exactly (a zero barrier names every earlier command), so exact prior
-    * ordinals carry no information there. They only make the kernel resolve
-    * a historical dependency per engine for every command, which costs
-    * single-submission latency on G13 and G14. Keep upstream's payload. */
+         AGX_CS_GENERATION_AGX2;
+   /* A legacy serialized queue orders every command after both engines'
+    * complete prefixes, earlier submissions included. The legacy header
+    * encodes that exactly (a zero barrier names every earlier command), so
+    * exact prior ordinals carry no information there. They only make the
+    * kernel resolve a historical dependency per engine for every command,
+    * which costs single-submission latency on legacy drm/asahi G13 and G14.
+    * On drm/aurora (aurora_v2), AGX2 runs non-serialized with exact prior
+    * ordinals and sibling compute queues. */
    queue->sync.stage_overlap =
       queue->sync.serialize &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS);
