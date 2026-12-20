@@ -21,6 +21,23 @@ struct hk_device;
 #define HK_DESCRIPTOR_TABLE_CHUNK_B    (256u * 1024u)
 #define HK_DESCRIPTOR_TABLE_MAX_CHUNKS 128
 
+/* Indexed by descriptor word for mask and position, and by stack position
+ * for word_index. Only nonempty words are on the stack. Its inverse lets
+ * capture/replay take an arbitrary freed slot without scanning the stack.
+ */
+struct hk_descriptor_free_word {
+   uint64_t mask;
+   uint32_t position;
+   uint32_t word_index;
+};
+
+struct hk_descriptor_free_list {
+   struct hk_descriptor_free_word *words;
+   uint32_t word_count;
+   uint32_t nonempty;
+   uint32_t count; /**< Number of free descriptors */
+};
+
 struct hk_descriptor_table {
    simple_mtx_t mutex;
    bool mutex_initialized;
@@ -29,7 +46,6 @@ struct hk_descriptor_table {
    uint32_t alloc;      /**< Number of descriptors backed by memory */
    uint32_t max_alloc;  /**< Maximum possible number of descriptors */
    uint32_t next_desc;  /**< Next unallocated descriptor */
-   uint32_t free_count; /**< Size of free_table */
 
    /** GPU address of entry 0, fixed for the lifetime of the table */
    uint64_t base_va;
@@ -48,21 +64,9 @@ struct hk_descriptor_table {
    struct agx_bo *chunks[HK_DESCRIPTOR_TABLE_MAX_CHUNKS];
    void *chunk_maps[HK_DESCRIPTOR_TABLE_MAX_CHUNKS];
 
-   /* Stack for free descriptor elements */
-   uint32_t *free_table;
-
-   /* Entries VK_EXT_descriptor_buffer capture/replay objects freed: kept for
-    * hk_descriptor_table_add_at(), which replays them, and never handed out
-    * otherwise, as the capture/replay VA region is kept from other
-    * allocations. */
-   uint32_t *replay_free_table;
-   uint32_t replay_free_count;
-
-   /* 1-bit-per-slot membership bitmap for free_table U replay_free_table,
-    * grown alongside table->alloc under table->mutex so
-    * hk_descriptor_table_is_freed_locked() is O(1). */
-   uint64_t *free_bitmap;
-   uint32_t free_bitmap_words;
+   /* Capture/replay slots are never handed to ordinary allocations. */
+   struct hk_descriptor_free_list available;
+   struct hk_descriptor_free_list replay;
 };
 
 static inline void *

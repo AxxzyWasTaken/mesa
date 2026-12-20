@@ -72,24 +72,19 @@ mock_device_init(struct mock_device *m, enum agx_chip chip)
    m->dev->sampled_images.max_alloc = heap_entries;
    m->dev->sampled_images.next_desc = 1;
    m->dev->sampled_images.map = m->sampled_heap;
-   m->dev->sampled_images.free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   m->dev->sampled_images.replay_free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   m->dev->sampled_images.free_bitmap_words = DIV_ROUND_UP(heap_entries, 64u);
-   m->dev->sampled_images.free_bitmap =
-      calloc(m->dev->sampled_images.free_bitmap_words, sizeof(uint64_t));
-   assert(m->dev->sampled_images.free_table &&
-          m->dev->sampled_images.replay_free_table &&
-          m->dev->sampled_images.free_bitmap);
+   m->dev->sampled_images.available.word_count =
+      DIV_ROUND_UP(heap_entries, 64u);
+   m->dev->sampled_images.available.words =
+      calloc(m->dev->sampled_images.available.word_count,
+             sizeof(*m->dev->sampled_images.available.words));
+   assert(m->dev->sampled_images.available.words);
 }
 
 static void
 mock_device_finish(struct mock_device *m)
 {
-   free(m->dev->sampled_images.free_table);
-   free(m->dev->sampled_images.replay_free_table);
-   free(m->dev->sampled_images.free_bitmap);
+   free(m->dev->sampled_images.available.words);
+   free(m->dev->sampled_images.replay.words);
    simple_mtx_destroy(&m->dev->sampled_images.mutex);
 
    hk_g17p_storage_decomp_device_finish(m->dev);
