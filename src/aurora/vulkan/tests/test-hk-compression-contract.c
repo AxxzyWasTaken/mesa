@@ -552,15 +552,11 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
    dev->sampled_images.max_alloc = heap_entries;
    dev->sampled_images.next_desc = 1;
    dev->sampled_images.map = heap;
-   dev->sampled_images.free_table = calloc(heap_entries, sizeof(uint32_t));
-   dev->sampled_images.replay_free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   dev->sampled_images.free_bitmap_words = DIV_ROUND_UP(heap_entries, 64u);
-   dev->sampled_images.free_bitmap =
-      calloc(dev->sampled_images.free_bitmap_words, sizeof(uint64_t));
-   assert(dev->sampled_images.free_table &&
-          dev->sampled_images.replay_free_table &&
-          dev->sampled_images.free_bitmap);
+   dev->sampled_images.available.word_count = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.available.words =
+      calloc(dev->sampled_images.available.word_count,
+             sizeof(*dev->sampled_images.available.words));
+   assert(dev->sampled_images.available.words);
 
    VkDevice device = hk_device_to_handle(dev);
    const bool nocompress = (dev->dev.debug & AGX_DBG_NOCOMPRESS) != 0;
@@ -923,9 +919,8 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
       assert(!hk_pack_native_pbe(10, &packed, &pbe_3d_mip));
    }
 
-   free(dev->sampled_images.free_table);
-   free(dev->sampled_images.replay_free_table);
-   free(dev->sampled_images.free_bitmap);
+   free(dev->sampled_images.available.words);
+   free(dev->sampled_images.replay.words);
    simple_mtx_destroy(&dev->sampled_images.mutex);
    free(heap);
    vk_object_base_finish(&dev->vk.base);
@@ -1621,21 +1616,18 @@ check_image_view_usage_gated_descs(struct hk_physical_device *pdev)
    dev->sampled_images.max_alloc = heap_entries;
    dev->sampled_images.next_desc = 1;
    dev->sampled_images.map = heap;
-   dev->sampled_images.free_table = calloc(heap_entries, sizeof(uint32_t));
-   dev->sampled_images.replay_free_table =
-      calloc(heap_entries, sizeof(uint32_t));
-   dev->sampled_images.free_bitmap_words = DIV_ROUND_UP(heap_entries, 64u);
-   dev->sampled_images.free_bitmap =
-      calloc(dev->sampled_images.free_bitmap_words, sizeof(uint64_t));
-   assert(dev->sampled_images.free_table &&
-          dev->sampled_images.replay_free_table &&
-          dev->sampled_images.free_bitmap);
+   dev->sampled_images.available.word_count = DIV_ROUND_UP(heap_entries, 64u);
+   dev->sampled_images.available.words =
+      calloc(dev->sampled_images.available.word_count,
+             sizeof(*dev->sampled_images.available.words));
+   assert(dev->sampled_images.available.words);
 
    VkDevice device = hk_device_to_handle(dev);
    const uint64_t base_addr = UINT64_C(0x4000100000);
 
    /* Helper lambda-equivalent via inline blocks: live slots = next_desc - 1 - free_count */
-#define HEAP_LIVE()    ((dev->sampled_images.next_desc - 1u) - dev->sampled_images.free_count)
+#define HEAP_LIVE()                                                            \
+   ((dev->sampled_images.next_desc - 1u) - dev->sampled_images.available.count)
 
    /* 1. SAMPLED | TRANSFER_DST texture: 1 heap slot (SAMPLED only, no EMRT/PBE). */
    {
@@ -1817,9 +1809,8 @@ check_image_view_usage_gated_descs(struct hk_physical_device *pdev)
 
 #undef HEAP_LIVE
 
-   free(dev->sampled_images.free_table);
-   free(dev->sampled_images.replay_free_table);
-   free(dev->sampled_images.free_bitmap);
+   free(dev->sampled_images.available.words);
+   free(dev->sampled_images.replay.words);
    free(heap);
    simple_mtx_destroy(&dev->sampled_images.mutex);
    vk_object_base_finish(&dev->vk.base);
