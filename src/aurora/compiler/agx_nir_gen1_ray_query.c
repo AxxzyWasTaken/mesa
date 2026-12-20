@@ -2,6 +2,8 @@
 #include "agx_nir.h"
 #include "agx_nir_ray_query.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/hash_table.h"
+#include "util/list.h"
 #include "util/u_dynarray.h"
 #include "util/u_debug.h"
 #include <stdio.h>
@@ -78,7 +80,7 @@ gen1_is_empty_proceed_loop(nir_intrinsic_instr *proceed)
 
    struct exec_list *cont_list = invert ? &nif->else_list : &nif->then_list;
    struct exec_list *exit_list = invert ? &nif->then_list : &nif->else_list;
-   if (exec_list_length(cont_list) != 1 || exec_list_length(exit_list) != 1)
+   if (!exec_list_is_singular(cont_list) || !exec_list_is_singular(exit_list))
       return false;
    nir_cf_node *cont_n =
       exec_node_data(nir_cf_node, exec_list_get_head(cont_list), node);
@@ -89,7 +91,7 @@ gen1_is_empty_proceed_loop(nir_intrinsic_instr *proceed)
    if (!exec_list_is_empty(&nir_cf_node_as_block(cont_n)->instr_list))
       return false;
    nir_block *exit_b = nir_cf_node_as_block(exit_n);
-   if (exec_list_length(&exit_b->instr_list) != 1)
+   if (!exec_list_is_singular(&exit_b->instr_list))
       return false;
    nir_instr *j = nir_block_first_instr(exit_b);
    return j->type == nir_instr_type_jump &&
@@ -498,66 +500,318 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
 }
 
 static bool
+gen1_rq_has_ray_query_vars(const nir_shader *shader,
+                           const nir_function_impl *impl)
+{
+   nir_foreach_function_temp_variable(var, impl) {
+      if (var->data.ray_query)
+         return true;
+   }
+   nir_foreach_variable_in_shader(var, shader) {
+      if (var->data.ray_query)
+         return true;
+   }
+   return false;
+}
+
+struct gen1_rq_alias_var {
+   nir_variable *orig_var;
+   nir_variable *rep_var;
+   uint32_t parent;
+   uint32_t store_count;
+   uint32_t adj_size;
+   struct list_head dst_copies;
+   struct list_head adj;
+};
+
+struct gen1_rq_alias_copy_end {
+   struct list_head link;
+   uint32_t copy_idx;
+};
+
+struct gen1_rq_alias_copy {
+   nir_intrinsic_instr *store;
+   uint32_t dst_id;
+   uint32_t src_id;
+   bool queued;
+   bool removed;
+   struct list_head dst_link;
+   struct gen1_rq_alias_copy_end ends[2];
+};
+
+static uint32_t
+gen1_rq_alias_find(struct gen1_rq_alias_var *vars, uint32_t id)
+{
+   uint32_t root = id;
+   while (vars[root].parent != root)
+      root = vars[root].parent;
+   while (vars[id].parent != root) {
+      uint32_t next = vars[id].parent;
+      vars[id].parent = root;
+      id = next;
+   }
+   return root;
+}
+
+static int
+gen1_rq_alias_lookup_var(const struct gen1_rq_alias_var *vars,
+                         uint32_t num_vars,
+                         struct hash_table *var_map,
+                         nir_variable *var)
+{
+   if (var_map) {
+      struct hash_entry *entry = _mesa_hash_table_search(var_map, var);
+      return entry ? (int)((uintptr_t)entry->data - 1) : -1;
+   }
+   for (uint32_t i = 0; i < num_vars; ++i) {
+      if (vars[i].orig_var == var)
+         return (int)i;
+   }
+   return -1;
+}
+
+static uint32_t
+gen1_rq_alias_get_var(struct util_dynarray *vars_arr,
+                      struct hash_table **var_map,
+                      nir_variable *var)
+{
+   uint32_t num_vars =
+      util_dynarray_num_elements(vars_arr, struct gen1_rq_alias_var);
+   struct gen1_rq_alias_var *vars = vars_arr->data;
+
+   int existing = gen1_rq_alias_lookup_var(vars, num_vars, *var_map, var);
+   if (existing >= 0)
+      return (uint32_t)existing;
+
+   if (!*var_map && num_vars >= 8) {
+      *var_map = _mesa_pointer_hash_table_create(NULL);
+      for (uint32_t i = 0; i < num_vars; ++i) {
+         _mesa_hash_table_insert(*var_map, vars[i].orig_var,
+                                 (void *)(uintptr_t)(i + 1));
+      }
+   }
+
+   uint32_t id = num_vars;
+   struct gen1_rq_alias_var entry = {
+      .orig_var = var,
+      .rep_var = var,
+      .parent = id,
+   };
+   util_dynarray_append(vars_arr, entry);
+   if (*var_map) {
+      _mesa_hash_table_insert(*var_map, var, (void *)(uintptr_t)(id + 1));
+   }
+   return id;
+}
+
+static bool
 gen1_rq_alias_copies(nir_function_impl *impl)
 {
-   bool progress = false;
-   for (bool again = true; again;) {
-      again = false;
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
-            if (store->intrinsic != nir_intrinsic_store_deref)
-               continue;
-            nir_deref_instr *dst = nir_src_as_deref(store->src[0]);
-            nir_intrinsic_instr *load = nir_src_as_intrinsic(store->src[1]);
-            if (dst->deref_type != nir_deref_type_var ||
-                !dst->var->data.ray_query || !load ||
-                load->intrinsic != nir_intrinsic_load_deref)
-               continue;
-            nir_deref_instr *src = nir_src_as_deref(load->src[0]);
-            if (src->deref_type != nir_deref_type_var ||
-                !src->var->data.ray_query)
-               continue;
-            if (src->var == dst->var) {
-               nir_instr_remove(&store->instr);
-               progress = again = true;
-               continue;
-            }
-            unsigned stores = 0;
-            nir_foreach_block(b2, impl) {
-               nir_foreach_instr(i2, b2) {
-                  if (i2->type != nir_instr_type_intrinsic)
-                     continue;
-                  nir_intrinsic_instr *s2 = nir_instr_as_intrinsic(i2);
-                  if (s2->intrinsic != nir_intrinsic_store_deref &&
-                      s2->intrinsic != nir_intrinsic_copy_deref)
-                     continue;
-                  nir_deref_instr *d2 = nir_src_as_deref(s2->src[0]);
-                  if (nir_deref_instr_get_variable(d2) == dst->var)
-                     stores++;
-               }
-            }
-            if (stores != 1 || dst->var->data.mode != nir_var_function_temp)
-               continue;
-            nir_variable *alias = dst->var, *target = src->var;
-            nir_foreach_block(b2, impl) {
-               nir_foreach_instr_safe(i2, b2) {
-                  if (i2->type != nir_instr_type_deref)
-                     continue;
-                  nir_deref_instr *d = nir_instr_as_deref(i2);
-                  if (d->deref_type != nir_deref_type_var || d->var != alias)
-                     continue;
-                  d->var = target;
-                  d->modes = target->data.mode;
-               }
-            }
-            nir_instr_remove(&store->instr);
-            progress = again = true;
+   if (!gen1_rq_has_ray_query_vars(impl->function->shader, impl))
+      return false;
+
+   struct util_dynarray vars_arr = UTIL_DYNARRAY_INIT;
+   struct util_dynarray copies_arr = UTIL_DYNARRAY_INIT;
+   struct hash_table *var_map = NULL;
+
+   /* Pass 1: count all store_deref / copy_deref writes to ray_query variables
+    * and collect candidate ray_query-to-ray_query var copy stores. */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *s = nir_instr_as_intrinsic(instr);
+         if (s->intrinsic != nir_intrinsic_store_deref &&
+             s->intrinsic != nir_intrinsic_copy_deref)
+            continue;
+         nir_deref_instr *dst = nir_src_as_deref(s->src[0]);
+         nir_variable *dst_var = dst ? nir_deref_instr_get_variable(dst) : NULL;
+         if (!dst_var || !dst_var->data.ray_query)
+            continue;
+
+         uint32_t dst_id = gen1_rq_alias_get_var(&vars_arr, &var_map, dst_var);
+         util_dynarray_element(&vars_arr, struct gen1_rq_alias_var, dst_id)
+            ->store_count++;
+
+         if (s->intrinsic != nir_intrinsic_store_deref ||
+             dst->deref_type != nir_deref_type_var)
+            continue;
+         nir_intrinsic_instr *load = nir_src_as_intrinsic(s->src[1]);
+         if (!load || load->intrinsic != nir_intrinsic_load_deref)
+            continue;
+         nir_deref_instr *src = nir_src_as_deref(load->src[0]);
+         if (!src || src->deref_type != nir_deref_type_var ||
+             !src->var->data.ray_query)
+            continue;
+
+         uint32_t src_id = gen1_rq_alias_get_var(&vars_arr, &var_map, src->var);
+         struct gen1_rq_alias_copy copy = {
+            .store = s,
+            .dst_id = dst_id,
+            .src_id = src_id,
+         };
+         util_dynarray_append(&copies_arr, copy);
+      }
+   }
+
+   uint32_t num_copies =
+      util_dynarray_num_elements(&copies_arr, struct gen1_rq_alias_copy);
+   if (num_copies == 0) {
+      util_dynarray_fini(&copies_arr);
+      util_dynarray_fini(&vars_arr);
+      if (var_map)
+         _mesa_hash_table_destroy(var_map, NULL);
+      return false;
+   }
+
+   uint32_t num_vars =
+      util_dynarray_num_elements(&vars_arr, struct gen1_rq_alias_var);
+   struct gen1_rq_alias_var *vars = vars_arr.data;
+   struct gen1_rq_alias_copy *copies = copies_arr.data;
+
+   for (uint32_t i = 0; i < num_vars; ++i) {
+      list_inithead(&vars[i].dst_copies);
+      list_inithead(&vars[i].adj);
+   }
+
+   uint32_t ready_stack[64];
+   uint32_t *ready = num_copies <= ARRAY_SIZE(ready_stack)
+      ? ready_stack : malloc(num_copies * sizeof(*ready));
+   uint32_t q_head = 0, q_tail = 0;
+
+   for (uint32_t i = 0; i < num_copies; ++i) {
+      struct gen1_rq_alias_copy *c = &copies[i];
+      list_addtail(&c->dst_link, &vars[c->dst_id].dst_copies);
+      if (c->dst_id == c->src_id) {
+         c->queued = true;
+         ready[q_tail++] = i;
+      } else {
+         c->ends[0].copy_idx = i;
+         c->ends[1].copy_idx = i;
+         list_addtail(&c->ends[0].link, &vars[c->dst_id].adj);
+         list_addtail(&c->ends[1].link, &vars[c->src_id].adj);
+         vars[c->dst_id].adj_size++;
+         vars[c->src_id].adj_size++;
+         if (vars[c->dst_id].store_count == 1 &&
+             vars[c->dst_id].rep_var->data.mode == nir_var_function_temp) {
+            c->queued = true;
+            ready[q_tail++] = i;
          }
       }
    }
+
+   /* Worklist fixpoint: union-find with small-to-large adjacency merging. */
+   bool progress = false;
+   bool any_aliased = false;
+   while (q_head < q_tail) {
+      uint32_t idx = ready[q_head++];
+      struct gen1_rq_alias_copy *c = &copies[idx];
+      if (c->removed)
+         continue;
+
+      uint32_t u = gen1_rq_alias_find(vars, c->dst_id);
+      uint32_t w = gen1_rq_alias_find(vars, c->src_id);
+
+      if (u == w) {
+         c->removed = true;
+         list_del(&c->dst_link);
+         nir_instr_remove(&c->store->instr);
+         progress = true;
+
+         assert(vars[u].store_count > 0);
+         vars[u].store_count--;
+         if (vars[u].store_count == 1 &&
+             vars[u].rep_var->data.mode == nir_var_function_temp &&
+             !list_is_empty(&vars[u].dst_copies)) {
+            struct gen1_rq_alias_copy *only = list_first_entry(
+               &vars[u].dst_copies, struct gen1_rq_alias_copy, dst_link);
+            if (!only->queued) {
+               only->queued = true;
+               assert(q_tail < num_copies);
+               ready[q_tail++] = (uint32_t)(only - copies);
+            }
+         }
+         continue;
+      }
+
+      if (vars[u].store_count != 1 ||
+          vars[u].rep_var->data.mode != nir_var_function_temp)
+         continue;
+
+      c->removed = true;
+      list_del(&c->dst_link);
+      assert(list_is_empty(&vars[u].dst_copies));
+      nir_instr_remove(&c->store->instr);
+      progress = true;
+      any_aliased = true;
+
+      /* Alias class u -> class w: w's representative variable and store_count
+       * survive regardless of which class is smaller for adjacency merging. */
+      nir_variable *surviving_var = vars[w].rep_var;
+      uint32_t surviving_stores = vars[w].store_count;
+
+      uint32_t small = vars[u].adj_size <= vars[w].adj_size ? u : w;
+      uint32_t large = (small == u) ? w : u;
+
+      vars[small].parent = large;
+      vars[large].rep_var = surviving_var;
+      vars[large].store_count = surviving_stores;
+      vars[large].adj_size += vars[small].adj_size;
+
+      if (large != w) {
+         assert(list_is_empty(&vars[large].dst_copies));
+         list_replace(&vars[w].dst_copies, &vars[large].dst_copies);
+         list_inithead(&vars[w].dst_copies);
+      }
+
+      list_for_each_entry_safe(struct gen1_rq_alias_copy_end, end,
+                               &vars[small].adj, link) {
+         list_del(&end->link);
+         struct gen1_rq_alias_copy *other = &copies[end->copy_idx];
+         if (other->removed)
+            continue;
+         if (gen1_rq_alias_find(vars, other->dst_id) ==
+             gen1_rq_alias_find(vars, other->src_id)) {
+            if (!other->queued) {
+               other->queued = true;
+               assert(q_tail < num_copies);
+               ready[q_tail++] = end->copy_idx;
+            }
+         } else {
+            list_addtail(&end->link, &vars[large].adj);
+         }
+      }
+   }
+
+   /* Pass 2: rewrite all deref_var instructions in a single linear walk. */
+   if (any_aliased) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_var || !d->var->data.ray_query)
+               continue;
+            int id = gen1_rq_alias_lookup_var(vars, num_vars, var_map, d->var);
+            if (id < 0)
+               continue;
+            nir_variable *target =
+               vars[gen1_rq_alias_find(vars, (uint32_t)id)].rep_var;
+            if (target != d->var) {
+               d->var = target;
+               d->modes = target->data.mode;
+            }
+         }
+      }
+   }
+
+   if (ready != ready_stack)
+      free(ready);
+   util_dynarray_fini(&copies_arr);
+   util_dynarray_fini(&vars_arr);
+   if (var_map)
+      _mesa_hash_table_destroy(var_map, NULL);
+
    if (progress)
       nir_progress(true, impl, nir_metadata_control_flow);
    return progress;
@@ -732,7 +986,7 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
       return false;
 
    const nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   if (!impl)
+   if (!impl || !gen1_rq_has_ray_query_vars(shader, impl))
       return false;
 
    unsigned rq_ops = 0;
@@ -786,6 +1040,50 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
    return rq_ops > 0;
 }
 
+struct gen1_rq_op {
+   nir_intrinsic_instr *intr;
+   unsigned query_idx;
+};
+
+static unsigned
+gen1_rq_find_or_add_query(struct util_dynarray *queries,
+                          struct hash_table **query_map,
+                          nir_variable *var)
+{
+   unsigned num_queries =
+      util_dynarray_num_elements(queries, struct gen1_rq_state);
+   struct gen1_rq_state *states = queries->data;
+
+   if (*query_map) {
+      struct hash_entry *entry = _mesa_hash_table_search(*query_map, var);
+      if (entry)
+         return (unsigned)((uintptr_t)entry->data - 1);
+   } else {
+      for (unsigned i = 0; i < num_queries; ++i) {
+         if (states[i].query == var)
+            return i;
+      }
+      if (num_queries >= 8) {
+         *query_map = _mesa_pointer_hash_table_create(NULL);
+         for (unsigned i = 0; i < num_queries; ++i) {
+            _mesa_hash_table_insert(*query_map, states[i].query,
+                                    (void *)(uintptr_t)(i + 1));
+         }
+      }
+   }
+
+   unsigned idx = num_queries;
+   struct gen1_rq_state state = {
+      .query = var,
+      .all_hw_commits = true,
+   };
+   util_dynarray_append(queries, state);
+   if (*query_map) {
+      _mesa_hash_table_insert(*query_map, var, (void *)(uintptr_t)(idx + 1));
+   }
+   return idx;
+}
+
 bool
 agx_nir_lower_gen1_ray_query(nir_shader *shader,
                            const struct agx_gen1_ray_query_layout *layout)
@@ -812,9 +1110,13 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!impl || !gen1_rq_has_ray_query_vars(shader, impl))
+      return false;
+
    gen1_rq_alias_copies(impl);
    struct util_dynarray queries = UTIL_DYNARRAY_INIT;
    struct util_dynarray ops = UTIL_DYNARRAY_INIT;
+   struct hash_table *query_map = NULL;
 #define GEN1_RQ_UNSUPPORTED() goto unsupported
    nir_foreach_function(f, shader) {
       if (!f->impl)
@@ -835,16 +1137,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             if (root->deref_type != nir_deref_type_var ||
                 !root->var->data.ray_query)
                GEN1_RQ_UNSUPPORTED();
-            bool found = false;
-            util_dynarray_foreach(&queries, struct gen1_rq_state, state)
-               found |= state->query == root->var;
-            if (!found) {
-               struct gen1_rq_state state = {
-                  .query = root->var,
-                  .all_hw_commits = true,
-               };
-               util_dynarray_append(&queries, state);
-            }
+            unsigned query_idx =
+               gen1_rq_find_or_add_query(&queries, &query_map, root->var);
             switch (intr->intrinsic) {
             case nir_intrinsic_rq_initialize: {
                const bool compact_inst = !layout->candidates && layout->instance_traversal;
@@ -877,25 +1171,23 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             default:
                GEN1_RQ_UNSUPPORTED();
             }
-            util_dynarray_append(&ops, intr);
+            struct gen1_rq_op op = { .intr = intr, .query_idx = query_idx };
+            util_dynarray_append(&ops, op);
          }
       }
    }
    if (!util_dynarray_num_elements(&queries, struct gen1_rq_state))
       GEN1_RQ_UNSUPPORTED();
 
-   util_dynarray_foreach(&ops, nir_intrinsic_instr *, op) {
-      nir_intrinsic_instr *intr = *op;
-      nir_variable *var =
-         nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
-      struct gen1_rq_state *state = NULL;
-      util_dynarray_foreach(&queries, struct gen1_rq_state, cand) {
-         if (cand->query == var) {
-            state = cand;
-            break;
-         }
-      }
-      assert(state);
+   if (query_map) {
+      _mesa_hash_table_destroy(query_map, NULL);
+      query_map = NULL;
+   }
+
+   struct gen1_rq_state *queries_data = queries.data;
+   util_dynarray_foreach(&ops, struct gen1_rq_op, op) {
+      nir_intrinsic_instr *intr = op->intr;
+      struct gen1_rq_state *state = &queries_data[op->query_idx];
       state->hw_fields |= gen1_rq_hw_fields(intr);
       state->cand_fields |= gen1_rq_cand_fields(intr);
       switch (intr->intrinsic) {
@@ -991,18 +1283,11 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       b.cursor = nir_before_impl(impl);
       nir_store_var(&b, launched, nir_imm_false(&b), 1);
    }
-   util_dynarray_foreach(&ops, nir_intrinsic_instr *, op) {
-      nir_intrinsic_instr *intr = *op;
+   util_dynarray_foreach(&ops, struct gen1_rq_op, op) {
+      nir_intrinsic_instr *intr = op->intr;
       b.cursor = nir_before_instr(&intr->instr);
       nir_deref_instr *query = nir_src_as_deref(intr->src[0]);
-      struct gen1_rq_state *state = NULL;
-      util_dynarray_foreach(&queries, struct gen1_rq_state, candidate) {
-         if (candidate->query == nir_deref_instr_get_variable(query)) {
-            state = candidate;
-            break;
-         }
-      }
-      assert(state);
+      struct gen1_rq_state *state = &queries_data[op->query_idx];
       nir_deref_instr *flags = gen1_rq_field_deref(&b, query, state->flags);
       nir_deref_instr *as = gen1_rq_field_deref(&b, query, state->as);
       nir_deref_instr *origin = gen1_rq_field_deref(&b, query, state->origin);
@@ -1472,6 +1757,8 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    return true;
 unsupported:
 #undef GEN1_RQ_UNSUPPORTED
+   if (query_map)
+      _mesa_hash_table_destroy(query_map, NULL);
    util_dynarray_fini(&ops);
    util_dynarray_fini(&queries);
    return false;
