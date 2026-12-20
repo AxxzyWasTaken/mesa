@@ -785,16 +785,41 @@ agx3_can_fold_fsel_threshold(const agx_instr *I)
 bool
 agx_opt_agx3_fsel_immediates(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
+       !ctx->alloc)
+      return false;
+
+   bool has_fsel = false;
+   bool has_imm32 = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (!has_imm32 && I->op == AGX_OPCODE_MOV_IMM &&
+          I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
+         const float k = uif((uint32_t)I->imm);
+         if (isnormal(k) && agx_minifloat_exact(k))
+            has_imm32 = true;
+      }
+      if (!has_fsel && agx3_can_fold_fsel_threshold(I))
+         has_fsel = true;
+      if (has_fsel && has_imm32)
+         break;
+   }
+   if (!has_fsel || !has_imm32)
       return false;
 
    struct threshold {
       uint32_t bits;
       bool keep;
    };
-   struct threshold *constants = calloc(ctx->alloc, sizeof(*constants));
+   struct threshold stack_constants[1024];
+   struct threshold *constants =
+      ctx->alloc <= ARRAY_SIZE(stack_constants)
+         ? stack_constants
+         : calloc(ctx->alloc, sizeof(*constants));
    if (!constants)
       return false;
+   if (constants == stack_constants)
+      memset(stack_constants, 0, ctx->alloc * sizeof(*constants));
 
    /* An immediate select can be longer. Avoid growing the program for a
     * constant that still needs a register, e.g. for an integer select.
@@ -849,7 +874,8 @@ agx_opt_agx3_fsel_immediates(agx_context *ctx)
       }
    }
 
-   free(constants);
+   if (constants != stack_constants)
+      free(constants);
    return progress;
 }
 
@@ -1526,11 +1552,35 @@ agx_supports_zext(agx_instr *I, unsigned s)
 bool
 agx_opt_collect_split(agx_context *ctx)
 {
-   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
-   agx_index *aliases = calloc(ctx->alloc, sizeof(*aliases));
+   if (!ctx->alloc)
+      return false;
+
+   bool has_split = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs == 1 && !I->saturate &&
+          I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+          !I->src[0].abs && !I->src[0].neg) {
+         has_split = true;
+         break;
+      }
+   }
+   if (!has_split)
+      return false;
+
+   agx_instr *stack_defs[1024];
+   agx_index stack_aliases[1024];
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
+   agx_index *aliases = ctx->alloc <= ARRAY_SIZE(stack_aliases)
+                           ? stack_aliases
+                           : calloc(ctx->alloc, sizeof(*aliases));
    bool progress = false;
+   bool any_alias = false;
    if (!defs || !aliases)
       goto done;
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
    for (unsigned i = 0; i < ctx->alloc; ++i)
       aliases[i] = agx_null();
    agx_foreach_instr_global(ctx, I) {
@@ -1558,6 +1608,7 @@ agx_opt_collect_split(agx_context *ctx)
           I->dest[0].size == AGX_SIZE_16 && agx_channels(I->dest[0]) == 1 &&
           agx_is_null(I->dest[1])) {
          aliases[I->dest[0].value] = collect->src[0];
+         any_alias = true;
          continue;
       }
       if (!collect || collect->op != AGX_OPCODE_COLLECT ||
@@ -1577,6 +1628,7 @@ agx_opt_collect_split(agx_context *ctx)
              agx_channels(src) != 1)
             continue;
          aliases[dest.value] = src;
+         any_alias = true;
          if (!hinted) {
             if (!ctx->collect_split_hints.data)
                util_dynarray_init(&ctx->collect_split_hints, ctx);
@@ -1591,6 +1643,8 @@ agx_opt_collect_split(agx_context *ctx)
          }
       }
    }
+   if (!any_alias)
+      goto done;
    for (unsigned i = 0; i < ctx->alloc; ++i) {
       if (agx_is_null(aliases[i]))
          continue;
@@ -1628,8 +1682,10 @@ agx_opt_collect_split(agx_context *ctx)
       }
    }
 done:
-   free(aliases);
-   free(defs);
+   if (aliases != stack_aliases)
+      free(aliases);
+   if (defs != stack_defs)
+      free(defs);
    return progress;
 }
 
@@ -3443,9 +3499,33 @@ agx_opt_pack_bool_or_branch(agx_context *ctx)
    if (!has_cand)
       return;
 
-   agx_instr **defs = calloc(alloc, sizeof(*defs));
-   agx_block **def_blocks = calloc(alloc, sizeof(*def_blocks));
-   uint8_t *use_count = calloc(alloc, sizeof(*use_count));
+   agx_instr *stack_defs[1024];
+   agx_block *stack_def_blocks[1024];
+   uint8_t stack_use_count[1024];
+   agx_instr **defs = alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(alloc, sizeof(*defs));
+   agx_block **def_blocks = alloc <= ARRAY_SIZE(stack_def_blocks)
+                               ? stack_def_blocks
+                               : calloc(alloc, sizeof(*def_blocks));
+   uint8_t *use_count = alloc <= ARRAY_SIZE(stack_use_count)
+                           ? stack_use_count
+                           : calloc(alloc, sizeof(*use_count));
+   if (!defs || !def_blocks || !use_count) {
+      if (defs != stack_defs)
+         free(defs);
+      if (def_blocks != stack_def_blocks)
+         free(def_blocks);
+      if (use_count != stack_use_count)
+         free(use_count);
+      return;
+   }
+   if (defs == stack_defs)
+      memset(stack_defs, 0, alloc * sizeof(*defs));
+   if (def_blocks == stack_def_blocks)
+      memset(stack_def_blocks, 0, alloc * sizeof(*def_blocks));
+   if (use_count == stack_use_count)
+      memset(stack_use_count, 0, alloc * sizeof(*use_count));
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -3562,9 +3642,12 @@ agx_opt_pack_bool_or_branch(agx_context *ctx)
       }
    }
 
-   free(defs);
-   free(def_blocks);
-   free(use_count);
+   if (defs != stack_defs)
+      free(defs);
+   if (def_blocks != stack_def_blocks)
+      free(def_blocks);
+   if (use_count != stack_use_count)
+      free(use_count);
 }
 
 struct cold_cmp_use {
@@ -3595,8 +3678,9 @@ agx_push_cold_cmp_use(struct util_dynarray *cand_uses, uint32_t *use_head,
 
 static void
 agx_record_cold_cmp_use(agx_block **cand_def_block, agx_block **single_use_blk,
-                        uint32_t **use_head, struct util_dynarray *cand_uses,
-                        unsigned alloc, unsigned v, agx_block *ub)
+                        uint32_t **use_head, uint32_t *stack_use_head,
+                        struct util_dynarray *cand_uses, unsigned alloc,
+                        unsigned v, agx_block *ub)
 {
    if (ub == cand_def_block[v]) {
       cand_def_block[v] = NULL;
@@ -3606,8 +3690,18 @@ agx_record_cold_cmp_use(agx_block **cand_def_block, agx_block **single_use_blk,
    if (!single_use_blk[v]) {
       single_use_blk[v] = ub;
    } else if ((*use_head && (*use_head)[v]) || single_use_blk[v] != ub) {
-      if (!*use_head)
-         *use_head = calloc(alloc, sizeof(**use_head));
+      if (!*use_head) {
+         if (stack_use_head) {
+            *use_head = stack_use_head;
+            memset(stack_use_head, 0, alloc * sizeof(*stack_use_head));
+         } else {
+            *use_head = calloc(alloc, sizeof(**use_head));
+            if (!*use_head) {
+               cand_def_block[v] = NULL;
+               return;
+            }
+         }
+      }
       if (!(*use_head)[v])
          agx_push_cold_cmp_use(cand_uses, *use_head, v, single_use_blk[v]);
       agx_push_cold_cmp_use(cand_uses, *use_head, v, ub);
@@ -3703,6 +3797,7 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
    if (!alloc || ctx->num_blocks < 2)
       return;
 
+   agx_block *stack_cand_def_block[1024];
    agx_block **cand_def_block = NULL;
 
    agx_foreach_block(ctx, block) {
@@ -3714,8 +3809,17 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
              I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
              I->dest[0].value >= alloc || !agx_cold_cmp_srcs_sinkable(I))
             continue;
-         if (!cand_def_block)
-            cand_def_block = calloc(alloc, sizeof(*cand_def_block));
+         if (!cand_def_block) {
+            if (alloc <= ARRAY_SIZE(stack_cand_def_block)) {
+               cand_def_block = stack_cand_def_block;
+               memset(stack_cand_def_block, 0,
+                      alloc * sizeof(*cand_def_block));
+            } else {
+               cand_def_block = calloc(alloc, sizeof(*cand_def_block));
+               if (!cand_def_block)
+                  return;
+            }
+         }
          cand_def_block[I->dest[0].value] = block;
       }
    }
@@ -3723,8 +3827,22 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
    if (!cand_def_block)
       return;
 
-   agx_block **single_use_blk = calloc(alloc, sizeof(*single_use_blk));
+   agx_block *stack_single_use_blk[1024];
+   uint32_t stack_use_head[1024];
+
+   agx_block **single_use_blk = alloc <= ARRAY_SIZE(stack_single_use_blk)
+                                   ? stack_single_use_blk
+                                   : calloc(alloc, sizeof(*single_use_blk));
+   if (!single_use_blk) {
+      if (cand_def_block != stack_cand_def_block)
+         free(cand_def_block);
+      return;
+   }
+   if (single_use_blk == stack_single_use_blk)
+      memset(stack_single_use_blk, 0, alloc * sizeof(*single_use_blk));
    uint32_t *use_head = NULL;
+   uint32_t *use_head_stack =
+      alloc <= ARRAY_SIZE(stack_use_head) ? stack_use_head : NULL;
    struct util_dynarray cand_uses = UTIL_DYNARRAY_INIT;
 
    agx_foreach_block(ctx, block) {
@@ -3738,7 +3856,8 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
                if (v >= alloc || !cand_def_block[v])
                   continue;
                agx_record_cold_cmp_use(cand_def_block, single_use_blk,
-                                       &use_head, &cand_uses, alloc, v, *pred);
+                                       &use_head, use_head_stack, &cand_uses,
+                                       alloc, v, *pred);
             }
             continue;
          }
@@ -3748,7 +3867,8 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
             if (v >= alloc || !cand_def_block[v])
                continue;
             agx_record_cold_cmp_use(cand_def_block, single_use_blk, &use_head,
-                                    &cand_uses, alloc, v, block);
+                                    use_head_stack, &cand_uses, alloc, v,
+                                    block);
          }
       }
    }
@@ -3827,7 +3947,10 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
    free(reach[1]);
    free(queue);
    util_dynarray_fini(&cand_uses);
-   free(use_head);
-   free(single_use_blk);
-   free(cand_def_block);
+   if (use_head != stack_use_head)
+      free(use_head);
+   if (single_use_blk != stack_single_use_blk)
+      free(single_use_blk);
+   if (cand_def_block != stack_cand_def_block)
+      free(cand_def_block);
 }
