@@ -3595,6 +3595,131 @@ TEST_F(Optimizer, SinkColdCompareIntoElseBlockAfterElse)
    }
 }
 
+TEST_F(Optimizer, SinkColdCompareManyMultiBlockCandidates)
+{
+   /* Verify per-SSA use lists handle many multi-block FCMP candidates cleanly
+    * and preserve exact dominance and same-block-use filtering. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block *nested = agx_test_block(b->shader);
+   agx_block *else_blk = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, then_blk);
+   agx_block_add_successor(entry, else_blk);
+   agx_block_add_successor(then_blk, nested);
+   agx_block_add_successor(then_blk, merge);
+   agx_block_add_successor(nested, merge);
+   agx_block_add_successor(else_blk, merge);
+
+   b->cursor = agx_after_block(entry);
+   agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, x, wx);
+   agx_mov_to(b, y, wy);
+
+   constexpr unsigned N = 512;
+   agx_index cmps[N];
+   for (unsigned i = 0; i < N; ++i)
+      cmps[i] = agx_fcmp(b, x, y, AGX_FCOND_GE, false);
+   agx_index both_arms = agx_fcmp(b, x, y, AGX_FCOND_LT, false);
+
+   for (unsigned i = 3; i < N; i += 4)
+      agx_unit_test(b, cmps[i]);
+   agx_if_icmp(b, wx, agx_zero(), 1, AGX_ICOND_UEQ, true, else_blk);
+
+   b->cursor = agx_after_block(then_blk);
+   for (unsigned i = 0; i < N; ++i) {
+      if ((i & 3) != 1)
+         agx_unit_test(b, cmps[i]);
+   }
+   agx_unit_test(b, both_arms);
+   agx_if_icmp(b, wy, agx_zero(), 1, AGX_ICOND_UEQ, true, merge);
+
+   b->cursor = agx_after_block(nested);
+   for (unsigned i = 0; i < N; ++i)
+      agx_unit_test(b, cmps[i]);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_unit_test(b, both_arms);
+
+   b->cursor = agx_after_block(merge);
+   for (unsigned i = 2; i < N; i += 4)
+      agx_unit_test(b, cmps[i]);
+
+   agx_opt_sink_cold_cmp(b->shader);
+
+   /* i % 4 == 0 (then + nested) and i % 4 == 1 (nested only) sink into
+    * then_blk; i % 4 == 2 (used in merge), i % 4 == 3 (used in entry), and
+    * both_arms (used in then + else) stay in entry. */
+   EXPECT_EQ(count_ops_in_block(then_blk, AGX_OPCODE_FCMP), N / 2);
+   EXPECT_EQ(count_ops_in_block(entry, AGX_OPCODE_FCMP), N / 2 + 1);
+   EXPECT_EQ(count_ops_in_block(nested, AGX_OPCODE_FCMP), 0u);
+   EXPECT_EQ(count_ops_in_block(else_blk, AGX_OPCODE_FCMP), 0u);
+   EXPECT_EQ(count_ops_in_block(merge, AGX_OPCODE_FCMP), 0u);
+}
+
+TEST_F(Optimizer, SinkColdCmpAndPackBoolOrNoOpPreservesIR)
+{
+   /* No-op agx_opt_sink_cold_cmp on a multi-block shader with no qualifying
+    * compares must leave IR unchanged. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *merge = agx_test_block(b->shader);
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, merge);
+      agx_block_add_successor(then_blk, merge);
+
+      b->cursor = agx_after_block(entry);
+      agx_index v = agx_fadd(b, wx, wy);
+      agx_instr *add_i = agx_last_instr(entry);
+      agx_instr *br =
+         agx_if_icmp(b, wx, agx_zero(), 1, AGX_ICOND_UEQ, true, merge);
+
+      b->cursor = agx_after_block(then_blk);
+      agx_instr *ut = agx_unit_test(b, v);
+
+      agx_opt_sink_cold_cmp(b->shader);
+
+      EXPECT_EQ(list_length(&entry->instructions), 2u);
+      EXPECT_EQ(agx_first_instr(entry), add_i);
+      EXPECT_EQ(agx_last_instr(entry), br);
+      EXPECT_EQ(list_length(&then_blk->instructions), 1u);
+      EXPECT_EQ(agx_first_instr(then_blk), ut);
+      EXPECT_EQ(list_length(&merge->instructions), 0u);
+   }
+
+   /* No-op agx_opt_pack_bool_or_branch when no qualifying h16 if_icmp exists
+    * must leave IR unchanged. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *target = agx_test_block(b->shader);
+      agx_block_add_successor(entry, target);
+
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_index c1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_icmp_to(b, c0, wx, wy, AGX_ICOND_UEQ, false);
+      agx_icmp_to(b, c1, wx, wz, AGX_ICOND_UEQ, false);
+      agx_unit_test(b, c0);
+      agx_instr *br0 =
+         agx_if_icmp(b, wx, agx_zero(), 1, AGX_ICOND_UEQ, true, target);
+      agx_instr *br1 =
+         agx_if_icmp(b, c1, agx_immediate(1), 1, AGX_ICOND_UEQ, true, target);
+
+      agx_opt_pack_bool_or_branch(b->shader);
+
+      EXPECT_EQ(list_length(&entry->instructions), 5u);
+      EXPECT_EQ(count_ops_in_block(entry, AGX_OPCODE_ICMP), 2u);
+      EXPECT_EQ(count_ops_in_block(entry, AGX_OPCODE_IF_ICMP), 2u);
+      EXPECT_TRUE(agx_is_equiv(br0->src[0], wx));
+      EXPECT_TRUE(agx_is_equiv(br1->src[0], c1));
+   }
+}
+
 /* AGX3B: a byte that u2u8 already masked to 0xff, masked again by the
  * packed 8-bit store, is the masked byte itself. The fold needs every bit of
  * the inner mask to survive the outer one. */

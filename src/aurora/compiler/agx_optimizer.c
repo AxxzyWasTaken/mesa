@@ -3405,6 +3405,14 @@ agx_match_bool_or_node(const agx_instr *I, agx_index *a, agx_index *b)
    return false;
 }
 
+static bool
+agx_is_pack_bool_or_branch_root(const agx_instr *I, unsigned alloc)
+{
+   return I->op == AGX_OPCODE_IF_ICMP && I->icond == AGX_ICOND_UEQ &&
+          agx_is_equiv(I->src[1], agx_zero()) &&
+          agx_is_plain_h16(I->src[0]) && I->src[0].value < alloc;
+}
+
 /*
  * Pack a 4-way 16-bit boolean OR-tree feeding if_icmp(x, #0, UEQ) into a
  * single 32-bit bitwise OR over two collected half pairs:
@@ -3419,6 +3427,20 @@ agx_opt_pack_bool_or_branch(agx_context *ctx)
 {
    const unsigned alloc = ctx->alloc;
    if (!alloc)
+      return;
+
+   bool has_cand = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_rev(block, I) {
+         if (agx_is_pack_bool_or_branch_root(I, alloc)) {
+            has_cand = true;
+            break;
+         }
+      }
+      if (has_cand)
+         break;
+   }
+   if (!has_cand)
       return;
 
    agx_instr **defs = calloc(alloc, sizeof(*defs));
@@ -3443,9 +3465,7 @@ agx_opt_pack_bool_or_branch(agx_context *ctx)
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
-         if (I->op != AGX_OPCODE_IF_ICMP || I->icond != AGX_ICOND_UEQ ||
-             !agx_is_equiv(I->src[1], agx_zero()) ||
-             !agx_is_plain_h16(I->src[0]) || I->src[0].value >= alloc)
+         if (!agx_is_pack_bool_or_branch_root(I, alloc))
             continue;
 
          agx_index leaves[4];
@@ -3548,9 +3568,51 @@ agx_opt_pack_bool_or_branch(agx_context *ctx)
 }
 
 struct cold_cmp_use {
-   uint32_t ssa;
    agx_block *block;
+   uint32_t next; /* 1-based index into cand_uses, 0 = end */
 };
+
+static void
+agx_push_cold_cmp_use(struct util_dynarray *cand_uses, uint32_t *use_head,
+                      unsigned v, agx_block *ub)
+{
+   uint32_t head = use_head[v];
+   if (head) {
+      const struct cold_cmp_use *uses = cand_uses->data;
+      if (uses[head - 1].block == ub)
+         return;
+   }
+
+   uint32_t idx =
+      util_dynarray_num_elements(cand_uses, struct cold_cmp_use) + 1;
+   struct cold_cmp_use u = {
+      .block = ub,
+      .next = head,
+   };
+   util_dynarray_append(cand_uses, u);
+   use_head[v] = idx;
+}
+
+static void
+agx_record_cold_cmp_use(agx_block **cand_def_block, agx_block **single_use_blk,
+                        uint32_t **use_head, struct util_dynarray *cand_uses,
+                        unsigned alloc, unsigned v, agx_block *ub)
+{
+   if (ub == cand_def_block[v]) {
+      cand_def_block[v] = NULL;
+      return;
+   }
+
+   if (!single_use_blk[v]) {
+      single_use_blk[v] = ub;
+   } else if ((*use_head && (*use_head)[v]) || single_use_blk[v] != ub) {
+      if (!*use_head)
+         *use_head = calloc(alloc, sizeof(**use_head));
+      if (!(*use_head)[v])
+         agx_push_cold_cmp_use(cand_uses, *use_head, v, single_use_blk[v]);
+      agx_push_cold_cmp_use(cand_uses, *use_head, v, ub);
+   }
+}
 
 static bool
 agx_block_has_cold_sink_succ(agx_block *block)
@@ -3641,8 +3703,7 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
    if (!alloc || ctx->num_blocks < 2)
       return;
 
-   agx_block **cand_def_block = calloc(alloc, sizeof(*cand_def_block));
-   bool any_cand = false;
+   agx_block **cand_def_block = NULL;
 
    agx_foreach_block(ctx, block) {
       if (!agx_block_has_cold_sink_succ(block))
@@ -3653,19 +3714,17 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
              I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory ||
              I->dest[0].value >= alloc || !agx_cold_cmp_srcs_sinkable(I))
             continue;
+         if (!cand_def_block)
+            cand_def_block = calloc(alloc, sizeof(*cand_def_block));
          cand_def_block[I->dest[0].value] = block;
-         any_cand = true;
       }
    }
 
-   if (!any_cand) {
-      free(cand_def_block);
+   if (!cand_def_block)
       return;
-   }
 
-   uint32_t *use_count = calloc(alloc, sizeof(*use_count));
    agx_block **single_use_blk = calloc(alloc, sizeof(*single_use_blk));
-   BITSET_WORD *multi_use_blk = BITSET_CALLOC(alloc);
+   uint32_t *use_head = NULL;
    struct util_dynarray cand_uses = UTIL_DYNARRAY_INIT;
 
    agx_foreach_block(ctx, block) {
@@ -3678,18 +3737,8 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
                unsigned v = I->src[s].value;
                if (v >= alloc || !cand_def_block[v])
                   continue;
-               agx_block *ub = *pred;
-               if (ub == cand_def_block[v]) {
-                  cand_def_block[v] = NULL;
-                  continue;
-               }
-               use_count[v]++;
-               if (!single_use_blk[v])
-                  single_use_blk[v] = ub;
-               else if (single_use_blk[v] != ub)
-                  BITSET_SET(multi_use_blk, v);
-               struct cold_cmp_use u = {v, ub};
-               util_dynarray_append(&cand_uses, u);
+               agx_record_cold_cmp_use(cand_def_block, single_use_blk,
+                                       &use_head, &cand_uses, alloc, v, *pred);
             }
             continue;
          }
@@ -3698,17 +3747,8 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
             unsigned v = I->src[s].value;
             if (v >= alloc || !cand_def_block[v])
                continue;
-            if (block == cand_def_block[v]) {
-               cand_def_block[v] = NULL;
-               continue;
-            }
-            use_count[v]++;
-            if (!single_use_blk[v])
-               single_use_blk[v] = block;
-            else if (single_use_blk[v] != block)
-               BITSET_SET(multi_use_blk, v);
-            struct cold_cmp_use u = {v, block};
-            util_dynarray_append(&cand_uses, u);
+            agx_record_cold_cmp_use(cand_def_block, single_use_blk, &use_head,
+                                    &cand_uses, alloc, v, block);
          }
       }
    }
@@ -3729,9 +3769,10 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
             continue;
 
          unsigned v = I->dest[0].value;
-         if (cand_def_block[v] != block || use_count[v] == 0)
+         if (cand_def_block[v] != block || !single_use_blk[v])
             continue;
 
+         const bool multi_blk = use_head && use_head[v] != 0;
          agx_block *target = NULL;
          for (unsigned s = 0; s < 2; ++s) {
             agx_block *succ = block->successors[s];
@@ -3739,7 +3780,7 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
                 agx_num_predecessors(succ) != 1)
                continue;
 
-            if (!BITSET_TEST(multi_use_blk, v) && single_use_blk[v] == succ) {
+            if (!multi_blk && single_use_blk[v] == succ) {
                target = succ;
                break;
             }
@@ -3755,13 +3796,20 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
             }
 
             bool all_dominated = true;
-            util_dynarray_foreach(&cand_uses, struct cold_cmp_use, u) {
-               if (u->ssa != v)
-                  continue;
-               if (u->block->index >= ctx->num_blocks ||
-                   BITSET_TEST(reach[s], u->block->index)) {
+            if (!multi_blk) {
+               agx_block *ub = single_use_blk[v];
+               if (ub->index >= ctx->num_blocks ||
+                   BITSET_TEST(reach[s], ub->index))
                   all_dominated = false;
-                  break;
+            } else {
+               const struct cold_cmp_use *uses = cand_uses.data;
+               for (uint32_t idx = use_head[v]; idx; idx = uses[idx - 1].next) {
+                  const struct cold_cmp_use *u = &uses[idx - 1];
+                  if (u->block->index >= ctx->num_blocks ||
+                      BITSET_TEST(reach[s], u->block->index)) {
+                     all_dominated = false;
+                     break;
+                  }
                }
             }
             if (all_dominated) {
@@ -3779,8 +3827,7 @@ agx_opt_sink_cold_cmp(agx_context *ctx)
    free(reach[1]);
    free(queue);
    util_dynarray_fini(&cand_uses);
-   free(multi_use_blk);
+   free(use_head);
    free(single_use_blk);
-   free(use_count);
    free(cand_def_block);
 }
