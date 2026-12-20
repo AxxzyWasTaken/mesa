@@ -30390,6 +30390,18 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   if (!nir->info.internal && !key->is_helper &&
+       !((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+          key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+         nir->info.stage == MESA_SHADER_COMPUTE)) {
+      bool deduped_sqrt = false;
+      NIR_PASS(deduped_sqrt, nir, agx_nir_opt_dedup_sqrt_rsq);
+      if (deduped_sqrt) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    bool aligned_cmp = false;
    NIR_PASS(aligned_cmp, nir, agx_nir_opt_aligned_cmp);
    if (aligned_cmp) {
