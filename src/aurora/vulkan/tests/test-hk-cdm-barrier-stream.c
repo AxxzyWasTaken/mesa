@@ -4595,6 +4595,81 @@ test_agx3_ray_traversal_ssbo_weak_barrier(void)
    }
 }
 
+static void
+test_agx3_indirect_vdm_deferred_flush(void)
+{
+   const struct {
+      enum agx_chip chip;
+      unsigned arch;
+   } chips[] = {
+      {AGX_CHIP_G15S, 15},
+      {AGX_CHIP_G16G, 16},
+      {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      const enum agx_chip chip = chips[i].chip;
+      struct fixture f;
+      fixture_init(&f, chip, chips[i].arch, 0);
+      assert(agx_chip_elide_app_dispatch_barrier(chip));
+
+      uint8_t strong_dev[AGX3_CDM_BARRIER_SIZE];
+      uint8_t strong_mem[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, strong_dev));
+      assert(hk_cdm_pack_visibility_flush(&f.dev, true, strong_mem));
+      const bool expect_mem = hk_cdm_visible_completion(&f.dev);
+
+      /* 1. Adjacent indirect VDM launches stay weak while indirect_vdm_recording
+       *    is set, then upgrade in place on stream close with device/memory scope. */
+      f.cs.current = f.stream + 64;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.strong_flush_end = NULL;
+      f.cs.memory_flush_end = NULL;
+      f.cs.stats.cmds = 2;
+      f.cs.stats.flushes = 0;
+      f.cs.pending_indirect_vdm_flush = true;
+      f.cmd.state.indirect_vdm_recording = true;
+
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+      assert(f.cs.pending_indirect_vdm_flush);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.weak_barrier_end == f.cs.current);
+
+      f.cmd.state.indirect_vdm_recording = false;
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(!f.cs.pending_indirect_vdm_flush);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.weak_barrier_end == NULL);
+      assert((f.cs.memory_flush_end == f.cs.current) == expect_mem);
+      assert(memcmp((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE,
+                    expect_mem ? strong_mem : strong_dev,
+                    AGX3_CDM_BARRIER_SIZE) == 0);
+
+      /* 2. A non-indirect pre_gfx dispatch materializes the deferred flush
+       *    immediately before launching. */
+      f.cs.current = f.stream + 128;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.strong_flush_end = NULL;
+      f.cs.memory_flush_end = NULL;
+      f.cs.stats.cmds = 3;
+      f.cs.stats.flushes = 0;
+      f.cs.pending_indirect_vdm_flush = true;
+      f.cmd.state.indirect_vdm_recording = false;
+
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(!f.cs.pending_indirect_vdm_flush);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.weak_barrier_end == NULL);
+      assert((f.cs.memory_flush_end == f.cs.current) == expect_mem);
+
+      fixture_fini(&f);
+   }
+}
+
 int
 main(void)
 {
@@ -4627,6 +4702,7 @@ main(void)
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
    test_agx3_ray_traversal_ssbo_weak_barrier();
+   test_agx3_indirect_vdm_deferred_flush();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
