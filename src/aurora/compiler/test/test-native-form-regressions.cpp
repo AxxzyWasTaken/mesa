@@ -2330,6 +2330,43 @@ TEST(NativeForms, LateCoverageStaysAfterImageSideEffects)
    }
 }
 
+/* get_coverage_1x_agx3 reads live hardware coverage (SR2), which
+ * sample_mask_agx3 mutates. CSE must not merge a post-kill read with a
+ * pre-kill read and feed stale coverage into a subsequent zs_emit_agx3. */
+TEST(NativeForms, GetCoverage1xNotCSEAcrossSampleMask)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   key.fs.nr_samples = 1;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index sr2_before = agx_get_coverage_1x_agx3(b, 16);
+   agx_index target = agx_mov_imm(b, 16, 1);
+   agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, word, agx_and(b, sr2_before, target));
+   agx_sample_mask_agx3(b, target, word, 0);
+
+   agx_index sr2_after = agx_get_coverage_1x_agx3(b, 16);
+   agx_index zs_word = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, zs_word, sr2_after);
+   agx_zs_emit_agx3(b, zs_word, 2);
+
+   agx_opt_cse(b->shader);
+
+   unsigned reads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_GET_COVERAGE_1X_AGX3)
+         reads++;
+   }
+   EXPECT_EQ(reads, 2u);
+   ralloc_free(mem);
+}
+
 TEST(NativeForms, VertexOutputsAllowTrailingMemoryFence)
 {
    for (unsigned count : {5u, 6u, 11u}) {

@@ -1144,7 +1144,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       if (kills) {
          b->shader->info.fs.uses_discard = true;
          single_sample_coverage_applied =
-            key->m5_coverage && key->nr_samples == 1;
+            (key->m5_coverage || key->native_epilog) && key->nr_samples == 1;
       }
    }
 
@@ -1153,9 +1153,9 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     */
    if (key->link.write_z || key->link.write_s) {
       nir_def *zs_samples =
-         write_samples ? nir_iand(b, write_samples,
-                                  nir_load_active_samples_agx(b))
-                       : nir_imm_intN_t(b, 0xFF, 16);
+         write_samples && !single_sample_coverage_applied
+            ? nir_iand(b, write_samples, nir_load_active_samples_agx(b))
+            : nir_imm_intN_t(b, 0xFF, 16);
       if (zs_alpha_coverage)
          zs_samples = nir_iand(b, zs_samples, zs_alpha_coverage);
       nir_def *depth =
