@@ -22,14 +22,44 @@
  * device release fence, and atomic xchg unlock (1 -> 0) complete within the
  * acquired branch, setting a per-lane completion flag.  Winning lanes break
  * out via a shallow top-level loop exit before any backoff runs, while
- * contending lanes execute bounded exponential device-fence backoff (1..8)
+ * contending lanes execute bounded exponential device-fence backoff (1..64)
  * before retrying so spinning subgroups yield the core scheduler and never
  * saturate the L2 atomic unit or starve the lock holder.
+ *
+ * Unused-result 64-bit min/max atomics (such as UE5 Nanite VisBuffer depth
+ * tests) additionally perform a lock-free coherent 32-bit high-word early-out
+ * before acquiring the spinlock and after each backoff retry, and all 64-bit
+ * min/max atomics skip redundant coherent stores when the value is unchanged.
  *
  * Fragment shaders guard the entire spinlock with !nir_is_helper_invocation()
  * so helper and demoted lanes never spin on or mutate memory (returning 0).
  */
 
+
+static bool
+is_minmax_atomic_op(nir_atomic_op op)
+{
+   return op == nir_atomic_op_umax || op == nir_atomic_op_umin ||
+          op == nir_atomic_op_imax || op == nir_atomic_op_imin;
+}
+
+static nir_def *
+minmax_high_word_loses(nir_builder *b, nir_atomic_op op, nir_def *rhs_hi,
+                       nir_def *cur_hi)
+{
+   switch (op) {
+   case nir_atomic_op_umax:
+      return nir_ult(b, rhs_hi, cur_hi);
+   case nir_atomic_op_umin:
+      return nir_ult(b, cur_hi, rhs_hi);
+   case nir_atomic_op_imax:
+      return nir_ilt(b, rhs_hi, cur_hi);
+   case nir_atomic_op_imin:
+      return nir_ilt(b, cur_hi, rhs_hi);
+   default:
+      UNREACHABLE("unexpected minmax atomic op");
+   }
+}
 
 static bool
 is_int_atomic_op(nir_atomic_op op)
@@ -129,6 +159,33 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
    const bool rmw = intr->intrinsic == nir_intrinsic_global_atomic;
    const enum gl_access_qualifier lock_access =
       ACCESS_COHERENT | ACCESS_VOLATILE | extra_access;
+   const nir_atomic_op rmw_op =
+      rmw ? nir_intrinsic_atomic_op(intr) : nir_atomic_op_iadd;
+   const bool minmax = rmw && is_minmax_atomic_op(rmw_op);
+   const bool minmax_unused = minmax && list_is_empty(&intr->def.uses);
+
+   nir_variable *result_var = NULL;
+   if (!store) {
+      result_var = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
+                                             "atomic64_old");
+      nir_store_var(b, result_var, nir_imm_int64(b, 0), 1);
+   }
+
+   nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
+   nir_def *rhs_hi =
+      minmax_unused ? nir_unpack_64_2x32_split_y(b, intr->src[1].ssa) : NULL;
+
+   /* Lock-free 32-bit high-word early-out for unused-result 64-bit min/max:
+    * if the coherent high word already beats rhs_hi strictly, the full 64-bit
+    * comparison is guaranteed to be a no-op regardless of the low word, so
+    * skip the lock-table lookup and spinlock completely. */
+   nir_if *fast_if = NULL;
+   if (minmax_unused) {
+      nir_def *cur_hi = load_word(b, addr_hi, extra_access);
+      nir_def *need_lock =
+         nir_inot(b, minmax_high_word_loses(b, rmw_op, rhs_hi, cur_hi));
+      fast_if = nir_push_if(b, need_lock);
+   }
 
    nir_def *lock_addr = build_lock_va(b, addr, lock_table_root_offset);
 
@@ -139,13 +196,6 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
    nir_variable *backoff_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_backoff");
    nir_store_var(b, backoff_var, nir_imm_int(b, 1), 1);
-
-   nir_variable *result_var = NULL;
-   if (!store) {
-      result_var = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
-                                             "atomic64_old");
-      nir_store_var(b, result_var, nir_imm_int64(b, 0), 1);
-   }
 
    nir_loop *loop = nir_push_loop(b);
    {
@@ -162,8 +212,6 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
          nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
          {
             emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
-
-            nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
 
             if (store) {
                store_value(b, intr->src[0].ssa, addr, addr_hi, extra_access);
@@ -182,10 +230,9 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
                   }
                   nir_pop_if(b, match);
                } else if (rmw) {
-                  const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
                   nir_def *rhs = intr->src[1].ssa;
                   nir_def *next;
-                  if (aop == nir_atomic_op_xchg) {
+                  if (rmw_op == nir_atomic_op_xchg) {
                      /* xchg has no data dependency from old_val to rhs, so
                       * retire the 2x32-bit loads before issuing stores to the
                       * same VA. */
@@ -193,10 +240,18 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
                                           NIR_MEMORY_MAKE_VISIBLE);
                      next = rhs;
                   } else {
-                     next = nir_build_alu2(b, nir_atomic_op_to_alu(aop),
+                     next = nir_build_alu2(b, nir_atomic_op_to_alu(rmw_op),
                                            old_val, rhs);
                   }
-                  store_value(b, next, addr, addr_hi, extra_access);
+                  if (minmax) {
+                     nir_if *changed = nir_push_if(b, nir_ine(b, next, old_val));
+                     {
+                        store_value(b, next, addr, addr_hi, extra_access);
+                     }
+                     nir_pop_if(b, changed);
+                  } else {
+                     store_value(b, next, addr, addr_hi, extra_access);
+                  }
                }
             }
 
@@ -231,10 +286,20 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
       nir_pop_loop(b, backoff_loop);
 
       nir_store_var(b, backoff_var,
-                    nir_umin(b, nir_ishl_imm(b, delay, 1), nir_imm_int(b, 8)),
+                    nir_umin(b, nir_ishl_imm(b, delay, 1), nir_imm_int(b, 64)),
                     1);
+
+      /* Re-check the high word after yielding so losing lanes exit lock-free
+       * as soon as a winning lane publishes a strictly better value. */
+      if (minmax_unused) {
+         nir_def *cur_hi = load_word(b, addr_hi, extra_access);
+         nir_break_if(b, minmax_high_word_loses(b, rmw_op, rhs_hi, cur_hi));
+      }
    }
    nir_pop_loop(b, loop);
+
+   if (fast_if)
+      nir_pop_if(b, fast_if);
 
    return store ? NULL : nir_load_var(b, result_var);
 }
