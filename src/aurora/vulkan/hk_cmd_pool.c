@@ -664,21 +664,31 @@ static void
 hk_cmd_pool_trim_warm(struct hk_cmd_pool *pool)
 {
    struct hk_device *dev = hk_cmd_pool_device(pool);
+   const unsigned warm_bo_max = hk_cmd_pool_reset_warm_bo_max(&dev->dev);
+   const unsigned warm_small_span_max =
+      hk_cmd_pool_reset_warm_small_span_max(&dev->dev);
+   const unsigned warm_stream_span_max =
+      hk_cmd_pool_reset_warm_stream_span_max(&dev->dev);
 
    for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
-      while (pool->num_free_bos[type] > HK_CMD_POOL_RESET_WARM_BO_MAX) {
+      struct list_head overflow;
+      list_inithead(&overflow);
+      while (pool->num_free_bos[type] > warm_bo_max) {
          struct hk_cmd_bo *old =
             list_last_entry(&pool->free_bos[type], struct hk_cmd_bo, link);
          list_del(&old->link);
          pool->num_free_bos[type]--;
-         hk_cmd_bo_destroy(dev, &pool->vk.alloc, old);
+         /* Remove coldest first; prepend so dev->cmd_bos admits the hottest
+          * trimmed BOs first when only partial capacity remains. */
+         list_add(&old->link, &overflow);
       }
+      if (!list_is_empty(&overflow))
+         hk_device_put_cmd_bos(dev, type, &overflow);
 
       for (unsigned bucket = 0; bucket < HK_CMD_SPAN_BUCKET_COUNT; ++bucket) {
          const unsigned warm_spans =
-            bucket == HK_CMD_SPAN_BUCKET_STREAM
-               ? HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX
-               : HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX;
+            bucket == HK_CMD_SPAN_BUCKET_STREAM ? warm_stream_span_max
+                                                : warm_small_span_max;
          while (pool->num_free_spans[type][bucket] > warm_spans) {
             struct hk_cmd_bo *old = list_last_entry(
                &pool->free_spans[type][bucket], struct hk_cmd_bo, link);
@@ -689,7 +699,7 @@ hk_cmd_pool_trim_warm(struct hk_cmd_pool *pool)
       }
    }
 
-   while (pool->num_free_ioto_spans > HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX) {
+   while (pool->num_free_ioto_spans > warm_small_span_max) {
       struct hk_vdm_allocation *old = list_last_entry(
          &pool->free_ioto_spans, struct hk_vdm_allocation, link);
       list_del(&old->link);
@@ -697,7 +707,7 @@ hk_cmd_pool_trim_warm(struct hk_cmd_pool *pool)
       hk_device_free_span(dev, old);
    }
 
-   while (pool->num_free_vdm_spans > HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX) {
+   while (pool->num_free_vdm_spans > warm_small_span_max) {
       struct hk_vdm_allocation *old = list_last_entry(
          &pool->free_vdm_spans, struct hk_vdm_allocation, link);
       list_del(&old->link);

@@ -3198,6 +3198,46 @@ test_linear_descriptor_pool_and_freelist(void)
    assert(hk_descriptor_set_from_handle(fh1) == fs0);
 
    assert(hk_FreeDescriptorSets(dev, free_pool_h, 1, &fh1) == VK_SUCCESS);
+
+   /* Bulk reset of a fragmented non-linear pool re-initializes the VMA heap in
+    * one shot while recycling non-dynamic set structs and freeing dynamic sets. */
+   VkDescriptorSet frag_sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   assert(hk_AllocateDescriptorSets(dev,
+                                    &(VkDescriptorSetAllocateInfo){
+                                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = free_pool_h,
+                                       .descriptorSetCount = 2,
+                                       .pSetLayouts = two_cs,
+                                    },
+                                    frag_sets) == VK_SUCCESS);
+   VkDescriptorSet frag_dyn = VK_NULL_HANDLE;
+   assert(hk_AllocateDescriptorSets(dev,
+                                    &(VkDescriptorSetAllocateInfo){
+                                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = free_pool_h,
+                                       .descriptorSetCount = 1,
+                                       .pSetLayouts = &one_dyn,
+                                    },
+                                    &frag_dyn) == VK_SUCCESS);
+   assert(hk_FreeDescriptorSets(dev, free_pool_h, 1, &frag_sets[0]) == VK_SUCCESS);
+   assert(free_pool->heap.free_size < bo.size);
+
+   assert(hk_ResetDescriptorPool(dev, free_pool_h, 0) == VK_SUCCESS);
+   assert(list_is_empty(&free_pool->sets));
+   assert(free_pool->heap.free_size == bo.size);
+   assert(util_vma_heap_get_max_free_continuous_size(&free_pool->heap) == bo.size);
+
+   /* Full pool capacity is immediately re-allocatable after bulk VMA reset. */
+   VkDescriptorSet post_reset[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   assert(hk_AllocateDescriptorSets(dev,
+                                    &(VkDescriptorSetAllocateInfo){
+                                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = free_pool_h,
+                                       .descriptorSetCount = 2,
+                                       .pSetLayouts = two_cs,
+                                    },
+                                    post_reset) == VK_SUCCESS);
+
    free_pool->bo = NULL;
    free_pool->mapped_ptr = NULL;
    hk_DestroyDescriptorPool(dev, free_pool_h, NULL);
