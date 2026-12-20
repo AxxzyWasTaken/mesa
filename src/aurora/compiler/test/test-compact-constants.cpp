@@ -173,3 +173,34 @@ TEST_F(CompactConstants, PromoteConstantsPacksHalfIntoAlignmentHole)
    memcpy(&word_val, &b->shader->rodata[2], sizeof(word_val));
    EXPECT_EQ(word_val, 0x41200000u);
 }
+
+TEST_F(CompactConstants, FastOutNonCompactableAndSingleBlockCfPasses)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   b->shader->key = key;
+
+   /* Non-exact-f16 float immediate must stay 32-bit via the fast-out path. */
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index c = agx_mov_imm(b, 32, fui(0.33333334f));
+   agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *add = agx_fadd_to(b, sum, x, c);
+   agx_unit_test(b, sum);
+
+   agx_opt_compact_constants(b->shader);
+   EXPECT_EQ(add->src[1].size, AGX_SIZE_32);
+
+   /* Single-block straight-line shader: CF opt passes must be clean no-ops. */
+   agx_opt_empty_else(b->shader);
+   agx_opt_break_if(b->shader);
+   agx_opt_jmp_none(b->shader);
+
+   unsigned jmps = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+          I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+         jmps++;
+   }
+   EXPECT_EQ(jmps, 0u);
+}
