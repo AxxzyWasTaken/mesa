@@ -2658,18 +2658,6 @@ hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, uses_images, uses_images);
 }
 
-static bool
-hk_g17p_indirect_weak_barrier_disabled(void)
-{
-   static int disabled = -1;
-   int v = p_atomic_read_relaxed(&disabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_NO_INDIRECT_WEAK_BARRIER", false) ? 1 : 0;
-      p_atomic_set(&disabled, v);
-   }
-   return v != 0;
-}
-
 /* On G17P/G16G, indirect compute launches run a 1-thread compute grid helper
  * that reads the indirect args buffer via a normal compute global load
  * (same coherency path as SSBO compute reads) and writes the mode-2 geometry
@@ -2682,8 +2670,7 @@ bool
 hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                   uint64_t sparse_map_addr)
 {
-   return hk_g17p_indirect_weak_barrier_disabled() ||
-          sparse_map_addr != 0 ||
+   return sparse_map_addr != 0 ||
           agx_chip_indirect_geometry_flush(dev->dev.chip) ||
           !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip);
 }
@@ -3482,8 +3469,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * with adjacent application dispatches too. A kernel with a large per-thread
     * scratch frame keeps its barrier: it runs slower the more of its threads are
     * in flight, so it stays alone (and ray-tracing pipelines with continuation
-    * or large scratch stay isolated through that cap or a global stack, or when
-    * HK_M5_RT_OVERLAP_TRACE_RAYS=0 is set). Ray-query and low-scratch
+    * or large scratch stay isolated through that cap or a global stack).
+    * Ray-query and low-scratch
     * ray-tracing pipeline dispatches overlap too: enter_query gives each
     * warp a clique of its own, whose query descriptor and s3/s6/s10 headers
     * the warp writes before it launches traversal, and the per-USC
@@ -3501,16 +3488,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * always force a full CDM barrier. */
    const bool is_trace_rays =
       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
-   const bool overlap_trace_rays =
-      is_trace_rays && !cs->rt_global_stack_bo &&
-      debug_get_bool_option("HK_M5_RT_OVERLAP_TRACE_RAYS", true);
-   const uint32_t rt_max_scratch =
-      (s->b.info.uses_ray_traversal || is_trace_rays)
-         ? (uint32_t)MAX2(
-              debug_get_num_option("HK_M5_RT_OVERLAP_MAX_SCRATCH",
-                                   HK_M5_OVERLAP_MAX_SCRATCH_B),
-              0)
-         : HK_M5_OVERLAP_MAX_SCRATCH_B;
+   const bool overlap_trace_rays = is_trace_rays && !cs->rt_global_stack_bo;
    const bool overlap_meta =
       cmd->state.meta_overlap && !internal &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -3519,7 +3497,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (!cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.meta_overlap) && !internal &&
       (cmd->state.meta_overlap || overlap_trace_rays || !is_trace_rays) &&
-      desc.scratch_size <= rt_max_scratch &&
+      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool elide_prev =
       (app_dispatch && cs->app_dispatch_end &&

@@ -3004,12 +3004,6 @@ test_vertex_image_excl(void)
    T("excl in-CB: no excluded attachment falls back to the full wait",
      r_none->sync.vtx_img_full && r_none->sync.dep_ta[HK_SYNC_VDM].cut == p2);
 
-   hk_sync_set_ta_img_excl_atts_for_test(0);
-   struct hk_cs *r_off = excl_reader(cmd, a, b, C);
-   T("excl in-CB: HK_TA_IMG_EXCL_ATTS=0 takes the full wait",
-     r_off->sync.vtx_img_full && r_off->sync.dep_ta[HK_SYNC_VDM].cut == p2);
-   hk_sync_set_ta_img_excl_atts_for_test(1);
-
    /* Producers whose writes are not known by image keep the wait. */
    cmd = new_cmd();
    att_render(cmd, a, 1, C);

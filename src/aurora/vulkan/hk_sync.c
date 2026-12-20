@@ -1458,25 +1458,6 @@ hk_sync_set_ta_img_sync_tight_for_test(int val)
    p_atomic_set(&hk_ta_img_sync_tight_state, val);
 }
 
-static int hk_ta_img_excl_atts_state = -1;
-
-bool
-hk_ta_img_excl_atts_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_ta_img_excl_atts_state);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_TA_IMG_EXCL_ATTS", true) ? 1 : 0;
-      p_atomic_set(&hk_ta_img_excl_atts_state, v);
-   }
-   return v != 0;
-}
-
-void
-hk_sync_set_ta_img_excl_atts_for_test(int val)
-{
-   p_atomic_set(&hk_ta_img_excl_atts_state, val);
-}
-
 /* Whether no descriptor can name this subresource of img while the pass
  * renders (struct hk_sync_att_list). Layout alone proves that for an image
  * only it can alias. Multi-planar color images are rejected because
@@ -1635,19 +1616,7 @@ static bool
 vertex_images_excl_ok(const struct hk_cs *cs)
 {
    return !cs->sync.vtx_img_full && !cs->sync.vtx_exec &&
-          cs->sync.excl_atts.count && hk_ta_img_excl_atts_enabled();
-}
-
-static bool
-hk_vdm_usc_elide_enabled(void)
-{
-   static int enabled = -1;
-   int v = p_atomic_read_relaxed(&enabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_VDM_USC_ELIDE", true) ? 1 : 0;
-      p_atomic_set(&enabled, v);
-   }
-   return v != 0;
+          cs->sync.excl_atts.count;
 }
 
 static int hk_robust_idx_unshatter_cached = -1;
@@ -4341,8 +4310,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Restricting anchors and elision to plain HK_SYNC_GFX non-BRL renders
     * guarantees identical submit-time TA carry kinds; pure attachment-only
     * XFER/BRL renders keep their own invalidate without disturbing an existing
-    * plain-GFX anchor. HK_VDM_USC_ELIDE=0
-    * disable elision on G17P / G16G for A/B measurement. */
+    * plain-GFX anchor. */
    if (!compute) {
       usc_inval_update_coverage(cs);
       const bool non_sim =
@@ -4367,8 +4335,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev &&
          (dev->dev.params.features &
           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-         (agx_chip_native_agx3(dev->dev.chip) ? hk_vdm_usc_elide_enabled()
-                                              : dev->load_hazard_frag);
+         (agx_chip_native_agx3(dev->dev.chip) || dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
          agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&

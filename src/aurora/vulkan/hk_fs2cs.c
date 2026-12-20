@@ -27,46 +27,10 @@
 
 static int hk_fs2cs_env_cache = -1;
 static int hk_fs2cs_stats_env_cache = -1;
-static int hk_fs2cs_allow_txd_cache = -1;
-static int hk_fs2cs_blend_cache = -1;
-static int hk_fs2cs_mrt_cache = -1;
 static int hk_fs2cs_stats_file_init = 0;
 static const char *hk_fs2cs_stats_file_cache = NULL;
 static int64_t hk_fs2cs_max_pixels_cache = -1;
 static uint64_t hk_fs2cs_stats_ticks = 0;
-
-static bool
-hk_fs2cs_allow_txd(void)
-{
-   int v = p_atomic_read_relaxed(&hk_fs2cs_allow_txd_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_FS2CS_ALLOW_TXD", false) ? 1 : 0;
-      p_atomic_set(&hk_fs2cs_allow_txd_cache, v);
-   }
-   return v != 0;
-}
-
-static bool
-hk_fs2cs_blend_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_fs2cs_blend_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_FS2CS_BLEND", true) ? 1 : 0;
-      p_atomic_set(&hk_fs2cs_blend_cache, v);
-   }
-   return v != 0;
-}
-
-static bool
-hk_fs2cs_mrt_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_fs2cs_mrt_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_FS2CS_MRT", true) ? 1 : 0;
-      p_atomic_set(&hk_fs2cs_mrt_cache, v);
-   }
-   return v != 0;
-}
 
 static const char *
 hk_fs2cs_stats_file(void)
@@ -349,8 +313,6 @@ fs2cs_blend_state_ok(const struct vk_color_blend_attachment_state *cb,
 {
    if (!cb->blend_enable)
       return true;
-   if (!hk_fs2cs_blend_enabled())
-      return false;
    if (util_format_is_pure_integer(rt_fmt))
       return false;
    if (cb->color_blend_op > VK_BLEND_OP_MAX ||
@@ -613,8 +575,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
       return false;
    }
-   const unsigned max_rts = hk_fs2cs_mrt_enabled() ? HK_FS2CS_MAX_RTS : 1;
-   if (render->color_att_count < 1 || render->color_att_count > max_rts) {
+   if (render->color_att_count < 1 || render->color_att_count > HK_FS2CS_MAX_RTS) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_RT_COUNT);
       return false;
    }
@@ -727,10 +688,6 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const uint8_t req_mask = format_channel_mask(rt_fmts[i]);
       const uint8_t eff_mask = rt_written ? (cb->write_mask & req_mask) : 0;
       const bool partial_mask = eff_mask != req_mask;
-      if (eff_mask != 0 && partial_mask && !hk_fs2cs_blend_enabled()) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_WRITEMASK);
-         return false;
-      }
       if (eff_mask != 0 && (cb->blend_enable || partial_mask))
          any_rmw = true;
    }
@@ -952,11 +909,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    struct hk_cs *vdm_cs = cmd->current_cs.gfx;
    const struct hk_rendering_state *render = &gfx->render;
    const unsigned rt_count = render->color_att_count;
-   const unsigned max_rts = hk_fs2cs_mrt_enabled() ? HK_FS2CS_MAX_RTS : 1;
    if (!vdm_cs || vdm_cs != cmd->sync.pass_vdm || vdm_cs->stats.cmds != 0 ||
        vdm_cs->m5_continued_pass ||
        cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx ||
-       rt_count < 1 || rt_count > max_rts) {
+       rt_count < 1 || rt_count > HK_FS2CS_MAX_RTS) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
       return false;
    }
@@ -1139,7 +1095,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    }
    /* Shaders whose fast branch fell back to 1/4-rate txd/quad-shuffle only beat
     * hardware 3D on small targets (<= 256x256); refuse them on large targets. */
-   if (uses_txd && !hk_fs2cs_allow_txd() && disp_px > 65536u) {
+   if (uses_txd && disp_px > 65536u) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_TXD);
       return false;
    }

@@ -1403,10 +1403,6 @@ void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * proof is unavailable. */
 void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
-/* HK_TA_IMG_EXCL_ATTS (default on): hk_sync_vertex_images_readonly() narrows
- * by excl_atts. Off, it is hk_sync_vertex_images(). */
-bool hk_ta_img_excl_atts_enabled(void);
-void hk_sync_set_ta_img_excl_atts_for_test(int val);
 void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
                             struct hk_sync_att_list *written,
                             struct hk_sync_att_list *excl, bool *exact);

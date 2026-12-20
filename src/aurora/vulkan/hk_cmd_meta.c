@@ -6138,18 +6138,6 @@ hk_g17p_build_tiled_upload(const struct hk_g17p_tiled_upload_key *key)
    return b->shader;
 }
 
-static bool
-hk_g17p_compressed_tiled_upload_disabled(void)
-{
-   static int disabled = -1;
-   int v = p_atomic_read_relaxed(&disabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_NO_COMPRESSED_TILED_UPLOAD", false) ? 1 : 0;
-      p_atomic_set(&disabled, v);
-   }
-   return v != 0;
-}
-
 /* Whether this upload takes hk_g17p_tiled_upload(), and its shape.
  * Operates in raw element/block coordinates so both uncompressed formats and
  * block-compressed (8B/16B) formats share the same Morton-order upload kernel. */
@@ -6324,18 +6312,6 @@ struct hk_g17p_tiled_upload_batch_push {
    uint64_t regions;
    uint32_t count;
 };
-
-static bool
-hk_g17p_tiled_upload_batch_disabled(void)
-{
-   static int disabled = -1;
-   int v = p_atomic_read_relaxed(&disabled);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_NO_TILED_UPLOAD_BATCH", false) ? 1 : 0;
-      p_atomic_set(&disabled, v);
-   }
-   return v != 0;
-}
 
 static nir_def *
 load_tiled_upload_region(nir_builder *b, nir_def *region, unsigned field,
@@ -6689,7 +6665,6 @@ hk_g17p_tiled_upload_enqueue(
     * work its CopyBufferToImage records, so dispatch those uploads now. */
    if (!(agx_chip_native_agx3(dev->dev.chip) ||
          agx_chip_g17_m5(dev->dev.chip)) ||
-       hk_g17p_tiled_upload_batch_disabled() ||
        cmd->state.deferred_clear_count ||
        (dev->host_qcopy_enabled && src_buffer->raw_addr_wrapper) ||
        !hk_tiled_upload_regions_alloc(cmd))
@@ -7594,7 +7569,6 @@ hk_g17p_copy_compressed_buffer_to_image(
       uint32_t tiled_groups[3];
       if (plan.slice_count == 1 &&
           (plan.block_size_B == 8 || plan.block_size_B == 16) &&
-          !hk_g17p_compressed_tiled_upload_disabled() &&
           hk_g17p_tiled_upload_shape_raw(
              dev, true, &tile_config, plan.block_size_B, plan.base_x_el,
              plan.base_y_el, plan.blocks_x, plan.blocks_y,
