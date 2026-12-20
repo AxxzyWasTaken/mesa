@@ -360,7 +360,7 @@ if with_tests
       dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
       link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
     ),
-    suite : ['vulkan'],
+    suite : ['vulkan', 'asahi'],
     timeout : 30,
   )
   test(

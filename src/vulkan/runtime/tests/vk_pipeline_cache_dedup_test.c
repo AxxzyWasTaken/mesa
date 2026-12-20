@@ -10,6 +10,7 @@
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
+#include "vk_instance.h"
 #include "vk_physical_device.h"
 #include "vk_pipeline_cache.h"
 #include "vk_shader.h"
@@ -31,10 +32,12 @@
 struct test_shader {
    struct vk_shader vk;
    uint8_t payload[PAYLOAD_SIZE];
+   uint32_t extra;
    struct vk_pipeline_cache *insert_on_size;
 };
 
 static int compiles, live_shaders;
+static bool variable_binary_size;
 static int entered;               /* threads that called vkCreate */
 static int wait_for_entered;      /* gated compiles wait for this many */
 static int in_gated_compile;
@@ -69,6 +72,8 @@ test_shader_serialize(struct vk_device *device, const struct vk_shader *shader,
       vk_pipeline_cache_object_unref(device, other);
    }
    blob_write_bytes(blob, s->payload, sizeof(s->payload));
+   if (s->extra)
+      blob_write_uint32(blob, s->extra);
    return !blob->out_of_memory;
 }
 
@@ -107,6 +112,7 @@ create_shader(struct vk_device *device, mesa_shader_stage stage,
    struct test_shader *s =
       vk_shader_zalloc(device, &test_shader_ops, stage, alloc, sizeof(*s));
    assert(s != NULL);
+   s->vk.variable_binary_size = variable_binary_size;
    memset(s->payload, stage, sizeof(s->payload));
    p_atomic_inc(&live_shaders);
    return &s->vk;
@@ -495,6 +501,58 @@ only_object(VkPipelineCache cache)
    return (void *)_mesa_set_next_entry(set, NULL)->key;
 }
 
+/* The LRU or disk-cache insertion may have measured the first binary
+ * before a larger replacement became available.
+ */
+static void
+test_variable_binary_size(void)
+{
+   reset_counters();
+   VkPipelineCache cache = create_cache();
+   variable_binary_size = true;
+   VkPipeline pipeline = create_compute(cache);
+   variable_binary_size = false;
+   struct vk_pipeline_cache_object *obj = only_object(cache);
+   struct test_shader *s =
+      container_of(obj, struct test_shader, vk.pipeline.cache_obj);
+
+   size_t before, after;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &before, NULL) == VK_SUCCESS);
+   assert(obj->data_size == PAYLOAD_SIZE);
+   s->extra = 42;
+
+   void *data = malloc(before);
+   assert(data);
+   size_t size = before;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &size, data) == VK_INCOMPLETE);
+   free(data);
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &after, NULL) == VK_SUCCESS);
+   assert(after == before + sizeof(s->extra));
+   assert(cache_data_count(cache) == 1);
+
+   VkShaderEXT shader = vk_shader_to_handle(&s->vk);
+   assert(vk_common_GetShaderBinaryDataEXT(dev_h, shader, &size, NULL) == VK_SUCCESS);
+   uint8_t *binary = malloc(size);
+   assert(binary);
+   memset(binary, 0xcd, size);
+   size_t short_size = size - 1;
+   assert(vk_common_GetShaderBinaryDataEXT(dev_h, shader, &short_size, binary) ==
+          VK_INCOMPLETE);
+   assert(short_size == 0);
+   for (size_t i = 0; i < size; i++)
+      assert(binary[i] == 0xcd);
+   assert(vk_common_GetShaderBinaryDataEXT(dev_h, shader, &size, binary) == VK_SUCCESS);
+   assert(memcmp(binary + size - sizeof(s->extra), &s->extra, sizeof(s->extra)) == 0);
+   free(binary);
+
+   s->extra = 0;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &size, NULL) == VK_SUCCESS);
+   assert(size == before);
+   vk_common_DestroyPipeline(dev_h, pipeline, NULL);
+   vk_common_DestroyPipelineCache(dev_h, cache, NULL);
+   vk_pipeline_cache_trim(dev.mem_cache);
+}
+
 static int
 release_object(void *data)
 {
@@ -683,7 +741,15 @@ test_bounded_lru(void)
 int
 main(void)
 {
-   vk_object_base_instance_init(NULL, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   /* An undersized pipeline cache export logs through the instance. */
+   static struct vk_instance instance;
+   vk_object_base_instance_init(&instance, &instance.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.base.client_visible = true;
+   list_inithead(&instance.debug_utils.instance_callbacks);
+   list_inithead(&instance.debug_utils.callbacks);
+   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_instance_init(&instance, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev.instance = &instance;
    pdev.dispatch_table.GetPhysicalDeviceProperties =
       get_physical_device_properties;
 
@@ -703,6 +769,7 @@ main(void)
    test_single_flight();
    test_feedback();
    test_retry_feedback();
+   test_variable_binary_size();
    test_loaded_compute();
    test_lru_collision();
    test_fail_on_compile_required();
@@ -712,6 +779,7 @@ main(void)
    vk_pipeline_cache_destroy(dev.mem_cache, NULL);
    vk_object_base_finish(&dev.base);
    vk_object_base_finish(&pdev.base);
+   vk_object_base_finish(&instance.base);
    printf("vk_pipeline_cache_dedup: ok\n");
    return 0;
 }

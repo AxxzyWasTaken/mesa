@@ -538,6 +538,7 @@ vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
                                  &pipeline_shader_cache_ops,
                                  &shader->pipeline.cache_key,
                                  sizeof(shader->pipeline.cache_key));
+   shader->pipeline.cache_obj.variable_data_size = shader->variable_binary_size;
 }
 
 static struct vk_pipeline_cache_object *
