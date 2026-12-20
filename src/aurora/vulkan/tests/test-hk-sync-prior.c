@@ -6594,6 +6594,33 @@ test_color_att_only_barrier_narrowing(void)
         cmd->sync.frag_img_barrier_count == 0 &&
         cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
            r_prod);
+
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &sky_cube.vk, 0, 0, 1, 32, 32, area_32, false, false, true, true,
+         false, 0x50000000ull, 0x50010000ull, 0x50000000ull, 0x50010000ull, 0,
+         0);
+      hk_sync_pass_footprints_done(cmd);
+      cmd->state.gfx.render.att_bloom = hk_sync_image_bloom(0x50000000ull);
+      r_prod = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      VkImageMemoryBarrier2 top_frag_ib = sky_ib;
+      top_frag_ib.dstStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      const VkDependencyInfo top_frag_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &top_frag_ib,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &top_frag_dep, true);
+      T("TOP_OF_PIPE | FRAGMENT_SHADER att->frag-read barrier is not deferred",
+        cmd->sync.frag_img_barrier_count == 0 &&
+        cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+           r_prod &&
+        cmd->sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM].cut ==
+           r_prod);
    }
 
    /* Split depth/stencil (D32_SFLOAT_S8_UINT, 2 planes) + sequence-bound

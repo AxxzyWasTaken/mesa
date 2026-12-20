@@ -8126,6 +8126,61 @@ hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
    return reads_img;
 }
 
+/* Record the bloom of images read by any graphics stage of this render so
+ * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order when
+ * a later render writes one of those images as an attachment, and materialize
+ * any deferred attachment->fragment-read barriers that overlap the render's
+ * read set. Texel buffer descriptors mark their set gfx_img_unsafe. */
+static inline void
+hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        const struct hk_shader *hw_vs,
+                        const struct hk_shader *fs, bool pre_raster_complex)
+{
+   if (!hk_sync_image_class(cmd))
+      return;
+
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (hk_sync_load_hazard_frag(dev) &&
+       cs->sync.read_img_bloom != UINT64_MAX &&
+       (pre_raster_complex ||
+        (hw_vs &&
+         (hw_vs->info.reads_images || hw_vs->info.reads_texel_buffers)) ||
+        (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))) {
+      if (pre_raster_complex || desc->buffer_active) {
+         cs->sync.read_img_bloom = UINT64_MAX;
+      } else {
+         uint64_t gfx_bloom = 0;
+         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |= desc->push[s]->gfx_img_bloom;
+            } else if (desc->sets[s]) {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |=
+                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->sync.read_img_bloom |= gfx_bloom;
+      }
+   }
+   if (unlikely(cmd->sync.frag_img_barrier_count)) {
+      if (!fs || cmd->in_meta || cs->sync.read_img_bloom == UINT64_MAX)
+         hk_sync_frag_images(cmd, cs, UINT64_MAX);
+      else if (cs->sync.read_img_bloom & cmd->sync.frag_img_barrier_bloom)
+         hk_sync_frag_images(cmd, cs, cs->sync.read_img_bloom);
+   }
+}
+
 /* G17P and M5: a draw whose pre-rasterization shaders may read images
  * orders its render's vertex half after the image barriers before it
  * (HK_SYNC_GFX_IMG). When HK_TA_IMG_SYNC_TIGHT is enabled (default),
@@ -8159,47 +8214,8 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct hk_descriptor_state *desc = &gfx->descriptors;
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Record the bloom of images read by any graphics stage of this render so
-    * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order
-    * when a later render writes one of those images as an attachment. Texel
-    * buffer descriptors mark their set gfx_img_unsafe. */
-   const struct hk_shader *fs = hk_bound_fs(cmd);
-   if (hk_sync_load_hazard_frag(dev) &&
-       cs->sync.read_img_bloom != UINT64_MAX &&
-       (pre_raster_complex || hw_vs->info.reads_images ||
-        hw_vs->info.reads_texel_buffers ||
-        (fs && (fs->info.reads_images || fs->info.reads_texel_buffers)))) {
-      if (pre_raster_complex || desc->buffer_active) {
-         cs->sync.read_img_bloom = UINT64_MAX;
-      } else {
-         uint64_t gfx_bloom = 0;
-         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
-            if (desc->push_active & BITFIELD_BIT(s)) {
-               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
-                  gfx_bloom = UINT64_MAX;
-                  break;
-               }
-               gfx_bloom |= desc->push[s]->gfx_img_bloom;
-            } else if (desc->sets[s]) {
-               const struct hk_descriptor_set *set = desc->sets[s];
-               if (!set->layout || set->layout->has_uab_gfx_images ||
-                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
-                  gfx_bloom = UINT64_MAX;
-                  break;
-               }
-               gfx_bloom |=
-                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
-            }
-         }
-         cs->sync.read_img_bloom |= gfx_bloom;
-      }
-   }
-   if (unlikely(cmd->sync.frag_img_barrier_count)) {
-      if (!fs || cmd->in_meta || cs->sync.read_img_bloom == UINT64_MAX)
-         hk_sync_frag_images(cmd, cs, UINT64_MAX);
-      else if (cs->sync.read_img_bloom & cmd->sync.frag_img_barrier_bloom)
-         hk_sync_frag_images(cmd, cs, cs->sync.read_img_bloom);
-   }
+   hk_note_gfx_read_images(cmd, cs, hw_vs, hk_bound_fs(cmd),
+                           pre_raster_complex);
 
    if (hk_ta_gfx_mem_gate_enabled()) {
       if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&

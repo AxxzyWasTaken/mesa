@@ -25315,6 +25315,10 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
       }
    }
 
+   hk_note_gfx_read_images(
+      cmd, cs, fast->hw_vs, fast->fs,
+      !fast->hw_vs || fast->hw_vs->info.writes_external_memory);
+
    *out_p = out;
    return true;
 }
