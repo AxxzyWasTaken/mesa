@@ -2067,6 +2067,109 @@ TEST(M5UniformStride, RowsShareTheirBase)
                ASSERT_EQ((uint32_t)((t + c) * s + y), (uint32_t)((t * s + y) + c * s));
 }
 
+TEST(UniformStride, BaseRow2DStencilAndEscapingMul)
+{
+   auto count_alu = [](nir_shader *s, nir_op op) {
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == op)
+                  ++n;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Base row (t * s + y) paired with a single shifted row ((t + 1) * s + y)
+    *    in either order collapses to 1 imul and adds s directly (no imul(1, s)). */
+   for (unsigned order = 0; order < 2; ++order) {
+      nir_builder b = compute_shader("uniform-stride-base-plus-1");
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *y = nir_channel(&b, nir_load_local_invocation_id(&b), 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *r0, *r1;
+      if (order == 0) {
+         r0 = nir_iadd(&b, nir_imul(&b, t, stride), y);
+         r1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, t, 1), stride), y);
+      } else {
+         r1 = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, t, 1), stride), y);
+         r0 = nir_iadd(&b, nir_imul(&b, t, stride), y);
+      }
+      nir_store_global(&b, nir_iadd(&b, r0, r1), buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader)) << "order " << order;
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "base plus 1");
+      EXPECT_EQ(count_alu(b.shader, nir_op_imul), 1u) << "order " << order;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Full 3x3 2D stencil sharing row products (x + cx) * s across 3 columns
+    *    (y + cy) collapses from 3 divergent imuls to 1 divergent imul (+ uniform
+    *    offsets c * s + d for c != 0, 1). */
+   {
+      nir_builder b = compute_shader("uniform-stride-3x3");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *ys[3] = {nir_iadd_imm(&b, y, -1), y, nir_iadd_imm(&b, y, 1)};
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (int cx = -1; cx <= 1; ++cx) {
+         nir_def *row_mul = cx == 0 ? nir_imul(&b, x, stride)
+                                    : nir_imul(&b, nir_iadd_imm(&b, x, cx), stride);
+         for (int cy = 0; cy < 3; ++cy) {
+            nir_def *idx = nir_iadd(&b, row_mul, ys[cy]);
+            acc = nir_iadd(&b, acc, idx);
+         }
+      }
+      nir_store_global(&b, acc, buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "3x3 stencil");
+      /* Only 1 divergent imul (x * stride) + uniform imul(-1, stride) for cx=-1. */
+      nir_divergence_analysis(b.shader);
+      unsigned div_imuls = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_imul &&
+                   nir_instr_as_alu(instr)->def.divergent)
+                  ++div_imuls;
+            }
+         }
+      }
+      EXPECT_EQ(div_imuls, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. An escaping row product (x + 1) * s with an outside use must not be
+    *    rewritten (would keep the old imul alive). */
+   {
+      nir_builder b = compute_shader("uniform-stride-escaping-mul");
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *y = nir_channel(&b, nir_load_local_invocation_id(&b), 1);
+      nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *r0 = nir_iadd(&b, nir_imul(&b, t, stride), y);
+      nir_def *m1 = nir_imul(&b, nir_iadd_imm(&b, t, 1), stride);
+      nir_def *r1 = nir_iadd(&b, m1, y);
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, r0, r1), m1),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "escaping mul");
+      ralloc_free(b.shader);
+   }
+}
+
 /* Every loop-header phi's sources are defined values (an undef one means a
  * copy starts from an unwritten register). */
 static void
