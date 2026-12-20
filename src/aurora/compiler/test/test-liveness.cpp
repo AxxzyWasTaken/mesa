@@ -202,6 +202,56 @@ TEST(Liveness, LargeCfgLoopWordMasks)
    ralloc_free(mem);
 }
 
+/* Grow, shrink, move and empty the sparse node ranges between solves.
+ * A new prefix can temporarily sort after the old unused suffix. Check
+ * both in-order iteration and key lookup after every transition. */
+TEST(Liveness, LargeCfgRewriteSparseNodes)
+{
+   void *mem = ralloc_context(NULL);
+   auto *b = agx_test_builder(mem);
+   auto *ctx = b->shader;
+   auto *entry = agx_start_block(ctx);
+   auto *middle = agx_test_block(ctx);
+   auto *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, middle);
+   agx_block_add_successor(middle, exit);
+   std::vector<agx_index> vals;
+   for (unsigned i = 0; i < 64; ++i) {
+      while (ctx->alloc < 1024 * i)
+         agx_temp(ctx, AGX_SIZE_32);
+      vals.push_back(agx_mov_imm(b, 32, i));
+   }
+
+   while (ctx->num_blocks < 544)
+      agx_test_block(ctx);
+   ASSERT_GT((uint64_t)ctx->num_blocks * BITSET_WORDS(ctx->alloc), 1048576u);
+
+   for (unsigned n : {64u, 5u, 1u, 17u, 0u, 3u, 64u}) {
+      b->cursor = agx_after_block(exit);
+      std::vector<agx_instr *> uses;
+      for (unsigned i = 64 - n; i < 64; ++i)
+         uses.push_back(agx_unit_test(b, vals[i]));
+      agx_compute_liveness(ctx);
+
+      for (auto *set : {&entry->live_out, &middle->live_in, &middle->live_out,
+                        &exit->live_in}) {
+         unsigned index = 64 - n;
+         U_SPARSE_BITSET_FOREACH_SET(set, v) {
+            ASSERT_LT(index, 64u);
+            EXPECT_EQ(v, vals[index++].value);
+            EXPECT_TRUE(u_sparse_bitset_test(set, v));
+         }
+         EXPECT_EQ(index, 64u);
+      }
+
+      for (auto *use : uses) {
+         EXPECT_TRUE(use->src[0].kill);
+         agx_remove_instruction(use);
+      }
+   }
+   ralloc_free(mem);
+}
+
 /* Exercise the dense 64-bit TLS slab path with >64 sparse-bitset nodes
  * (>65536 SSA indices) so liveness_recycle_nodes() hits its overflow free
  * path, and verify selective [min, max) TLS slab clearing leaves no stale

@@ -89,75 +89,74 @@ path_block_empty(const struct path_block *s)
    return !(s->in | s->out | s->kill | s->phi);
 }
 
-/* The nodes of the live sets being replaced, kept for the same block's new
- * sets: block b's are nodes[next[b]] up to nodes[end[b]]. Each stays a ralloc
- * child of its block. */
-struct node_pool {
-   struct util_dynarray nodes;
-   uint32_t *next, *end;
+/* Word order is increasing for each set. Refill its existing nodes in
+ * tree order, replacing their offsets as well as their bits. Until we
+ * finish, the unused suffix is accessed only by tree links, never by key.
+ * There is no rebuilding or balancing unless the node count changes.
+ */
+struct path_cursor {
+   struct u_sparse_bitset_node *last;
+   struct rb_node *next;
 };
 
-static bool
-node_pool_take(struct node_pool *pool, unsigned b, struct u_sparse_bitset *s,
-               agx_block *block, unsigned capacity)
+static inline void
+path_begin(struct u_sparse_bitset *s, struct path_cursor *cursor,
+           agx_block *block, unsigned capacity)
 {
-   if (!_u_sparse_bitset_is_small(s) && s->mem_ctx == block) {
-      /* Don't publish a partial range. Until the whole tree is detached,
-       * its nodes still belong to the live set and the fallback frees them. */
-      rb_tree_foreach(struct u_sparse_bitset_node, node, &s->tree, node) {
-         struct u_sparse_bitset_node **slot =
-            util_dynarray_grow(&pool->nodes, struct u_sparse_bitset_node *, 1);
-         if (unlikely(!slot))
-            return false;
-         *slot = node;
-      }
-   } else {
+   if (_u_sparse_bitset_is_small(s) || s->mem_ctx != block) {
       u_sparse_bitset_free(s);
+      u_sparse_bitset_init(s, capacity, block);
    }
-   u_sparse_bitset_init(s, capacity, block);
-   pool->end[b] =
-      util_dynarray_num_elements(&pool->nodes, struct u_sparse_bitset_node *);
-   return true;
+
+   if (!rb_tree_is_empty(&s->tree))
+      cursor->next = rb_tree_first(&s->tree);
 }
 
-/* Each set receives nonzero words in strictly increasing order. A new
- * node is always the right child of the previous maximum, if any. */
+static inline void
+path_finish(struct u_sparse_bitset *s, struct path_cursor *cursor)
+{
+   while (cursor->next) {
+      struct rb_node *node = cursor->next;
+      cursor->next = rb_node_next(node);
+      rb_tree_remove(&s->tree, node);
+      ralloc_free(to_u_sparse_bitset_node(node));
+   }
+}
+
 static inline bool
-set_increasing(struct u_sparse_bitset *s, struct u_sparse_bitset_node **last,
-               unsigned w, BITSET_WORD bits, struct node_pool *pool, unsigned b)
+set_increasing(struct u_sparse_bitset *s, struct path_cursor *cursor,
+               unsigned w, BITSET_WORD bits)
 {
    const unsigned v = w * BITSET_WORDBITS;
    const unsigned offset = v & U_SPARSE_BITSET_OFFSET_MASK;
-   if (unlikely(!*last || (*last)->offset != offset)) {
-      struct u_sparse_bitset_node *node;
-      if (pool->next[b] < pool->end[b]) {
-         node = *util_dynarray_element(&pool->nodes,
-                                       struct u_sparse_bitset_node *,
-                                       pool->next[b]++);
+   struct u_sparse_bitset_node *node = cursor->last;
+   if (unlikely(!node || node->offset != offset)) {
+      if (cursor->next) {
+         node = to_u_sparse_bitset_node(cursor->next);
+         cursor->next = rb_node_next(cursor->next);
          memset(node->vals, 0, sizeof(node->vals));
       } else {
          node = rzalloc(s->mem_ctx, struct u_sparse_bitset_node);
          if (unlikely(!node))
             return false;
+         struct rb_node *parent = cursor->last ? &cursor->last->node : NULL;
+         rb_tree_insert_at(&s->tree, parent, &node->node, false);
       }
       node->offset = offset;
-      rb_tree_insert_at(&s->tree, *last ? &(*last)->node : NULL, &node->node,
-                        false);
-      *last = node;
+      cursor->last = node;
    }
-   (*last)->vals[BITSET_BITWORD(v & U_SPARSE_BITSET_BIT_INDEX_MASK)] = bits;
+   node->vals[BITSET_BITWORD(v & U_SPARSE_BITSET_BIT_INDEX_MASK)] = bits;
    return true;
 }
 
-static inline bool
-push_u32(struct util_dynarray *array, uint32_t value)
-{
-   uint32_t *slot = util_dynarray_grow(array, uint32_t, 1);
-   if (unlikely(!slot))
-      return false;
-   *slot = value;
-   return true;
-}
+/* During the reverse walk only a source seen before any local use or
+ * definition of that SSA value depends on the eventual live-out bits.
+ * Link those sources by word so the solver can finish them directly.
+ */
+struct path_use {
+   agx_index *src;
+   uint32_t block, next;
+};
 
 /* Large CFGs (blocks x SSA words past the dense slab cap): solve
  * live_in = gen + (live_out - kill) and
@@ -170,10 +169,10 @@ static bool
 agx_compute_liveness_paths(agx_context *ctx)
 {
    const unsigned nb = ctx->num_blocks, alloc = ctx->alloc;
-   enum { NONE, GEN, KILL } *state = calloc(alloc, sizeof(*state));
+   uint32_t *uses = calloc(BITSET_WORDS(alloc), sizeof(*uses));
    agx_block **by_index = calloc(nb, sizeof(agx_block *));
-   struct u_sparse_bitset_node **last_in = calloc(nb, sizeof(void *));
-   struct u_sparse_bitset_node **last_out = calloc(nb, sizeof(void *));
+   struct path_cursor *in = calloc(nb, sizeof(*in));
+   struct path_cursor *out = calloc(nb, sizeof(*out));
    struct path_block *blocks = calloc(nb, sizeof(*blocks));
    uint32_t *visited = malloc(nb * sizeof(*visited));
    uint32_t *stack = malloc(nb * sizeof(*stack));
@@ -182,15 +181,10 @@ agx_compute_liveness_paths(agx_context *ctx)
    /* Predecessor indices, flat: those of block b at pred_blk[pred_off[b]]. */
    uint32_t *pred_off = calloc(nb + 1, sizeof(uint32_t));
    uint32_t *pred_blk = NULL;
-   struct util_dynarray touched = UTIL_DYNARRAY_INIT;
-   struct node_pool pool = {
-      .nodes = UTIL_DYNARRAY_INIT,
-      .next = calloc(nb, sizeof(uint32_t)),
-      .end = calloc(nb, sizeof(uint32_t)),
-   };
+   struct util_dynarray pending = UTIL_DYNARRAY_INIT;
    bool ok = false;
-   if (!state || !by_index || !last_in || !last_out || !blocks || !visited ||
-       !stack || !heads || !pred_off || !pool.next || !pool.end)
+   if (!uses || !by_index || !in || !out || !blocks || !visited || !stack ||
+       !heads || !pred_off)
       goto out;
 
    agx_foreach_block(ctx, block) {
@@ -213,11 +207,8 @@ agx_compute_liveness_paths(agx_context *ctx)
    agx_foreach_block(ctx, block) {
       const unsigned b = block->index;
       by_index[b] = block;
-      pool.next[b] = util_dynarray_num_elements(&pool.nodes,
-                                                struct u_sparse_bitset_node *);
-      if (!node_pool_take(&pool, b, &block->live_in, block, alloc) ||
-          !node_pool_take(&pool, b, &block->live_out, block, alloc))
-         goto out;
+      path_begin(&block->live_in, &in[b], block, alloc);
+      path_begin(&block->live_out, &out[b], block, alloc);
 
       agx_foreach_instr_in_block_rev(block, I) {
          if (I->op == AGX_OPCODE_PHI)
@@ -235,7 +226,19 @@ agx_compute_liveness_paths(agx_context *ctx)
             struct path_transfer *p = path_transfer_for(&ops, heads, v, b);
             if (unlikely(!p))
                goto out;
-            p->gen |= BITSET_BIT(v);
+            const BITSET_WORD mask = BITSET_BIT(v);
+            if ((p->gen | p->kill) & mask) {
+               I->src[s].kill = !(p->gen & mask);
+            } else {
+               const unsigned w = BITSET_BITWORD(v);
+               struct path_use *use =
+                  util_dynarray_grow(&pending, struct path_use, 1);
+               if (unlikely(!use))
+                  goto out;
+               *use = (struct path_use){&I->src[s], b, uses[w]};
+               uses[w] = util_dynarray_num_elements(&pending, struct path_use);
+            }
+            p->gen |= mask;
          }
       }
 
@@ -326,6 +329,13 @@ agx_compute_liveness_paths(agx_context *ctx)
          }
       }
 
+      for (uint32_t i = uses[w]; i;) {
+         const struct path_use *use =
+            util_dynarray_element(&pending, struct path_use, i - 1);
+         use->src->kill = !(blocks[use->block].out & BITSET_BIT(use->src->value));
+         i = use->next;
+      }
+
       /* Masks only grow, so each block enters visited at most once. For
        * widespread values, emit in block order for locality when reusing
        * sparse nodes. Scan at most twice the number of visited blocks. */
@@ -333,71 +343,39 @@ agx_compute_liveness_paths(agx_context *ctx)
       for (unsigned i = 0; i < (dense ? nb : count); ++i) {
          unsigned b = dense ? i : visited[i];
          struct path_block *s = &blocks[b];
-         if (s->in && !set_increasing(&by_index[b]->live_in, &last_in[b], w,
-                                      s->in, &pool, b))
+         if (s->in && !set_increasing(&by_index[b]->live_in, &in[b], w, s->in))
             goto out;
-         if (s->out && !set_increasing(&by_index[b]->live_out, &last_out[b], w,
-                                       s->out, &pool, b))
+         if (s->out &&
+             !set_increasing(&by_index[b]->live_out, &out[b], w, s->out))
             goto out;
          *s = (struct path_block){0};
       }
    }
 
-   /* Mark the last uses: the dense path's backwards walk from live_out, with
-    * the values this block touched tracked locally. */
-   agx_foreach_block(ctx, block) {
-      agx_foreach_instr_in_block_rev(block, I) {
-         if (I->op == AGX_OPCODE_PHI)
-            continue;
-         agx_foreach_ssa_dest(I, d) {
-            const unsigned v = I->dest[d].value;
-            if (state[v] == NONE && !push_u32(&touched, v))
-               goto out;
-            state[v] = KILL;
-         }
-         agx_foreach_ssa_src(I, s) {
-            const unsigned v = I->src[s].value;
-            const bool live = state[v] == NONE
-                                 ? u_sparse_bitset_test(&block->live_out, v)
-                                 : state[v] == GEN;
-            I->src[s].kill = !live;
-            if (state[v] == NONE && !push_u32(&touched, v))
-               goto out;
-            state[v] = GEN;
-         }
-      }
-      util_dynarray_foreach(&touched, uint32_t, v)
-         state[*v] = NONE;
-      util_dynarray_clear(&touched);
+   /* Only sets which shrank have unused nodes. Check the cursors
+    * sequentially so a first solve need not revisit all the blocks. */
+   for (unsigned b = 0; b < nb; ++b) {
+      if (in[b].next)
+         path_finish(&by_index[b]->live_in, &in[b]);
+      if (out[b].next)
+         path_finish(&by_index[b]->live_out, &out[b]);
    }
 
    ok = true;
 
 out:
-   /* Nodes the new sets did not need. Taking stops at a block on failure,
-    * so only blocks with a range hold any. */
-   if (pool.next && pool.end) {
-      for (unsigned b = 0; b < nb; ++b) {
-         for (uint32_t i = pool.next[b]; i < pool.end[b]; ++i)
-            ralloc_free(*util_dynarray_element(
-               &pool.nodes, struct u_sparse_bitset_node *, i));
-      }
-   }
-   util_dynarray_fini(&pool.nodes);
-   free(pool.end);
-   free(pool.next);
    util_dynarray_fini(&ops);
    free(heads);
    free(stack);
    free(visited);
-   util_dynarray_fini(&touched);
+   util_dynarray_fini(&pending);
    free(pred_blk);
    free(pred_off);
    free(blocks);
-   free(last_out);
-   free(last_in);
+   free(out);
+   free(in);
    free(by_index);
-   free(state);
+   free(uses);
    return ok;
 }
 
