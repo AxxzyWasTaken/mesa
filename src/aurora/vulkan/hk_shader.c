@@ -24081,6 +24081,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          /* Enqueue only after obj has all metadata finalized. */
          if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
             shader->info.fs.uses_sample_shading = true;
+         obj->vk.variable_binary_size = true;
          obj->tier1_reopt = pending_reopt;
          __atomic_fetch_add(&dev->reopt.pending_jobs, 1u, __ATOMIC_RELAXED);
          __atomic_fetch_add(&dev->reopt.pending_bytes, pending_reopt->job_size,
@@ -28401,6 +28402,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          }
       }
       if (!upgraded) {
+         /* An early snapshot has the lookup key but no reopt NIR or
+          * compile inputs. Preserve the key for a future import.
+          */
          obj->is_tier0 = true;
          obj->has_tier1_cache_key = true;
          memcpy(obj->tier1_cache_key, tier1_key, sizeof(obj->tier1_cache_key));
@@ -29222,13 +29226,21 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       return !blob->out_of_memory;
    }
 
-   const struct hk_fs_sample_source *src = obj->sample_source;
+   /* Pair with hk_tier1_reopt_execute(). The caller holds the original
+    * shader alive, and only its destruction can detach and free the twin.
+    * Snapshot once for all variant flags and payloads. Keep API-level
+    * sources (e.g. mesh and feedback-loop twins) on the original object.
+    */
+   struct hk_api_shader *tier1 =
+      __atomic_load_n(&obj->tier1_twin, __ATOMIC_ACQUIRE);
+   struct hk_api_shader *binary = tier1 ? tier1 : obj;
+   const struct hk_fs_sample_source *src = binary->sample_source;
    bool mono = false;
    bool local_read = false;
    bool preamble_nir = false;
    bool fs2cs_nir = false;
-   hk_foreach_variant(obj, shader) {
-      const unsigned i = shader - obj->variants;
+   hk_foreach_variant(binary, shader) {
+      const unsigned i = shader - binary->variants;
       const bool ready =
          src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
              : shader->compiled;
@@ -29242,16 +29254,17 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
          fs2cs_nir = true;
    }
    const bool sample_lr = src && src->lr_nir != NULL;
-   const struct hk_shader *static_tests_variant = obj->variants[0].static_tests_variant;
+   const struct hk_shader *static_tests_variant =
+      binary->variants[0].static_tests_variant;
    if (vk_shader->stage != MESA_SHADER_FRAGMENT ||
-       obj->variants[0].info.fs.has_input_attachments)
+       binary->variants[0].info.fs.has_input_attachments)
       static_tests_variant = NULL;
    const struct hk_border_source *border = obj->border_source;
    blob_write_uint8(blob, vk_shader->stage);
-   blob_write_uint8(blob, (obj->g17p_sample_variants ? 1 : 0) | (src ? 2 : 0) |
+   blob_write_uint8(blob, (binary->g17p_sample_variants ? 1 : 0) | (src ? 2 : 0) |
                              (mono ? 4 : 0) | (border ? 8 : 0) |
                              (obj->border_emulating ? 16 : 0) |
-                             (obj->g17p_sample_variants == 4 ? 32 : 0) |
+                             (binary->g17p_sample_variants == 4 ? 32 : 0) |
                              (obj->mesh_source ? 64 : 0) |
                              (obj->clip_m1_1 ? 128 : 0));
    blob_write_uint8(blob, (obj->fbl_source ? 1 : 0) |
@@ -29278,7 +29291,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
                              (obj->sw_vs_source ? 32 : 0) |
                              (obj->folded_passthrough_gs ? 64 : 0) |
                              (obj->late_desc_lazy_twin ? 128 : 0));
-   const bool has_tier1_key = obj->is_tier0 && obj->has_tier1_cache_key;
+   const bool has_tier1_key =
+      !tier1 && obj->is_tier0 && obj->has_tier1_cache_key;
    blob_write_uint8(blob, (obj->lod_bias_source ? 1 : 0) |
                              (obj->lod_bias_emulating ? 2 : 0) |
                              (obj->minmax_source ? 4 : 0) |
@@ -29310,8 +29324,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    if (obj->tensor_op_primary)
       hk_tensor_op_info_serialize(blob, &obj->tensor_op_info);
 
-   hk_foreach_variant(obj, shader) {
-      const unsigned i = shader - obj->variants;
+   hk_foreach_variant(binary, shader) {
+      const unsigned i = shader - binary->variants;
       const bool ready =
          src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
              : shader->compiled;
@@ -29354,8 +29368,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
     * so a shader that comes from a cache or a binary blends inline exactly
     * like a freshly compiled one. */
    if (mono) {
-      hk_foreach_variant(obj, shader) {
-         const unsigned i = shader - obj->variants;
+      hk_foreach_variant(binary, shader) {
+         const unsigned i = shader - binary->variants;
          const bool ready =
             src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
                 : shader->compiled;
@@ -29456,8 +29470,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    }
 
    if (local_read) {
-      hk_foreach_variant(obj, shader) {
-         const unsigned i = shader - obj->variants;
+      hk_foreach_variant(binary, shader) {
+         const unsigned i = shader - binary->variants;
          const bool ready =
             src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
                 : shader->compiled;
@@ -29477,8 +29491,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    }
 
    if (preamble_nir) {
-      hk_foreach_variant(obj, shader) {
-         const unsigned i = shader - obj->variants;
+      hk_foreach_variant(binary, shader) {
+         const unsigned i = shader - binary->variants;
          const bool ready =
             src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
                 : shader->compiled;
@@ -29490,8 +29504,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       }
    }
    if (fs2cs_nir) {
-      hk_foreach_variant(obj, shader) {
-         const unsigned i = shader - obj->variants;
+      hk_foreach_variant(binary, shader) {
+         const unsigned i = shader - binary->variants;
          const bool ready =
             src ? (p_atomic_read(&src->ready_mask) & BITFIELD_BIT(i))
                 : shader->compiled;
