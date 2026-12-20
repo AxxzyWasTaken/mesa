@@ -4618,24 +4618,25 @@ agx_ra(agx_context *ctx)
     * Register allocation and the rematerializing spiller both reserve it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_instr_global(ctx, I) {
-         const bool own_scratch =
-            !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
-         const bool bias_min =
-            I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
-         const bool register_lod = bias_min ||
-            ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-              I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-             I->src[1].type != AGX_INDEX_IMMEDIATE);
-         const bool needs_shared_cube_scratch =
-            I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-            (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY) &&
-            (!own_scratch ||
-             (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min)));
-         if (needs_shared_cube_scratch ||
-             (ctx->key->dev.emit_agx3d &&
-              (I->op == AGX_OPCODE_TEXTURE_LOAD ||
-               I->op == AGX_OPCODE_IMAGE_LOAD) &&
-              I->dim == AGX_DIM_2D_MS_ARRAY)) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) {
+            const bool own_scratch =
+               !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+            const bool bias_min =
+               I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+            const bool register_lod = bias_min ||
+               ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+                 I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+                I->nr_srcs > 1 && I->src[1].type != AGX_INDEX_IMMEDIATE);
+            if (!own_scratch ||
+                (register_lod && (I->dim == AGX_DIM_CUBE_ARRAY || bias_min))) {
+               ctx->agx3_cem_low_scratch = true;
+               break;
+            }
+         } else if (ctx->key->dev.emit_agx3d &&
+                    (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                     I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                    I->dim == AGX_DIM_2D_MS_ARRAY) {
             ctx->agx3_cem_low_scratch = true;
             break;
          }
