@@ -1760,4 +1760,51 @@ TEST(GuardChains, ShareDiamondGuardedLoadsBoundsCloneableDagBudget)
    ralloc_free(b.shader);
 }
 
+TEST(GuardChains, CoalesceIdenticalConditionEliminatesRedundantInnerIfs)
+{
+   /* Two adjacent expensive divergent ifs sharing the exact same condition
+    * must not emit a redundant `ior(c, c)` in the outer guard, and
+    * `nir_opt_if_evaluate_condition` + `nir_opt_dead_cf` must fold both
+    * redundant inner `if (c)` blocks away, leaving a single `if (c)`. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coalesce-identical-cond");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ult_imm(&b, lid, 32);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   nir_if *if0 = nir_push_if(&b, cond);
+   nir_def *acc0 = nir_u2f32(&b, lid);
+   for (unsigned i = 0; i < 14; ++i)
+      acc0 = nir_ffma(&b, acc0, nir_imm_float(&b, 1.01f), nir_imm_float(&b, 0.25f));
+   nir_pop_if(&b, if0);
+   nir_def *p0 = nir_if_phi(&b, acc0, zero);
+
+   nir_if *if1 = nir_push_if(&b, cond);
+   nir_def *acc1 = p0;
+   for (unsigned i = 0; i < 14; ++i)
+      acc1 = nir_ffma(&b, acc1, nir_imm_float(&b, 0.99f), nir_imm_float(&b, 0.5f));
+   nir_store_agx(&b, acc1, ptr, lid, .base = 0, .format = PIPE_FORMAT_R32_UINT);
+   nir_pop_if(&b, if1);
+
+   nir_validate_shader(b.shader, "before identical-cond coalesce");
+   EXPECT_EQ(count_ifs(b.shader), 2u);
+   EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+   nir_validate_shader(b.shader, "after identical-cond coalesce");
+
+   nir_block *entry = nir_start_block(b.impl);
+   EXPECT_EQ(count_alu_op_in_block(entry, nir_op_ior), 0u);
+
+   EXPECT_TRUE(nir_opt_if_evaluate_condition(b.shader));
+   EXPECT_TRUE(nir_opt_dead_cf(b.shader));
+   nir_validate_shader(b.shader, "after evaluate-condition cleanup");
+   EXPECT_EQ(count_ifs(b.shader), 1u);
+
+   ralloc_free(b.shader);
+}
+
 } // namespace
