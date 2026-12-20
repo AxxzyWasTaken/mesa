@@ -2617,19 +2617,24 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
             hk_cdm_visibility_flush(dev, cs, true);
          } else if (dev->host_alias.dynamic &&
                     agx_chip_is_agx3d(dev->dev.chip) &&
+                    !hk_cdm_visible_completion(dev) &&
                     cs->current == cs->strong_flush_end &&
                     cs->current != cs->memory_flush_end) {
             hk_cdm_note_alias_site(cmd, cs);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
-          * completion in firmware, which a weak tail reports before the
-          * stream's writes are visible, end the stream with the strong
-          * memory-scoped flush, upgrading the weak record in place, and say
-          * so in the command (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
+          * completion in firmware, which a weak or device-scoped tail reports
+          * before the stream's writes are globally visible, end the stream
+          * with the strong memory-scoped flush, upgrading the trailing barrier
+          * in place, and say so in the command
+          * (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
           */
          if (hk_cdm_visible_completion(dev)) {
-            if (cs->current == cs->weak_barrier_end)
+            if (cs->current == cs->weak_barrier_end ||
+                (agx_chip_is_agx3d(dev->dev.chip) &&
+                 cs->current == cs->strong_flush_end &&
+                 cs->current != cs->memory_flush_end))
                hk_cdm_visibility_flush(dev, cs, true);
             cs->visible_completion = cs->current == cs->strong_flush_end &&
                                      cs->current == cs->memory_flush_end;

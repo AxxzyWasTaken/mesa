@@ -882,7 +882,8 @@ hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
 static inline bool
 hk_cdm_visible_completion(const struct hk_device *dev)
 {
-   return agx_chip_g17_m5(dev->dev.chip) &&
+   return (agx_chip_g17_m5(dev->dev.chip) ||
+           agx_chip_is_agx3d(dev->dev.chip)) &&
           (dev->dev.params.features &
            DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
 }

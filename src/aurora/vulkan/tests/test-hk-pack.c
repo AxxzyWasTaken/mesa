@@ -636,6 +636,13 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G18G;
    T("G18G: non-M5 HAL300 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   T("G18G without visible completion: hk_cdm_visible_completion is false",
+     !hk_cdm_visible_completion(dev));
+   dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   T("G18G with visible completion: visible completion boundary",
+     hk_cdm_visible_completion(dev) &&
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION);
+   dev->dev.params.features = 0;
 
    uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t g18_term_size =
