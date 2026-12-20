@@ -2120,6 +2120,266 @@ check_lod_bias_min_lod_lowering(void)
    ralloc_free(vs);
 }
 
+static void
+check_fs2cs_raster_and_deriv_regressions(void)
+{
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1. Convexity depth-clip bypass (verts_in_z): dynamic XY triangle lying on
+    *    the far plane z = 1.0, w = 1.0 must not emit per-pixel z_ndc <= 1.0
+    *    clipping that would punch rounding holes inside the triangle. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs_z1");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *addr = nir_iadd(&vb, nir_imm_int64(&vb, 0x10000),
+                               nir_u2u64(&vb, nir_ishl_imm(&vb, vid, 3)));
+      nir_def *xy = nir_load_global_constant(&vb, 2, 32, addr, .align_mul = 8);
+      nir_def *pos = nir_vec4(&vb, nir_channel(&vb, xy, 0),
+                              nir_channel(&vb, xy, 1), nir_imm_float(&vb, 1.0f),
+                              nir_imm_float(&vb, 1.0f));
+      nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_shader *fs = make_test_fs(TEST_FS_UINT_SOLID);
+      struct hk_fs2cs_key key = {
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 1,
+         .rts = {make_rt_key(HK_FS2CS_RT_UINT, 0)},
+      };
+      nir_shader *cs = hk_nir_build_fs2cs(vb.shader, fs, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+      nir_validate_shader(cs, "fs2cs_z1_convex");
+
+      /* With z_i = 1.0, w_i = 1.0, verts_in_z folds to true for both [0, 1]
+       * and [-1, 1] clip conventions, so no fge(1.0f, z_ndc) remains. */
+      bool saw_z_clip_1 = false;
+      nir_foreach_function_impl(impl, cs) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fge &&
+                   nir_src_is_const(alu->src[0].src) &&
+                   nir_src_comp_as_float(alu->src[0].src,
+                                         alu->src[0].swizzle[0]) == 1.0f) {
+                  saw_z_clip_1 = true;
+               }
+            }
+         }
+      }
+      CHECK(!saw_z_clip_1);
+      ralloc_free(cs);
+      ralloc_free(fs);
+      ralloc_free(vb.shader);
+   }
+
+   /* 2. Watertight unscaled edge cofactors: 2x2 cofactor fsub/fmul must carry
+    *    nir_fp_exact so FMA contraction cannot break exact antisymmetry along
+    *    a shared diagonal of projected 2-triangle draws. */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs_proj_quad");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *addr = nir_iadd(&vb, nir_imm_int64(&vb, 0x20000),
+                               nir_u2u64(&vb, nir_ishl_imm(&vb, vid, 4)));
+      nir_def *pos = nir_load_global_constant(&vb, 4, 32, addr, .align_mul = 16);
+      nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_io_semantics uv_sem = {.location = VARYING_SLOT_VAR0, .num_slots = 1};
+      nir_store_output(&vb, nir_trim_vector(&vb, pos, 2), nir_imm_int(&vb, 0),
+                       .io_semantics = uv_sem, .write_mask = 0x3,
+                       .src_type = nir_type_float32);
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      /* 2a. With implicit-LOD texture op, slow branch emits two vote_any
+       *     guarded per-triangle passes so shuffle_xor never crosses t0/t1. */
+      nir_shader *fs_tex = make_test_fs(TEST_FS_AFFINE_TEX);
+      struct hk_fs2cs_key key = {
+         .num_verts = 6,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 1,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      nir_shader *cs_tex =
+         hk_nir_build_fs2cs(vb.shader, fs_tex, &key, vbo_rs, NULL);
+      CHECK(cs_tex != NULL);
+      nir_validate_shader(cs_tex, "fs2cs_proj_2tri_tex");
+
+      unsigned exact_fadd_sub = 0;
+      unsigned vote_any_count = 0;
+      unsigned txd_count = 0;
+      nir_foreach_function_impl(impl, cs_tex) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu) {
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if ((alu->op == nir_op_fsub || alu->op == nir_op_fadd) &&
+                      (alu->fp_math_ctrl & nir_fp_exact))
+                     exact_fadd_sub++;
+               } else if (instr->type == nir_instr_type_intrinsic) {
+                  if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_vote_any)
+                     vote_any_count++;
+               } else if (instr->type == nir_instr_type_tex) {
+                  if (nir_instr_as_tex(instr)->op == nir_texop_txd)
+                     txd_count++;
+               }
+            }
+         }
+      }
+      /* 9 exact 2x2 cofactors per triangle x 2 triangles = 18 exact adds/subs. */
+      CHECK(exact_fadd_sub >= 18);
+      /* Two subgroup-uniform per-triangle passes, each with its own txd. */
+      CHECK(vote_any_count == 2);
+      CHECK(txd_count == 2);
+      ralloc_free(cs_tex);
+      ralloc_free(fs_tex);
+
+      /* 2b. Without implicit derivatives, 2-tri slow branch stays single-pass
+       *     with zero vote_any overhead. */
+      nir_shader *fs_solid = make_test_fs(TEST_FS_UINT_SOLID);
+      key.rts[0] = make_rt_key(HK_FS2CS_RT_UINT, 0);
+      nir_shader *cs_solid =
+         hk_nir_build_fs2cs(vb.shader, fs_solid, &key, vbo_rs, NULL);
+      CHECK(cs_solid != NULL);
+      nir_validate_shader(cs_solid, "fs2cs_proj_2tri_solid");
+      unsigned solid_votes = 0;
+      nir_foreach_function_impl(impl, cs_solid) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_vote_any)
+                  solid_votes++;
+            }
+         }
+      }
+      CHECK(solid_votes == 0);
+      ralloc_free(cs_solid);
+      ralloc_free(fs_solid);
+      ralloc_free(vb.shader);
+   }
+
+   /* 3. Per-channel affine plane invariance: packed varying slot with a
+    *    non-affine saddle in .x and an affine plane in .y forces the slow
+    *    branch, yet channel .y still folds to the exact same affine plane as
+    *    the fast branch (no t0/t1 bcsel on .y). */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs_mixed_pack");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *is_x = nir_ine_imm(&vb, nir_iand_imm(&vb, vid, 1), 0);
+      nir_def *is_y = nir_ine_imm(&vb, nir_iand_imm(&vb, vid, 2), 0);
+      nir_def *px = nir_bcsel(&vb, is_x, nir_imm_float(&vb, 1.0f),
+                              nir_imm_float(&vb, -1.0f));
+      nir_def *py = nir_bcsel(&vb, is_y, nir_imm_float(&vb, 1.0f),
+                              nir_imm_float(&vb, -1.0f));
+      nir_def *pos =
+         nir_vec4(&vb, px, py, nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+      nir_io_semantics pos_sem = {.location = VARYING_SLOT_POS, .num_slots = 1};
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0), .io_semantics = pos_sem,
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+
+      /* .x = saddle (1,0,0,1), .y = affine (0,0,1,1) packed into VAR0.xy. */
+      nir_def *ch_x = nir_bcsel(&vb, nir_ieq(&vb, is_x, is_y),
+                                nir_imm_float(&vb, 1.0f),
+                                nir_imm_float(&vb, 0.0f));
+      nir_def *ch_y = nir_bcsel(&vb, is_y, nir_imm_float(&vb, 1.0f),
+                                nir_imm_float(&vb, 0.0f));
+      nir_io_semantics v0_sem = {.location = VARYING_SLOT_VAR0, .num_slots = 1};
+      nir_store_output(&vb, nir_vec2(&vb, ch_x, ch_y), nir_imm_int(&vb, 0),
+                       .io_semantics = v0_sem, .write_mask = 0x3,
+                       .src_type = nir_type_float32);
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_mixed_pack");
+      nir_def *bary =
+         nir_load_barycentric_pixel(&fb, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *v = nir_load_interpolated_input(
+         &fb, 2, 32, bary, nir_imm_int(&fb, 0), .io_semantics = v0_sem,
+         .dest_type = nir_type_float32);
+      nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+      nir_store_output(&fb,
+                       nir_vec4(&fb, nir_channel(&fb, v, 0),
+                                nir_channel(&fb, v, 1),
+                                nir_imm_float(&fb, 0.0f),
+                                nir_imm_float(&fb, 1.0f)),
+                       nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_shader_gather_info(fb.shader, fb.impl);
+
+      struct hk_fs2cs_key key = {
+         .num_verts = 4,
+         .topology = HK_FS2CS_TOPO_TRI_STRIP,
+         .rt_count = 1,
+         .pbe_set = 1,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      nir_shader *cs =
+         hk_nir_build_fs2cs(vb.shader, fb.shader, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+      nir_validate_shader(cs, "fs2cs_mixed_pack");
+
+      /* Find the slow-branch bindless_image_store and verify channel 0 (saddle)
+       * selects per-triangle values while channel 1 (affine) carries the
+       * dispatch-uniform affine-plane fast path (ffma) in its true arm. */
+      nir_if *top_if = find_first_top_if(cs);
+      struct exec_list *slow_cf =
+         top_if ? &top_if->else_list : &nir_shader_get_entrypoint(cs)->body;
+      bool checked_store = false;
+      foreach_list_typed(nir_cf_node, node, node, slow_cf) {
+         if (node->type != nir_cf_node_if)
+            continue;
+         nir_if *store_if = nir_cf_node_as_if(node);
+         foreach_list_typed(nir_cf_node, sn, node, &store_if->then_list) {
+            if (sn->type != nir_cf_node_block)
+               continue;
+            nir_foreach_instr(instr, nir_cf_node_as_block(sn)) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+                  continue;
+               /* Slow branch wraps out_val in vec4 bcsel(covered, out, clear). */
+               nir_alu_instr *cov_sel = nir_def_as_alu_or_null(intr->src[3].ssa);
+               CHECK(cov_sel && cov_sel->op == nir_op_bcsel);
+               nir_alu_instr *vec =
+                  nir_def_as_alu_or_null(cov_sel->src[1].src.ssa);
+               CHECK(vec && vec->op == nir_op_vec4);
+               /* Both channels have a dispatch-uniform bcsel(use_aff, aff, slow),
+                * where the affine arm is an ffma plane; verify they do NOT share
+                * the exact same use_aff condition (channel 0 saddle != channel 1
+                * affine). */
+               nir_alu_instr *r_aff_sel =
+                  nir_def_as_alu_or_null(vec->src[0].src.ssa);
+               nir_alu_instr *g_aff_sel =
+                  nir_def_as_alu_or_null(vec->src[1].src.ssa);
+               CHECK(r_aff_sel && r_aff_sel->op == nir_op_bcsel);
+               CHECK(g_aff_sel && g_aff_sel->op == nir_op_bcsel);
+               CHECK(r_aff_sel->src[0].src.ssa != g_aff_sel->src[0].src.ssa);
+               nir_alu_instr *g_aff =
+                  nir_def_as_alu_or_null(g_aff_sel->src[1].src.ssa);
+               CHECK(g_aff && g_aff->op == nir_op_ffma);
+               checked_store = true;
+            }
+         }
+      }
+      CHECK(checked_store);
+      ralloc_free(cs);
+      ralloc_free(fb.shader);
+      ralloc_free(vb.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -2143,6 +2403,7 @@ main(void)
    check_attachment_layout_feedback_guard();
    check_cs_coalesceable_guards();
    check_lod_bias_min_lod_lowering();
+   check_fs2cs_raster_and_deriv_regressions();
 
    glsl_type_singleton_decref();
    return 0;
