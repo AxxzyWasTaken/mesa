@@ -2502,6 +2502,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
          rm |= HK_SYNC_GFX_FRAG;
       if (sq == HK_SYNC_VDM && cmd->sync.frag_img_barrier_vtx_max_vdm)
          rm |= HK_SYNC_GFX_IMG;
+      if (sq == HK_SYNC_CDM && cmd->sync.cdm_ro_img_barrier_count)
+         rm |= HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG;
       summary.req_mask[sq] = rm;
       summary.last_mask[sq] = lm;
    }
@@ -2642,6 +2644,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_render_pack_end_cmd(cmd);
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
       hk_sync_assign_submit_slots(cmd);

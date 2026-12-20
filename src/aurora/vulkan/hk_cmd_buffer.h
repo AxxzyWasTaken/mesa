@@ -8201,7 +8201,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (hk_sync_load_hazard_frag(dev) &&
+   if ((hk_sync_load_hazard_frag(dev) ||
+        unlikely(cmd->sync.cdm_ro_img_barrier_count)) &&
        cs->sync.read_img_bloom != UINT64_MAX &&
        (pre_raster_complex ||
         (hw_vs &&
@@ -8232,10 +8233,13 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->sync.read_img_bloom |= gfx_bloom;
       }
    }
-   if (unlikely(cmd->sync.frag_img_barrier_count)) {
+   if (unlikely(cmd->sync.frag_img_barrier_count ||
+                cmd->sync.cdm_ro_img_barrier_count)) {
+      const uint64_t def_bloom =
+         cmd->sync.frag_img_barrier_bloom | cmd->sync.cdm_ro_img_barrier_bloom;
       if (!fs || cmd->in_meta || cs->sync.read_img_bloom == UINT64_MAX)
          hk_sync_frag_images(cmd, cs, UINT64_MAX);
-      else if (cs->sync.read_img_bloom & cmd->sync.frag_img_barrier_bloom)
+      else if (cs->sync.read_img_bloom & def_bloom)
          hk_sync_frag_images(cmd, cs, cs->sync.read_img_bloom);
    }
 }

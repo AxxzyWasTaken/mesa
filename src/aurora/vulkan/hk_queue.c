@@ -16207,7 +16207,8 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
 static bool
 hk_cmd_is_barrierless_empty(const struct hk_cmd_buffer *cmd)
 {
-   if (!hk_pack_is_empty_bridge(cmd) || cmd->sync.att_barrier_vdm)
+   if (!hk_pack_is_empty_bridge(cmd) || cmd->sync.att_barrier_vdm ||
+       cmd->sync.cdm_ro_img_barrier_count)
       return false;
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {

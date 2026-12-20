@@ -805,6 +805,14 @@ struct hk_sync_frag_img_barrier {
    bool vtx_img;
 };
 
+#define HK_SYNC_CDM_RO_IMG_BARRIERS 16
+
+struct hk_sync_cdm_ro_img_barrier {
+   struct hk_cs *cdm_cut;
+   uint64_t img_bloom;
+   uint16_t cdm_prior;
+};
+
 /* Per-command-buffer state. */
 struct hk_sync_state {
    uint32_t next_seq;
@@ -993,6 +1001,16 @@ struct hk_sync_state {
    uint64_t frag_img_barrier_bloom;
    struct hk_cs *frag_img_barrier_max_vdm;
    struct hk_cs *frag_img_barrier_vtx_max_vdm;
+   /* Bounded deferred table for compute-write -> read-only layout transitions
+    * whose dstStageMask omits graphics stages. Entries stay deferred until a
+    * draw's read_img_bloom or vertex image bloom matches
+    * (hk_sync_frag_images() / hk_sync_vertex_images*()), a meta/out-of-pass
+    * render runs, the table overflows, or hk_sync_fold_cdm_ro_img_barriers()
+    * folds them at command-buffer end. */
+   uint8_t cdm_ro_img_barrier_count;
+   uint16_t cdm_ro_img_barrier_prior;
+   uint64_t cdm_ro_img_barrier_bloom;
+   struct hk_cs *cdm_ro_img_barrier_max_cdm;
    /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
     * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,
     * srcStageMask = NONE or attachment-only paired with a color-attachment
@@ -1062,6 +1080,8 @@ struct hk_sync_state {
    struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
    struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
    struct hk_sync_frag_img_barrier frag_img_barriers[HK_SYNC_FRAG_IMG_BARRIERS];
+   struct hk_sync_cdm_ro_img_barrier
+      cdm_ro_img_barriers[HK_SYNC_CDM_RO_IMG_BARRIERS];
 };
 
 #define HK_SYNC_RETIRED_RING 64
@@ -1576,6 +1596,7 @@ void hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
                                uint64_t va_start, uint64_t va_end);
 void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
 void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
+void hk_sync_fold_cdm_ro_img_barriers(struct hk_cmd_buffer *cmd);
 void hk_sync_frag_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          uint64_t read_bloom);
 void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
