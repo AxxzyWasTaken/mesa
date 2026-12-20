@@ -1084,10 +1084,44 @@ hk_float64_spv = custom_target(
   depfile : 'float64_spv.h.d',
 )
 
+# Cache compatibility follows the compiler and serialized ABI. Include the
+# target ABI and build defines because several cache records contain C structs.
+hk_compiler_id = custom_target(
+  'hk_compiler_id',
+  input : [
+    files_libcompiler, builtin_types_h, builtin_types_c, ir_expression_operation_h,
+    custom_targets_libnir, spirv_info, vtn_gather_types_c, vtn_generator_ids_h,
+    agx_pack, agx_opcodes_h, agx_opcodes_c, agx_builder_h, agx_nir_algebraic_c,
+    agx3_tables_c, libagx, libagx_shaders, libpoly_shaders, u_format_gen_h,
+    shader_stats_h, hk_bvh_spv, hk_float64_spv, hk_drirc, vk_api_xml,
+    vulkan_runtime_files, vk_physical_device_features, vk_physical_device_properties,
+    files(
+      '../../gallium/auxiliary/util/u_debug_describe.h',
+      '../../gallium/auxiliary/util/u_debug_refcnt.h',
+      '../../gallium/auxiliary/util/u_inlines.h',
+      '../../gallium/auxiliary/util/u_prim.h',
+      '../../gallium/auxiliary/util/u_upload_mgr.h',
+      '../../virtio/vdrm/vdrm.h', '../../virtio/virtio-gpu/drm_hw.h',
+      '../../vulkan/wsi/wsi_common.h',
+    ),
+  ],
+  output : 'hk_compiler_id.h',
+  depfile : 'hk_compiler_id.d',
+  command : [
+    prog_python, files('hk_compiler_id.py'), '@OUTPUT@', '@DEPFILE@',
+    host_machine.system(), host_machine.cpu_family(), host_machine.endian(),
+    sizeof_pointer, cc.get_id(), cc.version(), cpp.get_id(), cpp.version(),
+    get_option('buildtype'), get_option('b_ndebug'), pre_args, borealis_lto_args,
+    dep_spirv_tools.found() ? dep_spirv_tools.version() : 'no-spirv-tools',
+    get_option('c_args'), get_option('cpp_args'), '--', '@INPUT@',
+  ],
+)
+
 libhk = static_library(
   'hk',
   [
     hk_entrypoints,
+    hk_compiler_id,
     hk_drirc,
     hk_float64_spv,
     hk_files,
@@ -1268,6 +1302,8 @@ if with_tests
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory']),
     suite : ['asahi'])
+  test('hk_compiler_id', prog_python,
+    args : [files('tests/test-hk-compiler-id.py')], suite : ['asahi'])
   test('hk_cache_identity', executable('hk_cache_identity_test',
     files('tests/test-hk-cache-identity.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

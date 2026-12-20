@@ -200,9 +200,9 @@ void hk_layout_identity(const struct agx_device *dev,
                         uint8_t uuid[VK_UUID_SIZE]);
 
 /* pipelineCacheUUID (and shaderBinaryUUID) and the disk cache's driver flags:
- * the build, the generation contract, the compiler flags, the codegen
+ * the compiler ABI, the generation contract, the compiler flags, the codegen
  * environment and the kernel's feature bits. */
-void hk_cache_identity(const uint8_t build_sha[32],
+void hk_cache_identity(const uint8_t compiler_id[32],
                        const struct agx_device *dev, uint64_t compiler_flags,
                        uint64_t env_hash, uint8_t uuid[VK_UUID_SIZE],
                        uint64_t *disk_cache_id);

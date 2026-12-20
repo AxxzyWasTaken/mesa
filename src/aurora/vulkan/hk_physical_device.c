@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_gpu_waits.h"
+#include "hk_compiler_id.h"
 #include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_physical_device.h"
 
@@ -113,7 +114,7 @@ hk_layout_identity(const struct agx_device *dev, uint8_t uuid[VK_UUID_SIZE])
 }
 
 void
-hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
+hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
                   uint64_t compiler_flags, uint64_t env_hash,
                   uint8_t uuid[VK_UUID_SIZE], uint64_t *disk_cache_id)
 {
@@ -121,10 +122,14 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
    _mesa_blake3_init(&blake3_ctx);
 
    static_assert(BLAKE3_KEY_LEN == 32);
-   _mesa_blake3_update(&blake3_ctx, build_sha, BLAKE3_KEY_LEN);
+   _mesa_blake3_update(&blake3_ctx, compiler_id, BLAKE3_KEY_LEN);
    hk_hash_device_generation_contract(&blake3_ctx, dev);
    _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
    _mesa_blake3_update(&blake3_ctx, &env_hash, sizeof(env_hash));
+
+   /* Multi-cluster AGX2 lowers coherent image accesses through memory. */
+   _mesa_blake3_update(&blake3_ctx, &dev->params.num_clusters_total,
+                       sizeof(dev->params.num_clusters_total));
 
    /* The kernel's feature bits select code paths at compile time: M5 native
     * traversal or software ray queries, compute resources, RT-only render
@@ -156,7 +161,7 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
    memcpy(uuid, blake3, VK_UUID_SIZE);
 
    /* The disk cache follows the same identity as pipelineCacheUUID: the
-    * build, the device's generation contract and kernel features, the
+    * compiler ABI, the device's generation contract and kernel features, the
     * compiler flags and the codegen environment.
     */
    memcpy(disk_cache_id, blake3, sizeof(*disk_cache_id));
@@ -2496,10 +2501,8 @@ hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
-   struct hk_instance *instance = hk_physical_device_instance(pdev);
-
    uint64_t disk_cache_id;
-   hk_cache_identity(instance->driver_build_sha, &pdev->dev,
+   hk_cache_identity(hk_compiler_id, &pdev->dev,
                      hk_physical_device_compiler_flags(pdev),
                      hk_codegen_env_hash(),
                      pdev->vk.properties.pipelineCacheUUID, &disk_cache_id);
@@ -2514,17 +2517,15 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 
    assert(len == sizeof(renderer) - 2);
 
-   /* The driver id names the single-file cache directory: keep it to the
-    * 20-byte build-id (40 hex digits), not the zero-padded 32-byte buffer.
-    * Steam records single-file cache directories as "L7:<driver id>" cut
-    * to 64 characters and prunes directories that match no bucket, so a
-    * longer id would get the live cache deleted.
+   /* Steam truncates single-file cache buckets ("L7:<driver id>") at
+    * 64 characters. Keep the existing 40 hex digits. Per-device flags
+    * partition the entries within this compiler's directory.
     */
-   const unsigned id_bytes = 20;
-   static_assert(sizeof(instance->driver_build_sha) >= 20);
-   char timestamp[2 * 20 + 1];
-   mesa_bytes_to_hex(timestamp, instance->driver_build_sha, id_bytes);
-   pdev->vk.disk_cache = disk_cache_create(renderer, timestamp, disk_cache_id);
+   char driver_id[2 * 20 + 1];
+   mesa_bytes_to_hex(driver_id, hk_compiler_id, 20);
+   /* A single game's compiled variants can exceed the 1 GiB default. */
+   pdev->vk.disk_cache = disk_cache_create_with_default_size(
+      renderer, driver_id, disk_cache_id, UINT64_C(4) << 30);
    if (pdev->vk.disk_cache != NULL) {
       hk_border_emulation_recall(pdev);
       hk_min_lod_emulation_recall(pdev);

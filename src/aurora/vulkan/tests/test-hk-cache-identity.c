@@ -69,6 +69,7 @@ main(void)
 
    struct agx_device dev = {.chip = AGX_CHIP_G13G};
    dev.params.gpu_generation = 13;
+   dev.params.num_clusters_total = 1;
    dev.params.gpu_variant = 'G';
    dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
 
@@ -87,8 +88,13 @@ main(void)
       CHECK(layout_same(&dev, &other));
    }
 
-   /* The rest of the identity: build, compiler flags, environment, and the
-    * generation contract (which also moves the layout UUID). */
+   struct agx_device multi = dev;
+   multi.params.num_clusters_total = 2;
+   CHECK(both_differ(base, identity(&multi)));
+   CHECK(layout_same(&dev, &multi));
+
+   /* The compiler ABI, flags, environment and generation contract also
+    * partition the cache. Only the generation contract moves the layout. */
    sha[31] ^= 1;
    CHECK(both_differ(base, identity(&dev)));
    sha[31] ^= 1;
