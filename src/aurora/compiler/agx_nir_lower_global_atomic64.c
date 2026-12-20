@@ -37,6 +37,32 @@
 
 
 static bool
+atomic64_result_unused(const nir_def *def, unsigned depth)
+{
+   if (list_is_empty(&def->uses))
+      return true;
+   if (depth >= 4)
+      return false;
+
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      const nir_instr *parent = nir_src_use_instr(src);
+      const nir_def *parent_def = NULL;
+      if (parent->type == nir_instr_type_phi) {
+         parent_def = &nir_instr_as_phi(parent)->def;
+      } else if (parent->type == nir_instr_type_alu) {
+         parent_def = &nir_instr_as_alu(parent)->def;
+      } else {
+         return false;
+      }
+      if (!atomic64_result_unused(parent_def, depth + 1))
+         return false;
+   }
+   return true;
+}
+
+static bool
 is_minmax_atomic_op(nir_atomic_op op)
 {
    return op == nir_atomic_op_umax || op == nir_atomic_op_umin ||
@@ -162,7 +188,7 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
    const nir_atomic_op rmw_op =
       rmw ? nir_intrinsic_atomic_op(intr) : nir_atomic_op_iadd;
    const bool minmax = rmw && is_minmax_atomic_op(rmw_op);
-   const bool minmax_unused = minmax && list_is_empty(&intr->def.uses);
+   const bool minmax_unused = minmax && atomic64_result_unused(&intr->def, 0);
 
    nir_variable *result_var = NULL;
    if (!store) {

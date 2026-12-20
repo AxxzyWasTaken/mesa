@@ -2434,7 +2434,8 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *desc_address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
    nir_def *valid =
       libagx_pbe_atomic_valid_gen9(b, desc_address, nir_imm_int(b, blocksize_B));
-   nir_def *zero = nir_imm_zero(b, num_comps, bit_size);
+   const bool result_used = !list_is_empty(&intr->def.uses);
+   nir_def *zero = result_used ? nir_imm_zero(b, num_comps, bit_size) : NULL;
 
    nir_push_if(b, valid);
    nir_def *address = nir_bindless_image_texel_address(
@@ -2451,7 +2452,10 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    nir_pop_if(b, NULL);
 
    b->shader->info.use_lowered_image_to_global = true;
-   nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   if (result_used)
+      nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   else
+      nir_instr_remove(&intr->instr);
    return true;
 }
 

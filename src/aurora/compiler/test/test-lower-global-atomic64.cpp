@@ -511,4 +511,56 @@ TEST(GlobalAtomic64, UnusedMinMaxEarlyOutAndCompile)
    }
 }
 
+TEST(GlobalAtomic64, DeadPhiWrapperStillEnablesMinMaxEarlyOut)
+{
+   /* Predicated image/buffer 64-bit atomics lowered before DCE often leave a
+    * dead nir_if_phi(global, 0) consuming the atomic def. Verify early-out
+    * still triggers when the phi is dead, and does not trigger when used. */
+   for (bool phi_used : {false, true}) {
+      nir_builder b = make_cs("dead_phi_minmax");
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *addr = nir_iadd(&b, nir_imm_int64(&b, 0x2000000),
+                               nir_u2u64(&b, nir_ishl_imm(&b, idx, 3)));
+      nir_def *val = nir_u2u64(&b, idx);
+      nir_def *zero = nir_imm_int64(&b, 0);
+
+      nir_push_if(&b, nir_ine_imm(&b, idx, 0));
+      nir_def *res = nir_global_atomic(&b, 64, addr, val,
+                                       .atomic_op = nir_atomic_op_umax);
+      nir_pop_if(&b, NULL);
+      nir_def *phi = nir_if_phi(&b, res, zero);
+      if (phi_used) {
+         nir_store_global(&b, phi, nir_iadd_imm(&b, addr, 1024),
+                          .write_mask = 1, .align_mul = 8);
+      }
+
+      ASSERT_TRUE(agx_nir_lower_global_atomic64(b.shader, kLockRootOffset));
+      nir_validate_shader(b.shader, "dead_phi_minmax");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 32),
+                phi_used ? 3u : 5u);
+      ralloc_free(b.shader);
+   }
+
+   /* An ALU result consumed only by a nir_if condition (if_use) is live and
+    * must NOT trigger the unused-result early-out. */
+   {
+      nir_builder b = make_cs("if_cond_use_minmax");
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *addr = nir_iadd(&b, nir_imm_int64(&b, 0x2000000),
+                               nir_u2u64(&b, nir_ishl_imm(&b, idx, 3)));
+      nir_def *val = nir_u2u64(&b, idx);
+      nir_def *old = nir_global_atomic(&b, 64, addr, val,
+                                       .atomic_op = nir_atomic_op_umax);
+      nir_push_if(&b, nir_ieq_imm(&b, old, 0));
+      nir_store_global(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, addr, 1024),
+                       .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_lower_global_atomic64(b.shader, kLockRootOffset));
+      nir_validate_shader(b.shader, "if_cond_use_minmax");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_global, 32), 3u);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
