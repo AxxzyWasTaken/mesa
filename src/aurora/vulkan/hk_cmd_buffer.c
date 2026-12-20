@@ -1246,6 +1246,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->control_streams);
    /* Freshly zalloc'd command buffers already match post-reset state. */
    cmd->g17p_pristine = true;
+   cmd->sync_pass_records_monotonic = true;
 
    *cmd_buffer_out = &cmd->vk;
 

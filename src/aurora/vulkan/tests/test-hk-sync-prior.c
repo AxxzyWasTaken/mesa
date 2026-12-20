@@ -11258,6 +11258,373 @@ test_alias_bit_exact_va_bloom(void)
    }
 }
 
+static void
+test_pass_footprints_reverse_scan(void)
+{
+   const VkRect2D area_full = {{0, 0}, {64, 64}};
+   const VkRect2D area_partial = {{0, 0}, {20, 20}};
+   const VkMemoryBarrier2 att_only_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo att_only_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &att_only_mb,
+   };
+   int img_a = 1, img_b = 2, img_c = 3, img_d = 4;
+
+   /* 1. Multi-pass reverse scan with VDM + CDM records: selects latest
+    * overlapping VDM and CDM passes and maintains monotonic/has_cdm flags. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("hk_sync_reset sets monotonic=true and has_cdm=false",
+        cmd->sync_pass_records_monotonic && !cmd->sync_pass_has_cdm);
+
+      /* Pass 1: VDM partial on img_a */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      (void)r1;
+
+      /* Pass 2: VDM partial on img_b (unrelated) */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_b, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      (void)r2;
+
+      /* Pass 3: VDM partial on img_a (latest VDM overlap) */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("vdm-only passes stay monotonic with has_cdm=false",
+        cmd->sync_pass_records_monotonic && !cmd->sync_pass_has_cdm);
+
+      /* Flushed CDM fill on img_a (earliest CDM overlap) */
+      struct list_head *after_r3 = &r3->node;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *c1 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      hk_sync_flushed_fill(cmd, after_r3, &img_a, 64, 64);
+      T("cdm flushed fill sets has_cdm=true and keeps monotonic=true",
+        cmd->sync_pass_records_monotonic && cmd->sync_pass_has_cdm);
+
+      /* Later flushed CDM fill on img_a (latest CDM overlap) */
+      struct list_head *after_c1 = &c1->node;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *c2 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      hk_sync_flushed_fill(cmd, after_c1, &img_a, 64, 64);
+
+      /* Trailing unrelated VDM pass on img_c */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_c, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r4 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      (void)r4;
+
+      /* Query pass on img_a: must pick r3 (VDM) and c2 (CDM). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      T("reverse scan picks latest VDM and CDM overlapping passes",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r3 &&
+        cmd->sync.pass_tile_wait[HK_SYNC_CDM] == c2 &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+   }
+
+   /* 2. Whole-tile frag vs non-whole VDM ordering with load_hazard_frag. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = true;
+
+      /* r1: partial on img_a */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r2: whole-tile load on img_a (later than r1) */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Query whole-tile load on img_a: must NOT early-break on r2's frag,
+       * must find both wait[VDM]==r1 and frag==r2. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("whole-tile later pass sets frag without hiding earlier partial VDM wait",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1 &&
+        cmd->sync.pass_tile_wait_frag == r2);
+      struct hk_cs *r3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Query again after r3 (another whole-tile load): frag advances to r3
+       * while wait[VDM] remains r1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("second whole-tile pass advances frag while preserving partial wait[VDM]",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1 &&
+        cmd->sync.pass_tile_wait_frag == r3);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r4: partial on img_a supersedes earlier whole-tile frag waits. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_partial,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r4 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("later partial pass supersedes earlier whole-tile frag wait",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r4 &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Same-stream mixed whole+partial records in both orders yield
+       * wait[VDM]==r_mix and frag==NULL. */
+      for (unsigned order = 0; order < 2; ++order) {
+         struct hk_cmd_buffer *c_mix = new_cmd();
+         hk_sync_reset(c_mix);
+         ((struct hk_device *)c_mix->vk.base.device)->load_hazard_frag = true;
+
+         hk_sync_begin_rendering(c_mix, false);
+         if (order == 0) {
+            hk_sync_pass_footprint(c_mix, &img_a, 0, 0, 1, 64, 64, area_partial,
+                                   false, false);
+            hk_sync_pass_footprint(c_mix, &img_b, 0, 0, 1, 64, 64, area_full,
+                                   false, true);
+         } else {
+            hk_sync_pass_footprint(c_mix, &img_b, 0, 0, 1, 64, 64, area_full,
+                                   false, true);
+            hk_sync_pass_footprint(c_mix, &img_a, 0, 0, 1, 64, 64, area_partial,
+                                   false, false);
+         }
+         hk_sync_pass_footprints_done(c_mix);
+         struct hk_cs *r_mix = add(c_mix, false);
+         hk_sync_end_rendering(c_mix, false);
+
+         hk_sync_begin_rendering(c_mix, false);
+         hk_sync_pass_footprint(c_mix, &img_a, 0, 0, 1, 64, 64, area_full,
+                                false, true);
+         hk_sync_pass_footprint(c_mix, &img_b, 0, 0, 1, 64, 64, area_full,
+                                false, true);
+         hk_sync_pass_footprints_done(c_mix);
+         T("same-stream mixed whole+partial yields full wait and NULL frag",
+           c_mix->sync.pass_tile_wait[HK_SYNC_VDM] == r_mix &&
+           c_mix->sync.pass_tile_wait_frag == NULL);
+         hk_sync_end_rendering(c_mix, false);
+      }
+   }
+
+   /* 3. Tile bloom rejection vs hit and pass_any_preserve pre-filter. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+
+      /* Prior non-preserving full-tile write on img_a mip 0. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Current non-preserving full-tile write on img_a mip 0: neither side
+       * preserves, so pass_any_preserve pre-filter skips it cleanly. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      T("non-preserving passes reject tile hazard",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Preserving pass on disjoint mip (img_a mip 1) and disjoint image
+       * (img_d mip 0): rejected by bloom/predicate. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 1, 0, 1, 32, 32,
+                             (VkRect2D){{0, 0}, {32, 32}}, false, true);
+      hk_sync_pass_footprint(cmd, &img_d, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("disjoint mip and image rejected by bloom pre-filter",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Preserving pass on matching img_a mip 0: bloom hits and waits on r1. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                             false, true);
+      hk_sync_pass_footprints_done(cmd);
+      T("matching image+mip hits bloom and waits on r1",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r1);
+      hk_sync_end_rendering(cmd, false);
+   }
+
+   /* 4. VA-range pre-filter: disjoint vs overlap + conservative inexact prior. */
+   {
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      hk_sync_reset(cmd);
+
+      /* r1: [0x100000, 0x180000) */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_a, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r2: [0x300000, 0x380000) */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_b, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x300000, 0x380000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      /* Disjoint [0x200000, 0x280000): skipped by [pass_va_min, pass_va_max). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_c, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      T("disjoint VA range has NULL pass_att_wait",
+        cmd->sync.pass_att_wait == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Multi-attachment bounding box overlapping r2's VA range. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_c, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x050000, 0x080000);
+      hk_sync_pass_footprint_va(cmd, &img_d, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x340000, 0x3c0000);
+      hk_sync_pass_footprints_done(cmd);
+      T("multi-attachment VA bounding box finds overlapping r2",
+        cmd->sync.pass_att_wait == r2);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Overlap with r1 only. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_d, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x140000, 0x190000);
+      hk_sync_pass_footprints_done(cmd);
+      T("overlapping VA range finds r1",
+        cmd->sync.pass_att_wait == r1);
+      hk_sync_end_rendering(cmd, false);
+
+      /* Inexact prior record must NOT be skipped by the VA pre-filter. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint(cmd, &img_d, 0, 0, 1, 64, 64, area_full,
+                             false, false);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      cmd->sync.att_barrier_vdm = r3;
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_c, 0, 0, 1, 64, 64, area_full,
+                                false, false, true, 0x500000, 0x580000);
+      hk_sync_pass_footprints_done(cmd);
+      T("inexact prior record bypasses VA pre-filter conservatively",
+        cmd->sync.pass_att_wait == r3);
+      hk_sync_end_rendering(cmd, false);
+   }
+
+   /* 5. Post-records_replace_stream non-monotonic equivalence: hk_sync_merge()
+    * rewrites a later record's `last` to an earlier stream so record order is
+    * [seq 2, seq 4, seq 2]. Reverse scan must NOT break early and must still
+    * select seq 4 (r2) over seq 2 (r1) for tile wait, frag wait, and att_wait. */
+   {
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      hk_sync_reset(cmd);
+      ((struct hk_device *)cmd->vk.base.device)->load_hazard_frag = true;
+
+      /* r1 (seq 2): img_a */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_a, 0, 0, 1, 64, 64, area_partial,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r2 (seq 4): img_b partial */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_b, 0, 0, 1, 64, 64, area_partial,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      /* r3 (seq 6): img_b partial, later merged back into r1 (seq 2). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_b, 0, 0, 1, 64, 64, area_partial,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r3 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+      T("monotonic before hk_sync_merge", cmd->sync_pass_records_monotonic);
+
+      /* Merge r3 back into r1: records now have last=[r1, r2, r1]. */
+      hk_sync_merge(cmd, r1, r3);
+      list_del(&r3->node);
+      T("hk_sync_merge clears sync_pass_records_monotonic",
+        !cmd->sync_pass_records_monotonic);
+      /* Advance att_barrier_vdm to r2 so both r1 and r2 are eligible. */
+      cmd->sync.att_barrier_vdm = r2;
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img_b, 0, 0, 1, 64, 64, area_partial,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      T("non-monotonic reverse scan still selects higher-seq r2 over trailing r1",
+        cmd->sync.pass_tile_wait[HK_SYNC_VDM] == r2 &&
+        cmd->sync.pass_att_wait == r2 &&
+        cmd->sync.pass_tile_wait_frag == NULL);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_reset(cmd);
+      T("hk_sync_reset restores monotonic=true after non-monotonic CB",
+        cmd->sync_pass_records_monotonic && !cmd->sync_pass_has_cdm);
+   }
+}
+
 int
 main(void)
 {
@@ -13099,6 +13466,7 @@ main(void)
    test_pre_gfx_wait_all_clears_narrowing();
    test_alias_bit_exact_va_bloom();
    test_m5_fs2cs_compute_coalesce();
+   test_pass_footprints_reverse_scan();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

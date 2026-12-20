@@ -382,6 +382,9 @@ struct hk_sync_footprint {
 struct hk_sync_pass_record {
    struct hk_sync_footprint fp;
    struct hk_cs *first, *last;
+   /* Precomputed tile_bloom_mask(&fp) for O(1) rejection in
+    * hk_sync_pass_footprints_done(). */
+   uint64_t tile_bloom;
 };
 
 /* A footprint of an earlier submission on this queue and the queue timeline

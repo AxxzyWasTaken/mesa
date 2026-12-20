@@ -2353,6 +2353,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             .fp = src_recs[i].fp,
             .first = src_recs[i].first ? cs : NULL,
             .last = src_recs[i].last ? cs : NULL,
+            .tile_bloom = src_recs[i].tile_bloom,
          };
       }
       packet->sync_pass_records.size -=
@@ -2610,6 +2611,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
             .fp = rec->fp,
             .first = first_copy,
             .last = last_copy,
+            .tile_bloom = rec->tile_bloom,
          };
       }
       assert(rec_idx == rec_count);

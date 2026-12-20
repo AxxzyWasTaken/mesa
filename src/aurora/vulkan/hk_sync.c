@@ -145,6 +145,8 @@ hk_sync_reset(struct hk_cmd_buffer *cmd)
                  "count-guarded arrays must stay at the tail of hk_sync_state");
    memset(&cmd->sync, 0, offsetof(struct hk_sync_state, stamp_copies));
    util_dynarray_clear(&cmd->sync_pass_records);
+   cmd->sync_pass_records_monotonic = true;
+   cmd->sync_pass_has_cdm = false;
 }
 
 #define TILE_BUCKETS 256
@@ -389,6 +391,35 @@ hk_sync_load_hazard_frag(const struct hk_device *dev)
    return dev && dev->load_hazard_frag;
 }
 
+static void
+sync_pass_record_append(struct hk_cmd_buffer *cmd,
+                        const struct hk_sync_footprint *fp,
+                        struct hk_cs *first, struct hk_cs *last)
+{
+   if (cmd->sync_pass_records.size == 0) {
+      cmd->sync_pass_records_monotonic = true;
+      cmd->sync_pass_has_cdm = false;
+   } else if (cmd->sync_pass_records_monotonic && last) {
+      util_dynarray_foreach_reverse(&cmd->sync_pass_records,
+                                    struct hk_sync_pass_record, prev) {
+         if (!prev->last)
+            continue;
+         if (hk_sync_before(last, prev->last))
+            cmd->sync_pass_records_monotonic = false;
+         break;
+      }
+   }
+   if (last && last->type == HK_CS_CDM)
+      cmd->sync_pass_has_cdm = true;
+   const struct hk_sync_pass_record rec = {
+      .fp = *fp,
+      .first = first,
+      .last = last,
+      .tile_bloom = tile_bloom_mask(fp),
+   };
+   util_dynarray_append(&cmd->sync_pass_records, rec);
+}
+
 void
 hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
 {
@@ -398,7 +429,7 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
        (!st->pass_fp_exact || !st->pass_fp_count || cmd->state.uses_events)) {
       att_wait = st->att_barrier_vdm;
    }
-   if (!cmd->sync_pass_records.size) {
+   if (!cmd->sync_pass_records.size || !st->pass_fp_count) {
       memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
       st->pass_tile_wait_frag = NULL;
       st->pass_att_wait = att_wait;
@@ -410,26 +441,51 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
    const bool check_att = st->att_barrier_vdm && !att_wait;
    uint64_t pass_sr_bloom = 0;
    uint64_t pass_tr_bloom = 0;
-   if (check_att) {
-      for (unsigned i = 0; i < st->pass_fp_count; ++i) {
-         if (!st->pass_fp[i].va_exact || !st->pass_fp[i].war_eligible)
-            continue;
-         const uint64_t fp_bloom = hk_sync_image_bloom(st->pass_fp[i].va_start);
-         if (st->pass_fp[i].shader_read_layout)
-            pass_sr_bloom |= fp_bloom;
-         if (st->att_transition_vdm && (st->att_transition_bloom & fp_bloom))
-            pass_tr_bloom |= fp_bloom;
+   uint64_t pass_tile_bloom = 0;
+   bool pass_any_preserve = false;
+   bool pass_any_partial = false;
+   uint64_t pass_va_min = UINT64_MAX;
+   uint64_t pass_va_max = 0;
+   bool pass_all_va_exact = true;
+   for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+      const struct hk_sync_footprint *fp = &st->pass_fp[i];
+      pass_tile_bloom |= tile_bloom_mask(fp);
+      pass_any_preserve |= fp->preserve;
+      pass_any_partial |= fp->partial;
+      if (check_att) {
+         if (fp->va_exact) {
+            pass_va_min = MIN2(pass_va_min, fp->va_start);
+            pass_va_max = MAX2(pass_va_max, fp->va_end);
+            if (fp->war_eligible) {
+               const uint64_t fp_bloom = hk_sync_image_bloom(fp->va_start);
+               if (fp->shader_read_layout)
+                  pass_sr_bloom |= fp_bloom;
+               if (st->att_transition_vdm &&
+                   (st->att_transition_bloom & fp_bloom))
+                  pass_tr_bloom |= fp_bloom;
+            }
+         } else {
+            pass_all_va_exact = false;
+         }
       }
    }
-   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record, rec) {
+   const bool monotonic = cmd->sync_pass_records_monotonic;
+   const bool has_cdm = cmd->sync_pass_has_cdm;
+   util_dynarray_foreach_reverse(&cmd->sync_pass_records,
+                                 struct hk_sync_pass_record, rec) {
+      if (monotonic && wait[HK_SYNC_VDM] &&
+          (!has_cdm || wait[HK_SYNC_CDM]) &&
+          (!check_att || att_wait))
+         break;
       if (!rec->last)
          continue;
       const unsigned sq = hk_sync_sq(rec->last);
-      const bool need_tile = !wait[sq] || rec->last->sync.seq > wait[sq]->sync.seq;
+      const bool need_tile =
+         !wait[sq] || hk_sync_before(wait[sq], rec->last);
       const bool need_att =
          check_att && rec->last->type == HK_CS_VDM &&
          rec->last->sync.seq <= st->att_barrier_vdm->sync.seq &&
-         (!att_wait || rec->last->sync.seq > att_wait->sync.seq);
+         (!att_wait || hk_sync_before(att_wait, rec->last));
       if (!need_tile && !need_att)
          continue;
       if (need_att) {
@@ -439,7 +495,9 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
             war_bloom |= pass_tr_bloom;
          if (rec->last->sync.read_img_bloom & war_bloom) {
             att_wait = hk_sync_later(att_wait, rec->last);
-         } else {
+         } else if (!rec->fp.va_exact || !pass_all_va_exact ||
+                    (rec->fp.va_start < pass_va_max &&
+                     pass_va_min < rec->fp.va_end)) {
             for (unsigned i = 0; i < st->pass_fp_count; ++i) {
                if (footprints_overlap_att(&rec->fp, &st->pass_fp[i])) {
                   att_wait = hk_sync_later(att_wait, rec->last);
@@ -449,6 +507,15 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
          }
       }
       if (!need_tile)
+         continue;
+      if (!pass_any_preserve && !rec->fp.preserve)
+         continue;
+      if (rec->tile_bloom &&
+          (pass_tile_bloom & rec->tile_bloom) != rec->tile_bloom)
+         continue;
+      if (frag_ok && rec->last->type == HK_CS_VDM && frag &&
+          !hk_sync_before(frag, rec->last) &&
+          !rec->fp.partial && !pass_any_partial)
          continue;
       /* A render that shares only whole, loaded tiles with the instance
        * needs the fragment half ordered (hk_sync_stream_created()). */
@@ -464,7 +531,7 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
       if (frag_ok && whole && rec->last->type == HK_CS_VDM)
          frag = hk_sync_later(frag, rec->last);
       else
-         wait[sq] = rec->last;
+         wait[sq] = hk_sync_later(wait[sq], rec->last);
    }
    memcpy(st->pass_tile_wait, wait, sizeof(wait));
    /* A wait of both halves on a later render covers it. */
@@ -485,14 +552,8 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
    struct hk_cs *last = st->pass_tile_last;
 
    if (st->pass_fp_count && first && last) {
-      for (unsigned i = 0; i < st->pass_fp_count; ++i) {
-         const struct hk_sync_pass_record rec = {
-            .fp = st->pass_fp[i],
-            .first = first,
-            .last = last,
-         };
-         util_dynarray_append(&cmd->sync_pass_records, rec);
-      }
+      for (unsigned i = 0; i < st->pass_fp_count; ++i)
+         sync_pass_record_append(cmd, &st->pass_fp[i], first, last);
    }
 
    st->pass_fp_count = 0;
@@ -507,6 +568,7 @@ static void
 records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
                        struct hk_cs *to, bool drop_singleton)
 {
+   bool replaced_last = false;
    util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
                          rec) {
       if (drop_singleton && rec->first == from && rec->last == from) {
@@ -515,8 +577,17 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       }
       if (rec->first == from)
          rec->first = to;
-      if (rec->last == from)
+      if (rec->last == from) {
          rec->last = to;
+         replaced_last = true;
+      }
+   }
+   if (replaced_last) {
+      if (to && to->type == HK_CS_CDM)
+         cmd->sync_pass_has_cdm = true;
+      if (!to || to->sync.seq != from->sync.seq ||
+          to->sync.pre_seq != from->sync.pre_seq)
+         cmd->sync_pass_records_monotonic = false;
    }
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       if (cmd->sync.pass_tile_wait[sq] == from)
@@ -5353,12 +5424,7 @@ hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
    cmd->sync.epoch++;
    hk_sync_stream_wait(first, wait);
 
-   const struct hk_sync_pass_record rec = {
-      .fp = fp,
-      .first = first,
-      .last = last,
-   };
-   util_dynarray_append(&cmd->sync_pass_records, rec);
+   sync_pass_record_append(cmd, &fp, first, last);
 }
 
 void
@@ -7211,12 +7277,7 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    stream_wait_frag(cs, tile_wait);
 
-   const struct hk_sync_pass_record rec = {
-      .fp = fp,
-      .first = cs,
-      .last = cs,
-   };
-   util_dynarray_append(&cmd->sync_pass_records, rec);
+   sync_pass_record_append(cmd, &fp, cs, cs);
 
    const uint64_t dst_bloom = hk_image_att_bloom_cmd(cmd, &dst_image->vk);
    cs->sync.att_bloom |= dst_bloom;
@@ -9775,8 +9836,11 @@ hk_sync_build_lead_ts_detached_cb(
                                         cs_storage),
             .last = find_detached_copy(src_recs[i].last, source, target_cs,
                                        cs_storage),
+            .tile_bloom = src_recs[i].tile_bloom,
          };
       }
+      wrapper->sync_pass_records_monotonic = source->sync_pass_records_monotonic;
+      wrapper->sync_pass_has_cdm = source->sync_pass_has_cdm;
    }
 
    if (count_out)
