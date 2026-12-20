@@ -305,8 +305,12 @@ hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
       ((first * 2654435761u) ^ (first_instance * 2246822519u)) >> 28;
    struct hk_draw_params_cache_entry *entry = &cmd->draw_params_cache[hash];
 
-   if (reuse_enabled && gfx->g17p_draw_params_host_valid) {
-      if (gfx->draw_params &&
+   /* Host validity describes the current binding, which may point at
+    * indirect arguments. Only direct uploads enter the recording's cache,
+    * and their pool storage stays immutable until command buffer reset.
+    */
+   if (reuse_enabled) {
+      if (gfx->g17p_draw_params_host_valid && gfx->draw_params &&
           gfx->g17p_draw_params_value[0] == first &&
           gfx->g17p_draw_params_value[1] == first_instance) {
          hk_upload_stat(cmd, draw_param_reuses, 1);
@@ -318,6 +322,7 @@ hk_cmd_upload_draw_params(struct hk_cmd_buffer *cmd, uint32_t first,
                  entry->first_instance == first_instance)) {
          gfx->draw_params = entry->addr;
          memcpy(gfx->g17p_draw_params_value, params, sizeof(params));
+         gfx->g17p_draw_params_host_valid = true;
          hk_upload_stat(cmd, draw_param_reuses, 1);
          return;
       }
@@ -349,8 +354,10 @@ hk_cmd_upload_draw_id(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    struct hk_draw_id_cache_entry *entry =
       &cmd->draw_id_cache[draw_id & (ARRAY_SIZE(cmd->draw_id_cache) - 1u)];
 
-   if (reuse_enabled && gfx->g17p_draw_id_host_valid) {
-      if (gfx->g17p_draw_id_value == draw_id && gfx->draw_id_ptr) {
+   /* As for draw parameters, losing the binding preserves cached uploads. */
+   if (reuse_enabled) {
+      if (gfx->g17p_draw_id_host_valid && gfx->g17p_draw_id_value == draw_id &&
+          gfx->draw_id_ptr) {
          hk_upload_stat(cmd, draw_id_reuses, 1);
          return;
       }
@@ -359,6 +366,7 @@ hk_cmd_upload_draw_id(struct hk_cmd_buffer *cmd, uint32_t draw_id)
                  entry->draw_id == draw_id)) {
          gfx->draw_id_ptr = entry->addr;
          gfx->g17p_draw_id_value = draw_id;
+         gfx->g17p_draw_id_host_valid = true;
          hk_upload_stat(cmd, draw_id_reuses, 1);
          return;
       }

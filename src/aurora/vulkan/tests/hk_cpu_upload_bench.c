@@ -207,7 +207,8 @@ correctness(struct fixture *f)
    cmd->state.gfx.draw_params = 0x600000;
    cmd->state.gfx.g17p_draw_params_host_valid = false;
    hk_cmd_upload_draw_params(cmd, (uint32_t)-7, 3);
-   CHECK(cmd->state.gfx.draw_params != 0x600000);
+   CHECK(cmd->state.gfx.draw_params == params);
+   CHECK(cmd->state.gfx.g17p_draw_params_host_valid);
    hk_cmd_upload_draw_params(cmd, 9, 4);
    CHECK(data[0] == (uint32_t)-7 && data[1] == 3);
    hk_cmd_upload_draw_id(cmd, 65535);
@@ -1164,8 +1165,8 @@ reuse_correctness(struct fixture *f)
    f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
 
    const enum agx_chip upload_reuse_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1177,10 +1178,22 @@ reuse_correctness(struct fixture *f)
       CHECK(cmd->state.gfx.draw_params == params);
       CHECK(cmd->state.upload_stats.draw_param_uploads == 1);
       CHECK(cmd->state.upload_stats.draw_param_reuses == 1);
-      /* Indirect draw invalidation forces a fresh direct upload. */
+      /* An indirect draw leaves stale matching host values. Restore the
+       * direct address without reading or reusing the indirect pointer. */
+      const uint32_t params_off = cmd->uploader.main.offset;
+      cmd->state.gfx.draw_params = 0x600000;
       cmd->state.gfx.g17p_draw_params_host_valid = false;
       hk_cmd_upload_draw_params(cmd, 7, 3);
+      CHECK(cmd->state.gfx.draw_params == params);
+      CHECK(cmd->state.gfx.g17p_draw_params_host_valid);
+      CHECK(cmd->uploader.main.offset == params_off);
+      CHECK(cmd->state.upload_stats.draw_param_reuses == 2);
+
+      /* (7, 5) hashes to the same slot as (7, 3). */
+      cmd->state.gfx.g17p_draw_params_host_valid = false;
+      hk_cmd_upload_draw_params(cmd, 7, 5);
       CHECK(cmd->state.gfx.draw_params != params);
+      CHECK(cmd->state.upload_stats.draw_param_uploads == 2);
       const uint64_t params2 = cmd->state.gfx.draw_params;
       hk_cmd_upload_draw_params(cmd, 7, 4);
       CHECK(cmd->state.gfx.draw_params != params2);
@@ -1192,8 +1205,23 @@ reuse_correctness(struct fixture *f)
       CHECK(cmd->state.gfx.draw_id_ptr == id);
       CHECK(cmd->state.upload_stats.draw_id_uploads == 1);
       CHECK(cmd->state.upload_stats.draw_id_reuses == 1);
-      hk_cmd_upload_draw_id(cmd, 1235);
+      /* A shader without DrawID drops the current binding. */
+      const uint32_t id_off = cmd->uploader.main.offset;
+      cmd->state.gfx.draw_id_ptr = 0;
+      cmd->state.gfx.g17p_draw_id_host_valid = false;
+      hk_cmd_upload_draw_id(cmd, 1234);
+      CHECK(cmd->state.gfx.draw_id_ptr == id);
+      CHECK(cmd->state.gfx.g17p_draw_id_host_valid);
+      CHECK(cmd->uploader.main.offset == id_off);
+      CHECK(cmd->state.upload_stats.draw_id_reuses == 2);
+
+      cmd->state.gfx.g17p_draw_id_host_valid = false;
+      hk_cmd_upload_draw_id(cmd, 1234 + ARRAY_SIZE(cmd->draw_id_cache));
       CHECK(cmd->state.gfx.draw_id_ptr != id);
+      CHECK(cmd->state.upload_stats.draw_id_uploads == 2);
+      const uint64_t id2 = cmd->state.gfx.draw_id_ptr;
+      hk_cmd_upload_draw_id(cmd, 1235);
+      CHECK(cmd->state.gfx.draw_id_ptr != id2);
 
       const uint64_t data = hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
       CHECK(data != 0);
@@ -1218,9 +1246,13 @@ reuse_correctness(struct fixture *f)
    reset(f);
    CHECK(cmd->state.gfx.descriptors.uploaded_root.gpu == 0);
    CHECK(cmd->state.constant_data[MESA_SHADER_VERTEX].id == 0);
+   /* A new recording must upload even the last keys of the previous one. */
    CHECK(!cmd->state.gfx.g17p_draw_params_host_valid);
-   hk_cmd_upload_draw_params(cmd, 7, 3);
+   CHECK(!cmd->state.gfx.g17p_draw_id_host_valid);
+   hk_cmd_upload_draw_id(cmd, 1235);
+   hk_cmd_upload_draw_params(cmd, 7, 4);
    hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
+   CHECK(cmd->state.upload_stats.draw_id_uploads == 1);
    CHECK(cmd->state.upload_stats.draw_param_uploads == 1);
    CHECK(cmd->state.upload_stats.constant_uploads == 1);
 
