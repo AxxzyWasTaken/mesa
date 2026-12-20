@@ -7686,7 +7686,7 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               bool task)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!linked ||
+   if (!s || !linked ||
        (agx_chip_gen1_mesh(dev->dev.chip)
           ? !linked->b.g17p_compiler_d_valid
           : (!agx_chip_g17_m5(dev->dev.chip) ||
@@ -7747,9 +7747,16 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          return 0;
       goto refused;
    }
+   const struct agx_bo *bo = linked->b.bo;
+   const uint32_t entry = linked->b.entry_offset;
+   if (!bo || !bo->va || entry > bo->size ||
+       linked->b.size > bo->size - entry || linked->b.size > UINT32_MAX ||
+       bo->va->addr > UINT64_MAX - entry)
+      goto refused;
+
    struct agx3_g17p_graphics_program_desc d = {
       .usc_clusters = dev->dev.params.num_clusters_total,
-      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .shader_va = bo->va->addr + entry,
       .uniform_ranges = ranges, .uniform_range_count = count,
       .shader_binary_size = linked->b.size,
       /* The thread-private frame also holds returned atomic words
@@ -7764,14 +7771,16 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    size_t bound;
    if (!agx3_g17g_graphics_program_bound(dev->dev.chip, ranges, count, &bound))
       goto refused;
-   struct agx_ptr allocation = hk_pool_usc_alloc(cmd, bound, 64);
+   struct agx_ptr allocation =
+      hk_pool_usc_alloc(cmd, bound, AGX_IOTO_PROGRAM_ALIGNMENT);
    if (!allocation.cpu)
       return 0;
    d.program_va = allocation.gpu;
-   struct agx3_g17p_graphics_program program;
-   if (!agx3_g17g_mesh_program_generate(dev->dev.chip, &d, object, &program))
+   size_t written;
+   if (!agx3_g17g_mesh_program_upload(dev->dev.chip, &d, object,
+                                      allocation.cpu, bound, &written))
       goto refused;
-   memcpy(allocation.cpu, program.bytes, program.length);
+
    return allocation.gpu;
 refused:
    mesa_loge("native mesh/object program refused: object=%u", object);

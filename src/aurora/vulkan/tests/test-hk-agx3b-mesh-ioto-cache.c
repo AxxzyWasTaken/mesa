@@ -1114,9 +1114,103 @@ test_inline_push_bypass_lru_demote(void)
    printf("PASS test_inline_push_bypass_lru_demote\n");
 }
 
+/* Only the test builds a reference program. Check the bytes at the actual
+ * USC address, including the alignment gap and unused allocation tail.
+ */
+static void
+check_m5_upload(struct test_fixture *f, bool object, bool task,
+                const struct agx3_ioto_uniform_range *ranges, size_t count)
+{
+   struct hk_shader *s = object ? &f->obj_s : &f->mesh_s;
+   struct hk_linked_shader *linked = object ? &f->obj_linked : &f->mesh_linked;
+   struct hk_uploader *usc = &f->cmd.uploader.usc;
+   const uint32_t before = usc->offset;
+   const uint32_t offset = align(before, AGX_IOTO_PROGRAM_ALIGNMENT);
+   const uint64_t va =
+      hk_upload_native_mesh_program(&f->cmd, s, linked, object, task);
+   CHECK(va == usc->base + offset);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   const enum agx_chip chip = f->dev.dev.chip;
+   size_t bound;
+   CHECK(agx3_g17g_graphics_program_bound(chip, ranges, count, &bound));
+   CHECK(usc->offset == offset + bound && usc->offset <= usc->capacity);
+   const struct agx3_g17p_graphics_program_desc d = {
+      .usc_clusters = f->dev.dev.params.num_clusters_total,
+      .program_va = va,
+      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = count,
+      .shader_binary_size = linked->b.size,
+      .scratch_size = linked->b.scratch_size,
+      .nr_gprs = linked->b.nr_gprs,
+      .compiler_d_valid = linked->b.g17p_compiler_d_valid,
+      .compiler_d = linked->b.g17p_compiler_d,
+      .threadgroup_memory_size_B = s->b.info.local_size,
+   };
+   struct agx3_g17p_graphics_program reference;
+   CHECK(agx3_g17g_mesh_program_generate(chip, &d, object, &reference));
+   CHECK(reference.length && reference.length <= bound);
+   CHECK(memcmp(f->ioto_map + offset, reference.bytes, reference.length) == 0);
+   for (size_t i = before; i < offset; ++i)
+      CHECK(f->ioto_map[i] == 0xa5);
+   for (size_t i = offset + reference.length; i < usc->offset; ++i)
+      CHECK(f->ioto_map[i] == 0xa5);
+}
+
+static void
+test_m5_mesh_upload(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = f.pdev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.cmd.state.gfx.root = UINT64_C(0x60000000);
+   f.cmd.state.gfx.mesh.grid = UINT64_C(0x70000000);
+   f.obj_s.info.agx3_uses_root = true;
+
+   struct hk_uploader *usc = &f.cmd.uploader.usc;
+   usc->map = f.ioto_map;
+   usc->base = f.arena_va.addr;
+   usc->capacity = f.arena_va.size_B;
+   memset(usc->map, 0xa5, usc->capacity);
+   usc->offset = 1;
+
+   const struct agx3_ioto_uniform_range mesh[] = {
+      {4, 12, f.cmd.state.gfx.root},
+      {64, 8, f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
+   };
+   check_m5_upload(&f, false, false, mesh, ARRAY_SIZE(mesh));
+
+   /* The implicit object loads a pointer to the grid. An API task shader
+    * instead loads its root and constants and uses threadgroup memory. */
+   const struct agx3_ioto_uniform_range object[] = {{0, 4, f.main_va.addr}};
+   check_m5_upload(&f, true, false, object, ARRAY_SIZE(object));
+   CHECK(memcmp(f.main_map, &f.cmd.state.gfx.mesh.grid, sizeof(uint64_t)) == 0);
+   f.obj_s.b.info.local_size = 64;
+   const struct agx3_ioto_uniform_range task[] = {
+      {0, 4, f.cmd.state.gfx.root},
+      {16, 4, f.obj_code_va.addr + f.obj_s.b.info.rodata.offset},
+   };
+   check_m5_upload(&f, true, true, task, ARRAY_SIZE(task));
+
+   /* A linked binary extending past its BO must fail before allocation. */
+   const uint32_t before = usc->offset;
+   f.mesh_linked.b.size = f.mesh_linked_bo.size - f.mesh_linked.b.entry_offset + 1;
+   CHECK(!hk_upload_native_mesh_program(&f.cmd, &f.mesh_s, &f.mesh_linked,
+                                         false, false));
+   CHECK(f.cmd.vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   CHECK(usc->offset == before);
+   for (size_t i = before; i < usc->capacity; ++i)
+      CHECK(f.ioto_map[i] == 0xa5);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
+   test_m5_mesh_upload();
    test_mesh_and_object_loader_caching();
    test_g17p_mesh_object_nir_fastpath();
    test_vdm_mesh_state_elision();

@@ -112,6 +112,13 @@ bool agx3_g17g_graphics_program_generate(
 bool agx3_g17g_mesh_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    bool object, struct agx3_g17p_graphics_program *program);
+/* Native mesh/object programs without a constant program. The CPU byte
+ * buffer and length must be separate from the inputs and each other. Only
+ * program_va requires USC alignment. On success only the used prefix is
+ * written. On failure neither output is modified. */
+bool agx3_g17g_mesh_program_upload(
+   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
+   bool object, void *dst, size_t capacity, size_t *written);
 bool agx3_g17g_compute_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program *program);
