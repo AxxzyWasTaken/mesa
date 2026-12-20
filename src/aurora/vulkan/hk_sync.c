@@ -4480,7 +4480,7 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
    const uint16_t kinds = stream_kind(cmd, &cmd->current_cs.cs, true);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (dev && agx_chip_hal300_path(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
+   if (dev && hk_fs2cs_supported_chip(dev->dev.chip) && (cs->sync.kind & HK_SYNC_GFX) &&
        (!(kinds & (HK_SYNC_GFX | HK_SYNC_COMPUTE)) ||
         (kinds & ~(HK_SYNC_GFX | HK_SYNC_GFX_MEM | HK_SYNC_COMPUTE)) ||
         cmd->state.as_build_recording)) {

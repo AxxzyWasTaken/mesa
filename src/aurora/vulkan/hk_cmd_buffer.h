@@ -8411,6 +8411,12 @@ struct agx3_ioto_uniform_range;
 bool hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
                            unsigned descriptor_B,
                            struct hk_buffer_address *buffer);
+bool hk_g17p_dma_ranges_with_root(
+   const struct hk_descriptor_state *desc,
+   const struct hk_root_descriptor_table *root_override,
+   const struct hk_shader *s, uint64_t root_ptr,
+   struct agx3_ioto_uniform_range *ranges, size_t max_ranges, size_t *count_io,
+   uint8_t *sources);
 bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
                         const struct hk_shader *s, uint64_t root_ptr,
                         struct agx3_ioto_uniform_range *ranges,

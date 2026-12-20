@@ -2418,11 +2418,12 @@ create_late_sampler_and_tbuf_layout(struct hk_physical_device *pdev)
 }
 
 static void
-test_fs2cs_late_desc_lazy_twin_patch(void)
+test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
+                                              enum hk_fs2cs_block_fmt block_fmt)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
-   fixture_init(f, AGX_CHIP_G17S);
+   fixture_init(f, chip);
    hk_fs2cs_cache_init(&f->dev);
 
    struct hk_descriptor_set_layout *late_layout =
@@ -2468,14 +2469,20 @@ test_fs2cs_late_desc_lazy_twin_patch(void)
    key.topology = HK_FS2CS_TOPO_TRI_LIST;
    key.rt_count = 1;
    key.pbe_set = 1;
+   key.block_fmt = (uint8_t)block_fmt;
    key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
-   key.rts[0].clamp_mode = HK_FS2CS_CLAMP_UNORM;
+   key.rts[0].clamp_mode =
+      block_fmt == HK_FS2CS_BLOCK_F16_4 ? HK_FS2CS_CLAMP_NONE
+                                        : HK_FS2CS_CLAMP_UNORM;
    key.rts[0].write_mask = 0xf;
    key.rts[0].fs_loc = 0;
 
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
    CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+   if (block_fmt != HK_FS2CS_BLOCK_NONE)
+      CHECK(fs2cs_cs->b.info.imageblock_stride ==
+            hk_fs2cs_block_fmt_stride_B(block_fmt));
 
    struct agx_ptr root_alloc =
       hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
@@ -2488,10 +2495,17 @@ test_fs2cs_late_desc_lazy_twin_patch(void)
    memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
 
    void *record = NULL;
-   const uint32_t tiles_x = 8, tiles_y = 8, wg_sz = 8;
-   CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
-                              root_alloc.gpu, tiles_x, tiles_y, wg_sz,
-                              &record));
+   const uint32_t tiles_x = 8, tiles_y = 8;
+   const uint32_t wg_sz = block_fmt != HK_FS2CS_BLOCK_NONE ? 16 : 8;
+   if (agx_chip_g17_m5(chip)) {
+      CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                 root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                 &record));
+   } else {
+      CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                   root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                   &record));
+   }
    CHECK(record != NULL);
 
    struct hk_lazy_twin_ref *vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
@@ -2680,7 +2694,14 @@ main(void)
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17P);
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
-   test_fs2cs_late_desc_lazy_twin_patch();
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_U8NORM_4);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
+                                                 HK_FS2CS_BLOCK_F16_4);
    test_g18g_fs2cs_uniform_dma_no_duplicate();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");

@@ -3039,7 +3039,7 @@ agx_emit_block_image_store(agx_builder *b, nir_intrinsic_instr *instr)
    }
 
    // XXX: how does this possibly work
-   if (format == AGX_FORMAT_F16)
+   if (format == AGX_FORMAT_F16 && !compute_bindless)
       format = AGX_FORMAT_I16;
    else if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
             format == AGX_FORMAT_SRGBA8)

@@ -4296,10 +4296,11 @@ test_as_build_pure_ssbo_weak_barrier(void)
  *   strong flush while retaining fs2cs_dirty_att_bloom; overlapping attachment
  *   barriers emit the strong flush. */
 static void
-test_fs2cs_stream_war_and_disjoint_att_barriers(void)
+test_fs2cs_stream_war_and_disjoint_att_barriers_for_chip(enum agx_chip chip,
+                                                         unsigned arch_gen)
 {
    struct fixture f;
-   fixture_init(&f, AGX_CHIP_G17S, 17, 0);
+   fixture_init(&f, chip, arch_gen, 0);
    f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
    list_inithead(&f.cmd.control_streams);
    f.dev.dev.params.num_clusters_total = 2;
@@ -4422,6 +4423,13 @@ test_fs2cs_stream_war_and_disjoint_att_barriers(void)
    assert(f.cs.fs2cs_dirty_att_bloom == 0);
 
    fixture_fini(&f);
+}
+
+static void
+test_fs2cs_stream_war_and_disjoint_att_barriers(void)
+{
+   test_fs2cs_stream_war_and_disjoint_att_barriers_for_chip(AGX_CHIP_G17S, 17);
+   test_fs2cs_stream_war_and_disjoint_att_barriers_for_chip(AGX_CHIP_G17P, 16);
 }
 
 /* Ray-traversal compute dispatches only read the BVH through the RT unit and

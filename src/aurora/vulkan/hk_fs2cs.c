@@ -15,6 +15,7 @@
 #include "aurora/lib/agx_chip.h"
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_decompress.h"
+#include "hk_agx3b_meta_copy_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -424,6 +425,20 @@ fs2cs_shader_has_late_lazy_source(const struct hk_api_shader *api)
            api->lod_bias_source || api->long_texel_source);
 }
 
+unsigned
+hk_fs2cs_pbe_set(const struct hk_shader *vs, const struct hk_shader *fs)
+{
+   /* hk_compile_nir() resets fs->info.set_count to 0 after
+    * agx_nir_lower_g17p_combined_sampler() collapses a single set-0 sampler,
+    * but fs->fs2cs_nir was serialized before that lowering and still reads
+    * descriptor set 0. Keep pbe_set past set 0 so root_copy.sets[pbe_set]
+    * never clobbers the application's sampled texture set. */
+   const unsigned fs_sets =
+      MAX2((unsigned)fs->info.set_count,
+           fs->info.agx3_combined_sampler_valid ? 1u : 0u);
+   return MAX2((unsigned)vs->info.set_count, fs_sets);
+}
+
 static bool
 hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
                                struct hk_api_shader **vs_api_out,
@@ -506,7 +521,16 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
    if (!vs || !fs || !vs->fs2cs_nir || !fs->fs2cs_nir)
       return false;
 
-   unsigned pbe_set = MAX2(vs->info.set_count, fs->info.set_count);
+   /* AGX3B lazy storage-image decompression runs in hk_cmd_draw.c via
+    * hk_g17p_storage_flush_dirty_gfx(), which hk_fs2cs_try_defer_draw()
+    * bypasses. Refuse FS2CS when either shader uses storage images so the
+    * draw takes the normal graphics path and flushes any dirty compressed
+    * COLOR_ATTACHMENT | STORAGE targets before imageLoad. */
+   if (dev->g17p_storage_decomp.enabled &&
+       (hk_shader_uses_storage_images(vs) || hk_shader_uses_storage_images(fs)))
+      return false;
+
+   unsigned pbe_set = hk_fs2cs_pbe_set(vs, fs);
    if (pbe_set >= HK_MAX_SETS)
       return false;
 
@@ -653,6 +677,19 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       if (rt_fmt == PIPE_FORMAT_NONE) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
          return false;
+      }
+      if (agx_chip_native_agx3(dev->dev.chip)) {
+         const struct ail_layout *layout = &image->planes[0].layout;
+         if (layout->compressed && !att->g17p_uncompressed_eot) {
+            if (render->color_att_count != 1 ||
+                !iview->planes[0].eot_pbe_valid ||
+                layout->tiling != AIL_TILING_GPU ||
+                layout->policy == AIL_LAYOUT_POLICY_M5 ||
+                hk_fs2cs_block_fmt_for_pipe(rt_fmt) == HK_FS2CS_BLOCK_NONE) {
+               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+               return false;
+            }
+         }
       }
       rt_fmts[i] = rt_fmt;
    }
@@ -973,7 +1010,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    key.topology = topo;
    key.indexed = cmd->state.fs2cs.indexed ? 1 : 0;
    key.rt_count = (uint8_t)rt_count;
-   key.pbe_set = (uint8_t)MAX2(vs->info.set_count, fs->info.set_count);
+   key.pbe_set = (uint8_t)hk_fs2cs_pbe_set(vs, fs);
 
    const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
    const bool supports_compressed_pbe =
@@ -985,6 +1022,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    bool rt_needs_dst[HK_FS2CS_MAX_RTS] = {false};
    bool rt_agx2_compressed[HK_FS2CS_MAX_RTS] = {false};
    enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
+   bool use_block_store = false;
 
    for (unsigned i = 0; i < rt_count; ++i) {
       if (dyn->cal.color_map[i] >= HK_FS2CS_MAX_RTS) {
@@ -1005,8 +1043,26 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          return false;
       }
       const struct ail_layout *layout = &image->planes[0].layout;
-      if (!supports_compressed_pbe &&
-          ail_is_level_logically_compressed(layout, iview->vk.base_mip_level)) {
+      if (agx_chip_native_agx3(dev->dev.chip)) {
+         if (layout->compressed && !att->g17p_uncompressed_eot) {
+            if (rt_count != 1 || !iview->planes[0].eot_pbe_valid ||
+                layout->tiling != AIL_TILING_GPU ||
+                layout->policy == AIL_LAYOUT_POLICY_M5) {
+               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+               return false;
+            }
+            const enum hk_fs2cs_block_fmt bfmt =
+               hk_fs2cs_block_fmt_for_pipe(rt_fmt);
+            if (bfmt == HK_FS2CS_BLOCK_NONE) {
+               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+               return false;
+            }
+            use_block_store = true;
+            key.block_fmt = (uint8_t)bfmt;
+         }
+      } else if (!supports_compressed_pbe &&
+                 ail_is_level_logically_compressed(layout,
+                                                   iview->vk.base_mip_level)) {
          /* Non-Gen10 PBE per-pixel image_write cannot safely merge into
           * compressed tiles or initialize arbitrary/zeroed compression
           * metadata. Only admit full-level discarding passes (CLEAR /
@@ -1055,42 +1111,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          .dst_alpha = rt_blend ? (uint8_t)cb.dst_alpha_blend_factor : 0,
       };
    }
-   key.needs_dst_read = any_dst_read ? 1 : 0;
-   key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
-   key.legacy_vbo = !hk_chip_raw_vbo_fetch(dev->dev.chip) ? 1 : 0;
-
-   /* Pack PBE descriptors into descs.pbe[0..rt_count-1]. For RTs that read
-    * dst, pack raw texture descriptors into descs.tex[i] on AGX2, or populate
-    * HAL300 sampled_images heap indices into descs.tex_heap[i].index (read at
-    * HK_FS2CS_TEX_DESC_OFF(i) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET by
-    * agx_nir_lower_g17g_indexed_reads()). */
-   struct hk_fs2cs_desc_table descs = {0};
-   for (unsigned i = 0; i < rt_count; ++i) {
-      if (!hk_image_view_pack_fs2cs_pbe(dev, render->color_att[i].iview,
-                                        &descs.pbe[i])) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
-         return false;
-      }
-      if (rt_needs_dst[i]) {
-         bool tex_ok = agx2
-            ? hk_image_view_pack_fs2cs_tex(dev, render->color_att[i].iview,
-                                           &descs.tex[i])
-            : hk_image_view_get_fs2cs_tex_heap_index(
-                 dev, render->color_att[i].iview, &descs.tex_heap[i].index);
-         if (!tex_ok) {
-            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
-            return false;
-         }
-      }
-   }
-
-   if (!fs2cs_build_vbo_key(gfx, vs, dyn, &key)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_VBO);
-      return false;
-   }
-
-   /* Compute render area, scissor, viewport, and dispatch grid BEFORE compiling
-    * so oversized passes skip compile work completely. */
+   /* Compute render area, scissor, viewport, and dispatch grid BEFORE packing
+    * descriptors or compiling so oversized passes skip all work and AGX3B
+    * compressed block-store knows whether 32x32 tiles straddle renderArea. */
    const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)mip_w);
    const int32_t ra_y0 = CLAMP(render->area.offset.y, 0, (int32_t)mip_h);
    const int32_t ra_x1 =
@@ -1164,6 +1187,61 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
 
+   /* For AGX3B compressed block-store, each 16x16 WG writes a full 32x32 tile
+    * through IMGWBLK (clipped at mip_w/mip_h by PBE). Preserve untouched
+    * pixels via dst texture reads whenever loadOp == LOAD or renderArea does
+    * not align to 32x32 tiles. */
+   if (use_block_store) {
+      const bool ra_aligned = hk_g17p_block_upload_region_aligned(
+         mip_w, mip_h, ra_x0, ra_y0, (uint32_t)(ra_x1 - ra_x0),
+         (uint32_t)(ra_y1 - ra_y0));
+      if (render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          !ra_aligned) {
+         rt_needs_dst[0] = true;
+         any_dst_read = true;
+      }
+   }
+   key.needs_dst_read = any_dst_read ? 1 : 0;
+   key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
+   key.legacy_vbo = !hk_chip_raw_vbo_fetch(dev->dev.chip) ? 1 : 0;
+
+   /* Pack PBE descriptors into descs.pbe[0..rt_count-1]. For RTs that read
+    * dst, pack raw texture descriptors into descs.tex[i] on AGX2, or populate
+    * sampled_images heap indices into descs.tex_heap[i].index (read at
+    * HK_FS2CS_TEX_DESC_OFF(i) + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET by
+    * indexed sampler/read lowering). */
+   struct hk_fs2cs_desc_table descs = {0};
+   for (unsigned i = 0; i < rt_count; ++i) {
+      if (use_block_store) {
+         descs.pbe[i] = render->color_att[i].iview->planes[0].eot;
+      } else {
+         const bool force_uncomp =
+            !supports_compressed_pbe &&
+            (agx2 || render->color_att[i].g17p_uncompressed_eot);
+         if (!hk_image_view_pack_fs2cs_pbe_ex(
+                dev, render->color_att[i].iview, force_uncomp, &descs.pbe[i])) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+            return false;
+         }
+      }
+      if (rt_needs_dst[i]) {
+         const bool tex_ok = agx2
+            ? hk_image_view_pack_fs2cs_tex(dev, render->color_att[i].iview,
+                                           &descs.tex[i])
+            : hk_image_view_get_fs2cs_tex_heap_index(
+                 dev, render->color_att[i].iview, &descs.tex_heap[i].index);
+         if (!tex_ok) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+            return false;
+         }
+      }
+   }
+
+   if (!fs2cs_build_vbo_key(gfx, vs, dyn, &key)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_VBO);
+      return false;
+   }
+
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, vs, fs, &key, &uses_txd);
@@ -1179,11 +1257,16 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
    }
 
-   const uint32_t wg_sz = any_dst_read ? 16u : 8u;
-   const int32_t orig_x = any_dst_read ? (disp_x0 & ~15) : disp_x0;
-   const int32_t orig_y = any_dst_read ? (disp_y0 & ~15) : disp_y0;
-   const uint32_t tiles_x = DIV_ROUND_UP((uint32_t)(disp_x1 - orig_x), wg_sz);
-   const uint32_t tiles_y = DIV_ROUND_UP((uint32_t)(disp_y1 - orig_y), wg_sz);
+   const uint32_t wg_sz = (use_block_store || any_dst_read) ? 16u : 8u;
+   const uint32_t tile_px = use_block_store ? 32u : wg_sz;
+   const int32_t orig_x = use_block_store ? (disp_x0 & ~31)
+                        : any_dst_read    ? (disp_x0 & ~15)
+                                          : disp_x0;
+   const int32_t orig_y = use_block_store ? (disp_y0 & ~31)
+                        : any_dst_read    ? (disp_y0 & ~15)
+                                          : disp_y0;
+   const uint32_t tiles_x = DIV_ROUND_UP((uint32_t)(disp_x1 - orig_x), tile_px);
+   const uint32_t tiles_y = DIV_ROUND_UP((uint32_t)(disp_y1 - orig_y), tile_px);
 
    /* Flush graphics push descriptors, VBO root entries, and VS/FS constants. */
    if (gfx->descriptors.push_dirty)
@@ -1279,6 +1362,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       .index_buffer_addr = ib_addr,
       .index_buffer_range_B = ib_range,
       .index_size_B = ib_size_B,
+      .mip_w = (int32_t)mip_w,
+      .mip_h = (int32_t)mip_h,
    };
    for (unsigned i = 0; i < rt_count; ++i) {
       hk_fs2cs_normalize_clear_color(rt_fmts[i],
@@ -1375,6 +1460,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
           vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut == open_cs) &&
          open_cs->app_dispatch_end == open_cs->current;
       if (overlaps_open_cs || unbarriered_dep) {
+         if (unlikely(open_cs->pending_indirect.size))
+            hk_flush_pending_indirect(cmd, open_cs);
          const bool alias_scope = hk_cmd_alias_scope(cmd);
          if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
             hk_ensure_cs_has_space(cmd, open_cs,
@@ -1393,7 +1480,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       const bool dispatched =
          agx2 ? hk_fs2cs_dispatch_agx2(cmd, open_cs, fs2cs_cs, root_alloc.gpu,
                                        tiles_x, tiles_y, wg_sz)
-              : hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
+         : agx_chip_hal300_path(dev->dev.chip)
+            ? hk_fs2cs_dispatch_m5(cmd, open_cs, fs2cs_cs, &root_copy,
+                                   root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                   &dispatch_record)
+            : hk_fs2cs_dispatch_g17p(cmd, open_cs, fs2cs_cs, &root_copy,
                                      root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                      &dispatch_record);
       if (!dispatched) {
@@ -1402,6 +1493,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       target_cs = open_cs;
+      open_cs->compute_attachments.complete = false;
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
       for (unsigned i = 0; i < rt_count; ++i) {
@@ -1428,7 +1520,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          cdm_cs &&
          (agx2 ? hk_fs2cs_dispatch_agx2(cmd, cdm_cs, fs2cs_cs, root_alloc.gpu,
                                         tiles_x, tiles_y, wg_sz)
-               : hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
+          : agx_chip_hal300_path(dev->dev.chip)
+             ? hk_fs2cs_dispatch_m5(cmd, cdm_cs, fs2cs_cs, &root_copy,
+                                    root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                    &dispatch_record)
+             : hk_fs2cs_dispatch_g17p(cmd, cdm_cs, fs2cs_cs, &root_copy,
                                       root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                       &dispatch_record));
       if (!dispatched) {
@@ -1446,6 +1542,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       target_cs = cdm_cs;
+      cdm_cs->compute_attachments.complete = false;
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)
          cdm_cs->sync.alias_image_render = true;

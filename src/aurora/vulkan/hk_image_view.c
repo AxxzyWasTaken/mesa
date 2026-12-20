@@ -1011,9 +1011,10 @@ hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
 }
 
 bool
-hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
-                             const struct hk_image_view *view,
-                             struct hk_native_pbe_descriptor *out)
+hk_image_view_pack_fs2cs_pbe_ex(struct hk_device *dev,
+                                const struct hk_image_view *view,
+                                bool force_uncompressed,
+                                struct hk_native_pbe_descriptor *out)
 {
    if (!view || view->plane_count != 1 || view->vk.image->samples != 1 ||
        view->vk.image->image_type != VK_IMAGE_TYPE_2D)
@@ -1031,8 +1032,16 @@ hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
       return false;
 
    return pack_pbe(dev, (struct hk_image_view *)view, 0, HK_DESC_USAGE_FS2CS,
-                   out, NULL, NULL,
-                   !hk_chip_supports_compressed_storage_pbe(dev->dev.chip));
+                   out, NULL, NULL, force_uncompressed);
+}
+
+bool
+hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
+                             const struct hk_image_view *view,
+                             struct hk_native_pbe_descriptor *out)
+{
+   return hk_image_view_pack_fs2cs_pbe_ex(
+      dev, view, !hk_chip_supports_compressed_storage_pbe(dev->dev.chip), out);
 }
 
 bool
