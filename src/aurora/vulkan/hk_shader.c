@@ -21790,11 +21790,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       (nir->info.io_lowered ||
        hk_nir_reads_intrinsic(nir, nir_intrinsic_load_num_workgroups));
 
-   if (!mesh_sw_nir && !nir->info.io_lowered &&
+   if (!mesh_sw_nir && !nir->info.io_lowered && !nir->info.internal &&
        nir->info.stage == MESA_SHADER_MESH &&
        nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
        agx_chip_gen1_mesh(dev->dev.chip) &&
-       (vk_features != NULL || twin_of != NULL) &&
        (twin_of
            ? twin_of->conservative_rast_mode
            : hk_conservative_rast_mode(
@@ -22912,9 +22911,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * varying layout is guaranteed identical to the native mesh and fragment
        * shaders; hk_lower_mesh_sw_task_record() rewrites both load_task_payload
        * and load_mesh_payload_address_agx onto the software task record. */
-      if (!mesh_sw_nir && agx_chip_g17_m5(dev->dev.chip) &&
+      if (!mesh_sw_nir && !nir->info.internal &&
+          agx_chip_g17_m5(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
-          (vk_features != NULL || twin_of != NULL) &&
           conservative_mode != 0) {
          mesh_sw_nir = nir_shader_clone(nir, nir);
       }
@@ -23359,8 +23358,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          obj->variants[0].info.mesh.local_size[i] = nir->info.workgroup_size[i];
       nir_shader *task_sw = NULL;
       unsigned task_sw_stride_B = 0;
-      if (agx_chip_g17_m5(dev->dev.chip) &&
-          (vk_features != NULL || twin_of != NULL) &&
+      if (!nir->info.internal && agx_chip_g17_m5(dev->dev.chip) &&
           conservative_mode != 0) {
          task_sw = nir_shader_clone(NULL, nir);
          task_sw_stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
@@ -23443,7 +23441,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       nir_shader *count = NULL, *rast = NULL, *rast_sw = NULL, *pre_gs = NULL;
       const bool need_rast_sw =
-         (vk_features != NULL || twin_of != NULL) && conservative_mode != 0 &&
+         !nir->info.internal && conservative_mode != 0 &&
          u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
 
       struct agx_gen1_ray_query_layout rq_layout =
