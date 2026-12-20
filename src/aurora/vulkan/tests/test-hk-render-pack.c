@@ -4009,34 +4009,17 @@ test_tier2_alias_opt_att_render_pack(void)
 static void
 test_pass_merge_unrelated_image_barrier_unified(void)
 {
-   /* Verify env var escape hatch HK_PASS_MERGE_UNIFIED_EXT (default enabled,
-    * =0 disables, =1/unset enables). */
-   unsetenv("HK_PASS_MERGE_UNIFIED_EXT");
-   hk_pass_merge_unified_ext_set_for_test(-1);
-   T("unified_ext: default enabled when env unset",
-     hk_pass_merge_unified_ext_enabled());
-   setenv("HK_PASS_MERGE_UNIFIED_EXT", "0", 1);
-   hk_pass_merge_unified_ext_set_for_test(-1);
-   T("unified_ext: HK_PASS_MERGE_UNIFIED_EXT=0 disables extension",
-     !hk_pass_merge_unified_ext_enabled());
-   setenv("HK_PASS_MERGE_UNIFIED_EXT", "1", 1);
-   hk_pass_merge_unified_ext_set_for_test(-1);
-   T("unified_ext: HK_PASS_MERGE_UNIFIED_EXT=1 enables extension",
-     hk_pass_merge_unified_ext_enabled());
-   unsetenv("HK_PASS_MERGE_UNIFIED_EXT");
-   hk_pass_merge_unified_ext_set_for_test(1);
-
    /* === Part A: unrelated VkImageMemoryBarrier2 does not set att_available === */
    const VkPipelineStageFlags2 src_att =
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
    const VkAccessFlags2 acc_att_w = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
    T("partA: unrelated local image barrier does not set att_available",
      !hk_pass_merge_image_barrier_makes_att_available(
-        src_att, acc_att_w, true, hk_pass_merge_unified_ext_enabled()));
+        src_att, acc_att_w, true, true));
    T("partA: global/buffer/aliasing/attachment barrier still sets att_available",
      hk_pass_merge_image_barrier_makes_att_available(
-        src_att, acc_att_w, false, hk_pass_merge_unified_ext_enabled()));
-   T("partA: escape hatch restores att_available on unrelated image barrier",
+        src_att, acc_att_w, false, true));
+   T("partA: legacy fallback sets att_available on unrelated image barrier",
      hk_pass_merge_image_barrier_makes_att_available(src_att, acc_att_w, true,
                                                      false));
 
@@ -4164,13 +4147,6 @@ test_pass_merge_unrelated_image_barrier_unified(void)
         tail_why && !strcmp(tail_why, "deferred clear"));
       T("partB: unrelated suffix deferred clear does not block multi-stream head edge",
         head_why == NULL);
-
-      /* Escape hatch disables head-edge deferred-clear narrowing. */
-      hk_pass_merge_unified_ext_set_for_test(0);
-      head_why = hk_render_pack_edge_refusal(mc, false);
-      T("partB: HK_PASS_MERGE_UNIFIED_EXT=0 restores blanket deferred-clear refusal",
-        head_why && !strcmp(head_why, "deferred clear"));
-      hk_pass_merge_unified_ext_set_for_test(1);
 
       /* Negative controls on head edge: targeting head attachment, aliasing
        * head attachment, owning head VDM, NULL image, or external image. */
@@ -4305,14 +4281,7 @@ test_pass_merge_unrelated_image_barrier_unified(void)
         !hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
                                                   img_ov));
 
-      /* 3. Escape hatch: HK_PASS_MERGE_UNIFIED_EXT=0 rejects own CLEAR/DONT_CARE. */
-      hk_pass_merge_unified_ext_set_for_test(0);
-      T("partD: HK_PASS_MERGE_UNIFIED_EXT=0 rejects own UNDEFINED transition",
-        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
-                                                 img_ov));
-      hk_pass_merge_unified_ext_set_for_test(1);
-
-      /* 4. Negative: RESUMING pass ignores loadOp -> MUST reject! */
+      /* 3. Negative: RESUMING pass ignores loadOp -> MUST reject! */
       pass.flags = VK_RENDERING_RESUMING_BIT;
       pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
       T("partD: RESUMING pass rejects even with CLEAR loadOp",

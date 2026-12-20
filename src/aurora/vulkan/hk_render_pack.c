@@ -15,7 +15,6 @@
 #include "util/macros.h"
 #include "util/set.h"
 #include "util/u_atomic.h"
-#include "util/u_debug.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -26,43 +25,6 @@ static_assert(HK_RENDER_PACK_COLORS == HK_MAX_RTS,
 static_assert(AGX_VDM_STREAM_TERMINATE_CORE_LENGTH <=
                  AGX_VDM_STREAM_LINK_CORE_LENGTH,
               "a stream link covers the terminate record it replaces");
-
-static int hk_pass_merge_unified_ext_cache = -1;
-static int hk_pass_merge_local_att_cache = -1;
-
-bool
-hk_pass_merge_unified_ext_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_pass_merge_unified_ext_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_PASS_MERGE_UNIFIED_EXT", true) ? 1 : 0;
-      p_atomic_set(&hk_pass_merge_unified_ext_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_pass_merge_unified_ext_set_for_test(int value)
-{
-   p_atomic_set(&hk_pass_merge_unified_ext_cache, value);
-}
-
-bool
-hk_pass_merge_local_att_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_pass_merge_local_att_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_PASS_MERGE_LOCAL_ATT", true) ? 1 : 0;
-      p_atomic_set(&hk_pass_merge_local_att_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_pass_merge_local_att_set_for_test(int value)
-{
-   p_atomic_set(&hk_pass_merge_local_att_cache, value);
-}
 
 const char *
 hk_render_pack_continues(const struct hk_render_pack_pass *a,
@@ -536,13 +498,12 @@ hk_render_pack_head_chain_replay(const struct hk_render_pack_edges *e,
 {
    if (!e || !stages || !*stages)
       return;
-   const bool unified_ext = hk_pass_merge_unified_ext_enabled();
    for (unsigned k = 0; k < e->head_chain_count; ++k) {
       const struct hk_render_pack_head_chain_edge *edge = &e->head_chain[k];
       if ((*stages & edge->src) == 0)
          continue;
       bool promotes = edge->promotes;
-      if (promotes && edge->image && pass && unified_ext &&
+      if (promotes && edge->image && pass &&
           !hk_render_pack_pass_aliases_image(pass, edge->image))
          promotes = false;
       if (promotes)
@@ -1301,8 +1262,6 @@ hk_render_pack_deferred_clear_blocks_edge(const struct hk_cmd_buffer *cmd,
 {
    if (!cmd->state.deferred_clear_count)
       return false;
-   if (!hk_pass_merge_unified_ext_enabled())
-      return true;
    /* Any deferred clear still pending on a tail edge has not been emitted
     * before the tail render stream and would run after (or modify) it. */
    if (is_tail_edge || !cmd->render_pack.head)
@@ -2825,7 +2784,6 @@ hk_render_pack_pass_aliases_va_ranges_ex(
     * pass's tile contents, so every attachment must stay strictly disjoint
     * from UNDEFINED ALIAS_BIT transitions. */
    const bool allow_self_undef =
-      hk_pass_merge_unified_ext_enabled() &&
       !(pass->flags & VK_RENDERING_RESUMING_BIT) && undef_images &&
       !images_overflow;
    const unsigned n_imgs =

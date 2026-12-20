@@ -11809,8 +11809,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     * wait for; as a render that writes only its attachments it is not. */
    const bool m5_ms_clear = agx_chip_agx3_path(dev->dev.chip) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
-   const bool continued_empty =
-      cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
+   const bool continued_empty = cs->m5_continued_pass;
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
         (continuation || continued_empty ||

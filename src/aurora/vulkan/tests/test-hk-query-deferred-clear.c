@@ -1103,11 +1103,9 @@ test_pass_merge_clear_only_vdm_integration(void)
       &import_mem, 0x30000000, 0x100000, 1024, 1024, VK_FORMAT_R8G8B8A8_UNORM,
       VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, 0, 1, 1);
 
-   hk_pass_merge_unified_ext_set_for_test(1);
-
    /* 1. Intra-CB hk_m5_pass_merge_barrier: unrelated local image barrier keeps
     * att_available=false while still setting ordered=true; overlapping alias,
-    * external image, global memory barrier, and escape hatch set att_available=true. */
+    * external image, and global memory barrier set att_available=true. */
    VkImageMemoryBarrier2 img_bar = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1179,15 +1177,6 @@ test_pass_merge_clear_only_vdm_integration(void)
    hk_m5_pass_merge_barrier(&cmd, &dep_mixed);
    assert(cmd.pass_merge.valid && cmd.pass_merge.ordered &&
           cmd.pass_merge.att_available);
-
-   /* Escape hatch HK_PASS_MERGE_UNIFIED_EXT=0 restores att_available=true on unrelated image. */
-   hk_pass_merge_unified_ext_set_for_test(0);
-   cmd.pass_merge.ordered = false;
-   cmd.pass_merge.att_available = false;
-   hk_m5_pass_merge_barrier(&cmd, &dep_img);
-   assert(cmd.pass_merge.valid && cmd.pass_merge.ordered &&
-          cmd.pass_merge.att_available);
-   hk_pass_merge_unified_ext_set_for_test(1);
 
    /* 2. Cross-CB hk_render_pack_note_barrier on tail & head edges. */
    hk_render_pack_reset(&cmd.render_pack);
@@ -1629,9 +1618,6 @@ test_local_att_narrowing_and_chaining(void)
       VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
       VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_CREATE_ALIAS_BIT, 1, 1);
 
-   hk_pass_merge_unified_ext_set_for_test(1);
-   hk_pass_merge_local_att_set_for_test(1);
-
    /* 1. Intra-CB: vkd3d-proton tiler_renderpass_barriers (COLOR_OUT[COL_W] ->
     * COLOR_OUT[COL_R|COL_W]) + unrelated ShadowMap SRV barrier on an ALIAS_BIT
     * placed RT merges cleanly (att_available stays false, local stages tracked). */
@@ -1766,18 +1752,7 @@ test_local_att_narrowing_and_chaining(void)
    assert(cmd.pass_merge.ordered);
    assert(cmd.pass_merge.att_available);
 
-   /* 3. Runtime A/B toggle HK_PASS_MERGE_LOCAL_ATT=0 restores legacy
-    * immediate att_available=true on tiler_renderpass_barriers. */
-   hk_pass_merge_local_att_set_for_test(0);
-   cmd.pass_merge.ordered = false;
-   cmd.pass_merge.att_available = false;
-   cmd.pass_merge.att_local_avail_stages = 0;
-   hk_m5_pass_merge_barrier(&cmd, &tiler_dep);
-   assert(cmd.pass_merge.att_available);
-   assert(cmd.pass_merge.att_local_avail_stages == 0);
-   hk_pass_merge_local_att_set_for_test(1);
-
-   /* 4. Cross-CB render pack tail/head chaining:
+   /* 3. Cross-CB render pack tail/head chaining:
     * CB A tail has tiler_dep (local-only) -> tail_att_available == false,
     * tail_att_local_avail_stages != 0.
     * CB B head has only shadow_dep (unrelated local image) -> resolves edge to
