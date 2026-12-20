@@ -2767,6 +2767,76 @@ test_g18g_fs2cs_barrier_elision(void)
    free(f);
 }
 
+static void
+test_g18g_preamble_hoist_dispatch(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G18G);
+   f->dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION |
+                                 DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+
+   struct agx_bo *code_bo =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_EXEC | AGX_BO_LOW_VA);
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = code_bo;
+   linked.b.size = 64;
+   linked.b.nr_gprs = 16;
+
+   struct hk_shader preamble_cs = {0};
+   preamble_cs.info.stage = MESA_SHADER_COMPUTE;
+   preamble_cs.b.info.stage = MESA_SHADER_COMPUTE;
+   preamble_cs.b.info.agx3_staging_known = true;
+   preamble_cs.b.info.agx3_staging_halfs = 8;
+   preamble_cs.only_linked = &linked;
+
+   f->cmd.current_cs.pre_gfx = &f->cs;
+   const uint64_t root_va = UINT64_C(0x76000000);
+   const uint64_t out_va = UINT64_C(0x76001000);
+
+   /* 1. With visible completion, G18G emits a memory-scoped flags=5 strong
+    *    flush, marks pre_gfx_writes_preamble, and merges g18 resources. */
+   CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.stats.cmds == 1);
+   CHECK(f->cs.strong_flush_end == f->cs.current);
+   CHECK(f->cs.memory_flush_end == f->cs.strong_flush_end);
+   CHECK(f->cs.pre_gfx_writes_preamble);
+   CHECK(f->cs.g18_compute_resources.version == 2);
+   CHECK(f->cs.g18_compute_resources.registers_16 == 16);
+   CHECK(f->cs.g18_compute_resources.staging_16 == 8);
+   CHECK(f->cs.g18_compute_resources.local_size[0] == 1 &&
+         f->cs.g18_compute_resources.local_size[1] == 1 &&
+         f->cs.g18_compute_resources.local_size[2] == 1);
+   CHECK(!f->cs.g18_dispatch_sealed);
+
+   /* 2. Without visible completion or alias scope, memory_flush_end stays NULL
+    *    while strong_flush_end still tracks the trailing barrier. */
+   f->dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.stats.cmds == 2);
+   CHECK(f->cs.strong_flush_end == f->cs.current);
+   CHECK(f->cs.memory_flush_end == NULL);
+
+   /* 3. Scratch without DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES is refused. */
+   linked.b.scratch_size = 256;
+   f->dev.dev.params.features &= ~DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   CHECK(!hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.stats.cmds == 2);
+   linked.b.scratch_size = 0;
+   f->dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+
+   /* 4. Reaching HK_G18_BATCH_LAUNCHES seals the stream and appends terminate. */
+   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK((uint8_t *)f->cs.current ==
+         (uint8_t *)f->cs.strong_flush_end + AGX3_CDM_STREAM_TERMINATE_SIZE);
+
+   f->cmd.current_cs.pre_gfx = NULL;
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -2807,6 +2877,7 @@ main(void)
                                                  HK_FS2CS_BLOCK_F16_4);
    test_g18g_fs2cs_uniform_dma_no_duplicate();
    test_g18g_fs2cs_barrier_elision();
+   test_g18g_preamble_hoist_dispatch();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

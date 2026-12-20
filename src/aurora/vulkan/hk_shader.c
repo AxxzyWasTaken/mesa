@@ -15694,7 +15694,7 @@ hk_shader_init_vdm_no_cprog(enum agx_chip chip, struct hk_shader *shader)
 {
    memset(&shader->agx3_vdm_state_update_no_cprog, 0,
           sizeof(shader->agx3_vdm_state_update_no_cprog));
-   if (!agx_chip_agx3_path(chip) || agx_chip_is_agx3d(chip) ||
+   if (!agx_chip_agx3_path(chip) ||
        shader->b.info.stage != MESA_SHADER_VERTEX ||
        !shader->b.info.agx3_preamble_hoistable)
       return;
@@ -15706,8 +15706,12 @@ hk_shader_init_vdm_no_cprog(enum agx_chip chip, struct hk_shader *shader)
    compiler_info.preamble_scratch_size = 0;
    compiler_info.preamble_staging_known = false;
    compiler_info.preamble_staging_halfs = 0;
-   hk_agx3_g17p_vertex_program_info(chip, &compiler_info,
-                                    &shader->agx3_vdm_state_update_no_cprog);
+   if (agx_chip_is_agx3d(chip))
+      hk_agx3_g17g_vertex_program_info(chip, &compiler_info,
+                                       &shader->agx3_vdm_state_update_no_cprog);
+   else
+      hk_agx3_g17p_vertex_program_info(chip, &compiler_info,
+                                       &shader->agx3_vdm_state_update_no_cprog);
 }
 
 static void
@@ -19108,7 +19112,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
           shader->b.info.agx3_preamble_in_base_half +
              shader->b.info.agx3_preamble_in_size_halfs <=
              shader->info.agx3_root_uniform + 4u);
-      if (vs_cprog && !agx_chip_is_agx3d(dev->dev.chip) &&
+      if (vs_cprog &&
           shader->b.info.has_preamble &&
           shader->b.info.agx3_preamble_hoistable && hoist_in_ok &&
           shader->agx3_vdm_state_update.source_layout ==
@@ -31038,7 +31042,7 @@ struct hk_shader *
 hk_shader_get_preamble_cs(struct hk_device *dev, struct hk_shader *vs)
 {
    if (!vs || !vs->preamble_nir || !vs->b.info.agx3_preamble_hoistable ||
-       !agx_chip_agx3bc_path(dev->dev.chip))
+       !agx_chip_agx3_path(dev->dev.chip))
       return NULL;
 
    if (p_atomic_read(&vs->preamble_cs_attempted))
