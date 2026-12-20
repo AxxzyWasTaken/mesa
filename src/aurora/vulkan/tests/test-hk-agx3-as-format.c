@@ -901,6 +901,79 @@ check_m5_plan_schedule(void)
    }
 }
 
+static void
+check_m5_static_envelopes(void)
+{
+   /* Two full push blocks and a tail, with adjacent half-open intervals. */
+   enum { N = 2 * HK_M5_STATIC_ENVELOPES + 1 };
+   struct vk_acceleration_structure dst[N] = {0};
+   VkAccelerationStructureBuildGeometryInfoKHR infos[N];
+   struct vk_acceleration_structure_build_state states[N];
+   VkAccelerationStructureGeometryKHR geom = {
+      .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+   };
+   const VkAccelerationStructureGeometryKHR *ptrs[] = {&geom, &geom};
+   VkAccelerationStructureBuildRangeInfoKHR ranges[] = {
+      {.primitiveCount = 1}, {.primitiveCount = 2},
+   };
+   for (unsigned i = 0; i < N; ++i) {
+      dst[i].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+      dst[i].addr = 0x10000 + i * 8192;
+      dst[i].size = 4096;
+      infos[i] = (VkAccelerationStructureBuildGeometryInfoKHR){
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+         .dstAccelerationStructure = vk_acceleration_structure_to_handle(&dst[i]),
+         .geometryCount = 2, .ppGeometries = ptrs,
+         .scratchData.deviceAddress = dst[i].addr + 4096,
+      };
+      states[i] = (struct vk_acceleration_structure_build_state){
+         .build_info = &infos[i], .build_range_infos = ranges,
+         .leaf_node_count = 3, .internal_node_count = 2,
+         .scratch = {.size = 4096, .ir_offset = 1024,
+                     .internal_node_offset = 1024 + 3 * sizeof(struct vk_ir_triangle_node)},
+      };
+   }
+   assert(!hk_m5_can_batch_static_envelopes(states, 0));
+   assert(!hk_m5_can_batch_static_envelopes(states, 1));
+   assert(hk_m5_can_batch_static_envelopes(states, 2));
+   assert(hk_m5_can_batch_static_envelopes(states, HK_M5_STATIC_ENVELOPES));
+   assert(hk_m5_can_batch_static_envelopes(states, N));
+
+   VkAccelerationStructureBuildGeometryInfoKHR *last = &infos[N - 1];
+   const VkAccelerationStructureBuildGeometryInfoKHR saved = *last;
+   last->flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   last->flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   last->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+   assert(hk_m5_can_batch_static_envelopes(states, N));
+   last->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   *last = saved;
+   states[0].indirect_addr = 0x1000;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   states[0].indirect_addr = 0;
+   geom.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+   ranges[1].primitiveCount = 0;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   ranges[1].primitiveCount = 2;
+
+   last->scratchData.deviceAddress++;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   last->scratchData.deviceAddress = (UINT64_C(1) << 48) - 128;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   last->scratchData.deviceAddress = infos[0].scratchData.deviceAddress + 128;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   last->scratchData.deviceAddress = dst[0].addr;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+   *last = saved;
+   dst[N - 1].addr = dst[0].addr;
+   assert(!hk_m5_can_batch_static_envelopes(states, N));
+}
+
 int
 main(void)
 {
@@ -1129,6 +1202,7 @@ main(void)
                  &records_first->refit_encode_direct);
    check_program(&blocks_first->refit_encode_direct_batched,
                  &records_first->refit_encode_direct_batched);
+   check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
 

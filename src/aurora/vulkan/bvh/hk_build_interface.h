@@ -771,6 +771,15 @@ struct hk_agx3_envelope_batch_args {
    uint32_t pad;
 };
 
+/* Static builds have no retained span. A lane needs just the addresses of
+ * its planner output and its own status word. Keep the list in push constants.
+ */
+#define HK_M5_STATIC_ENVELOPES 16u
+struct hk_m5_static_envelope_task {
+   REF(hk_agx3_envelope_job) job;
+   REF(uint32_t) status;
+};
+
 struct hk_m5_envelope_args {
    REF(hk_agx3_envelope_job) jobs;
    REF(uint32_t) status;
