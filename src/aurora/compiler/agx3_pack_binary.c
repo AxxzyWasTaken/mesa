@@ -19696,11 +19696,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * footprint wraps; waiting slot 4 or 5 before allocate_uvb still
              * fails, and waiting slots 1, 4, and 5 (0x19) immediately after
              * allocate_uvb cures both bands without adding any instruction.
-             * Retire any older generation on alloc_mask before the allocation
-             * claims those slots, then wait for the allocation itself. */
+             *
+             * On native AGX3C, wide outputs can overwrite other workgroups'
+             * vertices when the UVB wraps. Even 0x19 occasionally fails at
+             * 64 vertices. Conservatively cover slots 1..5 in the same wait.
+             * Retire older producers on those slots before allocation, then
+             * wait for the allocation itself before issuing UVSTs. */
             const bool alloc_slot = I->op == AGX_OPCODE_ALLOCATE_UVB_M5;
+            const bool native_agx3c =
+               enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d;
             const uint16_t alloc_mask =
-               gen1_mesh ? (1u | 0x08u | 0x10u) : 1u;
+               native_agx3c ? 0x1fu : (gen1_mesh ? 0x19u : 1u);
             if (gen1_mesh) {
                if (alloc_slot) {
                   if (mesh_allocated)
