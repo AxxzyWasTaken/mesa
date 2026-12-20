@@ -325,9 +325,34 @@ block_is_loop_header_span(const struct util_dynarray *loops,
    return false;
 }
 
+static bool
+shader_has_cf_branch_ops(agx_context *ctx)
+{
+   agx_foreach_instr_global(ctx, I) {
+      switch (I->op) {
+      case AGX_OPCODE_IF_ICMP:
+      case AGX_OPCODE_IF_FCMP:
+      case AGX_OPCODE_ELSE_ICMP:
+      case AGX_OPCODE_ELSE_FCMP:
+      case AGX_OPCODE_BREAK_IF_ICMP:
+      case AGX_OPCODE_BREAK_IF_FCMP:
+      case AGX_OPCODE_BREAK:
+      case AGX_OPCODE_POP_EXEC:
+      case AGX_OPCODE_JMP_EXEC_ANY:
+         return true;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
 void
 agx_opt_jmp_none(agx_context *ctx)
 {
+   if (list_is_empty(&ctx->blocks) || !shader_has_cf_branch_ops(ctx))
+      return;
+
    void *mem_ctx = ralloc_context(NULL);
    struct util_dynarray loops, scopes;
    util_dynarray_init(&loops, mem_ctx);
