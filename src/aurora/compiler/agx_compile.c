@@ -16394,6 +16394,19 @@ pre_preamble:
       }
    }
 
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       !nir->info.workgroup_size_variable) {
+      bool wg_origin = false;
+      NIR_PASS(wg_origin, nir, agx_nir_opt_workgroup_origin);
+      if (wg_origin) {
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         pre_fuse_dirty = true;
+      }
+   }
+
    if (preamble_size && agx_preamble_allowed(nir)) {
       /* AGX3 (byte_indices: the AGX3B encoding) has no texture/sampler
        * state-store encoding: its descriptor lowering uses immediate native
