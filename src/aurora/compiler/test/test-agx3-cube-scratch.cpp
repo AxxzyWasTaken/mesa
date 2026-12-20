@@ -716,3 +716,38 @@ TEST(Agx3CubeScratch, Agx3bCubeArrayOwnScratchReusesCemScratchForPackedLayer)
       ralloc_free(mem);
    }
 }
+
+/* On AGX3C, agx_ra() scans instructions for cube samples needing shared CEM
+ * low scratch. Non-sample instructions (such as 0-source MOV_IMM whose union
+ * immediate aliases AGX_LOD_MODE_LOD_MIN / AGX_LOD_MODE_AUTO_LOD_BIAS) must
+ * not have texture-only fields or src[1] read before checking the opcode. */
+TEST(Agx3CubeScratch, Agx3cScanIgnoresNonSampleImmediateAliasingLodMode)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   agx_shader_info out = {};
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index a = agx_mov_imm(b, 32, AGX_LOD_MODE_AUTO_LOD_BIAS);
+   agx_index c = agx_mov_imm(b, 32, AGX_LOD_MODE_LOD_MIN);
+   agx_index d = agx_mov_imm(b, 32, AGX_LOD_MODE_AUTO_LOD_BIAS_MIN);
+   agx_index sum = agx_iadd(b, agx_iadd(b, a, c, 0), d, 0);
+   agx_export(b, sum, 16);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_FALSE(b->shader->agx3_cem_low_scratch);
+   agx_validate(b->shader, "agx3c non-sample lod_mode alias");
+   ralloc_free(mem);
+}

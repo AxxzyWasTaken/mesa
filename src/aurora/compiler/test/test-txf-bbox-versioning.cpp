@@ -214,15 +214,18 @@ struct Gen9TxfEvaluator {
       if (d.is_null)
          return out;
 
-      uint32_t w = std::max(d.width >> lod, 1u);
-      uint32_t h = std::max(d.height >> lod, 1u);
-      uint32_t dep = (dim == GLSL_SAMPLER_DIM_3D)
-                        ? std::max(d.depth >> lod, 1u)
-                        : d.depth;
+      bool oob = (lod >= d.levels);
+      if (!oob) {
+         uint32_t w = lod < 32 ? std::max(d.width >> lod, 1u) : 1u;
+         uint32_t h = lod < 32 ? std::max(d.height >> lod, 1u) : 1u;
+         uint32_t dep = (dim == GLSL_SAMPLER_DIM_3D)
+                           ? (lod < 32 ? std::max(d.depth >> lod, 1u) : 1u)
+                           : d.depth;
 
-      bool oob = (lod >= d.levels) || (x >= w) || (y >= h);
-      if (dim == GLSL_SAMPLER_DIM_3D || is_array)
-         oob |= (z >= dep);
+         oob = (x >= w) || (y >= h);
+         if (dim == GLSL_SAMPLER_DIM_3D || is_array)
+            oob |= (z >= dep);
+      }
 
       if (oob) {
          out[3] = d.alpha_one ? 1u : 0u;
