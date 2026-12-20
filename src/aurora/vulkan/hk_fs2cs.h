@@ -244,6 +244,15 @@ bool hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
                                    bool att_feedback_loop,
                                    VkImageAspectFlags feedback_loops);
 
+/* Whether the fragment shader writes the output mapped to an attachment's
+ * fs_loc (either directly via loc_written or via gl_FragColor broadcast_rt0). */
+static inline bool
+hk_fs2cs_rt_written(const struct agx_fs_epilog_link_info *link, uint8_t fs_loc)
+{
+   const unsigned src = link->broadcast_rt0 ? 0 : fs_loc;
+   return (link->loc_written & BITFIELD_BIT(src)) != 0;
+}
+
 /* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
 bool hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd,
                                 struct hk_shader **vs_out,
