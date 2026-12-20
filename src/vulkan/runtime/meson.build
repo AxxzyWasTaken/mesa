@@ -363,6 +363,18 @@ if with_tests
     suite : ['vulkan'],
     timeout : 30,
   )
+  test(
+    'vk_graphics_pipeline_bind',
+    executable(
+      'vk_graphics_pipeline_bind_test',
+      'tests/vk_graphics_pipeline_bind_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan'],
+    timeout : 30,
+  )
 endif
 
 if with_tests and dep_libdrm.found()

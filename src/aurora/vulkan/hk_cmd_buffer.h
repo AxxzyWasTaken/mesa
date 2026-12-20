@@ -1955,7 +1955,18 @@ struct hk_graphics_state {
    bool g17p_draw_params_host_valid;
    bool g17p_draw_id_host_valid;
 
+#define HK_NON_VS_FS_GFX_STAGE_MASK                                            \
+   (BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |                                      \
+    BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |                                      \
+    BITFIELD_BIT(MESA_SHADER_GEOMETRY) |                                       \
+    BITFIELD_BIT(MESA_SHADER_TASK) |                                           \
+    BITFIELD_BIT(MESA_SHADER_MESH))
+
    uint32_t shaders_dirty;
+   /* Bitmask of bound non-VS/FS graphics stages (TCS, TES, GS, TASK, MESH),
+    * maintained by hk_cmd_bind_graphics_shader() so draw-time checks test
+    * a single mask instead of probing 5-8 separate shader pointers. */
+   uint8_t non_vs_fs_stage_mask;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
 
    /* True when the currently bound API geometry stage is a folded 1:1

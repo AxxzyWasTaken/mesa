@@ -19640,6 +19640,7 @@ hk_tier1_reopt_cancel_and_destroy(struct hk_device *dev,
       hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
    hk_tier1_reopt_unref(reopt);
    obj->tier1_reopt = NULL;
+   hk_api_shader_update_fast_bind(obj);
 }
 
 static bool
@@ -19934,6 +19935,7 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
       opt->sparse_bda_source = orig->sparse_bda_source;
       opt->lod_bias_source = orig->lod_bias_source;
       opt->long_texel_source = orig->long_texel_source;
+      hk_api_shader_update_fast_bind(opt);
       __atomic_store_n(&orig->tier1_twin, opt, __ATOMIC_RELEASE);
       opt = NULL;
    }
@@ -24108,6 +24110,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          obj->any_variant_uses_storage_images = true;
    }
    obj->variant_flags_valid = true;
+   hk_api_shader_update_fast_bind(obj);
 
    *shader_out = obj;
    return VK_SUCCESS;
@@ -24444,6 +24447,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
+   if (result == VK_SUCCESS && shader)
+      hk_api_shader_update_fast_bind(shader);
    *built = result == VK_SUCCESS ? shader : NULL;
    return result;
 }
@@ -25825,6 +25830,7 @@ hk_create_folded_passthrough_gs(struct hk_device *dev,
 
    obj->folded_passthrough_gs = true;
    obj->clip_m1_1 = hk_clip_m1_1(dev, hk_make_feature_key(features));
+   hk_api_shader_update_fast_bind(obj);
    *shader_out = &obj->vk;
    return VK_SUCCESS;
 }
@@ -28417,6 +28423,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       }
    }
 
+   hk_api_shader_update_fast_bind(obj);
+
    *shader_out = &obj->vk;
    return VK_SUCCESS;
 }
@@ -29052,6 +29060,8 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       dst->linked.lazy_ht = src->compiled;
       obj->compute_opt = co;
    }
+
+   hk_api_shader_update_fast_bind(obj);
 
    *shader_out = &obj->vk;
    return VK_SUCCESS;
