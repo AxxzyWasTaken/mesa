@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agx_compile.h"
+#include "agx_nir_gen1_ray_query.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -392,6 +396,120 @@ test_agx3b_rq_deserialize_requires_compact_state(void)
    fixture_fini(f);
 }
 
+static nir_shader *
+build_compact_rq_shader(mesa_shader_stage stage)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      stage, &agx_nir_options, "agx3b_compact_rq_layout_test");
+   if (stage == MESA_SHADER_COMPUTE) {
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+   }
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl, glsl_uint_type(), "rq");
+   q->data.ray_query = true;
+   nir_deref_instr *qd = nir_build_deref_var(&b, q);
+
+   nir_rq_initialize(&b, &qd->def, nir_imm_int64(&b, 0x100000000ull),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.001f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_def *more = nir_rq_proceed(&b, 1, &qd->def);
+   nir_push_if(&b, nir_inot(&b, more));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *t = nir_rq_load(&b, 1, 32, &qd->def, .committed = true,
+                            .ray_query_value = nir_ray_query_value_intersection_t);
+   nir_store_global(&b, t, nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4, .write_mask = 1);
+   return b.shader;
+}
+
+static void
+test_agx3b_rq_compact_layout_all_agx3b_chips(void)
+{
+   struct fixture *f = &g_fixture;
+   fixture_init(f);
+   glsl_type_singleton_init_or_ref();
+
+   nir_shader *cs = build_compact_rq_shader(MESA_SHADER_COMPUTE);
+   nir_shader *fs = build_compact_rq_shader(MESA_SHADER_FRAGMENT);
+   nir_shader *vs = build_compact_rq_shader(MESA_SHADER_VERTEX);
+
+   /* Every native AGX3B chip (M3/M3 Pro/M3 Max/M4/M4 Pro/Max/A18 Pro) uses
+    * the compact 88 B/thread Profile 1 layout for eligible compute queries. */
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G15C,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b_chips); ++i) {
+      f->dev.dev.chip = agx3b_chips[i];
+      f->pdev.dev.chip = agx3b_chips[i];
+
+      const struct agx_gen1_ray_query_layout cs_layout =
+         hk_gen1_ray_query_layout(&f->dev, cs, 0);
+      assert(cs_layout.instance_traversal);
+      assert(!cs_layout.candidates);
+      assert(cs_layout.launch_header == 0x110000);
+      assert(cs_layout.payload_uniform == 124);
+      assert(cs_layout.status_uniform == 130);
+
+      /* Graphics stages stay on the 304 B/thread candidate layout. */
+      const struct agx_gen1_ray_query_layout fs_layout =
+         hk_gen1_ray_query_layout(&f->dev, fs, 0);
+      assert(fs_layout.candidates);
+      assert(fs_layout.launch_header == 0x210000);
+
+      const struct agx_gen1_ray_query_layout vs_layout =
+         hk_gen1_ray_query_layout(&f->dev, vs, VK_SHADER_STAGE_FRAGMENT_BIT);
+      assert(vs_layout.candidates);
+      assert(vs_layout.launch_header == 0x210000);
+   }
+
+   /* Non-AGX3B chips do not select the AGX3B compact SCS layout. */
+   const enum agx_chip non_agx3b_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G14G,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(non_agx3b_chips); ++i) {
+      f->dev.dev.chip = non_agx3b_chips[i];
+      f->pdev.dev.chip = non_agx3b_chips[i];
+
+      const struct agx_gen1_ray_query_layout cs_layout =
+         hk_gen1_ray_query_layout(&f->dev, cs, 0);
+      assert(cs_layout.candidates);
+      assert(cs_layout.launch_header == 0x210000);
+   }
+
+   /* Without instance traversal enabled, compact SCS is not selected. */
+   f->dev.dev.chip = AGX_CHIP_G15G;
+   f->dev.gen1_rq_instances = false;
+   f->dev.gen1_rq_candidates = false;
+   const struct agx_gen1_ray_query_layout no_inst =
+      hk_gen1_ray_query_layout(&f->dev, cs, 0);
+   assert(!no_inst.instance_traversal);
+   assert(!no_inst.candidates);
+   assert(no_inst.status_uniform == 128);
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+   ralloc_free(cs);
+   glsl_type_singleton_decref();
+   fixture_fini(f);
+}
+
 int
 main(void)
 {
@@ -399,6 +517,7 @@ main(void)
    test_agx3b_rq_merge_control_streams_matrix();
    test_agx3b_rq_indirect_contract();
    test_agx3b_rq_deserialize_requires_compact_state();
+   test_agx3b_rq_compact_layout_all_agx3b_chips();
    printf("PASS: test-hk-agx3b-rq-stream-split\n");
    return 0;
 }

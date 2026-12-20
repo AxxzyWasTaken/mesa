@@ -2065,7 +2065,12 @@ bool hk_shader_reads_texel_buffers(const nir_shader *nir);
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
+struct agx_gen1_ray_query_layout;
 bool hk_shader_writes_images(const nir_shader *nir);
+
+struct agx_gen1_ray_query_layout
+hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
+                         VkShaderStageFlags next_stage_mask);
 
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,

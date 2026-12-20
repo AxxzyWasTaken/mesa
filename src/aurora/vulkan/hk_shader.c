@@ -12323,7 +12323,7 @@ hk_lower_multiview_stage(mesa_shader_stage stage,
 }
 
 /* Select the query ABI from the stage that will execute the query. */
-static struct agx_gen1_ray_query_layout
+struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
                          VkShaderStageFlags next_stage_mask)
 {
@@ -12333,13 +12333,11 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
    /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
     * selected per dispatch without sharing per-core SCS[0x600c] across
     * concurrent draws. Graphics stages stay on the 304 B/thread candidate
-    * layout so mixed render passes never race on SCS[0x600c]. The compact
-    * 88 B/thread Profile 1 layout is used only on the chips it was
-    * qualified on. */
-   const enum agx_chip chip = dev->dev.chip;
+    * layout so mixed render passes never race on SCS[0x600c]. Every AGX3B
+    * chip with Gen1 ray tracing allocates gen1_rq_compact_state and uses
+    * the compact 88 B/thread Profile 1 layout for eligible compute shaders. */
    const bool compact = dev->gen1_rq_instances &&
-      (chip == AGX_CHIP_G15S || chip == AGX_CHIP_G16G ||
-       chip == AGX_CHIP_G17P) &&
+      agx_chip_gen1_rt(dev->dev.chip) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
    const bool candidates = dev->gen1_rq_candidates && !compact;
