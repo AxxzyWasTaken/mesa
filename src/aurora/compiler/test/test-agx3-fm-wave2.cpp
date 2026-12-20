@@ -741,6 +741,219 @@ TEST(FmWave2ConstLoopUnroll, VectorPhiIvRefused)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_variable_ishl(nir_shader *shader)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ishl && !nir_src_is_const(alu->src[1].src))
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+TEST(FmWave2ConstLoopUnroll, EqNeqExitsAndFormBBitpack)
+{
+   /* mode 0: top-tested ieq (i == 32), Form B1: d |= c ? (1u << i) : 0
+    * mode 1: bottom-tested inot(ine(next, 32)), Form B2: d |= b2i32(c) << i
+    * mode 2: top-tested ieq (i == 32), Form B1 with iadd: d += c ? (1u << i) : 0
+    * mode 3: top-tested ieq (i == 31, step 2) -> non-divisible delta, refused */
+   for (int mode = 0; mode < 4; ++mode) {
+      nir_builder b = make_compute_shader("const-unroll-ieq-formb");
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+
+      nir_def *c0 = load_push_u32(&b, 0, 32);
+      nir_def *c1 = load_push_u32(&b, 4, 32);
+      nir_def *stride = load_push_u32(&b, 8, 32);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      const gl_access_qualifier ro =
+         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         if (mode != 1)
+            nir_break_if(&b, nir_ieq_imm(&b, i, mode == 3 ? 31 : 32));
+
+         nir_def *pat = load_global_ex(
+            &b, 4, 32, make_buffer_addr(&b, 4, nir_ishl_imm(&b, i, 4)), 16, ro);
+         nir_def *x0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c0),
+                                nir_imul(&b, nir_channel(&b, pat, 1), c1));
+         nir_def *y0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c1),
+                                nir_imul(&b, nir_channel(&b, pat, 1), c0));
+         nir_def *x1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c0),
+                                nir_imul(&b, nir_channel(&b, pat, 3), c1));
+         nir_def *y1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c1),
+                                nir_imul(&b, nir_channel(&b, pat, 3), c0));
+         nir_def *o0 = nir_iadd(&b, x0, nir_imul(&b, y0, stride));
+         nir_def *o1 = nir_iadd(&b, x1, nir_imul(&b, y1, stride));
+         nir_def *a = load_global_ex(
+            &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o0, 2)), 4, ro);
+         nir_def *bv = load_global_ex(
+            &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o1, 2)), 4, ro);
+
+         nir_def *d = nir_load_var(&b, acc);
+         nir_def *cond = nir_ilt(&b, a, bv);
+         nir_def *d_next = NULL;
+         if (mode == 1) {
+            nir_def *shifted = nir_ishl(&b, nir_b2i32(&b, cond), i);
+            d_next = nir_ior(&b, d, shifted);
+         } else {
+            nir_def *bit = nir_bcsel(&b, cond,
+                                     nir_ishl(&b, nir_imm_int(&b, 1), i),
+                                     nir_imm_int(&b, 0));
+            d_next = mode == 2 ? nir_iadd(&b, d, bit) : nir_ior(&b, d, bit);
+         }
+         nir_store_var(&b, acc, d_next, 1);
+
+         nir_def *next = nir_iadd_imm(&b, i, mode == 3 ? 2 : 1);
+         nir_store_var(&b, iv, next, 1);
+         if (mode == 1)
+            nir_break_if(&b, nir_inot(&b, nir_ine_imm(&b, next, 32)));
+      }
+      nir_pop_loop(&b, loop);
+
+      store_global_ex(&b, nir_load_var(&b, acc),
+                      make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "ieq-formb setup");
+
+      unsigned widest = 0;
+      const unsigned max_f = mode == 1 ? 4 : 8;
+      ASSERT_EQ(agx_nir_opt_const_loop_unroll(b.shader, max_f, &widest),
+                mode != 3);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "ieq-formb post");
+
+      if (mode != 3) {
+         EXPECT_EQ(widest, max_f);
+         EXPECT_EQ(count_loops(b.shader), 1u);
+         EXPECT_EQ(count_alu_op(b.shader, nir_op_ushr), 1u);
+         EXPECT_EQ(count_variable_ishl(b.shader), 0u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FmWave2ConstLoopUnroll, MsbFirstAndCountdownBitpack)
+{
+   /* mode 0: ascending [0, 32), MSB-first `1u << (31 - i)`
+    * mode 1: ascending [0, 32), MSB-first `1u << (i ^ 31)`
+    * mode 2: descending [31, 0] via isub(i, 1) and ieq(i, -1), `b2i32(c) << i` */
+   for (int mode = 0; mode < 3; ++mode) {
+      nir_builder b = make_compute_shader("const-unroll-msb-countdown");
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+
+      nir_def *c0 = load_push_u32(&b, 0, 32);
+      nir_def *c1 = load_push_u32(&b, 4, 32);
+      nir_def *stride = load_push_u32(&b, 8, 32);
+      nir_store_var(&b, iv, nir_imm_int(&b, mode == 2 ? 31 : 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      const gl_access_qualifier ro =
+         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         if (mode == 2)
+            nir_break_if(&b, nir_ieq_imm(&b, i, -1));
+         else
+            nir_break_if(&b, nir_ige(&b, i, nir_imm_int(&b, 32)));
+
+         nir_def *pat = load_global_ex(
+            &b, 4, 32, make_buffer_addr(&b, 4, nir_ishl_imm(&b, i, 4)), 16, ro);
+         nir_def *x0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c0),
+                                nir_imul(&b, nir_channel(&b, pat, 1), c1));
+         nir_def *y0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c1),
+                                nir_imul(&b, nir_channel(&b, pat, 1), c0));
+         nir_def *x1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c0),
+                                nir_imul(&b, nir_channel(&b, pat, 3), c1));
+         nir_def *y1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c1),
+                                nir_imul(&b, nir_channel(&b, pat, 3), c0));
+         nir_def *o0 = nir_iadd(&b, x0, nir_imul(&b, y0, stride));
+         nir_def *o1 = nir_iadd(&b, x1, nir_imul(&b, y1, stride));
+         nir_def *a = load_global_ex(
+            &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o0, 2)), 4, ro);
+         nir_def *bv = load_global_ex(
+            &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o1, 2)), 4, ro);
+
+         nir_def *d = nir_load_var(&b, acc);
+         nir_def *cond = nir_ilt(&b, a, bv);
+         nir_def *d_next = NULL;
+         if (mode == 2) {
+            d_next = nir_ior(&b, d, nir_ishl(&b, nir_b2i32(&b, cond), i));
+         } else {
+            nir_def *pos = mode == 0 ? nir_isub(&b, nir_imm_int(&b, 31), i)
+                                     : nir_ixor(&b, i, nir_imm_int(&b, 31));
+            nir_def *bit = nir_bcsel(&b, cond,
+                                     nir_ishl(&b, nir_imm_int(&b, 1), pos),
+                                     nir_imm_int(&b, 0));
+            d_next = nir_ior(&b, d, bit);
+         }
+         nir_store_var(&b, acc, d_next, 1);
+
+         nir_def *next = mode == 2 ? nir_isub(&b, i, nir_imm_int(&b, 1))
+                                   : nir_iadd_imm(&b, i, 1);
+         nir_store_var(&b, iv, next, 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      store_global_ex(&b, nir_load_var(&b, acc),
+                      make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "msb-countdown setup");
+
+      unsigned widest = 0;
+      const unsigned max_f = mode == 2 ? 4 : 8;
+      ASSERT_TRUE(agx_nir_opt_const_loop_unroll(b.shader, max_f, &widest));
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "msb-countdown post");
+
+      EXPECT_EQ(widest, max_f);
+      EXPECT_EQ(count_loops(b.shader), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_ushr), 0u);
+      EXPECT_EQ(count_variable_ishl(b.shader), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FmWave2ConstLoopUnroll, LoopFreeSkipsDominance)
+{
+   nir_builder b = make_compute_shader("const-unroll-loop-free");
+   nir_def *x = load_push_u32(&b, 0, 32);
+   store_global_ex(&b, nir_iadd_imm(&b, x, 1),
+                   make_buffer_addr(&b, 4, nir_imm_int(&b, 0)), 4);
+   b.impl->valid_metadata = nir_metadata_none;
+
+   unsigned widest = 0;
+   EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest));
+   EXPECT_EQ(widest, 0u);
+   EXPECT_FALSE(b.impl->valid_metadata & nir_metadata_dominance);
+   ralloc_free(b.shader);
+}
+
 /* Five additive terms in a byte-load address (as in a 2D neighborhood loop
  * with border + row*width + col + k) must parse in agx_nir_linear and merge
  * into one 4-byte vector load. */
