@@ -78,6 +78,20 @@ instr_allowed_in_prelude(const nir_instr *instr)
       case nir_intrinsic_load_preamble:
       case nir_intrinsic_load_push_constant:
       case nir_intrinsic_load_sysval_agx:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_global_invocation_id:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_front_face:
+      case nir_intrinsic_load_vertex_id:
+      case nir_intrinsic_load_instance_id:
+      case nir_intrinsic_load_primitive_id:
+      case nir_intrinsic_load_sample_id:
+      case nir_intrinsic_load_layer_id:
+      case nir_intrinsic_load_view_index:
          return true;
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_global_constant:
@@ -104,20 +118,46 @@ instr_allowed_in_exit_arm(const nir_instr *instr)
    if (instr_allowed_in_prelude(instr))
       return true;
 
+   if (instr->type == nir_instr_type_jump) {
+      const nir_jump_type jt = nir_instr_as_jump(instr)->type;
+      return jt == nir_jump_break || jt == nir_jump_continue ||
+             jt == nir_jump_return;
+   }
+
    if (instr->type != nir_instr_type_intrinsic)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    switch (intr->intrinsic) {
-   case nir_intrinsic_store_agx:
-   case nir_intrinsic_store_global:
-   case nir_intrinsic_store_ssbo:
-   case nir_intrinsic_store_shared: {
+   case nir_intrinsic_store_deref: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (!deref ||
+          !nir_deref_mode_is_one_of(deref, nir_var_shader_out |
+                                            nir_var_mem_ssbo |
+                                            nir_var_mem_global |
+                                            nir_var_mem_shared))
+         return false;
       if (nir_intrinsic_has_access(intr) &&
           (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
          return false;
       return true;
    }
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store: {
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+         return false;
+      return true;
+   }
+   case nir_intrinsic_demote:
+   case nir_intrinsic_terminate:
+      return true;
    default:
       return false;
    }
@@ -209,6 +249,13 @@ instrs_equivalent(const nir_instr *ia, const nir_instr *ib,
             return false;
       }
       return true;
+   }
+
+   case nir_instr_type_jump: {
+      const nir_jump_instr *ja = nir_instr_as_jump(ia);
+      const nir_jump_instr *jb = nir_instr_as_jump(ib);
+      return ja->type == jb->type && ja->target == jb->target &&
+             ja->else_target == jb->else_target;
    }
 
    default:
@@ -382,6 +429,30 @@ try_merge_outer_if(nir_if *outer_if, bool arm_a_is_then)
 
    nir_block *outer_merge_blk =
       nir_cf_node_as_block(nir_cf_node_next(&outer_if->cf_node));
+
+   const bool arm_a_jumps = nir_block_ends_in_jump(arm_a_blk);
+   if (arm_a_jumps) {
+      /* Identical jump-ending exit arms (break/continue/return) must target
+       * the exact same successor block, agree on every successor phi, and
+       * leave post_blk / outer_merge_blk free of phis. */
+      if (!nir_block_ends_in_jump(arm_b_blk) ||
+          arm_a_blk->successors[0] != arm_b_blk->successors[0])
+         return false;
+      nir_block *jump_succ = arm_a_blk->successors[0];
+      if (jump_succ) {
+         nir_foreach_phi(succ_phi, jump_succ) {
+            nir_phi_src *sa = nir_phi_get_src_from_block(succ_phi, arm_a_blk);
+            nir_phi_src *sb = nir_phi_get_src_from_block(succ_phi, arm_b_blk);
+            if (!sa || !sb || sa->src.ssa != sb->src.ssa)
+               return false;
+         }
+      }
+      if (!exec_list_is_empty(&post_blk->instr_list))
+         return false;
+      nir_instr *first_merge = nir_block_first_instr(outer_merge_blk);
+      if (first_merge && first_merge->type == nir_instr_type_phi)
+         return false;
+   }
 
    /* Every phi in post_blk may only feed phis in outer_merge_blk. */
    nir_foreach_phi(inner_phi, post_blk) {
