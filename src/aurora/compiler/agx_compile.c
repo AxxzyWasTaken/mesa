@@ -16273,6 +16273,23 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
+   /* Fold uses of enclosing `if` conditions inside their dominated branches
+    * (exposed by loop unrolling, guard-chain coalescing, and nested early-exit
+    * merging) without running full nir_opt_if CFG reshaping. */
+   if (!single_block) {
+      bool eval_if = false;
+      NIR_PASS(eval_if, nir, nir_opt_if_evaluate_condition);
+      if (eval_if) {
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         single_block = !has_loops && agx_nir_is_single_block(nir);
+         pre_fuse_dirty = true;
+      }
+   }
+
    /* int64 lowering and the perspective divide emit fdiv after preprocessing;
     * the backend has no fdiv, so lower what is left before it is scheduled.
     */

@@ -2110,6 +2110,67 @@ nir_opt_if_merge(nir_shader *shader)
    return progress;
 }
 
+/* Evaluate uses of enclosing `if` conditions inside their dominated branches
+ * without running the rest of nir_opt_if (loop peeling, phi/ALU splitting,
+ * etc.). Useful after late CFG transforms such as loop unrolling or guard
+ * coalescing expose redundant nested `if` conditions. */
+static bool
+opt_if_evaluate_condition_cf_list(nir_builder *b, struct exec_list *cf_list,
+                                  bool has_unreachable)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, cf_node, node, cf_list) {
+      switch (cf_node->type) {
+      case nir_cf_node_block:
+         break;
+
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(cf_node);
+         progress |= opt_if_evaluate_condition_cf_list(b, &nif->then_list,
+                                                       has_unreachable);
+         progress |= opt_if_evaluate_condition_cf_list(b, &nif->else_list,
+                                                       has_unreachable);
+         progress |= opt_if_evaluate_condition_use(b, nif, has_unreachable);
+         break;
+      }
+
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(cf_node);
+         assert(!nir_loop_has_continue_construct(loop));
+         progress |= opt_if_evaluate_condition_cf_list(b, &loop->body,
+                                                       has_unreachable);
+         break;
+      }
+
+      case nir_cf_node_function:
+         UNREACHABLE("Invalid cf type");
+      }
+   }
+   return progress;
+}
+
+bool
+nir_opt_if_evaluate_condition(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl,
+                           nir_metadata_block_index | nir_metadata_dominance);
+      bool has_unreachable = false;
+      nir_foreach_block(block, impl) {
+         if (nir_block_is_unreachable(block)) {
+            has_unreachable = true;
+            break;
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = opt_if_evaluate_condition_cf_list(&b, &impl->body,
+                                                             has_unreachable);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 bool
 nir_opt_if(nir_shader *shader, nir_opt_if_options options)
 {

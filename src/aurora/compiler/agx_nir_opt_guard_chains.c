@@ -1790,8 +1790,17 @@ coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
          simplified_outer = true;
       } else {
          any = outer_terms[0];
-         for (unsigned m = 1; m < k; ++m)
-            any = nir_ior(b, any, outer_terms[m]);
+         for (unsigned m = 1; m < k; ++m) {
+            bool dup = false;
+            for (unsigned j = 0; j < m; ++j) {
+               if (outer_terms[j] == outer_terms[m]) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup)
+               any = nir_ior(b, any, outer_terms[m]);
+         }
       }
 
       /* `mids[k - 1]` may not outlive the split below. */
