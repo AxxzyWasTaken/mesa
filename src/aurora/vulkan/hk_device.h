@@ -7,7 +7,10 @@
 
 #pragma once
 
+#include <strings.h>
+
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/u_queue.h"
 
 #include "aurora/compiler/agx_debug.h"
@@ -22,6 +25,7 @@
 #include "decode.h"
 #include "vk_cmd_queue.h"
 #include "vk_dispatch_table.h"
+#include "vk_instance.h"
 
 #include "hk_fs2cs.h"
 #include "hk_private.h"
@@ -1126,6 +1130,28 @@ void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
 uint32_t hk_code_heap_max_chunk_size(uint64_t sysmem_B);
 void hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B);
 void hk_code_heap_finish(struct hk_device *dev);
+
+static inline bool
+hk_is_fossilize_name(const char *name)
+{
+   return name && (!strcasecmp(name, "Fossilize") ||
+                   !strcasecmp(name, "fossilize_replay") ||
+                   !strcasecmp(name, "fossilize-replay"));
+}
+
+static inline bool
+hk_device_tier0_reopt_requested(const struct vk_app_info *app,
+                                const char *process)
+{
+   /* Replay can retain the game's application info. Compile Tier 1 up front
+    * so the pipeline cache gets the optimized binary even if teardown cancels
+    * queued work. An explicit HK_TIER0_REOPT still takes precedence.
+    */
+   const bool replay = hk_is_fossilize_name(process) ||
+                       hk_is_fossilize_name(app->app_name) ||
+                       hk_is_fossilize_name(app->engine_name);
+   return debug_get_bool_option("HK_TIER0_REOPT", !replay);
+}
 
 /* Whether a device may use Tier 0 fast-compile mode and background Tier 1
  * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the

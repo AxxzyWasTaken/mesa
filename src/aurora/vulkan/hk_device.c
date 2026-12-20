@@ -43,6 +43,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
+#include "util/u_process.h"
 #include "vulkan/vulkan_core.h"
 #include "vulkan/wsi/wsi_common.h"
 #include "layout.h"
@@ -1639,9 +1640,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
       NULL);
 
-   if (hk_device_tier0_reopt_supported(
-          dev->dev.chip, debug_get_bool_option("HK_TIER0_REOPT", true),
-          agx_get_compiler_debug())) {
+   const bool tier0_requested = hk_device_tier0_reopt_requested(
+      &instance->vk.app_info, util_get_process_name());
+   if (hk_device_tier0_reopt_supported(dev->dev.chip, tier0_requested,
+                                       agx_get_compiler_debug())) {
       const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       if (util_queue_init(&dev->reopt.queue, "hk:reopt", 512, reopt_threads,

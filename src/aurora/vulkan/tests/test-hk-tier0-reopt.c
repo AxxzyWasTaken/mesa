@@ -31,6 +31,43 @@ check_cond(bool cond, const char *expr, int line)
 #define CHECK(cond) check_cond((cond), #cond, __LINE__)
 
 static void
+test_tier0_reopt_policy(void)
+{
+   const struct vk_app_info game = {
+      .app_name = "Game",
+      .engine_name = "DXVK",
+   };
+   const struct vk_app_info unnamed = {0};
+   const char *const names[] = {
+      "fossilize_replay",
+      "fossilize-replay",
+      "Fossilize",
+      "Fossilize-Replay",
+   };
+
+   unsetenv("HK_TIER0_REOPT");
+   CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
+   CHECK(hk_device_tier0_reopt_requested(&unnamed, NULL));
+   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize-replay-helper"));
+   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize_capture"));
+   for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
+      const struct vk_app_info app = {.app_name = names[i]};
+      const struct vk_app_info engine = {.engine_name = names[i]};
+      CHECK(!hk_device_tier0_reopt_requested(&game, names[i]));
+      CHECK(!hk_device_tier0_reopt_requested(&app, NULL));
+      CHECK(!hk_device_tier0_reopt_requested(&engine, "wrapper"));
+   }
+
+   setenv("HK_TIER0_REOPT", "1", 1);
+   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
+   CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
+   setenv("HK_TIER0_REOPT", "0", 1);
+   CHECK(!hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
+   CHECK(!hk_device_tier0_reopt_requested(&game, "game.exe"));
+   unsetenv("HK_TIER0_REOPT");
+}
+
+static void
 test_tier0_reopt_chip_matrix(void)
 {
    static const enum agx_chip admitted[] = {
@@ -139,6 +176,7 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   test_tier0_reopt_policy();
    test_tier0_reopt_chip_matrix();
    test_fast_compile_cross_chip();
    glsl_type_singleton_decref();
