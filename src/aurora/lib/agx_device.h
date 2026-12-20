@@ -782,7 +782,7 @@ struct agx_device_key agx_gather_device_key(const struct agx_device *dev);
 static inline bool
 agx_stream_sampler_state(const struct agx_device *dev)
 {
-   return dev->chip == AGX_CHIP_G15G &&
+   return agx_chip_native_g15(dev->chip) &&
           dev->params.gpu_hal_generation == DRM_ASAHI_GPU_HAL_200;
 }
 

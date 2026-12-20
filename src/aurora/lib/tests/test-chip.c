@@ -262,8 +262,6 @@ static unsigned checks;
        "0000 01111 0111 101111 0 0")                                            \
    ROW(agx3_cdm_secondary_barrier_target_grounded(c),                          \
        "0000 00000 0000 001111 0 0")                                            \
-   ROW(agx3_g17s_minimal_compute_dispatch_ready(c),                            \
-       "0000 00000 0000 000100 0 0")                                            \
    ROW(agx3_native_indirect_compute_dispatch_size(c) / 4,                      \
        "iiii ijjji iiii iiiiii i i")                                            \
    /* Per-record allowlists: Ioto. */                                          \
@@ -782,8 +780,6 @@ main(void)
       CHECK_EQ(agx_chip_hal300_witness_profile_only(c), c == AGX_CHIP_G17G);
       CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
                c == AGX_CHIP_G17P || agx_chip_g17_m5(c));
-      CHECK_EQ(agx_chip_qualified_agx2(c),
-               c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G);
       CHECK_EQ(agx_chip_has_variable_sample_locations(c),
                agx_chip_is_admitted(c) && c != AGX_CHIP_G18G);
       CHECK_EQ(agx_chip_is_agx3d(c), c == AGX_CHIP_G18G);

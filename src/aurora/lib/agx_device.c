@@ -1982,23 +1982,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->libagx_programs = libagx_g13x;
       else
          dev->libagx_programs = libagx_g13g;
-   } else if (dev->chip == AGX_CHIP_G17P) {
-      dev->libagx_programs = libagx_g17p;
    } else if (agx_chip_is_agx3d(dev->chip)) {
       /* Compiled as G17G and re-encoded as agx3d (asahi_clc), launched
        * through the M5 compute profile (agx_launch_precomp). */
       dev->libagx_programs = libagx_g18g;
-   } else if (dev->chip == AGX_CHIP_G15G) {
-      /* Its own build: G15G needs the scheduling stalls G15S does not. */
-      dev->libagx_programs = libagx_g15g;
-   } else if (dev->chip == AGX_CHIP_G15S || dev->chip == AGX_CHIP_G15C) {
-      /* G15C executes the same AGX3B encoding as G15S with no extra
-       * scheduling rules, so it runs the G15S build of the programs. */
-      dev->libagx_programs = libagx_g15s;
-   } else if (dev->chip == AGX_CHIP_G16G) {
-      dev->libagx_programs = libagx_g16g;
    } else if (agx_chip_g17_m5(dev->chip)) {
       dev->libagx_programs = libagx_g17g;
+   } else if (agx_chip_native_g15(dev->chip)) {
+      /* Scheduling-stalls parts need the stalled build; the rest share the
+       * unstalled G15 AGX3B build. */
+      dev->libagx_programs = agx_chip_needs_scheduling_stalls(dev->chip)
+                                ? libagx_g15g
+                                : libagx_g15s;
+   } else if (agx_chip_native_hal200(dev->chip)) {
+      dev->libagx_programs =
+         agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_DUAL
+            ? libagx_g17p
+            : libagx_g16g;
    } else {
       dev->libagx_programs = NULL;
    }

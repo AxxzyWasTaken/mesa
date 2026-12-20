@@ -285,10 +285,6 @@ enum agx_chip_quirk {
    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH = 1 << 22,
    /* Multi-die packaging (excluded from single-die AGX3C gates). */
    AGX_QUIRK_MULTI_DIE = 1 << 23,
-   /* AGX2 part hardware-qualified for shared int64 atomics. */
-   AGX_QUIRK_QUALIFIED_AGX2 = 1 << 24,
-   /* AGX2 part hardware-qualified for VK_KHR_fragment_shader_barycentric. */
-   AGX_QUIRK_AGX2_BARYCENTRICS = 1 << 25,
    /* Uncharacterized part excluded from cooperative matrix admission. */
    AGX_QUIRK_NO_COOP_MATRIX = 1 << 26,
    /* 2x MSAA tile reload keeps full sample data despite uncovered-tile defect. */
@@ -303,8 +299,7 @@ enum agx_chip_quirk {
    AGX_QUIRK_RA_PREFER_HIGH_BANK = 1u << 30,
 };
 
-#define AGX_QUIRKS_AGX2                                                        \
-   (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_AGX2_BARYCENTRICS)
+#define AGX_QUIRKS_AGX2 AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK
 
 /* What the five native AGX3 chips share. */
 #define AGX_QUIRKS_NATIVE (AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT)
@@ -382,11 +377,11 @@ enum agx_chip_quirk {
  */
 #define AGX_CHIPS(X, ...)                                                      \
    X(G13G, AGX2, AGX2, AGX2, 7, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                  \
+     AGX_QUIRKS_AGX2, __VA_ARGS__)                                             \
    X(G13X, AGX2, AGX2, AGX2, 7, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                  \
+     AGX_QUIRKS_AGX2, __VA_ARGS__)                                             \
    X(G14G, AGX2, AGX2, AGX2, 8, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                  \
+     AGX_QUIRKS_AGX2, __VA_ARGS__)                                             \
    X(G14X, AGX2, AGX2, AGX2, 8, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
      AGX_QUIRKS_AGX2, __VA_ARGS__)                                             \
    X(G15P, AGX2, AGX2, UNKNOWN, UNKNOWN, UNKNOWN, NONE, UNKNOWN, NONE, 0,      \
@@ -1366,14 +1361,6 @@ agx_chip_is_admitted(enum agx_chip chip)
    return agx_chip_info(chip)->path != AGX_CHIP_PATH_NONE;
 }
 
-/* Hardware-qualified AGX2 parts (M1, M1 Pro/Max/Ultra, M2); G14X (M2
- * Pro/Max/Ultra) stays off until qualified on hardware. */
-static inline bool
-agx_chip_qualified_agx2(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_QUALIFIED_AGX2;
-}
-
 /*
  * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
  * runs agx_nir_lower_shared_atomic64() on every admitted Apple Silicon chip
@@ -2270,12 +2257,11 @@ agx_chip_clipped_barycentrics(enum agx_chip chip)
 
 /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
  * interpolation and explicit per-vertex flat bindings) is enabled across all
- * AGX3 path chips and all admitted AGX2 chips (G13G/G13X/G14G/G14X). */
+ * admitted AGX2 and AGX3 path chips. */
 static inline bool
 agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) ||
-          (agx_chip_info(chip)->quirks & AGX_QUIRK_AGX2_BARYCENTRICS);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Single-sample depth-only render passes (no colour or stencil attachments, no
