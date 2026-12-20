@@ -590,22 +590,31 @@ TEST_F(AGX3PackBinary, MeshUnconsumedSelectorStillRefusesExport)
    EXPECT_TRUE(pack(b, false).empty());
 }
 
-/* On G17P (agx_chip_gen1_mesh), allocate_uvb signals scoreboard slots 4 (0x08)
- * and 5 (0x10) in addition to slot 1 (0x01). Verify that packing retires live
- * slot-4 and slot-5 producers before allocate_uvb and waits on slots 1, 4, and
- * 5 immediately after it, while M5 (AGX3C) keeps its slot-1 wait unchanged. */
-TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsSlots4And5OnGen1Mesh)
+/* Five coherent loads fill slots 1..5. Retire the live subset reused by
+ * allocate_uvb before it issues, then wait on the full allocation mask even
+ * when no loads were pending. G18G uses the AGX3C packer before transcoding. */
+TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsForExportSlots)
 {
-   /* 1. G17P: five live coherent loads fill slots 1..5 before allocate_uvb;
-    * pre_wait must retire slots 1, 4, and 5 before allocate_uvb, and the
-    * immediate post-wait must wait on slots 1, 4, and 5. */
-   {
-      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
-      key.dev.chip = AGX_CHIP_G17P;
+   const struct {
+      enum agx_chip chip;
+      unsigned loads;
+      uint16_t mask;
+   } cases[] = {
+      {AGX_CHIP_G17P, 5, 0x19},
+      {AGX_CHIP_G17S, 5, 0x1f},
+      {AGX_CHIP_G17S, 0, 0x1f},
+      {AGX_CHIP_G18G, 0, 0x01},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(testing::Message() << c.chip << " loads=" << c.loads);
+      agx_device_key_set_target(&key.dev, c.chip);
+      const auto enc = key.dev.encoding;
+      agx_builder *b = builder(enc);
       b->shader->stage = MESA_SHADER_MESH;
       agx_mov_imm_to(b, agx_register(8, AGX_SIZE_16), 32);
       agx_mov_imm_to(b, agx_register(10, AGX_SIZE_16), 64);
-      for (unsigned i = 0; i < 5; ++i) {
+      for (unsigned i = 0; i < c.loads; ++i) {
          agx_instr *ld = agx_device_load_to(
             b, agx_register(20 + 2 * i, AGX_SIZE_32),
             agx_uniform(0, AGX_SIZE_64), agx_immediate(4 * i),
@@ -614,55 +623,35 @@ TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsSlots4And5OnGen1Mesh)
       }
       agx_allocate_uvb_m5(b, agx_register(8, AGX_SIZE_16),
                           agx_register(10, AGX_SIZE_16));
-      agx_index desc = agx_register(12, AGX_SIZE_32);
-      desc.channels_m1 = 1;
-      agx_mov_imm_to(b, agx_register(12, AGX_SIZE_32), 0);
-      agx_mov_imm_to(b, agx_register(14, AGX_SIZE_32), 256);
-      agx_fence_uvb_gen1(b, AGX_MESH_EXPORT_FENCE_INDICES);
-      agx_store_uvb_m5(b, desc, 0);
+      if (enc == AGX_ISA_ENCODING_AGX3B) {
+         agx_index desc = agx_register(12, AGX_SIZE_32);
+         desc.channels_m1 = 1;
+         agx_mov_imm_to(b, agx_register(12, AGX_SIZE_32), 0);
+         agx_mov_imm_to(b, agx_register(14, AGX_SIZE_32), 256);
+         agx_fence_uvb_gen1(b, AGX_MESH_EXPORT_FENCE_INDICES);
+         agx_store_uvb_m5(b, desc, 0);
+      }
       agx_stop(b);
 
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
 
-      uint8_t alloc[8], post_wait[AGX3_ALU_MAX_LENGTH];
-      uint8_t alloc_len = 0, post_len = 0;
-      ASSERT_TRUE(agx3_mesh_allocate_uvb(AGX_ISA_ENCODING_AGX3B, 8, 10, false,
-                                         alloc, &alloc_len));
-      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0,
-                                              1u | 0x08u | 0x10u, post_wait,
-                                              &post_len));
+      uint8_t alloc[8], wait[AGX3_ALU_MAX_LENGTH];
+      uint8_t alloc_len = 0, wait_len = 0;
+      ASSERT_TRUE(agx3_mesh_allocate_uvb(enc, 8, 10, false, alloc, &alloc_len));
+      if (key.dev.emit_agx3d) {
+         ASSERT_TRUE(
+            agx3_alu_band_identity_live_gpu1(0, c.mask, wait, &wait_len));
+      } else {
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, 0, c.mask, wait, &wait_len));
+      }
+
       std::vector<uint8_t> seq;
-      seq.insert(seq.end(), post_wait, post_wait + post_len);
-      seq.insert(seq.end(), alloc, alloc + alloc_len);
-      seq.insert(seq.end(), post_wait, post_wait + post_len);
-      EXPECT_NE(std::search(code.begin(), code.end(), seq.begin(), seq.end()),
-                code.end());
-   }
-
-   /* 2. M5 (AGX3C): allocate_uvb keeps its slot-1 post-wait only. */
-   {
-      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
-      key.dev.chip = AGX_CHIP_G17S;
-      b->shader->stage = MESA_SHADER_MESH;
-      agx_mov_imm_to(b, agx_register(8, AGX_SIZE_16), 32);
-      agx_mov_imm_to(b, agx_register(10, AGX_SIZE_16), 64);
-      agx_allocate_uvb_m5(b, agx_register(8, AGX_SIZE_16),
-                          agx_register(10, AGX_SIZE_16));
-      agx_stop(b);
-
-      const auto code = pack(b);
-      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-
-      uint8_t alloc[8], post_wait[AGX3_ALU_MAX_LENGTH];
-      uint8_t alloc_len = 0, post_len = 0;
-      ASSERT_TRUE(agx3_mesh_allocate_uvb(AGX_ISA_ENCODING_AGX3C, 8, 10, false,
-                                         alloc, &alloc_len));
-      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 0,
-                                              1u, post_wait, &post_len));
-      std::vector<uint8_t> seq;
-      seq.insert(seq.end(), alloc, alloc + alloc_len);
-      seq.insert(seq.end(), post_wait, post_wait + post_len);
+      if (c.loads)
+         append(seq, wait, wait_len);
+      append(seq, alloc, alloc_len);
+      append(seq, wait, wait_len);
       EXPECT_NE(std::search(code.begin(), code.end(), seq.begin(), seq.end()),
                 code.end());
    }
