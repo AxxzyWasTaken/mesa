@@ -768,20 +768,18 @@ main(void)
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
    assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G15P));
 
-   /* sparseResidency2Samples / sparseResidency4Samples are qualified on AGX2,
-    * native AGX3 (G15/G16/G17P), and M5 (G17G/G17S/G17C/G17D); G18G stays off
-    * until sparse MSAA residency is qualified on its hardware. */
+   /* sparseResidency2Samples / sparseResidency4Samples are qualified on all
+    * admitted GPUs (AGX2, native AGX3, M5, and G18G). */
    static const enum agx_chip sparse_msaa_on[] = {
       AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
-      AGX_CHIP_G17D,
+      AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sparse_msaa_on); ++i)
       assert(agx_chip_has_sparse_residency_msaa(sparse_msaa_on[i]));
 
    assert(!agx_chip_has_sparse_residency_msaa(AGX_CHIP_G15P));
-   assert(!agx_chip_has_sparse_residency_msaa(AGX_CHIP_G18G));
 
    /* stippledBresenhamLines and extendedDynamicState3LineStippleEnable are
     * enabled on native AGX3 (G15/G16/G17P), M5 (G17G/S/C/D), G18G (M6), and

@@ -1398,16 +1398,13 @@ agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes sparseResidency2Samples and sparseResidency4Samples.
- * AGX2, native AGX3 (G15/G16/G17P, AGX3B), and M5 (G17G/G17S/G17C/G17D, AGX3C)
- * handle multisampled sparse tile addressing, SSTT residency maps, and sparse
- * multisample fetches. G18G stays off until sparse MSAA residency is qualified
- * on its hardware. */
+ * All admitted GPUs (AGX2, native AGX3, M5 AGX3C, and G18G AGX3D) handle
+ * multisampled sparse tile addressing, SSTT residency maps, and sparse
+ * multisample fetches. */
 static inline bool
 agx_chip_has_sparse_residency_msaa(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip) ||
-          (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 &&
-           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2);
+   return agx_chip_is_admitted(chip);
 }
 
 /* Whether the Borealis graphics path supplies the depth/stencil feedback-loop
