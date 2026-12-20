@@ -3034,7 +3034,10 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
                                   bool *cache_hit)
 {
    VkResult result;
+   struct vk_pipeline_cache *shared = device->mem_cache;
+   const bool claim = cache && shared && shared->object_cache;
 
+lookup:
    if (cache != NULL) {
       struct vk_pipeline_cache_object *cache_obj =
          vk_pipeline_cache_lookup_object(cache, stage->shader_key,
@@ -3051,6 +3054,13 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
       return VK_PIPELINE_COMPILE_REQUIRED;
 
+   /* As for graphics, only wait for a matching key. Retry the lookup after
+    * the compiler publishes the shader or releases a failed claim.
+    */
+   if (claim && !vk_pipeline_cache_begin_compile(shared, stage->shader_key,
+                                                  sizeof(stage->shader_key)))
+      goto lookup;
+
    struct vk_pipeline_robustness_state rs;
    struct vk_sampler_state_array embedded_samplers;
    nir_shader *nir;
@@ -3060,7 +3070,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
                                                     &rs, &embedded_samplers,
                                                     &nir);
    if (result != VK_SUCCESS)
-      return result;
+      goto done;
 
    const VkPushConstantRange *push_range =
       get_push_range_for_stage(pipeline_layout, MESA_SHADER_COMPUTE);
@@ -3099,7 +3109,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
                                &device->alloc, &shader);
    vk_sampler_state_array_finish(&embedded_samplers);
    if (result != VK_SUCCESS)
-      return result;
+      goto done;
 
    vk_shader_init_cache_obj(device, shader, &stage->shader_key,
                             sizeof(stage->shader_key));
@@ -3110,7 +3120,11 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
 
    stage->shader = vk_shader_from_cache_obj(cache_obj);
 
-   return VK_SUCCESS;
+done:
+   if (claim)
+      vk_pipeline_cache_end_compile(shared, stage->shader_key,
+                                    sizeof(stage->shader_key));
+   return result;
 }
 
 static VkResult

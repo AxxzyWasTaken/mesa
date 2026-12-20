@@ -1047,6 +1047,8 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
                                      instr->def.bit_size,
                                      state, &instr->instr);
 
+   nir_invalidate_fp_analysis_uses(state->state->range_ht, &instr->def);
+
    /* Note that NIR builder will elide the MOV if it's a no-op, which may
     * allow more work to be done in a single pass through algebraic.
     */
@@ -1070,7 +1072,6 @@ nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
    nir_instr_remove(&instr->instr);
    exec_list_push_tail(dead_instrs, &instr->instr.node);
 
-   nir_invalidate_fp_analysis_state(state->state->range_ht);
    nir_num_lsb_cache_clear(state->state->numlsb);
 }
 
