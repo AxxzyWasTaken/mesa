@@ -99,6 +99,7 @@ struct agx_ioto_load_relocation {
    size_t offset;
    uint64_t address;
    uint16_t dest_half;
+   uint16_t range_index;
    uint8_t low_length;
    uint8_t high_length;
 };

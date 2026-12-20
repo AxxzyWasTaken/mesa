@@ -188,6 +188,12 @@ bool agx3_g18g_graphics_program_template_generate(
    const struct agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 
+/* G18G: agx3_g18g_compute_program_generate(), recording where it materializes
+ * each range base for agx3d re-encoding and low-32-bit range patching. */
+bool agx3_g18g_compute_program_template_generate(
+   const struct agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
 /* Capture the exact address materializations of the normal M5 compute
  * program. Relocations refer to bytes of the final composed program. */
 bool agx3_g17g_compute_program_template_generate(

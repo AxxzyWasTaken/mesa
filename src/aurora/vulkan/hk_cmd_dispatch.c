@@ -4599,16 +4599,27 @@ struct g18_cs_cache_entry {
    uint64_t gen;
    uint16_t len;
    uint8_t valid;
-   uint8_t bytes[1024];
 };
 
 struct g18_cs_cache {
    uint64_t instance_id;
    uint64_t gen_counter;
    struct g18_cs_cache_entry entries[32];
+   uint8_t bytes[32][4096];
    unsigned next;
    uint8_t last;
 };
+
+static ATTRIBUTE_NOINLINE void
+hk_g18_cs_patch_uncached(void *dst, const uint8_t *src, uint16_t len,
+                         const struct agx3d_ioto_range_patch *patch,
+                         const uint64_t *addrs)
+{
+   uint8_t patched[4096];
+   memcpy(patched, src, len);
+   agx3d_ioto_apply_range_patch(patched, patch, addrs);
+   memcpy(dst, patched, len);
+}
 
 static void *
 hk_g18_cs_cache_get(size_t size)
@@ -4879,8 +4890,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (g18_cs_cache && fcache->loader == g18_cs_cache &&
           fcache->g18_cache_instance_id != 0 &&
           g18_cs_cache->instance_id == fcache->g18_cache_instance_id) {
-         const struct g18_cs_cache_entry *ce =
-            &g18_cs_cache->entries[fcache->kind & 31u];
+         const unsigned fslot = fcache->kind & 31u;
+         const struct g18_cs_cache_entry *ce = &g18_cs_cache->entries[fslot];
          const unsigned rc = fcache->range_count;
          if (ce->valid && ce->gen == fcache->g18_entry_gen &&
              ce->key.shader_va == shader_va &&
@@ -4891,7 +4902,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              ce->key.nr_gprs == linked->b.nr_gprs &&
              ce->key.flags == ckey_flags &&
              ce->key.range_count == rc && rc <= AGX3D_IOTO_PATCH_MAX_RANGES &&
-             ce->len > 0 && ce->len <= sizeof(ce->bytes)) {
+             ce->len > 0 && ce->len <= sizeof(g18_cs_cache->bytes[0])) {
             const uint64_t delta = root - fcache->root_ptr;
             const uint32_t rmask = fcache->root_range_mask;
             uint64_t fast_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
@@ -4913,17 +4924,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      break;
                   }
                }
-               if (!ce->patch.has_lo[r]) {
-                  const uint8_t base = ce->patch.base_range[r];
-                  if (base >= r || !ce->patch.has_lo[base] ||
-                      addr < fast_addrs[base] ||
-                      addr - fast_addrs[base] !=
-                         (uint64_t)ce->patch.base_delta[r]) {
-                     ok = false;
-                     break;
-                  }
-               }
             }
+            if (ok)
+               ok = agx3d_ioto_ranges_match_patch(&ce->patch, fast_addrs, rc);
             if (ok) {
                program_t = hk_pool_usc_alloc(cmd, ce->len,
                                              AGX_IOTO_PROGRAM_ALIGNMENT);
@@ -4940,25 +4943,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                               VK_ERROR_FEATURE_NOT_PRESENT);
                   return;
                }
-               if (cmd->uploader.usc.cpu_cached) {
+               if (likely(cmd->uploader.usc.cpu_cached)) {
                   uint8_t *dst = program_t.cpu;
-                  memcpy(dst, ce->bytes, ce->len);
-                  for (unsigned r = 0; r < rc; ++r) {
-                     if (!ce->patch.has_lo[r])
-                        continue;
-                     const uint32_t lo = (uint32_t)fast_addrs[r];
-                     memcpy(dst + ce->patch.lo_off[r], &lo, sizeof(lo));
-                  }
+                  memcpy(dst, g18_cs_cache->bytes[fslot], ce->len);
+                  agx3d_ioto_apply_range_patch(dst, &ce->patch, fast_addrs);
                } else {
-                  uint8_t patched[sizeof(ce->bytes)];
-                  memcpy(patched, ce->bytes, ce->len);
-                  for (unsigned r = 0; r < rc; ++r) {
-                     if (!ce->patch.has_lo[r])
-                        continue;
-                     const uint32_t lo = (uint32_t)fast_addrs[r];
-                     memcpy(patched + ce->patch.lo_off[r], &lo, sizeof(lo));
-                  }
-                  memcpy(program_t.cpu, patched, ce->len);
+                  hk_g18_cs_patch_uncached(program_t.cpu,
+                                           g18_cs_cache->bytes[fslot], ce->len,
+                                           &ce->patch, fast_addrs);
                }
                launch_desc.program_va = program_t.gpu;
                if (!agx3_cdm_direct_template_sources_compute(
@@ -5135,9 +5127,20 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       desc.program_va = program_t.gpu;
       launch_desc.program_va = program_t.gpu;
 
+      struct agx3_g17p_graphics_program_template *g18_tmpl = NULL;
       if (g18) {
-         if (!g18_cached_hit)
-            generated = agx3_g18g_compute_program_generate(&desc, &program);
+         if (!g18_cached_hit) {
+            if (ccache_eligible)
+               g18_tmpl = malloc(sizeof(*g18_tmpl));
+            if (g18_tmpl) {
+               struct agx3_g17p_graphics_program_desc tmpl_desc = desc;
+               tmpl_desc.patchable = true;
+               generated = agx3_g18g_compute_program_template_generate(
+                  &tmpl_desc, g18_tmpl);
+            } else {
+               generated = agx3_g18g_compute_program_generate(&desc, &program);
+            }
+         }
       } else {
          generated = hk_m5_compute_program_generate(dev, &desc, &program);
       }
@@ -5145,29 +5148,44 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           !agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
                                                     false, false, &launch_desc.launch_sources) ||
           !agx3_g17g_native_compute_program_bind(&launch_desc, &launch)) {
+         free(g18_tmpl);
          free(rt_replay);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
       if (g18 && !g18_cached_hit) {
+         const struct agx3_g17p_graphics_program *src_prog =
+            g18_tmpl ? &g18_tmpl->program : &program;
          struct util_dynarray code;
          util_dynarray_init(&code, NULL);
-         memcpy(util_dynarray_grow_bytes(&code, 1, program.length),
-                program.bytes, program.length);
+         memcpy(util_dynarray_grow_bytes(&code, 1, src_prog->length),
+                src_prog->bytes, src_prog->length);
          const struct agx3_transcode_ioto ioto = {
             .api_program = true,
             .shader_gprs = linked->b.nr_gprs,
          };
          const char *why = NULL;
          unsigned at = 0;
-         const bool ok = agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
-                         code.size <= sizeof(program.bytes);
+         unsigned reloc_offsets[AGX3D_IOTO_PATCH_MAX_SITES];
+         const bool use_relocs =
+            g18_tmpl && g18_tmpl->relocation_count <= AGX3D_IOTO_PATCH_MAX_SITES;
+         if (use_relocs) {
+            for (unsigned k = 0; k < g18_tmpl->relocation_count; ++k)
+               reloc_offsets[k] = (unsigned)g18_tmpl->relocations[k].offset;
+         }
+         const bool transcoded = use_relocs
+            ? agx3_transcode_agx3d_ioto_with_offsets(
+                 &code, 0, &ioto, reloc_offsets, g18_tmpl->relocation_count,
+                 &why, &at)
+            : agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at);
+         const bool ok = transcoded && code.size <= sizeof(program.bytes);
          if (ok) {
             memcpy(program.bytes, code.data, code.size);
             program.length = code.size;
          }
          util_dynarray_fini(&code);
          if (!ok) {
+            free(g18_tmpl);
             free(rt_replay);
             mesa_loge("G18G compute Ioto not re-encoded: %s at +0x%x",
                       why ? why : "too long", at);
@@ -5175,11 +5193,17 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return;
          }
          if (ccache_eligible &&
-             program.length <= sizeof(g18_cs_cache->entries[0].bytes)) {
+             program.length <= sizeof(g18_cs_cache->bytes[0])) {
             struct agx3d_ioto_range_patch patch;
-            if (agx3d_ioto_build_range_patch(program.bytes, program.length,
-                                             range_addrs, range_sizes,
-                                             range_count, &patch)) {
+            const bool patch_ok = use_relocs
+               ? agx3d_ioto_build_reloc_patch(
+                    program.bytes, program.length, reloc_offsets,
+                    g18_tmpl->relocations, g18_tmpl->relocation_count,
+                    range_addrs, range_sizes, range_count, &patch)
+               : agx3d_ioto_build_range_patch(program.bytes, program.length,
+                                              range_addrs, range_sizes,
+                                              range_count, &patch);
+            if (patch_ok) {
                const unsigned slot = g18_cs_cache->next++ & 31u;
                struct g18_cs_cache_entry *ce = &g18_cs_cache->entries[slot];
                memset(&ce->key, 0, sizeof(ce->key));
@@ -5202,25 +5226,25 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                ce->gen = ++g18_cs_cache->gen_counter;
                if (ce->gen == 0)
                   ce->gen = ++g18_cs_cache->gen_counter;
-               memcpy(ce->bytes, program.bytes, program.length);
+               memcpy(g18_cs_cache->bytes[slot], program.bytes, program.length);
                ce->valid = 1;
                g18_cs_cache->last = (uint8_t)slot;
                g18_cache_slot = slot;
                g18_cache_gen = ce->gen;
             }
          }
+         free(g18_tmpl);
       }
       if (g18_cached_hit) {
          const struct g18_cs_cache_entry *ce =
             &g18_cs_cache->entries[g18_cache_slot];
-         if (cmd->uploader.usc.cpu_cached) {
-            memcpy(program_t.cpu, ce->bytes, ce->len);
+         if (likely(cmd->uploader.usc.cpu_cached)) {
+            memcpy(program_t.cpu, g18_cs_cache->bytes[g18_cache_slot], ce->len);
             agx3d_ioto_apply_range_patch(program_t.cpu, &ce->patch, range_addrs);
          } else {
-            uint8_t patched[sizeof(g18_cs_cache->entries[0].bytes)];
-            memcpy(patched, ce->bytes, ce->len);
-            agx3d_ioto_apply_range_patch(patched, &ce->patch, range_addrs);
-            memcpy(program_t.cpu, patched, ce->len);
+            hk_g18_cs_patch_uncached(program_t.cpu,
+                                     g18_cs_cache->bytes[g18_cache_slot],
+                                     ce->len, &ce->patch, range_addrs);
          }
       } else {
          memcpy(program_t.cpu, program.bytes, program.length);
@@ -6196,52 +6220,84 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
              !agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
                                                        &sink))
             return false;
-         uint8_t patched[sizeof(ce->bytes)];
-         memcpy(patched, ce->bytes, ce->len);
-         agx3d_ioto_apply_range_patch(patched, &ce->patch, range_addrs);
-         memcpy(ioto_map, patched, ce->len);
+         hk_g18_cs_patch_uncached(ioto_map, g18_cs_cache->bytes[g18_cache_slot],
+                                  ce->len, &ce->patch, range_addrs);
          ioto_used = ce->len;
       } else {
          struct agx3_g17p_graphics_program program;
-         if (!agx3_g18g_compute_program_generate(&desc, &program))
-            return false;
-
-         struct util_dynarray code;
-         util_dynarray_init(&code, NULL);
-         void *dst = util_dynarray_grow_bytes(&code, 1, program.length);
-         if (!dst) {
-            util_dynarray_fini(&code);
+         struct agx3_g17p_graphics_program_template *g18_tmpl =
+            ccache_eligible ? malloc(sizeof(*g18_tmpl)) : NULL;
+         bool gen_ok;
+         if (g18_tmpl) {
+            struct agx3_g17p_graphics_program_desc tmpl_desc = desc;
+            tmpl_desc.patchable = true;
+            gen_ok = agx3_g18g_compute_program_template_generate(&tmpl_desc,
+                                                                 g18_tmpl);
+         } else {
+            gen_ok = agx3_g18g_compute_program_generate(&desc, &program);
+         }
+         if (!gen_ok) {
+            free(g18_tmpl);
             return false;
          }
-         memcpy(dst, program.bytes, program.length);
+
+         const struct agx3_g17p_graphics_program *src_prog =
+            g18_tmpl ? &g18_tmpl->program : &program;
+         struct util_dynarray code;
+         util_dynarray_init(&code, NULL);
+         void *dst = util_dynarray_grow_bytes(&code, 1, src_prog->length);
+         if (!dst) {
+            util_dynarray_fini(&code);
+            free(g18_tmpl);
+            return false;
+         }
+         memcpy(dst, src_prog->bytes, src_prog->length);
          const struct agx3_transcode_ioto ioto = {
             .api_program = true,
             .shader_gprs = linked->b.nr_gprs,
          };
          const char *why = NULL;
          unsigned at = 0;
+         unsigned reloc_offsets[AGX3D_IOTO_PATCH_MAX_SITES];
+         const bool use_relocs =
+            g18_tmpl && g18_tmpl->relocation_count <= AGX3D_IOTO_PATCH_MAX_SITES;
+         if (use_relocs) {
+            for (unsigned k = 0; k < g18_tmpl->relocation_count; ++k)
+               reloc_offsets[k] = (unsigned)g18_tmpl->relocations[k].offset;
+         }
+         const bool transcoded = use_relocs
+            ? agx3_transcode_agx3d_ioto_with_offsets(
+                 &code, 0, &ioto, reloc_offsets, g18_tmpl->relocation_count,
+                 &why, &at)
+            : agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at);
          const bool ok =
-            agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
-            code.size > 0 && code.size <= sizeof(program.bytes) &&
+            transcoded && code.size > 0 && code.size <= sizeof(program.bytes) &&
             code.size <= ioto_cap &&
             agx_va_in_usc_window(&dev->dev, ioto_va + code.size - 1);
          if (!ok) {
             util_dynarray_fini(&code);
+            free(g18_tmpl);
             return false;
          }
 
          if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
                                                        &sink)) {
             util_dynarray_fini(&code);
+            free(g18_tmpl);
             return false;
          }
 
          if (ccache_eligible &&
-             code.size <= sizeof(g18_cs_cache->entries[0].bytes)) {
+             code.size <= sizeof(g18_cs_cache->bytes[0])) {
             struct agx3d_ioto_range_patch patch;
-            if (agx3d_ioto_build_range_patch(code.data, code.size, range_addrs,
-                                             range_sizes, range_count,
-                                             &patch)) {
+            const bool patch_ok = use_relocs
+               ? agx3d_ioto_build_reloc_patch(
+                    code.data, code.size, reloc_offsets, g18_tmpl->relocations,
+                    g18_tmpl->relocation_count, range_addrs, range_sizes,
+                    range_count, &patch)
+               : agx3d_ioto_build_range_patch(code.data, code.size, range_addrs,
+                                              range_sizes, range_count, &patch);
+            if (patch_ok) {
                const unsigned slot = g18_cs_cache->next++ & 31u;
                struct g18_cs_cache_entry *ce = &g18_cs_cache->entries[slot];
                memset(&ce->key, 0, sizeof(ce->key));
@@ -6265,11 +6321,12 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
                ce->gen = ++g18_cs_cache->gen_counter;
                if (ce->gen == 0)
                   ce->gen = ++g18_cs_cache->gen_counter;
-               memcpy(ce->bytes, code.data, code.size);
+               memcpy(g18_cs_cache->bytes[slot], code.data, code.size);
                ce->valid = 1;
                g18_cs_cache->last = (uint8_t)slot;
             }
          }
+         free(g18_tmpl);
 
          memcpy(ioto_map, code.data, code.size);
          ioto_used = code.size;
