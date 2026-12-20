@@ -410,8 +410,9 @@ struct poly_geometry_params {
    uint64_t per_vertex_buffer;
    uint64_t per_vertex_outputs;
 
-   /* Half-pixel overestimation in NDC (1 / |viewport.width|, 1 / |viewport.height|)
-    * for VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. */
+   /* Half-pixel overestimation in NDC plus 1/256 px subpixel rounding margin
+    * ((1 + 1/128) / |viewport.width|, (1 + 1/128) / |viewport.height|) for
+    * VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. */
    float conservative_ndc_half_x;
    float conservative_ndc_half_y;
 } PACKED;

@@ -9993,10 +9993,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
              VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT &&
           dyn->vp.viewport_count > 0) {
          const VkViewport *vp = &dyn->vp.viewports[0];
-         const float w = fabsf(vp->width);
-         const float h = fabsf(vp->height);
-         params.conservative_ndc_half_x = w > 0.0f ? (1.0f / w) : 0.0f;
-         params.conservative_ndc_half_y = h > 0.0f ? (1.0f / h) : 0.0f;
+         params.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
+         params.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
       }
    }
 
@@ -10765,10 +10763,8 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
    if (dyn->vp.viewport_count > 0) {
       const VkViewport *vp = &dyn->vp.viewports[0];
-      const float w = fabsf(vp->width);
-      const float h = fabsf(vp->height);
-      gp_cpu.conservative_ndc_half_x = w > 0.0f ? (1.0f / w) : 0.0f;
-      gp_cpu.conservative_ndc_half_y = h > 0.0f ? (1.0f / h) : 0.0f;
+      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
+      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
    }
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
@@ -15648,8 +15644,9 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->provoking = gfx->provoking;
    state->depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
    state->rasterizer_discard = hk_rast_discard(cmd);
-   state->bresenham_lines =
-      gfx->object_type == AGX_OBJECT_TYPE_LINE && hk_line_uses_bresenham(dyn);
+   state->bresenham_lines = hk_primitive_msaa_enable(
+      gfx->object_type, hk_line_uses_bresenham(dyn),
+      hk_conservative_rast_active(cmd));
 
    state->occlusion_mode = gfx->occlusion.mode;
    state->occlusion_index = gfx->occlusion.index;
@@ -17395,7 +17392,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          .polygon_mode = translate_polygon_mode(dyn->rs.polygon_mode),
          .line_width_valid = is_line,
          .line_width = is_line ? agx_pack_line_width(dyn->rs.line.width) : 0,
-         .primitive_msaa = is_line && hk_line_uses_bresenham(dyn),
+         .primitive_msaa = hk_primitive_msaa_enable(
+            gfx->object_type, hk_line_uses_bresenham(dyn),
+            hk_conservative_rast_active(cmd)),
          .occlusion_query_mode = gfx->occlusion.mode,
          .occlusion_query_index = gfx->occlusion.index,
          .no_color_attachment = !hk_m5_has_color(&render->tilebuffer),
@@ -17764,8 +17763,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
              dyn->rs.depth_bias.slope_factor != 0.0f);
       fields.depth_clip_disable = !vk_rasterization_state_depth_clip_enable(&dyn->rs);
       fields.polygon_mode = translate_polygon_mode(dyn->rs.polygon_mode);
-      fields.primitive_msaa = gfx->object_type == AGX_OBJECT_TYPE_LINE &&
-                              hk_line_uses_bresenham(dyn);
+      fields.primitive_msaa = hk_primitive_msaa_enable(
+         gfx->object_type, hk_line_uses_bresenham(dyn),
+         hk_conservative_rast_active(cmd));
       fields.line_width = agx_pack_line_width(dyn->rs.line.width);
       fields.rasterizer_discard = discard;
       fields.cull_mode = dyn->rs.cull_mode;
@@ -17880,9 +17880,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
               IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
               IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_LINE_MODE) ||
+              IS_DIRTY(RS_CONSERVATIVE_MODE) || IS_DIRTY(RS_POLYGON_MODE) ||
               IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
               (gfx->dirty & HK_DIRTY_PROVOKING) || IS_SHADER_DIRTY(TESS_CTRL) ||
-              IS_SHADER_DIRTY(TESS_EVAL) || IS_DIRTY(TS_DOMAIN_ORIGIN),
+              IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
+              IS_SHADER_DIRTY(MESH) || IS_DIRTY(TS_DOMAIN_ORIGIN),
       .cull_2 = varyings_dirty,
 
       .fragment_shader = fs_dirty || linked_fs_dirty || varyings_dirty ||
@@ -18044,8 +18046,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          cfg.depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
          cfg.depth_clamp = !cfg.depth_clip;
 
-         cfg.primitive_msaa = gfx->object_type == AGX_OBJECT_TYPE_LINE &&
-                              hk_line_uses_bresenham(dyn);
+         cfg.primitive_msaa = hk_primitive_msaa_enable(
+            gfx->object_type, hk_line_uses_bresenham(dyn),
+            hk_conservative_rast_active(cmd));
       }
    }
 
@@ -27794,10 +27797,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    gp_cpu.flat_outputs = fs->info.fs.interp.flat;
    if (dyn->vp.viewport_count > 0) {
       const VkViewport *vp = &dyn->vp.viewports[0];
-      const float w = fabsf(vp->width);
-      const float h = fabsf(vp->height);
-      gp_cpu.conservative_ndc_half_x = w > 0.0f ? (1.0f / w) : 0.0f;
-      gp_cpu.conservative_ndc_half_y = h > 0.0f ? (1.0f / h) : 0.0f;
+      gp_cpu.conservative_ndc_half_x = hk_conservative_ndc_half_px(vp->width);
+      gp_cpu.conservative_ndc_half_y = hk_conservative_ndc_half_px(vp->height);
    }
    for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
       gp_cpu.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;

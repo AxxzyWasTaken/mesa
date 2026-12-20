@@ -8793,3 +8793,31 @@ VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
  * hk_cmd_buffer.c. */
 VkBufferMemoryBarrier2 *hk_lower_range_barriers(const VkDependencyInfo *in,
                                                 VkDependencyInfo *out);
+
+/* Half-pixel dilation in NDC plus 1/256 px subpixel rounding margin for
+ * VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. A pixel touching a
+ * bottom/right triangle edge has its pixel center exactly 0.5 px outside the
+ * original edge; exact 0.5 px dilation (1 / |viewport| in NDC) places the
+ * dilated edge directly on that pixel center, where the top-left fill rule
+ * excludes it (and 8-bit subpixel snapping can round inward). Adding 1/256 px
+ * (1/128 in NDC) keeps the pixel center strictly inside while staying well
+ * within primitiveOverestimationSize = 0.5. */
+static inline float
+hk_conservative_ndc_half_px(float viewport_extent)
+{
+   const float abs_extent = fabsf(viewport_extent);
+   return abs_extent > 0.0f ? ((1.0f + (1.0f / 128.0f)) / abs_extent) : 0.0f;
+}
+
+/* CULL bit 15 ("Primitive MSAA") selects 1x pixel-center rasterization
+ * broadcast to all samples in a multisampled target. Required for Bresenham
+ * lines and for VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT so
+ * conservatively covered pixels have full sample coverage before pSampleMask
+ * and shader SampleMask are applied. */
+static inline bool
+hk_primitive_msaa_enable(enum agx_object_type object_type,
+                         bool bresenham_line, bool conservative_rast)
+{
+   return (object_type == AGX_OBJECT_TYPE_LINE && bresenham_line) ||
+          conservative_rast;
+}
