@@ -324,6 +324,9 @@ VkResult hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool,
 VkResult hk_cmd_pool_alloc_ioto_span(struct hk_cmd_pool *pool,
                                      struct agx_ptr *ptr,
                                      struct hk_vdm_allocation **allocation);
+VkResult hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool,
+                                          uint32_t size, struct agx_ptr *ptr,
+                                          struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
                                 struct hk_vdm_allocation *allocation);
 VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,

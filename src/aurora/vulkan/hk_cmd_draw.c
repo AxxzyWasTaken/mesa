@@ -360,6 +360,10 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
          gfx->g17p_ioto[stage].inline_push_loader = NULL;
          gfx->g17p_ioto[stage].loader_linked = NULL;
          gfx->g17p_ioto[stage].loader_program = 0;
+         gfx->g17p_ioto[stage].loader_range_count = 0;
+         gfx->g17p_ioto[stage].inline_push_count = 0;
+         gfx->g17p_ioto[stage].inline_has_draw_params = false;
+         gfx->g17p_ioto[stage].history_count = 0;
       }
       gfx->g17p_combined_sampler_valid_mask = 0;
       gfx->g17p_spilled_rt_descs.valid = false;
@@ -24917,6 +24921,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->draw_params_ready = false;
    fast->arm_loader = NULL;
    fast->inline_push_loader = NULL;
+   fast->loader_range_count = 0;
    fast->dynbuf_bypass_ready = false;
    fast->vb_has_base_source = false;
    fast->vb_has_clamp_source = false;
@@ -25459,6 +25464,9 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cached->loader = NULL;
          cached->inline_push_loader = fast->inline_push_loader;
          cached->loader_program = ioto_va;
+         cached->loader_range_count = 0;
+         cached->inline_push_count = fast->push_inline_count;
+         cached->inline_has_draw_params = fast->draw_params_inline_imm;
          if (fast->draw_params_inline_imm) {
             cached->inline_draw_params[0] = fast->last_base_vertex;
             cached->inline_draw_params[1] = fast->last_base_instance;
@@ -25747,6 +25755,9 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          fast->arm_loader = fast->loader;
          cached->inline_push_loader = NULL;
          cached->loader_program = ioto_va;
+         cached->loader_range_count = fast->loader_range_count;
+         cached->inline_push_count = 0;
+         cached->inline_has_draw_params = false;
       }
       fast->last_vs_program = ioto_va;
 
@@ -29798,6 +29809,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
        * in the same render pass cannot reuse draw 0's state. */
       gfx->g17p_draw_id_host_valid = false;
       gfx->g17p_ioto[0].loader_program = 0;
+      gfx->g17p_ioto[0].history_count = 0;
    }
    return true;
 

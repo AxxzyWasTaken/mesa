@@ -1669,18 +1669,43 @@ struct hk_g17p_launch {
    uint64_t offset[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 };
 
+#define HK_G17P_IOTO_HISTORY_SLOTS 3u
+
+struct hk_g17p_ioto_history_entry {
+   const struct hk_g17p_gfx_loader *loader;
+   const struct hk_g17p_inline_push_loader *inline_push_loader;
+   const struct hk_linked_shader *loader_linked;
+   uint64_t loader_program;
+   uint8_t range_count;
+   uint8_t push_count;
+   bool has_draw_params;
+   struct agx3_ioto_uniform_range
+      loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
+   uint32_t inline_draw_params[2];
+};
+
 struct hk_g17p_graphics_ioto_cache_entry {
-   /* The loader of the last draw, the program published from it and the
-    * range addresses written into it (hk_g17p_publish_gfx_loader()). */
+   /* The loader of the last draw (MRU slot), the program published from it and
+    * the range addresses written into it (hk_g17p_publish_gfx_loader()). */
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
+   uint8_t loader_range_count;
+   uint8_t inline_push_count;
+   bool inline_has_draw_params;
+   uint8_t history_count;
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint32_t inline_draw_params[2];
+
+   /* 3-entry LRU history of recently emitted programs (4 entries total with
+    * the MRU primary fields above) so alternating draws reuse programs already
+    * in cmd->ioto without re-emitting or re-patching. */
+   struct hk_g17p_ioto_history_entry history[HK_G17P_IOTO_HISTORY_SLOTS];
 
    /* Inputs of the last admitted program (hk_upload_usc_words_internal()). */
    struct {
@@ -1821,6 +1846,7 @@ struct hk_agx3_direct_draw_fast {
    uint8_t push_reloc_count;
    uint8_t push_range_count;
    uint8_t push_inline_count;
+   uint8_t loader_range_count;
    uint8_t draw_params_reloc_count;
    uint8_t draw_params_range;
    uint8_t dynbuf_reloc_count;
@@ -4519,6 +4545,9 @@ struct hk_ioto_arena {
     * it is the span below, which has no bo of its own. */
    struct agx_bo *bo;
    struct hk_vdm_allocation *span;
+   /* Earlier slab-backed spans retired during growth; lazily initialized when
+    * non-empty (retired_spans.next != NULL) so zero-init stays valid. */
+   struct list_head retired_spans;
    uint8_t *map;
    uint64_t base;
    uint32_t cursor;
