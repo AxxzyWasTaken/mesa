@@ -372,17 +372,42 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
    if (!impl)
       return false;
 
-   nir_divergence_analysis(nir);
-
-   void *mem_ctx = ralloc_context(NULL);
-   struct util_dynarray groups;
-   util_dynarray_init(&groups, mem_ctx);
-
    const bool preamble_overflow =
       preamble_size && *preamble_size >= COARSE_UBO_OVERFLOW_MIN_PREAMBLE;
    const unsigned max_main_instrs = preamble_overflow
                                        ? COARSE_UBO_MAX_OVERFLOW_MAIN_INSTRS
                                        : COARSE_UBO_MAX_MAIN_INSTRS;
+
+   unsigned pre_instr_count = 0;
+   unsigned pre_bounds_count = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (++pre_instr_count > max_main_instrs) {
+            nir_foreach_function_impl(other, nir)
+               nir_no_progress(other);
+            return false;
+         }
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bounds_agx && alu->def.bit_size == 32 &&
+                alu->def.num_components == 1 &&
+                nir_src_is_const(alu->src[1].src) &&
+                nir_alu_src_as_uint(alu->src[1]) != 0)
+               pre_bounds_count++;
+         }
+      }
+   }
+   if (pre_bounds_count < COARSE_UBO_MIN_TOTAL) {
+      nir_foreach_function_impl(other, nir)
+         nir_no_progress(other);
+      return false;
+   }
+
+   nir_divergence_analysis(nir);
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct util_dynarray groups;
+   util_dynarray_init(&groups, mem_ctx);
 
    nir_block *last_block = nir_impl_last_block(impl);
    unsigned instr_count = 0;

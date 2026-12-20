@@ -224,12 +224,39 @@ try_guard_select_in_block(nir_builder *b, nir_block *block,
    return false;
 }
 
+static bool
+impl_has_guard_select_candidate(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      bool has_bcsel = false;
+      unsigned loads = 0;
+      nir_foreach_instr(instr, block) {
+         if (!has_bcsel && instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel && alu->def.num_components == 1 &&
+                alu->def.bit_size <= 32)
+               has_bcsel = true;
+         } else if (loads < 2 && is_readonly_reorderable_load(instr)) {
+            loads++;
+         }
+         if (has_bcsel && loads >= 2)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_guard_selected_loads(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!impl_has_guard_select_candidate(impl)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       bool impl_progress = false;
       struct set *guarded_roots = _mesa_pointer_set_create(NULL);
       bool changed;
@@ -652,10 +679,45 @@ agx_nir_has_shareable_diamond_loads(nir_shader *shader)
    return false;
 }
 
+static bool
+cf_list_has_diamond_load_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (exec_list_is_singular(&nif->else_list) &&
+             exec_list_is_singular(&nif->then_list)) {
+            nir_block *then_blk = nir_if_first_then_block(nif);
+            nir_block *else_blk = nir_if_first_else_block(nif);
+            if (exec_list_is_empty(&else_blk->instr_list) &&
+                !nir_block_ends_in_jump(then_blk)) {
+               nir_foreach_instr(instr, then_blk) {
+                  if (is_diamond_shareable_load(instr))
+                     return true;
+               }
+            }
+         } else {
+            if (cf_list_has_diamond_load_if(&nif->then_list) ||
+                cf_list_has_diamond_load_if(&nif->else_list))
+               return true;
+         }
+      } else if (node->type == nir_cf_node_loop) {
+         if (cf_list_has_diamond_load_if(&nir_cf_node_as_loop(node)->body))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_share_diamond_guarded_loads(nir_shader *shader)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!cf_list_has_diamond_load_if(&impl->body)) {
+      nir_no_progress(impl);
+      return false;
+   }
+
    bool impl_progress = false;
    nir_metadata_require(impl, nir_metadata_dominance);
    nir_builder b = nir_builder_create(impl);
@@ -1054,12 +1116,38 @@ find_trailing_matching_store(nir_block *block, nir_intrinsic_instr *load)
    return NULL;
 }
 
+static bool
+impl_has_store_and_load_agx(nir_function_impl *impl)
+{
+   bool has_store = false;
+   bool has_load = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_store_agx)
+            has_store = true;
+         else if (op == nir_intrinsic_load_agx)
+            has_load = true;
+         if (has_store && has_load)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_forward_merge_loads(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!impl_has_store_and_load_agx(impl)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       bool impl_progress = false;
       nir_metadata_require(impl, nir_metadata_dominance);
       nir_index_ssa_defs(impl);
@@ -1431,6 +1519,24 @@ materialize_u8_int_node(nir_builder *b, struct u8_int_node *nodes,
    return n->i16_def;
 }
 
+static bool
+impl_has_u8_to_f32_leaf(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_u2f32 && alu->def.num_components == 1 &&
+             alu->def.bit_size == 32 &&
+             alu->src[0].src.ssa->num_components == 1 &&
+             alu->src[0].src.ssa->bit_size == 8)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_narrow_u8_fadd_tree(nir_shader *shader)
 {
@@ -1442,6 +1548,11 @@ agx_nir_opt_narrow_u8_fadd_tree(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!impl_has_u8_to_f32_leaf(impl)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_index_ssa_defs(impl);
       unsigned n_defs = impl->ssa_alloc;
       if (!n_defs) {

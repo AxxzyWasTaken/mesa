@@ -1008,4 +1008,47 @@ TEST(CoarseUboBounds, WordBoundsGranule64UpperBoundNoOob)
    }
 }
 
+TEST(CoarseUboBounds, FastOutsSkipMetadataWhenInapplicable)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fastout_wave3_plain");
+   b.shader->info.internal = false;
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *y = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *sum = nir_iadd(&b, x, y);
+   nir_store_global(&b, sum, base, .align_mul = 4);
+   nir_validate_shader(b.shader, "before wave3 fastouts");
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds(b.shader, NULL, false));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_share_diamond_guarded_loads(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_narrow_u8_fadd_tree(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_half_bitfield_extract(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   EXPECT_FALSE(agx_nir_opt_narrow_signed_half(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+   ralloc_free(b.shader);
+}
+
 } // namespace
