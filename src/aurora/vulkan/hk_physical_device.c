@@ -2188,15 +2188,16 @@ hk_border_emulation_key(struct hk_physical_device *pdev, cache_key key)
       return false;
    /* v3: hints recorded before A4R4G4B4/A4B4G4R4 views stopped enabling RGBA4
     * (and with it all border) emulation.
-    * Existing G17S hints include ordinary opaque-black samplers. */
+    * Existing Gen10 hints recorded under v3 include ordinary opaque-black
+    * samplers before deferred RGBA4 border selection was enabled. */
    static const char tag[] = "hk border emulation v3";
-   static const char g17s_tag[] = "hk border emulation g17s deferred v1";
+   static const char gen10_tag[] = "hk border emulation gen10 deferred v1";
    const char *process = util_get_process_name();
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   if (pdev->dev.chip == AGX_CHIP_G17S)
-      _mesa_blake3_update(&ctx, g17s_tag, sizeof(g17s_tag));
+   if (agx_chip_gen10_deferred_border_sampler(pdev->dev.chip))
+      _mesa_blake3_update(&ctx, gen10_tag, sizeof(gen10_tag));
    else
       _mesa_blake3_update(&ctx, tag, sizeof(tag));
    if (process)

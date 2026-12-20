@@ -469,9 +469,20 @@ bool agx_nir_lower_g18g_storage_images(
  * sampled textures and storage images in one compute shader, in any sets. */
 #define AGX_G18G_TABLE_MAX_TEXTURES 16
 #define AGX_G18G_TABLE_MAX_SAMPLERS 8
+enum agx_g18g_alt_border {
+   AGX_G18G_ALT_BORDER_NONE = 0,
+   /* Deferred Gen10 standalone FLOAT_OPAQUE_BLACK sampler:
+    * offset_B points to sw.sampler_index; flags at +2, OPAQUE_WHITE at +4. */
+   AGX_G18G_ALT_BORDER_BIASED = 1,
+   /* Unbiased variant (HK_TEXTURE_FLAG_COMBINED_BIAS):
+    * offset_B points to sw.g17p.unbiased_sampler_index; flags at +10,
+    * OPAQUE_WHITE unbiased index at +14. */
+   AGX_G18G_ALT_BORDER_UNBIASED = 2,
+};
 struct agx_g18g_table_entry {
    uint8_t set;
    bool clamp_0;
+   uint8_t alt_border;
    uint32_t offset_B;
 };
 struct agx_g18g_table_binding {

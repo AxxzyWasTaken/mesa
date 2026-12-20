@@ -66,7 +66,7 @@ struct lower_descriptors_ctx {
     * with clamp-to-0/clamp-to-1 and evaluating the sampler compare op against
     * the custom border directly in the shader. */
    bool gen5_shadow_gather_border;
-   bool g17s_alt_border;
+   bool gen10_alt_border;
    /* Hardware soft faults turn unmapped loads into zero, so uniform
     * EXT_descriptor_buffer buffer descriptors (without
     * UPDATE_UNUSED_WHILE_PENDING) can carry ACCESS_BUFFER_DESCRIPTOR_AGX for
@@ -2333,7 +2333,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       unsigned offs = native.sampler_index;
       bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
       const bool marked = tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
-      const bool clamp_to_1_alt = marked && !ctx->g17s_alt_border;
+      const bool clamp_to_1_alt = marked && !ctx->gen10_alt_border;
 
       if (clamp_to_0) {
          offs = native.clamp_0_sampler_index;
@@ -2361,7 +2361,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
          plane_offset_B + offs, ctx);
       if (clamp_to_0) {
          const uint32_t mask =
-            (ctx->descriptor_generation == 9 || ctx->g17s_alt_border)
+            (ctx->descriptor_generation == 9 || ctx->gen10_alt_border)
                ? HK_BORDER_INDEX_MASK
                : HK_BORDER_IS_INT_BIT - 1;
          index = nir_iand_imm(b, index, mask);
@@ -2385,7 +2385,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
             b, nir_amul_imm(b, idx, binding_layout->stride),
             binding_layout->offset + plane_offset_B + native.sampler);
 
-         if (ctx->g17s_alt_border && marked &&
+         if (ctx->gen10_alt_border && marked &&
              binding_layout->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
             /* Combined descriptors already choose a sampler for their view.
              * The flag is in the biased field even on explicit-LOD samples. */
@@ -3098,7 +3098,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
-                            bool soft_fault, bool g17s_alt_border)
+                            bool soft_fault, bool gen10_alt_border)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
@@ -3106,7 +3106,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .m5_store_window = m5_store_window,
       .lower_array_cube_lod_query = lower_array_cube_lod_query,
       .gen5_shadow_gather_border = gen5_shadow_gather_border,
-      .g17s_alt_border = g17s_alt_border,
+      .gen10_alt_border = gen10_alt_border,
       .soft_fault = soft_fault,
       .scaled_sampling = scaled_sampling,
       .sampler_has_lod_bias = sampler_has_lod_bias,

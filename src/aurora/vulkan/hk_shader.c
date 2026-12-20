@@ -11916,7 +11916,7 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                nir_instr *orig_instr =
                   nir_instr_clone(b->shader, &group[i]->instr);
                nir_builder_instr_insert(b, orig_instr);
-               /* G17S chooses the immutable heap index before issuing the
+               /* Gen10 chooses the immutable heap index before issuing the
                 * original sample. Never mark the clamp-to-zero companion. */
                if (layouts->select_border_sampler)
                   nir_instr_as_tex(orig_instr)->backend_flags |=
@@ -12056,7 +12056,8 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
    nir_scalar mask = nir_scalar_chase_alu_src(index, 1);
    nir_scalar c = nir_scalar_chase_alu_src(index, 0);
    const uint32_t expected_mask =
-      (descriptor_generation == 9 || chip == AGX_CHIP_G17S)
+      (descriptor_generation == 9 ||
+       agx_chip_gen10_deferred_border_sampler(chip))
          ? HK_BORDER_INDEX_MASK
          : HK_BORDER_IS_INT_BIT - 1;
    if (!nir_scalar_is_const(mask) ||
@@ -14267,7 +14268,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                support_lod_bias);
 
    const struct lower_ycbcr_state layouts = {
-      .select_border_sampler = dev->dev.chip == AGX_CHIP_G17S,
+      .select_border_sampler =
+         agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
@@ -14320,8 +14322,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          }
       }
       NIR_PASS(lowered_border, nir, agx_nir_lower_custom_border, &layouts,
-               agx_chip_native_agx3(dev->dev.chip) &&
-                  dev->dev.chip != AGX_CHIP_G17S);
+               agx_chip_native_agx3(dev->dev.chip));
       if (lowered_border) {
          NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
          lowered_complex = true;
@@ -14376,7 +14377,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             agx_chip_g17_m5(dev->dev.chip),
             agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
             gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
-            dev->dev.chip == AGX_CHIP_G17S);
+            agx_chip_gen10_deferred_border_sampler(dev->dev.chip));
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
@@ -14427,7 +14428,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     */
    const bool defer_border_merge =
       lowered_border && nir->info.stage == MESA_SHADER_FRAGMENT &&
-      dev->dev.chip == AGX_CHIP_G17S &&
+      agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       !p_atomic_read(&hk_device_physical(dev)->border_emulation);
    if (!defer_border_merge && !nir->info.internal &&
        agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
@@ -18634,7 +18635,7 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
                   nir_xfb_info *xfb_info, unsigned set_count,
                   uint8_t static_set_mask, bool fast_compile)
 {
-   if (dev->dev.chip == AGX_CHIP_G17S) {
+   if (agx_chip_gen10_deferred_border_sampler(dev->dev.chip)) {
       bool full = true;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_resolve_border_sampler,
                nir_metadata_control_flow, &full);
@@ -22882,7 +22883,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       util_dynarray_fini(&ifs);
       if (lr_nir && !border_emulating &&
-          (dev->dev.chip != AGX_CHIP_G17S || need_border_source)) {
+          (!agx_chip_gen10_deferred_border_sampler(dev->dev.chip) ||
+           need_border_source)) {
          struct util_dynarray lr_ifs;
          util_dynarray_init(&lr_ifs, NULL);
          if (hk_find_border_emulation(lr_nir, &lr_ifs, unbiased, dev->dev.chip) &&
@@ -22897,7 +22899,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* Local-read variants can bypass hk_compile_nir. Resolve both after
     * saving the unspecialized NIR for any future border twin. An unproven
     * branch shape must retain the complete sampler choice. */
-   if (dev->dev.chip == AGX_CHIP_G17S) {
+   if (agx_chip_gen10_deferred_border_sampler(dev->dev.chip)) {
       bool full = !need_border_source;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_resolve_border_sampler,
                nir_metadata_control_flow, &full);

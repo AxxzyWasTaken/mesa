@@ -1255,7 +1255,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                        logical == PIPE_FORMAT_A4R4G4B4_UNORM;
       if (unlikely(view->is_rgba4) &&
           (agx_chip_native_agx3(dev->dev.chip) ||
-           dev->dev.chip == AGX_CHIP_G17S)) {
+           agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
          p_atomic_xchg(&pdev->has_rgba4_image, 1);
          if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&

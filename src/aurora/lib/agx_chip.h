@@ -1756,6 +1756,17 @@ agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 }
 
 /*
+ * Whether Gen10 sampler descriptors defer RGBA4 OPAQUE_BLACK border emulation
+ * via alternate heap slots and nir_intrinsic_hk_border_sampler_agx selection.
+ * Shared across all Gen10 descriptor parts (G17G/S/C/D and G18G).
+ */
+static inline bool
+agx_chip_gen10_deferred_border_sampler(enum agx_chip chip)
+{
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+/*
  * Whether the Apple9 imageblock applies: up to 128 bytes a sample in a full
  * 32 KiB (32768-byte) tile, or 48 KiB where the kernel admits it
  * (AGX_NATIVE_TILE_BUFFER_48K_BYTES). Apple's Metal feature set tables give

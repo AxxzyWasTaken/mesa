@@ -5147,17 +5147,42 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const uint8_t *src;
          bool native_sampler_indices;
          uint16_t published;
+         const uint32_t slice_size =
+            e->alt_border == AGX_G18G_ALT_BORDER_UNBIASED ? 16
+            : e->alt_border == AGX_G18G_ALT_BORDER_BIASED ? 6
+                                                          : sizeof(published);
          if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
-                                           e->offset_B, sizeof(published), &src,
+                                           e->offset_B, slice_size, &src,
                                            &native_sampler_indices)) {
             ok = false;
             break;
          }
          memcpy(&published, src, sizeof(published));
+         if (e->alt_border != AGX_G18G_ALT_BORDER_NONE) {
+            STATIC_ASSERT(offsetof(struct hk_sampled_image_descriptor_sw,
+                                   g17p.unbiased_sampler_index) == 0 &&
+                          offsetof(struct hk_sampled_image_descriptor_sw,
+                                   sampler_index) == 8 &&
+                          offsetof(struct hk_sampled_image_descriptor_sw,
+                                   clamp_0_sampler_index_or_negative) == 10 &&
+                          offsetof(struct hk_sampled_image_descriptor_sw,
+                                   lod_bias_fp16) == 12 &&
+                          offsetof(struct hk_sampled_image_descriptor_sw,
+                                   min_lod_fp16) == 14);
+            const uint32_t flags_off =
+               e->alt_border == AGX_G18G_ALT_BORDER_UNBIASED ? 10 : 2;
+            const uint32_t alt_off =
+               e->alt_border == AGX_G18G_ALT_BORDER_UNBIASED ? 14 : 4;
+            uint16_t flags;
+            memcpy(&flags, src + flags_off, sizeof(flags));
+            if ((flags & (0x8000u | HK_BORDER_CLAMP_1_ALT_BIT)) ==
+                HK_BORDER_CLAMP_1_ALT_BIT)
+               memcpy(&published, src + alt_off, sizeof(published));
+         }
          if (e->clamp_0) {
             if ((int16_t)published < 0)
                continue;
-            published &= HK_BORDER_IS_INT_BIT - 1;
+            published &= HK_BORDER_INDEX_MASK;
          }
          const uint16_t native =
             hk_sampler_heap_index(native_sampler_indices, published);
