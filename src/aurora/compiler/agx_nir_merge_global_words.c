@@ -216,14 +216,16 @@ bda_nuw_span_ok(nir_scalar first_off, nir_scalar last_off, uint64_t span)
 }
 
 static bool
-bda_run_cannot_wrap(nir_shader *shader, struct hash_table *ranges,
+bda_run_cannot_wrap(nir_shader *shader, struct hash_table **ranges,
                     nir_intrinsic_instr *first_intr, nir_scalar first_off,
                     nir_scalar last_off, uint64_t span)
 {
-   if (agx_lin_u32_offset_cannot_wrap(shader, ranges, first_off, span))
-      return true;
    if ((nir_intrinsic_access(first_intr) & ACCESS_IN_BOUNDS) &&
        bda_nuw_span_ok(first_off, last_off, span))
+      return true;
+   if (!*ranges)
+      *ranges = _mesa_pointer_hash_table_create(NULL);
+   if (agx_lin_u32_offset_cannot_wrap(shader, *ranges, first_off, span))
       return true;
    return false;
 }
@@ -360,7 +362,7 @@ u8_load_has_free_unpack(nir_intrinsic_instr *load)
 }
 
 static bool
-merge_block(nir_shader *shader, struct hash_table *ranges, nir_block *block,
+merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
             struct util_dynarray *reads, bool checked_offsets)
 {
    const bool in_loop = block_in_any_loop(block);
@@ -624,7 +626,7 @@ stores_can_merge(nir_instr *first, nir_instr *last,
 }
 
 static bool
-merge_block_stores(nir_shader *shader, struct hash_table *ranges,
+merge_block_stores(nir_shader *shader, struct hash_table **ranges,
                    nir_block *block, struct util_dynarray *stores,
                    bool checked_offsets)
 {
@@ -833,24 +835,26 @@ agx_nir_merge_global_words_ex(nir_shader *shader, bool checked_offsets)
 
       nir_index_ssa_defs(impl);
       nir_index_instrs(impl);
-      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+      struct hash_table *ranges = NULL;
       bool progress = false;
       if (has_reads) {
          nir_foreach_block(block, impl)
             progress |=
-               merge_block(shader, ranges, block, &reads, checked_offsets);
+               merge_block(shader, &ranges, block, &reads, checked_offsets);
       }
       if (has_stores) {
          if (progress) {
             nir_index_ssa_defs(impl);
-            _mesa_hash_table_clear(ranges, NULL);
+            if (ranges)
+               _mesa_hash_table_clear(ranges, NULL);
          }
          nir_foreach_block(block, impl)
             progress |=
-               merge_block_stores(shader, ranges, block, &stores,
+               merge_block_stores(shader, &ranges, block, &stores,
                                   checked_offsets);
       }
-      _mesa_hash_table_destroy(ranges, NULL);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
