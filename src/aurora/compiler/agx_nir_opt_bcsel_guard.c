@@ -18,6 +18,7 @@
  */
 
 #include <math.h>
+#include <string.h>
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 
@@ -33,6 +34,89 @@ struct agx_bcsel_guard_set {
    uint8_t count;
    bool conflicting;
 };
+
+struct agx_bcsel_ssa_cache {
+   nir_function_impl *impl;
+   nir_def **defs;
+   unsigned count;
+   bool initialized;
+   nir_def *stack_defs[1024];
+};
+
+static inline void
+agx_bcsel_guard_copy(struct agx_bcsel_guard_set *dst,
+                     const struct agx_bcsel_guard_set *src)
+{
+   dst->conflicting = src->conflicting;
+   if (src->conflicting) {
+      dst->count = 0;
+      return;
+   }
+   dst->count = src->count;
+   if (src->count)
+      memcpy(dst->facts, src->facts, src->count * sizeof(uint32_t));
+}
+
+static nir_def *const *
+agx_bcsel_ensure_ssa_defs(struct agx_bcsel_ssa_cache *cache)
+{
+   if (cache->initialized)
+      return cache->defs;
+
+   cache->initialized = true;
+   if (!cache->count)
+      return NULL;
+
+   if (cache->count <= ARRAY_SIZE(cache->stack_defs)) {
+      memset(cache->stack_defs, 0, cache->count * sizeof(*cache->stack_defs));
+      cache->defs = cache->stack_defs;
+   } else {
+      cache->defs = calloc(cache->count, sizeof(*cache->defs));
+      if (!cache->defs)
+         return NULL;
+   }
+
+   nir_foreach_block(b2, cache->impl) {
+      nir_foreach_instr(i2, b2) {
+         if (i2->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *a2 = nir_instr_as_alu(i2);
+         if (a2->def.bit_size == 1 && a2->def.num_components == 1 &&
+             a2->def.index < cache->count)
+            cache->defs[a2->def.index] = &a2->def;
+      }
+   }
+
+   return cache->defs;
+}
+
+static uint32_t
+agx_bcsel_pool_push(struct agx_bcsel_guard_set **pool, unsigned *pool_count,
+                    unsigned *pool_cap,
+                    struct agx_bcsel_guard_set *stack_pool,
+                    const struct agx_bcsel_guard_set *g)
+{
+   if (*pool_count == *pool_cap) {
+      unsigned new_cap = (*pool_cap) * 2;
+      struct agx_bcsel_guard_set *new_pool;
+      if (*pool == stack_pool) {
+         new_pool = malloc(new_cap * sizeof(*new_pool));
+         if (!new_pool)
+            return 0;
+         memcpy(new_pool, stack_pool, (*pool_count) * sizeof(*new_pool));
+      } else {
+         new_pool = realloc(*pool, new_cap * sizeof(*new_pool));
+         if (!new_pool)
+            return 0;
+      }
+      *pool = new_pool;
+      *pool_cap = new_cap;
+   }
+
+   struct agx_bcsel_guard_set *dst = &(*pool)[(*pool_count)++];
+   agx_bcsel_guard_copy(dst, g);
+   return *pool_count;
+}
 
 static inline bool
 agx_bcsel_guard_lookup_raw(const struct agx_bcsel_guard_set *set,
@@ -279,15 +363,22 @@ agx_project_float_const_cmp(uint8_t fmask, double cf, double cq)
 
 static bool
 agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
-                           nir_def *const *ssa_defs,
-                           unsigned ssa_defs_count,
+                           struct agx_bcsel_ssa_cache *ssa_cache,
                            const nir_alu_instr *qalu, bool *val)
 {
+   if (set->count == 0)
+      return false;
+
    enum agx_cmp_domain qdom;
    uint8_t qtrue, qall;
    nir_scalar qlhs, qrhs;
    if (!agx_classify_cmp(qalu, &qdom, &qtrue, &qall, &qlhs, &qrhs))
       return false;
+
+   nir_def *const *ssa_defs = agx_bcsel_ensure_ssa_defs(ssa_cache);
+   if (!ssa_defs)
+      return false;
+   const unsigned ssa_defs_count = ssa_cache->count;
 
    nir_scalar qvar = {0}, qconst = {0};
    bool q_swapped = false;
@@ -461,8 +552,7 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
 
 static bool
 agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
-                             nir_def *const *ssa_defs,
-                             unsigned ssa_defs_count,
+                             struct agx_bcsel_ssa_cache *ssa_cache,
                              const nir_def *cond, bool *val, unsigned depth)
 {
    if (set->conflicting || !cond || cond->bit_size != 1 ||
@@ -482,8 +572,8 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
       return false;
 
    nir_alu_instr *alu = nir_instr_as_alu(ci);
-   if (ssa_defs &&
-       agx_bcsel_guard_lookup_cmp(set, ssa_defs, ssa_defs_count, alu, val))
+   if (ssa_cache &&
+       agx_bcsel_guard_lookup_cmp(set, ssa_cache, alu, val))
       return true;
 
    if (depth >= AGX_BCSEL_GUARD_MAX_DEPTH)
@@ -493,14 +583,15 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
    case nir_op_mov:
       if (alu->src[0].src.ssa->bit_size == 1 &&
           alu->src[0].src.ssa->num_components == 1)
-         return agx_bcsel_guard_lookup_depth(
-            set, ssa_defs, ssa_defs_count, alu->src[0].src.ssa, val, depth + 1);
+         return agx_bcsel_guard_lookup_depth(set, ssa_cache,
+                                             alu->src[0].src.ssa, val,
+                                             depth + 1);
       return false;
    case nir_op_inot:
       if (alu->src[0].src.ssa->bit_size == 1 &&
           alu->src[0].src.ssa->num_components == 1 &&
-          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
-                                       alu->src[0].src.ssa, val, depth + 1)) {
+          agx_bcsel_guard_lookup_depth(set, ssa_cache, alu->src[0].src.ssa, val,
+                                       depth + 1)) {
          *val = !*val;
          return true;
       }
@@ -509,7 +600,7 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
       bool v0, v1;
       bool k0 = alu->src[0].src.ssa->bit_size == 1 &&
                 alu->src[0].src.ssa->num_components == 1 &&
-                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                agx_bcsel_guard_lookup_depth(set, ssa_cache,
                                              alu->src[0].src.ssa, &v0,
                                              depth + 1);
       if (k0 && !v0) {
@@ -518,7 +609,7 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
       }
       bool k1 = alu->src[1].src.ssa->bit_size == 1 &&
                 alu->src[1].src.ssa->num_components == 1 &&
-                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                agx_bcsel_guard_lookup_depth(set, ssa_cache,
                                              alu->src[1].src.ssa, &v1,
                                              depth + 1);
       if (k1 && !v1) {
@@ -535,7 +626,7 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
       bool v0, v1;
       bool k0 = alu->src[0].src.ssa->bit_size == 1 &&
                 alu->src[0].src.ssa->num_components == 1 &&
-                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                agx_bcsel_guard_lookup_depth(set, ssa_cache,
                                              alu->src[0].src.ssa, &v0,
                                              depth + 1);
       if (k0 && v0) {
@@ -544,7 +635,7 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
       }
       bool k1 = alu->src[1].src.ssa->bit_size == 1 &&
                 alu->src[1].src.ssa->num_components == 1 &&
-                agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
+                agx_bcsel_guard_lookup_depth(set, ssa_cache,
                                              alu->src[1].src.ssa, &v1,
                                              depth + 1);
       if (k1 && v1) {
@@ -565,10 +656,10 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
           alu->src[0].src.ssa->num_components == 1 &&
           alu->src[1].src.ssa->bit_size == 1 &&
           alu->src[1].src.ssa->num_components == 1 &&
-          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
-                                       alu->src[0].src.ssa, &v0, depth + 1) &&
-          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
-                                       alu->src[1].src.ssa, &v1, depth + 1)) {
+          agx_bcsel_guard_lookup_depth(set, ssa_cache, alu->src[0].src.ssa, &v0,
+                                       depth + 1) &&
+          agx_bcsel_guard_lookup_depth(set, ssa_cache, alu->src[1].src.ssa, &v1,
+                                       depth + 1)) {
          *val = (alu->op == nir_op_ieq) ? (v0 == v1) : (v0 != v1);
          return true;
       }
@@ -578,12 +669,12 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
       bool vc;
       if (alu->src[0].src.ssa->bit_size == 1 &&
           alu->src[0].src.ssa->num_components == 1 &&
-          agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
-                                       alu->src[0].src.ssa, &vc, depth + 1)) {
+          agx_bcsel_guard_lookup_depth(set, ssa_cache, alu->src[0].src.ssa, &vc,
+                                       depth + 1)) {
          const nir_def *arm = alu->src[vc ? 1 : 2].src.ssa;
          if (arm->bit_size == 1 && arm->num_components == 1)
-            return agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count,
-                                                arm, val, depth + 1);
+            return agx_bcsel_guard_lookup_depth(set, ssa_cache, arm, val,
+                                                depth + 1);
       }
       return false;
    }
@@ -594,12 +685,10 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
 
 static inline bool
 agx_bcsel_guard_lookup(const struct agx_bcsel_guard_set *set,
-                       nir_def *const *ssa_defs,
-                       unsigned ssa_defs_count,
+                       struct agx_bcsel_ssa_cache *ssa_cache,
                        const nir_def *cond, bool *val)
 {
-   return agx_bcsel_guard_lookup_depth(set, ssa_defs, ssa_defs_count, cond, val,
-                                       0);
+   return agx_bcsel_guard_lookup_depth(set, ssa_cache, cond, val, 0);
 }
 
 static void
@@ -712,7 +801,7 @@ agx_bcsel_guard_intersect(struct agx_bcsel_guard_set *dst,
    if (src->conflicting)
       return;
    if (dst->conflicting) {
-      *dst = *src;
+      agx_bcsel_guard_copy(dst, src);
       return;
    }
 
@@ -768,7 +857,8 @@ agx_def_is_zero_pressure(const nir_def *d)
 static void
 agx_collect_cf_guards(nir_block *block, struct agx_bcsel_guard_set *out)
 {
-   *out = (struct agx_bcsel_guard_set){0};
+   out->count = 0;
+   out->conflicting = false;
    nir_cf_node *node = &block->cf_node;
    while (node->parent && node->parent->type != nir_cf_node_function) {
       if (node->parent->type == nir_cf_node_if) {
@@ -816,12 +906,20 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          continue;
       }
 
-      struct agx_bcsel_guard_set *guards = NULL;
-      unsigned capacity = 0;
+      uint32_t stack_guard_id[2048];
+      uint32_t *guard_id = stack_guard_id;
+      unsigned guard_id_cap = ARRAY_SIZE(stack_guard_id);
 
-      const unsigned ssa_defs_count = impl->ssa_alloc;
-      nir_def **ssa_defs = NULL;
-      bool ssa_defs_init = false;
+      struct agx_bcsel_guard_set stack_pool[32];
+      struct agx_bcsel_guard_set *pool = stack_pool;
+      unsigned pool_cap = ARRAY_SIZE(stack_pool);
+
+      struct agx_bcsel_ssa_cache ssa_cache = {
+         .impl = impl,
+         .defs = NULL,
+         .count = impl->ssa_alloc,
+         .initialized = false,
+      };
 
       nir_foreach_block(block, impl) {
          struct agx_bcsel_guard_set cf_guards;
@@ -854,82 +952,223 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          if (!candidate)
             continue;
 
-         if (!ssa_defs_init) {
-            ssa_defs_init = true;
-            ssa_defs = ssa_defs_count ? calloc(ssa_defs_count, sizeof(*ssa_defs))
-                                      : NULL;
-            if (ssa_defs) {
-               nir_foreach_block(b2, impl) {
-                  nir_foreach_instr(i2, b2) {
-                     if (i2->type != nir_instr_type_alu)
-                        continue;
-                     nir_alu_instr *a2 = nir_instr_as_alu(i2);
-                     if (a2->def.bit_size == 1 && a2->def.num_components == 1 &&
-                         a2->def.index < ssa_defs_count)
-                        ssa_defs[a2->def.index] = &a2->def;
-                  }
-               }
+         unsigned pool_count = 0;
+         uint32_t conflicting_id = 0;
+         bool pool_oom = false;
+
+         if (!cf_guards.conflicting) {
+            unsigned size = last - first + 1;
+            if (size > guard_id_cap) {
+               uint32_t *new_ids = malloc(size * sizeof(*new_ids));
+               if (!new_ids)
+                  break;
+               if (guard_id != stack_guard_id)
+                  free(guard_id);
+               guard_id = new_ids;
+               guard_id_cap = size;
             }
-         }
 
-         unsigned size = last - first + 1;
-         if (size > capacity) {
-            free(guards);
-            guards = calloc(size, sizeof(*guards));
-            if (!guards)
-               break;
-            capacity = size;
-         }
+            /* Walk backwards so the guard ID for every local ALU use is
+             * initialized before its sources. Sentinel ID 0 represents
+             * cf_guards; k > 0 references immutable pool[k - 1].
+             */
+            nir_foreach_instr_reverse(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
 
-         /* Walk backwards so the set for every local ALU use is initialized
-          * before its sources. An escape retains only enclosing guards.
-          */
-         nir_foreach_instr_reverse(instr, block) {
-            if (instr->type != nir_instr_type_alu)
-               continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               struct agx_bcsel_guard_set g;
+               uint32_t cur_id = 0;
+               bool first_use = true;
+               bool have_local = false;
 
-            nir_alu_instr *alu = nir_instr_as_alu(instr);
-            struct agx_bcsel_guard_set g = {0};
-            bool first_use = true;
-            bool escaped = false;
-            nir_foreach_use_including_if(use_src, &alu->def) {
-               if (nir_src_is_if(use_src)) {
-                  escaped = true;
-                  break;
-               }
-               nir_instr *use_instr = nir_src_use_instr(use_src);
-               if (use_instr->block != block ||
-                   use_instr->type != nir_instr_type_alu) {
-                  escaped = true;
-                  break;
-               }
-               nir_alu_instr *use_alu = nir_instr_as_alu(use_instr);
-               struct agx_bcsel_guard_set eg =
-                  guards[use_alu->def.index - first];
-               if (agx_has_scalar_guard(use_alu)) {
-                  nir_alu_src *asrc = container_of(use_src, nir_alu_src, src);
-                  unsigned src_idx = asrc - use_alu->src;
-                  if (src_idx == 1 || src_idx == 2) {
-                     agx_bcsel_guard_add(&eg, use_alu->src[0].src.ssa,
-                                         src_idx == 1, 0);
-                  }
-               }
-               if (first_use) {
-                  g = eg;
-                  first_use = false;
-               } else {
-                  agx_bcsel_guard_intersect(&g, &eg);
-                  /* Every use starts with the enclosing facts and only
-                   * adds to them. Once only those facts remain, another
-                   * use (even an escape) cannot shrink the intersection.
-                   */
-                  if (!g.conflicting && g.count == cf_guards.count)
+               nir_foreach_use_including_if(use_src, &alu->def) {
+                  if (nir_src_is_if(use_src)) {
+                     cur_id = 0;
+                     have_local = false;
+                     first_use = false;
                      break;
+                  }
+                  nir_instr *use_instr = nir_src_use_instr(use_src);
+                  if (use_instr->block != block ||
+                      use_instr->type != nir_instr_type_alu) {
+                     cur_id = 0;
+                     have_local = false;
+                     first_use = false;
+                     break;
+                  }
+
+                  nir_alu_instr *use_alu = nir_instr_as_alu(use_instr);
+                  uint32_t use_id = guard_id[use_alu->def.index - first];
+
+                  bool adds_guard = false;
+                  bool guard_val = false;
+                  if (agx_has_scalar_guard(use_alu)) {
+                     nir_alu_src *asrc = container_of(use_src, nir_alu_src, src);
+                     unsigned src_idx = asrc - use_alu->src;
+                     if (src_idx == 1 || src_idx == 2) {
+                        adds_guard = true;
+                        guard_val = (src_idx == 1);
+                     }
+                  }
+
+                  if (!adds_guard) {
+                     if (use_id == 0) {
+                        /* Every non-conflicting guard set in this block is a
+                         * superset of cf_guards, and intersecting conflicting
+                         * with cf_guards yields cf_guards.
+                         */
+                        cur_id = 0;
+                        have_local = false;
+                        first_use = false;
+                        break;
+                     }
+
+                     const struct agx_bcsel_guard_set *src = &pool[use_id - 1];
+                     if (first_use) {
+                        cur_id = use_id;
+                        first_use = false;
+                     } else if (src->conflicting) {
+                        /* Intersecting with an unobservable use is a no-op. */
+                     } else if (!have_local) {
+                        assert(cur_id != 0);
+                        if (cur_id == use_id) {
+                           /* Identical pool entry: S ∩ S = S. */
+                        } else if (pool[cur_id - 1].conflicting) {
+                           cur_id = use_id;
+                        } else {
+                           agx_bcsel_guard_copy(&g, &pool[cur_id - 1]);
+                           have_local = true;
+                           agx_bcsel_guard_intersect(&g, src);
+                           if (!g.conflicting && g.count == cf_guards.count) {
+                              cur_id = 0;
+                              have_local = false;
+                              break;
+                           }
+                        }
+                     } else if (g.conflicting) {
+                        cur_id = use_id;
+                        have_local = false;
+                     } else {
+                        agx_bcsel_guard_intersect(&g, src);
+                        if (!g.conflicting && g.count == cf_guards.count) {
+                           cur_id = 0;
+                           have_local = false;
+                           break;
+                        }
+                     }
+                  } else {
+                     const struct agx_bcsel_guard_set *base =
+                        use_id ? &pool[use_id - 1] : &cf_guards;
+                     if (base->conflicting) {
+                        if (first_use) {
+                           cur_id = use_id;
+                           first_use = false;
+                        }
+                        continue;
+                     }
+
+                     struct agx_bcsel_guard_set eg;
+                     agx_bcsel_guard_copy(&eg, base);
+                     agx_bcsel_guard_add(&eg, use_alu->src[0].src.ssa,
+                                         guard_val, 0);
+
+                     if (eg.conflicting) {
+                        if (first_use) {
+                           g.count = 0;
+                           g.conflicting = true;
+                           have_local = true;
+                           first_use = false;
+                        }
+                        continue;
+                     }
+
+                     if (eg.count == cf_guards.count) {
+                        cur_id = 0;
+                        have_local = false;
+                        first_use = false;
+                        break;
+                     }
+
+                     if (first_use) {
+                        if (use_id != 0 && eg.count == base->count) {
+                           cur_id = use_id;
+                        } else {
+                           agx_bcsel_guard_copy(&g, &eg);
+                           have_local = true;
+                        }
+                        first_use = false;
+                     } else if (!have_local) {
+                        assert(cur_id != 0);
+                        if (cur_id == use_id && eg.count == base->count) {
+                           /* Identical guard set: S ∩ S = S. */
+                        } else if (pool[cur_id - 1].conflicting) {
+                           if (use_id != 0 && eg.count == base->count) {
+                              cur_id = use_id;
+                           } else {
+                              agx_bcsel_guard_copy(&g, &eg);
+                              have_local = true;
+                           }
+                        } else {
+                           agx_bcsel_guard_copy(&g, &pool[cur_id - 1]);
+                           have_local = true;
+                           agx_bcsel_guard_intersect(&g, &eg);
+                           if (!g.conflicting && g.count == cf_guards.count) {
+                              cur_id = 0;
+                              have_local = false;
+                              break;
+                           }
+                        }
+                     } else if (g.conflicting) {
+                        if (use_id != 0 && eg.count == base->count) {
+                           cur_id = use_id;
+                           have_local = false;
+                        } else {
+                           agx_bcsel_guard_copy(&g, &eg);
+                        }
+                     } else {
+                        agx_bcsel_guard_intersect(&g, &eg);
+                        if (!g.conflicting && g.count == cf_guards.count) {
+                           cur_id = 0;
+                           have_local = false;
+                           break;
+                        }
+                     }
+                  }
                }
+
+               uint32_t final_id;
+               if (first_use) {
+                  final_id = 0;
+               } else if (!have_local) {
+                  final_id = cur_id;
+               } else if (g.conflicting) {
+                  if (!conflicting_id) {
+                     conflicting_id =
+                        agx_bcsel_pool_push(&pool, &pool_count, &pool_cap,
+                                            stack_pool, &g);
+                     if (!conflicting_id) {
+                        pool_oom = true;
+                        break;
+                     }
+                  }
+                  final_id = conflicting_id;
+               } else if (g.count == cf_guards.count) {
+                  final_id = 0;
+               } else {
+                  final_id = agx_bcsel_pool_push(&pool, &pool_count, &pool_cap,
+                                                 stack_pool, &g);
+                  if (!final_id) {
+                     pool_oom = true;
+                     break;
+                  }
+               }
+
+               guard_id[alu->def.index - first] = final_id;
             }
-            if (escaped || first_use)
-               g = cf_guards;
-            guards[alu->def.index - first] = g;
+
+            if (pool_oom)
+               break;
          }
 
          /* A forward walk eliminates proven selects before their users. */
@@ -938,14 +1177,19 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                continue;
 
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            const struct agx_bcsel_guard_set *g =
-               &guards[alu->def.index - first];
+            const struct agx_bcsel_guard_set *g;
+            if (cf_guards.conflicting) {
+               g = &cf_guards;
+            } else {
+               uint32_t gid = guard_id[alu->def.index - first];
+               g = gid ? &pool[gid - 1] : &cf_guards;
+            }
 
             if (agx_bcsel_arms_equal(alu)) {
                nir_builder b = nir_builder_at(nir_before_instr(instr));
                nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[1]);
-               if (ssa_defs && alu->def.index < ssa_defs_count)
-                  ssa_defs[alu->def.index] = NULL;
+               if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                  ssa_cache.defs[alu->def.index] = NULL;
                nir_instr_remove(instr);
                impl_progress = true;
                continue;
@@ -953,8 +1197,8 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
 
             if (agx_has_scalar_guard(alu)) {
                bool val;
-               if (agx_bcsel_guard_lookup(g, ssa_defs, ssa_defs_count,
-                                          alu->src[0].src.ssa, &val)) {
+               if (agx_bcsel_guard_lookup(g, &ssa_cache, alu->src[0].src.ssa,
+                                          &val)) {
                   /* The proof covers every use. Compose the arm's swizzle
                    * into ALU consumers. Insert any move for other uses before
                    * the select so this walk skips the new definition, which
@@ -963,15 +1207,19 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   nir_builder b = nir_builder_at(nir_before_instr(instr));
                   nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
                                                     alu->src[val ? 1 : 2]);
-                  if (ssa_defs && alu->def.index < ssa_defs_count)
-                     ssa_defs[alu->def.index] = NULL;
+                  if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                     ssa_cache.defs[alu->def.index] = NULL;
                   nir_instr_remove(instr);
                   impl_progress = true;
                   continue;
                }
             }
 
+            if (g->conflicting)
+               continue;
+
             unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+            bool alu_is_guard = agx_has_scalar_guard(alu);
             for (unsigned s = 0; s < num_inputs; ++s) {
                nir_alu_src *src = &alu->src[s];
                if (!nir_def_is_alu(src->src.ssa))
@@ -980,12 +1228,16 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                if (!agx_has_scalar_guard(sel))
                   continue;
 
-               struct agx_bcsel_guard_set eg = *g;
-               if (agx_has_scalar_guard(alu) && (s == 1 || s == 2))
+               struct agx_bcsel_guard_set eg;
+               const struct agx_bcsel_guard_set *use_g = g;
+               if (alu_is_guard && (s == 1 || s == 2)) {
+                  agx_bcsel_guard_copy(&eg, g);
                   agx_bcsel_guard_add(&eg, alu->src[0].src.ssa, s == 1, 0);
+                  use_g = &eg;
+               }
 
                bool val;
-               if (!agx_bcsel_guard_lookup(&eg, ssa_defs, ssa_defs_count,
+               if (!agx_bcsel_guard_lookup(use_g, &ssa_cache,
                                            sel->src[0].src.ssa, &val))
                   continue;
 
@@ -1005,8 +1257,12 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          }
       }
 
-      free(ssa_defs);
-      free(guards);
+      if (ssa_cache.defs && ssa_cache.defs != ssa_cache.stack_defs)
+         free(ssa_cache.defs);
+      if (pool != stack_pool)
+         free(pool);
+      if (guard_id != stack_guard_id)
+         free(guard_id);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 
