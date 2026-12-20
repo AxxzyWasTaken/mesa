@@ -3474,6 +3474,105 @@ test_g18_compute_resources(void)
    teardown_device_and_queue(&dev);
 }
 
+static void
+test_g18_graphics_scratch(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   m.info.size = sizeof(m.info);
+   m.info.gpu_generation = 18;
+   m.info.hal_generation = 400;
+   m.info.max_tile_buffer_bytes = 131072;
+   m.info.feat_compat = 0;
+
+   struct drm_asahi_params_global params;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH));
+
+   m.info.feat_compat = DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH);
+   dev.aurora_v2->info.feat_compat = m.info.feat_compat;
+
+   struct drm_asahi_cmd_render_g18 cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.legacy.legacy.legacy.flags = DRM_ASAHI_RENDER_G18_RESOURCES;
+   cmd.legacy.legacy.legacy.width_px = 64;
+   cmd.legacy.legacy.legacy.height_px = 64;
+   cmd.legacy.legacy.legacy.layers = 1;
+   cmd.legacy.legacy.legacy.samples = 1;
+   cmd.legacy.legacy.legacy.sample_size_B = 8;
+   cmd.legacy.legacy.legacy.utile_width_px = 32;
+   cmd.legacy.legacy.legacy.utile_height_px = 32;
+   cmd.resources = (struct drm_asahi_g18_render_resources){
+      .version = 1,
+      .flags = 3,
+      .vertex_registers_16 = 128,
+      .vertex_scratch_bytes = 256,
+      .vertex_staging_16 = 32,
+      .fragment_registers_16 = 96,
+      .fragment_scratch_bytes = 512,
+      .fragment_staging_16 = 16,
+      .tile_registers_16 = {32, 48, 0, 16},
+      .tile_staging_16 = {8, 12, 0, 4},
+   };
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &cmd, sizeof(cmd));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.kick_calls == 1 && m.executed_count == 1);
+
+   struct drm_aurora_pkt_hdr phdr;
+   memcpy(&phdr, ring_buf, sizeof(phdr));
+   assert(phdr.type == DRM_AURORA_PKT_RENDER);
+   const size_t sub_off =
+      sizeof(struct drm_aurora_pkt_hdr) + sizeof(struct drm_aurora_pkt_render);
+   assert(phdr.size_bytes ==
+          sub_off + sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_sub_hdr shdr;
+   memcpy(&shdr, ring_buf + sub_off, sizeof(shdr));
+   assert(shdr.type == DRM_AURORA_SUB_G18_RENDER_RESOURCES);
+   assert(shdr.count == 1);
+   assert(shdr.size_bytes ==
+          sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_g18_render_resources got;
+   memcpy(&got, ring_buf + sub_off + sizeof(shdr), sizeof(got));
+   assert(got.version == 1 && got.flags == 3 &&
+          got.vertex_registers_16 == 128 && got.vertex_scratch_bytes == 256 &&
+          got.vertex_staging_16 == 32 && got.fragment_registers_16 == 96 &&
+          got.fragment_scratch_bytes == 512 && got.fragment_staging_16 == 16 &&
+          got.tile_registers_16[0] == 32 && got.tile_registers_16[1] == 48 &&
+          got.tile_registers_16[2] == 0 && got.tile_registers_16[3] == 16 &&
+          got.tile_staging_16[0] == 8 && got.tile_staging_16[1] == 12 &&
+          got.tile_staging_16[2] == 0 && got.tile_staging_16[3] == 4 &&
+          got.reserved[0] == 0 && got.reserved[1] == 0 &&
+          got.reserved[2] == 0 && got.reserved[3] == 0);
+
+   /* Short payload is refused with EINVAL; missing feature with EOPNOTSUPP. */
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &cmd.legacy.legacy.legacy,
+               sizeof(cmd.legacy.legacy.legacy));
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &cmd, sizeof(cmd));
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH;
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -3524,6 +3623,7 @@ main(void)
    test_zls_depth_only_feature();
    test_g18_hal400_features();
    test_g18_compute_resources();
+   test_g18_graphics_scratch();
    printf("ok\n");
    return 0;
 }
