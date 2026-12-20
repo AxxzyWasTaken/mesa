@@ -5072,6 +5072,11 @@ struct hk_cmd_buffer {
    /* Tile hazards: struct hk_sync_pass_record for every recorded pass
     * instance footprint, in recording order. Cleared by hk_sync_reset. */
    struct util_dynarray sync_pass_records;
+   /* True while non-NULL sync_pass_records[].last entries stay in
+    * non-decreasing (seq, pre_seq) order, enabling reverse-scan early exit. */
+   bool sync_pass_records_monotonic;
+   /* True if any sync_pass_records entry has a CDM `last` stream. */
+   bool sync_pass_has_cdm;
 
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;

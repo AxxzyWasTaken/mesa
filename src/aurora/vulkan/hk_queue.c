@@ -6128,6 +6128,7 @@ hk_queue_materialize_ts_aliases(
                                            cb_streams),
                .last = hk_ts_mat_remap_cs(src_r[r].last, old_map, new_map,
                                           cb_streams),
+               .tile_bloom = src_r[r].tile_bloom,
             };
          }
          mat_cb->sync_pass_records.data = dst_r;
