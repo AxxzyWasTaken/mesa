@@ -1003,3 +1003,122 @@ TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
       EXPECT_GE(waits, 1u);
    }
 }
+
+TEST(RegisterCache, BitopAndIaddPhysicalCopyAndImmediateTracking)
+{
+   /* 1. BITOP identities, immediate/const LUT2, UTIL_LUT2(b), live-in self-copy,
+    *    IADD-by-zero/imm folding, and TPS immediate forwarding from BITOP. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* Live-in self-copies removed. */
+      agx_bitop_to(b, reg(0), reg(0), agx_immediate(0), UTIL_LUT2(a | b));
+      agx_iadd_to(b, reg(0), reg(0), agx_immediate(0), 0);
+
+      /* UTIL_LUT2(b) copy + duplicate removed. */
+      agx_bitop_to(b, reg(2), agx_immediate(0), reg(0), UTIL_LUT2(b));
+      agx_bitop_to(b, reg(2), reg(0), agx_immediate(0), UTIL_LUT2(a));
+
+      /* Constant zero via a ^ a -> redundant mov_imm 0 removed + TPS forwards to MOV_IMM. */
+      agx_bitop_to(b, reg(4), reg(0), reg(0), UTIL_LUT2(a ^ b));
+      agx_mov_imm_to(b, reg(4), 0);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_mov_imm_to(b, reg(4), 99);
+      agx_stack_load_to(b, reg(6), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+      /* Known-immediate IADD + BITOP folding -> redundant mov_imm removed. */
+      agx_bitop_to(b, reg(8), agx_immediate(0x10), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(b, reg(10), reg(8), agx_immediate(5), 0);
+      agx_mov_imm_to(b, reg(10), 0x15);
+
+      /* Partial-half zero tracking: bitop.32 r12, r0, #0xff, a & b clears high half r13h. */
+      agx_bitop_to(b, reg(12), reg(0), agx_immediate(0xff), UTIL_LUT2(a & b));
+      agx_mov_imm_to(b, agx_register(13, AGX_SIZE_16), 0);
+
+      agx_unit_test(b, reg(2));
+      agx_unit_test(b, reg(6));
+      agx_unit_test(b, reg(10));
+      agx_unit_test(b, reg(12));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned live_in_self_ops = 0;
+      unsigned r2_copies = 0;
+      unsigned r4_mov0 = 0;
+      unsigned stack_loads = 0;
+      bool r6_forwarded_imm0 = false;
+      unsigned r10_mov15 = 0;
+      unsigned r13h_mov0 = 0;
+
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->nr_dests == 1 && I->dest[0].value == 0)
+            live_in_self_ops++;
+         if (I->op == AGX_OPCODE_BITOP && I->dest[0].value == 2)
+            r2_copies++;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 4 && I->imm == 0)
+            r4_mov0++;
+         if (I->op == AGX_OPCODE_STACK_LOAD)
+            stack_loads++;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 6 && I->imm == 0)
+            r6_forwarded_imm0 = true;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 10 && I->imm == 0x15)
+            r10_mov15++;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 13 &&
+             I->dest[0].size == AGX_SIZE_16 && I->imm == 0)
+            r13h_mov0++;
+      }
+
+      EXPECT_EQ(live_in_self_ops, 0u);
+      EXPECT_EQ(r2_copies, 1u);
+      EXPECT_EQ(r4_mov0, 0u);
+      EXPECT_EQ(stack_loads, 0u);
+      EXPECT_TRUE(r6_forwarded_imm0);
+      EXPECT_EQ(r10_mov15, 0u);
+      EXPECT_EQ(r13h_mov0, 0u);
+   }
+
+   /* 2. Negative controls: tex_staged copies and shifted/negated/widening IADDs
+    *    must never be eliminated. */
+   {
+      Shader s(AGX_ISA_ENCODING_AGX3B);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_mov_imm_to(b, reg(4), 0x77);
+      agx_instr *staged = agx_mov_imm_to(b, reg(4), 0x77);
+      staged->agx3_tex_coord_stage = true;
+      staged->agx3_tex_coord_start = true;
+
+      /* Shifted IADD by 0 is (r0 << 1), NOT a no-op. */
+      agx_iadd_to(b, reg(0), reg(0), agx_immediate(0), 1);
+      /* Widening 16->32 IADD by 0 is NOT a 32-bit self-copy. */
+      agx_iadd_to(b, reg(2), agx_register(2, AGX_SIZE_16), agx_immediate(0), 0);
+      /* Negated src0 (-r6 + 0) is NOT a no-op. */
+      agx_iadd_to(b, reg(6), agx_neg(reg(6)), agx_immediate(0), 0);
+
+      agx_unit_test(b, reg(0));
+      agx_unit_test(b, reg(2));
+      agx_unit_test(b, reg(4));
+      agx_unit_test(b, reg(6));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned mov77 = 0, iadds = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 4 && I->imm == 0x77)
+            mov77++;
+         if (I->op == AGX_OPCODE_IADD)
+            iadds++;
+      }
+      EXPECT_EQ(mov77, 2u);
+      EXPECT_EQ(iadds, 3u);
+   }
+}
