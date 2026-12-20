@@ -145,8 +145,35 @@ record_bounds_use(nir_src *src, uint8_t comp, uint32_t granule,
 }
 
 static bool
+has_ubo_granule_candidate(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->def.bit_size != 32)
+            continue;
+         uint32_t offset_B = 0, size_B = 0;
+         if (!ubo_load_const_offset(load, &offset_B, &size_B))
+            continue;
+         const uint32_t granule = offset_B & ~63u;
+         if ((uint64_t)offset_B + size_B <= (uint64_t)granule + 64u &&
+             !list_is_empty(&load->def.uses))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 opt_ubo_granule_zero_page_impl(nir_function_impl *impl)
 {
+   if (!has_ubo_granule_candidate(impl)) {
+      nir_no_progress(impl);
+      return false;
+   }
+
    nir_metadata_require(impl, nir_metadata_dominance |
                                  nir_metadata_dominance_lca |
                                  nir_metadata_instr_index);

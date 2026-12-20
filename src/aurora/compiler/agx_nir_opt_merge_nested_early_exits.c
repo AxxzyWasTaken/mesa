@@ -1234,6 +1234,9 @@ hoist_guard_bit_in_loop(nir_loop *loop)
           nir_block_ends_in_break(nir_if_last_else_block(nif)))
          continue;
 
+      if (nir_block_dominates(nir_def_instr(nif->condition.ssa)->block, pre))
+         continue;
+
       /* Walk down the 1-bit bcsel/ior/iand chain from nif->condition to find
        * the maximal loop-invariant 1-bit root sub-expression. */
       struct util_dynarray worklist;
@@ -1367,12 +1370,42 @@ hoist_guard_bits_in_list(struct exec_list *cf_list)
    return progress;
 }
 
+static bool
+cf_list_has_loop_with_non_break_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_with_non_break_if(&nif->then_list) ||
+             cf_list_has_loop_with_non_break_if(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         foreach_list_typed(nir_cf_node, child, node, &loop->body) {
+            if (child->type == nir_cf_node_if) {
+               nir_if *nif = nir_cf_node_as_if(child);
+               if (!nir_block_ends_in_break(nir_if_last_then_block(nif)) &&
+                   !nir_block_ends_in_break(nir_if_last_else_block(nif)))
+                  return true;
+            }
+         }
+         if (cf_list_has_loop_with_non_break_if(&loop->body))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_hoist_loop_invariant_guard_bits(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop_with_non_break_if(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_metadata_require(impl, nir_metadata_dominance);
       if (hoist_guard_bits_in_list(&impl->body)) {
          nir_progress(true, impl, nir_metadata_control_flow);

@@ -1104,6 +1104,60 @@ flatten_block(nir_builder *b, nir_block *block,
    return true;
 }
 
+static bool
+cf_list_has_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if)
+         return true;
+      if (node->type == nir_cf_node_loop &&
+          cf_list_has_if(&nir_cf_node_as_loop(node)->body))
+         return true;
+   }
+   return false;
+}
+
+static bool
+block_has_short_circuit_global_load(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_global ||
+          intr->intrinsic == nir_intrinsic_load_global_constant)
+         return true;
+   }
+   return false;
+}
+
+static bool
+cf_list_has_short_circuit_global_load_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_block *tb = nir_if_first_then_block(nif);
+         nir_block *eb = nir_if_first_else_block(nif);
+         if (nir_if_last_then_block(nif) == tb &&
+             nir_if_last_else_block(nif) == eb) {
+            if (block_has_short_circuit_global_load(tb) ||
+                block_has_short_circuit_global_load(eb))
+               return true;
+         } else {
+            if (cf_list_has_short_circuit_global_load_if(&nif->then_list) ||
+                cf_list_has_short_circuit_global_load_if(&nif->else_list))
+               return true;
+         }
+      } else if (node->type == nir_cf_node_loop) {
+         if (cf_list_has_short_circuit_global_load_if(
+                &nir_cf_node_as_loop(node)->body))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
                           unsigned max_loads)
@@ -1112,6 +1166,11 @@ agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_if(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_dominance);
       nir_builder b = nir_builder_create(impl);
       bool sunk = false;
@@ -1319,6 +1378,11 @@ agx_nir_opt_flatten_short_circuit_uniform_loads(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_short_circuit_global_load_if(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       nir_metadata_require(impl, nir_metadata_dominance |
                                     nir_metadata_divergence);
       nir_builder b = nir_builder_create(impl);
