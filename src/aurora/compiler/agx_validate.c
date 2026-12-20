@@ -223,8 +223,7 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
        */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !agx_is_g18g(&ctx->key->dev))) &&
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
           agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&

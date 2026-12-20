@@ -26102,8 +26102,12 @@ TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
       EXPECT_TRUE(pack(b, false).empty());
    }
 
-   /* G18G must still refuse compact destinations. */
-   {
+   /* G18G allows compact 1-channel (mask=1) 32-bit destinations on masked
+    * texture_sample, texture_load, and image_load, and still refuses
+    * mismatched channel counts. */
+   for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
+                              AGX_OPCODE_TEXTURE_LOAD,
+                              AGX_OPCODE_IMAGE_LOAD}) {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
       key.dev.chip = AGX_CHIP_G18G;
       key.dev.emit_agx3d = true;
@@ -26113,6 +26117,39 @@ TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
       dest.channels_m1 = 0;
       agx_index coord = agx_register(0, AGX_SIZE_32);
       coord.channels_m1 = 1;
+      if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         auto *I = agx_texture_sample_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+            false, false, false, AGX_GATHER_NONE, false);
+         I->mask = 0x1;
+      } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
+         auto *I = agx_texture_load_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+            false, false);
+         I->mask = 0x1;
+      } else {
+         auto *I = agx_image_load_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+            false, false, false);
+         I->mask = 0x1;
+      }
+      agx_stop(b);
+      EXPECT_FALSE(pack(b).empty()) << "op=" << op << " "
+                                    << agx3_last_pack_refusal();
+   }
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 1; /* 2 channels != popcount(0x1) */
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
       auto *I = agx_texture_sample_to(
          b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
          agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
@@ -26120,6 +26157,81 @@ TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
       I->mask = 0x1;
       agx_stop(b);
       EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+/* G18G 2D and 3D binding samples (register/uniform descriptors, including
+ * per-lane register LOD and compact 1-channel destinations) rotate their
+ * 8-half staging blocks by scoreboard slot (8 * (slot - 1)) and stage their
+ * register level directly at base + 4, so consecutive independent samples
+ * overlap in flight without draining before or stalling after each sample. */
+TEST_F(AGX3PackBinary, G18GRotatedBindingSamplesIssueAsyncWithoutBarrier)
+{
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_3D}) {
+      SCOPED_TRACE(testing::Message() << "dim=" << dim);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+
+      agx_index lod = agx_register(14, AGX_SIZE_16);
+      agx_index tex = agx_register(0, AGX_SIZE_64);
+      tex.cache = true;
+      agx_index smp = agx_register(2, AGX_SIZE_64);
+      smp.cache = true;
+
+      for (unsigned s = 0; s < 2; ++s) {
+         agx_index dst = agx_register(32 + 2 * s, AGX_SIZE_32);
+         dst.channels_m1 = 0; /* compact 1-channel .x dest */
+         agx_index coord = agx_register(16 + 8 * s, AGX_SIZE_32);
+         coord.channels_m1 = dim == AGX_DIM_3D ? 2 : 1;
+         coord.discard = true;
+         agx_index lod_use = lod;
+         lod_use.discard = (s == 1);
+         auto *I = agx_texture_sample_to(
+            b, dst, coord, lod_use, agx_immediate(0), tex, smp, agx_null(),
+            dim, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+            AGX_GATHER_NONE, false);
+         I->mask = 0x1;
+      }
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      /* Two slots -> banks 0..7 and 8..15; direct PACK_SMPIR needs no relay GPR. */
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 16u);
+      EXPECT_EQ(b->shader->max_reg, 63u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      for (unsigned s = 0; s < 2; ++s) {
+         struct agx3_tex_sample_desc want = {};
+         want.g18g = true;
+         want.dest = 32 + 2 * s;
+         want.coord = 8 * s;
+         want.width = AGX3_TEX_W32;
+         want.mask = 0x1;
+         want.texture_kind = AGX3_TEX_OPERAND_REGISTER;
+         want.sampler_kind = AGX3_TEX_OPERAND_REGISTER;
+         want.texture_value = 0;
+         want.sampler_value = 2;
+         want.lod = AGX3_TEX_LOD_REGISTER;
+         want.three_d = dim == AGX_DIM_3D;
+         want.slot = s + 1;
+         want.wait_mask = 1u << s;
+         want.coord_kill = true;
+         want.final = (s == 1);
+         want.compute_stage = true;
+         want.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+
+         uint8_t want_bytes[AGX3_TEX_MAX_LENGTH], want_len = 0;
+         ASSERT_TRUE(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &want,
+                                            want_bytes, &want_len));
+         EXPECT_NE(std::search(code.begin(), code.end(), want_bytes,
+                               want_bytes + want_len),
+                   code.end())
+            << "missing rotated SMP for slot " << (s + 1);
+      }
    }
 }
 

@@ -3766,8 +3766,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    const bool compact_img =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-        !agx_is_g18g(&b->shader->key->dev))) &&
+       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       !sparse && dst.size == AGX_SIZE_32 &&
       img_channels >= 1 && img_channels <= 3;
    agx_index tmp = agx_vec_temp(b->shader, dst.size,
@@ -12037,17 +12036,34 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   /* On AGX3B and non-G18G AGX3C, a masked 32-bit texture sample or
-    * fetch writes its requested components contiguously at the destination
-    * without clobbering the following registers, so reserve only those
-    * components instead of four. */
+   bool widen_g18g_rgba = false;
+   if (is_txf) {
+      widen_g18g_rgba =
+         agx_is_g18g(&b->shader->key->dev) && !instr->is_sparse && !masked &&
+         instr->def.num_components < 4;
+   } else if (agx_is_g18g(&b->shader->key->dev) && !instr->is_shadow &&
+              instr->op != nir_texop_lod && !instr->is_sparse) {
+      /* G18G colour texture samples are witnessed with one channel (mask 1)
+       * or all four (mask 15, required for cubes). Widen other partial masks
+       * to RGBA and keep four-channel destinations for widened samples. */
+      const bool cube = instr->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+      const nir_component_mask_t read =
+         masked ? nir_def_components_read(&instr->def)
+                : (nir_component_mask_t)BITFIELD_MASK(instr->def.num_components);
+      if (cube || (read != 1 && read != 0xf))
+         widen_g18g_rgba = true;
+   }
+
+   /* On AGX3B and AGX3C (including G18G when not widened to RGBA), a masked
+    * 32-bit texture sample or fetch writes its requested components
+    * contiguously at the destination without clobbering the following
+    * registers, so reserve only those components instead of four. */
    const unsigned sampled_channels =
       util_bitcount(nir_def_components_read(&instr->def));
    const bool compact_sample =
-      masked &&
+      masked && !widen_g18g_rgba &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-        !agx_is_g18g(&b->shader->key->dev))) &&
+       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
       !instr->is_sparse && dst.size == AGX_SIZE_32 &&
       sampled_channels >= 1 && sampled_channels <= 3;
@@ -12073,25 +12089,6 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
          MAX2(b->shader->out->sampler_state_count, 1);
    }
 
-   bool widen_g18g_rgba = false;
-   if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
-      widen_g18g_rgba =
-         agx_is_g18g(&b->shader->key->dev) && !instr->is_sparse && !masked &&
-         instr->def.num_components < 4;
-   } else if (agx_is_g18g(&b->shader->key->dev) && !I->shadow &&
-              !I->query_lod && !instr->is_sparse) {
-      /* G18G colour texture samples are witnessed with one channel (mask 1)
-       * or all four (mask 15, required for cubes). Like fetches, they already
-       * allocate a four-channel destination, so widen other partial masks to
-       * RGBA and leave the unused channels dead. */
-      const bool cube =
-         I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY;
-      const nir_component_mask_t read =
-         masked ? nir_def_components_read(&instr->def)
-                : (nir_component_mask_t)BITFIELD_MASK(instr->def.num_components);
-      if (cube || (read != 1 && read != 0xf))
-         widen_g18g_rgba = true;
-   }
    I->mask = agx_expand_tex_to(b, &instr->def, tmp, masked, widen_g18g_rgba);
 }
 
