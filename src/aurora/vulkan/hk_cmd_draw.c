@@ -351,6 +351,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail.fs_record_in_tail_valid = false;
    gfx->g17p_bind_tail_memo.valid = false;
    gfx->g17p_bind_tail_memo.viewport_valid = false;
+   gfx->g17p_bind_tail_memo.fs_record_words[0] = 0;
    gfx->g17p_vdm_update_memo.valid = false;
    gfx->fast_link_vs.valid = false;
    gfx->fast_link_fs.valid = false;
@@ -6220,6 +6221,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cmd->state.gfx.fast_link_fs.valid = false;
    cmd->state.gfx.g17p_bind_tail.valid = false;
    cmd->state.gfx.g17p_bind_tail_memo.valid = false;
+   cmd->state.gfx.g17p_bind_tail_memo.fs_record_words[0] = 0;
 
    if (cmd->state.gfx.descriptors.root.draw.view_index != 0) {
       cmd->state.gfx.descriptors.root.draw.view_index = 0;
@@ -15978,6 +15980,11 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          memcpy(offset, &value, sizeof(value));
       }
       gfx->g17p_bind_tail_memo.fs_fields.stage_program = fragment_program;
+      static_assert(sizeof(gfx->g17p_bind_tail_memo.fs_record_words) ==
+                       AGX_PPP_HAL200_FS_LENGTH,
+                    "fs_record_words must match 28-byte HAL200 FS record");
+      memcpy(gfx->g17p_bind_tail_memo.fs_record_words, memo_fs_record.bytes,
+             sizeof(gfx->g17p_bind_tail_memo.fs_record_words));
       if (primary_face_differs) {
          memcpy(gfx->g17p_bind_tail_memo.primary_face_words,
                 memo_primary_fields.words, sizeof(memo_primary_fields.words));
@@ -16019,6 +16026,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    /* The memo describes prepared, which the build below overwrites. */
    gfx->g17p_bind_tail_memo.valid = false;
+   gfx->g17p_bind_tail_memo.fs_record_words[0] = 0;
 
    if (!hk_g17p_smooth_varyings_supported(cmd, linked_fs)) {
       mesa_loge_once(
@@ -16175,6 +16183,8 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    prepared->fs_record_in_tail_valid = true;
 
    gfx->g17p_bind_tail_memo.fs_fields = fs_fields;
+   memcpy(gfx->g17p_bind_tail_memo.fs_record_words, packed.bind_group,
+          sizeof(gfx->g17p_bind_tail_memo.fs_record_words));
    memcpy(gfx->g17p_bind_tail_memo.primary_face_words, packed.primary_face,
           sizeof(packed.primary_face));
    gfx->g17p_bind_tail_memo.stencil_ref = prepared->stencil_ref;
@@ -16375,6 +16385,54 @@ hk_g17p_publish_native_bind_tail(
    return true;
 }
 
+static inline bool
+hk_g17p_pack_fs_record_inline(enum agx_chip chip, struct hk_graphics_state *gfx,
+                              uint64_t fragment_program, uint32_t out_words[7])
+{
+   if (unlikely(!agx_chip_native_agx3(chip) ||
+                (fragment_program & UINT64_C(0x3f)) != 0 ||
+                fragment_program >= (UINT64_C(1) << 48)))
+      return false;
+
+   const uint32_t tmpl =
+      gfx->g17p_bind_tail_memo.fs_fields.stage_program_template;
+   if (likely(gfx->g17p_bind_tail_memo.fs_record_words[0] ==
+                 util_cpu_to_le32(AGX_PPP_HAL200_FS_HEADER) &&
+              (tmpl & ~AGX_VDM_STATE_VERTEX_PIPELINE_TEMPLATE_MASK) == 0)) {
+      memcpy(out_words, gfx->g17p_bind_tail_memo.fs_record_words,
+             AGX_PPP_HAL200_FS_LENGTH);
+      out_words[4] = util_cpu_to_le32(
+         tmpl |
+         (uint32_t)(((fragment_program >> 38) & UINT64_C(0x3ff)) << 22));
+      out_words[5] = util_cpu_to_le32((uint32_t)(fragment_program >> 6));
+   } else {
+      struct agx_ppp_hal200_fragment_fields fs_fields =
+         gfx->g17p_bind_tail_memo.fs_fields;
+      fs_fields.stage_program = fragment_program;
+      struct agx_ppp_hal200_graphics_core fs_record;
+      if (!agx_ppp_hal200_fragment_core_pack(chip, &fs_fields, &fs_record))
+         return false;
+      assert(fs_record.length == AGX_PPP_HAL200_FS_LENGTH);
+      memcpy(out_words, fs_record.bytes, AGX_PPP_HAL200_FS_LENGTH);
+      memcpy(gfx->g17p_bind_tail_memo.fs_record_words, out_words,
+             AGX_PPP_HAL200_FS_LENGTH);
+   }
+
+#ifndef NDEBUG
+   {
+      struct agx_ppp_hal200_fragment_fields dbg_fields =
+         gfx->g17p_bind_tail_memo.fs_fields;
+      dbg_fields.stage_program = fragment_program;
+      struct agx_ppp_hal200_graphics_core dbg_record;
+      assert(agx_ppp_hal200_fragment_core_pack(chip, &dbg_fields, &dbg_record));
+      assert(dbg_record.length == AGX_PPP_HAL200_FS_LENGTH);
+      assert(memcmp(out_words, dbg_record.bytes, AGX_PPP_HAL200_FS_LENGTH) ==
+             0);
+   }
+#endif
+   return true;
+}
+
 static __attribute__((hot)) bool
 hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            uint8_t **out, uint64_t fragment_program)
@@ -16382,43 +16440,56 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
-   struct agx_ppp_hal200_fragment_fields fs_fields =
-      gfx->g17p_bind_tail_memo.fs_fields;
-   fs_fields.stage_program = fragment_program;
-   struct agx_ppp_hal200_graphics_core fs_record;
-   if (!agx_ppp_hal200_fragment_core_pack(dev->dev.chip, &fs_fields,
-                                          &fs_record))
+   uint32_t fs_words[7];
+   if (unlikely(!hk_g17p_pack_fs_record_inline(dev->dev.chip, gfx,
+                                               fragment_program, fs_words)))
       return false;
 
    const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
    uint64_t record_gpu = 0;
+   uint32_t cache_slot = HK_PPP_RECORD_CACHE_SIZE;
    if (fs_late_lazy ||
-       !hk_ppp_record_cache_lookup(cmd, fs_record.bytes, fs_record.length,
-                                   &record_gpu)) {
+       !hk_ppp_record_cache_lookup_slot(cmd, fs_words, sizeof(fs_words),
+                                        &cache_slot, &record_gpu)) {
       /* Match the 64-byte alignment of the bind tail's state block. */
-      struct agx_ptr state = hk_pool_vdm_alloc(cmd, fs_record.length, 64);
+      struct agx_ptr state = hk_pool_vdm_alloc(cmd, sizeof(fs_words), 64);
       if (!state.cpu ||
-          !agx_g17p_draw_state_range_valid(state.gpu, fs_record.length))
+          !agx_g17p_draw_state_range_valid(state.gpu, sizeof(fs_words)))
          return false;
 
-      memcpy(state.cpu, fs_record.bytes, fs_record.length);
+      memcpy(state.cpu, fs_words, sizeof(fs_words));
       record_gpu = state.gpu;
       if (unlikely(fs_late_lazy)) {
+         struct agx_ppp_hal200_fragment_fields fs_fields =
+            gfx->g17p_bind_tail_memo.fs_fields;
+         fs_fields.stage_program = fragment_program;
          hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
                                        state.cpu, &fs_fields);
       } else {
-         hk_ppp_record_cache_insert(cmd, fs_record.bytes, fs_record.length,
-                                    record_gpu);
+         hk_ppp_record_cache_insert_slot(cmd, cache_slot, fs_words,
+                                         sizeof(fs_words), record_gpu);
       }
    }
 
-   struct agx_vdm_ppp_state_core ppp;
-   if (!agx_vdm_ppp_state_core_pack(dev->dev.chip, (uint32_t)record_gpu,
-                                    fs_record.length / 4, &ppp))
+   const uint32_t record_gpu32 = (uint32_t)record_gpu;
+   if (unlikely((record_gpu32 & UINT32_C(3)) != 0))
       return false;
+   const uint32_t ppp_words[2] = {
+      util_cpu_to_le32((uint32_t)(sizeof(fs_words) / 4u) << 8),
+      util_cpu_to_le32(record_gpu32),
+   };
+#ifndef NDEBUG
+   {
+      struct agx_vdm_ppp_state_core dbg_ppp;
+      assert(agx_vdm_ppp_state_core_pack(dev->dev.chip, record_gpu32,
+                                         sizeof(fs_words) / 4u, &dbg_ppp));
+      assert(dbg_ppp.length == sizeof(ppp_words));
+      assert(memcmp(ppp_words, dbg_ppp.bytes, sizeof(ppp_words)) == 0);
+   }
+#endif
 
-   memcpy(*out, ppp.bytes, ppp.length);
-   *out += ppp.length;
+   memcpy(*out, ppp_words, sizeof(ppp_words));
+   *out += sizeof(ppp_words);
 
    cs->g17p_bind_tail.fs_program = fragment_program;
    if (unlikely(dev->frame_anatomy))
@@ -16441,8 +16512,10 @@ hk_g17p_emit_cull_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    uint64_t record_gpu = 0;
-   if (!hk_ppp_record_cache_lookup(cmd, cull_record.bytes, cull_record.length,
-                                   &record_gpu)) {
+   uint32_t cache_slot = HK_PPP_RECORD_CACHE_SIZE;
+   if (!hk_ppp_record_cache_lookup_slot(cmd, cull_record.bytes,
+                                        cull_record.length, &cache_slot,
+                                        &record_gpu)) {
       /* Match the 64-byte alignment of the bind tail's state block. */
       struct agx_ptr state = hk_pool_vdm_alloc(cmd, cull_record.length, 64);
       if (!state.cpu ||
@@ -16451,8 +16524,8 @@ hk_g17p_emit_cull_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       memcpy(state.cpu, cull_record.bytes, cull_record.length);
       record_gpu = state.gpu;
-      hk_ppp_record_cache_insert(cmd, cull_record.bytes, cull_record.length,
-                                 record_gpu);
+      hk_ppp_record_cache_insert_slot(cmd, cache_slot, cull_record.bytes,
+                                      cull_record.length, record_gpu);
    }
 
    struct agx_vdm_ppp_state_core ppp;
@@ -16490,8 +16563,10 @@ hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
       return false;
 
    uint64_t record_gpu = 0;
-   if (!hk_ppp_record_cache_lookup(cmd, primary_record.bytes,
-                                   primary_record.length, &record_gpu)) {
+   uint32_t cache_slot = HK_PPP_RECORD_CACHE_SIZE;
+   if (!hk_ppp_record_cache_lookup_slot(cmd, primary_record.bytes,
+                                        primary_record.length, &cache_slot,
+                                        &record_gpu)) {
       /* Match the 64-byte alignment of the bind tail's state block. */
       struct agx_ptr state = hk_pool_vdm_alloc(cmd, primary_record.length, 64);
       if (!state.cpu ||
@@ -16500,8 +16575,8 @@ hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
 
       memcpy(state.cpu, primary_record.bytes, primary_record.length);
       record_gpu = state.gpu;
-      hk_ppp_record_cache_insert(cmd, primary_record.bytes,
-                                 primary_record.length, record_gpu);
+      hk_ppp_record_cache_insert_slot(cmd, cache_slot, primary_record.bytes,
+                                      primary_record.length, record_gpu);
    }
 
    struct agx_vdm_ppp_state_core ppp;
@@ -16756,6 +16831,8 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
 
    *tail_emitted = false;
+   bool prepared_checked = known_match && prepared->valid;
+   bool prepared_matched = prepared_checked;
 
    if (allow_incremental && cs->g17p_bind_tail.valid &&
        gfx->g17p_bind_tail_memo.valid &&
@@ -16765,19 +16842,24 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        cs->depth_bias.size == cs->g17p_bind_tail.depth_bias_size &&
        cs->g17p_bind_tail.viewport_count ==
           MAX2(cmd->vk.dynamic_graphics_state.vp.viewport_count, 1)) {
+      if (!prepared_checked) {
+         prepared_checked = true;
+         prepared_matched = hk_g17p_prepared_bind_tail_matches(cmd, prepared);
+      }
       /* Fast path: when prepared still matches every root, descriptor, VB,
        * dynamic, and render-state input, the fragment program and CULL state
        * are unchanged without re-uploading the FS USC program. */
-      if (likely(((known_match && prepared->valid) ||
-                  hk_g17p_prepared_bind_tail_matches(cmd, prepared)) &&
+      if (likely(prepared_matched &&
                  prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
                  prepared->cull_word == cs->g17p_bind_tail.cull_word &&
                  prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
                  prepared->stencil_masks == cs->g17p_bind_tail.stencil_masks &&
                  prepared->depth_bias_enable ==
                     cs->g17p_bind_tail.depth_bias_enable &&
-                 cs->g17p_bind_tail.depth_bias_enable ==
-                    hk_g17p_depth_bias_enabled(cmd))) {
+                 (prepared->dynamic_generation ==
+                     cmd->vk.dynamic_graphics_state.generation ||
+                  cs->g17p_bind_tail.depth_bias_enable ==
+                     hk_g17p_depth_bias_enabled(cmd)))) {
          if (unlikely(prepared->dynamic_generation !=
                       cmd->vk.dynamic_graphics_state.generation))
             prepared->dynamic_generation =
@@ -16794,16 +16876,17 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
          if (gfx->g17p_bind_tail_memo.fs == fs &&
              gfx->g17p_bind_tail_memo.hw_vs == hk_bound_hw_vs(gfx) &&
-             hk_g17p_bind_tail_state_matches_impl(cmd, prepared, true)) {
+             (prepared_matched ||
+              hk_g17p_bind_tail_state_matches_impl(cmd, prepared, true))) {
             const struct vk_dynamic_graphics_state *dyn =
                &cmd->vk.dynamic_graphics_state;
             const bool dyn_gen_match =
                prepared->dynamic_generation == dyn->generation;
             uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
             bool cull_dyn_changed = false;
-            const uint16_t new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
-            const uint32_t new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
-            const bool new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+            uint16_t new_stencil_ref = prepared->stencil_ref;
+            uint32_t new_stencil_masks = prepared->stencil_masks;
+            bool new_depth_bias_enable = prepared->depth_bias_enable;
             bool stencil_dyn_changed = false;
             if (unlikely(!dyn_gen_match)) {
                cull_dyn_changed =
@@ -16816,6 +16899,14 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   memcmp(&gfx->g17p_bind_tail_dyn.stencil_back,
                          &dyn->ds.stencil.back,
                          sizeof(dyn->ds.stencil.back)) != 0;
+               new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+               new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+               new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+            } else {
+               assert(new_stencil_ref == hk_g17p_pack_stencil_ref(dyn));
+               assert(new_stencil_masks == hk_g17p_pack_stencil_masks(cmd));
+               assert(new_depth_bias_enable ==
+                      hk_g17p_depth_bias_enabled(cmd));
             }
             const bool cull_changed =
                cull_dyn_changed ||
@@ -17005,8 +17096,9 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (prepared->fs_record_in_tail_valid &&
        (!prepared->lazy_twin_cs || prepared->lazy_twin_cs == cs) &&
-       ((known_match && prepared->valid) ||
-        hk_g17p_prepared_bind_tail_matches(cmd, prepared))) {
+       (prepared_matched ||
+        (!prepared_checked &&
+         hk_g17p_prepared_bind_tail_matches(cmd, prepared)))) {
       if (!hk_g17p_publish_native_bind_tail(cmd, cs, out, prepared))
          return false;
       *tail_emitted = true;
@@ -17150,8 +17242,10 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->m5_ppp_emitted_state.bytes + cs->m5_ppp_emitted_state.offsets[idx];
    const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
    uint64_t record_gpu = 0;
+   uint32_t cache_slot = HK_PPP_RECORD_CACHE_SIZE;
    if (fs_late_lazy ||
-       !hk_ppp_record_cache_lookup(cmd, record_bytes, length, &record_gpu)) {
+       !hk_ppp_record_cache_lookup_slot(cmd, record_bytes, length, &cache_slot,
+                                        &record_gpu)) {
       struct agx_ptr upload = hk_pool_vdm_alloc(cmd, length, 64);
       if (!upload.cpu)
          return false;
@@ -17161,7 +17255,8 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
                                        upload.cpu, NULL);
       } else {
-         hk_ppp_record_cache_insert(cmd, record_bytes, length, record_gpu);
+         hk_ppp_record_cache_insert_slot(cmd, cache_slot, record_bytes, length,
+                                         record_gpu);
       }
    }
 
@@ -17201,14 +17296,17 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (changed) {
       const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
       uint64_t record_gpu[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {0};
+      uint32_t cache_slots[AGX_PPP_HAL300_GRAPHICS_RECORDS];
       unsigned missed = 0;
       uint32_t total_miss = 0;
       u_foreach_bit(i, changed) {
          const bool skip_cache =
             fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD;
+         cache_slots[i] = HK_PPP_RECORD_CACHE_SIZE;
          if (skip_cache ||
-             !hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
-                                         state.lengths[i], &record_gpu[i])) {
+             !hk_ppp_record_cache_lookup_slot(cmd, state.bytes + state.offsets[i],
+                                              state.lengths[i], &cache_slots[i],
+                                              &record_gpu[i])) {
             missed |= BITFIELD_BIT(i);
             total_miss += state.lengths[i];
          }
@@ -17229,7 +17327,8 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   cmd, cs, HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
                   (uint8_t *)upload.cpu + off, NULL);
             } else {
-               hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+               hk_ppp_record_cache_insert_slot(cmd, cache_slots[i], src, len,
+                                               record_gpu[i]);
             }
             off += len;
          }
