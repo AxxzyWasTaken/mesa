@@ -3071,4 +3071,13 @@ if with_tests
       '-Wl,--wrap=drmSyncobjQuery',
       '-Wl,--wrap=drmSyncobjWait']),
     timeout : 30, suite : ['asahi'])
+
+  test('hk_submit_cpu_hotspots', executable('hk_submit_cpu_hotspots_test',
+    files('tests/test-hk-submit-cpu-hotspots.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif

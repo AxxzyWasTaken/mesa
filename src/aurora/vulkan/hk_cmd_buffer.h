@@ -5043,9 +5043,15 @@ struct hk_cmd_buffer {
 
    /* Command-pool slab spans leased by this command buffer's VDM uploader. */
    struct list_head vdm_allocations;
-   /* Most recently addressed span. Recording often references the current
-    * 4 KiB VDM chunk many times before moving to the next one. */
+   /* 4-entry MRU of recently addressed VDM spans (slot 0 stays in
+    * g17p_vdm_last_allocation). Recording and submission often alternate
+    * between a few active VDM chunks and stream/main BOs. */
    struct hk_vdm_allocation *g17p_vdm_last_allocation;
+   struct hk_vdm_allocation *g17p_vdm_recent_allocations[3];
+   /* 4-entry MRU of main/stream BOs whose GPU VA ranges are disjoint from
+    * vdm_allocations, avoiding full vdm_allocations walks for stream roots
+    * and links. */
+   struct hk_cmd_bo *g17p_vdm_recent_bos[4];
 
    /* List of all recorded control streams */
    struct list_head control_streams;

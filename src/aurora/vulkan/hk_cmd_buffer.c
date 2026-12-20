@@ -88,6 +88,96 @@
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
+static inline void
+hk_g17p_vdm_cache_insert_alloc(struct hk_cmd_buffer *cmd,
+                               struct hk_vdm_allocation *alloc)
+{
+   if (cmd->g17p_vdm_last_allocation == alloc)
+      return;
+   if (cmd->g17p_vdm_recent_allocations[0] == alloc) {
+      cmd->g17p_vdm_recent_allocations[0] = cmd->g17p_vdm_last_allocation;
+   } else if (cmd->g17p_vdm_recent_allocations[1] == alloc) {
+      cmd->g17p_vdm_recent_allocations[1] = cmd->g17p_vdm_recent_allocations[0];
+      cmd->g17p_vdm_recent_allocations[0] = cmd->g17p_vdm_last_allocation;
+   } else {
+      cmd->g17p_vdm_recent_allocations[2] = cmd->g17p_vdm_recent_allocations[1];
+      cmd->g17p_vdm_recent_allocations[1] = cmd->g17p_vdm_recent_allocations[0];
+      cmd->g17p_vdm_recent_allocations[0] = cmd->g17p_vdm_last_allocation;
+   }
+   cmd->g17p_vdm_last_allocation = alloc;
+}
+
+static inline void
+hk_g17p_vdm_cache_insert_bo(struct hk_cmd_buffer *cmd, struct hk_cmd_bo *bo)
+{
+   if (cmd->g17p_vdm_recent_bos[0] == bo)
+      return;
+   if (cmd->g17p_vdm_recent_bos[1] == bo) {
+      cmd->g17p_vdm_recent_bos[1] = cmd->g17p_vdm_recent_bos[0];
+   } else if (cmd->g17p_vdm_recent_bos[2] == bo) {
+      cmd->g17p_vdm_recent_bos[2] = cmd->g17p_vdm_recent_bos[1];
+      cmd->g17p_vdm_recent_bos[1] = cmd->g17p_vdm_recent_bos[0];
+   } else {
+      cmd->g17p_vdm_recent_bos[3] = cmd->g17p_vdm_recent_bos[2];
+      cmd->g17p_vdm_recent_bos[2] = cmd->g17p_vdm_recent_bos[1];
+      cmd->g17p_vdm_recent_bos[1] = cmd->g17p_vdm_recent_bos[0];
+   }
+   cmd->g17p_vdm_recent_bos[0] = bo;
+}
+
+static inline bool
+hk_g17p_vdm_lookup_alloc(const struct hk_vdm_allocation *alloc,
+                         uint64_t primary, uint32_t *compact)
+{
+   if (!alloc || !alloc->alias || primary < alloc->addr ||
+       primary - alloc->addr >= alloc->size)
+      return false;
+   return agx_g17p_vdm_alias_compact_inline(
+      alloc->alias + (primary - alloc->addr), compact);
+}
+
+static bool
+hk_g17p_vdm_lookup_bo(struct hk_cmd_buffer *cmd, struct hk_cmd_bo *bo,
+                      uint64_t primary, bool bind, bool can_cache,
+                      uint64_t *out)
+{
+   if (!bo || primary < bo->addr || primary - bo->addr >= bo->size)
+      return false;
+
+   if (can_cache)
+      hk_g17p_vdm_cache_insert_bo(cmd, bo);
+
+   uint64_t direct = 0;
+   if (agx_g17p_vdm_payload_compact(primary, &direct)) {
+      *out = direct;
+      return true;
+   }
+
+   if (!bo->span) {
+      if (bind) {
+         const VkResult result =
+            hk_cmd_bo_ensure_vdm_alias(hk_cmd_buffer_pool(cmd), bo);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            *out = 0;
+            return true;
+         }
+      }
+
+      const uint64_t alias = bo->g17p_vdm_alias + (primary - bo->addr);
+      uint32_t compact = 0;
+      if (agx_g17p_vdm_alias_compact_inline(alias, &compact)) {
+         *out = compact;
+         return true;
+      }
+   }
+
+   mesa_loge("G17P VDM address %#" PRIx64 " has no low command-BO alias",
+             primary);
+   *out = 0;
+   return true;
+}
+
 static uint64_t
 hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
 {
@@ -95,14 +185,46 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
    if (!hk_g17p_vdm_low_window_enabled(&dev->dev))
       return primary;
 
-   struct hk_vdm_allocation *last = cmd->g17p_vdm_last_allocation;
-   if (last && last->alias && primary >= last->addr &&
-       primary - last->addr < last->size) {
-      uint32_t compact = 0;
-      if (agx_g17p_vdm_alias_compact(
-             last->alias + (primary - last->addr), &compact))
+   /* Recording owns the command buffer, and non-SIMULTANEOUS_USE submission is
+    * externally synchronized to one queue at a time. Keep SIMULTANEOUS_USE
+    * submission strictly read-only so concurrent queue submits never race. */
+   const bool can_cache =
+      bind ||
+      !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+
+   uint32_t compact = 0;
+   if (hk_g17p_vdm_lookup_alloc(cmd->g17p_vdm_last_allocation, primary,
+                                &compact))
+      return compact;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cmd->g17p_vdm_recent_allocations); ++i) {
+      struct hk_vdm_allocation *alloc = cmd->g17p_vdm_recent_allocations[i];
+      if (hk_g17p_vdm_lookup_alloc(alloc, primary, &compact)) {
+         if (can_cache)
+            hk_g17p_vdm_cache_insert_alloc(cmd, alloc);
          return compact;
+      }
    }
+
+   /* Main/stream BOs are distinct agx_bo allocations from VDM slabs, so an
+    * address inside one cannot match cmd->vdm_allocations. Checking recent
+    * stream/main BOs avoids walking every leased VDM slab on each stream root
+    * or link translation. */
+   uint64_t bo_compact = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(cmd->g17p_vdm_recent_bos); ++i) {
+      if (hk_g17p_vdm_lookup_bo(cmd, cmd->g17p_vdm_recent_bos[i], primary, bind,
+                                can_cache, &bo_compact))
+         return bo_compact;
+   }
+   if (cmd->uploader.streams.current_bo != cmd->g17p_vdm_recent_bos[0] &&
+       hk_g17p_vdm_lookup_bo(cmd, cmd->uploader.streams.current_bo, primary,
+                             bind, can_cache, &bo_compact))
+      return bo_compact;
+   if (cmd->uploader.main.current_bo != cmd->g17p_vdm_recent_bos[0] &&
+       cmd->uploader.main.current_bo != cmd->uploader.streams.current_bo &&
+       hk_g17p_vdm_lookup_bo(cmd, cmd->uploader.main.current_bo, primary, bind,
+                             can_cache, &bo_compact))
+      return bo_compact;
 
    /* Allocations never overlap, so the search order cannot change the
     * answer. New control streams live in the most recent allocation: search
@@ -110,20 +232,9 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
     * instead of growing with every render pass recorded. */
    list_for_each_entry_rev(struct hk_vdm_allocation, allocation,
                            &cmd->vdm_allocations, link) {
-      if (!allocation->alias || primary < allocation->addr ||
-          primary - allocation->addr >= allocation->size)
-         continue;
-
-      const uint64_t alias =
-         allocation->alias + (primary - allocation->addr);
-      uint32_t compact = 0;
-      if (agx_g17p_vdm_alias_compact(alias, &compact)) {
-         /* Recording owns the command buffer, but submission may translate a
-          * SIMULTANEOUS_USE buffer from several queues at once.  The latter
-          * must remain read-only: it may consume the stable last recording
-          * span above, never race to replace it here. */
-         if (bind)
-            cmd->g17p_vdm_last_allocation = allocation;
+      if (hk_g17p_vdm_lookup_alloc(allocation, primary, &compact)) {
+         if (can_cache)
+            hk_g17p_vdm_cache_insert_alloc(cmd, allocation);
          return compact;
       }
    }
@@ -133,10 +244,21 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
     * primary mapping directly. Keep the scarce +8..+32 MiB aliases above for
     * draw-state payloads whose independent HAL200 fields are narrower. */
    uint64_t direct = 0;
-   if (agx_g17p_vdm_payload_compact(primary, &direct))
+   if (agx_g17p_vdm_payload_compact(primary, &direct)) {
+      if (can_cache && cmd->uploader.main.bos.next &&
+          !list_is_empty(&cmd->vdm_allocations)) {
+         list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos,
+                             link) {
+            if (primary >= bo->addr && primary - bo->addr < bo->size) {
+               hk_g17p_vdm_cache_insert_bo(cmd, bo);
+               break;
+            }
+         }
+      }
       return direct;
+   }
 
-   {
+   if (cmd->uploader.main.bos.next) {
       list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
          const uint64_t start = bo->addr;
          if (bo->span || primary < start || primary - start >= bo->size)
@@ -152,9 +274,11 @@ hk_g17p_vdm_lookup(struct hk_cmd_buffer *cmd, uint64_t primary, bool bind)
          }
 
          const uint64_t alias = bo->g17p_vdm_alias + (primary - start);
-         uint32_t compact = 0;
-         if (agx_g17p_vdm_alias_compact(alias, &compact))
+         if (agx_g17p_vdm_alias_compact_inline(alias, &compact)) {
+            if (can_cache)
+               hk_g17p_vdm_cache_insert_bo(cmd, bo);
             return compact;
+         }
          break;
       }
    }
@@ -1127,8 +1251,11 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_cmd_buffer_reset_lazy_twin_sites(cmd);
    hk_cmd_release_heap_slots(cmd);
 
-   /* The cached span is only valid while this recording owns its leases. */
+   /* The cached spans/BOs are only valid while this recording owns its leases. */
    cmd->g17p_vdm_last_allocation = NULL;
+   memset(cmd->g17p_vdm_recent_allocations, 0,
+          sizeof(cmd->g17p_vdm_recent_allocations));
+   memset(cmd->g17p_vdm_recent_bos, 0, sizeof(cmd->g17p_vdm_recent_bos));
 
    if (cmd->used_gfx)
       hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
@@ -1825,7 +1952,7 @@ hk_pool_vdm_primary_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
          MAX2(uploader->current_vdm->used_size, uploader->offset);
    }
    list_addtail(&allocation->link, &cmd->vdm_allocations);
-   cmd->g17p_vdm_last_allocation = allocation;
+   hk_g17p_vdm_cache_insert_alloc(cmd, allocation);
    uploader->current_vdm = allocation;
    uploader->map = chunk.cpu;
    uploader->base = chunk.gpu;
