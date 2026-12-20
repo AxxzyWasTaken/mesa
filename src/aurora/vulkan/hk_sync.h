@@ -1344,10 +1344,6 @@ uint16_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
  * complete before any later stream of the destination kinds starts. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
-bool hk_gfx_mem_alias_split_enabled(void);
-void hk_gfx_mem_alias_split_set_for_test(int value);
-bool hk_ta_gfx_mem_gate_enabled(void);
-void hk_ta_gfx_mem_gate_set_for_test(int value);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);
@@ -1406,8 +1402,6 @@ void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
 void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
                             struct hk_sync_att_list *written,
                             struct hk_sync_att_list *excl, bool *exact);
-bool hk_ta_img_sync_tight_enabled(void);
-void hk_sync_set_ta_img_sync_tight_for_test(int val);
 /* The render stream draws with a pre-rasterization stage that may read or
  * write external memory, read vertex/index buffers, or read UBOs: its vertex
  * half joins the corresponding HK_SYNC_GFX_VTX_* class. */
@@ -1535,10 +1529,6 @@ void hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
                                           struct hk_cs *cs);
 bool hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
                                          const struct hk_cs *cs);
-bool hk_robust_idx_unshatter_enabled(void);
-void hk_robust_idx_unshatter_reset_cache(void);
-bool hk_robust_idx_batch_enabled(void);
-void hk_robust_idx_batch_reset_cache(void);
 
 /* Tile hazards: a written attachment of the pass instance being begun, then
  * the end of the list, before the instance creates its first stream. */

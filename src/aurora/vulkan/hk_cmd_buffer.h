@@ -6758,8 +6758,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
       *ptr = cs;
 
-      if (compute && before_gfx && cmd->state.robust_index_recording &&
-          hk_robust_idx_batch_enabled())
+      if (compute && before_gfx && cmd->state.robust_index_recording)
          cs->robust_index_only = true;
 
       const bool rpack_head_cs_ok =
@@ -8136,7 +8135,7 @@ hk_sync_image_class(const struct hk_cmd_buffer *cmd)
  * active. Returns true when image sync is needed; sets *writes_mem_out when
  * any active pre-raster stage writes external memory (or XFB is enabled). */
 static inline bool
-hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
+hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx,
                                 bool *writes_mem_out)
 {
    const bool non_vs =
@@ -8147,12 +8146,6 @@ hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
       gfx->shaders[MESA_SHADER_MESH];
    if (!non_vs)
       return false;
-
-   if (!tight) {
-      if (writes_mem_out)
-         *writes_mem_out = true;
-      return true;
-   }
 
    if (gfx->xfb_enabled) {
       if (writes_mem_out)
@@ -8246,11 +8239,10 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 /* G17P and M5: a draw whose pre-rasterization shaders may read images
  * orders its render's vertex half after the image barriers before it
- * (HK_SYNC_GFX_IMG). When HK_TA_IMG_SYNC_TIGHT is enabled (default),
- * software tessellation, geometry, task, and mesh stages check per-stage
- * reads_images / writes_external_memory instead of forcing image sync
- * unconditionally, and texel-buffer-only vertex shaders (reads_texel_buffers)
- * do not trigger image sync.
+ * (HK_SYNC_GFX_IMG). Software tessellation, geometry, task, and mesh stages
+ * check per-stage reads_images / writes_external_memory instead of forcing
+ * image sync unconditionally, and texel-buffer-only vertex shaders
+ * (reads_texel_buffers) do not trigger image sync.
  *
  * An image or buffer barrier's memory dependency covers only its resource,
  * but its execution dependency covers all work in its stages, so pre-raster
@@ -8280,17 +8272,15 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_note_gfx_read_images(cmd, cs, hw_vs, hk_bound_fs(cmd),
                            pre_raster_complex);
 
-   if (hk_ta_gfx_mem_gate_enabled()) {
-      if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
-          (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
-         hk_sync_vertex_mem(cmd, cs);
-      if ((pre_raster_complex || indexed || hw_vs->info.vs.attribs_read != 0) &&
-          (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch))
-         hk_sync_vertex_vb(cmd, cs);
-      if ((pre_raster_complex || hw_vs->info.reads_ubo) &&
-          (!cs->sync.vtx_ubo || cs->sync.vtx_ubo_epoch != cmd->sync.epoch))
-         hk_sync_vertex_ubo(cmd, cs);
-   }
+   if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
+       (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
+      hk_sync_vertex_mem(cmd, cs);
+   if ((pre_raster_complex || indexed || hw_vs->info.vs.attribs_read != 0) &&
+       (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch))
+      hk_sync_vertex_vb(cmd, cs);
+   if ((pre_raster_complex || hw_vs->info.reads_ubo) &&
+       (!cs->sync.vtx_ubo || cs->sync.vtx_ubo_epoch != cmd->sync.epoch))
+      hk_sync_vertex_ubo(cmd, cs);
 
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool pre_before = pre && hk_sync_before(pre, cs);
@@ -8302,20 +8292,16 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !upgrade_pre_exec)
       return;
 
-   const bool tight = hk_ta_img_sync_tight_enabled();
    if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled) {
-      if (tight)
-         hk_sync_vertex_exec(cmd, cs);
-      else
-         hk_sync_vertex_images(cmd, cs);
+      hk_sync_vertex_exec(cmd, cs);
       return;
    }
 
    if (non_vs_pre_raster) {
       bool writes_mem = false;
-      if (!hk_pre_raster_non_vs_image_sync(gfx, tight, &writes_mem))
+      if (!hk_pre_raster_non_vs_image_sync(gfx, &writes_mem))
          return;
-      if (writes_mem && tight)
+      if (writes_mem)
          hk_sync_vertex_exec(cmd, cs);
       else
          hk_sync_vertex_images(cmd, cs);
@@ -8327,9 +8313,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !upgrade_pre_img)
       return;
 
-   const bool vs_reads_images =
-      hw_vs->info.reads_images || (!tight && hw_vs->info.reads_texel_buffers);
-   if (!vs_reads_images)
+   if (!hw_vs->info.reads_images)
       return;
 
    /* From here on the only pre-rasterization stage is a hardware vertex

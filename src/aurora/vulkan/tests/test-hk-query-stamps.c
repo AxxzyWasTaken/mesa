@@ -4290,9 +4290,6 @@ check_host_qreset_concurrent_get_results(void)
 static void
 check_host_qcopy_robust_index_unshatter(void)
 {
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
-
    struct hk_device dev = {
       .dev.chip = AGX_CHIP_G17P,
       .dev.params.features = UINT64_C(0x3597a6809dc07),
@@ -4366,9 +4363,9 @@ check_host_qcopy_robust_index_unshatter(void)
 
    /* 2. Non-deferrable heap CB (uses_heap=true, promoted post_gfx with
     *    heap_reset_only=false and non-overlapping LIBAGX_IMM_WRITE_HEAP_RESET)
-    *    allows host_qcopy under HK_ROBUST_IDX_UNSHATTER=1, rejects under =0,
-    *    still rejects when heap_reset_only=true (#2212 invariant!), and still
-    *    catches WAW dst overlap on LIBAGX_IMM_WRITE_HEAP_RESET. */
+    *    allows host_qcopy, still rejects when heap_reset_only=true (#2212
+    *    invariant!), and still catches WAW dst overlap on
+    *    LIBAGX_IMM_WRITE_HEAP_RESET. */
    {
       struct hk_cmd_buffer *cb1 = alloc_test_cmdbuf(&dev);
       struct hk_cmd_buffer *cb2 = alloc_test_cmdbuf(&dev);
@@ -4431,15 +4428,6 @@ check_host_qcopy_robust_index_unshatter(void)
       assert(!strip_mask[0] && fb_reasons[0] == HK_HOST_QCOPY_FB_SAME_WAW);
       imm_ptr->address = 0x400000;
 
-      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy cmd->uses_heap refusal. */
-      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-      hk_robust_idx_unshatter_reset_cache();
-      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
-                                             4, &op_cnt) == 0);
-      assert(!strip_mask[0] && op_cnt == 0);
-
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
       assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
                                              4, &op_cnt) == 1);
 

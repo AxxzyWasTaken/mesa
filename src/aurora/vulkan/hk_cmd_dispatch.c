@@ -1237,7 +1237,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * strong flush (with memory scope only on visible-completion chips) and
     * skip recording an alias patch site so hoisted render-pack pre_cs streams
     * remain copy-eligible for submit-time coalescing. */
-   if (cs->robust_index_only && hk_robust_idx_batch_enabled()) {
+   if (cs->robust_index_only) {
       const bool need_mem = hk_cdm_visible_completion(dev);
       if ((robust_flush_pending || indirect_vdm_flush_pending || need_mem) &&
           hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {

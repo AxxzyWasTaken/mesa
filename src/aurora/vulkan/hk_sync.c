@@ -745,25 +745,6 @@ brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
    *dst |= d;
 }
 
-static int hk_ta_gfx_mem_gate_cache = -1;
-
-bool
-hk_ta_gfx_mem_gate_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_ta_gfx_mem_gate_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_TA_GFX_MEM_GATE", true) ? 1 : 0;
-      p_atomic_set(&hk_ta_gfx_mem_gate_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_ta_gfx_mem_gate_set_for_test(int value)
-{
-   p_atomic_set(&hk_ta_gfx_mem_gate_cache, value);
-}
-
 /* Narrow a memory or buffer barrier's graphics destination scope to
  * HK_SYNC_GFX_FRAG plus only the specific pre-rasterization classes its
  * destination accesses can synchronize:
@@ -774,16 +755,15 @@ hk_ta_gfx_mem_gate_set_for_test(int value)
  *
  * Execution-only barriers (dst_access == 0), explicit pre-raster stages paired
  * without matching accesses, indirect/conditional/descriptor-buffer/AS/
- * MEMORY_READ/MEMORY_WRITE barriers, queue-family transfers, and
- * HK_TA_GFX_MEM_GATE=0 keep unconditional HK_SYNC_GFX. */
+ * MEMORY_READ/MEMORY_WRITE barriers, and queue-family transfers keep
+ * unconditional HK_SYNC_GFX. */
 static uint16_t
 brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
                                VkAccessFlags2 dst_access,
                                bool same_qf, bool image_class)
 {
    uint16_t d = hk_sync_kinds_dst(dst_stages);
-   if (!image_class || !(d & HK_SYNC_GFX) || !same_qf ||
-       !hk_ta_gfx_mem_gate_enabled())
+   if (!image_class || !(d & HK_SYNC_GFX) || !same_qf)
       return d;
 
    const VkPipelineStageFlags2 vtx_input_stages =
@@ -1439,25 +1419,6 @@ usc_anchor_strictly_better_coverage(const struct hk_cs *old_anchor,
    return false;
 }
 
-static int hk_ta_img_sync_tight_state = -1;
-
-bool
-hk_ta_img_sync_tight_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_ta_img_sync_tight_state);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_TA_IMG_SYNC_TIGHT", true) ? 1 : 0;
-      p_atomic_set(&hk_ta_img_sync_tight_state, v);
-   }
-   return v != 0;
-}
-
-void
-hk_sync_set_ta_img_sync_tight_for_test(int val)
-{
-   p_atomic_set(&hk_ta_img_sync_tight_state, val);
-}
-
 /* Whether no descriptor can name this subresource of img while the pass
  * renders (struct hk_sync_att_list). Layout alone proves that for an image
  * only it can alias. Multi-planar color images are rejected because
@@ -1617,44 +1578,6 @@ vertex_images_excl_ok(const struct hk_cs *cs)
 {
    return !cs->sync.vtx_img_full && !cs->sync.vtx_exec &&
           cs->sync.excl_atts.count;
-}
-
-static int hk_robust_idx_unshatter_cached = -1;
-
-bool
-hk_robust_idx_unshatter_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_robust_idx_unshatter_cached);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_ROBUST_IDX_UNSHATTER", true) ? 1 : 0;
-      p_atomic_set(&hk_robust_idx_unshatter_cached, v);
-   }
-   return v != 0;
-}
-
-void
-hk_robust_idx_unshatter_reset_cache(void)
-{
-   p_atomic_set(&hk_robust_idx_unshatter_cached, -1);
-}
-
-static int hk_robust_idx_batch_cached = -1;
-
-bool
-hk_robust_idx_batch_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_robust_idx_batch_cached);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_ROBUST_IDX_BATCH", true) ? 1 : 0;
-      p_atomic_set(&hk_robust_idx_batch_cached, v);
-   }
-   return v != 0;
-}
-
-void
-hk_robust_idx_batch_reset_cache(void)
-{
-   p_atomic_set(&hk_robust_idx_batch_cached, -1);
 }
 
 void
@@ -2050,25 +1973,6 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
    hk_sync_barrier_with_dep(cmd, dep, src_kinds, dst_kinds, true);
 }
 
-static int hk_gfx_mem_alias_split_cache = -1;
-
-bool
-hk_gfx_mem_alias_split_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_gfx_mem_alias_split_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_GFX_MEM_ALIAS_SPLIT", true) ? 1 : 0;
-      p_atomic_set(&hk_gfx_mem_alias_split_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_gfx_mem_alias_split_set_for_test(int value)
-{
-   p_atomic_set(&hk_gfx_mem_alias_split_cache, value);
-}
-
 void
 hk_sync_note_buffer_bind(struct hk_device *dev, struct hk_device_memory *mem,
                          VkBufferUsageFlags2 usage)
@@ -2076,20 +1980,17 @@ hk_sync_note_buffer_bind(struct hk_device *dev, struct hk_device_memory *mem,
    if (!mem)
       return;
 
-   const bool split = hk_gfx_mem_alias_split_enabled();
    const bool non_clear = (usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0;
 
    if (!p_atomic_read(&mem->has_buffer_binding)) {
       p_atomic_set(&mem->has_buffer_binding, true);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      if (!split && dev && p_atomic_read(&mem->has_image_binding))
-         p_atomic_inc(&dev->buffer_alias_mem_gen);
    }
 
    if (non_clear && !p_atomic_read(&mem->has_non_clear_buffer_binding)) {
       p_atomic_set(&mem->has_non_clear_buffer_binding, true);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      if (split && dev && p_atomic_read(&mem->has_image_binding))
+      if (dev && p_atomic_read(&mem->has_image_binding))
          p_atomic_inc(&dev->buffer_alias_mem_gen);
    }
 }
@@ -2107,13 +2008,12 @@ hk_sync_note_buffer_bind(struct hk_device *dev, struct hk_device_memory *mem,
  *
  * Non-optimal (linear and DRM-format-modifier), sparse, unbound, and
  * external/imported/exported ALIAS_BIT attachments still reach memory
- * (HK_SYNC_GFX_MEM). When HK_GFX_MEM_ALIAS_SPLIT=0, legacy behavior is
- * restored where any buffer binding on an ALIAS_BIT optimal image's memory
- * forces HK_SYNC_GFX_MEM. */
+ * (HK_SYNC_GFX_MEM). */
 bool
 hk_image_attachment_reaches_memory(const struct hk_image *image,
                                    bool *alias_image_out)
 {
+   (void)alias_image_out;
    if (image->swapchain_memory)
       return false;
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -2127,19 +2027,14 @@ hk_image_attachment_reaches_memory(const struct hk_image *image,
        image->plane_count == 0 || image->plane_count > ARRAY_SIZE(image->planes))
       return true;
 
-   const bool split = hk_gfx_mem_alias_split_enabled();
    for (unsigned p = 0; p < image->plane_count; ++p) {
       const struct hk_device_memory *mem = image->planes[p].mem;
       if (!mem || mem->alias_import || mem->alias_fd ||
           mem->host_alias_tracked || mem->vk.export_handle_types != 0 ||
           mem->vk.import_handle_type != 0)
          return true;
-      if (!split && p_atomic_read(&mem->has_buffer_binding))
-         return true;
    }
 
-   if (!split && alias_image_out)
-      *alias_image_out = true;
    return false;
 }
 
@@ -2712,8 +2607,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
    }
    uint64_t img_bloom = 0;
    uint64_t gfx_img_bloom = 0;
-   const bool tight = hk_ta_img_sync_tight_enabled();
-   bool gfx_may_sync_img = !tight;
+   bool gfx_may_sync_img = false;
 
    const VkPipelineStageFlags2 attachment_stages =
       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
@@ -2747,7 +2641,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
       if (d & HK_SYNC_GFX_IMG)
          img_bloom = UINT64_MAX;
       if (d & HK_SYNC_GFX) {
-         if (!tight || memory_barrier_may_sync_vtx_images(b)) {
+         if (memory_barrier_may_sync_vtx_images(b)) {
             gfx_may_sync_img = true;
             gfx_img_bloom = UINT64_MAX;
          }
@@ -2779,7 +2673,7 @@ sync_collect_dependency_barriers(struct hk_cmd_buffer *cmd,
           * buffer range, never to non-aliasing optimal attachments (aliasing
           * attachments already carry HK_SYNC_GFX_MEM). Keep execution-only
           * barriers (dstAccessMask == 0) conservative for barrier chains. */
-         if (!tight || !b->dstAccessMask) {
+         if (!b->dstAccessMask) {
             gfx_may_sync_img = true;
             gfx_img_bloom = UINT64_MAX;
          }
@@ -3681,9 +3575,6 @@ static void
 sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
                  bool *flag, uint32_t *epoch)
 {
-   if (!hk_ta_gfx_mem_gate_enabled())
-      return;
-
    /* Requirements only grow when the epoch advances. */
    if (*flag && *epoch == cmd->sync.epoch)
       return;
@@ -3964,13 +3855,12 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * A spilling render pass's pre-graphics decompression accesses the
           * spilled colour attachments themselves, so it must still honour
           * image barriers. */
-         const bool tight = hk_ta_img_sync_tight_enabled();
          bool writes_mem = false;
          const bool non_vs_needs_img =
-            hk_pre_raster_non_vs_image_sync(&cmd->state.gfx, tight, &writes_mem);
+            hk_pre_raster_non_vs_image_sync(&cmd->state.gfx, &writes_mem);
          const bool pre_gfx_writes_mem =
-            tight && (writes_mem || cmd->state.gfx.xfb_enabled ||
-                      (cmd->current_cs.gfx && cmd->current_cs.gfx->sync.vtx_exec));
+            writes_mem || cmd->state.gfx.xfb_enabled ||
+            (cmd->current_cs.gfx && cmd->current_cs.gfx->sync.vtx_exec);
          cs->sync.depth_only_pre_gfx =
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
             !cmd->state.gfx.render.color_att_count &&
@@ -3978,7 +3868,6 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              cmd->state.gfx.render.stencil_att.iview) &&
             !pre_gfx_writes_mem;
          cs->sync.robust_index_pre_gfx =
-            hk_robust_idx_batch_enabled() &&
             cmd->state.robust_index_recording &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
          cs->sync.indirect_vdm_pre_gfx =
@@ -3992,9 +3881,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * fuse with an adjacent preceding compute stream. */
          uint16_t classes = stream_carry(cs);
          if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
-             !non_vs_needs_img &&
-             !(cmd->state.gfx.xfb_enabled && tight)) {
-            cs->sync.pre_gfx_no_img_sync = tight;
+             !non_vs_needs_img && !cmd->state.gfx.xfb_enabled) {
+            cs->sync.pre_gfx_no_img_sync = true;
             classes &= ~HK_SYNC_GFX_IMG;
          }
          if (cs->sync.robust_index_pre_gfx || cs->sync.indirect_vdm_pre_gfx)

@@ -6153,12 +6153,6 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          }
       }
       if (unlikely(has_alias_bit)) {
-         const bool split = hk_gfx_mem_alias_split_enabled();
-         uint32_t alias_gen = 0;
-         if (!split && !cmd->sync.has_alias_image_render) {
-            alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         }
          for (uint32_t i = 0; i < render->color_att_count; ++i) {
             const struct hk_image_view *res_iview =
                render->color_att[i].resolve_iview;
@@ -6173,12 +6167,6 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                       hk_img, &render->m5_attachments_alias_image))
                   render->m5_attachments_reach_memory = true;
             }
-         }
-         if (render->m5_attachments_alias_image &&
-             !render->m5_attachments_reach_memory &&
-             !cmd->sync.has_alias_image_render) {
-            cmd->sync.has_alias_image_render = true;
-            cmd->sync.buffer_alias_mem_gen = alias_gen;
          }
       }
       if (render->m5_attachments_reach_memory) {
@@ -7969,12 +7957,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          }
       }
       if (unlikely(has_alias_bit)) {
-         const bool split = hk_gfx_mem_alias_split_enabled();
-         uint32_t alias_gen = 0;
-         if (!split && !cmd->sync.has_alias_image_render) {
-            alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         }
          for (unsigned i = 0; i < view_count; ++i) {
             const struct vk_image *image = views[i] ? views[i]->vk.image : NULL;
             if (!image)
@@ -7987,12 +7969,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                       hk_img, &render->m5_attachments_alias_image))
                   render->m5_attachments_reach_memory = true;
             }
-         }
-         if (render->m5_attachments_alias_image &&
-             !render->m5_attachments_reach_memory &&
-             !cmd->sync.has_alias_image_render) {
-            cmd->sync.has_alias_image_render = true;
-            cmd->sync.buffer_alias_mem_gen = alias_gen;
          }
       }
    }
@@ -23442,11 +23418,7 @@ hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
  * (hk_queue_robust_index()). Bounded non-point index bindings reserve their
  * zero-padded shadow copy lazily from the command buffer pool so the draw
  * never leases the geometry heap, sets cmd->uses_heap, or schedules a
- * post-graphics heap reset. HK_ROBUST_IDX_UNSHATTER=0 restores the legacy
- * 4 KiB / 64 KiB limits for A/B comparison. */
-#define HK_ROBUST_INDEX_INLINE_LEGACY_MAX_B       4096u
-#define HK_ROBUST_INDEX_INLINE_LEGACY_CB_BUDGET_B (64u * 1024u)
-
+ * post-graphics heap reset. */
 static_assert(HK_ROBUST_INDEX_INLINE_MAX_B + 128u <= HK_CMD_BO_SIZE,
               "inline robust-index shadow allocation must fit in one command-pool BO");
 
@@ -23457,19 +23429,12 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                 uint32_t *alloc_B)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool unshatter = hk_robust_idx_unshatter_enabled();
-   const uint32_t max_B =
-      unshatter ? HK_ROBUST_INDEX_INLINE_MAX_B
-                : HK_ROBUST_INDEX_INLINE_LEGACY_MAX_B;
-   const uint32_t cb_budget_B =
-      unshatter ? HK_ROBUST_INDEX_INLINE_CB_BUDGET_B
-                : HK_ROBUST_INDEX_INLINE_LEGACY_CB_BUDGET_B;
 
    if (!agx_chip_agx3_path(dev->dev.chip) ||
        cmd->uses_heap ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
-       draw->index_buffer_range_B > max_B)
+       draw->index_buffer_range_B > HK_ROBUST_INDEX_INLINE_MAX_B)
       return false;
 
    uint32_t size_B = 0;
@@ -23477,8 +23442,9 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                       draw->index_size, topology, &size_B))
       return false;
 
-   if (size_B > cb_budget_B ||
-       cmd->robust_index_inline_used_B > cb_budget_B - size_B)
+   if (size_B > HK_ROBUST_INDEX_INLINE_CB_BUDGET_B ||
+       cmd->robust_index_inline_used_B >
+          HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - size_B)
       return false;
 
    if (alloc_B)
@@ -24453,8 +24419,7 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
    /* The rewrite reads the application's index and indirect buffers and
     * writes the driver's heap and the render stream. */
    const bool prev_recording = cmd->state.robust_index_recording;
-   if (hk_robust_idx_batch_enabled())
-      cmd->state.robust_index_recording = true;
+   cmd->state.robust_index_recording = true;
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_batch(cmd, agx_1d(32 * batch->count),
                                   AGX_BARRIER_ALL | AGX_PREGFX, batch->jobs.gpu,
@@ -24511,9 +24476,7 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool batch_opt = hk_robust_idx_batch_enabled();
-   const bool overlap =
-      batch_opt && agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool overlap = agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const enum agx_barrier barrier =
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    /* Writes the draws' control stream words and the driver's heap/scratch, and
@@ -24523,8 +24486,7 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * chips that elide intermediate barriers (materialized on stream close or
     * before non-robust-index pre_gfx work). */
    const bool prev_recording = cmd->state.robust_index_recording;
-   if (batch_opt)
-      cmd->state.robust_index_recording = true;
+   cmd->state.robust_index_recording = true;
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_jobs(
       cmd, agx_1d(32 * count), barrier, jobs,
@@ -24600,8 +24562,7 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
        * splitting the dispatch. */
       const bool heap_compat =
          pre->robust_index_pending.heap == heap ||
-         (hk_robust_idx_batch_enabled() &&
-          (pre->robust_index_pending.heap == 0 || heap == 0));
+         pre->robust_index_pending.heap == 0 || heap == 0;
       if (!pre->robust_index_pending.count ||
           (pre->robust_index_pending.count <
               pre->robust_index_pending.capacity &&
@@ -25083,7 +25044,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !fs_src->info.agx3_combined_sampler_valid &&
       !hw_vs->info.agx3_combined_sampler_valid &&
       !fs_src->info.agx3_gen1_fragment_rq && !hw_vs->info.reads_images &&
-      (hk_ta_img_sync_tight_enabled() || !hw_vs->info.reads_texel_buffers) &&
       fast->last_vs_program != 0 &&
       (is_native_agx3
           ? (gfx->g17p_bind_tail_memo.valid &&
@@ -30134,7 +30094,7 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
          ? AGX_PRIMITIVE_POINTS
          : AGX_PRIMITIVE_TRIANGLES;
    uint32_t inline_alloc_B = 0;
-   if (hk_robust_idx_unshatter_enabled() && total_jobs <= 8 &&
+   if (total_jobs <= 8 &&
        hk_robust_index_inline_eligible(cmd, &first, ia_prim,
                                        &inline_alloc_B)) {
       const uint64_t total_inline_B = total_jobs * inline_alloc_B;

@@ -712,9 +712,7 @@ hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
 
    const struct hk_cs *post = NULL;
    const struct hk_cs *tail =
-      hk_robust_idx_unshatter_enabled()
-         ? hk_render_pack_find_tail_vdm(cmd, &post, NULL)
-         : hk_render_pack_find_vdm(cmd, NULL, &post);
+      hk_render_pack_find_tail_vdm(cmd, &post, NULL);
    return tail == cs &&
           cs->sync.heap_slot != 0 &&
           hk_render_pack_post_is_heap_reset(post) &&
@@ -1364,8 +1362,7 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
          return whole_why;
    }
 
-   const bool unshatter = hk_robust_idx_unshatter_enabled();
-   if (cmd->sync.heap_pass || (!unshatter && cmd->uses_heap))
+   if (cmd->sync.heap_pass)
       return "geometry heap";
 
    if (is_tail_edge) {
@@ -2947,7 +2944,7 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
                                         size_t terminate_size,
                                         bool alias_scope)
 {
-   if (!hk_robust_idx_batch_enabled() || !cs || !terminate ||
+   if (!cs || !terminate ||
        terminate_size != AGX3_CDM_STREAM_TERMINATE_SIZE)
       return false;
 
@@ -3008,7 +3005,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
 {
    if (group_count_out)
       *group_count_out = 0;
-   if (!dev || !pre_cs || n_pre < 2 || !hk_robust_idx_batch_enabled())
+   if (!dev || !pre_cs || n_pre < 2)
       return 0;
 
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);

@@ -2259,8 +2259,7 @@ test_tail_cs_alive(void)
      hk_render_pack_tail_cs_alive(with_pre, pre_vdm));
 
    /* Multi-stream CB ending in [other, pre_gfx, VDM_tail, post_heap_reset]
-    * stays alive when HK_ROBUST_IDX_UNSHATTER is enabled and reverts to
-    * refusal under HK_ROBUST_IDX_UNSHATTER=0. */
+    * stays alive. */
    struct hk_cmd_buffer *multi_tail = new_cmd();
    add_stream(multi_tail, false);
    add_stream(multi_tail, true);
@@ -2273,12 +2272,6 @@ test_tail_cs_alive(void)
    mt_post->sync.kind = 0;
    T("tail_cs_alive: multi-stream CB with trailing ring heap reset accepted",
      hk_render_pack_tail_cs_alive(multi_tail, mt_vdm));
-   setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-   hk_robust_idx_unshatter_reset_cache();
-   T("tail_cs_alive: HK_ROBUST_IDX_UNSHATTER=0 restores single-VDM check",
-     !hk_render_pack_tail_cs_alive(multi_tail, mt_vdm));
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
 }
 
 static void
@@ -3674,9 +3667,6 @@ test_empty_bridge_cb_pack(void)
 static void
 test_robust_index_unshatter_pack(void)
 {
-   unsetenv("HK_ROBUST_IDX_UNSHATTER");
-   hk_robust_idx_unshatter_reset_cache();
-
    /* 1. Two compatible single-VDM CBs with inline robust-index pre_gfx
     *    (heap_slot=0, uses_heap=false, no post_gfx) hoist both pre_gfx streams
     *    ahead of the merged render with exact CDM->VDM ordering. */
@@ -3945,18 +3935,6 @@ test_robust_index_unshatter_pack(void)
               sl_suf_cs[0].sync.resolved.index &&
            sl_suf_cs[1].sync.resolved.barrier_ta[HK_SYNC_CDM] ==
               sl_suf_cs[0].sync.resolved.index);
-
-      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy multi-stream uses_heap refusal. */
-      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
-      hk_robust_idx_unshatter_reset_cache();
-      T("HK_ROBUST_IDX_UNSHATTER=0 refuses multi-stream tail uses_heap",
-        !strcmp(hk_render_pack_edge_refusal(cb_tail, true) ?: "",
-                "geometry heap"));
-      T("HK_ROBUST_IDX_UNSHATTER=0 refuses multi-stream head uses_heap",
-        !strcmp(hk_render_pack_edge_refusal(cb_head, false) ?: "",
-                "geometry heap"));
-      unsetenv("HK_ROBUST_IDX_UNSHATTER");
-      hk_robust_idx_unshatter_reset_cache();
    }
 }
 
@@ -4791,9 +4769,6 @@ init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
 static void
 test_robust_index_pre_cs_coalesce(void)
 {
-   unsetenv("HK_ROBUST_IDX_BATCH");
-   hk_robust_idx_batch_reset_cache();
-
    uint8_t term[AGX3_CDM_STREAM_TERMINATE_SIZE];
    if (!agx3_cdm_stream_terminate_pack(chip, term))
       return;
@@ -4941,8 +4916,7 @@ test_robust_index_pre_cs_coalesce(void)
    }
 
    /* 3. Heap slots: same heap_slot coalesces while keeping intermediate strong
-    *    barrier; disjoint heap_slots stay separate; HK_ROBUST_IDX_BATCH=0
-    *    disables coalescing cleanly. */
+    *    barrier; disjoint heap_slots stay separate. */
    {
       struct hk_cmd_buffer *pkt = new_cmd();
       struct hk_cs pre[3];
@@ -4970,14 +4944,6 @@ test_robust_index_pre_cs_coalesce(void)
       T("patched alias_sites with alias_scope admits pre_cs coalescing",
         hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
                                                 sizeof(term), true));
-
-      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
-      hk_robust_idx_batch_reset_cache();
-      T("HK_ROBUST_IDX_BATCH=0 disables pre_cs coalescing",
-        hk_render_pack_pre_cs_plan(&dev, pre, 3, term, sizeof(term), true, 0,
-                                   groups, &ng) == 0 && ng == 0);
-      unsetenv("HK_ROBUST_IDX_BATCH");
-      hk_robust_idx_batch_reset_cache();
    }
 }
 
