@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 
 #include "aurora/lib/agx_bo.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -832,6 +833,55 @@ test_queue_wait_idle_waits_on_empty_wait_syncobj(void)
    printf("QueueWaitIdle empty_wait_syncobj: PASS\n");
 }
 
+static void
+test_agx2_aurora_v2_queue_sync_flags(void)
+{
+   const uint64_t sib_features =
+      DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+      DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
+      DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
+      DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+      DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS;
+   const enum agx_chip agx2_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G14G,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_chips); ++i) {
+      struct test_fixture f;
+      struct agx_aurora_v2_state v2 = {0};
+      fixture_init_device(&f, agx2_chips[i], sib_features);
+      f.dev.dev.aurora_v2 = &v2;
+
+      float prio = 0.5f;
+      VkDeviceQueueCreateInfo qi = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0,
+         .queueCount = 1,
+         .pQueuePriorities = &prio,
+      };
+      CHECK(hk_queue_init(&f.dev, &qi, 0) == VK_SUCCESS);
+      f.queue = container_of(
+         list_first_entry(&f.dev.vk.queues, struct vk_queue, link),
+         struct hk_queue, vk);
+      CHECK(!f.queue->sync.serialize);
+      CHECK(f.queue->sync.exact_prior);
+      CHECK(!f.queue->sync.stage_overlap);
+      CHECK(f.queue->sib.count == 3); /* HK_G17P_SIBLING_QUEUES */
+      fixture_finish(&f);
+
+      /* Legacy drm/asahi (aurora_v2 == NULL) keeps AGX2 serialized. */
+      fixture_init(&f, agx2_chips[i], sib_features);
+      CHECK(f.queue->sync.serialize);
+      CHECK(!f.queue->sync.exact_prior);
+      CHECK(f.queue->sync.stage_overlap);
+      CHECK(f.queue->sib.count == 1);
+      fixture_finish(&f);
+   }
+
+   printf("AGX2 aurora_v2 queue sync flags: PASS\n");
+}
+
 int
 main(void)
 {
@@ -840,6 +890,7 @@ main(void)
    test_pending_empty_wait_and_coexistence_with_own_wait();
    test_empty_wait_and_signal_folding();
    test_queue_wait_idle_waits_on_empty_wait_syncobj();
+   test_agx2_aurora_v2_queue_sync_flags();
    printf("test-hk-empty-wait-syncobj: ALL PASS\n");
    return 0;
 }
