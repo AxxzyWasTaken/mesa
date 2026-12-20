@@ -1801,3 +1801,75 @@ TEST(OptLicm, LargeMultiLoopPostSpillLicmAndDomCseScaleLocally)
    EXPECT_LT(elapsed_ms, 750) << "LICM + dom-CSE took " << elapsed_ms << " ms";
    ralloc_free(mem);
 }
+
+TEST(OptLicm, FastOutPathsAndKeyOverflowFallback)
+{
+   /* 1. Loop-free shader: agx_opt_licm fast-outs; agx_opt_cse_uniform_dom
+    * fast-outs when uniform copies are distinct across blocks; and
+    * agx_opt_sink_immediates still sinks a loop-free single-use MOV_IMM. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *tail = agx_test_block(b->shader);
+      agx_block_add_successor(entry, tail);
+
+      b->cursor = agx_after_block(entry);
+      agx_index u0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index u0_same = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index k = agx_mov_imm(b, 32, 0x42);
+      agx_index s = agx_iadd(b, u0, u0_same, 0);
+
+      b->cursor = agx_after_block(tail);
+      agx_index u1 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+      agx_index out = agx_iadd(b, agx_iadd(b, s, u1, 0), k, 0);
+      agx_unit_test(b, out);
+
+      agx_compute_liveness(b->shader);
+      unsigned demand = agx_calc_register_demand(b->shader, false);
+      EXPECT_FALSE(agx_opt_licm(b->shader, demand, 104));
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, demand, 104));
+      EXPECT_TRUE(agx_opt_sink_immediates(b->shader));
+      EXPECT_EQ(count(entry, AGX_OPCODE_MOV_IMM), 0u);
+      EXPECT_EQ(count(tail, AGX_OPCODE_MOV_IMM), 1u);
+      ralloc_free(mem);
+   }
+
+   /* 2. >64 distinct uniform keys with a cross-block duplicate must still
+    * trigger agx_opt_cse_uniform_dom() via the overflow fallback. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *tail = agx_test_block(b->shader);
+      agx_block_add_successor(entry, tail);
+
+      b->cursor = agx_after_block(entry);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 66; ++i) {
+         agx_index u = agx_mov(b, agx_uniform(i * 2, AGX_SIZE_32));
+         acc = agx_iadd(b, acc, u, 0);
+      }
+
+      b->cursor = agx_after_block(tail);
+      agx_index dup = agx_mov(b, agx_uniform(65 * 2, AGX_SIZE_32));
+      acc = agx_iadd(b, acc, dup, 0);
+      agx_unit_test(b, acc);
+
+      agx_compute_liveness(b->shader);
+      unsigned demand = agx_calc_register_demand(b->shader, false);
+      EXPECT_TRUE(agx_opt_cse_uniform_dom(b->shader, demand + 8, 256));
+      EXPECT_EQ(count_uniform_mov(tail), 0u);
+      ralloc_free(mem);
+   }
+}
