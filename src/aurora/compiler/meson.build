@@ -1147,6 +1147,20 @@ if with_tests
     suite : ['asahi'],
   )
   test(
+    'agx3_gen1_rq_alias',
+    executable(
+      'agx3_gen1_rq_alias_test',
+      files('test/test-gen1-rq-alias.cpp'),
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+  test(
     'agx3_gen1_null_as',
     executable('agx3_gen1_null_as_test', files('test/test-gen1-null-as.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
