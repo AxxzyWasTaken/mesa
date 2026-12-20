@@ -371,14 +371,25 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
    }
 }
 
+static bool
+is_native_minmax64(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_global_atomic &&
+          intr->def.bit_size == 64 &&
+          is_minmax_atomic_op(nir_intrinsic_atomic_op(intr)) &&
+          atomic64_result_unused(&intr->def, 0);
+}
+
 bool
-agx_nir_lower_global_atomic64(nir_shader *shader,
-                              uint32_t lock_table_root_offset)
+agx_nir_lower_global_atomic64_ex(nir_shader *shader,
+                                 uint32_t lock_table_root_offset,
+                                 bool native_minmax64)
 {
    if (lock_table_root_offset == 0)
       return false;
 
    struct util_dynarray targets = UTIL_DYNARRAY_INIT;
+   bool has_sw_atomic64 = false;
 
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
@@ -386,8 +397,11 @@ agx_nir_lower_global_atomic64(nir_shader *shader,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (is_global_atomic64(intr))
-               util_dynarray_append(&targets, intr);
+            if (!is_global_atomic64(intr))
+               continue;
+            util_dynarray_append(&targets, intr);
+            if (!native_minmax64 || !is_native_minmax64(intr))
+               has_sw_atomic64 = true;
          }
       }
    }
@@ -395,6 +409,31 @@ agx_nir_lower_global_atomic64(nir_shader *shader,
    if (util_dynarray_num_elements(&targets, nir_intrinsic_instr *) == 0) {
       util_dynarray_fini(&targets);
       return false;
+   }
+
+   /* If every 64-bit global atomic in this shader is an unused-result
+    * UMIN/IMIN/UMAX/IMAX and the target supports native 64-bit min/max
+    * device atomics (AGX3B f90=3), keep them native so they never spinlock.
+    * Rewrite any dead phi/ALU uses of the atomic def to undef so backend
+    * emission sees list_is_empty(&intr->def.uses) and emits a non-returning
+    * atomic.  If the shader also contains a spinlock-lowered 64-bit atomic,
+    * lower every 64-bit atomic in the shader through the spinlock so mixed
+    * operations on the same address cannot tear. */
+   if (!has_sw_atomic64) {
+      bool progress = false;
+      util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {
+         nir_intrinsic_instr *intr = *intr_ptr;
+         if (list_is_empty(&intr->def.uses))
+            continue;
+         nir_function_impl *impl =
+            nir_cf_node_get_function(&intr->instr.block->cf_node);
+         nir_builder b = nir_builder_at(nir_after_instr(&intr->instr));
+         nir_def_rewrite_uses(&intr->def, nir_undef(&b, 1, 64));
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+      util_dynarray_fini(&targets);
+      return progress;
    }
 
    util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {
@@ -414,4 +453,12 @@ agx_nir_lower_global_atomic64(nir_shader *shader,
 
    nir_lower_vars_to_ssa(shader);
    return true;
+}
+
+bool
+agx_nir_lower_global_atomic64(nir_shader *shader,
+                              uint32_t lock_table_root_offset)
+{
+   return agx_nir_lower_global_atomic64_ex(shader, lock_table_root_offset,
+                                           false);
 }

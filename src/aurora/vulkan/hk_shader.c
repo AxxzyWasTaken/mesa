@@ -13538,9 +13538,12 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
     * shaders get agx_nir_lower_frag_sidefx() and nir_lower_is_helper_invocation()
     * while demote intrinsics are still intact. Geometry shaders wait until
     * after poly_nir_lower_gs() splits count/rast variants in hk_compile_nir(). */
+   const bool native_minmax64 =
+      agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B;
    if (nir->info.stage != MESA_SHADER_GEOMETRY) {
-      NIR_PASS(lowered_complex, nir, agx_nir_lower_global_atomic64,
-               hk_root_descriptor_offset(shared_atomic64_locks));
+      NIR_PASS(lowered_complex, nir, agx_nir_lower_global_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks),
+               native_minmax64);
    }
 
    /* Mesh adds its native UVB shared arena after this frontend lowering.
@@ -17562,8 +17565,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * root_descriptor_size). */
    NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
             hk_root_descriptor_offset(shared_atomic64_locks));
-   NIR_PASS(_, nir, agx_nir_lower_global_atomic64,
-            hk_root_descriptor_offset(shared_atomic64_locks));
+   NIR_PASS(_, nir, agx_nir_lower_global_atomic64_ex,
+            hk_root_descriptor_offset(shared_atomic64_locks),
+            agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3B);
 
    /* Stage lowering can introduce driver sysvals (for example discard's
     * no_epilog_discard mask), and shared-atomic64 overflow lowering can add a

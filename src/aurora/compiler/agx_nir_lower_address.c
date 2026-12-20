@@ -1231,6 +1231,8 @@ format_for_bitsize(unsigned bitsize)
       return PIPE_FORMAT_R16_UINT;
    case 32:
       return PIPE_FORMAT_R32_UINT;
+   case 64:
+      return PIPE_FORMAT_R32G32_UINT;
    default:
       UNREACHABLE("should have been lowered");
    }

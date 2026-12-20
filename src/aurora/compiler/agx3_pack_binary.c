@@ -6799,18 +6799,30 @@ agx3_translate_device_atomic(const agx_instr *I,
    if (d->op == AGX3_ATOMIC_FADD && !agx_isa_is_agx3(enc))
       return false;
 
-   const unsigned value_channels =
-      d->op == AGX3_ATOMIC_CMPXCHG ? 2 : 1;
    const agx_index value = I->src[0];
-   if (!agx3_atomic_plain_reg(value, AGX_SIZE_32, value_channels))
-      return false;
+   const bool is_64bit = value.size == AGX_SIZE_64;
+   if (is_64bit) {
+      if (enc != AGX_ISA_ENCODING_AGX3B ||
+          d->op < AGX3_ATOMIC_UMIN || d->op > AGX3_ATOMIC_IMAX ||
+          !agx3_src_is_register(value) || value.memory || value.abs ||
+          value.neg || value.kill || (value.cache && value.discard) ||
+          agx_channels(value) != 1 || (value.value & 1) != 0 ||
+          value.value + 4 > 192)
+         return false;
+      d->is_64bit = true;
+   } else {
+      const unsigned value_channels =
+         d->op == AGX3_ATOMIC_CMPXCHG ? 2 : 1;
+      if (!agx3_atomic_plain_reg(value, AGX_SIZE_32, value_channels))
+         return false;
+   }
    d->value = value.value;
    d->value_kill = value.discard;
 
    const agx_index result = I->dest[0];
    d->returns_value = !agx_is_null(result);
    if (d->returns_value) {
-      if (!agx3_atomic_plain_reg(result, AGX_SIZE_32, 1) ||
+      if (is_64bit || !agx3_atomic_plain_reg(result, AGX_SIZE_32, 1) ||
           (enc == AGX_ISA_ENCODING_AGX3B && result.value != value.value))
          return false;
       d->result = result.value;
@@ -6844,11 +6856,12 @@ agx3_translate_device_atomic(const agx_instr *I,
        agx_channels(index) != 1)
       return false;
 
+   const uint8_t elem_shift = is_64bit ? 3 : 2;
    if (index.type == AGX_INDEX_IMMEDIATE) {
       if (index.kill || index.cache || index.discard ||
           index.value > UINT16_MAX)
          return false;
-      const uint64_t byte_offset = (uint64_t)index.value << 2;
+      const uint64_t byte_offset = (uint64_t)index.value << elem_shift;
       if (byte_offset > INT16_MAX)
          return false;
       d->index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE;
@@ -6859,13 +6872,13 @@ agx3_translate_device_atomic(const agx_instr *I,
       d->index_kind = AGX3_ATOMIC_INDEX_REGISTER;
       d->index = index.value;
       d->index_kill = index.discard;
-      d->index_shift = 2;
+      d->index_shift = elem_shift;
    } else if (index.type == AGX_INDEX_UNIFORM && index.size == AGX_SIZE_32 &&
               index.value < 512 && !index.kill && !index.cache &&
               !index.discard) {
       d->index_kind = AGX3_ATOMIC_INDEX_UNIFORM;
       d->index = index.value;
-      d->index_shift = 2;
+      d->index_shift = elem_shift;
    } else {
       return false;
    }

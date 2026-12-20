@@ -214,6 +214,9 @@ bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
 #define AGX_GLOBAL_ATOMIC64_LOCKS 65536u
 bool agx_nir_lower_global_atomic64(struct nir_shader *s,
                                    uint32_t lock_table_root_offset);
+bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
+                                      uint32_t lock_table_root_offset,
+                                      bool native_minmax64);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);

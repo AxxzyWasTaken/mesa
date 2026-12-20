@@ -3217,6 +3217,8 @@ agx_emit_atomic(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr,
       agx_local_atomic_to(b, dst, value, base, index, op);
    } else {
       assert(base.size == AGX_SIZE_64);
+      if (value.size == AGX_SIZE_64 && list_is_empty(&instr->def.uses))
+         dst = agx_null();
       agx_atomic_to(b, dst, value, base, index, op);
    }
 }
