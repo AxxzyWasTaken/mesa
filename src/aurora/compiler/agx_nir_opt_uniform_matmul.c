@@ -806,7 +806,7 @@ cleanup:
 bool
 agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
 {
-   struct hash_table *pm_cache = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *pm_cache = NULL;
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
@@ -815,8 +815,7 @@ agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
          continue;
       }
 
-      nir_index_ssa_defs(impl);
-      unsigned ssa_alloc = impl->ssa_alloc;
+      unsigned ssa_alloc = 0;
       bool impl_progress = false;
 
       struct uexpr *pool = NULL;
@@ -829,6 +828,10 @@ agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
             continue;
 
          if (!pool) {
+            nir_index_ssa_defs(impl);
+            ssa_alloc = impl->ssa_alloc;
+            if (!pm_cache)
+               pm_cache = _mesa_pointer_hash_table_create(NULL);
             pool = calloc(MAX_UEXPR, sizeof(*pool));
             table = calloc(ssa_alloc, sizeof(*table));
             node_id = malloc(ssa_alloc * sizeof(*node_id));
@@ -865,6 +868,7 @@ agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
       }
    }
 
-   _mesa_hash_table_destroy(pm_cache, NULL);
+   if (pm_cache)
+      _mesa_hash_table_destroy(pm_cache, NULL);
    return progress;
 }

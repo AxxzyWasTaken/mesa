@@ -324,6 +324,9 @@ place_src_cb(nir_src *src, void *state)
 static bool
 hoist_fanin_impl(nir_function_impl *impl)
 {
+   if (exec_list_is_singular(&impl->body))
+      return false;
+
    nir_metadata_require(impl, nir_metadata_dominance |
                                  nir_metadata_block_index |
                                  nir_metadata_instr_index);
@@ -509,8 +512,10 @@ agx_nir_opt_hoist_fanin_alu(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble)
+      if (impl->function->is_preamble || exec_list_is_singular(&impl->body)) {
+         nir_no_progress(impl);
          continue;
+      }
 
       bool impl_progress = false;
       /* Run up to four passes so hoisted packs expose enclosing selection
