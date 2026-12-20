@@ -4475,9 +4475,9 @@ hk_rt_lower_scratch_to_global(nir_shader *nir, uint32_t stride)
 }
 
 /*
- * With `split_float64`, try continuations at any depth.  Without it, a
- * shallow kernel whose inlining would copy 64-bit float code returns before
- * inlining with `*copies_float64` set and nothing compiled.
+ * With `try_continuations`, try continuations at any depth. Otherwise
+ * a shallow kernel whose inlining would duplicate float64 code or exceed
+ * the expansion limit may request a single retry before compiling.
  */
 static VkResult
 hk_compile_rt_kernel_as(
@@ -4485,7 +4485,7 @@ hk_compile_rt_kernel_as(
    const VkRayTracingPipelineCreateInfoKHR *create_info,
    const VkAllocationCallbacks *pAllocator,
    const struct hk_ray_tracing_group *raygen_group,
-   struct hk_rt_kernel *kernel, bool split_float64, bool *copies_float64)
+   struct hk_rt_kernel *kernel, bool try_continuations, bool *retry_continuations)
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct vk_pipeline_robustness_state rstate;
@@ -4590,7 +4590,7 @@ hk_compile_rt_kernel_as(
          ? 1
          : HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH;
    const bool deep = compiler.max_depth > inline_max_depth;
-   if ((deep || split_float64) &&
+   if ((deep || try_continuations) &&
        hk_rt_cont_split(&compiler, b->shader, raygen_group)) {
       if (compiler.cont_stack_size <= HK_RT_CONT_MAX_STACK_SIZE) {
          compiler.continuation = true;
@@ -4826,10 +4826,10 @@ hk_compile_rt_kernel_as(
     * subgroup reduction of a dvec4 in each stage then makes a kernel of over
     * 400k instructions that takes gigabytes to compile.  Continuations emit
     * every stage once, so build those instead. */
-   if (!split_float64 && !compiler.continuation &&
+   if (!try_continuations && !compiler.continuation &&
        hk_rt_inlining_copies_float64(b->shader)) {
       ralloc_free(b->shader);
-      *copies_float64 = true;
+      *retry_continuations = true;
       return VK_SUCCESS;
    }
 
@@ -4849,6 +4849,14 @@ hk_compile_rt_kernel_as(
         hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) &&
        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
       ralloc_free(b->shader);
+      /* A shallow pipeline may have many trace sites. Rebuild it with
+       * one copy of each stage, keeping the same expansion and stack
+       * limits. Never retry a kernel already built as continuations. */
+      if (!try_continuations && !deep && !compiler.continuation) {
+         *retry_continuations = true;
+         return VK_SUCCESS;
+      }
+
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
                        "RT inlining exceeds 1048576 instructions");
    }
@@ -5047,11 +5055,11 @@ hk_compile_rt_kernel(
    const struct hk_ray_tracing_group *raygen_group,
    struct hk_rt_kernel *kernel)
 {
-   bool copies_float64 = false;
+   bool retry_continuations = false;
    VkResult result =
       hk_compile_rt_kernel_as(dev, pipeline, create_info, pAllocator,
-                              raygen_group, kernel, false, &copies_float64);
-   if (result == VK_SUCCESS && copies_float64) {
+                              raygen_group, kernel, false, &retry_continuations);
+   if (result == VK_SUCCESS && retry_continuations) {
       result = hk_compile_rt_kernel_as(dev, pipeline, create_info, pAllocator,
                                        raygen_group, kernel, true, NULL);
    }
