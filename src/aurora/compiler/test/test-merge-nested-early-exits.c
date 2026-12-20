@@ -695,6 +695,163 @@ test_unreachable_nonjump_preheader_no_dominance_abort(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_merge_image_store_with_sysval_prelude(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "nested_image_store_sysval");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *w = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *h = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *handle = nir_imm_int(&b, 1);
+   nir_def *coord = nir_vec4(&b, x, nir_channel(&b, gid, 1), nir_imm_int(&b, 0),
+                             nir_imm_int(&b, 0));
+   nir_def *sample = nir_undef(&b, 1, 32);
+   nir_def *lod = nir_imm_int(&b, 0);
+   nir_def *zero4 = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   nir_def *one4 = nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f);
+
+   nir_if *if1 = nir_push_if(&b, nir_uge(&b, x, w));
+   {
+      nir_bindless_image_store(
+         &b, handle, coord, sample, zero4, lod,
+         .image_dim = GLSL_SAMPLER_DIM_2D,
+         .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .src_type = nir_type_float32);
+   }
+   nir_push_else(&b, if1);
+   {
+      /* Pure sysval prelude inside the else arm before the inner guard. */
+      nir_def *gid2 = nir_load_global_invocation_id(&b, 32);
+      nir_def *y = nir_channel(&b, gid2, 1);
+      nir_if *if2 = nir_push_if(&b, nir_uge(&b, y, h));
+      {
+         nir_bindless_image_store(
+            &b, handle, coord, sample, zero4, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D,
+            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_type = nir_type_float32);
+      }
+      nir_push_else(&b, if2);
+      {
+         nir_bindless_image_store(
+            &b, handle, coord, sample, one4, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D,
+            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_type = nir_type_float32);
+      }
+      nir_pop_if(&b, if2);
+   }
+   nir_pop_if(&b, if1);
+
+   nir_validate_shader(b.shader, "image store before");
+   CHECK(agx_nir_opt_merge_nested_early_exits(b.shader));
+   nir_validate_shader(b.shader, "image store after");
+   CHECK(count_ifs_in_list(&b.impl->body) == 1);
+   CHECK(count_intr_in_impl(b.impl, nir_intrinsic_bindless_image_store) == 2);
+   ralloc_free(b.shader);
+}
+
+static void
+test_merge_fragment_demote_with_frag_coord_prelude(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "nested_demote");
+   nir_def *pos = nir_load_frag_coord(&b);
+   nir_def *x = nir_channel(&b, pos, 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_if *if1 = nir_push_if(&b, nir_flt_imm(&b, x, 1.0f));
+   {
+      nir_demote(&b);
+   }
+   nir_push_else(&b, if1);
+   {
+      nir_def *pos2 = nir_load_frag_coord(&b);
+      nir_def *y = nir_channel(&b, pos2, 1);
+      nir_if *if2 = nir_push_if(&b, nir_flt_imm(&b, y, 1.0f));
+      {
+         nir_demote(&b);
+      }
+      nir_push_else(&b, if2);
+      {
+         nir_store_agx(&b, nir_imm_int(&b, 1), out_ptr, nir_imm_int(&b, 0),
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_pop_if(&b, if2);
+   }
+   nir_pop_if(&b, if1);
+
+   nir_validate_shader(b.shader, "demote before");
+   CHECK(agx_nir_opt_merge_nested_early_exits(b.shader));
+   nir_validate_shader(b.shader, "demote after");
+   CHECK(count_ifs_in_list(&b.impl->body) == 1);
+   CHECK(count_intr_in_impl(b.impl, nir_intrinsic_demote) == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+test_merge_jump_break_and_exit_phi_guard(void)
+{
+   for (unsigned mode = 0; mode < 2; mode++) {
+      const bool disagree = (mode == 1);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, disagree ? "jump_phi_neg" : "jump_phi_pos");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *v1 = nir_imm_int(&b, 1);
+      nir_def *v2 = nir_imm_int(&b, 2);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_if *if1 = nir_push_if(&b, nir_ult_imm(&b, tid, 4));
+      nir_block *arm_a = nir_cursor_current_block(b.cursor);
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_push_else(&b, if1);
+      nir_block *arm_b = NULL;
+      {
+         nir_if *if2 = nir_push_if(&b, nir_uge_imm(&b, tid, 28));
+         arm_b = nir_cursor_current_block(b.cursor);
+         {
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_push_else(&b, if2);
+         {
+            nir_store_agx(&b, tid, out_ptr, tid,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&b, if2);
+      }
+      nir_pop_if(&b, if1);
+      nir_pop_loop(&b, loop);
+
+      nir_phi_instr *exit_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&exit_phi->instr, &exit_phi->def, 1, 32);
+      nir_phi_instr_add_src(exit_phi, arm_a, v1);
+      nir_phi_instr_add_src(exit_phi, arm_b, disagree ? v2 : v1);
+      nir_builder_instr_insert(&b, &exit_phi->instr);
+      nir_store_agx(&b, &exit_phi->def, out_ptr, nir_imm_int(&b, 0),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "jump break before");
+      bool changed = agx_nir_opt_merge_nested_early_exits(b.shader);
+      nir_validate_shader(b.shader, "jump break after");
+      CHECK(changed == !disagree);
+      CHECK(count_ifs_in_list(&b.impl->body) == (disagree ? 2u : 1u));
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -709,6 +866,9 @@ main(void)
    test_vector_swizzled_disjunction_leaf();
    test_preheader_ends_in_jump_no_crash();
    test_unreachable_nonjump_preheader_no_dominance_abort();
+   test_merge_image_store_with_sysval_prelude();
+   test_merge_fragment_demote_with_frag_coord_prelude();
+   test_merge_jump_break_and_exit_phi_guard();
 
    if (failures) {
       fprintf(stderr, "FAILED: %u checks\n", failures);
