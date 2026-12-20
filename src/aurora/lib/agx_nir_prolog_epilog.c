@@ -696,13 +696,19 @@ pad_blended_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        key->scaled_formats[rt] == PIPE_FORMAT_NONE)
       return false;
 
+   unsigned old_comps = intr->num_components;
    unsigned comps = util_format_get_nr_components(key->rt_formats[rt]);
-   if (intr->num_components >= comps)
+   if (old_comps >= comps)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_src_rewrite(&intr->src[0], nir_pad_vector(b, intr->src[0].ssa, comps));
    intr->num_components = comps;
+   /* nir_lower_blend trims write_mask to the API component count; widen it
+    * back to the physical store width when all API channels are written so
+    * padded 3-channel RGB targets emit full 4-channel tile stores. */
+   if (nir_intrinsic_write_mask(intr) == BITFIELD_MASK(old_comps))
+      nir_intrinsic_set_write_mask(intr, BITFIELD_MASK(comps));
    return true;
 }
 
@@ -991,6 +997,12 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       if (key->rt_formats[i] == PIPE_FORMAT_NONE)
          continue;
 
+      const enum pipe_format api_fmt =
+         key->blend_formats[i] != PIPE_FORMAT_NONE
+            ? key->blend_formats[i]
+            : key->scaled_formats[i] != PIPE_FORMAT_NONE
+                 ? key->scaled_formats[i]
+                 : key->rt_formats[i];
       if (agx_fs_epilog_clear_fill_for_rt(key, i) !=
           AGX_EPILOG_CLEAR_FILL_NONE) {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
@@ -1005,11 +1017,17 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          colormasks[i] = 0;
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else if ((!g18_ms ||
-                  util_format_colormask_full(
-                     util_format_description(key->rt_formats[i]),
-                     key->blend.rt[i].colormask)) &&
+                  util_format_colormask_full(util_format_description(api_fmt),
+                                             key->blend.rt[i].colormask)) &&
                  agx_tilebuffer_supports_mask(&tib, i)) {
          colormasks[i] = key->blend.rt[i].colormask;
+         unsigned api_comps = util_format_get_nr_components(api_fmt);
+         unsigned phys_comps = util_format_get_nr_components(key->rt_formats[i]);
+         if (phys_comps > api_comps &&
+             (colormasks[i] & BITFIELD_MASK(api_comps)) ==
+                BITFIELD_MASK(api_comps)) {
+            colormasks[i] |= BITFIELD_MASK(phys_comps);
+         }
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);

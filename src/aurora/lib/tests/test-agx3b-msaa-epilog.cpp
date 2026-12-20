@@ -2293,3 +2293,62 @@ TEST(G17PMsaaEpilog, MonolithicLocalReadSampleGroupsIneligible)
       ralloc_free(b.shader);
    }
 }
+
+TEST(G17PMsaaEpilog, PaddedThreeChannelRgbWidensFullWriteMask)
+{
+   struct Case {
+      enum pipe_format api_fmt;
+      enum pipe_format phys_fmt;
+      uint8_t colormask;
+      unsigned want_mask;
+   } cases[] = {
+      {PIPE_FORMAT_B8G8R8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0xf, 0xf},
+      {PIPE_FORMAT_B8G8R8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0x7, 0xf},
+      {PIPE_FORMAT_B8G8R8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, 0x3, 0x3},
+      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, 0xf},
+      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x7, 0xf},
+      {PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x5, 0x5},
+   };
+
+   for (const auto &c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "padded-rgb-epilog");
+      agx_fs_epilog_key key = {};
+      key.nr_samples = 1;
+      key.max_sample_size_B = 128;
+      key.max_bytes_per_tile = 131072;
+      key.max_samples_per_tile = 1024;
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+      for (auto &r : key.remap)
+         r = -1;
+      for (unsigned rt = 0; rt < 4; ++rt) {
+         key.remap[rt] = rt;
+         key.link.loc_written |= BITFIELD_BIT(rt);
+         key.link.size_32 |= BITFIELD_BIT(rt);
+         key.rt_formats[rt] = c.phys_fmt;
+         key.blend_formats[rt] = c.api_fmt;
+         key.blend.rt[rt].colormask = c.colormask;
+         key.blend.rt[rt].mode = agx_pack_blend_standard(
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+      }
+
+      agx_nir_fs_epilog(&b, &key);
+      nir_validate_shader(b.shader, "padded-rgb-epilog");
+
+      unsigned stores = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+               continue;
+            stores++;
+            EXPECT_EQ(nir_intrinsic_write_mask(intr), c.want_mask);
+         }
+      }
+      EXPECT_EQ(stores, 4u);
+      ralloc_free(b.shader);
+   }
+}
