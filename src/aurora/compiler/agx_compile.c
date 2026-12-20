@@ -21998,16 +21998,21 @@ after_pre_ilp:
       /* Spilling only targets total demand; pinned values can still leave the
        * shuffle no room. Recompile with an ever smaller spill budget unless
        * RA_MEM itself was exhausted, where cutting the GPR budget only forces
-       * even more spills into an already-full frame. */
+       * even more spills into an already-full frame.
+       *
+       * On AGX3 a constrained COLLECT can exhaust the low 128 halves
+       * while total demand still fits after cutting 64 halves. Try one
+       * more spill tier before refusing such a program. */
+      const unsigned last_cut = agx_isa_is_agx3(key->dev.encoding) ? 96 : 64;
       if (!occupancy_remat_cap && !ctx->ra_mem_exhausted &&
-          key->has_scratch && !key->is_helper && ra_budget_cut < 64) {
+          key->has_scratch && !key->is_helper && ra_budget_cut < last_cut) {
          ralloc_free(ctx);
          binary->size = initial_binary_size;
          /* Constant promotion and others accumulate into out. */
          *out = initial_out;
          return agx_compile_function_nir_ex(
             nir, impl, key, binary, out, offset_out,
-            ra_budget_cut ? ra_budget_cut * 2 : 16,
+            ra_budget_cut ? MIN2(ra_budget_cut * 2, last_cut) : 16,
             sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat,
             sample_sched_mode, m5_hoist_window, m5_hoist_ra_cap,
