@@ -8600,7 +8600,7 @@ hk_agx3_predict_compute_root_va(struct hk_cmd_buffer *cmd,
    const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    const size_t root_size = hk_shader_root_size(s);
    if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
-       desc->uploaded_root_size == root_size &&
+       desc->uploaded_root_size >= root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end)
       return false;
