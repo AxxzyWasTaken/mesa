@@ -448,4 +448,223 @@ TEST(NirLoopAccumulators, MergesChainedAccumulatorsAndKeepsDistinctBitSizes)
    ralloc_free(b.shader);
 }
 
+TEST(NirLoopAccumulators, MergesUnrolledMultiStepAndCompoundUpdates)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "multistep and agx ops");
+   nir_def *start = nir_imm_int(&b, 0);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *factor = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *weight = nir_load_preamble(&b, 1, 32, .base = 4);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+   nir_phi_instr *fma_a = nir_phi_instr_create(b.shader);
+   nir_phi_instr *fma_b = nir_phi_instr_create(b.shader);
+   nir_phi_instr *fma_reordered = nir_phi_instr_create(b.shader);
+   nir_phi_instr *sat_a = nir_phi_instr_create(b.shader);
+   nir_phi_instr *sat_b = nir_phi_instr_create(b.shader);
+   nir_phi_instr *mad_a = nir_phi_instr_create(b.shader);
+   nir_phi_instr *mad_b = nir_phi_instr_create(b.shader);
+   nir_phi_instr *mad_diff_sh = nir_phi_instr_create(b.shader);
+   for (auto phi : {iv, fma_a, fma_b, fma_reordered, sat_a, sat_b, mad_a,
+                    mad_b, mad_diff_sh})
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+   nir_push_if(&b, nir_uge(&b, &iv->def, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 2);
+   nir_def *t0 = nir_u2f32(&b, &iv->def);
+   nir_def *t1 = nir_u2f32(&b, nir_iadd_imm(&b, &iv->def, 1));
+
+   /* 2x unrolled FMA chain (fma_a == fma_b with commuted multiply operands;
+    * fma_reordered swaps t0/t1 order and must NOT merge). */
+   nir_def *fma_a1 = nir_ffma(&b, t0, factor, &fma_a->def);
+   nir_def *fma_a2 = nir_ffma(&b, t1, factor, fma_a1);
+   nir_def *fma_b1 = nir_ffma(&b, factor, t0, &fma_b->def);
+   nir_def *fma_b2 = nir_ffma(&b, factor, t1, fma_b1);
+   nir_def *fma_r1 = nir_ffma(&b, t1, factor, &fma_reordered->def);
+   nir_def *fma_r2 = nir_ffma(&b, t0, factor, fma_r1);
+
+   /* Compound post-op (fsat(fadd(acc, t0))). */
+   nir_def *next_sat_a = nir_fsat(&b, nir_fadd(&b, &sat_a->def, t0));
+   nir_def *next_sat_b = nir_fsat(&b, nir_fadd(&b, t0, &sat_b->def));
+
+   /* AGX3 fused imadshl_agx with commuted multiply operands vs distinct shift. */
+   nir_def *next_mad_a =
+      nir_imadshl_agx(&b, weight, &iv->def, &mad_a->def, nir_imm_int(&b, 2));
+   nir_def *next_mad_b =
+      nir_imadshl_agx(&b, &iv->def, weight, &mad_b->def, nir_imm_int(&b, 2));
+   nir_def *next_mad_diff = nir_imadshl_agx(&b, weight, &iv->def,
+                                            &mad_diff_sh->def, nir_imm_int(&b, 1));
+
+   finish_loop_phi(loop, iv, start, next_iv);
+   finish_loop_phi(loop, fma_a, zero, fma_a2);
+   finish_loop_phi(loop, fma_b, zero, fma_b2);
+   finish_loop_phi(loop, fma_reordered, zero, fma_r2);
+   finish_loop_phi(loop, sat_a, zero, next_sat_a);
+   finish_loop_phi(loop, sat_b, zero, next_sat_b);
+   finish_loop_phi(loop, mad_a, start, next_mad_a);
+   finish_loop_phi(loop, mad_b, start, next_mad_b);
+   finish_loop_phi(loop, mad_diff_sh, start, next_mad_diff);
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *out_fma_a =
+      nir_store_global(&b, &fma_a->def, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+   nir_intrinsic_instr *out_fma_b =
+      nir_store_global(&b, &fma_b->def, nir_imm_int64(&b, 0x1004), .align_mul = 4);
+   nir_intrinsic_instr *out_fma_r =
+      nir_store_global(&b, &fma_reordered->def, nir_imm_int64(&b, 0x1008), .align_mul = 4);
+   nir_intrinsic_instr *out_sat_a =
+      nir_store_global(&b, &sat_a->def, nir_imm_int64(&b, 0x100c), .align_mul = 4);
+   nir_intrinsic_instr *out_sat_b =
+      nir_store_global(&b, &sat_b->def, nir_imm_int64(&b, 0x1010), .align_mul = 4);
+   nir_intrinsic_instr *out_mad_a =
+      nir_store_global(&b, &mad_a->def, nir_imm_int64(&b, 0x1014), .align_mul = 4);
+   nir_intrinsic_instr *out_mad_b =
+      nir_store_global(&b, &mad_b->def, nir_imm_int64(&b, 0x1018), .align_mul = 4);
+   nir_intrinsic_instr *out_mad_diff =
+      nir_store_global(&b, &mad_diff_sh->def, nir_imm_int64(&b, 0x101c), .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before multistep loop accumulators");
+   EXPECT_TRUE(agx_nir_opt_loop_accumulators(b.shader));
+   nir_validate_shader(b.shader, "after multistep loop accumulators");
+
+   EXPECT_EQ(out_fma_a->src[0].ssa, out_fma_b->src[0].ssa);
+   EXPECT_NE(out_fma_a->src[0].ssa, out_fma_r->src[0].ssa);
+   EXPECT_EQ(out_sat_a->src[0].ssa, out_sat_b->src[0].ssa);
+   EXPECT_EQ(out_mad_a->src[0].ssa, out_mad_b->src[0].ssa);
+   EXPECT_NE(out_mad_a->src[0].ssa, out_mad_diff->src[0].ssa);
+   EXPECT_FALSE(agx_nir_opt_loop_accumulators(b.shader));
+   ralloc_free(b.shader);
+}
+
+TEST(NirLoopAccumulators, MergesUnrolledConditionalAndDistinguishesSkipSpan)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unrolled conditional and skip span");
+   nir_def *start = nir_imm_int(&b, 0);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *thresh = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 2);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+   nir_phi_instr *bsel_a = nir_phi_instr_create(b.shader);
+   nir_phi_instr *bsel_b = nir_phi_instr_create(b.shader);
+   nir_phi_instr *span2_a = nir_phi_instr_create(b.shader);
+   nir_phi_instr *span2_b = nir_phi_instr_create(b.shader);
+   nir_phi_instr *span1 = nir_phi_instr_create(b.shader);
+   nir_phi_instr *reset_a = nir_phi_instr_create(b.shader);
+   nir_phi_instr *reset_b = nir_phi_instr_create(b.shader);
+   nir_phi_instr *keep_on_skip = nir_phi_instr_create(b.shader);
+   for (auto phi : {iv, bsel_a, bsel_b, span2_a, span2_b, span1, reset_a,
+                    reset_b, keep_on_skip})
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+   nir_push_if(&b, nir_uge(&b, &iv->def, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 2);
+   nir_def *t0 = nir_u2f32(&b, &iv->def);
+   nir_def *t1 = nir_u2f32(&b, nir_iadd_imm(&b, &iv->def, 1));
+   nir_def *c0 = nir_flt(&b, t0, thresh);
+   nir_def *nc0 = nir_inot(&b, c0);
+   nir_def *c1 = nir_flt(&b, t1, thresh);
+   nir_def *nc1 = nir_inot(&b, c1);
+
+   /* 2x unrolled conditional bcsel updates (with inot + swapped arms). */
+   nir_def *ba1 = nir_bcsel(&b, c0, nir_fadd(&b, &bsel_a->def, t0), &bsel_a->def);
+   nir_def *ba2 = nir_bcsel(&b, c1, nir_fadd(&b, ba1, t1), ba1);
+   nir_def *bb1 = nir_bcsel(&b, nc0, &bsel_b->def, nir_fadd(&b, t0, &bsel_b->def));
+   nir_def *bb2 = nir_bcsel(&b, nc1, bb1, nir_fadd(&b, t1, bb1));
+
+   /* Distinguishing skip_span:
+    * - span2_a / span2_b skip BOTH fadd and fmax when !c0 (skip_span == 2).
+    * - span1 runs fadd unconditionally and only skips fmax when !c0 (skip_span == 1).
+    */
+   nir_def *span1_pre = nir_fadd(&b, &span1->def, t0);
+   nir_push_if(&b, c0);
+   nir_def *span2_a_upd = nir_fmax(&b, nir_fadd(&b, &span2_a->def, t0), zero);
+   nir_def *span2_b_upd = nir_fmax(&b, zero, nir_fadd(&b, t0, &span2_b->def));
+   nir_def *span1_upd = nir_fmax(&b, span1_pre, zero);
+   nir_pop_if(&b, NULL);
+   nir_def *next_span2_a = nir_if_phi(&b, span2_a_upd, &span2_a->def);
+   nir_def *next_span2_b = nir_if_phi(&b, span2_b_upd, &span2_b->def);
+   nir_def *next_span1 = nir_if_phi(&b, span1_upd, span1_pre);
+
+   /* Identical reset-on-skip bcsel updates merge with each other (even with
+    * inot + swapped arms) but must NOT merge with keep_on_skip. */
+   nir_def *next_reset_a =
+      nir_bcsel(&b, c0, nir_fadd(&b, &reset_a->def, t0), zero);
+   nir_def *next_reset_b =
+      nir_bcsel(&b, nc0, zero, nir_fadd(&b, t0, &reset_b->def));
+   nir_def *next_keep =
+      nir_bcsel(&b, c0, nir_fadd(&b, &keep_on_skip->def, t0), &keep_on_skip->def);
+
+   finish_loop_phi(loop, iv, start, next_iv);
+   finish_loop_phi(loop, bsel_a, zero, ba2);
+   finish_loop_phi(loop, bsel_b, zero, bb2);
+   finish_loop_phi(loop, span2_a, zero, next_span2_a);
+   finish_loop_phi(loop, span2_b, zero, next_span2_b);
+   finish_loop_phi(loop, span1, zero, next_span1);
+   finish_loop_phi(loop, reset_a, zero, next_reset_a);
+   finish_loop_phi(loop, reset_b, zero, next_reset_b);
+   finish_loop_phi(loop, keep_on_skip, zero, next_keep);
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *out_bsel_a =
+      nir_store_global(&b, &bsel_a->def, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+   nir_intrinsic_instr *out_bsel_b =
+      nir_store_global(&b, &bsel_b->def, nir_imm_int64(&b, 0x1004), .align_mul = 4);
+   nir_intrinsic_instr *out_span2_a =
+      nir_store_global(&b, &span2_a->def, nir_imm_int64(&b, 0x1008), .align_mul = 4);
+   nir_intrinsic_instr *out_span2_b =
+      nir_store_global(&b, &span2_b->def, nir_imm_int64(&b, 0x100c), .align_mul = 4);
+   nir_intrinsic_instr *out_span1 =
+      nir_store_global(&b, &span1->def, nir_imm_int64(&b, 0x1010), .align_mul = 4);
+   nir_intrinsic_instr *out_reset_a =
+      nir_store_global(&b, &reset_a->def, nir_imm_int64(&b, 0x1014), .align_mul = 4);
+   nir_intrinsic_instr *out_reset_b =
+      nir_store_global(&b, &reset_b->def, nir_imm_int64(&b, 0x1018), .align_mul = 4);
+   nir_intrinsic_instr *out_keep =
+      nir_store_global(&b, &keep_on_skip->def, nir_imm_int64(&b, 0x101c), .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before unrolled conditional accumulators");
+   EXPECT_TRUE(agx_nir_opt_loop_accumulators(b.shader));
+   nir_validate_shader(b.shader, "after unrolled conditional accumulators");
+
+   EXPECT_EQ(out_bsel_a->src[0].ssa, out_bsel_b->src[0].ssa);
+   EXPECT_EQ(out_span2_a->src[0].ssa, out_span2_b->src[0].ssa);
+   EXPECT_NE(out_span2_a->src[0].ssa, out_span1->src[0].ssa);
+   EXPECT_EQ(out_reset_a->src[0].ssa, out_reset_b->src[0].ssa);
+   EXPECT_NE(out_reset_a->src[0].ssa, out_keep->src[0].ssa);
+   EXPECT_FALSE(agx_nir_opt_loop_accumulators(b.shader));
+   ralloc_free(b.shader);
+
+   /* Single-IV loop fast-out control. */
+   {
+      nir_builder sb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "single iv fastout");
+      nir_def *lim = nir_load_preamble(&sb, 1, 32, .base = 0);
+      nir_def *siv_init = nir_imm_int(&sb, 0);
+      nir_loop *lp = nir_push_loop(&sb);
+      nir_phi_instr *siv = nir_phi_instr_create(sb.shader);
+      nir_def_init(&siv->instr, &siv->def, 1, 32);
+      nir_push_if(&sb, nir_uge(&sb, &siv->def, lim));
+      nir_jump(&sb, nir_jump_break);
+      nir_pop_if(&sb, NULL);
+      finish_loop_phi(lp, siv, siv_init, nir_iadd_imm(&sb, &siv->def, 1));
+      nir_pop_loop(&sb, lp);
+      nir_store_global(&sb, &siv->def, nir_imm_int64(&sb, 0x1000), .align_mul = 4);
+      EXPECT_FALSE(agx_nir_opt_loop_accumulators(sb.shader));
+      nir_validate_shader(sb.shader, "after single iv fastout");
+      ralloc_free(sb.shader);
+   }
+}
+
 } // namespace
