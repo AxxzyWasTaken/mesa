@@ -27872,3 +27872,85 @@ TEST(AGX3SatImmFalu, EndToEndNirAndIrNoMaterialization)
       ralloc_free(nb.shader);
    }
 }
+
+/* On G18G (AGX3C with emit_agx3d), lstcol f13 is the payload register's
+ * last-use bit for non-mixed 1x MRT stores just as on AGX3C (M5) and
+ * native1130 mixed-format stores. A monolithic inline-blend MRT fragment
+ * that reuses one register payload across multiple ST_TILE instructions must
+ * leave f13=0 on non-final stores and set f13=1 only at the final use;
+ * forcing f13=1 earlier drops the live register so subsequent stores write
+ * zeroes on M6 hardware. */
+TEST_F(AGX3PackBinary, G18GSharedPayloadMrtClearsF13BeforeLastUse)
+{
+   struct {
+      enum agx_format format;
+      enum agx_size reg_size;
+      uint8_t channels_m1;
+      uint16_t stride_B;
+   } cases[] = {
+      {AGX_FORMAT_U8NORM, AGX_SIZE_16, 1, 4},
+      {AGX_FORMAT_I32, AGX_SIZE_32, 3, 16},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(::testing::Message() << "fmt=" << c.format);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.fs.nr_samples = 1;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->agx3_mrt_tile_ops_ordered = true;
+
+      BITSET_ZERO(key.g17p_tile_partitions);
+      for (unsigned rt = 0; rt < 4; ++rt)
+         BITSET_SET(key.g17p_tile_partitions, rt * c.stride_B);
+
+      agx_index shared = agx_register(0, c.reg_size);
+      shared.channels_m1 = c.channels_m1;
+
+      for (int rt = 3; rt >= 0; --rt) {
+         agx_index val = shared;
+         val.kill = (rt == 0);
+         agx_st_tile(b, val, agx_immediate(AGX_ALL_SAMPLES), agx_null(),
+                     c.format, 0xf, (uint16_t)(rt * c.stride_B), false,
+                     (unsigned)rt);
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      ASSERT_GT(bin.size, 0u);
+
+      std::vector<uint64_t> lstcol_f13;
+      const uint8_t *code = (const uint8_t *)bin.data;
+      size_t off = 0;
+      while (off < bin.size) {
+         const char *display = nullptr;
+         const int len = agx3c_instr_length(code + off, bin.size - off, &display);
+         ASSERT_GT(len, 0) << "offset=" << off;
+         if (display && strncmp(display, "lstcol", 6) == 0) {
+            uint64_t fields[AGX3_MAX_FIELDS];
+            memset(fields, 0, sizeof(fields));
+            const int ep = agx3_decode(&agx3c_table, code + off, (unsigned)len,
+                                       AGX3_MN_lstcol, fields);
+            ASSERT_GE(ep, 0) << "offset=" << off;
+            lstcol_f13.push_back(fields[13]);
+         }
+         off += (size_t)len;
+      }
+
+      ASSERT_EQ(lstcol_f13.size(), 4u);
+      EXPECT_EQ(lstcol_f13[0], 0u);
+      EXPECT_EQ(lstcol_f13[1], 0u);
+      EXPECT_EQ(lstcol_f13[2], 0u);
+      EXPECT_EQ(lstcol_f13[3], 1u);
+
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+         << (why ? why : "?");
+   }
+}

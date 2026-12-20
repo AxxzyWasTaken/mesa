@@ -5771,7 +5771,7 @@ static bool
 agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
                const agx_instr *I, uint8_t slot, uint16_t wait_mask,
                bool first_load, bool last_load, bool quad_store,
-               bool mrt_store, bool store_f13, bool g18_msaa4, bool g18g)
+               bool mrt_store, bool store_f13, bool g18_msaa4)
 {
    const bool load = I->op == AGX_OPCODE_LD_TILE;
    /* PIXINFO: a 16-bit result from a 16-bit coverage register. Unlike LLDCol
@@ -5865,11 +5865,6 @@ agx3_emit_tile(struct util_dynarray *emission, enum agx_isa_encoding enc,
                             tile_wait, sample_op.reg ? false : first_load,
                             sample_op.reg ? (g18_msaa4 && last_load) : last_load,
                             bytes, &length)
-           : g18g ? agx3_tile_store_f13_g18g(enc, value.value,
-                                            (enum agx3_tile_width)width,
-                                            I->mask, I->pixel_offset,
-                                            sample_op, tile_wait, store_f13,
-                                            bytes, &length)
            : agx3_tile_store_f13(enc, value.value,
                                  (enum agx3_tile_width)width, I->mask,
                                  I->pixel_offset, sample_op, tile_wait,
@@ -18503,10 +18498,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (!agx3_emit_tile(
                       emission, enc, I, slot, wait, false, false,
                       g17p_mrt.raw32_store, true,
-                      (!ctx->key->dev.emit_agx3d && !load &&
-                       (I->src[0].kill || I->src[0].discard) &&
+                      (!load && (I->src[0].kill || I->src[0].discard) &&
                        enc == AGX_ISA_ENCODING_AGX3C),
-                      false, ctx->key->dev.emit_agx3d))
+                      false))
                   AGX3_REFUSE(I);
                if (load) {
                   const int partition =
@@ -18617,18 +18611,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                       /* f13 releases the payload, which the unrolled
                        * samples may share: set it only at the last use. On
                        * an earlier store the later samples read zero, on
-                       * G17P as on M5. G18G keeps its G17P-style rule: f13
-                       * on every extended-MRT store. */
-                      (!ctx->key->dev.emit_agx3d && !load &&
-                       (I->src[0].kill || I->src[0].discard) &&
+                       * G17P, M5, and G18G alike. */
+                      (!load && (I->src[0].kill || I->src[0].discard) &&
                        (enc == AGX_ISA_ENCODING_AGX3C ||
                         (ctx->key->g17p_emrt &&
-                         I->src[0].value >= 16))) ||
-                         (ctx->key->dev.emit_agx3d &&
-                          ctx->key->g17p_emrt && !load &&
-                          I->src[0].value >= 16),
-                      agx3_g18_msaa4_tile_shader(ctx),
-                      ctx->key->dev.emit_agx3d) ||
+                         I->src[0].value >= 16))),
+                      agx3_g18_msaa4_tile_shader(ctx)) ||
                    (!load && last && !g17p_mrt.release_at_stop &&
                     (!agx3_pixel_release(
                         enc, interleaved_zs ? 0 : release_classes,
@@ -18677,12 +18665,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                const bool release_class =
                   !shared || partition == g17p_mrt.shared_last;
                /* No leading-store f13 hint on a payload a later attachment
-                * reuses (it reads back as zero on G17P); the hint stays on
-                * unique payloads. */
+                * reuses (it reads back as zero on G17P and G18G); the hint
+                * stays on unique / last-use payloads. */
                const bool store_f13 =
                   !load &&
-                  ((enc == AGX_ISA_ENCODING_AGX3C &&
-                    !ctx->key->dev.emit_agx3d) ||
+                  (enc == AGX_ISA_ENCODING_AGX3C ||
                    g17p_mrt_stores_seen++ < g17p_mrt.f13_stores) &&
                   (I->src[0].kill || I->src[0].discard);
                /* A multisample store keeps its own coverage dependency. */
@@ -18721,8 +18708,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                          g17p_mrt.raw32_store,
                                          g17p_mrt.count >= 3,
                                          store_f13,
-                                         agx3_g18_msaa4_tile_shader(ctx),
-                                         ctx->key->dev.emit_agx3d)) ||
+                                         agx3_g18_msaa4_tile_shader(ctx))) ||
                    (!load && release_class &&
                     (!agx3_pixel_release(enc, combined_class, last, 0, bytes,
                                         &len) ||
@@ -18766,9 +18752,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                 (g17p_multi_background ||
                                  g17p_msaa_background_targets > 1) &&
                                    ctx->key->g17p_mrt_bg,
-                                !ctx->key->dev.emit_agx3d && store_f13,
-                                agx3_g18_msaa4_tile_shader(ctx),
-                                ctx->key->dev.emit_agx3d))
+                                store_f13,
+                                agx3_g18_msaa4_tile_shader(ctx)))
                AGX3_REFUSE(I);
 
             /* Native1094 a2c (Apple M6, verified): a 2x/4x fragment whose
