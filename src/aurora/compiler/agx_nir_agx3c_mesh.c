@@ -1504,7 +1504,9 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    nir_def *selector[M5_MESH_MAX_PLANES] = {NULL};
    if (varyings->dynamic) {
       for (unsigned slot = 0; slot < 64; ++slot) {
-         if (!varyings->components[slot])
+         /* Point size has a fixed word after the user words; only the user
+          * words move with the fragment shader's layout. */
+         if (!varyings->components[slot] || slot == VARYING_SLOT_PSIZ)
             continue;
          nir_def *base = nir_u2u32(&b, nir_load_uvs_index_agx(&b,
             .io_semantics = {.location = slot, .num_slots = 1}));
