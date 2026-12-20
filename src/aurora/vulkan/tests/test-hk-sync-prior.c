@@ -5072,13 +5072,17 @@ test_color_att_only_barrier_narrowing(void)
     */
    const struct {
       uint64_t start, end;
-      bool ordered, wait;
+      bool ordered, wait, full_ta_wait;
    } bindings[] = {
-      {0x1fc000, 0x2fc000, true, true},
-      {0x004000, 0x104000, true, true},
-      {0x140000, 0x180000, true, true},
-      {0x200000, 0x300000, true, false},
-      {0x200000, 0x300000, false, true},
+      {0x1fc000, 0x2fc000, true, true, false},
+      {0x004000, 0x104000, true, true, false},
+      {0x140000, 0x180000, true, true, false},
+      {0x200000, 0x300000, true, false, false},
+      /* On !load_hazard_frag (HAL200 two-pair), exact VA spans still allow
+       * disjoint planes to overlap, while overlapping planes take a full
+       * TA+FRAG barrier (not frag-only). */
+      {0x200000, 0x300000, false, false, false},
+      {0x1fc000, 0x2fc000, false, true, true},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(bindings); ++i) {
       struct hk_queue *q = new_queue(true);
@@ -5100,10 +5104,13 @@ test_color_att_only_barrier_narrowing(void)
       struct hk_cs *consumer = add(cmd, false);
       hk_sync_end_rendering(cmd, false);
       T("shifted attachment bindings resolve", submit(q, cmd));
-      T("only adjacent planes with ordered fragments can skip the wait",
+      T("exact VA attachment barrier skips disjoint planes and orders overlaps",
         producer->sync.resolved.index == 1 &&
-        (bindings[i].wait ? consumer->sync.resolved.barrier[HK_SYNC_VDM] == 1
-                          : waits_on_nothing(consumer, HK_SYNC_VDM)));
+        (bindings[i].wait
+            ? (consumer->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+               (!bindings[i].full_ta_wait ||
+                consumer->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1))
+            : waits_on_nothing(consumer, HK_SYNC_VDM)));
    }
 
    /* 5. Inexact footprints (producer or consumer): MUST wait. */
@@ -5551,12 +5558,13 @@ test_color_att_only_barrier_narrowing(void)
         r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
    }
 
-   /* 15. Both image classification and ordered fragments are required. */
-   for (unsigned i = 0; i < 2; ++i) {
-      const bool image_class = i != 0;
+   /* 15. Image classification is required to defer attachment barriers;
+    * without load_hazard_frag, disjoint exact-VA attachments can still defer,
+    * while overlapping or fallback waits take a full TA+FRAG VDM wait. */
+   {
       struct hk_queue *q = new_queue(true);
       struct hk_cmd_buffer *cmd = color_att_cmd();
-      hk_cmd_buffer_device(cmd)->load_hazard_frag = !image_class;
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
 
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
@@ -5565,8 +5573,8 @@ test_color_att_only_barrier_narrowing(void)
       struct hk_cs *r1 = add(cmd, false);
       hk_sync_end_rendering(cmd, false);
 
-      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, image_class);
-      T("missing capability prevents deferring the attachment barrier",
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, false);
+      T("missing image_class prevents deferring the attachment barrier",
         cmd->sync.att_barrier_vdm == NULL);
 
       hk_sync_begin_rendering(cmd, false);
@@ -5579,6 +5587,33 @@ test_color_att_only_barrier_narrowing(void)
       T("fallback attachment barrier resolves", submit(q, cmd));
       T("fallback attachment barrier keeps full VDM wait",
         r2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
+   }
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = false;
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+      T("HAL200 !load_hazard_frag defers exact-VA attachment barrier",
+        cmd->sync.att_barrier_vdm == r1);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img2_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+
+      T("HAL200 !load_hazard_frag disjoint pass resolves", submit(q, cmd));
+      T("HAL200 !load_hazard_frag disjoint pass skips VDM wait",
+        waits_on_nothing(r2, HK_SYNC_VDM));
    }
 
    /* 16. Attachment-optimal layout (shader_read_layout=false) without a layout
@@ -10627,8 +10662,10 @@ test_cdm_general_to_ro_frag_sync(void)
            cmd->sync.cdm_ro_img_barrier_frag_bloom == 0 &&
            cmd->sync.cdm_ro_img_barrier_vtx_count == 1);
 
-      /* hk_note_gfx_read_images() short-circuits with zero descriptor scan when
-       * frag pending count is 0 on load_hazard_frag == false. */
+      /* hk_note_gfx_read_images() still records read_img_bloom for exact-VA
+       * attachment WAR tracking on load_hazard_frag == false, while
+       * short-circuiting the deferred cdm-ro barrier check when frag pending
+       * count is 0. */
       hk_sync_begin_rendering(cmd, false);
       struct hk_cs *r_frag_cov = add(cmd, false);
       cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_plain;
@@ -10638,9 +10675,9 @@ test_cdm_general_to_ro_frag_sync(void)
       cmd->state.gfx.descriptors.non_dynbuf_generation++;
       hk_note_pre_raster_images(cmd, r_frag_cov);
       hk_sync_end_rendering(cmd, false);
-      T("cdm-ro: frag-pruned entry skips descriptor scan in hk_note_gfx_read_images",
-        r_frag_cov->sync.read_img_bloom == 0 &&
-           r_frag_cov->sync.read_img_desc_gen == 0 &&
+      T("cdm-ro: frag-pruned entry skips deferred barrier check in hk_note_gfx_read_images",
+        r_frag_cov->sync.read_img_bloom == bloom_a &&
+           r_frag_cov->sync.read_img_def_gen == 0 &&
            r_frag_cov->sync.dep[HK_SYNC_CDM].cut == c0);
 
       /* Vertex-stage sampling of img_a still materializes c0 on TA. */
@@ -10821,13 +10858,13 @@ test_cdm_general_to_ro_frag_sync(void)
            r->sync.dep[HK_SYNC_CDM].cut == c0);
 
       /* Draw 5: r already covers cdm_ro_img_barrier_frag_max_cdm -> O(1)
-       * short-circuit skips descriptor scan even if non_dynbuf_generation
-       * advances again! */
+       * short-circuit skips the deferred barrier check while continuing to
+       * track read_img_bloom for attachment WAR safety. */
       cmd->state.gfx.descriptors.sets[0] = &set_b;
       cmd->state.gfx.descriptors.non_dynbuf_generation = 13;
       hk_note_pre_raster_images(cmd, r);
-      T("cdm-ro: stream already covering max_cdm short-circuits in O(1)",
-        r->sync.read_img_desc_gen == 13 &&
+      T("cdm-ro: stream already covering max_cdm skips deferred barrier check in O(1)",
+        r->sync.read_img_def_gen == cmd->sync.def_img_barrier_gen + 1 &&
            r->sync.dep[HK_SYNC_CDM].cut == c0);
       hk_sync_end_rendering(cmd, false);
 

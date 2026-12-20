@@ -3987,6 +3987,7 @@ hk_note_render_footprint(struct hk_cmd_buffer *cmd,
                    image->image_type == VK_IMAGE_TYPE_2D &&
                    view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D &&
                    !(image->create_flags & sparse_flags) &&
+                   __atomic_load_n(&hk_img->has_va_alias, __ATOMIC_SEQ_CST) == 0 &&
                    single_or_split_ds && plane_idx < hk_img->plane_count &&
                    layers > 0 && layers <= view->vk.layer_count;
    uint64_t lo = 0, hi = 0;

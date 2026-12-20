@@ -2074,6 +2074,10 @@ note_non_exact_gfx_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          hk_sync_later(cmd->sync.last_non_exact_gfx_vdm, cs);
 }
 
+static void
+att_barrier_stream_wait(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        struct hk_cs *cut);
+
 void
 hk_sync_note_pass_query(struct hk_cmd_buffer *cmd)
 {
@@ -2091,10 +2095,11 @@ hk_sync_note_pass_query(struct hk_cmd_buffer *cmd)
       hk_sync_fold_att_barrier(cmd);
    if (!gfx->sync.att_barrier_fallback)
       return;
-   const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
-      {.cut = gfx->sync.att_barrier_fallback}, {0}};
-   stream_wait_frag(gfx, fb);
+   if (!hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd)))
+      hk_sync_restore_usc_inval(cmd, gfx);
+   att_barrier_stream_wait(cmd, gfx, gfx->sync.att_barrier_fallback);
    gfx->sync.att_barrier_fallback = NULL;
+   usc_inval_update_coverage(gfx);
    cmd->sync.epoch++;
 }
 
@@ -2102,9 +2107,7 @@ void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    if (cs->sync.att_barrier_fallback) {
-      const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
-         {.cut = cs->sync.att_barrier_fallback}, {0}};
-      stream_wait_frag(cs, fb);
+      att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
       cs->sync.att_barrier_fallback = NULL;
    }
    cs->sync.att_exact = false;
@@ -2653,6 +2656,8 @@ hk_image_att_bloom_impl(struct hk_cmd_buffer *cmd, const struct vk_image *image)
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if (hk_img->plane_count == 0 ||
        hk_img->plane_count > ARRAY_SIZE(hk_img->planes) ||
+       hk_img->disjoint ||
+       (hk_img->plane_count > 1 && !hk_split_depth_stencil(image->format)) ||
        hk_img->swapchain_memory || hk_img->ax03 ||
        image->external_handle_types ||
        (image->create_flags & sparse_flags) ||
@@ -2662,12 +2667,8 @@ hk_image_att_bloom_impl(struct hk_cmd_buffer *cmd, const struct vk_image *image)
    const bool is_alias = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    const bool track_alias_gen = is_alias || hk_img->va_bind_tracked;
    uint64_t alias_gen = 0;
-   if (is_alias) {
-      if (hk_img->disjoint ||
-          (hk_img->plane_count > 1 && !hk_split_depth_stencil(image->format)) ||
-          !hk_img->va_bind_tracked)
-         return UINT64_MAX;
-   }
+   if (is_alias && !hk_img->va_bind_tracked)
+      return UINT64_MAX;
    if (track_alias_gen && cmd) {
       const struct hk_device *dev = hk_cmd_buffer_device(cmd);
       if (!dev)
@@ -3222,12 +3223,17 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
    uint64_t cdm_gfx_img_bloom = UINT64_MAX;
    bool gfx_may_sync_img = true;
    const bool in_pass = cmd->sync.in_pass;
-   /* Image start addresses cannot rule out a read through an overlapping
-    * buffer or a shifted image binding. Keep the full wait unless the
-    * kernel already orders fragment work across renders.
+   /* Exact per-subresource attachment-only barrier deferral (pass_att_wait)
+    * uses full plane/subresource VA spans plus graphics read_img_bloom WAR
+    * checks, and on !load_hazard_frag queues orders every overlapping or
+    * fallback wait in both TA and FRAG (att_barrier_stream_wait()). Whole-
+    * image VDM bloom narrowing (vdm_bloom_for_dst, att_only_vdm_bloom, and
+    * frag_img_read_bloom) remains gated on load_hazard_frag because an image
+    * barrier's global execution scope still orders earlier shader reads.
     */
+   const bool narrow_att_pass = !in_pass && image_class;
    const bool narrow_att =
-      !in_pass && image_class && hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
+      narrow_att_pass && hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
    bool color_att_only_mem = false;
    uint64_t att_only_vdm_bloom = 0;
    uint64_t att_transition_bloom = 0;
@@ -3240,9 +3246,9 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
       cmd, info, image_class, src_for_dst,
       narrow_att ? vdm_bloom_for_dst : NULL,
       xfer_bloom_for_dst, &cdm_img_bloom, &cdm_gfx_img_bloom, &gfx_may_sync_img,
-      narrow_att ? &color_att_only_mem : NULL,
+      narrow_att_pass ? &color_att_only_mem : NULL,
       narrow_att ? &att_only_vdm_bloom : NULL,
-      narrow_att ? &att_transition_bloom : NULL,
+      narrow_att_pass ? &att_transition_bloom : NULL,
       (narrow_att && !cmd->state.uses_events) ? &frag_img_read_bloom : NULL,
       (narrow_att && !cmd->state.uses_events) ? &frag_img_has_vtx : NULL,
       !in_pass ? &cdm_ro_img_bloom : NULL,
@@ -3250,9 +3256,10 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
       !in_pass ? &cdm_ro_prune_mask : NULL);
    if (cdm_ro_prune_mask)
       cdm_ro_img_barriers_prune_mask(&cmd->sync, cdm_ro_prune_mask);
-   if (narrow_att) {
+   if (narrow_att_pass) {
       const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
-      if ((src_for_dst[frag_k] & HK_SYNC_GFX) && !vdm_bloom_for_dst[frag_k]) {
+      const uint64_t frag_vdm_bloom = narrow_att ? vdm_bloom_for_dst[frag_k] : 0;
+      if ((src_for_dst[frag_k] & HK_SYNC_GFX) && !frag_vdm_bloom) {
          cmd->sync.att_transition_bloom = 0;
          cmd->sync.att_transition_vdm = NULL;
       }
@@ -3662,6 +3669,22 @@ static void
 stream_wait_frag(struct hk_cs *cs, const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 {
    stream_wait(cs, dep, false);
+}
+
+/* Order a render stream behind a deferred attachment-barrier cut. On queues
+ * with ordered partial renders (load_hazard_frag), the fragment half alone
+ * waits so tiling can overlap; without it (e.g. HAL200 two-pair), order both
+ * TA and FRAG so an OOM partial render cannot touch overlapping attachments
+ * before the earlier render finishes. */
+static void
+att_barrier_stream_wait(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        struct hk_cs *cut)
+{
+   const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {{.cut = cut}, {0}};
+   if (hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd)))
+      stream_wait_frag(cs, att);
+   else
+      hk_sync_stream_wait(cs, att);
 }
 
 /* The latest stream on subqueue sq positioned before cs in the list. Stream
@@ -4415,6 +4438,10 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             const struct hk_sync_dep att = {.cut = st->att_barrier_vdm};
             dep_max(&dep[HK_SYNC_VDM], &att);
          }
+         if (st->in_pass && st->att_barrier_vdm &&
+             (!st->pass_att_wait ||
+              st->att_barrier_vdm->sync.seq > st->pass_att_wait->sync.seq))
+            cs->sync.att_barrier_fallback = st->att_barrier_vdm;
       }
    } else if (heap_reset_only) {
       /* A pure ring-heap-slot reset depends only on the render using its slot
@@ -4495,24 +4522,17 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             /* Attachments aliasing buffer memory may overwrite buffers read by
              * earlier renders' vertex or fragment stages, and meta draws may
              * sample images through internal descriptors: take full wait. */
-            const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {
-               {.cut = st->att_barrier_vdm}, {0}};
-            stream_wait_frag(cs, att);
+            att_barrier_stream_wait(cmd, cs, st->att_barrier_vdm);
          } else {
-            if (st->pass_att_wait) {
-               const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {
-                  {.cut = st->pass_att_wait}, {0}};
-               stream_wait_frag(cs, att);
-            }
+            if (st->pass_att_wait)
+               att_barrier_stream_wait(cmd, cs, st->pass_att_wait);
             if (st->att_barrier_vdm && st->att_barrier_vdm != cs &&
                 (!st->pass_att_wait ||
                  st->att_barrier_vdm->sync.seq > st->pass_att_wait->sync.seq))
                cs->sync.att_barrier_fallback = st->att_barrier_vdm;
          }
       } else if (st->att_barrier_vdm && st->att_barrier_vdm != cs) {
-         const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {
-            {.cut = st->att_barrier_vdm}, {0}};
-         stream_wait_frag(cs, att);
+         att_barrier_stream_wait(cmd, cs, st->att_barrier_vdm);
       }
       if (st->cdm_ro_img_barrier_frag_count && (!st->in_pass || cmd->in_meta)) {
          struct hk_sync_dep cdm_def;
@@ -7399,9 +7419,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.att_exact = false;
    note_non_exact_gfx_vdm(cmd, cs);
    if (cs->sync.att_barrier_fallback) {
-      const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
-         {.cut = cs->sync.att_barrier_fallback}, {0}};
-      stream_wait_frag(cs, fb);
+      att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
       cs->sync.att_barrier_fallback = NULL;
    }
    if (!st->usc_inval_vdm || (cs->sync.kind & HK_SYNC_GFX_MEM))
@@ -7667,9 +7685,7 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->sync.att_exact = false;
    note_non_exact_gfx_vdm(cmd, cs);
    if (cs->sync.att_barrier_fallback) {
-      const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
-         {.cut = cs->sync.att_barrier_fallback}, {0}};
-      stream_wait_frag(cs, fb);
+      att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
       cs->sync.att_barrier_fallback = NULL;
    }
    if (st->att_barrier_vdm && cs->sync.seq <= st->att_barrier_vdm->sync.seq)
@@ -9223,6 +9239,11 @@ resolve_submit_general(struct hk_queue *queue,
             } else {
                /* The vertex half's requirement is part of the whole one. */
                struct hk_sync_dep t = cs->sync.dep_ta[sq];
+               if (sq == HK_SYNC_VDM && !queue->sync.load_hazard_frag &&
+                   (unlikely(alias_mem_stale) ||
+                    unlikely(alias_att_bloom_stale)) &&
+                   cs->sync.att_barrier_fallback)
+                  t.cut = hk_sync_later(t.cut, cs->sync.att_barrier_fallback);
                if (t.cut && hk_sync_before(cs, t.cut))
                   t.cut = latest_before(cmd, sq, cs);
                if (unlikely(alias_att_bloom_stale) && sq == HK_SYNC_VDM &&
