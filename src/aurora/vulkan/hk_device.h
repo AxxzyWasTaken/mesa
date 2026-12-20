@@ -821,7 +821,7 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * host-flush compute command at the end of the submission,
  * hk_sync_host_flush() / hk_sync_defer_host_flush()).
  *
- * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * Needed on G17P, M5, and G18G (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
  * command completion alone does not reliably write GPU caches back for the
  * host when render and compute share a queue.
  *

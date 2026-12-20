@@ -188,10 +188,9 @@ enum agx_chip_record {
     * (flags 5, 0x60001560) and the terminator, with no launch: the bare
     * timestamp carrier of stamp_carrier_launch_cs(), and queue->ts_carrier_bo,
     * which carries unordered start stamps and the render packer's overflow
-    * stamps. Hardware results on G17P (J616C, mesa#2119) and on the M5
-    * parts, whose unordered start stamps have always used ts_carrier_bo. On
-    * G15S that command never completes: the compute pipe makes no
-    * completion-stamp progress and the kernel fail-stops the GPU
+    * stamps. Hardware results on G17P (J616C, mesa#2119), the M5 parts, and
+    * G18G (J873g). On G15S that command never completes: the compute pipe
+    * makes no completion-stamp progress and the kernel fail-stops the GPU
     * (mesa#2233). The other native chips have no result with it, so their
     * carriers keep a launch and the render packer gives them no overflow
     * stamps. */
@@ -233,7 +232,8 @@ enum agx_chip_record {
     AGX_RECORD_PPP_HAL300_DEPTH_BIAS_SCISSOR | AGX_RECORD_CDM_LAUNCH |         \
     AGX_RECORD_CDM_INDIRECT_LAUNCH | AGX_RECORD_CDM_INDIRECT_LAUNCH_36 |       \
     AGX_RECORD_CDM_BARRIER | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |             \
-    AGX_RECORD_CDM_STANDALONE_FLUSH | AGX_RECORD_HAL300_NATIVE_CAPTURE)
+    AGX_RECORD_CDM_STANDALONE_FLUSH | AGX_RECORD_CDM_BARRIER_ONLY_COMMAND |    \
+    AGX_RECORD_HAL300_NATIVE_CAPTURE)
 
 /* Per-chip behaviour that is not a generation axis. Each bit is read by the
  * one predicate below that is named after it, which documents it. */
