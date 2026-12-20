@@ -200,3 +200,26 @@ TEST(ScalarizeInt64, PreservesConstantVectorsAndFullWidthValues)
       }
    }
 }
+
+TEST(ScalarizeInt64, NoOpPreservesMetadata)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "scalarize_int64_noop");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      if (mode == 0) {
+         nir_store_global(&b, nir_iadd_imm(&b, x, 1), nir_imm_int64(&b, 0),
+                          .align_mul = 4);
+      } else {
+         nir_def *wide = agx_test_load_preamble(&b, 1, 64, 2);
+         nir_def *res = nir_iand_imm(&b, wide, UINT64_C(0x100000001));
+         nir_store_global(&b, res, nir_imm_int64(&b, 0), .align_mul = 8);
+      }
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_scalarize_int64(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata & nir_metadata_dominance, 0u);
+      nir_validate_shader(b.shader, "scalarize_int64 noop");
+      ralloc_free(b.shader);
+   }
+}

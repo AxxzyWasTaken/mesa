@@ -702,3 +702,40 @@ TEST(AGX3ByteLutExtract, PeriodicWordsDeduplicated)
    EXPECT_EQ(count_alu_in_loops(b.shader, nir_op_ubitfield_extract), 1u);
    ralloc_free(b.shader);
 }
+
+TEST(AGX3ByteLutExtract, LoopWithoutBcselSkipsDominance)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lut-noop-loop");
+   nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, i, 16));
+      nir_def *v = nir_u2u32(&b, load_byte(&b, src, i));
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+   nir_intrinsic_set_align(st, 4, 0);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+
+   nir_metadata_invalidate(b.shader);
+   EXPECT_FALSE(agx_nir_opt_pack_byte_lut_select(b.shader));
+   EXPECT_EQ(b.impl->valid_metadata &
+                (nir_metadata_dominance | nir_metadata_block_index),
+             0u);
+   nir_validate_shader(b.shader, "after lut-noop-loop");
+   ralloc_free(b.shader);
+}

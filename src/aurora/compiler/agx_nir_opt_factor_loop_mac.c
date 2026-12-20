@@ -305,9 +305,12 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
    nir_block *pre = nir_loop_predecessor_block(loop);
    if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
       return false;
-   void *mem_ctx = ralloc_context(NULL);
-   struct hash_table *inv_memo = _mesa_pointer_hash_table_create(mem_ctx);
-   struct hash_table *remap = _mesa_pointer_hash_table_create(mem_ctx);
+   void *mem_ctx = NULL;
+   struct hash_table *inv_memo = NULL;
+   struct hash_table *remap = NULL;
+   struct add_term terms_stack[MAX_ADD_TERMS];
+   struct util_dynarray terms;
+   util_dynarray_init_from_stack(&terms, terms_stack, sizeof(terms_stack));
    bool progress = false;
 
    nir_builder b_pre = nir_builder_at(nir_before_cf_node(&loop->cf_node));
@@ -338,14 +341,18 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
             }
          }
 
-         struct util_dynarray terms;
-         util_dynarray_init(&terms, mem_ctx);
+         util_dynarray_clear(&terms);
          if (!collect_add_terms(&root->def, 0, blk, pre, &terms, true))
             continue;
 
          unsigned n = util_dynarray_num_elements(&terms, struct add_term);
          if (n < 3)
             continue;
+
+         if (!mem_ctx) {
+            mem_ctx = ralloc_context(NULL);
+            inv_memo = _mesa_pointer_hash_table_create(mem_ctx);
+         }
 
          unsigned inv_count = 0, var_count = 0;
          bool has_compound_inv = false;
@@ -375,6 +382,8 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
             continue;
 
          /* Materialize invariant sum in loop preheader. */
+         if (!remap)
+            remap = _mesa_pointer_hash_table_create(mem_ctx);
          nir_def *inv_sum = NULL;
          for (unsigned i = 0; i < n; i++) {
             if (!arr[i].is_inv)
@@ -423,7 +432,9 @@ hoist_loop_invariant_iadd_terms(nir_loop *loop)
       }
    }
 
-   ralloc_free(mem_ctx);
+   util_dynarray_fini(&terms);
+   if (mem_ctx)
+      ralloc_free(mem_ctx);
    return progress;
 }
 
@@ -447,12 +458,13 @@ block_has_pred(nir_block *blk, nir_block *pred)
    return false;
 }
 
-/* Verify that `loop` is a canonical single-body top-tested loop:
+/* Dominance-free structural check for a canonical single-body top-tested loop:
  *   header -> if (exit) { break } else { empty } -> straight_line_body
- * with a single exit block dominated by header. */
+ * with a single exit block. */
 static bool
-match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
-                             nir_block **out_body, nir_block **out_exit)
+match_simple_top_tested_loop_structural(nir_loop *loop, nir_block **out_hdr,
+                                        nir_block **out_body,
+                                        nir_block **out_exit)
 {
    if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
       return false;
@@ -518,12 +530,33 @@ match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
        !block_has_pred(exit_blk, brk_blk))
       return false;
 
-   /* Header must have exactly 2 predecessors: reachable preheader and body. */
+   /* Header must have exactly 2 predecessors: non-jumping preheader and body. */
    nir_block *pre = nir_loop_predecessor_block(loop);
-   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre) ||
-       nir_block_is_unreachable(hdr) || nir_block_is_unreachable(body) ||
+   if (nir_block_ends_in_jump(pre) ||
        util_dynarray_num_elements(&hdr->predecessors, nir_block *) != 2 ||
        !block_has_pred(hdr, pre) || !block_has_pred(hdr, body))
+      return false;
+
+   *out_hdr = hdr;
+   *out_body = body;
+   *out_exit = exit_blk;
+   return true;
+}
+
+/* Verify that `loop` is a canonical single-body top-tested loop:
+ *   header -> if (exit) { break } else { empty } -> straight_line_body
+ * with a single exit block dominated by header. */
+static bool
+match_simple_top_tested_loop(nir_loop *loop, nir_block **out_hdr,
+                             nir_block **out_body, nir_block **out_exit)
+{
+   nir_block *hdr, *body, *exit_blk;
+   if (!match_simple_top_tested_loop_structural(loop, &hdr, &body, &exit_blk))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_is_unreachable(pre) || nir_block_is_unreachable(hdr) ||
+       nir_block_is_unreachable(body))
       return false;
 
    *out_hdr = hdr;
@@ -1456,15 +1489,106 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
 }
 
 static bool
-cf_list_has_loop(const struct exec_list *list)
+is_same_block_add_child(const nir_alu_src *src, const nir_block *blk)
+{
+   if (src->swizzle[0] != 0)
+      return false;
+   nir_def *def = src->src.ssa;
+   nir_instr *instr = nir_def_instr(def);
+   nir_alu_instr *child = NULL;
+   return instr->block == blk && list_is_singular(&def->uses) &&
+          is_scalar_iadd32_or_imad0(instr, &child);
+}
+
+static bool
+loop_has_mac_or_add_candidate(nir_loop *loop)
+{
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+
+   /* 1. Candidate for hoist_loop_invariant_iadd_terms(): reaching >= 3 terms
+    *    requires a direct-block scalar 32-bit iadd/imad0 with at least one
+    *    single-use same-block iadd/imad0 child operand. */
+   if (!nir_block_ends_in_jump(pre)) {
+      foreach_list_typed(nir_cf_node, node, node, &loop->body) {
+         if (node->type != nir_cf_node_block)
+            continue;
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            nir_alu_instr *alu = NULL;
+            if (!is_scalar_iadd32_or_imad0(instr, &alu))
+               continue;
+            if (alu->op == nir_op_iadd) {
+               if (is_same_block_add_child(&alu->src[0], blk) ||
+                   is_same_block_add_child(&alu->src[1], blk))
+                  return true;
+            } else if (is_same_block_add_child(&alu->src[2], blk)) {
+               return true;
+            }
+         }
+      }
+   }
+
+   /* 2. Candidate for factor_loop_mac_reductions(): simple top-tested loop
+    *    with a scalar 16/32-bit header phi matching match_mac_update(). */
+   nir_block *hdr = NULL, *body = NULL, *exit_blk = NULL;
+   if (match_simple_top_tested_loop_structural(loop, &hdr, &body, &exit_blk)) {
+      nir_foreach_phi(phi, hdr) {
+         const unsigned bit_size = phi->def.bit_size;
+         if (phi->def.num_components != 1 ||
+             (bit_size != 16 && bit_size != 32))
+            continue;
+         nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
+         nir_phi_src *ps_body = nir_phi_get_src_from_block(phi, body);
+         if (!ps_pre || !ps_body)
+            continue;
+         struct mac_update upd;
+         if (match_mac_update(ps_body->src.ssa, &phi->def, body, &upd))
+            return true;
+      }
+   }
+
+   /* 3. Candidate for reassoc_unrolled_abel_chain(): header with 2 preds,
+    *    non-jumping latch, and a scalar 16/32-bit header phi whose latch iadd
+    *    takes two same-bit-size scalar latch iadds (required for steps >= 2). */
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *latch = nir_loop_last_block(loop);
+   if (nir_block_num_preds(header) == 2 && !nir_block_ends_in_jump(latch)) {
+      nir_foreach_phi(phi, header) {
+         const unsigned bit_size = phi->def.bit_size;
+         if (phi->def.num_components != 1 ||
+             (bit_size != 16 && bit_size != 32))
+            continue;
+         nir_phi_src *bs = nir_phi_get_src_from_block(phi, latch);
+         if (!bs)
+            continue;
+         nir_scalar wa, wb, tmp0, tmp1;
+         if (is_scalar_iadd_in_block(bs->src.ssa, latch, bit_size, &wa, &wb) &&
+             wa.comp == 0 && wb.comp == 0 &&
+             is_scalar_iadd_in_block(wa.def, latch, bit_size, &tmp0, &tmp1) &&
+             is_scalar_iadd_in_block(wb.def, latch, bit_size, &tmp0, &tmp1))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+cf_list_has_loop_candidate(struct exec_list *list)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_loop)
-         return true;
-      if (node->type == nir_cf_node_if) {
-         const nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_has_loop(&nif->then_list) ||
-             cf_list_has_loop(&nif->else_list))
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (loop_has_mac_or_add_candidate(loop) ||
+             cf_list_has_loop_candidate(&loop->body))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_candidate(&nif->then_list) ||
+             cf_list_has_loop_candidate(&nif->else_list))
             return true;
       }
    }
@@ -1506,7 +1630,7 @@ agx_nir_opt_factor_loop_mac(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (!cf_list_has_loop(&impl->body)) {
+      if (!cf_list_has_loop_candidate(&impl->body)) {
          nir_no_progress(impl);
          continue;
       }

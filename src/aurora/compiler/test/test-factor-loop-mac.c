@@ -1465,6 +1465,45 @@ test_abel_chain_2x_16bit(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_noop_loop_skips_dominance(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "factor_loop_mac_noop_skip_dom");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero, 32);
+   nir_phi_instr *sum_phi = make_phi(&b, pre, zero, 32);
+
+   nir_push_if(&b, nir_uge(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *v = nir_load_global(&b, 1, 32,
+                                nir_iadd(&b, base,
+                                         nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2))),
+                                .align_mul = 4);
+   nir_def *sum_next = nir_iadd(&b, &sum_phi->def, v);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(sum_phi, body, sum_next);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, &sum_phi->def, base, .align_mul = 4);
+
+   nir_metadata_invalidate(b.shader);
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   CHECK((b.impl->valid_metadata &
+          (nir_metadata_dominance | nir_metadata_block_index)) == 0);
+   nir_validate_shader(b.shader, "after noop_skip_dom");
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1509,6 +1548,8 @@ main(int argc, char **argv)
       test_countdown_16bit_and_shared_w_phi();
    if (!only || strcmp(only, "abel2_16") == 0)
       test_abel_chain_2x_16bit();
+   if (!only || strcmp(only, "noop_skip_dom") == 0)
+      test_noop_loop_skips_dominance();
 
    if (failures) {
       fprintf(stderr, "%u test failure(s)\n", failures);

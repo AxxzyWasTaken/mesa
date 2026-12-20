@@ -954,6 +954,52 @@ TEST(FmWave2ConstLoopUnroll, LoopFreeSkipsDominance)
    ralloc_free(b.shader);
 }
 
+TEST(FmWave2ConstLoopUnroll, NonCandidateLoopsSkipDominance)
+{
+   /* Dynamic-bound loop and small load-free const-trip loop must both skip
+    * dominance computation. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = make_compute_shader("const-unroll-non-candidate");
+      nir_def *bound = mode == 0 ? load_push_u32(&b, 0, 32) : nir_imm_int(&b, 8);
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, bound));
+         nir_def *v = mode == 0
+                         ? load_global_ex(&b, 1, 32,
+                                          make_buffer_addr(&b, 4,
+                                                           nir_ishl_imm(&b, i, 2)),
+                                          4, (gl_access_qualifier)0)
+                         : i;
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      store_global_ex(&b, nir_load_var(&b, acc),
+                      make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_metadata_invalidate(b.shader);
+
+      unsigned widest = 0;
+      EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest));
+      EXPECT_EQ(widest, 0u);
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_dominance | nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "const-unroll non-candidate");
+      ralloc_free(b.shader);
+   }
+}
+
 /* Five additive terms in a byte-load address (as in a 2D neighborhood loop
  * with border + row*width + col + k) must parse in agx_nir_linear and merge
  * into one 4-byte vector load. */

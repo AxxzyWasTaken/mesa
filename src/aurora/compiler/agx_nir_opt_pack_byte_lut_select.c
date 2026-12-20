@@ -632,9 +632,9 @@ min_tree_sels_for_words(unsigned num_words)
 
 static bool
 try_pack_lut_select(nir_alu_instr *root, nir_loop *loop, nir_block *pre,
-                    struct set *visited)
+                    struct set **visited)
 {
-   if (_mesa_set_search(visited, &root->def) ||
+   if ((*visited && _mesa_set_search(*visited, &root->def)) ||
        list_is_empty(&root->def.uses))
       return false;
    if (root->op != nir_op_bcsel || root->def.num_components != 1)
@@ -734,8 +734,10 @@ try_pack_lut_select(nir_alu_instr *root, nir_loop *loop, nir_block *pre,
    }
 
    /* Mark all internal selects so dead subtrees are not revisited in this pass. */
+   if (!*visited)
+      *visited = _mesa_pointer_set_create(NULL);
    set_foreach(internal_sels, entry)
-      _mesa_set_add(visited, entry->key);
+      _mesa_set_add(*visited, entry->key);
    _mesa_set_destroy(internal_sels, NULL);
 
    /* Pack 4 bytes per 32-bit word via 16-bit half pairs in the loop preheader
@@ -841,7 +843,8 @@ try_pack_lut_select(nir_alu_instr *root, nir_loop *loop, nir_block *pre,
 }
 
 static bool
-process_cf_list(struct exec_list *list, nir_loop *innermost_loop)
+process_cf_list(struct exec_list *list, nir_loop *innermost_loop,
+                struct set **visited)
 {
    bool progress = false;
 
@@ -852,20 +855,20 @@ process_cf_list(struct exec_list *list, nir_loop *innermost_loop)
             break;
          nir_block *block = nir_cf_node_as_block(node);
          nir_block *pre = nir_loop_predecessor_block(innermost_loop);
-         struct set *visited = _mesa_pointer_set_create(NULL);
          nir_foreach_instr_reverse_safe(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
             progress |= try_pack_lut_select(nir_instr_as_alu(instr),
                                             innermost_loop, pre, visited);
          }
-         _mesa_set_destroy(visited, NULL);
+         if (*visited && (*visited)->entries)
+            _mesa_set_clear(*visited, NULL);
          break;
       }
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         progress |= process_cf_list(&nif->then_list, innermost_loop);
-         progress |= process_cf_list(&nif->else_list, innermost_loop);
+         progress |= process_cf_list(&nif->then_list, innermost_loop, visited);
+         progress |= process_cf_list(&nif->else_list, innermost_loop, visited);
          break;
       }
       case nir_cf_node_loop: {
@@ -874,7 +877,8 @@ process_cf_list(struct exec_list *list, nir_loop *innermost_loop)
          const bool can_hoist =
             nir_loop_has_back_edge(loop) && !nir_block_ends_in_jump(pre) &&
             !nir_block_is_unreachable(pre);
-         progress |= process_cf_list(&loop->body, can_hoist ? loop : NULL);
+         progress |=
+            process_cf_list(&loop->body, can_hoist ? loop : NULL, visited);
          break;
       }
       default:
@@ -886,16 +890,46 @@ process_cf_list(struct exec_list *list, nir_loop *innermost_loop)
 }
 
 static bool
-cf_list_has_loop(const struct exec_list *list)
+cf_list_has_loop_bcsel_candidate(struct exec_list *list, bool in_hoistable_loop)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_loop)
-         return true;
-      if (node->type == nir_cf_node_if) {
-         const nir_if *nif = nir_cf_node_as_if(node);
-         if (cf_list_has_loop(&nif->then_list) ||
-             cf_list_has_loop(&nif->else_list))
+      switch (node->type) {
+      case nir_cf_node_block: {
+         if (!in_hoistable_loop)
+            break;
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            const nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel && alu->def.num_components == 1 &&
+                (alu->def.bit_size == 8 || alu->def.bit_size == 16 ||
+                 alu->def.bit_size == 32) &&
+                !list_is_empty(&alu->def.uses))
+               return true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_bcsel_candidate(&nif->then_list,
+                                              in_hoistable_loop) ||
+             cf_list_has_loop_bcsel_candidate(&nif->else_list,
+                                              in_hoistable_loop))
             return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         nir_block *pre = nir_loop_predecessor_block(loop);
+         const bool can_hoist =
+            nir_loop_has_back_edge(loop) && !nir_block_ends_in_jump(pre);
+         if (cf_list_has_loop_bcsel_candidate(&loop->body, can_hoist))
+            return true;
+         break;
+      }
+      default:
+         break;
       }
    }
    return false;
@@ -907,14 +941,17 @@ agx_nir_opt_pack_byte_lut_select(nir_shader *shader)
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (!cf_list_has_loop(&impl->body)) {
+      if (!cf_list_has_loop_bcsel_candidate(&impl->body, false)) {
          nir_no_progress(impl);
          continue;
       }
 
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance);
-      bool progress = process_cf_list(&impl->body, NULL);
+      struct set *visited = NULL;
+      bool progress = process_cf_list(&impl->body, NULL, &visited);
+      if (visited)
+         _mesa_set_destroy(visited, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
