@@ -1926,12 +1926,16 @@ static agx_cursor agx_before_instr_logical(const agx_context *ctx,
  * cannot move into the loop.
  */
 #define AGX_SPILL_FAR_CLEAN_FACTOR 3u
+#define AGX_SPILL_INLOOP_FAR_CLEAN_MIN_DIST 64u
 
 static void
 promote_far_clean_evictions(struct spill_ctx *ctx,
                             struct candidate *candidates, unsigned n)
 {
-   if (ctx->remat_only || spill_block(ctx, ctx->block)->in_loop)
+   const bool in_loop = spill_block(ctx, ctx->block)->in_loop;
+   if (ctx->remat_only ||
+       (in_loop &&
+        !(is_agx3b(ctx) && ctx->shader->stage == MESA_SHADER_FRAGMENT)))
       return;
 
    dist_t farthest_repeat = 0;
@@ -1946,12 +1950,14 @@ promote_far_clean_evictions(struct spill_ctx *ctx,
       return;
 
    const uint64_t far =
-      (uint64_t)farthest_repeat * AGX_SPILL_FAR_CLEAN_FACTOR;
+      MAX2((uint64_t)farthest_repeat * AGX_SPILL_FAR_CLEAN_FACTOR,
+           in_loop ? AGX_SPILL_INLOOP_FAR_CLEAN_MIN_DIST : 0u);
    for (unsigned i = 0; i < n; ++i) {
       struct candidate *c = &candidates[i];
       if (c->tier == 0 && c->dist > far && c->dist < DIST_INFINITY &&
           BITSET_TEST(ctx->S, c->node) &&
-          !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, c->node)))
+          (in_loop ||
+           !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, c->node))))
          c->tier = 1;
    }
 }
