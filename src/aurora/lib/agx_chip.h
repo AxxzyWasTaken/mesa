@@ -231,7 +231,8 @@ enum agx_chip_record {
     AGX_RECORD_PPP_HAL300_DEPTH_STENCIL |                                      \
     AGX_RECORD_PPP_HAL300_DEPTH_BIAS_SCISSOR | AGX_RECORD_CDM_LAUNCH |         \
     AGX_RECORD_CDM_INDIRECT_LAUNCH | AGX_RECORD_CDM_INDIRECT_LAUNCH_36 |       \
-    AGX_RECORD_CDM_BARRIER | AGX_RECORD_HAL300_NATIVE_CAPTURE)
+    AGX_RECORD_CDM_BARRIER | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |             \
+    AGX_RECORD_HAL300_NATIVE_CAPTURE)
 
 /* Per-chip behaviour that is not a generation axis. Each bit is read by the
  * one predicate below that is named after it, which documents it. */
@@ -431,7 +432,8 @@ enum agx_chip_quirk {
      AGX_QUIRKS_M5 | AGX_QUIRK_GL_THROUGH_ZINK | AGX_QUIRK_MULTI_DIE,          \
      __VA_ARGS__)                                   \
    X(G18G, AGX3, AGX3D, HAL300, 10, GEN5, NONE, SKSM, HAL300,                  \
-     AGX_RECORDS_G18G, AGX_QUIRK_M5_PATHS, __VA_ARGS__)
+     AGX_RECORDS_G18G, AGX_QUIRK_M5_PATHS | AGX_QUIRK_VA_TAGGED_CACHES,        \
+     __VA_ARGS__)
 
 enum agx_chip {
 #define AGX_CHIP_ENUM(chip, ...) AGX_CHIP_##chip,

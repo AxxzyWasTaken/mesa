@@ -834,7 +834,9 @@ static inline bool
 hk_cdm_host_flush_needed(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
-                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) &&
+          agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
 }
 
 /* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no

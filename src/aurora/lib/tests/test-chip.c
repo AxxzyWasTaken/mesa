@@ -129,7 +129,7 @@ static unsigned checks;
    ROW(agx_chip_always_sparse_map(c), "0000 00000 0000 101111 0 0")             \
    ROW(agx_chip_sparse_unmapped_alias_measured(c), "0000 01110 0100 101111 0 0") \
    ROW(agx_chip_sparse_strict_driconf_fallback(c), "1111 01110 0100 100000 0 0") \
-   ROW(agx_chip_has_va_tagged_caches(c), "0000 00000 0100 101111 0 0")          \
+   ROW(agx_chip_has_va_tagged_caches(c), "0000 00000 0100 101111 1 0")          \
    ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 00000 0100 000000 0 0")     \
    ROW(agx_chip_view_bounds_robust_images(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_relocatable_uvs(c), "0000 00000 0000 100000 0 0")               \
@@ -257,7 +257,7 @@ static unsigned checks;
    ROW(agx3_cdm_barrier_flags_grounded(c, 0x10), "0000 00000 0000 000000 0 0")  \
    ROW(agx3_cdm_barrier_wide_visibility_grounded(c),                           \
        "0000 01110 0100 000000 0 0")                                            \
-   ROW(agx3_cdm_barrier_flush_memory_grounded(c), "0000 00000 0000 101111 0 0") \
+   ROW(agx3_cdm_barrier_flush_memory_grounded(c), "0000 00000 0000 101111 1 0") \
    ROW(agx3_cdm_substream_barrier_target_grounded(c),                          \
        "0000 01111 0111 101111 0 0")                                            \
    ROW(agx3_cdm_secondary_barrier_target_grounded(c),                          \
@@ -455,7 +455,8 @@ test_chip_sets(void)
             (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_always_sparse_map(c) == (c == AGX_CHIP_G17P || m5));
       CHECK(agx_chip_has_va_tagged_caches(c) ==
-            (c == AGX_CHIP_G17P || c == AGX_CHIP_G16G || m5));
+            (c == AGX_CHIP_G17P || c == AGX_CHIP_G16G || m5 ||
+             c == AGX_CHIP_G18G));
       CHECK(agx_chip_cdm_memory_scope_wide_vis(c) == (c == AGX_CHIP_G16G));
       CHECK(agx_chip_view_bounds_robust_images(c) == (c == AGX_CHIP_G17P));
       CHECK(agx_chip_relocatable_uvs(c) == (c == AGX_CHIP_G17P));

@@ -513,10 +513,10 @@ hk_get_device_features(
       .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
-      /* G18G lacks AGX3D sparse texture_load encoding (shaderResourceResidency)
-       * and a grounded memory-scoped CDM alias flush (sparseResidencyAliased);
-       * keep both off on G18G until grounded while exposing sparseBinding,
-       * sparseResidencyBuffer, and 2D/3D sparse image residency. */
+      /* G18G lacks AGX3D sparse texture_load encoding (shaderResourceResidency);
+       * keep it off on G18G until grounded while exposing sparseBinding,
+       * sparseResidencyBuffer, sparseResidencyAliased, and 2D/3D sparse image
+       * residency. */
       .shaderResourceResidency = sparse && !agx_chip_is_agx3d(dev->chip),
       .shaderResourceMinLod = true,
       .sparseBinding = sparse,
@@ -526,7 +526,7 @@ hk_get_device_features(
       .sparseResidency4Samples =
          sparse && agx_chip_has_sparse_residency_msaa(dev->chip),
       .sparseResidency8Samples = false,
-      .sparseResidencyAliased = sparse && !agx_chip_is_agx3d(dev->chip),
+      .sparseResidencyAliased = sparse,
       .sparseResidencyImage2D = sparse,
       .sparseResidencyBuffer = sparse,
 

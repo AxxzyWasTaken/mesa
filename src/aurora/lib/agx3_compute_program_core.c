@@ -307,10 +307,10 @@ agx3_g17p_native_compute_dispatch_append(
 }
 
 bool
-agx3_g17g_native_compute_dispatch_append(
+agx3_g17g_native_compute_dispatch_append_ex(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
-   struct agx3_compute_dispatch_sink *sink)
+   bool flush_memory, struct agx3_compute_dispatch_sink *sink)
 {
    if (!program || !agx_chip_m5_paths(program->chip) ||
        !program->g17g_native_compute_live_bound)
@@ -319,9 +319,20 @@ agx3_g17g_native_compute_dispatch_append(
    const struct agx3_cdm_barrier_info barrier = {
       .chip = program->chip,
       .flags = barrier_flags,
+      .flush_memory = flush_memory,
    };
    return agx3_native_compute_dispatch_append_common(program, grid, &barrier,
                                                      sink);
+}
+
+bool
+agx3_g17g_native_compute_dispatch_append(
+   const struct agx3_compute_program *program,
+   const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   return agx3_g17g_native_compute_dispatch_append_ex(
+      program, grid, barrier_flags, false, sink);
 }
 
 bool

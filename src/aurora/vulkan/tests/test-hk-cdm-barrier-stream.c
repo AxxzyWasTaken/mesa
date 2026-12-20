@@ -4731,6 +4731,57 @@ test_g18g_app_dispatch_barrier_elision_guards(void)
    fixture_fini(&f);
 }
 
+static void
+test_g18g_cdm_barrier_alias_scope_upgrade(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0x6000157cu;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+
+   VkMemoryBarrier2 mb;
+   VkDependencyInfo dep = make_ssbo_dep(&mb);
+
+   /* 1. No active VA alias: keep 0x60001560 in place and record a patch site
+    *    that upgrades to 0x6000157c if an alias becomes live before submit. */
+   f.cs.current = f.stream + 64;
+   f.cs.stats.cmds = 1;
+   f.cs.strong_flush_end = f.cs.current;
+   f.cs.memory_flush_end = NULL;
+   uint32_t *word = (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   *word = 0x60001560u;
+
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(*word == 0x60001560u);
+   assert(f.cs.memory_flush_end == NULL);
+   assert(f.cs.alias_sites == 1);
+   assert(f.cmd.alias_sites.size == sizeof(struct hk_alias_site));
+
+   hk_cmd_buffer_patch_alias_sites(&f.cmd);
+   assert(*word == 0x6000157cu);
+
+   /* 2. Active VA alias (alias_live > 0): immediately upgrade trailing
+    *    0x60001560 to 0x6000157c and mark memory_flush_end. */
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   f.cs.memory_flush_end = NULL;
+   *word = 0x60001560u;
+   p_atomic_set(&f.dev.alias_live, 1);
+
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+   assert(*word == 0x6000157cu);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(f.cs.alias_sites == 0);
+   assert(f.cmd.alias_sites.size == 0);
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -4746,6 +4797,7 @@ main(void)
    test_g18g_merge_control_streams_preserves_barrier_splits();
    test_g18g_inpass_and_render_pack_barriers();
    test_g18g_app_dispatch_barrier_elision_guards();
+   test_g18g_cdm_barrier_alias_scope_upgrade();
    test_g17p_query_reset_skips_alias_site();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);

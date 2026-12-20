@@ -2610,6 +2610,11 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
                 cs->current != cs->strong_flush_end)
                hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
             hk_cdm_visibility_flush(dev, cs, true);
+         } else if (dev->host_alias.dynamic &&
+                    agx_chip_is_agx3d(dev->dev.chip) &&
+                    cs->current == cs->strong_flush_end &&
+                    cs->current != cs->memory_flush_end) {
+            hk_cdm_note_alias_site(cmd, cs);
          }
 
          /* Where the kernel lets another queue's kick wait for this stream's
@@ -11065,9 +11070,10 @@ hk_g18_emit_indirect_launch(
       .local_size = {1, 1, 1},
       .dimensions = 3,
    };
+   const bool flush_mem = hk_cmd_alias_scope(cmd);
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
-   if (!agx3_g17g_native_compute_dispatch_append(launch, &dummy_3d, 5,
-                                                 &tmpl_sink) ||
+   if (!agx3_g17g_native_compute_dispatch_append_ex(launch, &dummy_3d, 5,
+                                                    flush_mem, &tmpl_sink) ||
        !agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
        tmpl_sink.length != 44) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -11278,8 +11284,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          sink.capacity += AGX3_CDM_BARRIER_SIZE;
          cs->strong_flush_end = NULL;
       }
-      if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
-                                                    &sink)) {
+      const bool flush_mem = hk_cmd_alias_scope(cmd);
+      if (!agx3_g17g_native_compute_dispatch_append_ex(&launch, &direct, 5,
+                                                       flush_mem, &sink)) {
          if (saved_cur) {
             cs->current = saved_cur;
             cs->strong_flush_end = saved_cur;
@@ -11290,6 +11297,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       }
       uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
       cs->strong_flush_end = after_launch;
+      cs->memory_flush_end = flush_mem ? after_launch : NULL;
       cs->weak_barrier_end = NULL;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end =

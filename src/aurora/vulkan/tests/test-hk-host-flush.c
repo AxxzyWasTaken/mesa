@@ -889,7 +889,7 @@ test_chip_gating(void)
       {AGX_CHIP_G17S, true, true},
       {AGX_CHIP_G17C, true, true},
       {AGX_CHIP_G17D, true, true},
-      {AGX_CHIP_G18G, false, false},
+      {AGX_CHIP_G18G, true, false},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {

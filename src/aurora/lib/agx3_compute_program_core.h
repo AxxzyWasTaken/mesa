@@ -144,6 +144,10 @@ bool agx3_compute_program_prepare(const struct agx3_compute_program_desc *desc,
 bool agx3_g17g_native_compute_program_bind(
    const struct agx3_g17p_native_compute_program_desc *desc,
    struct agx3_compute_program *program);
+bool agx3_g17g_native_compute_dispatch_append_ex(
+   const struct agx3_compute_program *program,
+   const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   bool flush_memory, struct agx3_compute_dispatch_sink *sink);
 bool agx3_g17g_native_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,

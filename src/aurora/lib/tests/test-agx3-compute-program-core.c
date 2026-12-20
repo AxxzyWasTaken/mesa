@@ -878,6 +878,20 @@ test_direct_launch_mode_bits_rejected(void)
    CHECK(ok_sink.length == sizeof(ok_buf));
    CHECK((load_le32(ok_buf) >> 27) == 0);
 
+   /* G18G memory-scoped strong flush packs 0x6000157c; plain flags=5 keeps 0x60001560. */
+   struct agx3_g17p_native_compute_program_desc g18_desc = desc;
+   g18_desc.chip = AGX_CHIP_G18G;
+   struct agx3_compute_program g18g;
+   CHECK(agx3_g17g_native_compute_program_bind(&g18_desc, &g18g));
+   ok_sink.length = 0;
+   CHECK(agx3_g17g_native_compute_dispatch_append_ex(&g18g, &grid, 5, false, &ok_sink));
+   CHECK(ok_sink.length == sizeof(ok_buf));
+   CHECK(load_le32(ok_buf + sizeof(ok_buf) - 4) == UINT32_C(0x60001560));
+   ok_sink.length = 0;
+   CHECK(agx3_g17g_native_compute_dispatch_append_ex(&g18g, &grid, 5, true, &ok_sink));
+   CHECK(ok_sink.length == sizeof(ok_buf));
+   CHECK(load_le32(ok_buf + sizeof(ok_buf) - 4) == UINT32_C(0x6000157c));
+
    ok_sink.length = 0;
    CHECK(agx3_m5_native_compute_dispatch_append(&m5, &grid, 0, &ok_sink));
    CHECK(ok_sink.length == sizeof(ok_buf));
