@@ -43,6 +43,18 @@ static unsigned checks;
       }                                                                        \
    } while (0)
 
+/* Compare two packed HAL300 graphics cores member by member. The struct has
+ * a byte of tail padding after lengths[], which neither the packer nor a
+ * struct copy defines, so a whole-struct memcmp() can fail on equal cores. */
+static bool
+hal300_core_equal(const struct agx_ppp_hal300_graphics_core *a,
+                  const struct agx_ppp_hal300_graphics_core *b)
+{
+   return memcmp(a->bytes, b->bytes, sizeof(a->bytes)) == 0 &&
+          memcmp(a->offsets, b->offsets, sizeof(a->offsets)) == 0 &&
+          memcmp(a->lengths, b->lengths, sizeof(a->lengths)) == 0;
+}
+
 struct test_fixture {
    struct hk_physical_device pdev;
    struct hk_device dev;
@@ -312,7 +324,7 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
          const struct agx_ppp_hal300_graphics_core *hit =
             hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
          CHECK(hit != NULL);
-         CHECK(memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+         CHECK(hal300_core_equal(hit, &cores[i]));
       }
    }
 
@@ -325,8 +337,9 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
                                            &expected_repatched));
    CHECK(hk_m5_ppp_pack_memo_get_or_pack(&f->cmd, AGX_CHIP_G17S, &repatched_f,
                                          &got_repatched));
-   CHECK(memcmp(&got_repatched, &expected_repatched,
-                sizeof(expected_repatched)) == 0);
+   CHECK(hal300_core_equal(&got_repatched, &expected_repatched));
+   /* The memo hit really patched the program pair. */
+   CHECK(!hal300_core_equal(&got_repatched, &cores[0]));
 
    /* Command-buffer reset clears BO-backed PPP record cache while keeping the
     * pure-function M5 pack memo warm across resets. */
@@ -341,7 +354,7 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    for (unsigned i = 0; i < 5; ++i) {
       const struct agx_ppp_hal300_graphics_core *hit =
          hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
-      CHECK(hit != NULL && memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+      CHECK(hit != NULL && hal300_core_equal(hit, &cores[i]));
    }
 
    /* Manual validity-mask clear drops all pack-memo entries. */
