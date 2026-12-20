@@ -30597,6 +30597,19 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             }
          }
       }
+      /* Pair byte-indexed record loads with signed offsets. Combine
+       * adjacent fields before LICM separates loads from the same record.
+       */
+      if (!key->is_helper && stage == MESA_SHADER_COMPUTE) {
+         bool paired = false;
+         NIR_PASS(paired, nir, agx_nir_pair_record_loads);
+         if (paired) {
+            post_opt_progress = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
+
       bool licm_progress = false;
       NIR_PASS(licm_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);
