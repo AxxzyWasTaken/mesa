@@ -3514,7 +3514,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* Queued buffer copies stay open across a dependency between transfers
     * (hk_cmd_meta.c); any other dependency may name them. */
    if (unlikely(cmd->copy_pending.batch.count)) {
-      if (hk_copy_pending_barrier_keeps(pDependencyInfo))
+      if (hk_copy_pending_barrier_keeps(pDependencyInfo) &&
+          !hk_g17p_storage_dep_needs_buf_alias_flush(cmd, pDependencyInfo))
          cmd->copy_pending.crossed_barrier = true;
       else
          hk_copy_pending_flush(cmd);
