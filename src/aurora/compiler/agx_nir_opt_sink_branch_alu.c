@@ -407,11 +407,36 @@ sink(nir_shader *shader, struct cone *c)
       nir_instr_move(nir_before_block_after_phis(c->to[0]), &c->ops[i]->instr);
 }
 
+static bool
+impl_has_cross_block_alu_root(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         bool has_use = false;
+         bool has_same_block = false;
+         nir_foreach_use_including_if(use, def) {
+            has_use = true;
+            if (nir_src_get_block(use) == block) {
+               has_same_block = true;
+               break;
+            }
+         }
+         if (has_use && !has_same_block)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_sink_branch_alu(nir_shader *shader)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   if (!impl->structured || exec_list_is_singular(&impl->body))
+   if (!impl->structured || exec_list_is_singular(&impl->body) ||
+       !impl_has_cross_block_alu_root(impl))
       return nir_no_progress(impl);
 
    nir_metadata_require(impl,

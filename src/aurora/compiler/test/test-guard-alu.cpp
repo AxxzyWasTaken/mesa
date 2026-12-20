@@ -614,3 +614,82 @@ TEST(GuardAlu, NoOpSkipsDivergenceAndDominance)
       ralloc_free(b.shader);
    }
 }
+
+TEST(GuardAlu, FastOutsSkipMetadataWhenInapplicable)
+{
+   /* Shader with an if, a local-use load_global, and a standalone frsq (no
+    * fsqrt, no scalar32 bcsel, no cross-block sinkable load or ALU root, and
+    * no loop div/mod): all fast-out passes must skip metadata computation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_local_if");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *rsq = nir_frsq(&b, v);
+      nir_store_global(&b, rsq, addr, .align_mul = 4);
+
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *v2 = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_store_global(&b, nir_fadd_imm(&b, v2, 1.0f), addr, .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      nir_validate_shader(b.shader, "before wave8 fast-outs");
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_iv_divmod(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_sink_branch_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_uniform_idiv(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_lower_fp16_ftz(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+
+   /* Loop without any 32-bit scalar int div/mod: agx_nir_opt_iv_divmod must
+    * skip dominance analysis completely. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wave8_loop_no_divmod");
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_if *nif = nir_push_if(&b, nir_ige_imm(&b, n, 10));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, nif);
+      nir_store_global(&b, nir_iadd_imm(&b, n, 1), addr, .align_mul = 4);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before wave8 loop fast-out");
+      b.impl->valid_metadata = nir_metadata_none;
+      EXPECT_FALSE(agx_nir_opt_iv_divmod(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
+
+      ralloc_free(b.shader);
+   }
+}

@@ -386,13 +386,41 @@ cf_list_has_if(struct exec_list *cf_list)
    return false;
 }
 
+static bool
+impl_has_cross_block_sinkable_load(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         bool can_reorder, preserve_uniform_preamble;
+         if (!is_sinkable_load(instr, &can_reorder, &preserve_uniform_preamble))
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+         bool has_use = false;
+         bool has_same_block = false;
+         nir_foreach_use_including_if(use, def) {
+            has_use = true;
+            if (nir_src_get_block(use) == block) {
+               has_same_block = true;
+               break;
+            }
+         }
+         if (has_use && !has_same_block)
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_sink_conditional_loads(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (!cf_list_has_if(&impl->body)) {
+      if (!cf_list_has_if(&impl->body) ||
+          !impl_has_cross_block_sinkable_load(impl)) {
          nir_no_progress(impl);
          continue;
       }

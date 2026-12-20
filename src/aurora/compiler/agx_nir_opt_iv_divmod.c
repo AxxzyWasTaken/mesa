@@ -674,6 +674,48 @@ struct divmod_group {
    nir_def *zero;
 };
 
+static bool
+loop_has_int32_divmod(nir_loop *loop)
+{
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+            continue;
+         switch (alu->op) {
+         case nir_op_udiv:
+         case nir_op_umod:
+         case nir_op_idiv:
+         case nir_op_imod:
+         case nir_op_irem:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+cf_list_has_loop_with_int32_divmod(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_with_int32_divmod(&nif->then_list) ||
+             cf_list_has_loop_with_int32_divmod(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         if (loop_has_int32_divmod(nir_cf_node_as_loop(node)))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_iv_divmod(nir_shader *shader)
 {
@@ -681,6 +723,11 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
    struct hash_table *range_ht = NULL;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop_with_int32_divmod(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
       struct util_dynarray loops;
       util_dynarray_init(&loops, NULL);
       collect_loops_rec(&impl->body, &loops);

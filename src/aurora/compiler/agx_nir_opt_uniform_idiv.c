@@ -295,6 +295,11 @@ lower_uniform_idiv_instr(nir_builder *b, nir_alu_instr *alu, void *data)
       return false;
    }
 
+   if (nir_src_is_const(alu->src[1].src))
+      return false;
+
+   if (!ctx->movable_cache)
+      ctx->movable_cache = _mesa_pointer_hash_table_create(NULL);
    if (!uniform_idiv_applies(alu, ctx->movable_cache))
       return false;
 
@@ -310,6 +315,8 @@ lower_uniform_idiv_instr(nir_builder *b, nir_alu_instr *alu, void *data)
             nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
       }
    } else if (is_unsigned) {
+      if (!ctx->range_ht)
+         ctx->range_ht = _mesa_pointer_hash_table_create(NULL);
       nir_scalar sn =
          nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
       nir_scalar sd =
@@ -344,13 +351,29 @@ lower_uniform_idiv_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_opt_uniform_idiv(nir_shader *shader)
 {
-   struct uniform_idiv_ctx ctx = {
-      .movable_cache = _mesa_pointer_hash_table_create(NULL),
-      .range_ht = _mesa_pointer_hash_table_create(NULL),
-   };
-   bool progress = nir_shader_alu_pass(shader, lower_uniform_idiv_instr,
-                                       nir_metadata_control_flow, &ctx);
-   _mesa_hash_table_destroy(ctx.movable_cache, NULL);
-   _mesa_hash_table_destroy(ctx.range_ht, NULL);
-   return progress;
+   bool any = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      struct uniform_idiv_ctx ctx = {0};
+      nir_builder b = nir_builder_create(impl);
+      bool progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            progress |=
+               lower_uniform_idiv_instr(&b, nir_instr_as_alu(instr), &ctx);
+         }
+      }
+
+      if (ctx.movable_cache)
+         _mesa_hash_table_destroy(ctx.movable_cache, NULL);
+      if (ctx.range_ht)
+         _mesa_hash_table_destroy(ctx.range_ht, NULL);
+
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+
+   return any;
 }

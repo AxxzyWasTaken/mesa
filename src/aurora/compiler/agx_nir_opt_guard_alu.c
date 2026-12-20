@@ -491,7 +491,7 @@ dedup_sqrt_rsq_impl(nir_function_impl *impl)
    if (impl->function->is_preamble)
       return false;
 
-   struct util_dynarray rsqs = UTIL_DYNARRAY_INIT;
+   bool has_rsq = false;
    bool has_fsqrt = false;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -502,11 +502,31 @@ dedup_sqrt_rsq_impl(nir_function_impl *impl)
              (alu->def.bit_size != 16 && alu->def.bit_size != 32) ||
              alu->fp_math_ctrl != nir_fp_fast_math)
             continue;
-         if (alu->op == nir_op_fsqrt) {
+         if (alu->op == nir_op_frsq)
+            has_rsq = true;
+         else if (alu->op == nir_op_fsqrt)
             has_fsqrt = true;
+         if (has_rsq && has_fsqrt)
+            break;
+      }
+      if (has_rsq && has_fsqrt)
+         break;
+   }
+
+   if (!has_rsq || !has_fsqrt)
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
+
+   struct util_dynarray rsqs = UTIL_DYNARRAY_INIT;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
             continue;
-         }
-         if (alu->op != nir_op_frsq)
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_frsq || alu->def.num_components != 1 ||
+             (alu->def.bit_size != 16 && alu->def.bit_size != 32) ||
+             alu->fp_math_ctrl != nir_fp_fast_math)
             continue;
          struct rsq_entry e = {
             .alu = alu,
@@ -517,13 +537,6 @@ dedup_sqrt_rsq_impl(nir_function_impl *impl)
          util_dynarray_append(&rsqs, e);
       }
    }
-
-   if (!has_fsqrt || util_dynarray_num_elements(&rsqs, struct rsq_entry) == 0) {
-      util_dynarray_fini(&rsqs);
-      return false;
-   }
-
-   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index);
 
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
