@@ -839,8 +839,8 @@ hk_cdm_host_flush_needed(const struct hk_device *dev)
                               AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
 }
 
-/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
- * grounded standalone strong flush, so its stream is left as it is. */
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. Chips without
+ * AGX_RECORD_CDM_STANDALONE_FLUSH leave their stream as is. */
 static inline bool
 hk_cdm_flush_recorded(const struct hk_device *dev)
 {

@@ -11182,7 +11182,9 @@ hk_pack_shader_overlap_safe(const struct hk_shader *s)
 static bool
 hk_cdm_downgrade_strong_to_weak(struct hk_device *dev, struct hk_cs *cs)
 {
-   if (!hk_cdm_flush_recorded(dev))
+   /* G18G (AGX3D) hangs the CDM when launches are chained by a flag-free
+    * (flags=0) weak barrier, so keep strong flags=5 barriers in place. */
+   if (!hk_cdm_flush_recorded(dev) || agx_chip_is_agx3d(dev->dev.chip))
       return false;
    const struct agx3_cdm_barrier_info weak_info = {
       .chip = dev->dev.chip,
