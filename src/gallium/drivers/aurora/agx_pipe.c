@@ -2327,9 +2327,6 @@ agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
    return ((pages - 1) << 14) | 1;
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
-                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
-
 static bool
 agx_render_has_color_attachments(const struct pipe_framebuffer_state *fb,
                                  const struct agx_tilebuffer_layout *tib)
@@ -2369,10 +2366,6 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
     * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
-      return;
-
-   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B. */
-   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);

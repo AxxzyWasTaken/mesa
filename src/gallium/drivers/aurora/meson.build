@@ -809,9 +809,11 @@ if with_tests and with_tools.contains('drm-shim')
     suite : ['asahi'],
   )
   foreach name, zls_env : {
+    'agx3b-zls-depth-only' : ['ASAHI_SHIM_CHIP=g16g'],
+    'agx3b-g15g-zls-depth-only' : ['ASAHI_SHIM_CHIP=g15g'],
+    'agx3b-g17p-zls-depth-only' : ['ASAHI_SHIM_CHIP=g17p'],
     'agx3c-zls-depth-only' : ['ASAHI_SHIM_CHIP=g17s-kernel', 'ASAHI_SHIM_M5_EXPECT_VALID=1'],
     'agx3d-zls-depth-only' : ['ASAHI_SHIM_CHIP=g18g'],
-    'agx3b-zls-depth-only-optout' : ['ASAHI_SHIM_CHIP=g16g', 'AURORA_ENABLE_ZLS_DEPTH_ONLY=0'],
   }
     test(
       'asahi-' + name,

@@ -3190,10 +3190,7 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
    struct agx_context *ctx = agx_context(pctx);
 
    const uint64_t saved_features = dev->params.features;
-   const char *opt = getenv("AURORA_ENABLE_ZLS_DEPTH_ONLY");
-   const bool opt_enabled = !(opt && !strcmp(opt, "0"));
    const bool chip_eligible = agx_chip_zls_depth_only(dev->chip);
-   const bool env_allows = agx_chip_g17_m5(dev->chip) || opt_enabled;
 
    struct pipe_resource z32_templ = {
       .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_Z32_FLOAT,
@@ -3242,8 +3239,7 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       ctx->batch->draws = 1;
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
-      CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) ==
-            (chip_eligible && env_allows));
+      CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == chip_eligible);
    }
 
    /* 2. Negative: missing DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY clears bit 0 on gated AGX3B. */
@@ -3260,7 +3256,7 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
       const bool expect_without_feat =
-         chip_eligible && env_allows &&
+         chip_eligible &&
          agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC;
       CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == expect_without_feat);
    }
