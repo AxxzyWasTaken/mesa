@@ -3660,7 +3660,8 @@ static bool
 agx3_g18g_rotated_binding_sample(const agx_instr *I)
 {
    return (agx3_g18g_binding_sample(I) &&
-           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D)) ||
+           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+            I->dim == AGX_DIM_3D)) ||
           (agx3_g18g_colour_sample(I) && I->dim == AGX_DIM_3D);
 }
 
@@ -4202,7 +4203,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    const bool g18g_array = g18g && array && !cube &&
                            (!offset || immediate_offset) &&
                            !gather && !query_lod && !min_lod && !gradient_lod &&
-                           !three_d && !native_staged_coords && !g17g_block;
+                           !three_d && !native_staged_coords;
+   const uint16_t g18g_array_base = g18g_array && g17g_block ? base : 0;
    const bool runtime_gather = gpu1_gather && register_offset;
    const bool g18g_runtime_gather = g18g && runtime_gather;
    const bool fixed_gather = runtime_gather || (gpu1_gather && (array || cube));
@@ -4229,7 +4231,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    }
    const uint16_t coord = fixed_gather && !cube ? (g18g ? 4 : 0)
                           : g18g_gradient ? AGX3_TEX_G18G_GRADIENT_X
-                          : g18g_array ? AGX3_TEX_G18G_ARRAY_X
+                          : g18g_array ? g18g_array_base + AGX3_TEX_G18G_ARRAY_X
                           : g17g_block ? base : coord_bank;
    /* A per-lane level or bias in a rotated block goes through Apple's
     * register relay (agx3_tex_pack_lod_word) into the block's +6 word; the
@@ -4288,9 +4290,9 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       wait_mask = 0;
    } else if (combined_array_lod) {
       const bool packed = g18g_array
-         ? agx3_tex_stage_array_lod_g18g(
-              I->src[0].value + 4, I->src[1].value, stage_slot, wait_mask,
-              I->src[0].cache, I->src[0].discard,
+         ? agx3_tex_stage_array_lod_g18g_at(
+              g18g_array_base, I->src[0].value + 4, I->src[1].value, stage_slot,
+              wait_mask, I->src[0].cache, I->src[0].discard,
               I->src[1].cache, I->src[1].discard, bytes, &len)
          : agx3_tex_stage_array_lod(
               enc, I->src[0].value + 4, I->src[1].value, stage_slot, wait_mask,
@@ -4389,8 +4391,10 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
       if (!agx3_tex_stage_copy_hints(enc,
-                                    (g18g_array || g18g_gradient || g18g_fixed_gather ||
-                                     (gpu1_query_lod && g18g && three_d && !register_bias))
+                                    g18g_array
+                                       ? g18g_array_base + AGX3_TEX_G18G_ARRAY_Y
+                                       : (g18g_gradient || g18g_fixed_gather ||
+                                          (gpu1_query_lod && g18g && three_d && !register_bias))
                                                ? AGX3_TEX_G18G_ARRAY_Y
                                                : coord + 2,
                                     I->src[0].value + 2,
@@ -4425,9 +4429,9 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
        (vertex_stage || shadow || implicit_lod || offset ||
         enc == AGX_ISA_ENCODING_AGX3C) &&
        (!((g18g_array || g18g_gradient || g18g_fixed_gather)
-             ? agx3_tex_stage_array_layer_g18g(
-                  I->src[0].value + 4, stage_slot, 0, I->src[0].cache,
-                  I->src[0].discard, bytes, &len)
+             ? agx3_tex_stage_array_layer_g18g_at(
+                  g18g_array_base, I->src[0].value + 4, stage_slot, 0,
+                  I->src[0].cache, I->src[0].discard, bytes, &len)
              : agx3_tex_stage_array_layer(
                   enc, I->src[0].value + 4, stage_slot, 0, I->src[0].cache,
                   I->src[0].discard, bytes, &len)) ||
@@ -4520,7 +4524,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
       const bool g18g_level_word =
          g18g && ((explicit_lod && !immediate_lod) || register_bias);
       if (!agx3_tex_stage_copy_hints(enc,
-                                     (g18g_array || g18g_fixed_gather) ? 6
+                                     g18g_array ? g18g_array_base + 6
+                                     : g18g_fixed_gather ? 6
                                      : g18g ? coord + (g18g_level_word ? 6 : 4)
                                           : base + 4,
                                      I->src[5].value,

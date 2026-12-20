@@ -365,6 +365,11 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
           * (agx3_tex_core.h, AGX3_TEX_G18G_LEVEL_WORD). Array and cube
           * operands have separate layouts. */
          fields[56] = fields[76] == 1 || fields[76] == 3 ? fields[19] + 2 : 2;
+      } else if (fields[76] == 1 && !fields[144] && fields[139] != 5 &&
+                 (fields[19] & 7) == 4) {
+         /* Rotated G18G 2D_ARRAY block at base = fields[19] - 4:
+          * Y = base, layer/LOD = base + 2, X = base + 4, compare ref = base + 6. */
+         fields[56] = fields[19] - 4;
       } else
          fields[19] = 4;
        /* Native949 query3D publishes X/Z separately from Y. Unlike an
@@ -386,12 +391,12 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
                       (fields[139] == 3 || fields[139] == 4 ? 6 : 4);
          fields[59] = 1;
       }
-      /* Native G18 depth2d_array samples use X/Y = 4/0 and the packed
-       * layer/LOD word at 2. Name the separately staged reference at 6,
-       * including immediate texel offsets and per-lane bias/level. */
+      /* Native G18 depth2d_array samples use X/Y = base+4/base+0 and the
+       * packed layer/LOD word at base+2. Name the separately staged reference
+       * at base+6, including immediate texel offsets and per-lane bias/level. */
       if (fields[143] && fields[77] == 2 && fields[76] == 1) {
-         fields[56] = 0;
-         fields[58] = 6;
+         fields[56] = (fields[19] & 7) == 4 ? fields[19] - 4 : 0;
+         fields[58] = fields[56] + 6;
          fields[59] = 1;
       }
       /* Native403 runtime gathers share X/Y=4/0, offset/layer=2 and

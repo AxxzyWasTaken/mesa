@@ -23656,8 +23656,9 @@ TEST_F(AGX3PackBinary, Shadow2DArrayRegisterLodUsesDisjointBanks)
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_TRUE(b->shader->agx3_staging_known);
-      /* AGX3D keeps its fixed eight-half record. */
-      EXPECT_EQ(b->shader->agx3_staging_halfs, c.agx3d ? 8u : 16u);
+      /* All three encodings (AGX3B, AGX3C, AGX3D) assign disjoint 8-half banks. */
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 16u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
    }
 }
 
@@ -26231,6 +26232,81 @@ TEST_F(AGX3PackBinary, G18GRotatedBindingSamplesIssueAsyncWithoutBarrier)
                                want_bytes + want_len),
                    code.end())
             << "missing rotated SMP for slot " << (s + 1);
+      }
+   }
+}
+
+/* G18G 2D_ARRAY binding samples (colour and shadow, implicit or register LOD)
+ * rotate their 8-half blocks by scoreboard slot (Y = base, layer/LOD = base+2,
+ * X = base+4, shadow ref = base+6 for base = 8 * (slot - 1)) and overlap in
+ * flight without draining before or stalling after each sample. */
+TEST_F(AGX3PackBinary, G18GRotated2DArraySamplesIssueAsyncWithoutBarrier)
+{
+   for (bool shadow : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "shadow=" << shadow);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 63;
+
+      agx_index tex = agx_register(0, AGX_SIZE_64);
+      tex.cache = true;
+      agx_index smp = agx_register(2, AGX_SIZE_64);
+      smp.cache = true;
+      agx_index ref = agx_register(14, AGX_SIZE_32);
+
+      for (unsigned s = 0; s < 2; ++s) {
+         agx_index dst = agx_register(32 + 8 * s, AGX_SIZE_32);
+         dst.channels_m1 = shadow ? 0 : 3;
+         agx_index coord = agx_register(16 + 8 * s, AGX_SIZE_32);
+         coord.channels_m1 = 2;
+         coord.discard = true;
+         agx_index cmp = shadow ? ref : agx_null();
+         if (shadow)
+            cmp.discard = (s == 1);
+         auto *I = agx_texture_sample_to(
+            b, dst, coord, agx_immediate(0), agx_immediate(0), tex, smp, cmp,
+            AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD, 0, false, shadow, false,
+            AGX_GATHER_NONE, false);
+         I->mask = shadow ? 0x1 : 0xf;
+      }
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 16u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      for (unsigned s = 0; s < 2; ++s) {
+         struct agx3_tex_sample_desc want = {};
+         want.g18g = true;
+         want.dest = 32 + 8 * s;
+         want.coord = 8 * s + AGX3_TEX_G18G_ARRAY_X;
+         want.width = AGX3_TEX_W32;
+         want.mask = shadow ? 0x1 : 0xf;
+         want.texture_kind = AGX3_TEX_OPERAND_REGISTER;
+         want.sampler_kind = AGX3_TEX_OPERAND_REGISTER;
+         want.texture_value = 0;
+         want.sampler_value = 2;
+         want.lod = AGX3_TEX_LOD_AUTO;
+         want.array = true;
+         want.shadow = shadow;
+         want.slot = s + 1;
+         want.wait_mask = 1u << s;
+         want.coord_kill = true;
+         want.final = (s == 1);
+         want.sample_group_nonterminal = (s == 0);
+         want.sample_group_end = (s == 1);
+         want.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+
+         uint8_t want_bytes[AGX3_TEX_MAX_LENGTH], want_len = 0;
+         ASSERT_TRUE(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &want,
+                                            want_bytes, &want_len));
+         EXPECT_NE(std::search(code.begin(), code.end(), want_bytes,
+                               want_bytes + want_len),
+                   code.end())
+            << "missing rotated 2D_ARRAY SMP for slot " << (s + 1);
       }
    }
 }
