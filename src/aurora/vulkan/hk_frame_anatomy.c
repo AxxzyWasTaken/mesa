@@ -690,11 +690,22 @@ hk_frame_anatomy_dump_nir(struct hk_device *dev, const struct hk_shader *shader,
    }
 }
 
+static uint32_t
+hk_fa_shader_hash(const struct hk_shader *s)
+{
+   if (s->anatomy_hash_valid)
+      return s->anatomy_hash;
+
+   /* Device initialization builds some shaders before the profiler starts. */
+   return s->code_size && s->code_ptr
+             ? _mesa_hash_data(s->code_ptr, s->code_size) : 0;
+}
+
 static void
 hk_fa_dump_fs(struct hk_frame_anatomy *fa, uint32_t hash,
               const struct hk_shader *fs, const char *prefix)
 {
-   if (!fa->dump_dir || !fs->code_size)
+   if (!fa->dump_dir || !fs->code_ptr || !fs->code_size)
       return;
 
    simple_mtx_lock(&fa->lock);
@@ -821,8 +832,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *fs = cs->anatomy_fs[i].fs;
       const struct agx2_stats *st = &fs->b.info.stats;
-      const uint32_t hash =
-         fs->code_size ? _mesa_hash_data(fs->code_ptr, fs->code_size) : 0;
+      const uint32_t hash = hk_fa_shader_hash(fs);
       hk_fa_dump_fs(fa, hash, fs, "fs");
       HK_FA_APPEND(" fs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:ss%u", hash,
                    cs->anatomy_fs[i].draws, st->instrs, st->gprs, st->threads,
@@ -836,8 +846,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_vs[i].vs; ++i) {
       const struct hk_shader *vs = cs->anatomy_vs[i].vs;
       const struct agx2_stats *st = &vs->b.info.stats;
-      const uint32_t hash =
-         vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+      const uint32_t hash = hk_fa_shader_hash(vs);
       hk_fa_dump_fs(fa, hash, vs, "vs");
       HK_FA_APPEND(" vs=%08x:d%u:i%u:g%u:t%u:sp%u", hash,
                    cs->anatomy_vs[i].draws, st->instrs, st->gprs, st->threads,
@@ -1048,8 +1057,7 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
       const struct hk_shader *prog = cs->anatomy_fs[i].fs;
       const struct agx2_stats *st = &prog->b.info.stats;
-      const uint32_t hash = prog->code_size
-         ? _mesa_hash_data(prog->code_ptr, prog->code_size) : 0;
+      const uint32_t hash = hk_fa_shader_hash(prog);
       if (fa)
          hk_fa_dump_fs(fa, hash, prog, "cs");
       HK_FA_FMT(" cs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:n%" PRIu64 ":w%" PRIu64

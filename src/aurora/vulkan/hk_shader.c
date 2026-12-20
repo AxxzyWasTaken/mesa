@@ -14818,6 +14818,7 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
       cfg.texture_state_register_count = shader->b.info.texture_state_count;
    }
 
+   hk_shader_init_anatomy_hash(shader, shader->code_ptr, dev->frame_anatomy != NULL);
    hk_shader_alias_bo_code(shader);
 
    return VK_SUCCESS;
@@ -18752,6 +18753,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    part->binary = NULL;
    s->code_ptr = s->b.binary;
    s->code_size = s->b.info.binary_size;
+   hk_shader_init_anatomy_hash(s, s->code_ptr, dev->frame_anatomy != NULL);
    s->code_is_bo_mapped = false;
    s->bo = NULL;
    s->bo_offset = 0;
@@ -31023,6 +31025,7 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
    variant->b = *part;
    variant->b.binary = NULL;
    variant->code_size = part->info.binary_size;
+   hk_shader_init_anatomy_hash(variant, part->binary, dev->frame_anatomy != NULL);
    variant->compiled = true;
    variant->bo = hk_code_alloc(dev, variant->code_size, &variant->bo_offset);
    if (!variant->bo)

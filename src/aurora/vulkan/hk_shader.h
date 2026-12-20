@@ -460,9 +460,11 @@ struct hk_shader {
 
    const void *code_ptr;
    uint32_t code_size;
+   uint32_t anatomy_hash;
    /* The import's recipe, link and record when info.agx_import. */
    struct hk_agx_import_data *agx_import;
    bool code_is_bo_mapped;
+   bool anatomy_hash_valid;
 
    const void *data_ptr;
    uint32_t data_size;
@@ -546,6 +548,23 @@ struct hk_shader {
    size_t fs2cs_nir_size;
    uint64_t fs2cs_id;
 };
+
+/* Hash the CPU copy before upload can replace it with a BO mapping. Keep
+ * this diagnostic alongside the immutable binary, never in the disk cache.
+ * A layout variant can inherit the API shader's state but replace its code.
+ */
+static inline void
+hk_shader_init_anatomy_hash(struct hk_shader *s, const void *code, bool enabled)
+{
+   /* The profiler is selected once at device creation. Disabled devices
+    * never populate these fields, including on copied layout variants. */
+   if (likely(!enabled))
+      return;
+
+   s->anatomy_hash_valid = code && s->code_size;
+   if (s->anatomy_hash_valid)
+      s->anatomy_hash = _mesa_hash_data(code, s->code_size);
+}
 
 static inline uint64_t
 hk_shader_code_va(const struct hk_shader *s)
