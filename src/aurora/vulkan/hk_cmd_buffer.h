@@ -2192,6 +2192,9 @@ struct hk_graphics_state {
     * hk_g17p_build_native_bind_tail(). */
    struct {
       struct agx_ppp_hal200_fragment_fields fs_fields;
+      /* Cached 28-byte HAL200 FS PPP record from the last build; words [4..5]
+       * hold the stage_program pair and are patched inline on FS-only updates. */
+      uint32_t fs_record_words[7];
       /* The state block of the last build or memo rebuild: CPU copy, its
        * compact address and size. */
       const uint8_t *state_cpu;
@@ -6882,20 +6885,51 @@ hk_ppp_record_cache_slot(const void *bytes, uint8_t length)
 }
 
 static inline bool
-hk_ppp_record_cache_lookup(const struct hk_cmd_buffer *cmd, const void *bytes,
-                           uint8_t length, uint64_t *gpu_out)
+hk_ppp_record_cache_lookup_slot(const struct hk_cmd_buffer *cmd,
+                                const void *bytes, uint8_t length,
+                                uint32_t *slot_out, uint64_t *gpu_out)
 {
-   if (!cmd->used_ppp_record_cache || !length ||
-       length > HK_PPP_RECORD_MAX_BYTES)
+   if (unlikely(!length || length > HK_PPP_RECORD_MAX_BYTES)) {
+      *slot_out = HK_PPP_RECORD_CACHE_SIZE;
+      return false;
+   }
+
+   const uint32_t slot = hk_ppp_record_cache_slot(bytes, length);
+   *slot_out = slot;
+   if (!cmd->used_ppp_record_cache)
       return false;
 
-   const struct hk_ppp_record_cache_entry *e =
-      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
+   const struct hk_ppp_record_cache_entry *e = &cmd->ppp_record_cache[slot];
    if (e->valid && e->length == length && memcmp(e->bytes, bytes, length) == 0) {
       *gpu_out = e->gpu_addr;
       return true;
    }
    return false;
+}
+
+static inline void
+hk_ppp_record_cache_insert_slot(struct hk_cmd_buffer *cmd, uint32_t slot,
+                                const void *bytes, uint8_t length,
+                                uint64_t gpu_addr)
+{
+   if (unlikely(!gpu_addr || slot >= HK_PPP_RECORD_CACHE_SIZE || !length ||
+                length > HK_PPP_RECORD_MAX_BYTES))
+      return;
+
+   struct hk_ppp_record_cache_entry *e = &cmd->ppp_record_cache[slot];
+   e->gpu_addr = gpu_addr;
+   e->length = length;
+   e->valid = 1;
+   memcpy(e->bytes, bytes, length);
+   cmd->used_ppp_record_cache = true;
+}
+
+static inline bool
+hk_ppp_record_cache_lookup(const struct hk_cmd_buffer *cmd, const void *bytes,
+                           uint8_t length, uint64_t *gpu_out)
+{
+   uint32_t slot;
+   return hk_ppp_record_cache_lookup_slot(cmd, bytes, length, &slot, gpu_out);
 }
 
 static inline void
@@ -6905,13 +6939,8 @@ hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
    if (!gpu_addr || !length || length > HK_PPP_RECORD_MAX_BYTES)
       return;
 
-   struct hk_ppp_record_cache_entry *e =
-      &cmd->ppp_record_cache[hk_ppp_record_cache_slot(bytes, length)];
-   e->gpu_addr = gpu_addr;
-   e->length = length;
-   e->valid = 1;
-   memcpy(e->bytes, bytes, length);
-   cmd->used_ppp_record_cache = true;
+   hk_ppp_record_cache_insert_slot(
+      cmd, hk_ppp_record_cache_slot(bytes, length), bytes, length, gpu_addr);
 }
 
 static inline uint32_t
@@ -7079,6 +7108,7 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    gfx->g17p_bind_tail.fs_record_in_tail_valid = false;
    gfx->g17p_bind_tail_memo.valid = false;
    gfx->g17p_bind_tail_memo.viewport_valid = false;
+   gfx->g17p_bind_tail_memo.fs_record_words[0] = 0;
    gfx->direct_draw_fast.valid = false;
    gfx->direct_draw_fast.unsupported_linked_vs = NULL;
    if (cmd->current_cs.gfx) {

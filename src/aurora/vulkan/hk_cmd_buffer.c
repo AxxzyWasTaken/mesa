@@ -1431,6 +1431,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
       cmd->state.gfx.g17p_bind_tail_memo.valid = false;
       cmd->state.gfx.g17p_bind_tail_memo.viewport_valid = false;
+      cmd->state.gfx.g17p_bind_tail_memo.fs_record_words[0] = 0;
       cmd->state.gfx.g17p_vdm_update_memo.valid = false;
       cmd->state.gfx.fast_link_vs.valid = false;
       cmd->state.gfx.fast_link_fs.valid = false;
