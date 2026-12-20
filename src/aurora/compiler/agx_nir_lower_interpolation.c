@@ -23,34 +23,17 @@
  * the coefficient vectors.
  */
 
-/* XXX: It's not clear what this is for, but seems necessary */
-static nir_def *
-cf_valid(nir_builder *b, nir_def *cf)
-{
-   nir_def *bit = nir_ieq_imm(b, nir_iand_imm(b, nir_channel(b, cf, 0), 1), 0);
-
-   /* XXX: Apple's compiler actually checks that the significand is nonzero and
-    * the exponent is 0 or 1. This is probably a typo -- it doesn't make any
-    * logical sense.  Presumably they just meant to check for denorms, so let's
-    * do that. Either way the tests pass.
-    */
-   nir_def *cf01 = nir_trim_vector(b, cf, 2);
-
-   /* Reduce the per-channel check to one boolean: interpolate_at_offset
-    * selects a scalar with it. A vec2 condition made bcsel produce a vec2,
-    * which nir_vec hid for wider loads but a single-component
-    * interpolateAtSample/Offset result stored it as-is and failed NIR
-    * validation (pipeline.*.misc.interpolate_at_sample_no_sample_shading).
-    */
-   return nir_ior(b, bit, nir_ball(b, nir_fisnormal(b, cf01)));
-}
-
+/*
+ * Apple GPU hardware encodes constant interpolation planes by storing the
+ * unscaled constant in C (channel 2) with a marker in A (channel 0): nonzero
+ * significand and biased exponent 0 or 1. Test that marker directly on both
+ * AGX2 and AGX3 so an ordinary plane with an axis-aligned zero derivative
+ * (e.g. horizontal/vertical lines where B == 0.0) and an odd-ULP A is never
+ * misclassified as constant.
+ */
 static nir_def *
 cf_constant_marker(nir_builder *b, nir_def *cf)
 {
-   /* Native HAL200 constant planes store unscaled C, with a nonzero
-    * significand and exponent 0 or 1 in A. Test the native marker directly
-    * so an ordinary coefficient with its low bit set remains a plane. */
    nir_def *a = nir_channel(b, cf, 0);
    nir_def *exponent_small =
       nir_ult_imm(b, nir_iand_imm(b, a, 0x7f800000), 0x01000000);
@@ -60,7 +43,7 @@ cf_constant_marker(nir_builder *b, nir_def *cf)
 
 static nir_def *
 interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
-                      bool perspective, bool native)
+                      bool perspective)
 {
    /* Get the coordinate of the pixel within the tile */
    nir_def *pixel_coords = nir_load_pixel_coord(b);
@@ -95,12 +78,8 @@ interpolate_at_offset(nir_builder *b, nir_def *cf, nir_def *offset,
       interp = nir_fdiv(b, interp, rhw);
    }
 
-   if (native)
-      return nir_bcsel(b, cf_constant_marker(b, cf), nir_channel(b, cf, 2),
-                       interp);
-
-   /* Replace invalid interpolations with the constant channel */
-   return nir_bcsel(b, cf_valid(b, cf), interp, nir_channel(b, cf, 2));
+   return nir_bcsel(b, cf_constant_marker(b, cf), nir_channel(b, cf, 2),
+                    interp);
 }
 
 static nir_def *
@@ -455,8 +434,7 @@ interpolate_channel(nir_builder *b, nir_intrinsic_instr *load,
 
       nir_def *interp = interpolate_at_offset(
          b, coefficients, bary->src[0].ssa,
-         nir_intrinsic_interp_mode(bary) != INTERP_MODE_NOPERSPECTIVE,
-         layer_as_varying);
+         nir_intrinsic_interp_mode(bary) != INTERP_MODE_NOPERSPECTIVE);
 
       return nir_f2fN(b, interp, load->def.bit_size);
    }
