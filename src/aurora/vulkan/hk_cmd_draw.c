@@ -10208,36 +10208,21 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
    return true;
 }
 
+static void hk_nir_passthrough_gs_native(nir_builder *b, const void *key);
+static void hk_nir_passthrough_gs_line_stipple(nir_builder *b, const void *key);
+static void hk_nir_passthrough_gs_conservative(nir_builder *b, const void *key);
+
 static struct hk_api_shader *
 hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
-                            hk_internal_builder_t builder, VkResult *result)
+                            const struct poly_passthrough_gs_key *gs,
+                            VkResult *result)
 {
-   /* Try to get the cached shader */
    struct hash_entry *ent = _mesa_hash_table_search(dev->kernels.ht, key);
    if (ent)
       return ent->data;
 
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, NULL);
-   builder(&b, key->key);
-
-   const struct vk_pipeline_robustness_state rs = {
-      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-   };
-
-   struct vk_shader_compile_info info = {
-      .stage = b.shader->info.stage,
-      .nir = b.shader,
-      .robustness = &rs,
-   };
-
-   hk_preprocess_nir_internal(dev->vk.physical, b.shader);
-
    struct hk_api_shader *s;
-   *result = hk_compile_shader(dev, &info, NULL, NULL, NULL, &s);
+   *result = hk_compile_meta_shader(dev, key, gs, &s);
    if (*result != VK_SUCCESS)
       return NULL;
 
@@ -10248,7 +10233,16 @@ hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
    size_t total_key_size = sizeof(*key) + key->key_size;
    void *cloned_key = ralloc_memdup(dev->kernels.ht, key, total_key_size);
 
-   _mesa_hash_table_insert(dev->kernels.ht, cloned_key, s);
+   /* Publish fully initialized state to all command recording threads. */
+   s->is_passthrough = true;
+   if (!cloned_key ||
+       !_mesa_hash_table_insert(dev->kernels.ht, cloned_key, s)) {
+      ralloc_free(cloned_key);
+      hk_api_shader_destroy(&dev->vk, &s->vk, NULL);
+      *result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      return NULL;
+   }
+
    return s;
 }
 
@@ -10256,23 +10250,26 @@ hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
  * an out-of-memory error under memory pressure.
  */
 struct hk_api_shader *
-hk_meta_shader(struct hk_device *dev, hk_internal_builder_t builder, void *data,
-               size_t data_size, VkResult *result)
+hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
+               const struct poly_passthrough_gs_key *gs, VkResult *result)
 {
+   static const hk_internal_builder_t builders[] = {
+      [HK_META_GS_NATIVE] = hk_nir_passthrough_gs_native,
+      [HK_META_GS_LINE_STIPPLE] = hk_nir_passthrough_gs_line_stipple,
+      [HK_META_GS_CONSERVATIVE] = hk_nir_passthrough_gs_conservative,
+   };
    *result = VK_SUCCESS;
-   size_t total_key_size = sizeof(struct hk_internal_key) + data_size;
-
-   struct hk_internal_key *key = alloca(total_key_size);
-   memset(key, 0, total_key_size);
-   key->builder = builder;
-   key->key_size = data_size;
-
-   if (data_size)
-      memcpy(key->key, data, data_size);
+   const size_t capacity =
+      1 + poly_passthrough_gs_key_size(gs->xfb_info.output_count);
+   const size_t size = sizeof(struct hk_internal_key) + capacity;
+   struct hk_internal_key *key = alloca(size);
+   memset(key, 0, size);
+   key->builder = builders[kind];
+   key->key_size = hk_meta_gs_pack_key(key->key, kind, gs);
+   assert(key->key_size <= capacity);
 
    simple_mtx_lock(&dev->kernels.lock);
-   struct hk_api_shader *s =
-      hk_build_meta_shader_locked(dev, key, builder, result);
+   struct hk_api_shader *s = hk_build_meta_shader_locked(dev, key, gs, result);
    simple_mtx_unlock(&dev->kernels.lock);
 
    return s;
@@ -23092,13 +23089,11 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
       VkResult result;
       struct hk_api_shader *cons = hk_meta_shader(
-         hk_cmd_buffer_device(cmd), hk_nir_passthrough_gs_conservative, key,
-         key_size, &result);
+         hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
       if (!cons) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
       }
-      cons->is_passthrough = true;
       if (gfx->conservative_gs != cons) {
          gfx->conservative_gs = cons;
          gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
@@ -23227,15 +23222,14 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    VkResult result;
    gs = hk_meta_shader(dev,
-                       conservative ? hk_nir_passthrough_gs_conservative
-                       : line_stipple ? hk_nir_passthrough_gs_line_stipple
-                                      : hk_nir_passthrough_gs_native,
-                       key, key_size, &result);
+                       conservative   ? HK_META_GS_CONSERVATIVE
+                       : line_stipple ? HK_META_GS_LINE_STIPPLE
+                                      : HK_META_GS_NATIVE,
+                       key, &result);
    if (!gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
-   gs->is_passthrough = true;
    const bool folded_gs = gfx->folded_gs;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
    gfx->folded_gs = folded_gs;
@@ -23313,13 +23307,12 @@ hk_handle_conservative_mesh_gs(struct hk_cmd_buffer *cmd)
    }
 
    VkResult result;
-   struct hk_api_shader *cons_gs = hk_meta_shader(
-      dev, hk_nir_passthrough_gs_conservative, key, key_size, &result);
+   struct hk_api_shader *cons_gs =
+      hk_meta_shader(dev, HK_META_GS_CONSERVATIVE, key, &result);
    if (!cons_gs) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
-   cons_gs->is_passthrough = true;
    if (gfx->conservative_gs != cons_gs) {
       gfx->conservative_gs = cons_gs;
       gfx->shaders_dirty |=

@@ -26,6 +26,7 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_identity_copy4.h"
+#include "hk_meta_gs_cache.h"
 #include "hk_nir_tensor_ops.h"
 #include "hk_pack_loop_bound.h"
 #include "hk_private.h"
@@ -1957,6 +1958,11 @@ VkResult hk_compile_shader(struct hk_device *dev,
                            const VkAllocationCallbacks *pAllocator,
                            struct hk_api_shader **shader_out);
 
+VkResult hk_compile_meta_shader(struct hk_device *dev,
+                                const struct hk_internal_key *key,
+                                const struct poly_passthrough_gs_key *gs,
+                                struct hk_api_shader **out);
+
 void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
                                 nir_shader *nir);
 
@@ -1969,8 +1975,9 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs);
 
 struct hk_api_shader *hk_meta_shader(struct hk_device *dev,
-                                     hk_internal_builder_t builder, void *data,
-                                     size_t data_size, VkResult *result);
+                                     enum hk_meta_gs_kind kind,
+                                     const struct poly_passthrough_gs_key *gs,
+                                     VkResult *result);
 struct spirv_to_nir_options
 hk_get_spirv_options(struct vk_physical_device *vk_pdev,
                      mesa_shader_stage stage,

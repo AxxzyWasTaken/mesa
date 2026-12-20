@@ -1207,6 +1207,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=disk_cache_get', '-Wl,--wrap=disk_cache_put',
+      '-Wl,--wrap=disk_cache_compute_key',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_sampler_minmax', executable('hk_sampler_minmax_test',
     files('tests/test-hk-sampler-minmax.c'),

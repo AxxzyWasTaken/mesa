@@ -26,7 +26,9 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "poly/nir/poly_nir.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
 #include "vk_graphics_state.h"
 
 #define CHECK(x)                                                               \
@@ -1550,6 +1552,209 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    fixture_fini(&f);
 }
 
+#ifdef ENABLE_SHADER_CACHE
+/* A single in-memory slot, independent of the user's system cache. Return its
+ * contents even for the wrong key to exercise rejection of misplaced records.
+ */
+static struct {
+   cache_key key;
+   void *data;
+   size_t size;
+   unsigned gets, puts;
+} cache_slot;
+
+void __wrap_disk_cache_compute_key(struct disk_cache *, const void *, size_t,
+                                   cache_key);
+void *__wrap_disk_cache_get(struct disk_cache *, const cache_key, size_t *);
+void __wrap_disk_cache_put(struct disk_cache *, const cache_key, const void *,
+                           size_t, struct cache_item_metadata *);
+
+void
+__wrap_disk_cache_compute_key(struct disk_cache *cache, const void *data,
+                              size_t size, cache_key key)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   CHECK(size >= sizeof(cache_key));
+   memcpy(key, data, sizeof(cache_key));
+}
+
+void *
+__wrap_disk_cache_get(struct disk_cache *cache, const cache_key key,
+                      size_t *size)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   ++cache_slot.gets;
+   memcpy(cache_slot.key, key, sizeof(cache_key));
+   if (!cache_slot.data)
+      return NULL;
+
+   void *copy = malloc(cache_slot.size);
+   CHECK(copy);
+   *size = cache_slot.size;
+   memcpy(copy, cache_slot.data, cache_slot.size);
+   return copy;
+}
+
+void
+__wrap_disk_cache_put(struct disk_cache *cache, const cache_key key,
+                      const void *data, size_t size,
+                      struct cache_item_metadata *metadata)
+{
+   CHECK(cache == (struct disk_cache *)&cache_slot);
+   CHECK(!memcmp(key, cache_slot.key, sizeof(cache_key)));
+   ++cache_slot.puts;
+   free(cache_slot.data);
+   cache_slot.data = malloc(size);
+   CHECK(cache_slot.data);
+   memcpy(cache_slot.data, data, size);
+   cache_slot.size = size;
+}
+
+static void
+test_generated_gs_keys(void)
+{
+   const size_t size = poly_passthrough_gs_key_size(1);
+   struct poly_passthrough_gs_key *gs = calloc(1, size);
+   uint8_t *first = malloc(1 + size);
+   uint8_t *next = malloc(1 + size);
+   CHECK(gs && first && next);
+   gs->prim = MESA_PRIM_TRIANGLES;
+   gs->xfb_info.output_count = 1;
+   const size_t n = hk_meta_gs_pack_key(first, HK_META_GS_NATIVE, gs);
+   CHECK(n <= size + 1);
+
+   /* Poison only padding between the XFB buffer index and offset. */
+   nir_xfb_output_info *out = &gs->xfb_info.outputs[0];
+   memset((uint8_t *)out + sizeof(out->buffer), 0xa5,
+          offsetof(nir_xfb_output_info, offset) - sizeof(out->buffer));
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(!memcmp(first, next, n));
+
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_CONSERVATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->prim = MESA_PRIM_LINES;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   gs->prim = MESA_PRIM_TRIANGLES;
+   out->offset = 4;
+   CHECK(hk_meta_gs_pack_key(next, HK_META_GS_NATIVE, gs) == n);
+   CHECK(memcmp(first, next, n));
+   free(next);
+   free(first);
+   free(gs);
+}
+
+static void
+test_generated_gs_cache(void)
+{
+   struct poly_passthrough_gs_key gs = {
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = VARYING_BIT_POS | VARYING_BIT_VAR(0),
+   };
+   for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+      gs.output_components[i] = 4;
+      gs.output_types[i] = nir_type_uint32;
+   }
+
+   /* Each iteration has a fresh device and kernel table. The cache wrapper
+    * deliberately hands back the previous entry even when the key changes.
+    */
+   enum {
+      COLD,
+      WARM,
+      CORRUPT,
+      SHORT,
+      TRUNCATED,
+      TRAILING,
+      WRONG_STAGE,
+      OTHER_SHADER,
+      OTHER_FEATURES,
+      CONSERVATIVE,
+      CONSERVATIVE_HIT,
+      STIPPLE,
+      STIPPLE_HIT,
+      NO_CACHE,
+      DISABLED,
+   };
+   enum hk_meta_gs_kind kind = HK_META_GS_NATIVE;
+   for (unsigned i = COLD; i <= DISABLED; ++i) {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G17S);
+      CHECK(hk_init_internal_shaders(&f.dev->kernels) == VK_SUCCESS);
+      if (i != NO_CACHE)
+         f.pdev->vk.disk_cache = (struct disk_cache *)&cache_slot;
+      CHECK(setenv("MESA_SHADER_CACHE_DISABLE",
+                   i == DISABLED ? "true" : "false", 1) == 0);
+      f.dev->vk.enabled_features.depthClipControl = i >= OTHER_FEATURES;
+
+      uint8_t *data = cache_slot.data;
+      if (i == CORRUPT)
+         data[cache_slot.size / 2] ^= 1;
+      if (i == SHORT)
+         cache_slot.size = 1;
+      if (i == TRUNCATED) {
+         /* Exercise a short read inside the shader deserializer too. */
+         cache_slot.size--;
+         const size_t payload = cache_slot.size - sizeof(blake3_hash);
+         hk_meta_gs_digest(cache_slot.key, data, payload, data + payload);
+      }
+      if (i == TRAILING) {
+         /* Valid digest, extra byte after the shader: reject after upload. */
+         const size_t payload = cache_slot.size - sizeof(blake3_hash);
+         data = realloc(data, ++cache_slot.size);
+         CHECK(data);
+         cache_slot.data = data;
+         data[payload] = 0;
+         hk_meta_gs_digest(cache_slot.key, data, payload + 1,
+                           data + payload + 1);
+      }
+      if (i == WRONG_STAGE)
+         data[0] = MESA_SHADER_COMPUTE;
+      if (i == OTHER_SHADER)
+         gs.outputs |= VARYING_BIT_VAR(1);
+      if (i == CONSERVATIVE)
+         kind = HK_META_GS_CONSERVATIVE;
+      if (i == STIPPLE) {
+         gs.prim = MESA_PRIM_LINES;
+         kind = HK_META_GS_LINE_STIPPLE;
+      }
+
+      cache_key previous;
+      memcpy(previous, cache_slot.key, sizeof(previous));
+      cache_slot.gets = cache_slot.puts = 0;
+      VkResult result;
+      struct hk_api_shader *s = hk_meta_shader(f.dev, kind, &gs, &result);
+      CHECK(result == VK_SUCCESS && s && s->is_passthrough);
+      CHECK(s->vk.stage == MESA_SHADER_GEOMETRY && !s->folded_passthrough_gs);
+      CHECK(hk_meta_shader(f.dev, kind, &gs, &result) == s);
+      CHECK(result == VK_SUCCESS);
+      const bool hit = i == WARM || i == CONSERVATIVE_HIT || i == STIPPLE_HIT;
+      const bool enabled = i != NO_CACHE && i != DISABLED;
+      CHECK(cache_slot.gets == enabled);
+      CHECK(cache_slot.puts == (!hit && enabled));
+      if (i != COLD && enabled) {
+         const bool changed = i == OTHER_SHADER || i == OTHER_FEATURES ||
+                              i == CONSERVATIVE || i == STIPPLE;
+         CHECK((memcmp(previous, cache_slot.key, sizeof(previous)) != 0) ==
+               changed);
+      }
+      if (hit) {
+         struct blob blob;
+         blob_init(&blob);
+         CHECK(s->vk.ops->serialize(&f.dev->vk, &s->vk, &blob));
+         CHECK(!blob.out_of_memory);
+         CHECK(blob.size + sizeof(blake3_hash) == cache_slot.size);
+         CHECK(!memcmp(blob.data, cache_slot.data, blob.size));
+         blob_finish(&blob);
+      }
+      hk_destroy_internal_shaders(f.dev, &f.dev->kernels, false);
+      fixture_fini(&f);
+   }
+   free(cache_slot.data);
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+}
+#endif
+
 int
 main(void)
 {
@@ -1567,6 +1772,11 @@ main(void)
 
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_e2e_compile_and_bind(chips[i], h_disabled[i]);
+
+#ifdef ENABLE_SHADER_CACHE
+   test_generated_gs_keys();
+   test_generated_gs_cache();
+#endif
 
    glsl_type_singleton_decref();
    printf("PASS: hk_fold_passthrough_gs\n");

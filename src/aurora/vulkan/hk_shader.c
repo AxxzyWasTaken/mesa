@@ -24177,6 +24177,133 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                                enum hk_deser_emulation_mode emu_mode,
                                struct vk_shader **shader_out);
 
+/* Generated geometry shaders have fixed robustness and no application
+ * pipeline or layout. hk_cache_identity() already partitions the disk cache
+ * by build, chip and revision, compiler options and kernel features.
+ */
+static void
+hk_meta_gs_key(struct hk_device *dev, const struct hk_internal_key *key,
+               cache_key out)
+{
+   static const char tag[] = "hk generated gs v1";
+   const struct vk_features *features = &dev->vk.enabled_features;
+   const uint32_t options[] = {
+      hk_shader_binary_version(dev->dev.chip),
+      hk_make_feature_key(features),
+      features->meshShader,
+      features->stippledBresenhamLines,
+      features->sparseResidencyBuffer,
+      features->legacyVertexAttributes,
+      features->rayTracingPositionFetch,
+      hk_sparse_bda_guarded(dev),
+   };
+
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, options, sizeof(options));
+   /* Exclude the process-local builder pointer in the header. */
+   _mesa_blake3_update(&ctx, key->key, key->key_size);
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(hk_device_physical(dev)->vk.disk_cache, hash,
+                          sizeof(hash), out);
+}
+
+static struct hk_api_shader *
+hk_meta_gs_load(struct hk_device *dev, const cache_key key)
+{
+   size_t size;
+   uint8_t *data =
+      disk_cache_get(hk_device_physical(dev)->vk.disk_cache, key, &size);
+   if (!data)
+      return NULL;
+
+   size = hk_meta_gs_payload_size(key, data, size);
+   if (!size) {
+      free(data);
+      return NULL;
+   }
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, data, size);
+   struct vk_shader *vk_shader = NULL;
+   VkResult result = hk_deserialize_api_shader_impl(
+      &dev->vk, &reader, hk_shader_binary_version(dev->dev.chip), NULL, false,
+      HK_DESER_EMU_EXACT, &vk_shader);
+   const bool complete = !reader.overrun && reader.current == reader.end;
+   free(data);
+   if (result != VK_SUCCESS)
+      return NULL;
+
+   struct hk_api_shader *s = container_of(vk_shader, struct hk_api_shader, vk);
+   if (!complete || s->vk.stage != MESA_SHADER_GEOMETRY ||
+       s->folded_passthrough_gs || !hk_main_gs_variant(s)->compiled ||
+       !s->variants[HK_GS_VARIANT_RAST].compiled) {
+      hk_api_shader_destroy(&dev->vk, vk_shader, NULL);
+      return NULL;
+   }
+
+   return s;
+}
+
+VkResult
+hk_compile_meta_shader(struct hk_device *dev,
+                       const struct hk_internal_key *input,
+                       const struct poly_passthrough_gs_key *gs,
+                       struct hk_api_shader **out)
+{
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   /* Mesa may still return a cache object for application callbacks when
+    * the on-disk cache is disabled. Skip serialization in that case too.
+    */
+   if (cache && debug_get_bool_option("MESA_SHADER_CACHE_DISABLE", false))
+      cache = NULL;
+
+   cache_key key;
+   if (cache) {
+      hk_meta_gs_key(dev, input, key);
+      *out = hk_meta_gs_load(dev, key);
+      if (*out)
+         return VK_SUCCESS;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, NULL);
+   input->builder(&b, gs);
+
+   const struct vk_pipeline_robustness_state rs = {
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+   };
+
+   struct vk_shader_compile_info info = {
+      .stage = b.shader->info.stage,
+      .nir = b.shader,
+      .robustness = &rs,
+   };
+
+   hk_preprocess_nir_internal(dev->vk.physical, b.shader);
+   VkResult result = hk_compile_shader(dev, &info, NULL, NULL, NULL, out);
+   if (result != VK_SUCCESS || !cache)
+      return result;
+
+   struct blob blob;
+   blob_init(&blob);
+   if (hk_api_shader_serialize(&dev->vk, &(*out)->vk, &blob) &&
+       !blob.out_of_memory) {
+      blake3_hash hash;
+      hk_meta_gs_digest(key, blob.data, blob.size, hash);
+      blob_write_bytes(&blob, hash, sizeof(hash));
+      if (!blob.out_of_memory)
+         disk_cache_put(cache, key, blob.data, blob.size, NULL);
+   }
+   blob_finish(&blob);
+   return VK_SUCCESS;
+}
+
 static struct hk_border_source *
 hk_border_source_clone(const struct hk_border_source *from);
 
@@ -27007,7 +27134,11 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
 
    const uint32_t code_size = blob_read_uint32(blob);
    const uint32_t data_size = blob_read_uint32(blob);
-   if (blob->overrun)
+   /* Validate both ranges before allocating or uploading either one. */
+   const uint64_t payload_size = (uint64_t)code_size + data_size;
+   if (blob->overrun || payload_size > (uint64_t)(blob->end - blob->current) ||
+       (!absent && !code_size &&
+        (b_info.has_preamble || b_info.rodata.size_16)))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    /* A shader with native ray queries runs against the device's ray-query
