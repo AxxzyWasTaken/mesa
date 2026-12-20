@@ -2421,8 +2421,6 @@ test_cdm_stream_has_images_reset_after_full_flush(void)
 static void
 test_cdm_war_exec_only_narrowing(void)
 {
-   hk_cdm_war_exec_only_set_for_test(1);
-
    struct hk_image plain_img = {0};
    plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
    plain_img.vk.usage =
@@ -2500,8 +2498,8 @@ test_cdm_war_exec_only_narrowing(void)
 
    /* 1. AGX3 (G17P & M5 G17G): pure-WAR with cdm_stream_has_images == true
     *    keeps weak ordering record, preserves cdm_stream_has_images and
-    *    existing strong_flush_end, while subsequent RAW/WAW flushes and
-    *    HK_CDM_WAR_EXEC_ONLY=0 restores full flags=5 flush. */
+    *    existing strong_flush_end, while subsequent RAW/WAW and
+    *    FULLCDMBARRIER emit full flags=5 flushes. */
    const struct {
       enum agx_chip chip;
       unsigned gen;
@@ -2557,16 +2555,7 @@ test_cdm_war_exec_only_narrowing(void)
       assert(f.cs.strong_flush_end == f.cs.current);
       assert(f.cs.stats.flushes == 1);
 
-      /* Escape hatch HK_CDM_WAR_EXEC_ONLY=0 forces flags=5 flush on WAR. */
-      hk_cdm_war_exec_only_set_for_test(0);
-      agx3_reset_cs_with_weak_barrier(&f);
-      f.cmd.state.cs.cdm_stream_has_images = true;
-      hk_CmdPipelineBarrier2(cb, &war_img_dep);
-      assert(f.cs.strong_flush_end == f.cs.current);
-      assert(f.cs.stats.flushes == 1);
-      hk_cdm_war_exec_only_set_for_test(1);
-
-      /* FULLCDMBARRIER also forces flags=5 flush on WAR. */
+      /* FULLCDMBARRIER forces flags=5 flush on WAR. */
       f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
       agx3_reset_cs_with_weak_barrier(&f);
       hk_CmdPipelineBarrier2(cb, &war_img_dep);
@@ -2580,7 +2569,7 @@ test_cdm_war_exec_only_narrowing(void)
 
    /* 2. AGX2 (G14X): pure-WAR narrows to 0x170 even with image launches,
     *    preserves cdm_stream_has_images and existing strong_flush_end, while
-    *    RAW/WAW/visibility/merged barriers and HK_CDM_WAR_EXEC_ONLY=0 keep 0x1ff. */
+    *    RAW/WAW/visibility/merged barriers keep 0x1ff. */
    {
       struct fixture f;
       struct agx_shader_info img = make_compute_shader_info(true);
@@ -2656,18 +2645,6 @@ test_cdm_war_exec_only_narrowing(void)
       emit_launch(&f, &img);
       assert(*pre_b == barrier_record(0x1ffu));
       fixture_fini(&f);
-
-      /* Escape hatch HK_CDM_WAR_EXEC_ONLY=0 restores 0x1ff on AGX2 WAR. */
-      hk_cdm_war_exec_only_set_for_test(0);
-      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
-      emit_launch(&f, &img);
-      after_l1 = f.cs.current;
-      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_img_dep));
-      assert(f.cmd.state.cs.cdm_barrier_full_needed);
-      emit_launch(&f, &img);
-      assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
-      fixture_fini(&f);
-      hk_cdm_war_exec_only_set_for_test(-1);
    }
 }
 
@@ -3045,8 +3022,8 @@ test_wave7_cdm_flush_narrowing(void)
       assert(f.cs.strong_flush_end == f.cs.current);
       assert(f.cs.stats.flushes == 1);
 
-      /* 2e. Negative guards: MEMORY_READ, HOST, alias_scope, layout change,
-       * FULLCDMBARRIER, and HK_CDM_FLUSH_NARROW=0 MUST all emit strong flushes. */
+      /* 2e. Negative guards: MEMORY_READ, HOST, and alias_scope MUST all emit
+       * strong flushes. */
       VkMemoryBarrier2 mem_read_mb = wukong_mb;
       mem_read_mb.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
       VkDependencyInfo mem_read_dep = {
@@ -3079,23 +3056,13 @@ test_wave7_cdm_flush_narrowing(void)
          p_atomic_set(&f.dev.alias_live, 0);
       }
 
-      hk_cdm_flush_narrow_set_for_test(0);
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &wukong_dep);
-      assert(f.cs.strong_flush_end == f.cs.current);
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &vdm_war_dep);
-      assert(f.cs.strong_flush_end == f.cs.current);
-      assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
-      hk_cdm_flush_narrow_set_for_test(1);
-
       util_dynarray_fini(&f.cmd.alias_sites);
       simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
       fixture_fini(&f);
    }
 
    /* 3. AGX2 (G13G/G14X): pure WAR & VDM-batched WAR narrowing +
-    * preserve_strong_flush negative guard + HK_CDM_FLUSH_NARROW=0 revert. */
+    * preserve_strong_flush negative guard. */
    static const struct {
       enum agx_chip chip;
       unsigned gen;
@@ -3158,13 +3125,6 @@ test_wave7_cdm_flush_narrowing(void)
       hk_dispatch_with_usc(&f.dev, &f.cs, &img_shader, 0, grid, wg);
       assert(*strong_word == default_word);
 
-      /* Negative: HK_CDM_FLUSH_NARROW=0 forces full word on WAR barrier. */
-      hk_cdm_flush_narrow_set_for_test(0);
-      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_dep));
-      assert(f.cmd.state.cs.cdm_barrier_full_needed);
-      assert(!f.cmd.state.cs.cdm_barrier_war_only);
-      hk_cdm_flush_narrow_set_for_test(1);
-
       /* Negative: RAW barrier on image stream MUST request full word. */
       VkMemoryBarrier2 raw_mb = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -3184,8 +3144,6 @@ test_wave7_cdm_flush_narrowing(void)
 
       fixture_fini(&f);
    }
-
-   hk_cdm_flush_narrow_set_for_test(-1);
 }
 
 static void

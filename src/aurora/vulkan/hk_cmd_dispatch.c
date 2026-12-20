@@ -1282,10 +1282,9 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
          return false;
       }
       const bool war_exec_only =
-         hk_cdm_war_exec_only_enabled() && !host_barrier &&
-         !(hk_cdm_flush_narrow_enabled() && !gfx_open
-              ? hk_dependency_needs_cdm_cache_flush(cmd, dep)
-              : hk_dependency_needs_cache_flush(cmd, dep));
+         !host_barrier &&
+         !(!gfx_open ? hk_dependency_needs_cdm_cache_flush(cmd, dep)
+                     : hk_dependency_needs_cache_flush(cmd, dep));
       if (!cmd->state.cs.cdm_barrier_pending) {
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = false;
@@ -2591,8 +2590,7 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
     * AS data plus coherent SSBO/UBO inputs, so they need not flush unless they
     * also read images/textures below. */
    if (s->b.info.uses_ray_traversal) {
-      if (!hk_cdm_flush_narrow_enabled() ||
-          cmd->state.cs.cdm_stream_has_as_build ||
+      if (cmd->state.cs.cdm_stream_has_as_build ||
           cmd->state.as_build_recording)
          return true;
    }
@@ -2603,9 +2601,6 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
       s->b.info.uses_txf || (linked && linked->b.uses_txf);
    if (!reads_any_texture)
       return false;
-
-   if (!hk_cdm_flush_narrow_enabled())
-      return true;
 
    /* Optimal 1D/2D/3D/Cube texture reads cannot legally observe bytes written
     * via a VkBuffer SSBO store; only linear shader images can share memory

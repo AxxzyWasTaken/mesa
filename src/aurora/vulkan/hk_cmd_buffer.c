@@ -2685,44 +2685,6 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * zeroed metadata does not decode as zero), so layout-only/WAR transitions
  * without availability or visibility accesses do not require a strong cache
  * flush. */
-static int hk_cdm_war_exec_only_cache = -1;
-
-bool
-hk_cdm_war_exec_only_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_cdm_war_exec_only_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_CDM_WAR_EXEC_ONLY", true) ? 1 : 0;
-      p_atomic_set(&hk_cdm_war_exec_only_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_cdm_war_exec_only_set_for_test(int value)
-{
-   p_atomic_set(&hk_cdm_war_exec_only_cache, value);
-}
-
-static int hk_cdm_flush_narrow_cache = -1;
-
-bool
-hk_cdm_flush_narrow_enabled(void)
-{
-   int v = p_atomic_read_relaxed(&hk_cdm_flush_narrow_cache);
-   if (unlikely(v < 0)) {
-      v = debug_get_bool_option("HK_CDM_FLUSH_NARROW", true) ? 1 : 0;
-      p_atomic_set(&hk_cdm_flush_narrow_cache, v);
-   }
-   return v != 0;
-}
-
-void
-hk_cdm_flush_narrow_set_for_test(int value)
-{
-   p_atomic_set(&hk_cdm_flush_narrow_cache, value);
-}
-
 static bool
 hk_dependency_needs_cache_flush_impl(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info,
@@ -3498,7 +3460,6 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
    }
-   const bool narrow = hk_cdm_flush_narrow_enabled();
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
@@ -3507,10 +3468,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
       (cs->sync.kind & HK_SYNC_GFX);
    const bool no_cache_flush =
-      hk_cdm_war_exec_only_enabled() &&
       !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
-      !(narrow && !gfx_open && !fs2cs_stream
+      !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
            : hk_dependency_needs_cache_flush(cmd, pDependencyInfo));
    const bool disjoint_fs2cs_att_only =
@@ -3527,15 +3487,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                     HK_SYNC_GFX_VTX_UBO)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool xfer_blocks_weak =
-      !narrow
-         ? hk_sync_xfer_pending(&cmd->sync)
-         : ((cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx);
-   uint32_t ssbo_barrier_flags = 0;
-   if (narrow) {
-      if (!init)
-         ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES;
-      ssbo_barrier_flags |= HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS;
-   }
+      (cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx;
+   const uint32_t ssbo_barrier_flags =
+      HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
+      (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0);
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&

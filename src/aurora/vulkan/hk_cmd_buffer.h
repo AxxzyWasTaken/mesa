@@ -7433,16 +7433,6 @@ void *hk_cmd_buffer_emit_vdm_terminate(struct hk_cmd_buffer *cmd,
  * patch site (hk_cdm_note_alias_site()). */
 void hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
-/* Whether pure-WAR / execution-only intra-stream CDM barrier narrowing is
- * enabled (HK_CDM_WAR_EXEC_ONLY, default true). */
-bool hk_cdm_war_exec_only_enabled(void);
-void hk_cdm_war_exec_only_set_for_test(int value);
-
-/* Whether intra-stream CDM flush narrowing refinements are enabled
- * (HK_CDM_FLUSH_NARROW, default true). */
-bool hk_cdm_flush_narrow_enabled(void);
-void hk_cdm_flush_narrow_set_for_test(int value);
-
 /* Whether a VkDependencyInfo requires a CDM cache writeback or invalidate
  * (any write access in src, any read/host-write access in dst, QFOT, or
  * metadata init). Pure WAR and execution-only barriers return false. */
