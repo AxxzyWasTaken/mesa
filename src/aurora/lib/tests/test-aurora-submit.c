@@ -3379,6 +3379,101 @@ test_g18_hal400_features(void)
    }
 }
 
+static void
+test_g18_compute_resources(void)
+{
+   /* Feature bit maps 1:1 from DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES. */
+   for (unsigned enable = 0; enable < 2; enable++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 18;
+      m.info.gpu_variant = 'G';
+      m.info.hal_generation = 400;
+      m.info.feat_compat = enable ? DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES : 0;
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) ==
+             (enable != 0));
+      teardown_device_and_queue(&dev);
+   }
+
+   /* Submission emits DRM_AURORA_SUB_G18_COMPUTE_RESOURCES with all 16 words. */
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 400;
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES;
+
+   struct drm_asahi_cmd_compute_g18 cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.base.legacy.flags = DRM_ASAHI_COMPUTE_G18_RESOURCES;
+   cmd.base.legacy.cdm_ctrl_stream_base = UINT64_C(0x1010000000);
+   cmd.base.legacy.cdm_ctrl_stream_end = UINT64_C(0x1010000100);
+   cmd.resources = (struct drm_asahi_g18_compute_resources){
+      .version = 2,
+      .flags = 1,
+      .registers_16 = 128,
+      .scratch_bytes = 384,
+      .spectpr_scratch_bytes = 384,
+      .staging_16 = 16,
+      .local_bytes = 4096,
+      .variable_shared_bytes = 256,
+      .local_size = {64, 2, 1},
+   };
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &cmd, sizeof(cmd));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.kick_calls == 1 && m.executed_count == 1);
+
+   struct drm_aurora_pkt_hdr phdr;
+   memcpy(&phdr, ring_buf, sizeof(phdr));
+   assert(phdr.type == DRM_AURORA_PKT_COMPUTE);
+   const size_t sub_off =
+      sizeof(struct drm_aurora_pkt_hdr) + sizeof(struct drm_aurora_pkt_compute);
+   assert(phdr.size_bytes ==
+          sub_off + sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_compute_resources));
+   struct drm_aurora_sub_hdr shdr;
+   memcpy(&shdr, ring_buf + sub_off, sizeof(shdr));
+   assert(shdr.type == DRM_AURORA_SUB_G18_COMPUTE_RESOURCES);
+   assert(shdr.count == 1);
+   assert(shdr.size_bytes ==
+          sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_compute_resources));
+   struct drm_aurora_g18_compute_resources got;
+   memcpy(&got, ring_buf + sub_off + sizeof(shdr), sizeof(got));
+   assert(got.version == 2 && got.flags == 1 && got.registers_16 == 128 &&
+          got.scratch_bytes == 384 && got.spectpr_scratch_bytes == 384 &&
+          got.staging_16 == 16 && got.local_bytes == 4096 &&
+          got.variable_shared_bytes == 256 && got.local_size[0] == 64 &&
+          got.local_size[1] == 2 && got.local_size[2] == 1 &&
+          got.reserved == 0);
+
+   /* Short payload is refused with EINVAL; missing feature with EOPNOTSUPP. */
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &cmd.base, sizeof(cmd.base));
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &cmd, sizeof(cmd));
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES;
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -3428,6 +3523,7 @@ main(void)
    test_progress_timeline_and_large_ring();
    test_zls_depth_only_feature();
    test_g18_hal400_features();
+   test_g18_compute_resources();
    printf("ok\n");
    return 0;
 }

@@ -369,6 +369,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
               DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
       }
    }
+   if (info.feat_compat & DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES)
+      f |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
    p->features = f;
 
    return sizeof(*p);
@@ -1802,6 +1804,52 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             res_sub.size_bytes = res_sz;
             total_sz += res_sz;
          }
+         struct {
+            struct drm_aurora_sub_hdr hdr;
+            struct drm_aurora_g18_compute_resources res;
+         } g18_res_sub;
+         size_t g18_res_sz = 0;
+         if (c.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) {
+            if (!(st->info.feat_compat &
+                  DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES)) {
+               errno = EOPNOTSUPP;
+               ret = -1;
+               break;
+            }
+            if (res_count ||
+                hdr.size != sizeof(struct drm_asahi_cmd_compute_g18)) {
+               errno = EINVAL;
+               ret = -1;
+               break;
+            }
+            struct drm_asahi_g18_compute_resources in;
+            memcpy(&in,
+                   ptr + offsetof(struct drm_asahi_cmd_compute_g18, resources),
+                   sizeof(in));
+            memset(&g18_res_sub, 0, sizeof(g18_res_sub));
+            g18_res_sub.hdr.type = DRM_AURORA_SUB_G18_COMPUTE_RESOURCES;
+            g18_res_sub.hdr.count = 1;
+            g18_res_sub.hdr.size_bytes = sizeof(g18_res_sub);
+            g18_res_sub.res = (struct drm_aurora_g18_compute_resources){
+               .version = in.version,
+               .flags = in.flags,
+               .registers_16 = in.registers_16,
+               .scratch_bytes = in.scratch_bytes,
+               .spectpr_scratch_bytes = in.spectpr_scratch_bytes,
+               .staging_16 = in.staging_16,
+               .constant_registers_16 = in.constant_registers_16,
+               .constant_scratch_bytes = in.constant_scratch_bytes,
+               .constant_staging_16 = in.constant_staging_16,
+               .local_bytes = in.local_bytes,
+               .imageblock_stride = in.imageblock_stride,
+               .variable_shared_bytes = in.variable_shared_bytes,
+               .local_size = {in.local_size[0], in.local_size[1],
+                              in.local_size[2]},
+               .reserved = in.reserved,
+            };
+            g18_res_sz = sizeof(g18_res_sub);
+            total_sz += g18_res_sz;
+         }
          total_sz += catt.hdr.size_bytes;
          struct agx_aurora_v2_ray_sub rq_sub;
          const ssize_t rq_sz =
@@ -1851,6 +1899,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
+         if (g18_res_sz)
+            agx_aurora_v2_ring_write(q, &g18_res_sub, g18_res_sz);
          agx_aurora_v2_write_attachments(q, &catt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
