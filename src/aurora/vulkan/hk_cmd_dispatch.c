@@ -5610,17 +5610,28 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    const bool is_trace_rays =
       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
-   const bool app_dispatch =
-      g18 && !rt_replay && !cmd->in_meta && !is_trace_rays &&
-      !HK_PERF(dev, FULLCDMBARRIER) &&
+   const uint32_t scratch =
       MAX3(s->b.info.scratch_size, linked->b.scratch_size,
-           linked->b.agx3_spectpr_scratch_size) <=
-         HK_M5_OVERLAP_MAX_SCRATCH_B &&
+           linked->b.agx3_spectpr_scratch_size);
+   const bool overlap_meta =
+      g18 && !rt_replay && cmd->state.meta_overlap && !is_trace_rays &&
+      !HK_PERF(dev, FULLCDMBARRIER) &&
+      scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool app_dispatch =
+      g18 && !rt_replay &&
+      (!cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.meta_overlap) &&
+      !is_trace_rays && !HK_PERF(dev, FULLCDMBARRIER) &&
+      scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool elide_prev =
+      (app_dispatch && cs->app_dispatch_end &&
+       cs->current == cs->app_dispatch_end) ||
+      (overlap_meta && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end);
    void *saved_cur = NULL;
-   if (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end &&
-       cs->current == cs->strong_flush_end &&
+   if (elide_prev && cs->current == cs->strong_flush_end &&
        cs->current != cs->alias_pin) {
       saved_cur = cs->current;
       cs->current =
@@ -5642,8 +5653,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (g18) {
       /* Every G18G native launch ends in an inline flags=5 strong cache
        * flush. Record strong_flush_end so submit packing and visibility-flush
-       * checks see the trailing strong barrier, and app_dispatch_end so a
-       * following independent application dispatch can elide it. */
+       * checks see the trailing strong barrier, and app_dispatch_end /
+       * overlap_precomp_end so a following independent dispatch can elide it. */
       cs->strong_flush_end = after_launch;
       cs->weak_barrier_end = NULL;
       /* Dependent dispatches share one stream (the strong barrier between
@@ -5657,7 +5668,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->app_dispatch_end =
          (app_dispatch && cs->stats.cmds + 1 < batch_limit) ? after_launch
                                                             : NULL;
-      cs->overlap_precomp_end = NULL;
+      cs->overlap_precomp_end =
+         (overlap_meta && cs->stats.cmds + 1 < batch_limit) ? after_launch
+                                                            : NULL;
       /* rel31 (w7C's plan rule + w7P's validator semantics): the kernel
        * sizes the stream's compute plan (pool/SMA/counters) from these
        * resource words alone, and last-wins under-sizes a stream whose

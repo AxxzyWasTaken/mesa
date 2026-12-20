@@ -11262,8 +11262,28 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       };
       if (prog->info.local_size && direct.size[1] < 2 && direct.size[2] < 2)
          launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
+      const bool overlap =
+         (barrier & AGX_BARRIER_OVERLAP) && !(barrier & AGX_BARRIER_ALL) &&
+         !HK_PERF(dev, FULLCDMBARRIER) &&
+         prog_res.scratch_bytes <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+         agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+      void *saved_cur = NULL;
+      if (overlap && cs->overlap_precomp_end &&
+          cs->current == cs->overlap_precomp_end &&
+          cs->current == cs->strong_flush_end &&
+          cs->current != cs->alias_pin) {
+         saved_cur = cs->current;
+         cs->current = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
+         sink.data = cs->current;
+         sink.capacity += AGX3_CDM_BARRIER_SIZE;
+         cs->strong_flush_end = NULL;
+      }
       if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
                                                     &sink)) {
+         if (saved_cur) {
+            cs->current = saved_cur;
+            cs->strong_flush_end = saved_cur;
+         }
          mesa_loge("hk: G18G compute program %u dispatch append failed", idx);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
@@ -11272,7 +11292,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->strong_flush_end = after_launch;
       cs->weak_barrier_end = NULL;
       cs->app_dispatch_end = NULL;
-      cs->overlap_precomp_end = NULL;
+      cs->overlap_precomp_end =
+         (overlap && cs->stats.cmds + 1 < HK_G18_BATCH_LAUNCHES) ? after_launch
+                                                                 : NULL;
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &prog_res);
       if (cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES) {
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
