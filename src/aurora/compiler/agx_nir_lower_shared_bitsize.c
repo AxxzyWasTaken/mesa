@@ -2073,7 +2073,10 @@ static struct hash_table *
 bitfield_slice_ranges(struct bitfield_slice_state *state,
                       nir_function_impl *impl)
 {
-   if (state->impl != impl) {
+   if (!state->ranges) {
+      state->ranges = _mesa_pointer_hash_table_create(NULL);
+      state->impl = impl;
+   } else if (state->impl != impl) {
       _mesa_hash_table_clear(state->ranges, NULL);
       state->impl = impl;
    }
@@ -2159,7 +2162,6 @@ ushr_feeds_byte_to_float(const nir_def *def, bool allow_direct_u2f,
 static bool
 opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   struct hash_table *ranges = bitfield_slice_ranges(data, b->impl);
    if (alu->def.bit_size != 32 || alu->def.num_components != 1)
       return false;
 
@@ -2222,7 +2224,8 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
          if (nir_scalar_is_const(shl)) {
             unsigned a = (unsigned)(nir_scalar_as_uint(shl) & 31);
             if (a >= k && a < 32 &&
-                nir_unsigned_upper_bound(b->shader, ranges, x) <=
+                nir_unsigned_upper_bound(
+                   b->shader, bitfield_slice_ranges(data, b->impl), x) <=
                    (UINT32_MAX >> a)) {
                nir_def *base = nir_mov_scalar(b, x);
                nir_def *rep = a > k ? nir_ishl_imm(b, base, a - k) : base;
@@ -2236,7 +2239,8 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
          if (is_imadshl_add_shift(src0, &ma, &mb, &a) &&
              nir_scalar_is_const(ma) && nir_scalar_as_uint(ma) == 0 &&
              a >= k && a < 32 &&
-             nir_unsigned_upper_bound(b->shader, ranges, mb) <=
+             nir_unsigned_upper_bound(
+                b->shader, bitfield_slice_ranges(data, b->impl), mb) <=
                 (UINT32_MAX >> a)) {
             nir_def *base = nir_mov_scalar(b, mb);
             nir_def *rep = a > k ? nir_ishl_imm(b, base, a - k) : base;
@@ -2366,7 +2370,6 @@ opt_bitfield_slice_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 static bool
 opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   struct hash_table *ranges = bitfield_slice_ranges(data, b->impl);
    if (alu->op != nir_op_ior || alu->def.bit_size != 32 ||
        alu->def.num_components != 1)
       return false;
@@ -2423,9 +2426,13 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
             continue;
          nir_scalar x = nir_scalar_chase_alu_src(inner, 0);
          nir_scalar shift_s = nir_scalar_chase_alu_src(inner, 1);
-         uint64_t s_hi = MIN2(
-            (uint64_t)nir_unsigned_upper_bound(b->shader, ranges, shift_s),
-            u32_upper_bound(shift_s, 8));
+         uint64_t s_hi = u32_upper_bound(shift_s, 8);
+         if (s_hi > 32u - (tz + w)) {
+            s_hi = MIN2(
+               s_hi,
+               (uint64_t)nir_unsigned_upper_bound(
+                  b->shader, bitfield_slice_ranges(data, b->impl), shift_s));
+         }
          if (s_hi > 32u - (tz + w))
             continue;
          nir_def *off =
@@ -2471,9 +2478,7 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_opt_bitfield_slices(nir_shader *shader)
 {
-   struct bitfield_slice_state state = {
-      .ranges = _mesa_pointer_hash_table_create(NULL),
-   };
+   struct bitfield_slice_state state = {0};
    bool progress = false;
    for (unsigned pass = 0; pass < 2; pass++) {
       bool p = nir_shader_alu_pass(shader, opt_bitfield_slice_instr,
@@ -2484,10 +2489,12 @@ agx_nir_opt_bitfield_slices(nir_shader *shader)
    }
    if (progress) {
       nir_opt_dce(shader);
-      _mesa_hash_table_clear(state.ranges, NULL);
+      if (state.ranges)
+         _mesa_hash_table_clear(state.ranges, NULL);
    }
    progress |= nir_shader_alu_pass(shader, opt_disjoint_ior_instr,
                                    nir_metadata_control_flow, &state);
-   _mesa_hash_table_destroy(state.ranges, NULL);
+   if (state.ranges)
+      _mesa_hash_table_destroy(state.ranges, NULL);
    return progress;
 }

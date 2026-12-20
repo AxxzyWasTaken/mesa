@@ -624,6 +624,44 @@ test_rejects_differing_const_only_alu_slot(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_noop_nested_if_without_tex_skips_dominance(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_noop_no_tex");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *in0 = nir_load_agx(&b, 1, 32, base, zero, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *in1 = nir_load_agx(&b, 1, 32, base, nir_imm_int(&b, 4),
+                               .format = PIPE_FORMAT_R32_UINT);
+   /* Top-level texture outside nested ifs must not trigger dominance either. */
+   nir_def *top_tex =
+      emit_txf2d(&b, nir_vec3(&b, in0, in1, zero), tex_off, nir_texop_txf);
+   nir_def *c1 = nir_ine_imm(&b, in0, 0);
+   nir_def *c2 = nir_ine_imm(&b, in1, 0);
+
+   nir_if *outer = nir_push_if(&b, nir_ior(&b, c1, c2));
+   nir_if *if1 = nir_push_if(&b, c1);
+   nir_def *v1 = nir_iadd_imm(&b, nir_channel(&b, top_tex, 0), 1);
+   nir_pop_if(&b, if1);
+   nir_def *p1 = nir_if_phi(&b, v1, in0);
+   nir_if *if2 = nir_push_if(&b, c2);
+   nir_def *v2 = nir_iadd_imm(&b, p1, 2);
+   nir_pop_if(&b, if2);
+   nir_def *p2 = nir_if_phi(&b, v2, p1);
+   nir_pop_if(&b, outer);
+   nir_def *res = nir_if_phi(&b, p2, in0);
+
+   nir_store_agx(&b, res, base, zero, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_metadata_invalidate(b.shader);
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+   CHECK((b.impl->valid_metadata & nir_metadata_dominance) == 0);
+   nir_validate_shader(b.shader, "after noop nested if without tex");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -645,6 +683,8 @@ main(void)
    test_bilateral_pattern(4, true, false, nir_texop_tex, false, false);
    /* Negative: side-effecting store in conditional arms. */
    test_bilateral_pattern(1, false, false, nir_texop_txf, true, false);
+   /* No-op: nested if with no tex inside skips dominance analysis. */
+   test_noop_nested_if_without_tex_skips_dominance();
 
    if (failures) {
       fprintf(stderr, "test-pair-cond-tex: %u failure(s)\n", failures);

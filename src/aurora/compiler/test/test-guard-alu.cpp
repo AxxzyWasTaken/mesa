@@ -552,3 +552,65 @@ TEST(GuardAlu, DedupSqrtRsqRunsOnFragmentShadersAcrossGens)
       ralloc_free(b.shader);
    }
 }
+
+TEST(GuardAlu, NoOpSkipsDivergenceAndDominance)
+{
+   /* 1. Plain shader without bcsel/fsqrt/frsq must not compute divergence,
+    *    dominance, or block indices. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "noop");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr);
+      nir_store_global(&b, nir_fadd_imm(&b, x, 1.0f), addr, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_divergence | nir_metadata_dominance |
+                    nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "guard_alu noop");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Constant-arm bcsel and standalone frsq (no fsqrt) must also skip
+    *    divergence and dominance analysis. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "noop_bcsel_frsq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr);
+      nir_def *cond = nir_flt(&b, nir_imm_float(&b, 0.0f), x);
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 2.0f));
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_store_global(&b, nir_fadd(&b, sel, rsq), addr, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_divergence | nir_metadata_dominance |
+                    nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "guard_alu noop bcsel+frsq");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Standalone fsqrt without frsq skips dominance in dedup_sqrt_rsq. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "noop_fsqrt");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr);
+      nir_store_global(&b, nir_fsqrt(&b, x), addr, .align_mul = 4);
+
+      nir_metadata_invalidate(b.shader);
+      EXPECT_FALSE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      EXPECT_EQ(b.impl->valid_metadata &
+                   (nir_metadata_dominance | nir_metadata_block_index),
+                0u);
+      nir_validate_shader(b.shader, "dedup_sqrt_rsq noop fsqrt");
+      ralloc_free(b.shader);
+   }
+}
