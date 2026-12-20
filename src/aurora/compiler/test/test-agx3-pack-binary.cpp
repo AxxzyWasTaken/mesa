@@ -26311,6 +26311,93 @@ TEST_F(AGX3PackBinary, G18GRotated2DArraySamplesIssueAsyncWithoutBarrier)
    }
 }
 
+/* G18G 2D, 2D_ARRAY, and 3D binding fetches (TEXTURE_LOAD and IMAGE_LOAD,
+ * including per-lane integer LOD) rotate their 8-half staging blocks by
+ * scoreboard slot (base = 8 * (slot - 1)) when not using compact image banks,
+ * so consecutive independent fetches overlap without pre-drain/post-stall. */
+TEST_F(AGX3PackBinary, G18GRotatedFetchBlocksIssueAsyncWithoutBarrier)
+{
+   for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_LOAD, AGX_OPCODE_IMAGE_LOAD}) {
+      for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+         for (bool reg_lod : {false, true}) {
+            if (op == AGX_OPCODE_IMAGE_LOAD && reg_lod)
+               continue;
+            SCOPED_TRACE(testing::Message()
+                         << "op=" << op << " dim=" << dim
+                         << " reg_lod=" << reg_lod);
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+            key.dev.chip = AGX_CHIP_G18G;
+            key.dev.emit_agx3d = true;
+            b->shader->stage = MESA_SHADER_COMPUTE;
+            b->shader->max_reg = 63;
+
+            agx_index tex = agx_register(0, AGX_SIZE_64);
+            tex.cache = true;
+            agx_index lod = agx_register(14, AGX_SIZE_16);
+
+            for (unsigned s = 0; s < 2; ++s) {
+               agx_index dst = agx_register(32 + 8 * s, AGX_SIZE_32);
+               dst.channels_m1 = 3;
+               agx_index coord = agx_register(16 + 8 * s, AGX_SIZE_32);
+               coord.channels_m1 = (dim == AGX_DIM_2D) ? 1 : 2;
+               coord.discard = true;
+               agx_index lod_op = reg_lod ? lod : agx_immediate(0);
+               if (reg_lod)
+                  lod_op.discard = (s == 1);
+               agx_instr *I;
+               if (op == AGX_OPCODE_TEXTURE_LOAD) {
+                  I = agx_texture_load_to(
+                     b, dst, coord, lod_op, agx_immediate(0), tex,
+                     agx_immediate(0), agx_null(), dim, AGX_LOD_MODE_LOD_MIN,
+                     0, false, false);
+               } else {
+                  I = agx_image_load_to(
+                     b, dst, coord, agx_immediate(0), agx_immediate(0), tex,
+                     agx_immediate(0), agx_null(), dim, AGX_LOD_MODE_AUTO_LOD,
+                     0, false, false, false);
+               }
+               I->mask = 0xf;
+            }
+            agx_stop(b);
+
+            const auto code = pack(b);
+            ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+            EXPECT_GE(b->shader->agx3_staging_halfs, 12u);
+            EXPECT_LE(b->shader->agx3_staging_halfs, 16u);
+            EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+            for (unsigned s = 0; s < 2; ++s) {
+               struct agx3_tex_fetch_desc want = {};
+               want.dest = 32 + 8 * s;
+               want.coord = (dim == AGX_DIM_2D_ARRAY)
+                               ? 8 * s + AGX3_TEX_G18G_ARRAY_X
+                               : 8 * s;
+               want.width = AGX3_TEX_W32;
+               want.mask = 0xf;
+               want.texture_kind = AGX3_TEX_OPERAND_REGISTER;
+               want.texture_value = 0;
+               want.slot = s + 1;
+               want.wait_mask = 1u << s;
+               want.coord_kill = true;
+               want.final = (s == 1);
+               want.array = dim == AGX_DIM_2D_ARRAY;
+               want.staged_array = dim == AGX_DIM_2D_ARRAY;
+               want.three_d = dim == AGX_DIM_3D;
+               want.register_lod = reg_lod;
+
+               uint8_t want_bytes[AGX3_TEX_MAX_LENGTH], want_len = 0;
+               ASSERT_TRUE(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &want,
+                                                 want_bytes, &want_len));
+               EXPECT_NE(std::search(code.begin(), code.end(), want_bytes,
+                                     want_bytes + want_len),
+                         code.end())
+                  << "missing rotated fetch SMP for slot " << (s + 1);
+            }
+         }
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, AGX3BCompactMaskedTextureDestinations)
 {
    /* AGX3B allows 1..3-channel 32-bit destinations on masked texture_sample,
