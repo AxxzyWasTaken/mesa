@@ -399,7 +399,7 @@ gather_affine_sum(nir_scalar s, uint32_t mult, unsigned depth,
  * (src0 * src1) + (src2 << src3), bounded termwise across bitwise/shift/add
  * ops that may wrap imadshl_agx after AGX algebraic lowering. */
 static uint64_t
-term_upper_bound(nir_shader *shader, struct hash_table *ranges, nir_scalar s,
+term_upper_bound(nir_shader *shader, struct hash_table **ranges, nir_scalar s,
                  unsigned depth)
 {
    if (depth && nir_scalar_is_alu(s)) {
@@ -481,7 +481,9 @@ term_upper_bound(nir_shader *shader, struct hash_table *ranges, nir_scalar s,
          break;
       }
    }
-   return nir_unsigned_upper_bound(shader, ranges, s);
+   if (!*ranges)
+      *ranges = _mesa_pointer_hash_table_create(NULL);
+   return nir_unsigned_upper_bound(shader, *ranges, s);
 }
 
 static int
@@ -510,7 +512,8 @@ compare_scaled_terms(const void *a, const void *b)
  * such as (row + C) + col can then share the same narrowed register base.
  * Moving C across u2u16 is valid only if the original sum cannot wrap. */
 static bool
-fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *ranges)
+fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                          struct hash_table **ranges)
 {
    if ((intr->intrinsic != nir_intrinsic_load_shared &&
         intr->intrinsic != nir_intrinsic_store_shared) ||
@@ -595,11 +598,29 @@ fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *ranges)
 bool
 agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
 {
-   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
-   bool progress = nir_shader_intrinsics_pass(shader, fold_g13x_shared_offset,
-                                              nir_metadata_control_flow, ranges);
-   _mesa_hash_table_destroy(ranges, NULL);
-   return progress;
+   bool any = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      struct hash_table *ranges = NULL;
+      nir_builder b = nir_builder_create(impl);
+      bool progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            progress |= fold_g13x_shared_offset(
+               &b, nir_instr_as_intrinsic(instr), &ranges);
+         }
+      }
+
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+
+   return any;
 }
 
 struct elem_candidate {
@@ -751,7 +772,7 @@ expr_matches_canonical(nir_scalar sum, const struct scaled_term *terms,
 }
 
 static bool
-analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
+analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
                        nir_block *block, unsigned segment,
                        nir_intrinsic_instr *intr,
                        struct elem_candidate *out)
@@ -861,7 +882,8 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table *ranges,
  * the narrowed element index must be proven not to wrap: moving an add across
  * either wrap would change the accessed address. */
 static bool
-fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                         struct hash_table **ranges)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
        intr->intrinsic != nir_intrinsic_store_shared)
@@ -903,7 +925,9 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          continue;
       nir_scalar variable = nir_scalar_chase_alu_src(s, 1 - c);
       const uint32_t limit = ((UINT32_C(1) << (16 + shift)) - 1) - add;
-      if (nir_unsigned_upper_bound(b->shader, data, variable) > limit)
+      if (!*ranges)
+         *ranges = _mesa_pointer_hash_table_create(NULL);
+      if (nir_unsigned_upper_bound(b->shader, *ranges, variable) > limit)
          continue;
 
       b->cursor = nir_before_instr(u2u16_instr);
@@ -921,7 +945,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * elements = e_hi + e_lo into a shared chunk base (V + e_hi) plus immediate
  * byte offset (e_lo << shift) so up to 256 / elem_size taps share one add. */
 static bool
-fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
+fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
 {
    struct util_dynarray cands;
    util_dynarray_init(&cands, NULL);
@@ -1243,20 +1267,38 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table *ranges)
    }
 
    util_dynarray_fini(&cands);
-   return nir_progress(progress, impl, nir_metadata_control_flow);
+   return progress;
 }
 
 bool
 agx_nir_opt_shared_byte_offsets(nir_shader *shader)
 {
-   struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
-   bool progress = false;
-   nir_foreach_function_impl(impl, shader)
-      progress |= fold_elem_offsets_impl(impl, ranges);
-   progress |= nir_shader_intrinsics_pass(shader, fold_shifted_byte_offset,
-                                          nir_metadata_control_flow, ranges);
-   _mesa_hash_table_destroy(ranges, NULL);
-   return progress;
+   bool any = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      struct hash_table *ranges = NULL;
+      bool p1 = fold_elem_offsets_impl(impl, &ranges);
+      if (p1 && ranges)
+         _mesa_hash_table_clear(ranges, NULL);
+
+      nir_builder b = nir_builder_create(impl);
+      bool p2 = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            p2 |= fold_shifted_byte_offset(&b, nir_instr_as_intrinsic(instr),
+                                           &ranges);
+         }
+      }
+
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+
+      any |= nir_progress(p1 || p2, impl, nir_metadata_control_flow);
+   }
+
+   return any;
 }
 
 static uint32_t known_zero_bits_u32(nir_scalar s, unsigned depth);

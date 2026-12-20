@@ -3877,3 +3877,53 @@ TEST(SharedByteOffsets, BitfieldSlicesPreservesNormfltBytePair)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+/* Multi-function regression: a bounded SSA def in function 1 must not pollute
+ * nir_unsigned_upper_bound() for an unbounded def sharing the same SSA index
+ * in function 2 for g13x_shared_offsets or shared_byte_offsets. */
+TEST(SharedByteOffsets, MultiFunctionRangeCacheIsolation)
+{
+   for (bool test_g13x : {true, false}) {
+      nir_builder b1 = workgroup_shader(test_g13x ? "mf-g13x" : "mf-byte-off");
+      b1.shader->info.workgroup_size[0] = 16;
+      b1.shader->info.workgroup_size[1] = 1;
+      b1.shader->info.workgroup_size[2] = 1;
+      b1.shader->info.shared_size = 0;
+
+      /* Function 1: index %0 is bounded lid (0..15). */
+      nir_def *lid = nir_load_local_invocation_index(&b1);
+      nir_def *sum1 = nir_iadd_imm(&b1, lid, 16);
+      nir_def *off1 =
+         nir_u2u16(&b1, test_g13x ? sum1 : nir_ushr_imm(&b1, sum1, 2));
+      nir_def *v1 =
+         nir_load_shared(&b1, 1, 32, off1, .base = 0, .align_mul = 4);
+      nir_store_global(&b1, v1, nir_imm_int64(&b1, 0), .align_mul = 4);
+
+      /* Function 2: index %0 is unbounded preamble value (0..UINT32_MAX). */
+      nir_function *f2 = nir_function_create(b1.shader, "helper");
+      nir_function_impl *impl2 = nir_function_impl_create(f2);
+      nir_builder b2 = nir_builder_at(nir_before_impl(impl2));
+      nir_def *unbounded = nir_load_preamble(&b2, 1, 32, .base = 0);
+      nir_def *sum2 = nir_iadd_imm(&b2, unbounded, 16);
+      nir_def *off2 =
+         nir_u2u16(&b2, test_g13x ? sum2 : nir_ushr_imm(&b2, sum2, 2));
+      nir_def *v2 =
+         nir_load_shared(&b2, 1, 32, off2, .base = 0, .align_mul = 4);
+      nir_store_global(&b2, v2, nir_imm_int64(&b2, 0), .align_mul = 4);
+
+      nir_index_ssa_defs(b1.impl);
+      nir_index_ssa_defs(impl2);
+      ASSERT_EQ(lid->index, unbounded->index);
+      nir_validate_shader(b1.shader, "multi-fn before");
+
+      if (test_g13x)
+         EXPECT_TRUE(agx_nir_opt_g13x_shared_offsets(b1.shader));
+      else
+         EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b1.shader));
+      nir_validate_shader(b1.shader, "multi-fn after");
+
+      EXPECT_EQ(nir_intrinsic_base(nir_def_as_intrinsic(v1)), 16);
+      EXPECT_EQ(nir_intrinsic_base(nir_def_as_intrinsic(v2)), 0);
+      ralloc_free(b1.shader);
+   }
+}
