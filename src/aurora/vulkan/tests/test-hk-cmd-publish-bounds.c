@@ -403,8 +403,12 @@ test_per_bo_stream_linked_isolation(void)
    struct fixture f;
    fixture_init(&f);
 
-   /* Stream BO A (64 KiB stream span): allocate one 64 KiB stream root. */
+   /* Stream BO A (64 KiB stream span): allocate a 16 KiB CDM stream root
+    * and fill remaining slots so s2 lands in stream_only BO B. */
    const uint32_t root_sz = hk_cs_root_size(AGX_CHIP_G17P, true);
+   assert(root_sz == HK_M5_CDM_ROOT_SIZE);
+   assert(hk_cs_root_size(AGX_CHIP_G16G, true) == HK_M5_CDM_ROOT_SIZE);
+   assert(hk_cs_space_fits(root_sz, HK_GFX_DRAW_RESERVATION, 16));
    struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
    assert(s1_ptr.cpu);
    struct hk_cmd_bo *bo_a = f.cmd.uploader.streams.current_bo;
@@ -413,8 +417,13 @@ test_per_bo_stream_linked_isolation(void)
    assert(cs1);
    list_addtail(&cs1->node, &f.cmd.control_streams);
    cs1->current = (uint8_t *)cs1->start + 128;
+   while (f.cmd.uploader.streams.capacity - f.cmd.uploader.streams.offset >= root_sz) {
+      struct agx_ptr filler = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+      assert(filler.cpu);
+   }
+   const uint32_t bo_a_used = f.cmd.uploader.streams.offset;
 
-   /* Allocate stream roots until we get a second stream_only BO B. */
+   /* Allocate a stream root in a second stream_only BO B. */
    struct agx_ptr s2_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
    assert(s2_ptr.cpu);
    struct hk_cmd_bo *bo_b = f.cmd.uploader.streams.current_bo;
@@ -451,11 +460,11 @@ test_per_bo_stream_linked_isolation(void)
    reset_flushes();
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
-   /* BO A (linked) flushes its used_size (root_sz);
+   /* BO A (linked) flushes its used_size (bo_a_used);
     * BO B (unlinked!) flushes ONLY 256 bytes (exact written extent);
     * BO C (jump target, no hk_cs in control_streams) flushes its used_size (root_sz). */
    assert(flush_count == 3);
-   assert(find_flush(bo_a->map, root_sz));
+   assert(find_flush(bo_a->map, bo_a_used));
    assert(find_flush(cs2->start, 256));
    assert(find_flush(bo_c->map, root_sz));
 

@@ -3361,6 +3361,47 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
    return vk_device_set_lost(&dev->vk, "query timeout");
 }
 
+/* Brief bounded userspace poll for native AGX3 occlusion query retirement
+ * before sleeping in drmSyncobjTimelineWait(). Only returns true once the
+ * result is guaranteed visible after end-of-render cache maintenance: either
+ * the kernel wrote a retirement timestamp (> 1 in a 64-bit availability slot)
+ * or the recorded submission timeline point has already signalled and the
+ * query is available. */
+static bool
+hk_oq_spin_until_retired(struct hk_device *dev, struct hk_query_pool *pool,
+                         uint32_t query)
+{
+   struct hk_oq_submit *s = &pool->oq_submit[query];
+   const uint64_t spin_deadline_ns = os_time_get_nano() + 20000ull;
+
+   for (uint32_t spin = 0; spin < 16384u; spin++) {
+      if (pool->avail_shift && hk_query_available_value(pool, query) > 1)
+         return true;
+
+      uint64_t point;
+      struct hk_queue *queue;
+      do {
+         point = p_atomic_read(&s->point);
+         queue = p_atomic_read(&s->queue);
+      } while (point != p_atomic_read(&s->point));
+
+      if ((!point || point <= p_atomic_read(&queue->drm.signalled_value)) &&
+          hk_query_is_available(dev, pool, query))
+         return true;
+
+      if ((spin & 15u) == 15u && os_time_get_nano() >= spin_deadline_ns)
+         break;
+
+#if defined(__aarch64__)
+      __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+      __asm__ volatile("pause" ::: "memory");
+#endif
+   }
+
+   return false;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
                        uint32_t firstQuery, uint32_t queryCount,
@@ -3424,16 +3465,23 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
       bool never = false;
       bool sub_waited = false;
       if (!available && wait) {
-         /* Sleep in the kernel timeline wait for an in-flight occlusion
-          * submission instead of spinning on availability in userspace. */
+         /* Briefly spin for queries microseconds from retiring when kernel
+          * retirement timestamps are bound, then sleep in the kernel timeline
+          * wait for an in-flight occlusion submission. */
          if (pool->oq_submit) {
-            bool sub_done = false;
-            VkResult wait_res =
-               hk_oq_submission_done(dev, pool, query, true, &sub_done);
-            if (wait_res != VK_SUCCESS)
-               return wait_res;
-            available = hk_query_is_available(dev, pool, query);
-            sub_waited = available;
+            if (pool->avail_shift &&
+                hk_oq_spin_until_retired(dev, pool, query)) {
+               available = true;
+               sub_waited = true;
+            } else {
+               bool sub_done = false;
+               VkResult wait_res =
+                  hk_oq_submission_done(dev, pool, query, true, &sub_done);
+               if (wait_res != VK_SUCCESS)
+                  return wait_res;
+               available = hk_query_is_available(dev, pool, query);
+               sub_waited = available;
+            }
          }
          if (!available) {
             VkResult wait_res =

@@ -44,6 +44,8 @@ static struct agx_grid last_copy_image_grid;
 static struct libagx_copy_image_args last_copy_image_args;
 static unsigned copy_image_dispatches;
 static enum agx_barrier last_copy_uint4_barrier;
+static struct agx_grid last_copy_uint4_grid;
+static struct libagx_copy_uint4_args last_copy_uint4_args;
 static unsigned copy_uint4_dispatches;
 static uint32_t last_dispatch_groups[3];
 static bool last_dispatch_meta_overlap;
@@ -123,8 +125,11 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       last_copy_image_grid = grid;
       last_copy_image_args = *args;
       copy_image_dispatches++;
-   } else if (idx == LIBAGX_COPY_UINT4) {
+   } else if (idx == LIBAGX_COPY_UINT4 && data &&
+              data_size == sizeof(struct libagx_copy_uint4_args)) {
       last_copy_uint4_barrier = barrier;
+      last_copy_uint4_grid = grid;
+      memcpy(&last_copy_uint4_args, data, data_size);
       copy_uint4_dispatches++;
    } else if (idx == LIBAGX_FILL_UINT4 && data &&
               data_size == sizeof(struct libagx_fill_uint4_args)) {
@@ -629,8 +634,12 @@ test_chip(enum agx_chip chip)
       assert(agx2_bind_gfx_calls == 0);
       if (agx_chip_agx3_path(chip)) {
          assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
-         if (copy_uint4_dispatches > 0)
+         if (copy_uint4_dispatches > 0) {
             assert(last_copy_uint4_barrier == AGX_BARRIER_OVERLAP);
+            assert(last_copy_uint4_args.count_uint4 > 0);
+            assert(last_copy_uint4_grid.count[0] ==
+                   agx_copy_uint4_threads_x(last_copy_uint4_args.count_uint4));
+         }
       } else {
          assert(agx2_compute_dispatches >= 1);
       }
@@ -2319,6 +2328,14 @@ test_fill_uint4_vectorized_64b_tails(void)
           (UINT32_C(1) << 30) - 1u);
    assert(agx_fill_uint4_threads_x(UINT32_MAX - 2u) == (UINT32_C(1) << 30));
    assert(agx_fill_uint4_threads_x(UINT32_MAX) == (UINT32_C(1) << 30));
+   assert(agx_copy_uint4_threads_x(0) == 0);
+   assert(agx_copy_uint4_threads_x(1) == 1);
+   assert(agx_copy_uint4_threads_x(4) == 1);
+   assert(agx_copy_uint4_threads_x(5) == 2);
+   assert(agx_copy_uint4_threads_x(UINT32_MAX - 3u) ==
+          (UINT32_C(1) << 30) - 1u);
+   assert(agx_copy_uint4_threads_x(UINT32_MAX - 2u) == (UINT32_C(1) << 30));
+   assert(agx_copy_uint4_threads_x(UINT32_MAX) == (UINT32_C(1) << 30));
 
    /* Dispatch grid/args verification on hk_CmdFillBuffer (1D) and
     * hk_clear_image (1D/2D) across all 4x tail boundaries. */
@@ -2788,6 +2805,7 @@ main(void)
          { 0x3ff, false, false, false, 0x40000000ull, 0x50000000ull, 0, copy_64m, true },
       };
 
+      unsigned pbe_seen = 0;
       for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
          dev->dev.params.num_clusters_total = 1;
          dev->dev.params.core_masks[0] = cases[i].core_mask;
@@ -2843,6 +2861,11 @@ main(void)
             assert(precomp_dispatches == 0);
             assert(last_dispatch_groups[0] ==
                    DIV_ROUND_UP((uint32_t)(cases[i].size / 16), 256u));
+            assert(last_push_size == 16);
+            uint32_t reverse = 0;
+            memcpy(&reverse, last_push_bytes + 12, sizeof(reverse));
+            assert(reverse == ((pbe_seen + 1u) & 1u));
+            pbe_seen++;
          } else {
             assert(pbe_buffer_view_calls == 0);
             assert(agx2_compute_dispatches == 0);

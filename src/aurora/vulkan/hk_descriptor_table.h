@@ -41,6 +41,10 @@ struct hk_descriptor_free_list {
 struct hk_descriptor_table {
    simple_mtx_t mutex;
    bool mutex_initialized;
+   /* Spread single-chunk 8 B descriptor allocations across 128 B cache lines
+    * (stride 16) first, then fill the remaining subslots as a bijection over
+    * [0, max_alloc) so up to max_alloc/16 live slots never share a line. */
+   bool cacheline_spread;
 
    uint32_t desc_size;  /**< Size of a descriptor */
    uint32_t alloc;      /**< Number of descriptors backed by memory */

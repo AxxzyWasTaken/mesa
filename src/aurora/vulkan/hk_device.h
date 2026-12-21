@@ -383,6 +383,9 @@ struct hk_device {
    /* G17P PBE buffer fills recorded so far, atomic. Their sweep direction
     * alternates, see hk_g17p_fill_buffer_pbe(). */
    uint32_t g17p_fills;
+   /* G17P PBE buffer copies recorded so far, atomic. Their sweep direction
+    * alternates, see hk_g17p_copy_buffer_pbe(). */
+   uint32_t g17p_copies;
 
    /* Parameters for Mesa's common acceleration-structure builder. */
    struct vk_acceleration_structure_build_args accel_struct_args;

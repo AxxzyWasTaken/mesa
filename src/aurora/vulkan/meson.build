@@ -1300,7 +1300,8 @@ if with_tests
       '-Wl,--wrap=agx_bo_import_host_ptr',
       '-Wl,--wrap=hk_get_cgroup_memory_available', '-Wl,--wrap=__vk_errorf',
       '-Wl,--wrap=os_get_available_system_memory',
-      '-Wl,--wrap=os_get_total_physical_memory']),
+      '-Wl,--wrap=os_get_total_physical_memory',
+      '-Wl,--wrap=os_time_get_nano']),
     suite : ['asahi'])
   test('hk_compiler_id', prog_python,
     args : [files('tests/test-hk-compiler-id.py')], suite : ['asahi'])

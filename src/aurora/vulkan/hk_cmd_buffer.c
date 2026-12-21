@@ -2805,6 +2805,10 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       flags |= HK_CMD_SUBMIT_HAS_PURE_TS_QRESET;
    if (cmd->sync.has_unordered_start_ts)
       flags |= HK_CMD_SUBMIT_HAS_UNORDERED_TS;
+   if (cmd->state.alias_host_wait)
+      flags |= HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT;
+   if (cmd->has_rt_stack_replay)
+      flags |= HK_CMD_SUBMIT_HAS_RT_REPLAY;
 
    cmd->submit_summary = summary;
    cmd->submit_flags = flags;

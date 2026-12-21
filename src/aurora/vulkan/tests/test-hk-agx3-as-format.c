@@ -1200,8 +1200,20 @@ main(void)
                  &records_first->refit_encode_triangles_batched);
    check_program(&blocks_first->refit_encode_direct,
                  &records_first->refit_encode_direct);
+   check_program(&blocks_first->refit_encode_direct_f32,
+                 &records_first->refit_encode_direct_f32);
+   check_program(&blocks_first->refit_encode_direct_f16,
+                 &records_first->refit_encode_direct_f16);
    check_program(&blocks_first->refit_encode_direct_batched,
                  &records_first->refit_encode_direct_batched);
+   check_program(&blocks_first->refit_encode_direct_batched_f32,
+                 &records_first->refit_encode_direct_batched_f32);
+   check_program(&blocks_first->refit_encode_direct_batched_f16,
+                 &records_first->refit_encode_direct_batched_f16);
+   for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+      assert(hk_gen1_direct_refit_program(blocks_first, m, false)->code !=
+             hk_gen1_direct_refit_program(blocks_first, m, true)->code);
+   }
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();

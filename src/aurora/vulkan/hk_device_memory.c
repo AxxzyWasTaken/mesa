@@ -23,6 +23,7 @@
 #include "aurora/lib/agx_device.h"
 #include "util/log.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -42,6 +43,12 @@
  */
 #define HK_MEMORY_RESERVE_MIN   (1ull << 30)
 #define HK_MEMORY_CHECK_MIN     (1ull << 20)
+#define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
+
+static simple_mtx_t hk_meminfo_cache_lock = SIMPLE_MTX_INITIALIZER;
+static int64_t hk_meminfo_cache_ns;
+static uint64_t hk_meminfo_cache_available;
+static bool hk_meminfo_cache_valid;
 
 uint64_t
 hk_memory_reserve(void)
@@ -62,12 +69,41 @@ hk_system_memory_fits(uint64_t size)
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
 
-   /* If the kernel does not tell us, only the heap limit applies. */
-   if (!os_get_available_system_memory(&available))
-      return true;
-
    const uint64_t reserve = hk_memory_reserve();
-   return available >= reserve && size <= available - reserve;
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   if (hk_meminfo_cache_valid && now >= hk_meminfo_cache_ns &&
+       now - hk_meminfo_cache_ns < HK_MEMINFO_CACHE_TTL_NS &&
+       hk_meminfo_cache_available >= reserve &&
+       size <= hk_meminfo_cache_available - reserve &&
+       size <= hk_meminfo_cache_available / 2) {
+      hk_meminfo_cache_available -= size;
+      simple_mtx_unlock(&hk_meminfo_cache_lock);
+      return true;
+   }
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+
+   /* If the kernel does not tell us, only the heap limit applies. */
+   if (!os_get_available_system_memory(&available)) {
+      simple_mtx_lock(&hk_meminfo_cache_lock);
+      hk_meminfo_cache_valid = false;
+      simple_mtx_unlock(&hk_meminfo_cache_lock);
+      return true;
+   }
+
+   const bool fits = available >= reserve && size <= available - reserve;
+   simple_mtx_lock(&hk_meminfo_cache_lock);
+   if (fits) {
+      hk_meminfo_cache_available = available - size;
+      hk_meminfo_cache_ns = now;
+      hk_meminfo_cache_valid = true;
+   } else {
+      /* Ensure a retry after BO cache eviction always reads fresh headroom. */
+      hk_meminfo_cache_valid = false;
+   }
+   simple_mtx_unlock(&hk_meminfo_cache_lock);
+   return fits;
 }
 
 static bool

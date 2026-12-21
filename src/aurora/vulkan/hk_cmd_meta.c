@@ -4917,7 +4917,8 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       unsigned uint4s = size / 16;
       unsigned bytes = uint4s * 16;
 
-      libagx_copy_uint4(cmd, agx_1d(uint4s), AGX_BARRIER_ALL, dst, src);
+      libagx_copy_uint4(cmd, agx_1d(agx_copy_uint4_threads_x(uint4s)),
+                        AGX_BARRIER_ALL, dst, src, uint4s);
 
       dst += bytes;
       src += bytes;
@@ -5419,11 +5420,15 @@ hk_g17p_copy_buffer_pbe(struct hk_cmd_buffer *cmd, uint64_t src_addr,
       .bindingCount = 1,
       .pBindings = &binding,
    };
+   /* Alternate the sweep direction from one recorded copy to the next,
+    * matching hk_g17p_fill_buffer_pbe(). When consecutive large copies cover
+    * the same lines, each pass starts on the lines the previous one touched
+    * last so SLC locality is preserved instead of thrashing from index 0. */
    const struct {
       uint64_t src_addr;
       uint32_t elements;
-      uint32_t pad;
-   } push = {src_addr, size / 16, 0};
+      uint32_t reverse;
+   } push = {src_addr, size / 16, p_atomic_inc_return(&dev->g17p_copies) & 1};
    const VkPushConstantRange push_range = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .size = sizeof(push),
@@ -5454,12 +5459,17 @@ hk_g17p_copy_buffer_pbe(struct hk_cmd_buffer *cmd, uint64_t src_addr,
       nir_def *index = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *src = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0));
       nir_def *elements = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8));
+      nir_def *reverse = nir_ine_imm(
+         &b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 12)), 0);
       nir_push_if(&b, nir_ult(&b, index, elements));
-      nir_def *addr = nir_iadd(&b, src, nir_ishl_imm(&b, nir_u2u64(&b, index), 4));
+      nir_def *texel = nir_bcsel(
+         &b, reverse, nir_isub(&b, nir_iadd_imm(&b, elements, -1), index),
+         index);
+      nir_def *addr = nir_iadd(&b, src, nir_ishl_imm(&b, nir_u2u64(&b, texel), 4));
       nir_def *val =
          nir_load_global(&b, 4, 32, addr, .align_mul = 16, .align_offset = 0);
       nir_image_deref_store(
-         &b, &nir_build_deref_var(&b, image)->def, nir_pad_vec4(&b, index),
+         &b, &nir_build_deref_var(&b, image)->def, nir_pad_vec4(&b, texel),
          nir_imm_int(&b, 0), val, nir_imm_int(&b, 0),
          .image_dim = GLSL_SAMPLER_DIM_BUF, .image_array = false,
          .format = PIPE_FORMAT_R32G32B32A32_UINT, .src_type = nir_type_uint32);
@@ -8233,8 +8243,10 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                 hk_g17p_linear_tiled_slice_addrs_valid(
                    dst_addr, dst_off, dst_layout->size_B, src_addr, src_off,
                    src_layout->size_B, linear_slice_B)) {
-               libagx_copy_uint4(cmd, agx_1d((uint32_t)(linear_slice_B >> 4)),
-                                 AGX_BARRIER_OVERLAP, dst_addr, src_addr);
+               const uint32_t uint4s = (uint32_t)(linear_slice_B >> 4);
+               libagx_copy_uint4(cmd, agx_1d(agx_copy_uint4_threads_x(uint4s)),
+                                 AGX_BARRIER_OVERLAP, dst_addr, src_addr,
+                                 uint4s);
                if (vk_command_buffer_has_error(&cmd->vk))
                   return;
                continue;

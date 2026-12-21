@@ -351,7 +351,15 @@ hk_descriptor_table_alloc_locked(struct hk_device *dev,
    }
 
    if (table->next_desc < table->alloc) {
-      *index_out = table->next_desc++;
+      const uint32_t t = table->next_desc++;
+      if (table->cacheline_spread) {
+         assert(!table->va && table->desc_size == sizeof(uint64_t) &&
+                (table->max_alloc % 16u) == 0);
+         const uint32_t lines = table->max_alloc / 16u;
+         *index_out = (t % lines) * 16u + (t / lines);
+      } else {
+         *index_out = t;
+      }
       return VK_SUCCESS;
    }
 
@@ -450,6 +458,7 @@ hk_descriptor_table_add_at(struct hk_device *dev,
 
    VkResult result = VK_SUCCESS;
    simple_mtx_lock(&table->mutex);
+   assert(!table->cacheline_spread);
 
    if (table->desc_size == 0 || desc_size != table->desc_size) {
       result = VK_ERROR_UNKNOWN;
@@ -499,6 +508,7 @@ hk_descriptor_table_reserve_range(struct hk_device *dev,
       return VK_ERROR_UNKNOWN;
 
    simple_mtx_lock(&table->mutex);
+   assert(!table->cacheline_spread);
    VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
    if (count == 0) {
       *first_out = table->next_desc;
@@ -555,9 +565,17 @@ hk_descriptor_table_remove_locked(struct hk_device *dev,
                                   struct hk_descriptor_table *table,
                                   uint32_t index, bool replay)
 {
-   if (index >= table->next_desc || index >= table->alloc ||
+   if (index >= table->alloc ||
        hk_descriptor_free_list_contains(&table->available, index) ||
        hk_descriptor_free_list_contains(&table->replay, index))
+      return;
+
+   uint32_t handed_out_seq = index;
+   if (table->cacheline_spread) {
+      const uint32_t lines = table->max_alloc / 16u;
+      handed_out_seq = (index % 16u) * lines + (index / 16u);
+   }
+   if (handed_out_seq >= table->next_desc)
       return;
 
    struct hk_descriptor_free_list *list =

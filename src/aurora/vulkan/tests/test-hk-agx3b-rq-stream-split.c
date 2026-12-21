@@ -29,6 +29,7 @@
 #include "libagx_shaders.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
+#include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
 #include "util/blob.h"
 #include "vk_alloc.h"
@@ -538,6 +539,90 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
    fixture_fini(f);
 }
 
+static struct hk_api_shader *
+alloc_test_api_shader(mesa_shader_stage stage, unsigned sample_variants)
+{
+   struct hk_api_shader *api = calloc(1, hk_api_shader_size(stage, sample_variants));
+   assert(api != NULL);
+   api->vk.stage = stage;
+   api->g17p_sample_variants = sample_variants;
+   return api;
+}
+
+static void
+test_agx3b_rt_pipeline_rq_profile(void)
+{
+   struct hk_api_shader *no_rq = alloc_test_api_shader(MESA_SHADER_COMPUTE, 0);
+   struct hk_api_shader *compact = alloc_test_api_shader(MESA_SHADER_COMPUTE, 0);
+   struct hk_api_shader *candidate = alloc_test_api_shader(MESA_SHADER_COMPUTE, 0);
+   struct hk_api_shader *mixed_var = alloc_test_api_shader(MESA_SHADER_COMPUTE, 2);
+
+   compact->variants[0].b.info.uses_ray_traversal = true;
+   compact->variants[0].info.agx3b_gen1_rq_compact = true;
+
+   candidate->variants[0].b.info.uses_ray_traversal = true;
+   candidate->variants[0].info.agx3b_gen1_rq_compact = false;
+
+   mixed_var->variants[0].b.info.uses_ray_traversal = true;
+   mixed_var->variants[0].info.agx3b_gen1_rq_compact = true;
+   mixed_var->variants[1].b.info.uses_ray_traversal = true;
+   mixed_var->variants[1].info.agx3b_gen1_rq_compact = false;
+
+   struct hk_rt_kernel kernels[2] = {0};
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = 2,
+      .kernels = kernels,
+   };
+
+   /* 1. No traversal across kernels. */
+   kernels[0].shader = no_rq;
+   kernels[1].shader = no_rq;
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+          HK_RT_RQ_PROFILE_NONE);
+
+   /* 2. Uniform compact (including when one kernel doesn't traverse). */
+   kernels[0].shader = no_rq;
+   kernels[1].shader = compact;
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+          HK_RT_RQ_PROFILE_COMPACT);
+
+   /* 3. gen1_rq_instances == false collapses compact to candidate. */
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, false) ==
+          HK_RT_RQ_PROFILE_CANDIDATE);
+
+   /* 4. Uniform candidate (including with non-traversing kernel). */
+   kernels[0].shader = candidate;
+   kernels[1].shader = no_rq;
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+          HK_RT_RQ_PROFILE_CANDIDATE);
+
+   /* 5. Mixed compact + candidate across kernels rejects to multi-dispatch. */
+   kernels[0].shader = compact;
+   kernels[1].shader = candidate;
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+          HK_RT_RQ_PROFILE_MIXED);
+   /* With gen1_rq_instances == false both collapse to candidate. */
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, false) ==
+          HK_RT_RQ_PROFILE_CANDIDATE);
+
+   /* 6. Mixed variants within one kernel also reject to multi-dispatch. */
+   kernels[0].shader = mixed_var;
+   kernels[1].shader = no_rq;
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+          HK_RT_RQ_PROFILE_MIXED);
+
+   /* 7. NULL kernel entry is ignored safely. */
+   kernels[0].shader = NULL;
+   kernels[1].shader = compact;
+   assert(hk_rt_pipeline_agx3b_rq_profile(&pipeline, true) ==
+          HK_RT_RQ_PROFILE_COMPACT);
+
+   free(mixed_var);
+   free(candidate);
+   free(compact);
+   free(no_rq);
+}
+
 int
 main(void)
 {
@@ -546,6 +631,7 @@ main(void)
    test_agx3b_rq_indirect_contract();
    test_agx3b_rq_deserialize_requires_compact_state();
    test_agx3b_rq_compact_layout_all_agx3b_chips();
+   test_agx3b_rt_pipeline_rq_profile();
    printf("PASS: test-hk-agx3b-rq-stream-split\n");
    return 0;
 }

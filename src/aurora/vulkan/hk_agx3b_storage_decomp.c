@@ -3592,7 +3592,9 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
                                struct hk_g17p_storage_submit_ctx *ctx,
                                struct vk_queue_submit **effective_out)
 {
-   memset(ctx, 0, sizeof(*ctx));
+   ctx->active = false;
+   ctx->stamp_submit_id = 0;
+   ctx->has_saved_observed = false;
    ctx->effective = submit;
    *effective_out = submit;
 
@@ -3625,6 +3627,9 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    }
    if (!any_activity)
       return VK_SUCCESS;
+
+   memset(ctx, 0, sizeof(*ctx));
+   ctx->effective = submit;
 
    const uint64_t sub_n = p_atomic_inc_return(&dev_st->stats.submits);
    if (unlikely(dev_st->stats_enabled && (sub_n & 255u) == 0))

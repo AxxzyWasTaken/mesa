@@ -924,10 +924,10 @@ libagx_trace_rays_select_setup(constant uint64_t *record,
  * `templates` holds, per kernel, the 11 words the host encoded for that
  * kernel: the 40-byte direct launch (sizes are overwritten here) and its
  * trailing barrier. `slot` is {0x60000000, launch[10], barrier, return}; the
- * host wrote words 0 and 12. With no matching kernel the launch keeps kernel
- * 0's header with every size zero, the encoding Metal uses for an empty
- * command. `out_groups` still receives the VkDispatchIndirectCommand the
- * kernels' root descriptor points at.
+ * host wrote words 0 and 12. With no matching kernel or an empty launch, this
+ * writes an immediate Stream Return (0x80000000u) to `slot[1]` instead of a
+ * zero-size launch. `out_groups` still receives the VkDispatchIndirectCommand
+ * the kernels' root descriptor points at.
  */
 KERNEL(1)
 libagx_trace_rays_select_launch(constant uint64_t *record,
@@ -970,20 +970,27 @@ libagx_trace_rays_select_launch(constant uint64_t *record,
       .z = run ? depth : 0u,
    };
 
-   constant uint32_t *t = templates + 11u * (run ? chosen : 0u);
+   if (!run) {
+      /* Return immediately from the Stream Link without encoding a zero-size
+       * compute launch, which HAL200/G16G does not accept. */
+      slot[1] = 0x80000000u;
+      return;
+   }
+
+   constant uint32_t *t = templates + 11u * chosen;
    uint32_t word0 = t[0];
-   if (!run || (groups_y < 2u && depth < 2u))
+   if (groups_y < 2u && depth < 2u)
       word0 &= 0xfff1ffffu;
    slot[1] = word0;
    slot[2] = t[1];
    slot[3] = t[2];
    slot[4] = t[3];
-   slot[5] = run ? (groups_x << 5u) : 0u;
-   slot[6] = run ? groups_y : 0u;
-   slot[7] = run ? depth : 0u;
-   slot[8] = run ? t[7] : 0u;
-   slot[9] = run ? t[8] : 0u;
-   slot[10] = run ? t[9] : 0u;
+   slot[5] = groups_x << 5u;
+   slot[6] = groups_y;
+   slot[7] = depth;
+   slot[8] = t[7];
+   slot[9] = t[8];
+   slot[10] = t[9];
    slot[11] = t[10];
 }
 

@@ -5041,13 +5041,15 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            HK_G17P_MAX_PENDING_INDIRECT))
       hk_flush_pending_indirect(cmd, cs);
 
-   const bool indirect_needs_flush =
-      indirect && hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr);
-   hk_agx3_prepare_cdm_dispatch_ex(
-      cmd, cs,
-      indirect_needs_flush || internal_graphics ||
-         hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked),
-      internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
+   if (!cmd->m5_rt_capture) {
+      const bool indirect_needs_flush =
+         indirect && hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr);
+      hk_agx3_prepare_cdm_dispatch_ex(
+         cmd, cs,
+         indirect_needs_flush || internal_graphics ||
+            hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked),
+         internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
+   }
 
    if (batch_indirect) {
       struct hk_g17p_compute_program_ref helper_program;
@@ -5161,6 +5163,62 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       cs->stats.cmds++;
+      return;
+   }
+
+   if (cmd->m5_rt_capture) {
+      /* Single-kick vkCmdTraceRays* (hk_cmd_trace_rays.c): capture each
+       * kernel's 44-byte direct launch + trailing barrier as a template the
+       * select kernel copies into the linked stream slot. Template it as a 3D
+       * grid so word 0 preserves the 2D/3D bits; the select kernel clears them
+       * for 1D launches and fills the sizes. */
+      const struct agx3_compute_direct_grid tmpl = {
+         .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+         .size = {local_size.x, 2 * local_size.y, 2 * local_size.z},
+         .local_size = {local_size.x, local_size.y, local_size.z},
+         .dimensions = 3,
+      };
+      struct agx3_compute_dispatch_sink capture = {
+         .data = cmd->m5_rt_capture,
+         .capacity = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE,
+      };
+      if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
+             &program.launch, &tmpl, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &capture) ||
+          capture.length != AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      if (unlikely(late_lazy)) {
+         struct hk_api_shader *api = cmd->state.cs.shader;
+         struct hk_lazy_twin_site site = {
+            .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+            .ref = api->lazy_twin_ref,
+            .cs = cs,
+            .record = capture.data,
+            .needs_border = api->border_source != NULL,
+            .needs_minmax = api->minmax_source != NULL,
+            .needs_lod_bias = api->lod_bias_source != NULL,
+            .needs_long_texel = api->long_texel_source != NULL,
+            .min_lod_unemulated_mask =
+               api->min_lod_source
+                  ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+                  : 0,
+            .root_gpu = root_ptr,
+            .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
+            .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+            .comp = {
+               .texture_pointers = texture_pointers,
+               .global_size = {tmpl.size[0], tmpl.size[1], tmpl.size[2]},
+               .local_size = {local_size.x, local_size.y, local_size.z},
+               .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
+            },
+         };
+         hk_cmd_lazy_twin_site_init_minmax(
+            cmd, &site, &cmd->state.cs.descriptors, api->minmax_set_mask);
+         hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+      }
+      cmd->m5_rt_captured = true;
       return;
    }
 
@@ -9070,7 +9128,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (agx_chip_native_agx3(dev->dev.chip) &&
        (!agx_chip_native_g15(dev->dev.chip) ||
         agx_dev_g15_spill_launch(&dev->dev)) &&
-       !cmd->in_meta && !agx_is_indirect(grid) && !in_threads &&
+       !cmd->in_meta && !cmd->m5_rt_capture && !agx_is_indirect(grid) &&
+       !in_threads &&
        !invocation_stat &&
        !hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                         cmd->conditional_meta) &&

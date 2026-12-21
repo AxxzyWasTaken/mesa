@@ -20,6 +20,7 @@
 #include "wsi_common_entrypoints.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 
 #include <assert.h>
 #include <stdarg.h>
@@ -52,17 +53,33 @@ __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
+__typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 
 /* The reserve check reads real RAM in production. Fixed values keep this test
  * independent of the machine it runs on. */
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
+static int64_t fake_now_ns = INT64_C(1000000000);
 static bool meminfo_readable = true;
 /* hk_AllocateMemory() reads /proc/meminfo only when the BO cache misses, and
  * never below 1 MiB. Count the reads to check that. */
 static unsigned meminfo_reads;
 /* Freeing a BO returns its pages to the system. */
 static bool free_returns_available;
+
+int64_t
+__wrap_os_time_get_nano(void)
+{
+   return fake_now_ns;
+}
+
+static void
+set_fake_available(uint64_t available)
+{
+   fake_available = available;
+   /* Advance past the 10 ms /proc/meminfo headroom cache TTL. */
+   fake_now_ns += INT64_C(11) * 1000 * 1000;
+}
 
 bool
 __wrap_os_get_available_system_memory(uint64_t *size)
@@ -515,7 +532,7 @@ static void
 cache_bo(struct hk_device *dev, uint64_t size)
 {
    VkDeviceMemory memory;
-   fake_available = UINT64_C(64) * 1024 * MIB;
+   set_fake_available(UINT64_C(64) * 1024 * MIB);
    agx_bo_cache_evict_all(&dev->dev);
    assert(alloc(dev, size, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
@@ -552,7 +569,7 @@ test_budget_admission(struct hk_device *dev)
 
    /* 1 GiB free, no reusable BO: a 16 MiB request is refused, so the budget
     * promises nothing (heapBudget is 1, the smallest the spec allows). */
-   fake_available = reserve;
+   set_fake_available(reserve);
    uint64_t headroom = budget_headroom(pdev);
    VkResult result = alloc(dev, 16 * MIB, &memory);
    printf("8 GiB RAM, 1 GiB free: budget headroom %" PRIu64 " MiB, "
@@ -562,17 +579,17 @@ test_budget_admission(struct hk_device *dev)
    check_budget(dev, "8 GiB RAM, at the reserve", 1);
 
    /* Free memory above the reserve counts at 90%, bounded by the heap. */
-   fake_available = reserve + 64 * MIB;
+   set_fake_available(reserve + 64 * MIB);
    check_budget(dev, "8 GiB RAM, 64 MiB above the reserve",
                 vk_physical_device_heap_budget(64 * MIB, pct, heap->size, 0));
 
    /* Reusable BOs count in full: a matching request takes one without
     * allocating, any other request frees them before admission. */
    cache_bo(dev, 64 * MIB);
-   fake_available = reserve;
+   set_fake_available(reserve);
    check_budget(dev, "8 GiB RAM, at the reserve, 64 MiB cached", 64 * MIB);
    cache_bo(dev, 64 * MIB);
-   fake_available = reserve + 64 * MIB;
+   set_fake_available(reserve + 64 * MIB);
    check_budget(dev, "8 GiB RAM, 64 MiB above the reserve, 64 MiB cached",
                 64 * MIB + vk_physical_device_heap_budget(64 * MIB, pct,
                                                           heap->size, 0));
@@ -580,11 +597,11 @@ test_budget_admission(struct hk_device *dev)
    /* Below the reserve, freeing the cache first makes up the shortfall.
     * Exactly the rest is admitted. */
    cache_bo(dev, 64 * MIB);
-   fake_available = reserve - 48 * MIB;
+   set_fake_available(reserve - 48 * MIB);
    check_budget(dev, "8 GiB RAM, 48 MiB below the reserve, 64 MiB cached",
                 16 * MIB);
    cache_bo(dev, 64 * MIB);
-   fake_available = reserve - 48 * MIB;
+   set_fake_available(reserve - 48 * MIB);
    assert(alloc(dev, 17 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    agx_bo_cache_evict_all(&dev->dev);
 
@@ -594,7 +611,7 @@ test_budget_admission(struct hk_device *dev)
    const struct hk_memory_heap original = *heap;
    hk_init_sysmem_heap(pdev, heap, true, 256 * MIB);
    assert(heap->size == 256 * MIB && heap->allocation_limit == 4 * gib);
-   fake_available = 4 * gib;
+   set_fake_available(4 * gib);
    unsigned before = bo_calls;
    assert(alloc(dev, heap->size + 1, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(bo_calls == before);
@@ -602,7 +619,7 @@ test_budget_admission(struct hk_device *dev)
    assert(alloc(dev, heap->size, &memory) == VK_SUCCESS);
    assert(*heap->used == 2 * heap->size);
    assert(heap_budget(pdev) == heap->size);
-   fake_available = reserve;
+   set_fake_available(reserve);
    assert(alloc(dev, MIB, &small) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    hk_FreeMemory(hk_device_to_handle(dev), held, &allocator);
@@ -611,14 +628,14 @@ test_budget_admission(struct hk_device *dev)
    pdev->budget_sample.when_ns = 0;
 
    /* Usage above the reserve stays in the budget, counted once. */
-   fake_available = UINT64_C(64) * 1024 * MIB;
+   set_fake_available(UINT64_C(64) * 1024 * MIB);
    assert(alloc(dev, 2 * gib, &held) == VK_SUCCESS);
-   fake_available = reserve + 512 * MIB;
+   set_fake_available(reserve + 512 * MIB);
    check_budget(dev, "8 GiB RAM, 2 GiB in use, 512 MiB above the reserve",
                 vk_physical_device_heap_budget(512 * MIB, pct, heap->size,
                                                2 * gib) - 2 * gib);
    agx_bo_cache_evict_all(&dev->dev);
-   fake_available = 512 * MIB;
+   set_fake_available(512 * MIB);
    assert(heap_budget(pdev) == 2 * gib - 512 * MIB);
 
    /* Sub-MiB allocations can still succeed when over budget. */
@@ -636,9 +653,9 @@ test_budget_admission(struct hk_device *dev)
    heap->capacity = heap->size;
    heap->allocation_limit = heap->size / 2;
    reserve = fake_total / 50;
-   fake_available = 2 * gib;
+   set_fake_available(2 * gib);
    check_budget(dev, "128 GiB RAM, 2 GiB free", 1);
-   fake_available = reserve + gib;
+   set_fake_available(reserve + gib);
    check_budget(dev, "128 GiB RAM, 1 GiB above the reserve",
                 vk_physical_device_heap_budget(gib, 0.9f, heap->size, 0));
    agx_bo_cache_evict_all(&dev->dev);
@@ -648,7 +665,7 @@ test_budget_admission(struct hk_device *dev)
    heap->capacity = heap->size = heap->allocation_limit = 8 * gib;
    free_returns_available = false;
    fake_total = UINT64_C(32) * 1024 * MIB;
-   fake_available = UINT64_C(64) * 1024 * MIB;
+   set_fake_available(UINT64_C(64) * 1024 * MIB);
    limited = true;
 }
 
@@ -666,7 +683,7 @@ test_cgroup_memory_budget(struct hk_device *dev)
    dev->dev.bo_cache.size_counter = heap->cached;
    pdev->mem_heap_count = 1;
    fake_total = 32 * gib;
-   fake_available = 64 * gib;
+   set_fake_available(64 * gib);
    heap->capacity = heap->size = heap->allocation_limit = 8 * gib;
    sibling_snapshot = 0;
    limited = true;
@@ -711,7 +728,7 @@ test_cgroup_memory_budget(struct hk_device *dev)
    /* 4. On a 128 GiB host (reserve 2.56 GiB > 2 GiB cgroup limit), the host
     * reserve is not double-subtracted from the cgroup's remaining 512 MiB. */
    fake_total = 128 * gib;
-   fake_available = 100 * gib;
+   set_fake_available(100 * gib);
    sibling_snapshot = limit - host - 512 * MIB;
    pdev->budget_sample.when_ns = 0;
    expected = vk_physical_device_heap_budget(512 * MIB, pct, heap->size, 0);
@@ -720,13 +737,13 @@ test_cgroup_memory_budget(struct hk_device *dev)
    /* 5. When host RAM itself is below the host reserve, the host reserve still
     * governs even if the cgroup has headroom left. */
    fake_total = 32 * gib;
-   fake_available = gib - 64 * MIB;
+   set_fake_available(gib - 64 * MIB);
    sibling_snapshot = 0;
    pdev->budget_sample.when_ns = 0;
    assert(budget_headroom(pdev) == 1);
 
    /* 6. Virtio ignores guest cgroup limits for host GPU memory. */
-   fake_available = 64 * gib;
+   set_fake_available(64 * gib);
    sibling_snapshot = limit;
    pdev->dev.is_virtio = true;
    pdev->budget_sample.when_ns = 0;
@@ -743,7 +760,7 @@ test_cgroup_memory_budget(struct hk_device *dev)
    pdev->mem_heap_count = 0;
    pdev->budget_sample.when_ns = 0;
    fake_total = 32 * gib;
-   fake_available = 64 * gib;
+   set_fake_available(64 * gib);
    limited = true;
 }
 
@@ -935,26 +952,26 @@ main(void)
    /* The free-memory reserve is max(1 GiB, 2% of RAM), 1 GiB for 32 GiB of
     * RAM. One byte short of size plus reserve is refused before any BO is
     * allocated. Exactly enough passes. */
-   fake_available = 2048 * MIB - 1;
+   set_fake_available(2048 * MIB - 1);
    before = bo_calls;
    assert(alloc(dev, 1024 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(bo_calls == before);
-   fake_available = 2048 * MIB;
+   set_fake_available(2048 * MIB);
    assert(alloc(dev, 1024 * MIB, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
 
    /* Above 50 GiB of RAM the reserve is 2% of RAM. */
    fake_total = UINT64_C(128) * 1024 * MIB;
-   fake_available = 1024 * MIB + fake_total / 50 - 1;
+   set_fake_available(1024 * MIB + fake_total / 50 - 1);
    assert(alloc(dev, 1024 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   fake_available = 1024 * MIB + fake_total / 50;
+   set_fake_available(1024 * MIB + fake_total / 50);
    assert(alloc(dev, 1024 * MIB, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    fake_total = UINT64_C(32) * 1024 * MIB;
 
    /* Allocations below 1 MiB are never refused, 1 MiB is. Below 1 MiB
     * /proc/meminfo is not read. */
-   fake_available = 0;
+   set_fake_available(0);
    meminfo_reads = 0;
    assert(alloc(dev, MIB / 2, &memory) == VK_SUCCESS);
    assert(!meminfo_reads);
@@ -975,12 +992,12 @@ main(void)
     * calls (ordinary VkDeviceMemory does not bind a sparse read-only shadow),
     * so it passes at the reserve. A different size that misses the cache is
     * refused. */
-   fake_available = 64 * 1024 * MIB;
+   set_fake_available(64 * 1024 * MIB);
    unsigned binds_before = bind_calls;
    assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    assert(bind_calls == binds_before);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
-   fake_available = 1024 * MIB;
+   set_fake_available(1024 * MIB);
    before = bo_calls;
    /* A cache hit does not read /proc/meminfo; a miss reads it once. */
    meminfo_reads = 0;
@@ -999,11 +1016,11 @@ main(void)
 
    /* When freeing the idle cached BOs gives back enough memory, the retry
     * after eviction admits the allocation instead of failing it. */
-   fake_available = 64 * 1024 * MIB;
+   set_fake_available(64 * 1024 * MIB);
    assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(dev->dev.bo_cache.size == 64 * MIB);
-   fake_available = 512 * MIB + 1024 * MIB - 1;
+   set_fake_available(512 * MIB + 1024 * MIB - 1);
    free_returns_available = true;
    meminfo_reads = 0;
    before = bo_calls;
@@ -1015,9 +1032,43 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
 
+   /* Burst allocations within the 10 ms TTL share one /proc/meminfo read and
+    * decrement cached headroom; requests exceeding half of cached available,
+    * exhausting decremented headroom, or arriving after TTL expiry re-read. */
+   set_fake_available(1024 * MIB + 6 * MIB);
+   meminfo_reads = 0;
+   VkDeviceMemory burst[4];
+   for (unsigned i = 0; i < 3; ++i)
+      assert(alloc(dev, 2 * MIB, &burst[i]) == VK_SUCCESS);
+   assert(meminfo_reads == 1);
+   /* Decremented headroom is now 0 above the 1 GiB reserve; next 2 MiB must
+    * re-read /proc/meminfo even within the 10 ms TTL. Lower fake_available
+    * without advancing the clock to confirm the fresh read rejects it. */
+   fake_available = 1024 * MIB;
+   assert(alloc(dev, 2 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 2); /* BO cache is empty, so no eviction retry */
+   for (unsigned i = 0; i < 3; ++i)
+      hk_FreeMemory(hk_device_to_handle(dev), burst[i], &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   set_fake_available(2048 * MIB);
+   meminfo_reads = 0;
+   assert(alloc(dev, 2 * MIB, &burst[0]) == VK_SUCCESS);
+   assert(meminfo_reads == 1);
+   /* > half of cached available bypasses cache even within TTL. */
+   assert(alloc(dev, 1024 * MIB, &burst[1]) == VK_SUCCESS);
+   assert(meminfo_reads == 2);
+   /* After TTL expires, even a small allocation re-reads /proc/meminfo. */
+   fake_now_ns += INT64_C(11) * 1000 * 1000;
+   assert(alloc(dev, 2 * MIB, &burst[2]) == VK_SUCCESS);
+   assert(meminfo_reads == 3);
+   for (unsigned i = 0; i < 3; ++i)
+      hk_FreeMemory(hk_device_to_handle(dev), burst[i], &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
    /* The same low MemAvailable is admitted by a reclaim-capable kernel. */
    dev->dev.params.features |= DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
-   fake_available = 0;
+   set_fake_available(0);
    meminfo_reads = 0;
    /* Only the kernel refuses memory (limit - host = 1664 MiB here). When it
     * refuses while idle BOs sit in the BO cache, the allocation evicts the
@@ -1060,14 +1111,14 @@ main(void)
 
    assert(!meminfo_reads);
    dev->dev.params.features &= ~DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM;
-   fake_available = 64 * 1024 * MIB;
+   set_fake_available(64 * 1024 * MIB);
    /* Capture/replay memory never comes from the cache and never goes back
     * to it, but a refusal still evicts the cache and asks once more. */
-   fake_available = 64 * 1024 * MIB;
+   set_fake_available(64 * 1024 * MIB);
    assert(alloc(dev, 64 * MIB, &memory) == VK_SUCCESS);
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(dev->dev.bo_cache.size == 64 * MIB);
-   fake_available = 512 * MIB + 1024 * MIB - 1;
+   set_fake_available(512 * MIB + 1024 * MIB - 1);
    free_returns_available = true;
    meminfo_reads = 0;
    before = bo_calls;
@@ -1078,14 +1129,14 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(!dev->dev.bo_cache.size && !pinned);
    /* Without anything to evict, it is refused. */
-   fake_available = 1024 * MIB;
+   set_fake_available(1024 * MIB);
    assert(alloc_capture_replay(dev, 512 * MIB, &memory) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    /* Warm BO-cache reuse across 4 KiB..64 MiB must issue zero VM_BINDs
     * (ordinary VkDeviceMemory does not bind a sparse read-only shadow),
     * isolate memory types by BO flags, and reset cleanly on cache eviction. */
-   fake_available = 64 * 1024 * MIB;
+   set_fake_available(64 * 1024 * MIB);
    pdev->mem_types[1].heapIndex = 0;
    pdev->mem_types[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
    static const uint64_t reuse_sizes[] = {
@@ -1535,7 +1586,7 @@ main(void)
          .heapIndex = 0,
       };
       pdev->mem_type_count = 2;
-      fake_available = 64 * 1024 * MIB;
+      set_fake_available(64 * 1024 * MIB);
       passing = 32;
 
       VkDeviceMemory priv_mem = VK_NULL_HANDLE;

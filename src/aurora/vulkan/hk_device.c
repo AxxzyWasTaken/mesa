@@ -1490,6 +1490,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       AGX_MAX_OCCLUSION_QUERIES);
    if (result != VK_SUCCESS)
       goto fail_sampled_images;
+   dev->occlusion_queries.cacheline_spread = true;
 
    result = hk_upload_rodata(dev);
    if (result != VK_SUCCESS)

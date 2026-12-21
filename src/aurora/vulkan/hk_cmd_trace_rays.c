@@ -160,14 +160,56 @@ hk_rt_single_kernel(const struct hk_ray_tracing_pipeline *pipeline)
    return pipeline->shader ? pipeline->shader : pipeline->kernels[0].shader;
 }
 
+enum hk_rt_rq_profile
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
+                                bool gen1_rq_instances)
+{
+   bool saw_compact = false;
+   bool saw_candidate = false;
+   for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
+      const struct hk_api_shader *api = pipeline->kernels[k].shader;
+      if (!api)
+         continue;
+      const unsigned num_variants = hk_api_num_variants(api);
+      for (unsigned v = 0; v < num_variants; ++v) {
+         const struct hk_shader *s = &api->variants[v];
+         if (!s->b.info.uses_ray_traversal)
+            continue;
+         if (s->info.agx3b_gen1_rq_compact && gen1_rq_instances)
+            saw_compact = true;
+         else
+            saw_candidate = true;
+         if (saw_compact && saw_candidate)
+            return HK_RT_RQ_PROFILE_MIXED;
+      }
+   }
+   if (saw_compact)
+      return HK_RT_RQ_PROFILE_COMPACT;
+   if (saw_candidate)
+      return HK_RT_RQ_PROFILE_CANDIDATE;
+   return HK_RT_RQ_PROFILE_NONE;
+}
+
+static inline bool
+hk_trace_rays_single_kick_supported(enum agx_chip chip)
+{
+   if (!agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK))
+      return false;
+   if (agx_chip_g17_m5(chip))
+      return true;
+   return agx_chip_native_hal200(chip) &&
+          agx3_cdm_barrier_flags_grounded(chip, 5);
+}
+
 /*
- * Single-kick form of the per-raygen selection, used on M5. It is shaped like
- * Metal's indirect command buffers (as the native M5 driver executes them):
- * the host encodes each kernel's direct launch as a template,
- * one select invocation writes the chosen launch into a slot, and the control
- * stream reaches the slot through barrier 0x60000960 and a Stream Link with
- * return, so the CDM sees exactly one launch instead of K indirect ones.
- * Returns false (and records nothing) if a kernel could not be templated.
+ * Single-kick form of the per-raygen selection, used on M5 and HAL200/G16G.
+ * It is shaped like Metal's indirect command buffers: the host encodes each
+ * kernel's direct launch as a template, one select invocation writes the chosen
+ * launch into a slot, and the control stream reaches the slot through a
+ * grounded CDM barrier (flags 2 / 0x60000960 on M5, flags 5 / 0x60001560 on
+ * HAL200/G16G) and a Stream Link with return, so the CDM sees exactly one
+ * launch instead of K indirect ones. Returns false (and records nothing) if a
+ * kernel could not be templated.
  */
 static bool
 hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
@@ -181,6 +223,14 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    if (T != 44)
       return false;
 
+   enum hk_rt_rq_profile rq_profile = HK_RT_RQ_PROFILE_NONE;
+   if (dev->gen1_native_rq) {
+      rq_profile =
+         hk_rt_pipeline_agx3b_rq_profile(pipeline, dev->gen1_rq_instances);
+      if (rq_profile == HK_RT_RQ_PROFILE_MIXED)
+         return false;
+   }
+
    struct agx_ptr templates = hk_pool_alloc(cmd, count * T, 64);
    struct agx_ptr slot = hk_pool_alloc(cmd, 13 * 4, 64);
    struct agx_ptr groups =
@@ -189,6 +239,20 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       return false;
    memset(templates.cpu, 0, count * T);
    memset(groups.cpu, 0, sizeof(VkDispatchIndirectCommand));
+
+   /* On HAL200/G16G, switch to a compatible ray-query SCS profile stream once
+    * before capturing any kernel so the capture loop can never split
+    * cmd->current_cs.cs mid-way across kernels. */
+   if (rq_profile != HK_RT_RQ_PROFILE_NONE) {
+      struct hk_cs *rq_cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+      if (!rq_cs)
+         return false;
+      rq_cs = hk_cmd_buffer_agx3b_rq_profile_cs(
+         cmd, &cmd->current_cs.cs, rq_cs, true,
+         rq_profile == HK_RT_RQ_PROFILE_COMPACT);
+      if (!rq_cs)
+         return false;
+   }
 
    /* Template every kernel first: this records no stream words, only each
     * kernel's IOTO program and resource profile. */
@@ -219,20 +283,41 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    if (!cs)
       return true;
    hk_ensure_cs_has_space(cmd, cs, 0x40);
-   const struct agx3_cdm_barrier_info barrier = {
-      .chip = dev->dev.chip, .flags = 2, /* 0x60000960, as Metal's */
-   };
    const struct agx3_cdm_stream_link_info link = {
       .chip = dev->dev.chip, .target = slot.gpu, .with_return = true,
    };
+   /* On HAL200/G16G, the select precomp with AGX_BARRIER_ALL already terminates
+    * with an inline flags=5 strong tail (0x60001560, tracked by
+    * cs->strong_flush_end == cs->current); avoid emitting two strong barriers
+    * back to back before the Stream Link. */
+   const bool need_barrier =
+      agx_chip_g17_m5(dev->dev.chip) || cs->strong_flush_end != cs->current;
    uint8_t *out = (uint8_t *)cs->current;
-   if (!agx3_cdm_barrier_pack(&barrier, out) ||
-       !agx3_cdm_stream_link_pack(&link, out + AGX3_CDM_BARRIER_SIZE)) {
+   size_t written = 0;
+   if (need_barrier) {
+      const struct agx3_cdm_barrier_info barrier = {
+         .chip = dev->dev.chip,
+         /* 0x60000960 on M5; grounded strong barrier 0x60001560 on HAL200/G16G. */
+         .flags = agx_chip_g17_m5(dev->dev.chip) ? 2 : 5,
+      };
+      if (!agx3_cdm_barrier_pack(&barrier, out)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return true;
+      }
+      written += AGX3_CDM_BARRIER_SIZE;
+   }
+   if (!agx3_cdm_stream_link_pack(&link, out + written)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return true;
    }
-   cs->current = (uint32_t *)(out + AGX3_CDM_BARRIER_SIZE +
-                              AGX3_CDM_STREAM_LINK_SIZE);
+   written += AGX3_CDM_STREAM_LINK_SIZE;
+   cs->current = (uint32_t *)(out + written);
+   cs->strong_flush_end = NULL;
+   /* The select launch's strong tail cleared cdm_stream_has_images before the
+    * returning Stream Link executes the raygen kernel; restore it so a later
+    * SSBO-only barrier still flushes raygen image writes. */
+   if (cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
@@ -247,9 +332,9 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
  * `record_dims_addr` is where they must be copied to, or zero when the record
  * already contains them.
  *
- * On M5 this is done in a single kick (hk_trace_rays_single_kick()); the
- * indirect dispatches remain for the other chips and for a pipeline whose
- * kernels could not be templated.
+ * On M5 and HAL200/G16G this is done in a single kick
+ * (hk_trace_rays_single_kick()); the indirect dispatches remain for the other
+ * chips and for a pipeline whose kernels could not be templated.
  */
 static void
 hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
@@ -269,7 +354,8 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    if (!handles_addr)
       return;
 
-   if (agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+   if (hk_trace_rays_single_kick_supported(
+          hk_cmd_buffer_device(cmd)->dev.chip) &&
        hk_trace_rays_single_kick(cmd, pipeline, record_addr, record_dims_addr,
                                  dims_addr, handles_addr))
       return;

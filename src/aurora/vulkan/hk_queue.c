@@ -8897,18 +8897,22 @@ static VkResult
 queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                         struct vk_queue_submit *submit,
                         const struct vk_queue_submit *original,
+                        uint32_t submit_flags,
                         struct agx_bo *const *extra_bos,
                         unsigned extra_bo_count,
                         struct hk_queue_done_cache *done_cache,
                         bool allow_gpu_waits, bool *untouched)
 {
    bool any_rt_replay = false;
-   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
-      const struct hk_cmd_buffer *cmd =
-         (const struct hk_cmd_buffer *)submit->command_buffers[i];
-      if (unlikely(cmd->has_rt_stack_replay)) {
-         any_rt_replay = true;
-         break;
+   if (!(submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) ||
+       unlikely(submit_flags & HK_CMD_SUBMIT_HAS_RT_REPLAY)) {
+      for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *cmd =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (unlikely(cmd->has_rt_stack_replay)) {
+            any_rt_replay = true;
+            break;
+         }
       }
    }
 
@@ -16065,13 +16069,13 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
          struct vk_queue_submit effective = *submit;
          effective.command_buffer_count = cached_entry->command_count;
          effective.command_buffers = cmds;
-         return queue_submit_recordings(dev, queue, &effective, original,
+         return queue_submit_recordings(dev, queue, &effective, original, 0,
                                         cached_entry->extra_bos,
                                         cached_entry->extra_bo_count, &done_cache,
                                         allow_gpu_waits, untouched);
       }
       /* Fallback on scratch OOM: submit unpacked original recordings. */
-      return queue_submit_recordings(dev, queue, submit, original, rpack_bos,
+      return queue_submit_recordings(dev, queue, submit, original, 0, rpack_bos,
                                      rpack_bo_count, &done_cache,
                                      allow_gpu_waits, untouched);
    }
@@ -16079,7 +16083,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t prev_pt = queue->drm.timeline_value;
    if (!have_runs) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, rpack_bos, rpack_bo_count, &done_cache,
+         dev, queue, submit, original, 0, rpack_bos, rpack_bo_count, &done_cache,
          allow_gpu_waits, untouched);
       if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
           queue->drm.timeline_value > prev_pt)
@@ -16091,8 +16095,8 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    for (unsigned i = 0; i < rpack_bo_count; ++i) {
       if (!hk_pack_add_bo(runs.extra_bos, rpack_bos[i])) {
          hk_packed_runs_free(dev, &runs);
-         return queue_submit_recordings(dev, queue, submit, original, rpack_bos,
-                                        rpack_bo_count, &done_cache,
+         return queue_submit_recordings(dev, queue, submit, original, 0,
+                                        rpack_bos, rpack_bo_count, &done_cache,
                                         allow_gpu_waits, untouched);
       }
    }
@@ -16101,7 +16105,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    effective.command_buffer_count = runs.command_count;
    effective.command_buffers = runs.commands;
    *packed_atomics = runs.has_atomics;
-   VkResult result = queue_submit_recordings(dev, queue, &effective, original,
+   VkResult result = queue_submit_recordings(dev, queue, &effective, original, 0,
                                              util_dynarray_begin(runs.extra_bos),
                                              util_dynarray_num_elements(
                                                 runs.extra_bos, struct agx_bo *),
@@ -16172,9 +16176,16 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
     * buffers an earlier submission packed (hk_render_pack_runs()). */
    struct vk_queue_submit rendered;
    struct vk_queue_submit *original = submit;
-   const bool did_rpack =
+   const bool may_rpack =
       (submit_flags & HK_CMD_SUBMIT_HAS_VDM) &&
-      hk_render_pack_runs(dev, queue, submit, &rendered);
+      (submit->command_buffer_count >= 2 ||
+       (submit->command_buffer_count == 1 &&
+        (((const struct hk_cmd_buffer *)submit->command_buffers[0])
+            ->render_pack.linked != 0 ||
+         ((const struct hk_cmd_buffer *)submit->command_buffers[0])
+            ->render_pack.has_rebased_tables)));
+   const bool did_rpack =
+      may_rpack && hk_render_pack_runs(dev, queue, submit, &rendered);
    if (did_rpack)
       submit = &rendered;
    struct agx_bo *rpack_bos[2];
@@ -16207,8 +16218,10 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
        submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count || !hk_pack_runs_enabled(dev)) {
       VkResult result = queue_submit_recordings(
-         dev, queue, submit, original, rpack_bo_count ? rpack_bos : NULL,
-         rpack_bo_count, NULL, allow_gpu_waits, untouched);
+         dev, queue, submit, original,
+         did_rpack || did_detach ? 0 : submit_flags,
+         rpack_bo_count ? rpack_bos : NULL, rpack_bo_count, NULL,
+         allow_gpu_waits, untouched);
       for (unsigned i = 0; i < rpack_bo_count; ++i)
          agx_bo_unreference(&dev->dev, rpack_bos[i]);
       hk_queue_trim_scratch(queue);
@@ -16661,14 +16674,18 @@ hk_submit_has_external_wait(struct hk_device *dev,
           !hk_submit_waits_host_or_gpu_internal(dev, submit);
 }
 
-bool
-hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
-                                 const struct vk_queue_submit *submit,
-                                 bool *submit_has_host_wait_out,
-                                 bool *submit_has_external_wait_out)
+static bool
+hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
+                                       struct hk_queue *queue,
+                                       const struct vk_queue_submit *submit,
+                                       uint32_t submit_flags,
+                                       bool *submit_has_host_wait_out,
+                                       bool *submit_has_external_wait_out)
 {
    bool submit_has_host_wait = false;
-   if (submit) {
+   if (submit &&
+       (!(submit_flags & HK_CMD_SUBMIT_FLAGS_VALID) ||
+        unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT))) {
       for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
          const struct hk_cmd_buffer *cmd =
             (const struct hk_cmd_buffer *)submit->command_buffers[i];
@@ -16699,6 +16716,17 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
       }
    }
    return false;
+}
+
+bool
+hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
+                                 const struct vk_queue_submit *submit,
+                                 bool *submit_has_host_wait_out,
+                                 bool *submit_has_external_wait_out)
+{
+   return hk_submit_forces_full_lazy_twins_flags(
+      dev, queue, submit, 0, submit_has_host_wait_out,
+      submit_has_external_wait_out);
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
@@ -16795,8 +16823,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * it. */
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
-   const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins(
-      dev, queue, submit, &submit_has_host_wait, &submit_has_external_wait);
+   const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins_flags(
+      dev, queue, submit, submit_flags, &submit_has_host_wait,
+      &submit_has_external_wait);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||

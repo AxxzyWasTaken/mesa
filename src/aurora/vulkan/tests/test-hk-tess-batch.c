@@ -452,23 +452,25 @@ main(void)
    T("alternating: roots reused", nchunks - chunks_before <= 2 &&
                                      cmd->tess_batch.stages[0]->start == roots[0]);
 
-   /* 4096 draws: stages that no longer fit the pre-graphics root go to a
-    * new chunk of it, still copied. */
+   /* 1024 draws: each stage fits its 16 KiB side root unlinked, while all
+    * five together outgrow the 16 KiB pre-graphics root so it links to a new
+    * chunk and still copies the side streams. */
    cmd = new_cmd();
    pre = open_pre_gfx(cmd);
-   for (unsigned d = 0; d < 4096; ++d)
+   for (unsigned d = 0; d < 1024; ++d)
       record_draw(cmd, d, 0);
    for (unsigned i = 0; i < HK_TESS_STAGES; ++i)
       roots[i] = cmd->tess_batch.stages[i]->start;
    hk_tess_batch_flush(cmd);
    n = decode(pre, r, MAX_RECORDS, &link_ok);
-   T("4096 draws: stage-major", stage_major(r, n, 0, 4096, 0));
-   T("4096 draws: 4 weak + 1 strong barrier",
+   T("1024 draws: stage-major", stage_major(r, n, 0, 1024, 0));
+   T("1024 draws: 4 weak + 1 strong barrier",
      count(r, n, STRONG) == 1 && count(r, n, WEAK) == 4);
-   T("4096 draws: linked", pre->stream_linked);
-   T("4096 draws: links follow barriers", link_ok);
-   T("4096 draws: copied into the linked stream",
-     cmd->tess_batch.stages[0]->start == roots[0] &&
+   T("1024 draws: linked", pre->stream_linked);
+   T("1024 draws: links follow barriers", link_ok);
+   T("1024 draws: copied into the linked stream",
+     cmd->tess_batch.stages[0] && cmd->tess_batch.stages[4] &&
+        cmd->tess_batch.stages[0]->start == roots[0] &&
         cmd->tess_batch.stages[4]->start == roots[4]);
 
    /* 16384 draws: side streams of more than one chunk are linked to instead

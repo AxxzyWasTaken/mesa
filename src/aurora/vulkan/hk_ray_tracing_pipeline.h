@@ -102,6 +102,17 @@ struct hk_ray_tracing_pipeline {
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_ray_tracing_pipeline, base.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE);
 
+enum hk_rt_rq_profile {
+   HK_RT_RQ_PROFILE_NONE,
+   HK_RT_RQ_PROFILE_COMPACT,
+   HK_RT_RQ_PROFILE_CANDIDATE,
+   HK_RT_RQ_PROFILE_MIXED,
+};
+
+enum hk_rt_rq_profile
+hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
+                                bool gen1_rq_instances);
+
 void hk_rt_device_finish(struct hk_device *dev);
 
 static inline struct hk_ray_tracing_pipeline *

@@ -96,6 +96,18 @@ test_submit_flags(void)
    assert(feat_cb.submit_flags ==
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_UNORDERED_TS));
 
+   init_cmd(&feat_cb, &dev);
+   feat_cb.state.alias_host_wait = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT));
+
+   init_cmd(&feat_cb, &dev);
+   feat_cb.has_rt_stack_replay = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_RT_REPLAY));
+
    /* Deferred leading timestamp sets HAS_LEAD_TS. */
    struct hk_cs lead_cs = {
       .type = HK_CS_VDM,

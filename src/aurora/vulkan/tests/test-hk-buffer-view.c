@@ -1180,6 +1180,79 @@ check_desc_table_size_mismatch_and_nulls(void)
 }
 
 static void
+check_desc_table_cacheline_spread(void)
+{
+   struct test_fixture f;
+   dt_fixture_init(&f);
+   struct hk_descriptor_table table;
+   const uint32_t count = 32768u;
+   const uint32_t lines = count / 16u;
+   assert(hk_descriptor_table_init(&f.dev, &table, sizeof(uint64_t), count,
+                                   count) == VK_SUCCESS);
+   table.cacheline_spread = true;
+
+   uint8_t *seen = calloc(count, 1);
+   assert(seen);
+   const uint64_t zero = 0;
+
+   /* Freeing a spread index while index >= next_desc must return it to
+    * available (inverse-map check) and freeing an unallocated slot must no-op. */
+   for (uint32_t i = 0; i < 3u; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx == i * 16u);
+      seen[idx] = 1;
+   }
+   assert(table.next_desc == 3u);
+   hk_descriptor_table_remove(&f.dev, &table, 48u); /* unallocated: no-op */
+   assert(table.available.count == 0u);
+   hk_descriptor_table_remove(&f.dev, &table, 32u); /* 32 >= next_desc (3) */
+   assert(table.available.count == 1u);
+   seen[32u] = 0;
+   uint32_t early_reused = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &early_reused) == VK_SUCCESS);
+   assert(early_reused == 32u);
+   seen[early_reused] = 1;
+
+   /* First lines allocations each land on a distinct 128 B cache line. */
+   for (uint32_t i = 3u; i < lines; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx == i * 16u);
+      assert(!seen[idx]);
+      seen[idx] = 1;
+   }
+
+   /* Freeing and reallocating while <= lines slots are live stays line-aligned. */
+   hk_descriptor_table_remove(&f.dev, &table, 32u);
+   seen[32u] = 0;
+   uint32_t reused = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &reused) == VK_SUCCESS);
+   assert(reused == 32u);
+   seen[reused] = 1;
+
+   /* Remaining allocations form a bijection over all remaining indices. */
+   for (uint32_t i = lines; i < count; ++i) {
+      uint32_t idx = UINT32_MAX;
+      assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                     &idx) == VK_SUCCESS);
+      assert(idx < count && !seen[idx]);
+      seen[idx] = 1;
+   }
+
+   uint32_t overflow = UINT32_MAX;
+   assert(hk_descriptor_table_add(&f.dev, &table, &zero, sizeof(zero),
+                                  &overflow) != VK_SUCCESS);
+   free(seen);
+   hk_descriptor_table_finish(&f.dev, &table);
+   dt_fixture_finish(&f);
+}
+
+static void
 check_desc_table_exact_reuse(void)
 {
    struct test_fixture f;
@@ -1973,6 +2046,7 @@ main(int argc, char **argv)
    check_desc_table_finish_uaf_and_va_null();
    check_desc_table_size_mismatch_and_nulls();
    check_desc_table_exact_reuse();
+   check_desc_table_cacheline_spread();
    check_desc_table_free_bitmap_high_churn();
    check_buffer_view_unsupported_formats();
    check_buffer_view_offset_range_alignment();

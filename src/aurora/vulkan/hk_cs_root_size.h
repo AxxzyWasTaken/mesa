@@ -39,8 +39,10 @@ hk_cs_root_size(enum agx_chip chip, bool compute)
    if (agx_chip_g17_m5(chip))
       return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
 
-   return agx_chip_native_agx3(chip) && !compute ? HK_G17P_VDM_ROOT_SIZE
-                                                 : HK_CS_ROOT_SIZE;
+   if (agx_chip_native_agx3(chip))
+      return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
+
+   return HK_CS_ROOT_SIZE;
 }
 
 static inline bool
