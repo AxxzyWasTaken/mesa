@@ -5293,8 +5293,10 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
 
    /* The instance is one ordinary render stream with draws (or, for intra-CB
     * pass merge, a kept clear-only render stream with process_empty_tiles),
-    * with no pre/post-graphics streams, heap use or start timestamps attached.
-    * An end timestamp stays on the merged stream and latches when the merged
+    * with no pre/post-graphics streams or heap use. A TOP_OF_PIPE start
+    * timestamp on the first instance stays at the vertex start of the merged
+    * intra-CB render stream (still refused for cross-CB render packing); an
+    * end timestamp stays on the merged stream and latches when the merged
     * pass finishes, which still satisfies Vulkan's after-all-prior-commands
     * rule. */
    const bool empty_clear_pass =
@@ -5314,7 +5316,8 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                      : (cmd->uses_heap &&
                         (!allow_pregfx_heap || cs->sync.heap_slot == 0))
                                                              ? "heap"
-                     : cs->timestamp.start.handle            ? "start timestamp"
+                     : (allow_pregfx_heap && cs->timestamp.start.handle)
+                                                             ? "start timestamp"
                                                              : NULL;
    if (why) {
       if (msaa_enabled && !allow_pregfx_heap)
@@ -5923,8 +5926,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    else if (cmd->current_cs.cs != m->open_cs ||
             (m->open_cs && m->open_cs->current != m->open_cs_current))
       why = "compute";
-   else if (cs->current != m->after_current || cs->end != m->end ||
-            cs->timestamp.start.handle)
+   else if (cs->current != m->after_current || cs->end != m->end)
       why = "stream";
    struct hk_pass_merge_pass_desc prev_desc, next_desc;
    struct hk_pass_merge_subset_result subset = {0};
@@ -6406,7 +6408,6 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
        cmd->sync.epoch != m->sync_epoch || cmd->current_cs.cs != m->open_cs ||
        (m->open_cs && m->open_cs->current != m->open_cs_current) ||
        cs->current != m->after_current || cs->end != m->end ||
-       cs->timestamp.start.handle ||
        memcmp(&info->renderArea, &prev->area, sizeof(info->renderArea)) ||
        info->layerCount != prev->layer_count ||
        info->viewMask != prev->view_mask ||
@@ -8744,6 +8745,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       !cs                            ? "no stream"
       : cmd->state.oq_pending_render ? "occlusion query"
       : cs->stats.cmds == 0          ? "no draws"
+      : cs->timestamp.start.handle   ? "start timestamp"
       : continuable                  ? NULL
                                      : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
    const bool suspend_resumable =
@@ -8752,7 +8754,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cs == render->zls_first_cs && cmd->sync.pass_vdm == cs &&
       cs->stats.cmds > 0 && !cmd->current_cs.pre_gfx &&
       !cmd->current_cs.post_gfx && !cmd->state.oq_pending_render &&
-      !cmd->uses_heap && !cs->timestamp.start.handle &&
+      !cmd->uses_heap &&
       !hk_render_marks_g17p_storage_dirty(render);
 
    /* The stream the command buffer's first instance began, for submit-time

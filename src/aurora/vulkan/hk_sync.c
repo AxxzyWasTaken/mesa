@@ -5629,6 +5629,16 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
 
    if (st->lead_ts_vdm == from)
       hk_sync_resolve_lead_ts(cmd, false);
+   if (from->timestamp.start.handle) {
+      assert(!first->timestamp.start.handle);
+      first->timestamp.start = from->timestamp.start;
+      first->unordered_start_ts = from->unordered_start_ts;
+      if (first->unordered_start_ts)
+         st->has_unordered_start_ts = true;
+      from->timestamp.start = (struct agx_timestamp_req){0};
+      from->unordered_start_ts = false;
+      note_timestamp_on_stream(cmd, first);
+   }
    st->usc_inval_vdm = NULL;
    st->epoch++;
    hk_sync_stream_wait(first, from->sync.dep);
@@ -5689,7 +5699,7 @@ hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
       return false;
 
    if (st->lead_ts_vdm == from || st->pending_start_ts.handle ||
-       cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       cs->timestamp.end.handle ||
        from->timestamp.start.handle || from->timestamp.end.handle ||
        from->timestamp.vtx_end.handle)
       return false;

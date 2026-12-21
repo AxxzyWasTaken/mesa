@@ -988,6 +988,16 @@ test_pass_merge_and_render_pack_refusal(void)
    cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
    img->g17p_storage_decomp = false;
    assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
+
+   /* Leading TOP_OF_PIPE start timestamp on the first pass stays eligible for
+    * intra-CB pass merging while still refused for cross-CB render packing. */
+   cs.timestamp.start.handle = 1;
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
+   const char *why_ts_rpack =
+      hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
+   assert(why_ts_rpack && strcmp(why_ts_rpack, "start timestamp") == 0);
+   cs.timestamp.start.handle = 0;
+
    img->g17p_storage_decomp = true;
 
    hk_DestroyImage(device, img_h, NULL);

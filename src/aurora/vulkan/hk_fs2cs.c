@@ -560,14 +560,17 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
 
-   /* Refuse when queries, timestamps, markers, or conditional rendering are active. */
+   /* Refuse when queries, end/vertex timestamps, markers, or conditional
+    * rendering are active. A TOP_OF_PIPE start timestamp on vdm_cs is
+    * transferred onto the replacement CDM stream in hk_sync_replace_render(). */
    if (cmd->state.oq_pending_render ||
        gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
        gfx->occlusion.active_count != 0 ||
        gfx->descriptors.root.draw.pipeline_stats_flags != 0 ||
        cmd->state.conditional.active ||
        cmd->sync.in_pass_marker_cs ||
-       vdm_cs->timestamp.start.handle || vdm_cs->timestamp.end.handle ||
+       cmd->sync.pending_start_ts.handle ||
+       vdm_cs->timestamp.end.handle ||
        vdm_cs->timestamp.vtx_end.handle) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PASS_SHAPE);
       return false;

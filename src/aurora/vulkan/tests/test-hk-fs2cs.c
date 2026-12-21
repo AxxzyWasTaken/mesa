@@ -1884,8 +1884,15 @@ check_cs_coalesceable_guards(void)
    CHECK(!hk_fs2cs_cs_coalesceable(&cs));
    cs.sync.heap_slot = 0;
 
+   /* TOP_OF_PIPE start timestamp on an open CDM stream stays coalesceable
+    * (HK_SYNC_GFX / HK_SYNC_COMPUTE are already in HK_SYNC_QRESET_SCOPE so
+    * note_timestamp_on_stream() never adds HK_SYNC_STAMP), while HK_SYNC_STAMP
+    * or any end/vertex/event stamp still disqualifies coalescing. */
    cs.timestamp.start.handle = 1;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind |= HK_SYNC_STAMP;
    CHECK(!hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind &= ~HK_SYNC_STAMP;
    cs.timestamp.start.handle = 0;
 
    cs.timestamp.end.handle = 1;

@@ -11100,6 +11100,73 @@ test_m5_fs2cs_compute_coalesce_for_chip(enum agx_chip chip)
       hk_sync_end_rendering(cmd, false);
    }
 
+   /* 1c. Leading TOP_OF_PIPE start timestamp on an FS2CS render transfers
+    *     onto the replacement CDM stream (clearing from->timestamp.start so
+    *     hk_sync_forget_stream() does not re-pend it), and a following FS2CS
+    *     pass without its own start timestamp coalesces into that stream. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      const int img_a = 1, img_b = 2;
+      const VkRect2D area = {.extent = {256, 256}};
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img_a, 0, 0, 1, 256, 256, area,
+                                       false, false, true, true, false,
+                                       0x100000, 0x180000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *vdm0 = test_alloc(sizeof(*vdm0));
+      vdm0->type = HK_CS_VDM;
+      vdm0->timestamp.start =
+         (struct agx_timestamp_req){.handle = 1, .offset_B = 32};
+      vdm0->unordered_start_ts = !agx_chip_start_stamps_ordered(chip);
+      list_addtail(&vdm0->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm0;
+      hk_sync_stream_created(cmd, vdm0, &cmd->current_cs.gfx, false);
+
+      const struct list_head *before = cmd->control_streams.prev;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      struct hk_cs *cs = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.cs = cs;
+      cs->stats.cmds = 1;
+      hk_sync_pass_fill(cmd, &img_a, 0, 0, 1);
+      hk_sync_replace_render(cmd, vdm0, before);
+      hk_sync_forget_stream(cmd, vdm0);
+      list_del(&vdm0->node);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+
+      T("FS2CS replace transfers start timestamp and clears pending",
+        cs->timestamp.start.handle == 1 && cs->timestamp.start.offset_B == 32 &&
+           cs->unordered_start_ts == !agx_chip_start_stamps_ordered(chip) &&
+           !cmd->sync.pending_start_ts.handle &&
+           hk_fs2cs_cs_coalesceable(cs));
+
+      /* Following pass without a start stamp coalesces into cs. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(cmd, &img_b, 0, 0, 1, 256, 256, area,
+                                       false, false, true, true, false,
+                                       0x200000, 0x280000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *vdm1 = test_alloc(sizeof(*vdm1));
+      vdm1->type = HK_CS_VDM;
+      list_addtail(&vdm1->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm1;
+      hk_sync_stream_created(cmd, vdm1, &cmd->current_cs.gfx, false);
+      T("FS2CS following pass coalesces into start-timestamped CDM stream",
+        hk_sync_can_reuse_fs2cs_cs(cmd, vdm1, cs));
+
+      /* A second start timestamp on the incoming pass must still refuse. */
+      vdm1->timestamp.start =
+         (struct agx_timestamp_req){.handle = 1, .offset_B = 40};
+      T("FS2CS incoming pass with own start timestamp refuses coalesce",
+        !hk_sync_can_reuse_fs2cs_cs(cmd, vdm1, cs));
+      vdm1->timestamp.start = (struct agx_timestamp_req){0};
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+   }
+
    /* 2. FS2CS -> barrier(GFX -> COMPUTE) -> plain COMPUTE:
     *    hk_sync_check_cs() keeps the FS2CS stream open and unions COMPUTE. */
    {
