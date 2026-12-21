@@ -505,12 +505,104 @@ test_ineligible_fallback_conditions(void)
    f.cmd.state.conditional.active = false;
 
    f.dev.m5_native_as = false;
+   f.dev.g17p_native_as = false;
    assert(!hk_m5_as_build_pending_try_queue(&f.cmd, 1, &info, &range_ptr, NULL));
    f.dev.m5_native_as = true;
 
    /* Valid again once conditions clear. */
    assert(hk_m5_as_build_pending_try_queue(&f.cmd, 1, &info, &range_ptr, NULL));
    hk_as_build_pending_clear(&f.cmd.as_build_pending);
+
+   fixture_fini(&f);
+}
+
+static void
+test_gen1_coalesce_and_hazards(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G15S;
+   f.dev.m5_native_as = false;
+   f.dev.g17p_native_as = true;
+
+   struct vk_acceleration_structure as[3], tlas;
+   for (unsigned i = 0; i < 3; ++i)
+      init_as(&as[i], 0x300000ULL + i * 0x10000ULL, 0x8000ULL);
+   init_as(&tlas, 0x340000ULL, 0x8000ULL);
+
+   for (unsigned i = 0; i < 3; ++i) {
+      VkAccelerationStructureGeometryKHR geom = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometry.triangles = {
+            .sType =
+               VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+            .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
+            .vertexData.deviceAddress = 0x700000ULL + i * 0x1000ULL,
+            .vertexStride = 12,
+            .maxVertex = 64,
+            .indexType = VK_INDEX_TYPE_NONE_KHR,
+         },
+      };
+      VkAccelerationStructureBuildRangeInfoKHR range = {
+         .primitiveCount = 16 + i * 8,
+      };
+      const VkAccelerationStructureBuildRangeInfoKHR *range_ptr = &range;
+      VkAccelerationStructureBuildGeometryInfoKHR info = make_blas_info(
+         &as[i], &as[i], VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+         VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+         0x4000000ULL + i * 0x100000ULL, &geom, NULL);
+
+      hk_CmdBuildAccelerationStructuresKHR(
+         hk_cmd_buffer_to_handle(&f.cmd), 1, &info, &range_ptr);
+      memset(&info, 0xaa, sizeof(info));
+      memset(&geom, 0xbb, sizeof(geom));
+      memset(&range, 0xcc, sizeof(range));
+   }
+
+   /* All 3 disjoint Gen1 in-place BLAS refits coalesce into one pending batch. */
+   assert(g_batch_count == 0);
+   assert(util_dynarray_num_elements(
+             &f.cmd.as_build_pending.infos,
+             VkAccelerationStructureBuildGeometryInfoKHR) == 3);
+
+   /* Switching to a TLAS build must flush the 3 BLAS refits first, then queue TLAS. */
+   VkAccelerationStructureGeometryKHR inst_geom = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+      .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      .geometry.instances = {
+         .sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+         .data.deviceAddress = 0x800000ULL,
+      },
+   };
+   VkAccelerationStructureBuildRangeInfoKHR tlas_range = {.primitiveCount = 3};
+   const VkAccelerationStructureBuildRangeInfoKHR *tlas_range_ptr = &tlas_range;
+   VkAccelerationStructureBuildGeometryInfoKHR tlas_info =
+      make_tlas_info(&tlas, 0x4500000ULL, &inst_geom);
+   hk_CmdBuildAccelerationStructuresKHR(
+      hk_cmd_buffer_to_handle(&f.cmd), 1, &tlas_info, &tlas_range_ptr);
+
+   assert(g_batch_count == 1);
+   assert(g_batches[0].info_count == 3);
+   assert(g_batches[0].type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+   for (unsigned i = 0; i < 3; ++i) {
+      assert(g_batches[0].dst[i] == vk_acceleration_structure_to_handle(&as[i]));
+      assert(g_batches[0].mode[i] ==
+             VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR);
+      assert(g_batches[0].first_prim_count[i] == 16 + i * 8);
+      assert(g_batches[0].first_vtx_addr[i] == 0x700000ULL + i * 0x1000ULL);
+   }
+
+   /* Barrier drains the pending Gen1 TLAS build. */
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+   assert(g_batch_count == 2);
+   assert(g_batches[1].info_count == 1);
+   assert(g_batches[1].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+   assert(g_batches[1].dst[0] == vk_acceleration_structure_to_handle(&tlas));
 
    fixture_fini(&f);
 }
@@ -522,6 +614,7 @@ main(void)
    test_coalesce_and_deep_copy();
    test_hazards_and_type_boundaries();
    test_ineligible_fallback_conditions();
+   test_gen1_coalesce_and_hazards();
    printf("hk_m5_as_batch: all checks passed\n");
    return 0;
 }

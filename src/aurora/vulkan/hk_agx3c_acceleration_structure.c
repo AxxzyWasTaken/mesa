@@ -2799,9 +2799,11 @@ hk_m5_as_build_collect_call_intervals(
          first_geom && info->geometryCount == 1 &&
          info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
          first_geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      const bool layout_ok = dev->g17p_native_as
+         ? hk_gen1_as_layout_init(primitives, &layout)
+         : hk_agx3_as_layout_init(primitives, &layout);
       if (!compatible || (!triangles && !instances) ||
-          primitives > UINT32_MAX ||
-          !hk_agx3_as_layout_init(primitives, &layout)) {
+          primitives > UINT32_MAX || !layout_ok) {
          if (prims != stack_prims)
             free(prims);
          return false;
@@ -2905,8 +2907,14 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
       }
    }
 
-   hk_m5_cmd_build_acceleration_structures(
-      hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (dev->m5_native_as) {
+      hk_m5_cmd_build_acceleration_structures(
+         hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+   } else {
+      hk_cmd_build_acceleration_structures(
+         hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+   }
 
    if (range_ptrs != stack_range_ptrs)
       free(range_ptrs);
@@ -2933,7 +2941,8 @@ hk_m5_as_build_pending_try_queue(
    if (flushed_prior_out)
       *flushed_prior_out = false;
 
-   if (!dev->m5_native_as || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   if ((!dev->m5_native_as && !dev->g17p_native_as) ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.conditional.active || vk_command_buffer_has_error(&cmd->vk) ||
        !infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS)

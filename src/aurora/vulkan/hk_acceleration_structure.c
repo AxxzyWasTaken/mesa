@@ -1392,65 +1392,74 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                     sizeof(batch_push), &batch_push);
          hk_cmd_dispatch_unaligned(command_buffer, n, 1, 1);
       }
-      for (uint32_t i = 0; i < count; ++i) {
-         const struct hk_agx3_plan_args *args = &items[i].plan;
-         const bool instances =
-            args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
-         const bool envelope = instances ? step == 0 : step == 1;
-         if (envelope && batch_env_step[step] && !(instances && !fused))
-            continue;
-         if (!envelope && fused && args->node_bound == 0)
-            continue;
-         const unsigned stage = envelope ? STAGE_ENVELOPE
-                                : args->pairs ? STAGE_NODE_PAIRS
-                                : instances ? STAGE_NODE_INSTANCES
-                                : STAGE_NODE;
-         if (bound_stage != stage) {
-            vk_common_CmdBindPipeline(command_buffer,
-                                      VK_PIPELINE_BIND_POINT_COMPUTE,
-                                      pipeline[stage]);
-            bound_stage = stage;
-         }
-         if (envelope) {
-            const struct hk_agx3_envelope_args finish = {
-               .jobs = args->envelope, .status = items[i].envelope_status,
-               .job_count = 1, .reserved = dev->g17p_native_as ? 2 : 3,
-               .metadata = args->metadata, .ir_header = args->header,
-               .retained_offset = args->retained_offset,
-               .build_flags = args->build_flags, .node_bound = args->node_bound,
-               .keep_retained = args->keep_retained,
-               .refit = fused && instances ? 1u : 0u,
-            };
-            vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                       sizeof(finish), &finish);
-            /* A TLAS envelope also clears a pointer per instance: spread that
-             * over a thread per instance rather than one workgroup. */
-            hk_cmd_dispatch_unaligned(command_buffer,
-                                      instances && !fused
-                                         ? CLAMP(ALIGN_POT(args->leaf_bound, 64),
-                                                 64, 65536)
-                                         : 64,
-                                      1, 1);
-         } else {
-            const struct hk_agx3_leaf_args encode = {
-               .jobs = args->jobs, .status = items[i].node_status,
-               .job_count = args->node_bound, .slot_bias = items[i].slot_bias,
-               .counts = args->state, .leaf_bound = args->leaf_bound,
-            };
-            vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                       sizeof(encode), &encode);
-            if (fused)
-               hk_cmd_dispatch_unaligned(
-                  command_buffer,
-                  DIV_ROUND_UP(args->node_bound, HK_AGX3_NODE_JOBS_PER_GROUP) *
-                     HK_AGX3_GEN1_NODE_GROUP_LANES,
-                  1, 1);
-            else
-               hk_cmd_dispatch_indirect_addr(
-                  command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+      /* Emit direct launches (envelopes and fused node encodes) before
+       * indirect node encodes so indirect dispatches in a mixed batch stay
+       * consecutive in pending_indirect without being split by direct work. */
+      for (unsigned dispatch_indirect = 0; dispatch_indirect < 2;
+           ++dispatch_indirect) {
+         for (uint32_t i = 0; i < count; ++i) {
+            const struct hk_agx3_plan_args *args = &items[i].plan;
+            const bool instances =
+               args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+            const bool envelope = instances ? step == 0 : step == 1;
+            if (envelope && batch_env_step[step] && !(instances && !fused))
+               continue;
+            if (!envelope && fused && args->node_bound == 0)
+               continue;
+            const bool is_indirect = !envelope && !fused;
+            if (is_indirect != (dispatch_indirect != 0))
+               continue;
+            const unsigned stage = envelope ? STAGE_ENVELOPE
+                                   : args->pairs ? STAGE_NODE_PAIRS
+                                   : instances ? STAGE_NODE_INSTANCES
+                                   : STAGE_NODE;
+            if (bound_stage != stage) {
+               vk_common_CmdBindPipeline(command_buffer,
+                                         VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         pipeline[stage]);
+               bound_stage = stage;
+            }
+            if (envelope) {
+               const struct hk_agx3_envelope_args finish = {
+                  .jobs = args->envelope, .status = items[i].envelope_status,
+                  .job_count = 1, .reserved = dev->g17p_native_as ? 2 : 3,
+                  .metadata = args->metadata, .ir_header = args->header,
+                  .retained_offset = args->retained_offset,
+                  .build_flags = args->build_flags, .node_bound = args->node_bound,
+                  .keep_retained = args->keep_retained,
+                  .refit = fused && instances ? 1u : 0u,
+               };
+               vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                          VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                          sizeof(finish), &finish);
+               /* A TLAS envelope also clears a pointer per instance: spread that
+                * over a thread per instance rather than one workgroup. */
+               hk_cmd_dispatch_unaligned(command_buffer,
+                                         instances && !fused
+                                            ? CLAMP(ALIGN_POT(args->leaf_bound, 64),
+                                                    64, 65536)
+                                            : 64,
+                                         1, 1);
+            } else {
+               const struct hk_agx3_leaf_args encode = {
+                  .jobs = args->jobs, .status = items[i].node_status,
+                  .job_count = args->node_bound, .slot_bias = items[i].slot_bias,
+                  .counts = args->state, .leaf_bound = args->leaf_bound,
+               };
+               vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                          VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                          sizeof(encode), &encode);
+               if (fused)
+                  hk_cmd_dispatch_unaligned(
+                     command_buffer,
+                     DIV_ROUND_UP(args->node_bound, HK_AGX3_NODE_JOBS_PER_GROUP) *
+                        HK_AGX3_GEN1_NODE_GROUP_LANES,
+                     1, 1);
+               else
+                  hk_cmd_dispatch_indirect_addr(
+                     command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+            }
          }
       }
       /* Step 0 runs TLAS envelopes (clearing the pointer table) and BLAS node
@@ -3320,9 +3329,11 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          0, 1, need_indirect ? &indirect_barrier : &compute_barrier, 0, NULL, 0, NULL);
    }
 
-   /* Encode the leaf jobs */
+   /* Encode the leaf jobs: group all direct dispatches before indirect
+    * dispatches so mixed batches never split pending_indirect across direct
+    * work before the shared post-encode compute barrier. */
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
-      if (!batch_direct[m])
+      if (!batch_direct[m] || batch_direct_grid[m])
          continue;
       const struct hk_gen1_program *prog =
          hk_gen1_direct_refit_program(leaf, m, true);
@@ -3333,23 +3344,10 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                                 &direct_pipe, &direct_layout);
       if (result != VK_SUCCESS)
          goto out;
-      if (batch_direct_grid[m]) {
-         const struct hk_agx3_refit_direct_batch_args push = {
-            .tasks = direct_upload[m].gpu,
-            .group_ends = direct_ends_gpu[m],
-            .count = direct_count[m],
-            .base_group = 0,
-         };
-         vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, direct_pipe);
-         vk_common_CmdPushConstants(commandBuffer, direct_layout,
-            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-         hk_cmd_dispatch_indirect_addr(commandBuffer, direct_dispatch_gpu[m]);
-      } else {
-         hk_agx3_dispatch_batched_groups(
-            commandBuffer, device, direct_pipe, direct_layout,
-            direct_upload[m].gpu, direct_ends_gpu[m], direct_count[m],
-            (uint32_t)direct_total_groups[m], HK_AGX3_GEN1_NODE_GROUP_LANES);
-      }
+      hk_agx3_dispatch_batched_groups(
+         commandBuffer, device, direct_pipe, direct_layout,
+         direct_upload[m].gpu, direct_ends_gpu[m], direct_count[m],
+         (uint32_t)direct_total_groups[m], HK_AGX3_GEN1_NODE_GROUP_LANES);
    }
    const bool batch_tri_fused =
       tri_fused_count > 1 && tri_fused_total_groups <= UINT32_MAX &&
@@ -3413,88 +3411,123 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       SINGLE_ENCODE_COUNT = HK_AGX3_DIRECT_REFIT_MODE_COUNT + 2,
    };
    unsigned bound_encode = SINGLE_ENCODE_COUNT;
-   for (uint32_t i = 0; i < build_count; ++i) {
-      const struct vk_acceleration_structure_build_state *state = &states[i];
-      if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
-         continue;
-      if (items[i].direct_multi && batch_direct[items[i].direct_mode])
-         continue;
-      if (!items[i].direct_multi && items[i].triangles && items[i].fused_all && batch_tri_fused)
-         continue;
-      VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
-      struct hk_agx3_as_layout layout;
-      hk_gen1_as_layout_init(state->leaf_node_count, &layout);
-      const uint64_t scratch = state->build_info->scratchData.deviceAddress;
-      const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
-                                        sizeof(struct vk_ir_header), UINT64_C(8));
-      if (items[i].direct_single) {
-         const enum hk_agx3_direct_refit_mode mode = items[i].direct_mode;
-         const unsigned slot = SINGLE_DIRECT_BASE + mode;
-         if (!single_encode[slot]) {
+   for (unsigned dispatch_indirect = 0; dispatch_indirect < 2;
+        ++dispatch_indirect) {
+      if (dispatch_indirect) {
+         for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+            if (!batch_direct[m] || !batch_direct_grid[m])
+               continue;
             const struct hk_gen1_program *prog =
-               hk_gen1_direct_refit_program(leaf, mode, false);
+               hk_gen1_direct_refit_program(leaf, m, true);
+            VkPipeline direct_pipe;
+            VkPipelineLayout direct_layout;
+            result = get_pipeline_spv(
+               dev, prog->name, prog->code, prog->size_B,
+               sizeof(struct hk_agx3_refit_direct_batch_args),
+               &direct_pipe, &direct_layout);
+            if (result != VK_SUCCESS)
+               goto out;
+            const struct hk_agx3_refit_direct_batch_args push = {
+               .tasks = direct_upload[m].gpu,
+               .group_ends = direct_ends_gpu[m],
+               .count = direct_count[m],
+               .base_group = 0,
+            };
+            vk_common_CmdBindPipeline(commandBuffer,
+                                      VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      direct_pipe);
+            bound_encode = SINGLE_ENCODE_COUNT;
+            vk_common_CmdPushConstants(commandBuffer, direct_layout,
+               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            hk_cmd_dispatch_indirect_addr(commandBuffer, direct_dispatch_gpu[m]);
+         }
+      }
+      for (uint32_t i = 0; i < build_count; ++i) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+            continue;
+         if (items[i].direct_multi && batch_direct[items[i].direct_mode])
+            continue;
+         if (!items[i].direct_multi && items[i].triangles && items[i].fused_all && batch_tri_fused)
+            continue;
+         const bool is_indirect = !items[i].direct_single && !items[i].fused_all;
+         if (is_indirect != (dispatch_indirect != 0))
+            continue;
+         VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+         struct hk_agx3_as_layout layout;
+         hk_gen1_as_layout_init(state->leaf_node_count, &layout);
+         const uint64_t scratch = state->build_info->scratchData.deviceAddress;
+         const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
+                                           sizeof(struct vk_ir_header), UINT64_C(8));
+         if (items[i].direct_single) {
+            const enum hk_agx3_direct_refit_mode mode = items[i].direct_mode;
+            const unsigned slot = SINGLE_DIRECT_BASE + mode;
+            if (!single_encode[slot]) {
+               const struct hk_gen1_program *prog =
+                  hk_gen1_direct_refit_program(leaf, mode, false);
+               result = get_pipeline_spv(dev, prog->name, prog->code, prog->size_B,
+                                         sizeof(struct hk_agx3_refit_direct_args),
+                                         &single_encode[slot],
+                                         &single_layout[slot]);
+               if (result != VK_SUCCESS)
+                  goto out;
+            }
+            const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
+            const struct hk_agx3_refit_direct_args direct = {
+               .metadata = items[i].dst_meta,
+               .bounds = encode + layout.jobs,
+               .output_bvh = hk_as_native_va(dst),
+               .status = encode + layout.node_status,
+               .geometry = vk_fill_geometry_data(
+                  info->type, 0, 0,
+                  info->pGeometries ? &info->pGeometries[0] : info->ppGeometries[0],
+                  &state->build_range_infos[0]),
+               .slot_bias = items[i].slot_bias,
+               .leaf_bound = state->leaf_node_count,
+            };
+            if (bound_encode != slot) {
+               vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         single_encode[slot]);
+               bound_encode = slot;
+            }
+            vk_common_CmdPushConstants(commandBuffer, single_layout[slot],
+               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(direct), &direct);
+            hk_cmd_dispatch_unaligned(
+               commandBuffer,
+               hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
+            continue;
+         }
+         const unsigned p = items[i].triangles ? SINGLE_TRIANGLES : SINGLE_GENERIC;
+         if (!single_encode[p]) {
+            const struct hk_gen1_program *prog =
+               p == SINGLE_TRIANGLES ? &leaf->refit_encode_triangles : &leaf->refit_encode;
             result = get_pipeline_spv(dev, prog->name, prog->code, prog->size_B,
-                                      sizeof(struct hk_agx3_refit_direct_args),
-                                      &single_encode[slot],
-                                      &single_layout[slot]);
+                                      sizeof(struct hk_agx3_refit_encode_args),
+                                      &single_encode[p], &single_layout[p]);
             if (result != VK_SUCCESS)
                goto out;
          }
-         const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
-         const struct hk_agx3_refit_direct_args direct = {
-            .metadata = items[i].dst_meta,
-            .bounds = encode + layout.jobs,
-            .output_bvh = hk_as_native_va(dst),
-            .status = encode + layout.node_status,
-            .geometry = vk_fill_geometry_data(
-               info->type, 0, 0,
-               info->pGeometries ? &info->pGeometries[0] : info->ppGeometries[0],
-               &state->build_range_infos[0]),
+         const struct hk_agx3_refit_encode_args refit = {
+            .refit = encode + layout.state, .bounds = encode + layout.jobs,
+            .intermediate_bvh = scratch + state->scratch.ir_offset,
+            .output_bvh = hk_as_native_va(dst), .status = encode + layout.node_status,
             .slot_bias = items[i].slot_bias,
             .leaf_bound = state->leaf_node_count,
+            .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
          };
-         if (bound_encode != slot) {
-            vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                      single_encode[slot]);
-            bound_encode = slot;
+         if (bound_encode != p) {
+            vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, single_encode[p]);
+            bound_encode = p;
          }
-         vk_common_CmdPushConstants(commandBuffer, single_layout[slot],
-            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(direct), &direct);
-         hk_cmd_dispatch_unaligned(
-            commandBuffer,
-            hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
-         continue;
+         vk_common_CmdPushConstants(commandBuffer, single_layout[p],
+            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(refit), &refit);
+         if (items[i].fused_all)
+            hk_cmd_dispatch_unaligned(
+               commandBuffer,
+               hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
+         else
+            hk_cmd_dispatch_indirect_addr(commandBuffer, encode + layout.state);
       }
-      const unsigned p = items[i].triangles ? SINGLE_TRIANGLES : SINGLE_GENERIC;
-      if (!single_encode[p]) {
-         const struct hk_gen1_program *prog =
-            p == SINGLE_TRIANGLES ? &leaf->refit_encode_triangles : &leaf->refit_encode;
-         result = get_pipeline_spv(dev, prog->name, prog->code, prog->size_B,
-                                   sizeof(struct hk_agx3_refit_encode_args),
-                                   &single_encode[p], &single_layout[p]);
-         if (result != VK_SUCCESS)
-            goto out;
-      }
-      const struct hk_agx3_refit_encode_args refit = {
-         .refit = encode + layout.state, .bounds = encode + layout.jobs,
-         .intermediate_bvh = scratch + state->scratch.ir_offset,
-         .output_bvh = hk_as_native_va(dst), .status = encode + layout.node_status,
-         .slot_bias = items[i].slot_bias,
-         .leaf_bound = state->leaf_node_count,
-         .triangles = items[i].skips_leaves ? scratch + state->scratch.ir_offset : 0,
-      };
-      if (bound_encode != p) {
-         vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, single_encode[p]);
-         bound_encode = p;
-      }
-      vk_common_CmdPushConstants(commandBuffer, single_layout[p],
-         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(refit), &refit);
-      if (items[i].fused_all)
-         hk_cmd_dispatch_unaligned(
-            commandBuffer,
-            hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
-      else
-         hk_cmd_dispatch_indirect_addr(commandBuffer, encode + layout.state);
    }
    vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &compute_barrier, 0, NULL, 0, NULL);
@@ -4409,7 +4442,7 @@ hk_GetAccelerationStructureBuildSizesKHR(
                          pSizeInfo, &dev->accel_struct_args);
 }
 
-static void
+void
 hk_cmd_build_acceleration_structures(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
@@ -4581,6 +4614,11 @@ hk_CmdBuildAccelerationStructuresKHR(
       hk_m5_backend_CmdBuildAccelerationStructuresKHR(commandBuffer, infoCount, pInfos, ppBuildRangeInfos);
       return;
    }
+
+   if (m5_dispatch_dev->g17p_native_as &&
+       hk_m5_as_build_pending_try_queue(m5_dispatch_cmd, infoCount, pInfos,
+                                        ppBuildRangeInfos, NULL))
+      return;
 
    hk_as_build_pending_drain(m5_dispatch_cmd);
    hk_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,

@@ -40,6 +40,12 @@ VkResult hk_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                                  VkDeviceAddress node_status,
                                  VkDeviceAddress envelope_status,
                                  uint32_t slot_bias);
+void hk_cmd_build_acceleration_structures(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides);
 
 /* The SPIR-V that the node encoding and refit pipelines of each native AS
  * format are created from; hk_agx3_as_format_for_chip() selects the format.
