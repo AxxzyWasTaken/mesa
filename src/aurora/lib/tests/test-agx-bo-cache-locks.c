@@ -22,6 +22,14 @@
 
 #define MIB (1024ull * 1024ull)
 
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
+
 struct lock_mock_state {
    uint32_t next_handle;
    uint32_t alloc_calls;
@@ -140,18 +148,9 @@ init_device(struct agx_device *dev, p_atomic_uint64_t *live_counter,
 }
 
 static void
-evict_all_unlocked_check(struct agx_device *dev)
-{
-   const bool prev = mock.assert_bo_map_locked_on_free;
-   mock.assert_bo_map_locked_on_free = false;
-   agx_bo_cache_evict_all(dev);
-   mock.assert_bo_map_locked_on_free = prev;
-}
-
-static void
 finish_device(struct agx_device *dev)
 {
-   evict_all_unlocked_check(dev);
+   agx_bo_cache_evict_all(dev);
    assert(dev->bo_cache.size == 0);
    assert(list_is_empty(&dev->bo_cache.lru));
    assert(dev->bo_cache.next_unadvised == 0);
@@ -314,7 +313,7 @@ test_advise_retry_batch_stale_and_overflow(void)
    /* 2. Already-stale BO (> 2 s) is evicted directly without a wasted DONTNEED. */
    struct agx_bo *stale = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "stale");
    struct agx_bo *poke = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "poke");
-   evict_all_unlocked_check(&dev);
+   agx_bo_cache_evict_all(&dev);
    agx_bo_unreference(&dev, stale);
    simple_mtx_lock(&dev.bo_cache.lock);
    stale->cached_ns -= INT64_C(5000) * 1000 * 1000;
@@ -326,7 +325,7 @@ test_advise_retry_batch_stale_and_overflow(void)
    agx_bo_unreference(&dev, poke);
    assert(p_atomic_read(&mock.dontneed_calls) == dn_before);
    assert(p_atomic_read(&mock.free_calls) == free_before + 1);
-   evict_all_unlocked_check(&dev);
+   agx_bo_cache_evict_all(&dev);
 
    /* 3. Bounded batching: 24 aged BOs advise in batches of 16 + 8. */
    struct agx_bo *aged[24];
@@ -353,7 +352,7 @@ test_advise_retry_batch_stale_and_overflow(void)
    for (unsigned i = 0; i < 24; ++i)
       assert(aged[i]->purgeable);
    assert(dev.bo_cache.size == 27 * sz);
-   evict_all_unlocked_check(&dev);
+   agx_bo_cache_evict_all(&dev);
 
    /* 4. Overflow during unlocked DONTNEED frees detached BO under bo_map_lock
     * instead of overflowing cache capacity. */
@@ -488,12 +487,56 @@ test_concurrent_multithread_stress(void)
           allocs, dontneeds, willneeds);
 }
 
+static void
+test_evict_all_locks_bo_map_only_when_nonempty(void)
+{
+   struct agx_device dev;
+   p_atomic_uint64_t live = {0}, cached = {0};
+   init_device(&dev, &live, &cached);
+   mock.assert_bo_map_locked_on_free = true;
+
+   const size_t sz = 64 * 1024;
+   struct agx_bo *a = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "evict_a");
+   struct agx_bo *b = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "evict_b");
+   CHECK(a != NULL && b != NULL);
+   agx_bo_unreference(&dev, a);
+   agx_bo_unreference(&dev, b);
+   CHECK(dev.bo_cache.size == 2 * sz);
+
+   /* Non-empty eviction must hold bo_map_lock across agx_bo_free() while
+    * keeping bo_cache.lock unlocked (both verified by mock_bo_free()). */
+   const uint32_t frees_before = p_atomic_read(&mock.free_calls);
+   agx_bo_cache_evict_all(&dev);
+   CHECK(dev.bo_cache.size == 0);
+   CHECK(p_atomic_read(&mock.free_calls) == frees_before + 2);
+
+   /* Contrasting empty-cache fast path: with bo_map_lock held on another
+    * thread, evicting an empty cache must complete without acquiring
+    * bo_map_lock. */
+   struct holder_ctx h = {.dev = &dev};
+   thrd_t thr;
+   CHECK(thrd_create(&thr, bo_map_lock_holder_thread, &h) == thrd_success);
+   while (!p_atomic_read(&h.locked))
+      thrd_yield();
+
+   agx_bo_cache_evict_all(&dev);
+   CHECK(p_atomic_read(&mock.free_calls) == frees_before + 2);
+
+   p_atomic_set(&h.release, 1);
+   thrd_join(thr, NULL);
+
+   finish_device(&dev);
+   CHECK(p_atomic_read(&live.value) == 0);
+   CHECK(p_atomic_read(&cached.value) == 0);
+}
+
 int
 main(void)
 {
    test_dontneed_runs_with_both_locks_unlocked();
    test_private_unreference_skips_bo_map_lock();
    test_advise_retry_batch_stale_and_overflow();
+   test_evict_all_locks_bo_map_only_when_nonempty();
    test_concurrent_multithread_stress();
 
    printf("agx bo cache locks: ok\n");

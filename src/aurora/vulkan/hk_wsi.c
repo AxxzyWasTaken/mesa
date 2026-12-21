@@ -62,9 +62,7 @@ hk_wsi_allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
       if (hk_get_cgroup_memory_available("/proc/self/cgroup",
                                          "/proc/self/mountinfo", &available) &&
           info->allocationSize > available - available / 16) {
-         simple_mtx_lock(&dev->dev.bo_map_lock);
          agx_bo_cache_evict_all(&dev->dev);
-         simple_mtx_unlock(&dev->dev.bo_map_lock);
          if (hk_get_cgroup_memory_available("/proc/self/cgroup",
                                             "/proc/self/mountinfo", &available) &&
              info->allocationSize > available - available / 16)
