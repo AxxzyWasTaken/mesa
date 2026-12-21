@@ -25722,6 +25722,44 @@ TEST_F(AGX3PackBinary, OnlyUnconditionalFooterCanCarryPendingResultsPastBackedge
    }
 }
 
+TEST_F(AGX3PackBinary, Agx3bAndAgx3cRtComputePackMeasuresLoopDrains)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      agx_builder *b = builder(enc);
+      key.dev.emit_agx3d = false;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_shader_info out = {};
+      out.uses_ray_traversal = true;
+      b->shader->out = &out;
+
+      agx_push_exec(b, 1);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *after = agx_test_block(b->shader);
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(body));
+      const agx_index base = agx_register(8, AGX_SIZE_64);
+      const agx_index result = agx_register(12, AGX_SIZE_32);
+      agx_device_load_to(&lb, result, base, agx_immediate(0),
+                         AGX_FORMAT_I32, 1, 0, false);
+      const agx_index r0l = agx_register(0, AGX_SIZE_16);
+      agx_break_if_icmp(&lb, r0l, r0l, 1, false, AGX_ICOND_UEQ, after);
+      agx_jmp_exec_any(&lb, body);
+      agx_pop_exec(&lb, 1);
+
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_device_store(&ab, result, base, agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(&ab);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin));
+      ASSERT_GT(bin.size, 0u);
+      EXPECT_EQ(agx3_native_stats.loop_cf_drains, 0u);
+   }
+}
+
 TEST_F(AGX3PackBinary, NativeBf16NarrowAndFusedPackWithWaits)
 {
    const struct {

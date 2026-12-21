@@ -1680,6 +1680,128 @@ wave6f_initial_commit_defer_and_wto(void)
    printf("Gen1_WAVE6F_INITIAL_COMMIT_DEFER_WTO_PASS\n");
 }
 
+static void
+count_loop_breaks(struct exec_list *cf_list, unsigned depth,
+                  unsigned *top_breaks, unsigned *nested_breaks)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_jump &&
+                nir_instr_as_jump(instr)->type == nir_jump_break) {
+               if (depth <= 1)
+                  (*top_breaks)++;
+               else
+                  (*nested_breaks)++;
+            }
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         count_loop_breaks(&nif->then_list, depth + 1, top_breaks,
+                           nested_breaks);
+         count_loop_breaks(&nif->else_list, depth + 1, top_breaks,
+                           nested_breaks);
+      }
+   }
+}
+
+static bool
+loop_contains_scs_cand_load(nir_loop *loop)
+{
+   bool found = false;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             nir_intrinsic_base(intr) >= 1920) {
+            found = true;
+         }
+      }
+   }
+   return found;
+}
+
+static void
+find_candidate_loops(struct exec_list *cf_list, unsigned *checked_loops)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         find_candidate_loops(&nif->then_list, checked_loops);
+         find_candidate_loops(&nif->else_list, checked_loops);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         unsigned child_found = 0;
+         find_candidate_loops(&loop->body, &child_found);
+         *checked_loops += child_found;
+         if (!child_found && loop_contains_scs_cand_load(loop)) {
+            unsigned top_breaks = 0, nested_breaks = 0;
+            count_loop_breaks(&loop->body, 0, &top_breaks, &nested_breaks);
+            CHECK(top_breaks == 1 && nested_breaks == 0);
+            (*checked_loops)++;
+         }
+      }
+   }
+}
+
+static void
+wave6h_candidate_loop_single_bottom_break(void)
+{
+   for (unsigned pass = 0; pass < 2; pass++) {
+      const bool triangles_only = (pass == 1);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         triangles_only ? "Gen1 wave6h tri cand loop" : "Gen1 wave6h cand loop");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      uint32_t rflags = triangles_only ? SpvRayFlagsSkipAABBsKHRMask : 0u;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, rflags),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      const struct agx_gen1_ray_query_layout layout = {
+         .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+         .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+         .instance_traversal = true, .candidates = true,
+         .launch_header = 0x210000,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "wave6h single bottom break");
+
+      unsigned checked_loops = 0;
+      find_candidate_loops(&b.impl->body, &checked_loops);
+      CHECK(checked_loops == 1);
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_WAVE6H_CANDIDATE_SINGLE_BREAK_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -1712,6 +1834,7 @@ int main(void) {
  wave5a_distance_as_hoist_and_empty_loop();
  wave6e_deferred_cand_node_and_geo();
  wave6f_initial_commit_defer_and_wto();
+ wave6h_candidate_loop_single_bottom_break();
  glsl_type_singleton_decref();
  return 0;
 }

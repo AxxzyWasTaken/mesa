@@ -28144,10 +28144,21 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
    if (!current_gprs || !trial_gprs)
       return false;
 
+   /* When a higher-occupancy step-up eliminates loop CF drains without
+    * adding innermost-loop spills, CF drains, or wait carriers, allow
+    * outer-loop scratch up to the spill-op cap (12 x 32-bit slots = 48 B). */
+   const unsigned max_scratch_B =
+      (trial->innermost_loop_ra_spill_ops == 0 &&
+       trial->stats.loop_cf_drains < current->stats.loop_cf_drains &&
+       trial->stats.cf_drains <= current->stats.cf_drains &&
+       trial->stats.carriers <= current->stats.carriers)
+         ? AGX_M5_RT_640_SPILL_OPS * 2u
+         : AGX_M5_RT_640_SCRATCH_B;
+
    return agx_occupancy_for_register_count(trial_gprs).max_threads >
              agx_occupancy_for_register_count(current_gprs).max_threads &&
           trial->ra_spill_ops <= AGX_M5_RT_640_SPILL_OPS &&
-          trial->ra_spill_bytes <= AGX_M5_RT_640_SCRATCH_B &&
+          trial->ra_spill_bytes <= max_scratch_B &&
           (trial->innermost_loop_ra_spill_ops <
               AGX_M5_RT_640_INNER_LOOP_SPILL_OPS ||
            trial->innermost_loop_ra_spill_ops <=

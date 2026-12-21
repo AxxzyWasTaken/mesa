@@ -1292,6 +1292,49 @@ TEST(M5ComputeRegisterRetry, RtStepUp)
    edge.innermost_loop_ra_spill_ops = AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
    EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &edge));
 
+   /* Higher-occupancy step-up that strictly cuts loop CF drains with zero
+    * innermost-loop spills and non-regressed CF drains/carriers may use up to
+    * 48 B (AGX_M5_RT_640_SPILL_OPS * 2) of outer-loop scratch. */
+   agx_shader_info drain_cur = {};
+   drain_cur.nr_gprs = 136;
+   drain_cur.stats.gprs = 135;
+   drain_cur.ra_spill_ops = 14;
+   drain_cur.ra_spill_bytes = 28;
+   drain_cur.stats.loop_cf_drains = 7;
+   drain_cur.stats.cf_drains = 9;
+   drain_cur.stats.carriers = 10;
+
+   agx_shader_info drain_win = drain_cur;
+   drain_win.nr_gprs = 128;
+   drain_win.stats.gprs = 127;
+   drain_win.ra_spill_ops = 24;
+   drain_win.ra_spill_bytes = 48;
+   drain_win.innermost_loop_ra_spill_ops = 0;
+   drain_win.stats.loop_cf_drains = 5;
+   drain_win.stats.cf_drains = 7;
+   drain_win.stats.carriers = 9;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_win));
+
+   agx_shader_info drain_bad = drain_win;
+   drain_bad.ra_spill_bytes = 52;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_bad));
+
+   drain_bad = drain_win;
+   drain_bad.stats.loop_cf_drains = drain_cur.stats.loop_cf_drains;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_bad));
+
+   drain_bad = drain_win;
+   drain_bad.innermost_loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_bad));
+
+   drain_bad = drain_win;
+   drain_bad.stats.cf_drains = drain_cur.stats.cf_drains + 1;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_bad));
+
+   drain_bad = drain_win;
+   drain_bad.stats.carriers = drain_cur.stats.carriers + 1;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_bad));
+
    trial = {};
    trial.nr_gprs = 152;
    trial.stats.gprs = 151;

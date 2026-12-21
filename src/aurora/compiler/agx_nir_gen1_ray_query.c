@@ -1195,7 +1195,6 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
       for (unsigned i = 0; i < 4; i++)
          nir_store_deref(b, candidate[i], packet[i], 15);
       nir_store_var(b, more, nir_imm_true(b), 1);
-      nir_jump(b, nir_jump_break);
       nir_pop_if(b, NULL);
       nir_pop_if(b, NULL);
    } else {
@@ -1226,7 +1225,7 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
       gen1_candidate_packet(b,query,lane,&c,paired,aabb,distance,ray_flags,
                             pkt_fields,packet,&opaque,&instance_flags);
       for(unsigned i=0;i<4;i++)nir_store_deref(b,candidate[i],packet[i],15);
-      nir_store_var(b,more,nir_imm_true(b),1);nir_jump(b,nir_jump_break);
+      nir_store_var(b,more,nir_imm_true(b),1);
       nir_pop_if(b,NULL);
    }
    nir_push_else(b,NULL);
@@ -1234,16 +1233,22 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
    nir_store_deref(b,refills,refill,1);
    nir_push_if(b,nir_ior(b,nir_ieq_imm(b,nir_iand_imm(b,control,1),0),
       nir_ugt_imm(b,refill,AGX_GEN1_CANDIDATE_REFILL_BOUND)));
-   nir_store_deref(b,active,nir_imm_false(b),1);nir_jump(b,nir_jump_break);
-   nir_pop_if(b,NULL);
+   nir_store_deref(b,active,nir_imm_false(b),1);
+   nir_push_else(b,NULL);
    nir_def *completed=gen1_rq_refill_with_control(b,query,lane,id,nir_channel(b,nir_load_deref(b,result[1]),2),control);
    nir_store_deref(b,active,completed,1);
    gen1_rq_merge_hw_commit(b,id,query,lane,flags,active,result,state->hw_fields,false,false,(state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
-   nir_break_if(b,nir_inot(b,nir_load_deref(b,active)));
+   nir_push_if(b,nir_load_deref(b,active));
    nir_store_var(b,ctrl_var,
       nir_load_scs_indexed_agx(b,1,32,query,lane,.base=1792,.component=2),1);
    nir_store_deref(b,cursor,nir_imm_int(b,0),1);
-   nir_pop_if(b,NULL);nir_pop_loop(b,NULL);
+   nir_pop_if(b,NULL);
+   nir_pop_if(b,NULL);
+   nir_pop_if(b,NULL);
+   /* Funnel all candidate-loop exits into one bottom-of-loop break so the
+    * AGX3 backend sees a single n=1 footer instead of nested n=2/n=3 breaks. */
+   nir_break_if(b,nir_ior(b,nir_load_var(b,more),nir_inot(b,nir_load_deref(b,active))));
+   nir_pop_loop(b,NULL);
 }
 
 static bool

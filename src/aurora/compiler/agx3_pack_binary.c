@@ -26960,7 +26960,7 @@ agx3_pack_cf_attempt(agx_context *ctx, struct util_dynarray *emission,
    a->size = emission->size - start;
    a->carriers = agx3_native_stats.wait_carriers;
    a->loop_carriers = ctx->agx3_loop_carriers;
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->out && ctx->out->uses_ray_traversal) {
       a->loop_drains = agx3_native_stats.loop_cf_drains;
