@@ -152,6 +152,57 @@ TEST(ShaderProfile, SkinnedShadowRequiresExactVertexModule)
    ralloc_free(nir);
 }
 
+TEST(ShaderProfile, TransparentFillPreservesQuadDependencies)
+{
+   for (bool barrier : {false, true}) {
+      SCOPED_TRACE(barrier);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *xy = agx_collect_to(b, coord, 2);
+      xy->src[0] = xy->src[1] = x;
+      auto sample = [&](unsigned i, unsigned channels) {
+         return agx_texture_sample_to(
+            b, agx_vec_temp(ctx, AGX_SIZE_32, channels), coord, agx_immediate(0),
+            agx_immediate(i), agx_immediate(0), agx_immediate(0), agx_null(),
+            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, BITFIELD_MASK(channels), false,
+            false, false, AGX_GATHER_NONE, false);
+      };
+      sample(0, 1);
+      agx_instr *a = sample(1, 2);
+      agx_instr *split = agx_split(b, 2, a->dest[0]);
+      split->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+      split->dest[1] = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *z = sample(2, 1);
+      agx_instr *use = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                   split->dest[0], z->dest[0]);
+      agx_instr *dx = agx_dfdx_to(b, agx_temp(ctx, AGX_SIZE_32), x);
+      if (barrier)
+         agx_unit_test(b, x);
+      agx_instr *dy = agx_dfdy_to(b, agx_temp(ctx, AGX_SIZE_32), use->dest[0]);
+      agx_unit_test(b, dy->dest[0]);
+
+      struct agx_shader_profile profile = {};
+      profile.kind = AGX_PROFILE_TRANSPARENT;
+      agx_schedule_profile(ctx, &profile);
+      EXPECT_EQ(a->link.next, &split->link);
+      EXPECT_EQ(split->link.next, &z->link);
+      EXPECT_EQ(z->link.next, barrier ? &use->link : &dx->link);
+      if (!barrier) {
+         EXPECT_EQ(dx->link.next, &use->link);
+         EXPECT_EQ(use->link.next, &dy->link);
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(ShaderProfile, FillRayStepRespectsSampleDependencies)
 {
    for (unsigned rays : {3u, 4u}) {

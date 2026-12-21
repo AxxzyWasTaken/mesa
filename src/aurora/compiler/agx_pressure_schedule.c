@@ -9589,6 +9589,12 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
             case AGX_OPCODE_GET_SR:
                valid &= I->sr == AGX_SR_INPUT_SAMPLE_MASK;
                break;
+            /* Derivatives read the current quad. This straight-line region
+             * cannot change coverage, and the same SSA dependency check
+             * below keeps sample-dependent derivatives after their inputs.
+             */
+            case AGX_OPCODE_DFDX:
+            case AGX_OPCODE_DFDY:
             case AGX_OPCODE_INTERP_AGX3:
             case AGX_OPCODE_PERSP_MUL_AGX3:
             case AGX_OPCODE_PERSP_RCP_AGX3:
