@@ -832,6 +832,10 @@ if with_tests
         'tests/test-dual-source-epilog.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : [
+        cpp_msvc_compat_args,
+        cpp.get_supported_arguments('-Wno-c99-designator'),
+      ],
       gnu_symbol_visibility : 'hidden',
       dependencies: [
         idep_gtest, idep_agx_pack, idep_mesautil, idep_nir,

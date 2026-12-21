@@ -272,6 +272,13 @@ libasahi_compiler = static_library(
 )
 
 if with_tests
+  # NIR builder macros expand to {0, __VA_ARGS__}, which triggers Clang's
+  # -Wc99-designator on every C++ call passing designated arguments.
+  agx_test_cpp_args = [
+    cpp_msvc_compat_args,
+    cpp.get_supported_arguments('-Wno-c99-designator'),
+  ]
+
   test(
     'agx_nir_opt_dw_conv_3x3',
     executable(
@@ -1062,6 +1069,7 @@ if with_tests
          '../lib/agx_chip.c',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
+      cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       dependencies: [idep_gtest, idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
                      idep_agx_pack, idep_mesautil],
@@ -1158,7 +1166,7 @@ if with_tests
     executable(
       'agx3_gen1_rq_alias_test',
       files('test/test-gen1-rq-alias.cpp'),
-      cpp_args : [cpp_msvc_compat_args],
+      cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
       dependencies : [idep_gtest, idep_nir, idep_mesautil],
@@ -1530,7 +1538,7 @@ if with_tests
     executable(
       'agx3b_fadd_half_zero_test',
       files('test/test-agx3b-fadd-half-zero.cpp', '../lib/agx_chip.c'),
-      cpp_args : [cpp_msvc_compat_args],
+      cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
       dependencies : [idep_gtest, idep_nir, idep_mesautil],
@@ -1545,7 +1553,7 @@ if with_tests
     executable(
       'agx3b_subgroup_partitioned_test',
       files('test/test-agx3b-subgroup-partitioned.cpp', '../lib/agx_chip.c'),
-      cpp_args : [cpp_msvc_compat_args],
+      cpp_args : agx_test_cpp_args,
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
       dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],
