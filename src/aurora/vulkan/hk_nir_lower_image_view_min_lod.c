@@ -506,6 +506,7 @@ lower_gen9_post_desc_biased_lod_query(
    const int tex_handle_idx =
       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
    assert(tex_handle_idx >= 0);
+   nir_def *tex_handle = tex->src[tex_handle_idx].src.ssa;
 
    nir_def *bias_f32 = nir_f2f32(b, bias);
    nir_def *orig = nir_steal_tex_src(tex, nir_tex_src_bias);
@@ -518,8 +519,7 @@ lower_gen9_post_desc_biased_lod_query(
    ql->is_array = tex->is_array;
    ql->dest_type = nir_type_int32;
    ql->texture_non_uniform = tex->texture_non_uniform;
-   ql->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
-                                    tex->src[tex_handle_idx].src.ssa);
+   ql->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_handle);
    nir_def_init(&ql->instr, &ql->def, 1, 32);
    nir_builder_instr_insert(b, &ql->instr);
    nir_def *levels = &ql->def;

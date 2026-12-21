@@ -1342,6 +1342,95 @@ test_post_desc_lod_bias_bcsel_and_g15_lod(void)
       ralloc_free(b.shader);
    }
 
+   /* 3b. G15 post-desc nir_texop_lod that ALREADY carries nir_tex_src_bias
+    *     before nir_tex_src_texture_handle (the normal order after descriptor
+    *     lowering appends texture_handle/sampler_handle): stealing bias shifts
+    *     tex->src[] left, so query_levels must still receive tex_h (not samp_h
+    *     or an out-of-bounds read past num_srcs). */
+   for (unsigned order = 0; order < 2; ++order) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "lod_bias_g15_query_lod_prebiased");
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *samp_h = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 0), nir_imm_intN_t(&b, 0, 16), .desc_set = 0);
+
+      nir_tex_instr *lod = nir_tex_instr_create(b.shader, 4);
+      lod->op = nir_texop_lod;
+      lod->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      lod->coord_components = 2;
+      lod->dest_type = nir_type_float32;
+      lod->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      lod->src[1] = nir_tex_src_for_ssa(nir_tex_src_bias, nir_imm_float(&b, 1.5f));
+      if (order == 0) {
+         lod->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+         lod->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+      } else {
+         lod->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+         lod->src[3] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      }
+      nir_def_init(&lod->instr, &lod->def, 2, 32);
+      nir_builder_instr_insert(&b, &lod->instr);
+      nir_store_output(&b, &lod->def, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      nir_validate_shader(b.shader, "before g15 prebiased query lod");
+      CHECK(hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+      nir_validate_shader(b.shader, "after g15 prebiased query lod");
+
+      CHECK(nir_tex_instr_src_index(lod, nir_tex_src_bias) < 0);
+      nir_tex_instr *ql = NULL;
+      unsigned query_levels_count = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex &&
+                   nir_instr_as_tex(instr)->op == nir_texop_query_levels) {
+                  ql = nir_instr_as_tex(instr);
+                  query_levels_count++;
+               }
+            }
+         }
+      }
+      CHECK(query_levels_count == 1 && ql != NULL);
+      CHECK(ql->num_srcs == 1);
+      CHECK(ql->src[0].src_type == nir_tex_src_texture_handle);
+      CHECK(ql->src[0].src.ssa == tex_h);
+      ralloc_free(b.shader);
+   }
+
+   /* 3c. Contrasting unaffected input: textureGather (nir_texop_tg4) never
+    *     uses LOD bias, so post-desc lowering must leave it untouched with
+    *     zero descriptor loads and zero query_levels ops. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "lod_bias_g15_tg4_noop");
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *samp_h = nir_bindless_sampler_agx(
+         &b, nir_imm_int(&b, 0), nir_imm_intN_t(&b, 0, 16), .desc_set = 0);
+
+      nir_tex_instr *tg4 = nir_tex_instr_create(b.shader, 3);
+      tg4->op = nir_texop_tg4;
+      tg4->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tg4->coord_components = 2;
+      tg4->dest_type = nir_type_float32;
+      tg4->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      tg4->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tg4->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+      nir_def_init(&tg4->instr, &tg4->def, 4, 32);
+      nir_builder_instr_insert(&b, &tg4->instr);
+      nir_store_output(&b, &tg4->def, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      CHECK(!hk_nir_lower_lod_bias_post_desc(b.shader, 9));
+      CHECK(count_global_const_loads(b.shader) == 0);
+      nir_validate_shader(b.shader, "after g15 tg4 noop");
+      ralloc_free(b.shader);
+   }
+
    /* 4. End-to-end G15S compile & lazy HK_TWIN_LOD_BIAS promotion for a
     *    fragment shader using textureQueryLod (nir_texop_lod). */
    {
