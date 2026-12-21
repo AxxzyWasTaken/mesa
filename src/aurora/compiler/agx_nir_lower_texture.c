@@ -3884,6 +3884,14 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       .no_long_buffer = no_long_buffer,
    };
 
+   nir_tex_src_type_constraints tex_constraints_32 = {
+      [nir_tex_src_coord] = {true, 32},
+      [nir_tex_src_comparator] = {true, 32},
+      [nir_tex_src_offset] = {true, 32},
+      [nir_tex_src_ddx] = {true, 32},
+      [nir_tex_src_ddy] = {true, 32},
+   };
+
    nir_tex_src_type_constraints tex_constraints = {
       [nir_tex_src_lod] = {true, 16},
       [nir_tex_src_bias] = {true, 16},
@@ -3915,6 +3923,11 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
             nir_metadata_control_flow, (void *)&options);
+   /* Widen 16-bit texture coordinates, comparators, offsets, and gradients
+    * (e.g. from GLES mediump lowering) to 32-bit before any texture pass
+    * compares them against 32-bit sizes, packs bank-6 offsets, or calls
+    * libagx_lower_txf_robustness* helpers whose parameters are 32-bit. */
+   NIR_PASS(progress, s, nir_legalize_16bit_sampler_srcs, tex_constraints_32);
    /* AGX3 samples in the explicit-level stages have no gradient form with a
     * minimum LOD (the packers refuse it), so a clamped gradient sample there,
     * from the API or from image view minLod, samples the clamped level its
