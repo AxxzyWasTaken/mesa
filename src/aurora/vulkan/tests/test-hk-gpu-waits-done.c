@@ -49,14 +49,33 @@ has_done_tag(const struct hk_gpu_waits *gw, const struct vk_sync *sync)
    return find_done_tag(gw, sync) != NULL;
 }
 
+static const struct hk_gpu_wait_timeline *
+find_timeline(const struct hk_gpu_waits *gw, const struct vk_sync *sync)
+{
+   for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; ++i) {
+      if (gw->timelines[i].sync == sync)
+         return &gw->timelines[i];
+   }
+   return NULL;
+}
+
+static void
+publish_completion_ordered(struct hk_device *dev, struct hk_queue *queue,
+                           uint64_t point, unsigned ordered, uint32_t count,
+                           const struct vk_sync_signal *signals)
+{
+   const uint64_t token = hk_gpu_waits_begin_submit(dev, count, signals);
+   hk_gpu_waits_end_submit(dev, queue, token, count, signals, VK_SUCCESS,
+                           ordered, point);
+}
+
 static void
 publish_completion(struct hk_device *dev, struct hk_queue *queue,
                    uint64_t point, uint32_t count,
                    const struct vk_sync_signal *signals)
 {
-   const uint64_t token = hk_gpu_waits_begin_submit(dev, count, signals);
-   hk_gpu_waits_end_submit(dev, queue, token, count, signals, VK_SUCCESS,
-                           HK_GPU_WAITS_ORDERED_ALL, point);
+   publish_completion_ordered(dev, queue, point, HK_GPU_WAITS_ORDERED_ALL,
+                              count, signals);
 }
 
 static const struct hk_gpu_wait_tag *
@@ -302,6 +321,17 @@ free_fixture(struct test_fixture *f)
 }
 
 static void
+init_timeline_sync(struct test_fixture *f, struct vk_sync *sync,
+                   uint64_t initial_value)
+{
+   memset(sync, 0, sizeof(*sync));
+   sync->type = &f->pdev.syncobj_sync_type;
+   sync->flags = VK_SYNC_IS_TIMELINE;
+   T("timeline init succeeds",
+     sync->type->init(&f->dev.vk, sync, initial_value) == VK_SUCCESS);
+}
+
+static void
 test_wait_payload_replacement(void)
 {
    struct test_fixture *f = new_fixture();
@@ -326,7 +356,8 @@ test_wait_payload_replacement(void)
      t->wait(&f->dev.vk, &binary, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
      p_atomic_read(&f->q1.drm.signalled_value) == 4);
 
-   struct vk_sync timeline = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync timeline;
+   init_timeline_sync(f, &timeline, 0);
    mock_wait_submit_queue = &f->q1;
    mock_wait_submit_point = 5;
    T("timeline wait-before-signal observes the matching value",
@@ -342,7 +373,8 @@ test_eviction_before_second_queue(bool reuse_queue)
    struct test_fixture *f = new_fixture();
    const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
    struct hk_gpu_waits *gw = &f->dev.gpu_waits;
-   struct vk_sync timeline = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync timeline;
+   init_timeline_sync(f, &timeline, 0);
    struct vk_sync_signal sig = {.sync = &timeline, .signal_value = 1};
    publish_completion(&f->dev, &f->q1, 2, 1, &sig);
 
@@ -356,7 +388,8 @@ test_eviction_before_second_queue(bool reuse_queue)
      gw->done_timeline_evicted && !gw->done_timeline_disabled &&
      !has_done_tag(gw, &timeline));
 
-   struct vk_sync live = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync live;
+   init_timeline_sync(f, &live, 0);
    const struct vk_sync_signal live_signal = {.sync = &live, .signal_value = 1};
    publish_completion(&f->dev, &f->q1, 40, 1, &live_signal);
    T("a new timeline tag can still be tracked on the original queue",
@@ -511,10 +544,8 @@ static void
 test_multi_queue_teardown(void)
 {
    struct test_fixture *f = new_fixture();
-   struct vk_sync timeline = {
-      .type = &f->pdev.syncobj_sync_type,
-      .flags = VK_SYNC_IS_TIMELINE,
-   };
+   struct vk_sync timeline;
+   init_timeline_sync(f, &timeline, 0);
    struct vk_sync_signal signal = {.sync = &timeline, .signal_value = 1};
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
    signal.signal_value = 2;
@@ -530,10 +561,8 @@ test_multi_queue_teardown(void)
      timeline.type->wait(&f->dev.vk, &timeline, 3, VK_SYNC_WAIT_COMPLETE, 0) ==
         VK_SUCCESS && p_atomic_read(&f->q2.drm.signalled_value) == 1);
 
-   struct vk_sync another = {
-      .type = timeline.type,
-      .flags = VK_SYNC_IS_TIMELINE,
-   };
+   struct vk_sync another;
+   init_timeline_sync(f, &another, 0);
    signal.sync = &another;
    signal.signal_value = 1;
    publish_completion(&f->dev, &f->q2, 4, 1, &signal);
@@ -547,10 +576,8 @@ static void
 test_untracked_timeline_producer(void)
 {
    struct test_fixture *f = new_fixture();
-   struct vk_sync timeline = {
-      .type = &f->pdev.syncobj_sync_type,
-      .flags = VK_SYNC_IS_TIMELINE,
-   };
+   struct vk_sync timeline;
+   init_timeline_sync(f, &timeline, 0);
    struct vk_sync_signal signal = {.sync = &timeline, .signal_value = 1};
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
 
@@ -728,10 +755,9 @@ test_timeline_opaque_fd_failure(bool importing, bool after_teardown)
 {
    struct test_fixture *f = new_fixture();
    const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
-   struct vk_sync timeline = {
-      .type = t,
-      .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE,
-   };
+   struct vk_sync timeline;
+   init_timeline_sync(f, &timeline, 0);
+   timeline.flags |= VK_SYNC_IS_SHAREABLE;
    struct vk_sync_signal signal = {.sync = &timeline, .signal_value = 1};
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
    if (after_teardown) {
@@ -767,7 +793,7 @@ test_multi_queue_eviction(void)
    struct hk_gpu_waits *gw = &f->dev.gpu_waits;
    struct vk_sync timeline[HK_SYNC_DONE_TAGS + 1];
    for (unsigned i = 0; i < ARRAY_SIZE(timeline); ++i)
-      timeline[i] = (struct vk_sync){.type = t, .flags = VK_SYNC_IS_TIMELINE};
+      init_timeline_sync(f, &timeline[i], 0);
 
    for (unsigned i = 0; i < HK_SYNC_DONE_TAGS; ++i) {
       struct hk_queue *q = i == 1 ? &f->q2 : &f->q1;
@@ -823,7 +849,7 @@ test_single_queue_eviction(void)
    struct hk_gpu_waits *gw = &f->dev.gpu_waits;
    struct vk_sync timeline[2 * HK_SYNC_DONE_TAGS + 1];
    for (unsigned i = 0; i < ARRAY_SIZE(timeline); ++i) {
-      timeline[i] = (struct vk_sync){.type = t, .flags = VK_SYNC_IS_TIMELINE};
+      init_timeline_sync(f, &timeline[i], 0);
       const struct vk_sync_signal signal = {
          .sync = &timeline[i], .signal_value = 1,
       };
@@ -846,7 +872,8 @@ test_timeline_completion_runs(void)
 {
    struct test_fixture *f = new_fixture();
    const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
-   struct vk_sync tl = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync tl;
+   init_timeline_sync(f, &tl, 0);
    struct vk_sync_signal signal = {.sync = &tl};
 
    for (unsigned i = 0; i < 64; ++i) {
@@ -966,7 +993,8 @@ test_concurrent_submits_and_observers(void)
    struct test_fixture *f = new_fixture();
    const struct vk_sync_type *type = &f->pdev.syncobj_sync_type;
    struct vk_sync binary = {.type = type};
-   struct vk_sync timeline = {.type = type, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync timeline;
+   init_timeline_sync(f, &timeline, 0);
    const struct vk_sync_signal signal = {.sync = &binary};
 
    f->q1.sync.submitted[HK_SYNC_VDM] = 7;
@@ -1034,6 +1062,8 @@ test_destroy_before_end(bool timeline, bool reuse)
       abort();
    sync->type = t;
    sync->flags = timeline ? VK_SYNC_IS_TIMELINE : 0;
+   T("destroy: initial vk_sync init succeeds",
+     t->init(&f->dev.vk, sync, 0) == VK_SUCCESS);
    const struct vk_sync_signal sig = {.sync = sync, .signal_value = 1};
    f->q1.sync.submitted[0] = 10;
 
@@ -1117,7 +1147,8 @@ test_timeline_reversed_ends(void)
 {
    struct test_fixture *f = new_fixture();
    const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
-   struct vk_sync tl = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   struct vk_sync tl;
+   init_timeline_sync(f, &tl, 0);
    const struct vk_sync_signal s1 = {.sync = &tl, .signal_value = 1};
    const struct vk_sync_signal s2 = {.sync = &tl, .signal_value = 2};
 
@@ -1154,6 +1185,8 @@ test_reservation_overflow(bool timeline)
          .type = t,
          .flags = timeline ? VK_SYNC_IS_TIMELINE : 0,
       };
+      if (timeline)
+         init_timeline_sync(f, &syncs[i], 0);
       sigs[i] = (struct vk_sync_signal){.sync = &syncs[i], .signal_value = 1};
       tokens[i] = hk_gpu_waits_begin_submit(&f->dev, 1, &sigs[i]);
    }
@@ -1170,6 +1203,392 @@ test_reservation_overflow(bool timeline)
    free_fixture(f);
 }
 
+/* Timeline completion tracking must enforce strict monotonic provenance:
+ * signals at or below initial_value (including 0), non-increasing or repeated
+ * signals, signals after host vkSignalSemaphore / invalidation, lower
+ * signals after a queue_point==0 submission, evicted/untracked timelines,
+ * forgotten untracked timelines, and decreasing queue points must never
+ * advance signalled_value prematurely; meanwhile single-queue submits without
+ * HK_GPU_WAITS_ORDERED_TIMELINE must keep completion tracking active. */
+static void
+test_timeline_done_monotonic_and_provenance(bool exact_prior)
+{
+   struct test_fixture *f = new_fixture();
+   if (!exact_prior) {
+      f->dev.dev.params.features = 0;
+      hk_gpu_waits_finish(&f->dev);
+      hk_gpu_waits_init(&f->dev);
+   }
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct hk_gpu_waits *gw = &f->dev.gpu_waits;
+
+   /* Signal value 0 is always already satisfied at creation. */
+   {
+      struct vk_sync tl;
+      init_timeline_sync(f, &tl, 0);
+      const struct vk_sync_signal sig0 = {.sync = &tl, .signal_value = 0};
+      publish_completion(&f->dev, &f->q1, 5, 1, &sig0);
+      mock_get_value = 0;
+      uint64_t val = 1;
+      T("signal value 0 never advances signalled_value via get_value",
+        t->get_value(&f->dev.vk, &tl, &val) == VK_SUCCESS && val == 0 &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 1);
+      T("signal value 0 never advances signalled_value via wait",
+        t->wait(&f->dev.vk, &tl, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 1);
+   }
+
+   /* Signals at or below non-zero initial_value are already satisfied on the
+    * host before the GPU job executes. */
+   {
+      struct vk_sync tl_eq, tl_lt, tl_gt;
+      init_timeline_sync(f, &tl_eq, 10);
+      init_timeline_sync(f, &tl_lt, 10);
+      init_timeline_sync(f, &tl_gt, 10);
+
+      const struct vk_sync_signal s_eq = {.sync = &tl_eq, .signal_value = 10};
+      const struct vk_sync_signal s_lt = {.sync = &tl_lt, .signal_value = 8};
+      publish_completion(&f->dev, &f->q1, 6, 1, &s_eq);
+      publish_completion(&f->dev, &f->q1, 7, 1, &s_lt);
+      mock_get_value = 10;
+      uint64_t val = 0;
+      T("signal equal to initial_value does not advance signalled_value",
+        t->get_value(&f->dev.vk, &tl_eq, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_eq, 10, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 1);
+      T("signal below initial_value does not advance signalled_value",
+        t->get_value(&f->dev.vk, &tl_lt, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_lt, 8, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 1);
+
+      const struct vk_sync_signal s_gt = {.sync = &tl_gt, .signal_value = 11};
+      publish_completion(&f->dev, &f->q1, 4, 1, &s_gt);
+      T("signal strictly above initial_value still advances signalled_value",
+        t->wait(&f->dev.vk, &tl_gt, 11, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+   }
+
+   /* Decreasing or repeated GPU signal values on the same queue must not let
+    * the earlier submission's completion credit the later in-flight point. */
+   {
+      struct vk_sync tl_dec, tl_dup;
+      init_timeline_sync(f, &tl_dec, 0);
+      init_timeline_sync(f, &tl_dup, 0);
+
+      const struct vk_sync_signal d1 = {.sync = &tl_dec, .signal_value = 10};
+      const struct vk_sync_signal d2 = {.sync = &tl_dec, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 8, 1, &d1);
+      publish_completion(&f->dev, &f->q1, 9, 1, &d2);
+      mock_get_value = 10;
+      uint64_t val = 0;
+      T("decreasing GPU signal cannot credit later submission on earlier value",
+        t->get_value(&f->dev.vk, &tl_dec, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_dec, 10, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+
+      const struct vk_sync_signal r1 = {.sync = &tl_dup, .signal_value = 10};
+      const struct vk_sync_signal r2 = {.sync = &tl_dup, .signal_value = 10};
+      publish_completion(&f->dev, &f->q1, 10, 1, &r1);
+      publish_completion(&f->dev, &f->q1, 11, 1, &r2);
+      T("repeated GPU signal cannot credit later submission on earlier value",
+        t->get_value(&f->dev.vk, &tl_dup, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_dup, 10, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+   }
+
+   /* Host signal / signal_many / forget_signals permanently disqualify the
+    * timeline so a subsequent GPU submit at or below the host value cannot
+    * prematurely advance signalled_value. */
+   {
+      struct vk_sync tl_host, tl_many, tl_forget;
+      init_timeline_sync(f, &tl_host, 0);
+      init_timeline_sync(f, &tl_many, 0);
+      init_timeline_sync(f, &tl_forget, 0);
+
+      T("host signal succeeds on tracked timeline",
+        t->signal(&f->dev.vk, &tl_host, 10) == VK_SUCCESS);
+      const struct vk_sync_signal after_host = {.sync = &tl_host, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 12, 1, &after_host);
+      mock_get_value = 10;
+      uint64_t val = 0;
+      T("GPU signal after host signal cannot advance signalled_value",
+        t->get_value(&f->dev.vk, &tl_host, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_host, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+
+      const struct vk_sync_signal hmany = {.sync = &tl_many, .signal_value = 10};
+      T("host signal_many succeeds on tracked timeline",
+        t->signal_many(&f->dev.vk, 1, &hmany) == VK_SUCCESS);
+      const struct vk_sync_signal after_many = {.sync = &tl_many, .signal_value = 6};
+      publish_completion(&f->dev, &f->q1, 13, 1, &after_many);
+      T("GPU signal after host signal_many cannot advance signalled_value",
+        t->wait(&f->dev.vk, &tl_many, 6, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+
+      const struct vk_sync_signal f1 = {.sync = &tl_forget, .signal_value = 10};
+      publish_completion(&f->dev, &f->q1, 14, 1, &f1);
+      hk_gpu_waits_forget_signals(&f->dev, 1, &f1);
+      const struct vk_sync_signal f2 = {.sync = &tl_forget, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 15, 1, &f2);
+      T("GPU signal after forget_signals cannot restart timeline provenance",
+        t->wait(&f->dev.vk, &tl_forget, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+   }
+
+   /* A queue_point==0 submission clears prior runs without losing the signal
+    * watermark: a later lower value is disqualified while a strictly higher
+    * value still tracks cleanly. */
+   {
+      struct vk_sync tl_zero_bad, tl_zero_ok;
+      init_timeline_sync(f, &tl_zero_bad, 0);
+      init_timeline_sync(f, &tl_zero_ok, 0);
+
+      const struct vk_sync_signal zb1 = {.sync = &tl_zero_bad, .signal_value = 10};
+      const struct vk_sync_signal zb2 = {.sync = &tl_zero_bad, .signal_value = 15};
+      const struct vk_sync_signal zb3 = {.sync = &tl_zero_bad, .signal_value = 12};
+      publish_completion(&f->dev, &f->q1, 16, 1, &zb1);
+      publish_completion(&f->dev, &f->q1, 0, 1, &zb2);
+      publish_completion(&f->dev, &f->q1, 17, 1, &zb3);
+      mock_get_value = 15;
+      uint64_t val = 0;
+      T("lower signal after queue_point==0 jump cannot advance signalled_value",
+        t->get_value(&f->dev.vk, &tl_zero_bad, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_zero_bad, 12, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 4);
+
+      const struct vk_sync_signal zo1 = {.sync = &tl_zero_ok, .signal_value = 10};
+      const struct vk_sync_signal zo2 = {.sync = &tl_zero_ok, .signal_value = 15};
+      const struct vk_sync_signal zo3 = {.sync = &tl_zero_ok, .signal_value = 20};
+      publish_completion(&f->dev, &f->q1, 18, 1, &zo1);
+      publish_completion(&f->dev, &f->q1, 0, 1, &zo2);
+      publish_completion(&f->dev, &f->q1, 19, 1, &zo3);
+      T("strictly higher signal after queue_point==0 still advances signalled_value",
+        t->wait(&f->dev.vk, &tl_zero_ok, 20, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 19);
+   }
+
+   /* Single-queue submits without HK_GPU_WAITS_ORDERED_TIMELINE (ordered == 0,
+    * e.g. sibling cumulative submits or empty submits without exact_prior)
+    * disqualify ordinal lowering (tl->foreign) but must NOT disqualify or
+    * disable timeline completion tracking, while still enforcing strict
+    * monotonic watermarks. */
+   {
+      struct vk_sync tl_unord;
+      init_timeline_sync(f, &tl_unord, 0);
+      f->q1.sync.submitted[HK_SYNC_CDM] = 42;
+
+      const struct vk_sync_signal u1 = {.sync = &tl_unord, .signal_value = 10};
+      const struct vk_sync_signal u2 = {.sync = &tl_unord, .signal_value = 11};
+      const struct vk_sync_signal u3 = {.sync = &tl_unord, .signal_value = 12};
+      const struct vk_sync_signal u_bad = {.sync = &tl_unord, .signal_value = 10};
+
+      publish_completion_ordered(&f->dev, &f->q1, 30, 0, 1, &u1);
+      uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+      T("ordered==0 submit disqualifies ordinal lowering",
+        !hk_gpu_waits_take(&f->dev, &f->q1, &tl_unord, 10, floor));
+      T("ordered==0 first signal still advances signalled_value",
+        t->wait(&f->dev.vk, &tl_unord, 10, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 30);
+
+      publish_completion_ordered(&f->dev, &f->q1, 31, 0, 1, &u2);
+      T("ordered==0 second signal still advances signalled_value",
+        !gw->done_timeline_disabled &&
+        t->wait(&f->dev.vk, &tl_unord, 11, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 31);
+
+      publish_completion(&f->dev, &f->q1, 32, 1, &u3);
+      T("subsequent ordered signal after ordered==0 still advances signalled_value",
+        !gw->done_timeline_disabled &&
+        t->wait(&f->dev.vk, &tl_unord, 12, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+
+      publish_completion_ordered(&f->dev, &f->q1, 33, 0, 1, &u_bad);
+      mock_get_value = 12;
+      uint64_t val = 0;
+      T("non-monotonic signal after ordered==0 submits is still disqualified",
+        t->get_value(&f->dev.vk, &tl_unord, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_unord, 10, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+   }
+
+   /* Decreasing queue_point (0 < queue_point < run->last_point) must
+    * permanently disqualify tl->done_foreign regardless of gw->enabled. */
+   {
+      struct vk_sync tl_qdec;
+      init_timeline_sync(f, &tl_qdec, 0);
+      const struct vk_sync_signal q1 = {.sync = &tl_qdec, .signal_value = 10};
+      const struct vk_sync_signal q2 = {.sync = &tl_qdec, .signal_value = 11};
+      const struct vk_sync_signal q3 = {.sync = &tl_qdec, .signal_value = 12};
+      publish_completion(&f->dev, &f->q1, 36, 1, &q1);
+      publish_completion(&f->dev, &f->q1, 35, 1, &q2);
+      const struct hk_gpu_wait_timeline *tl_slot = find_timeline(gw, &tl_qdec);
+      T("decreasing queue_point marks tl->done_foreign regardless of gw->enabled",
+        tl_slot && tl_slot->done_foreign);
+      mock_get_value = 11;
+      uint64_t val = 0;
+      T("decreasing queue_point cannot advance signalled_value",
+        t->get_value(&f->dev.vk, &tl_qdec, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_qdec, 11, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+      publish_completion(&f->dev, &f->q1, 37, 1, &q3);
+      T("timeline stays disqualified after decreasing queue_point",
+        t->wait(&f->dev.vk, &tl_qdec, 12, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+   }
+
+   /* Moving a timeline payload must not carry a timeline completion tag to
+    * dst and must disqualify both src and dst. */
+   {
+      struct vk_sync tl_src, tl_dst;
+      init_timeline_sync(f, &tl_src, 0);
+      init_timeline_sync(f, &tl_dst, 0);
+      const struct vk_sync_signal ms1 = {.sync = &tl_src, .signal_value = 10};
+      publish_completion(&f->dev, &f->q1, 38, 1, &ms1);
+      T("timeline move succeeds", t->move(&f->dev.vk, &tl_dst, &tl_src) == VK_SUCCESS);
+      T("timeline move does not carry completion tag to dst",
+        !has_done_tag(gw, &tl_src) && !has_done_tag(gw, &tl_dst));
+      const struct vk_sync_signal md1 = {.sync = &tl_dst, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 39, 1, &md1);
+      T("timeline dst cannot track after move",
+        t->wait(&f->dev.vk, &tl_dst, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+   }
+
+   /* Untracked (uninitialized) timeline: host signal or gw_forget_locked()
+    * (forget_signals / reset / sync_file import+export) must never let a
+    * subsequent GPU signal prematurely advance signalled_value. */
+   {
+      struct vk_sync raw_host = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+      T("host signal succeeds on untracked timeline",
+        t->signal(&f->dev.vk, &raw_host, 10) == VK_SUCCESS);
+      const struct vk_sync_signal after = {.sync = &raw_host, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 40, 1, &after);
+      T("GPU signal after host signal on untracked timeline cannot advance",
+        t->wait(&f->dev.vk, &raw_host, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+
+      struct vk_sync raw_forget = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+      const struct vk_sync_signal rf1 = {.sync = &raw_forget, .signal_value = 10};
+      const struct vk_sync_signal rf2 = {.sync = &raw_forget, .signal_value = 5};
+      hk_gpu_waits_forget_signals(&f->dev, 1, &rf1);
+      T("reset succeeds on untracked timeline",
+        t->reset(&f->dev.vk, &raw_forget) == VK_SUCCESS);
+      int fd = -1;
+      T("sync_file import/export succeed on untracked timeline",
+        t->import_sync_file(&f->dev.vk, &raw_forget, 3) == VK_SUCCESS &&
+        t->export_sync_file(&f->dev.vk, &raw_forget, &fd) == VK_SUCCESS);
+      publish_completion(&f->dev, &f->q1, 41, 1, &rf2);
+      mock_get_value = 10;
+      uint64_t val = 0;
+      T("gw_forget_locked with tl==NULL cannot allow lower GPU signal to advance",
+        t->get_value(&f->dev.vk, &raw_forget, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &raw_forget, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 32);
+   }
+
+   /* >128 timelines + eviction + lower signal (and gw_forget_locked after
+    * eviction): evicting either a GPU-signalled timeline or an untouched
+    * initial_value==0 timeline must never allow a subsequent lower signal to
+    * prematurely advance signalled_value, while surviving tracked timelines
+    * and freshly destroyed+reinitialized timelines continue tracking cleanly. */
+   {
+      struct vk_sync tl_victim, tl_untouched, tl_ev_forget, tl_unord_evict;
+      init_timeline_sync(f, &tl_victim, 0);
+      init_timeline_sync(f, &tl_untouched, 0);
+      init_timeline_sync(f, &tl_ev_forget, 0);
+      init_timeline_sync(f, &tl_unord_evict, 0);
+
+      const struct vk_sync_signal v1 = {.sync = &tl_victim, .signal_value = 10};
+      publish_completion(&f->dev, &f->q1, 45, 1, &v1);
+      T("victim advances signalled_value before >128 eviction",
+        t->wait(&f->dev.vk, &tl_victim, 10, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 45);
+
+      const struct vk_sync_signal ef1 = {.sync = &tl_ev_forget, .signal_value = 10};
+      publish_completion(&f->dev, &f->q1, 46, 1, &ef1);
+
+      const struct vk_sync_signal ue1 = {.sync = &tl_unord_evict, .signal_value = 10};
+      publish_completion_ordered(&f->dev, &f->q1, 47, 0, 1, &ue1);
+
+      struct vk_sync *fill = calloc(HK_GPU_WAIT_TIMELINES, sizeof(*fill));
+      if (!fill)
+         abort();
+      for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; ++i)
+         init_timeline_sync(f, &fill[i], 0);
+
+      T("creating 128 new timelines evicts earlier slots without disabling tracking",
+        !gw->done_timeline_disabled &&
+        !find_timeline(gw, &tl_victim) && !has_done_tag(gw, &tl_victim) &&
+        !find_timeline(gw, &tl_untouched) &&
+        !find_timeline(gw, &tl_ev_forget) && !has_done_tag(gw, &tl_ev_forget) &&
+        !find_timeline(gw, &tl_unord_evict) && !has_done_tag(gw, &tl_unord_evict));
+
+      const struct vk_sync_signal v_low = {.sync = &tl_victim, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 50, 1, &v_low);
+      mock_get_value = 10;
+      uint64_t val = 0;
+      T("lower GPU signal on evicted signalled timeline cannot advance signalled_value",
+        !has_done_tag(gw, &tl_victim) &&
+        t->get_value(&f->dev.vk, &tl_victim, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_victim, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 45);
+
+      /* Untouched evicted timeline signalled to 10, done_tags churned by binary
+       * signals, then signalled to 5: must never advance signalled_value. */
+      const struct vk_sync_signal ut10 = {.sync = &tl_untouched, .signal_value = 10};
+      publish_completion(&f->dev, &f->q1, 51, 1, &ut10);
+      struct vk_sync bin_churn[HK_SYNC_DONE_TAGS];
+      for (unsigned i = 0; i < ARRAY_SIZE(bin_churn); ++i) {
+         bin_churn[i] = (struct vk_sync){.type = t};
+         const struct vk_sync_signal bs = {.sync = &bin_churn[i]};
+         publish_completion(&f->dev, &f->q1, 52 + i, 1, &bs);
+      }
+      const struct vk_sync_signal ut5 = {.sync = &tl_untouched, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 90, 1, &ut5);
+      T("evicted untouched timeline cannot start a trusted run or advance on lower value",
+        !has_done_tag(gw, &tl_untouched) &&
+        t->get_value(&f->dev.vk, &tl_untouched, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_untouched, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 45);
+
+      /* gw_forget_locked() after eviction (tl == NULL) + lower signal. */
+      hk_gpu_waits_forget_signals(&f->dev, 1, &ef1);
+      const struct vk_sync_signal ef_low = {.sync = &tl_ev_forget, .signal_value = 5};
+      publish_completion(&f->dev, &f->q1, 91, 1, &ef_low);
+      T("forget_signals on evicted timeline (tl==NULL) blocks lower GPU signal",
+        !has_done_tag(gw, &tl_ev_forget) &&
+        t->get_value(&f->dev.vk, &tl_ev_forget, &val) == VK_SUCCESS &&
+        t->wait(&f->dev.vk, &tl_ev_forget, 5, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 45);
+
+      /* Surviving tracked timeline still advances signalled_value cleanly. */
+      const struct vk_sync_signal surv = {
+         .sync = &fill[HK_GPU_WAIT_TIMELINES - 1],
+         .signal_value = 1,
+      };
+      publish_completion(&f->dev, &f->q1, 95, 1, &surv);
+      T("surviving timeline still advances signalled_value after >128 eviction",
+        t->wait(&f->dev.vk, &fill[HK_GPU_WAIT_TIMELINES - 1], 1,
+                VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 95);
+
+      /* gw_drop() (destroy + re-init) stays clean and tracks new signals. */
+      hk_gpu_waits_forget_destroyed(&f->dev, &tl_ev_forget, NULL);
+      init_timeline_sync(f, &tl_ev_forget, 0);
+      const struct vk_sync_signal reinit = {.sync = &tl_ev_forget, .signal_value = 1};
+      publish_completion(&f->dev, &f->q1, 96, 1, &reinit);
+      T("destroy + re-init stays clean and advances signalled_value",
+        !gw->done_timeline_disabled &&
+        t->wait(&f->dev.vk, &tl_ev_forget, 1, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 96);
+
+      free(fill);
+   }
+
+   mock_get_value = 0;
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -1182,10 +1601,8 @@ main(void)
 
    /* Timeline semaphore depth-2 pipelining via wait_many + get_value. */
    {
-      struct vk_sync tl = {
-         .type = t,
-         .flags = VK_SYNC_IS_TIMELINE,
-      };
+      struct vk_sync tl;
+      init_timeline_sync(f, &tl, 0);
       struct vk_sync_signal sig1 = {.sync = &tl, .signal_value = 1};
       struct vk_sync_signal sig2 = {.sync = &tl, .signal_value = 2};
       struct vk_sync_signal sig3 = {.sync = &tl, .signal_value = 3};
@@ -1249,10 +1666,8 @@ main(void)
 
    /* Multi-queue timeline semaphore permanently disables propagation. */
    {
-      struct vk_sync tl_mq = {
-         .type = t,
-         .flags = VK_SYNC_IS_TIMELINE,
-      };
+      struct vk_sync tl_mq;
+      init_timeline_sync(f, &tl_mq, 0);
       f->q1.drm.signalled_value = 10;
       f->q2.drm.signalled_value = 10;
       struct vk_sync_signal s1 = {.sync = &tl_mq, .signal_value = 1};
@@ -1334,6 +1749,8 @@ main(void)
    test_timeline_opaque_fd_failure(true, false);
    test_timeline_opaque_fd_failure(false, true);
    test_timeline_opaque_fd_failure(true, true);
+   test_timeline_done_monotonic_and_provenance(true);
+   test_timeline_done_monotonic_and_provenance(false);
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
