@@ -925,14 +925,17 @@ check_queries(struct pipe_context *pctx)
    CHECK(waits == old_waits + 1 && ctx->perf.query_waits == 1);
    pctx->destroy_query(pctx, pq);
 
-   /* Timer queries can have several writer batches. Retiring one must not
-    * publish a partial CPU result or miss the remaining writer. */
+   /* Timer queries can have several writer batches across separate
+    * submissions. Retiring one must not publish a partial CPU result or miss
+    * the remaining writer. */
    pq = pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
    CHECK(pq && pctx->begin_query(pctx, pq));
    draw(pctx);
    struct agx_batch *first = ctx->batch;
    unsigned first_slot = agx_batch_idx(first);
    uint64_t first_generation = ctx->batches.generation[first_slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
    struct pipe_framebuffer_state fb = {.width = 32, .height = 16, .layers = 1};
    pctx->set_framebuffer_state(pctx, &fb);
    draw(pctx);
@@ -943,6 +946,7 @@ check_queries(struct pipe_context *pctx)
    busy = true;
    pctx->flush(pctx, NULL, 0);
    CHECK(agx_batch_is_submitted(first) && agx_batch_is_submitted(second));
+   CHECK(first->submit_seq != second->submit_seq);
    struct agx_timestamps *timestamps = agx_bo_map(ctx->timestamps);
    timestamps[first_slot].vtx_start = 100;
    timestamps[first_slot].frag_end = 200;
@@ -961,6 +965,41 @@ check_queries(struct pipe_context *pctx)
          ctx->batches.generation[second_slot] != second_generation);
    CHECK(waits == old_waits);
    CHECK(result.u64 == agx_gpu_timestamp_to_ns(agx_device(pctx->screen), 400));
+
+   /* When two timer-query writer batches coalesce into the same submit_seq, a
+    * single ready poll must retire both siblings together. */
+   CHECK(pctx->begin_query(pctx, pq));
+   draw(pctx);
+   first = ctx->batch;
+   first_slot = agx_batch_idx(first);
+   first_generation = ctx->batches.generation[first_slot];
+   fb.width = 16;
+   pctx->set_framebuffer_state(pctx, &fb);
+   draw(pctx);
+   second = ctx->batch;
+   CHECK(second != first && pctx->end_query(pctx, pq));
+   second_slot = agx_batch_idx(second);
+   second_generation = ctx->batches.generation[second_slot];
+   busy = true;
+   pctx->flush(pctx, NULL, 0);
+   CHECK(agx_batch_is_submitted(first) && agx_batch_is_submitted(second));
+   timestamps[first_slot].vtx_start = 100;
+   timestamps[first_slot].frag_end = 200;
+   timestamps[second_slot].vtx_start = 150;
+   timestamps[second_slot].frag_end = 500;
+   old_waits = waits;
+   if (first->submit_seq && first->submit_seq == second->submit_seq) {
+      ready_polls = 1;
+      CHECK(pctx->get_query_result(pctx, pq, false, &result));
+      CHECK(ctx->batches.generation[first_slot] != first_generation &&
+            ctx->batches.generation[second_slot] != second_generation);
+      CHECK(waits == old_waits);
+      CHECK(result.u64 ==
+            agx_gpu_timestamp_to_ns(agx_device(pctx->screen), 400));
+   } else {
+      busy = false;
+      CHECK(pctx->get_query_result(pctx, pq, false, &result));
+   }
 
    /* The CPU timer-query buffer fallback must also honor PIPE_QUERY_WAIT. */
    struct pipe_resource *buffer =
