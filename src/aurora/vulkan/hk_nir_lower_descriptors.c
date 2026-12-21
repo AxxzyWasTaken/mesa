@@ -67,6 +67,7 @@ struct lower_descriptors_ctx {
     * the custom border directly in the shader. */
    bool gen5_shadow_gather_border;
    bool gen10_alt_border;
+   bool defer_g17p_lod_bias;
    /* Hardware soft faults turn unmapped loads into zero, so uniform
     * EXT_descriptor_buffer buffer descriptors (without
     * UPDATE_UNUSED_WHILE_PENDING) can carry ACCESS_BUFFER_DESCRIPTOR_AGX for
@@ -2408,9 +2409,13 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
    }
 
    /* The HK descriptor selection is complete; do not leak private flags
-    * into shared native texture-shape validation. */
-   tex->backend_flags &=
-      ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT);
+    * into shared native texture-shape validation. When AGX3 hardware-bias
+    * lowering is deferred to hk_lower_nir_post_tex(), keep both flags until
+    * post-desc bias lowering completes and clears them. */
+   if (!ctx->defer_g17p_lod_bias) {
+      tex->backend_flags &=
+         ~(HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT);
+   }
    return true;
 }
 
@@ -3098,7 +3103,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
-                            bool soft_fault, bool gen10_alt_border)
+                            bool soft_fault, bool gen10_alt_border,
+                            bool defer_g17p_lod_bias)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
@@ -3107,6 +3113,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .lower_array_cube_lod_query = lower_array_cube_lod_query,
       .gen5_shadow_gather_border = gen5_shadow_gather_border,
       .gen10_alt_border = gen10_alt_border,
+      .defer_g17p_lod_bias = defer_g17p_lod_bias,
       .soft_fault = soft_fault,
       .scaled_sampling = scaled_sampling,
       .sampler_has_lod_bias = sampler_has_lod_bias,
@@ -3203,7 +3210,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
       sparse_soft_unmapped, false, false, sparse_ro_offset, scaled_sampling,
       sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
       m5_store_window, lower_array_cube_lod_query,
-      gen5_shadow_gather_border, false, false);
+      gen5_shadow_gather_border, false, false, false);
 }
 
 /* Insert the storage-buffer guards that hk_nir_lower_descriptors_ex() left

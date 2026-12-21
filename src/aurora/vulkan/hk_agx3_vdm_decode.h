@@ -71,8 +71,8 @@ extern "C" {
  * 76 / 62 / 57 add a per-binding firstInstance stride.
  * 77 / 63 / 58 store per-shader minmax_set_mask for descriptor-scoped
  * sampler min/max emulation. */
-#define HK_AGX3_SHADER_BINARY_VERSION 77u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 63u
+#define HK_AGX3_SHADER_BINARY_VERSION 78u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 64u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -81,7 +81,7 @@ extern "C" {
  * fs.per_vertex_inputs, Gen4 lazy LOD-bias twin state, variant_flags5
  * lazy sampler minmax state and minmax_set_mask, and the first-provoking-fan
  * record. */
-#define HK_AGX2_SHADER_BINARY_VERSION 58u
+#define HK_AGX2_SHADER_BINARY_VERSION 59u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

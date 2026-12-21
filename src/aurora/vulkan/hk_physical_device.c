@@ -2391,8 +2391,14 @@ hk_lod_bias_emulation_recall(struct hk_physical_device *pdev)
    if (!hk_lod_bias_emulation_key(pdev, key))
       return;
    void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
-      p_atomic_set(&pdev->lod_bias_emulation, 1);
+   if (seen) {
+      uint32_t mask =
+         size >= sizeof(uint8_t) ? (*(const uint8_t *)seen & HK_LOD_BIAS_EMU_MASK)
+                                 : HK_LOD_BIAS_EMU_ALL;
+      if (!mask)
+         mask = HK_LOD_BIAS_EMU_ALL;
+      __atomic_fetch_or(&pdev->lod_bias_emulation, mask, __ATOMIC_RELEASE);
+   }
    free(seen);
 #endif
 }
@@ -2401,7 +2407,10 @@ void
 hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
+   const uint8_t seen =
+      (uint8_t)(p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_MASK);
+   if (!seen)
+      return;
    cache_key key;
    if (hk_lod_bias_emulation_key(pdev, key))
       disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);

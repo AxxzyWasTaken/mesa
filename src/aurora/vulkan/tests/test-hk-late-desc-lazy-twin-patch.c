@@ -607,7 +607,7 @@ test_compute_end_to_end(enum agx_chip chip)
          .record = g18_ind_tmpl.cpu,
          .needs_border = cs_api->border_source != NULL,
          .needs_minmax = cs_api->minmax_source != NULL,
-         .needs_lod_bias = cs_api->lod_bias_source != NULL,
+         .lod_bias_trigger_mask = cs_api->lod_bias_source ? cs_api->lod_bias_trigger_mask : 0,
          .needs_long_texel = cs_api->long_texel_source != NULL,
          .min_lod_unemulated_mask =
             cs_api->min_lod_source
@@ -2577,7 +2577,7 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
       .record = record,
       .needs_border = fs_api->border_source != NULL,
       .needs_minmax = fs_api->minmax_source != NULL,
-      .needs_lod_bias = fs_api->lod_bias_source != NULL,
+      .lod_bias_trigger_mask = fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
       .needs_long_texel = fs_api->long_texel_source != NULL,
       .min_lod_unemulated_mask = min_lod_mask,
       .root_gpu = root_alloc.gpu,

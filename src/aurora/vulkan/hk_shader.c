@@ -13003,21 +13003,62 @@ hk_layouts_have_late_texel_buffer_descriptors(
    return false;
 }
 
+static inline bool
+hk_chip_lazy_lod_bias_supported(enum agx_chip chip)
+{
+   if (!hk_lazy_border_min_lod_supported(chip))
+      return false;
+   return agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN4 ||
+          (agx_chip_agx3_path(chip) && agx_chip_sampler_has_lod_bias(chip));
+}
+
 static bool
 hk_lazy_lod_bias_enabled(struct hk_device *dev, const nir_shader *nir,
                          uint32_t next_stage_mask, uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts)
 {
    if (dev->disable_lazy_lod_bias ||
-       agx_chip_sampler_generation(dev->dev.chip) !=
-          AGX_SAMPLER_GENERATION_GEN4 ||
-       !hk_lazy_border_min_lod_supported(dev->dev.chip) ||
+       !hk_chip_lazy_lod_bias_supported(dev->dev.chip) ||
        nir->info.internal)
       return false;
    if (hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts) &&
        !hk_late_desc_lazy_twins_enabled(dev, nir->info.stage, next_stage_mask))
       return false;
    return true;
+}
+
+static uint8_t
+hk_nir_lod_bias_trigger_mask(struct hk_device *dev, const nir_shader *nir,
+                             uint32_t set_layout_count,
+                             struct vk_descriptor_set_layout *const *set_layouts)
+{
+   if (agx_chip_agx3_path(dev->dev.chip) &&
+       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
+      const struct lower_ycbcr_state layouts = {
+         .select_border_sampler =
+            agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+         .set_layout_count = set_layout_count,
+         .set_layouts = set_layouts,
+      };
+      const struct hk_sampler_bias_lookup lookup = {
+         .known = hk_immutable_sampler_bias,
+         .state = &layouts,
+      };
+      return hk_nir_g17p_lod_bias_trigger_mask(nir, &lookup);
+   }
+   return hk_nir_has_lod_bias_ops(nir) ? HK_LOD_BIAS_EMU_ALL : 0;
+}
+
+static bool
+hk_lower_lod_bias_post_desc(struct hk_device *dev, nir_shader *nir)
+{
+   const unsigned desc_gen = agx_chip_descriptor_generation(dev->dev.chip);
+   if (agx_chip_agx3_path(dev->dev.chip) &&
+       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
+      return hk_nir_lower_g17p_sampler_bias_post_desc(
+         nir, desc_gen, agx_chip_gen10_deferred_border_sampler(dev->dev.chip));
+   }
+   return hk_nir_lower_lod_bias_post_desc(nir, desc_gen);
 }
 
 static bool
@@ -13823,8 +13864,20 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    /* Software sampler LOD bias must run before image-view minLod so explicit
     * txl levels add the sampler bias before clamping to minLod. */
    if (lower_lod_bias) {
-      NIR_PASS(lowered_complex, nir, hk_nir_lower_lod_bias_post_desc,
-               agx_chip_descriptor_generation(dev->dev.chip));
+      if (agx_chip_agx3_path(dev->dev.chip) &&
+          agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
+         NIR_PASS(lowered_complex, nir,
+                  hk_nir_lower_g17p_sampler_bias_post_desc,
+                  agx_chip_descriptor_generation(dev->dev.chip),
+                  agx_chip_gen10_deferred_border_sampler(dev->dev.chip));
+      } else {
+         NIR_PASS(lowered_complex, nir, hk_nir_lower_lod_bias_post_desc,
+                  agx_chip_descriptor_generation(dev->dev.chip));
+      }
+   }
+   if (agx_chip_agx3_path(dev->dev.chip) &&
+       agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
+      NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
    }
    if (min_lod_mask) {
       NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc_masked,
@@ -14303,6 +14356,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       const struct hk_sampler_bias_lookup lookup = {
          .known = hk_immutable_sampler_bias,
          .state = &layouts,
+         .immutable_only = defer_lod_bias,
       };
       NIR_PASS(_, nir, nir_shader_tex_pass,
                hk_lower_g17p_sampler_bias, nir_metadata_control_flow,
@@ -14406,7 +14460,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             agx_chip_g17_m5(dev->dev.chip),
             agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
             gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev),
-            agx_chip_gen10_deferred_border_sampler(dev->dev.chip));
+            agx_chip_gen10_deferred_border_sampler(dev->dev.chip),
+            defer_lod_bias && agx_chip_agx3_path(dev->dev.chip) &&
+               agx_chip_sampler_has_lod_bias(dev->dev.chip));
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
@@ -20666,6 +20722,7 @@ struct hk_tier1_reopt {
    uint32_t min_lod_emulated_mask;
    bool sparse_bda_guarded;
    bool lod_bias_emulating;
+   uint8_t lod_bias_trigger_mask;
    bool long_texel_lowered;
    bool clip_m1_1;
    bool has_cache_key;
@@ -20976,6 +21033,7 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    opt->min_lod_emulating = reopt->min_lod_emulated_mask != 0;
    opt->sparse_bda_guarded = reopt->sparse_bda_guarded;
    opt->lod_bias_emulating = reopt->lod_bias_emulating;
+   opt->lod_bias_trigger_mask = reopt->lod_bias_trigger_mask;
    opt->long_texel_lowered = reopt->long_texel_lowered;
    opt->clip_m1_1 = reopt->clip_m1_1;
 
@@ -22804,6 +22862,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool sparse_bda_lowered_in,
                   bool deferred_lod_bias_in,
                   bool lod_bias_emulating_in,
+                  uint8_t lod_bias_trigger_mask_in,
                   bool deferred_long_texel_in,
                   bool long_texel_lowered_in,
                   enum hk_twin_kind twin_kind,
@@ -22955,6 +23014,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    bool sparse_bda_guarded = sparse_bda_lowered_in;
    bool deferred_lod_bias = deferred_lod_bias_in;
    bool lod_bias_emulating = lod_bias_emulating_in;
+   uint8_t lod_bias_trigger_mask = lod_bias_trigger_mask_in;
    bool deferred_long_texel = deferred_long_texel_in;
    bool long_texel_lowered = long_texel_lowered_in;
    bool can_post_lower = can_post_lower_in;
@@ -22994,13 +23054,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          else
             deferred_sparse_bda = true;
       }
-      const bool want_lazy_lod_bias =
+      const uint8_t bias_trigger =
          !twin_of &&
          hk_lazy_lod_bias_enabled(dev, nir, info->next_stage_mask,
-                                  info->set_layout_count, info->set_layouts) &&
-         hk_nir_has_lod_bias_ops(nir);
-      if (want_lazy_lod_bias) {
-         if (p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation))
+                                  info->set_layout_count, info->set_layouts)
+            ? hk_nir_lod_bias_trigger_mask(dev, nir, info->set_layout_count,
+                                           info->set_layouts)
+            : 0;
+      if (bias_trigger) {
+         lod_bias_trigger_mask = bias_trigger;
+         if ((hk_physical_device_lod_bias_mask(hk_device_physical(dev)) &
+              bias_trigger) != 0)
             lod_bias_emulating = true;
          else
             deferred_lod_bias = true;
@@ -23118,8 +23182,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (twin_of && twin_kind == HK_TWIN_MIN_LOD) {
       if (deferred_lod_bias) {
          lod_bias_emulating = true;
-         NIR_PASS(_, nir, hk_nir_lower_lod_bias_post_desc,
-                  agx_chip_descriptor_generation(dev->dev.chip));
+         hk_lower_lod_bias_post_desc(dev, nir);
       }
       const uint32_t post_cand = hk_nir_min_lod_candidate_mask(nir);
       const uint32_t target = min_lod_emulated_mask & post_cand;
@@ -23192,8 +23255,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    } else if (twin_of && twin_kind == HK_TWIN_MINMAX) {
       if (deferred_lod_bias) {
          lod_bias_emulating = true;
-         NIR_PASS(_, nir, hk_nir_lower_lod_bias_post_desc,
-                  agx_chip_descriptor_generation(dev->dev.chip));
+         hk_lower_lod_bias_post_desc(dev, nir);
       }
       const uint32_t post_cand = hk_nir_min_lod_candidate_mask(nir);
       const uint32_t target = min_lod_emulated_mask & post_cand;
@@ -23241,8 +23303,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       run_post_tex = true;
    } else if (twin_of && twin_kind == HK_TWIN_LOD_BIAS) {
       lod_bias_emulating = true;
-      NIR_PASS(_, nir, hk_nir_lower_lod_bias_post_desc,
-               agx_chip_descriptor_generation(dev->dev.chip));
+      hk_lower_lod_bias_post_desc(dev, nir);
       if (min_lod_candidate_mask & ~min_lod_emulated_mask) {
          if (!hk_serialize_nested_nir(nir, &min_lod_nir, &min_lod_nir_size)) {
             free(sparse_bda_nir);
@@ -23298,8 +23359,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    } else if (twin_of && twin_kind == HK_TWIN_LONG_TEXEL) {
       if (deferred_lod_bias) {
          lod_bias_emulating = true;
-         NIR_PASS(_, nir, hk_nir_lower_lod_bias_post_desc,
-                  agx_chip_descriptor_generation(dev->dev.chip));
+         hk_lower_lod_bias_post_desc(dev, nir);
       }
       if (min_lod_candidate_mask & ~min_lod_emulated_mask) {
          if (!hk_serialize_nested_nir(nir, &min_lod_nir, &min_lod_nir_size)) {
@@ -23385,7 +23445,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          const bool apply_lod_bias =
             !sparse_bda_nir &&
             (lod_bias_emulating ||
-             (twin_of && p_atomic_read(&pdev->lod_bias_emulation) != 0));
+             (twin_of &&
+              (hk_physical_device_lod_bias_mask(pdev) &
+               lod_bias_trigger_mask) != 0));
          lod_bias_emulating = apply_lod_bias;
          if (!apply_lod_bias) {
             if (min_lod_nir && min_lod_nir_size) {
@@ -23857,6 +23919,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    obj->min_lod_emulating = min_lod_emulated_mask != 0;
    obj->sparse_bda_guarded = sparse_bda_guarded;
    obj->lod_bias_emulating = lod_bias_emulating;
+   obj->lod_bias_trigger_mask = lod_bias_trigger_mask;
    obj->long_texel_lowered = long_texel_lowered;
    obj->clip_m1_1 = hk_clip_compatible(dev, features);
 
@@ -25108,6 +25171,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                reopt->min_lod_emulated_mask = obj->min_lod_emulated_mask;
                reopt->sparse_bda_guarded = obj->sparse_bda_guarded;
                reopt->lod_bias_emulating = obj->lod_bias_emulating;
+               reopt->lod_bias_trigger_mask = obj->lod_bias_trigger_mask;
                reopt->long_texel_lowered = obj->long_texel_lowered;
                reopt->clip_m1_1 = obj->clip_m1_1;
                reopt->has_cache_key = has_tier1_key;
@@ -25321,7 +25385,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, bs_ptr, s2d_ptr, co_ptr,
                                             NULL, NULL, false, false, 0u, 0u,
                                             false, false, 0u, false, false, false,
-                                            false, false, false, HK_TWIN_BORDER,
+                                            false, 0u, false, false, HK_TWIN_BORDER,
                                             false, NULL, false, 0, true, true,
                                             NULL, NULL, shader_out);
    if (bs_cand.tiled_nir)
@@ -25642,6 +25706,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_sparse_bda_lowered,
                                             twin_deferred_lod_bias,
                                             twin_lod_bias_emulating,
+                                            obj->lod_bias_trigger_mask,
                                             twin_deferred_long_texel,
                                             twin_long_texel_lowered, twin_kind,
                                             keep_border_emu, NULL, false,
@@ -26212,7 +26277,7 @@ hk_resolve_emulation_twin_ex(struct hk_device *dev, struct hk_api_shader *obj,
    }
 
    if (cur && cur->lod_bias_source &&
-       (force_full || p_atomic_read(&pdev->lod_bias_emulation))) {
+       (force_full || hk_api_shader_needs_lod_bias_twin(pdev, cur))) {
       cur = hk_lod_bias_twin(dev, cur);
       if (!cur)
          return NULL;
@@ -27256,6 +27321,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    bool sparse_bda_lowered[shader_count];
    bool deferred_lod_bias[shader_count];
    bool lod_bias_emulating[shader_count];
+   uint8_t lod_bias_trigger_mask[shader_count];
    bool deferred_long_texel[shader_count];
    bool long_texel_lowered[shader_count];
    bool can_post_lower[shader_count];
@@ -27269,6 +27335,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(sparse_bda_lowered, 0, sizeof(sparse_bda_lowered));
    memset(deferred_lod_bias, 0, sizeof(deferred_lod_bias));
    memset(lod_bias_emulating, 0, sizeof(lod_bias_emulating));
+   memset(lod_bias_trigger_mask, 0, sizeof(lod_bias_trigger_mask));
    memset(deferred_long_texel, 0, sizeof(deferred_long_texel));
    memset(long_texel_lowered, 0, sizeof(long_texel_lowered));
    memset(can_post_lower, 0, sizeof(can_post_lower));
@@ -27410,12 +27477,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          else
             deferred_sparse_bda[i] = true;
       }
-      const bool want_lazy_lod_bias =
+      const uint8_t bias_trigger =
          hk_lazy_lod_bias_enabled(dev, nir, info->next_stage_mask,
-                                  info->set_layout_count, info->set_layouts) &&
-         hk_nir_has_lod_bias_ops(nir);
-      if (want_lazy_lod_bias) {
-         if (p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation))
+                                  info->set_layout_count, info->set_layouts)
+            ? hk_nir_lod_bias_trigger_mask(dev, nir, info->set_layout_count,
+                                           info->set_layouts)
+            : 0;
+      if (bias_trigger) {
+         lod_bias_trigger_mask[i] = bias_trigger;
+         if ((hk_physical_device_lod_bias_mask(hk_device_physical(dev)) &
+              bias_trigger) != 0)
             lod_bias_emulating[i] = true;
          else
             deferred_lod_bias[i] = true;
@@ -27944,6 +28015,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    minmax_set_mask[i],
                                    deferred_sparse_bda[i], sparse_bda_lowered[i],
                                    deferred_lod_bias[i], lod_bias_emulating[i],
+                                   lod_bias_trigger_mask[i],
                                    deferred_long_texel[i], long_texel_lowered[i],
                                    HK_TWIN_BORDER, false, &pack_loop_bounds[i],
                                    can_post_lower[i],
@@ -29081,6 +29153,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    uint16_t minmax_set_mask = 0;
    if (has_minmax_source)
       minmax_set_mask = blob_read_uint16(blob);
+   uint8_t lod_bias_trigger_mask = 0;
+   if (has_lod_bias_source || lod_bias_emulating)
+      lod_bias_trigger_mask = blob_read_uint8(blob);
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
        (has_tier1_cache_key &&
@@ -29109,9 +29184,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
         (minmax_set_mask == 0 ||
          (minmax_set_mask & ~BITFIELD_MASK(HK_MAX_SETS)) != 0)) ||
        ((has_lod_bias_source || lod_bias_emulating) &&
-        (agx_chip_sampler_generation(dev->dev.chip) !=
-            AGX_SAMPLER_GENERATION_GEN4 ||
-         !hk_lazy_border_min_lod_supported(dev->dev.chip))) ||
+        (!hk_chip_lazy_lod_bias_supported(dev->dev.chip) ||
+         lod_bias_trigger_mask == 0 ||
+         (lod_bias_trigger_mask & ~HK_LOD_BIAS_EMU_MASK) != 0)) ||
        (has_lod_bias_source && lod_bias_emulating) ||
        ((has_long_texel_source || long_texel_lowered) &&
         !agx_chip_agx3_path(dev->dev.chip)) ||
@@ -29200,9 +29275,12 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          has_min_lod_source &&
          ((promote_min_lod_mask & ~min_lod_emulated_mask) != 0);
 
+      const uint8_t dev_lod_bias_mask =
+         dev->disable_lazy_lod_bias
+            ? HK_LOD_BIAS_EMU_MASK
+            : hk_physical_device_lod_bias_mask(hk_device_physical(dev));
       const bool lod_bias_emu =
-         dev->disable_lazy_lod_bias ||
-         p_atomic_read(&hk_device_physical(dev)->lod_bias_emulation) != 0;
+         (dev_lod_bias_mask & lod_bias_trigger_mask) != 0;
       if (lod_bias_emulating && !lod_bias_emu)
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       promote_lod_bias = has_lod_bias_source && lod_bias_emu;
@@ -29253,6 +29331,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    obj->late_desc_lazy_twin = late_desc_lazy_twin;
    obj->sparse_bda_guarded = sparse_bda_guarded;
    obj->lod_bias_emulating = lod_bias_emulating;
+   obj->lod_bias_trigger_mask = lod_bias_trigger_mask;
    obj->long_texel_lowered = long_texel_lowered;
    obj->clip_m1_1 = clip_z;
 
@@ -29911,9 +29990,11 @@ hk_api_shader_matches_emulation(const struct hk_device *dev,
        p_atomic_read(&pdev->sparse_bda_residency) == 0)
       return false;
 
+   const uint8_t dev_lod_bias_mask =
+      dev->disable_lazy_lod_bias ? HK_LOD_BIAS_EMU_MASK
+                                 : hk_physical_device_lod_bias_mask(pdev);
    const bool lod_bias_emu =
-      dev->disable_lazy_lod_bias ||
-      p_atomic_read(&pdev->lod_bias_emulation) != 0;
+      (dev_lod_bias_mask & obj->lod_bias_trigger_mask) != 0;
    if ((obj->lod_bias_emulating && !lod_bias_emu) ||
        (obj->lod_bias_source && lod_bias_emu))
       return false;
@@ -30166,6 +30247,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->sparse_bda_deferred_minmax = src_obj->sparse_bda_deferred_minmax;
    obj->sparse_bda_deferred_lod_bias = src_obj->sparse_bda_deferred_lod_bias;
    obj->lod_bias_emulating = src_obj->lod_bias_emulating;
+   obj->lod_bias_trigger_mask = src_obj->lod_bias_trigger_mask;
    obj->sparse_bda_deferred_long_texel =
       src_obj->sparse_bda_deferred_long_texel;
    obj->long_texel_lowered = src_obj->long_texel_lowered;
@@ -30743,6 +30825,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    }
    if (obj->minmax_source)
       blob_write_uint16(blob, obj->minmax_set_mask);
+   if (obj->lod_bias_source || obj->lod_bias_emulating)
+      blob_write_uint8(blob, obj->lod_bias_trigger_mask);
    if (obj->compute_pair) {
       hk_compute_pair_info_serialize(blob, obj->compute_pair);
       if (!hk_write_compute_pair_producer(blob, obj->compute_pair_producer))

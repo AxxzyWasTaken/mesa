@@ -477,7 +477,10 @@ hk_fs2cs_resolve_bound_shaders(struct hk_cmd_buffer *cmd,
       (unlikely(gfx->sparse_bda_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->sparse_bda_residency)) ||
       (unlikely(gfx->lod_bias_free_stages & vs_fs_mask) &&
-       p_atomic_read_relaxed(&pdev->lod_bias_emulation)) ||
+       (hk_physical_device_lod_bias_mask_relaxed(pdev) &
+        gfx->lod_bias_trigger_mask) &&
+       (hk_api_shader_needs_lod_bias_twin_relaxed(pdev, vs_api) ||
+        hk_api_shader_needs_lod_bias_twin_relaxed(pdev, fs_api))) ||
       (unlikely(gfx->long_texel_free_stages & vs_fs_mask) &&
        p_atomic_read_relaxed(&pdev->long_texel_buffer)) ||
       vs_need_minmax || fs_need_minmax ||
@@ -1616,9 +1619,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          .needs_minmax =
             (vs_api->late_desc_lazy_twin && vs_api->minmax_source != NULL) ||
             (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
-         .needs_lod_bias =
-            (vs_api->late_desc_lazy_twin && vs_api->lod_bias_source != NULL) ||
-            (fs_api->late_desc_lazy_twin && fs_api->lod_bias_source != NULL),
+         .lod_bias_trigger_mask =
+            ((vs_api->late_desc_lazy_twin && vs_api->lod_bias_source)
+                ? vs_api->lod_bias_trigger_mask : 0) |
+            ((fs_api->late_desc_lazy_twin && fs_api->lod_bias_source)
+                ? fs_api->lod_bias_trigger_mask : 0),
          .needs_long_texel =
             (vs_api->late_desc_lazy_twin && vs_api->long_texel_source != NULL) ||
             (fs_api->late_desc_lazy_twin && fs_api->long_texel_source != NULL),

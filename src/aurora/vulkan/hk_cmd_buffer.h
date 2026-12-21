@@ -1847,6 +1847,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
    uint32_t lod_bias_free_stages;
+   uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
@@ -2075,10 +2076,11 @@ struct hk_graphics_state {
     * that has a guarded twin to switch to once a sparse buffer exists. */
    uint32_t sparse_bda_free_stages;
 
-   /* Stages bound to a Gen4-sampler shader compiled without software LOD-bias
-    * lowering that has a biased twin to switch to once a non-zero mipLodBias
-    * sampler exists. */
+   /* Stages bound to a shader compiled without software LOD-bias lowering
+    * that has a biased twin to switch to once a matching biased sampler
+    * exists, and the union of those trigger bits across bound stages. */
    uint32_t lod_bias_free_stages;
+   uint8_t lod_bias_trigger_mask;
 
    /* Stages bound to an AGX3 shader compiled without long-texel-buffer
     * lowering that has a long-texel twin to switch to once a > 2^28-element
@@ -5367,13 +5369,13 @@ struct hk_cmd_buffer {
    struct util_dynarray lazy_twin_minmax_uab_sets;
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
-   bool lazy_twin_needs_lod_bias;
+   uint8_t lazy_twin_lod_bias_mask;
    bool lazy_twin_needs_long_texel;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
    uint32_t lazy_twin_patched_minmax;
    uint32_t lazy_twin_minmax_checked_gen;
-   uint32_t lazy_twin_patched_lod_bias;
+   uint32_t lazy_twin_patched_lod_bias_mask;
    uint32_t lazy_twin_patched_long_texel;
    uint32_t lazy_twin_patched_min_lod_mask;
 };
@@ -5533,7 +5535,7 @@ struct hk_lazy_twin_site {
 
    bool needs_border;
    bool needs_minmax;
-   bool needs_lod_bias;
+   uint8_t lod_bias_trigger_mask;
    bool needs_long_texel;
    bool minmax_scoped;
    bool minmax_desc_buf;

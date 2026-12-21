@@ -1022,10 +1022,14 @@ struct hk_api_shader {
     * (hk_lod_bias_twin). */
    struct hk_border_source *lod_bias_source;
 
-   /* Compiled with software LOD-bias lowering that a Gen4-sampler device
-    * without any non-zero mipLodBias sampler would have left out (serialized;
-    * refused there so a cache never hands out a biased binary unneeded). */
+   /* Compiled with software LOD-bias lowering that a device without a
+    * matching biased sampler would have left out (serialized; refused there
+    * so a cache never hands out a biased binary unneeded). */
    bool lod_bias_emulating;
+
+   /* Bitmask of HK_LOD_BIAS_EMU_* bits that trigger lazy promotion for this
+    * shader (non-zero whenever lod_bias_source != NULL or lod_bias_emulating). */
+   uint8_t lod_bias_trigger_mask;
 
    /* In-memory only: set on a lod_bias twin cloned from a shader whose
     * sparse_bda_source was captured before software LOD-bias lowering, so a
@@ -1241,6 +1245,28 @@ hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
 #define hk_api_shader_needs_min_lod_twin_relaxed(pdev, obj) \
    hk_api_shader_needs_min_lod_twin_for_mask(               \
       (obj), hk_physical_device_min_lod_mask_relaxed(pdev))
+
+static inline bool
+hk_api_shader_needs_lod_bias_twin_for_mask(const struct hk_api_shader *obj,
+                                           uint8_t dev_lod_bias_mask)
+{
+   return obj && obj->lod_bias_source != NULL &&
+          (dev_lod_bias_mask & obj->lod_bias_trigger_mask) != 0;
+}
+
+#define hk_physical_device_lod_bias_mask(pdev) \
+   ((uint8_t)p_atomic_read(&(pdev)->lod_bias_emulation))
+
+#define hk_physical_device_lod_bias_mask_relaxed(pdev) \
+   ((uint8_t)p_atomic_read_relaxed(&(pdev)->lod_bias_emulation))
+
+#define hk_api_shader_needs_lod_bias_twin(pdev, obj) \
+   hk_api_shader_needs_lod_bias_twin_for_mask(       \
+      (obj), hk_physical_device_lod_bias_mask(pdev))
+
+#define hk_api_shader_needs_lod_bias_twin_relaxed(pdev, obj) \
+   hk_api_shader_needs_lod_bias_twin_for_mask(               \
+      (obj), hk_physical_device_lod_bias_mask_relaxed(pdev))
 
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
  * built on first use (and refreshed if new active classes appear).
@@ -2096,7 +2122,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
-                            bool soft_fault, bool gen10_alt_border);
+                            bool soft_fault, bool gen10_alt_border,
+                            bool defer_g17p_lod_bias);
 
 /* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
  * binding. Code that relies on a handle staying inside its binding checks

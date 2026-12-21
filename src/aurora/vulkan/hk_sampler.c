@@ -421,16 +421,33 @@ hk_CreateSampler(VkDevice device,
        p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
       hk_border_emulation_remember(pdev);
 
-   /* On Gen4 samplers, software LOD-bias lowering is deferred until the first
-    * sampler with a non-zero (or NaN) mipLodBias (after any d3d_nearest_mip
-    * adjustment above). Publish before the sampler can reach a descriptor so
-    * shaders compiled earlier switch to their biased twins on bind/draw. */
-   if (agx_chip_sampler_generation(pdev->dev.chip) ==
-          AGX_SAMPLER_GENERATION_GEN4 &&
-       !(info->mipLodBias == 0.0f) &&
-       !p_atomic_read(&pdev->lod_bias_emulation) &&
-       p_atomic_cmpxchg(&pdev->lod_bias_emulation, 0, 1) == 0)
-      hk_lod_bias_emulation_remember(pdev);
+   /* On Gen4 samplers and AGX3 hardware-bias samplers, software LOD-bias
+    * lowering is deferred until a sampler with a non-zero (or NaN) mipLodBias
+    * (after any d3d_nearest_mip adjustment above) exists. On AGX3 hardware-bias
+    * parts, a sampler whose bias is strictly hk_d3d_nearest_mip's +1/64 no-op
+    * at explicit level 0 only sets HK_LOD_BIAS_EMU_NONZERO_ONLY so shaders
+    * whose only eligible ops are txl(0.0) stay bias-free. Publish before the
+    * sampler can reach a descriptor so earlier shaders switch to biased twins
+    * on bind/draw. */
+   if (!(info->mipLodBias == 0.0f)) {
+      uint32_t lod_bias_bit = 0;
+      if (agx_chip_sampler_generation(pdev->dev.chip) ==
+          AGX_SAMPLER_GENERATION_GEN4) {
+         lod_bias_bit = HK_LOD_BIAS_EMU_ALL;
+      } else if (agx_chip_agx3_path(pdev->dev.chip) &&
+                 agx_chip_sampler_has_lod_bias(pdev->dev.chip)) {
+         lod_bias_bit = sampler->d3d_nearest_mip_noop_at_zero
+                           ? HK_LOD_BIAS_EMU_NONZERO_ONLY
+                           : HK_LOD_BIAS_EMU_ALL;
+      }
+      if (lod_bias_bit &&
+          (p_atomic_read(&pdev->lod_bias_emulation) & lod_bias_bit) == 0) {
+         const uint32_t prev =
+            __atomic_fetch_or(&pdev->lod_bias_emulation, lod_bias_bit, __ATOMIC_RELEASE);
+         if ((prev & lod_bias_bit) == 0)
+            hk_lod_bias_emulation_remember(pdev);
+      }
+   }
 
    /* Sanity check the noborder setting. There's no way to recover from it being
     * wrong but at least we can make noise to lint for errors in the driconf.

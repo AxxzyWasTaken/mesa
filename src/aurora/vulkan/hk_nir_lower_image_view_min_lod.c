@@ -7,6 +7,9 @@
 
 #include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
+#include "hk_nir_sampler_bias.h"
+#include "hk_physical_device.h"
 #include "hk_native_descriptor.h"
 #include "agx_nir_texture.h"
 #include "aurora/genxml/agx_pack.h"
@@ -363,7 +366,7 @@ can_resolve_clamp0_lod_bias_addr(nir_scalar s)
 
 static nir_def *
 resolve_clamp0_lod_bias_addr(nir_builder *b, nir_scalar s,
-                             unsigned clamp0_delta_B)
+                             int64_t clamp0_delta_B)
 {
    s = nir_scalar_chase_movs(s);
    nir_instr *instr = nir_def_instr(s.def);
@@ -375,8 +378,14 @@ resolve_clamp0_lod_bias_addr(nir_builder *b, nir_scalar s,
       return nir_iadd_imm(b, load->src[0].ssa, clamp0_delta_B);
    } else if (load->intrinsic == nir_intrinsic_load_global_constant_offset &&
               load->def.bit_size == 16 && load->def.num_components == 1) {
-      nir_def *offset = nir_iadd_imm(b, load->src[1].ssa, clamp0_delta_B);
-      return nir_iadd(b, load->src[0].ssa, nir_u2u64(b, offset));
+      if (clamp0_delta_B > 0) {
+         nir_def *offset =
+            nir_iadd_imm(b, load->src[1].ssa, (uint32_t)clamp0_delta_B);
+         return nir_iadd(b, load->src[0].ssa, nir_u2u64(b, offset));
+      }
+      nir_def *addr =
+         nir_iadd(b, load->src[0].ssa, nir_u2u64(b, load->src[1].ssa));
+      return clamp0_delta_B ? nir_iadd_imm(b, addr, clamp0_delta_B) : addr;
    }
    return NULL;
 }
@@ -415,8 +424,8 @@ can_resolve_lod_bias_addr(nir_scalar s, unsigned depth)
  * memory loads along intermediate bcsel arms, preserving per-component swizzles
  * and ensuring only the selected arm's descriptor address is ever dereferenced. */
 static nir_def *
-resolve_lod_bias_addr(nir_builder *b, nir_scalar s, unsigned delta_B,
-                      unsigned clamp0_delta_B)
+resolve_lod_bias_addr(nir_builder *b, nir_scalar s, int64_t delta_B,
+                      int64_t clamp0_delta_B)
 {
    s = nir_scalar_chase_movs(s);
    nir_instr *instr = nir_def_instr(s.def);
@@ -425,8 +434,14 @@ resolve_lod_bias_addr(nir_builder *b, nir_scalar s, unsigned delta_B,
       assert(handle->intrinsic == nir_intrinsic_bindless_sampler_agx);
       nir_def *set_addr =
          nir_load_descriptor_set_agx(b, nir_intrinsic_desc_set(handle));
-      nir_def *offset = nir_iadd_imm(b, handle->src[0].ssa, delta_B);
-      return nir_iadd(b, set_addr, nir_u2u64(b, offset));
+      if (delta_B > 0) {
+         nir_def *offset =
+            nir_iadd_imm(b, handle->src[0].ssa, (uint32_t)delta_B);
+         return nir_iadd(b, set_addr, nir_u2u64(b, offset));
+      }
+      nir_def *addr =
+         nir_iadd(b, set_addr, nir_u2u64(b, handle->src[0].ssa));
+      return delta_B ? nir_iadd_imm(b, addr, delta_B) : addr;
    }
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -658,6 +673,282 @@ hk_nir_lower_lod_bias_post_desc(nir_shader *nir, unsigned descriptor_generation)
 
       util_dynarray_fini(&cache);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+uint8_t
+hk_nir_g17p_lod_bias_trigger_mask(const nir_shader *nir,
+                                  const struct hk_sampler_bias_lookup *lookup)
+{
+   uint8_t mask = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if ((tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
+                tex->is_shadow ||
+                (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS))
+               continue;
+            struct hk_known_sampler_bias known;
+            if (lookup && lookup->known(tex, lookup->state, &known))
+               continue;
+
+            mask |= HK_LOD_BIAS_EMU_ALL;
+            if (!hk_tex_level_is_zero(tex))
+               mask |= HK_LOD_BIAS_EMU_NONZERO_ONLY;
+            if (mask == HK_LOD_BIAS_EMU_MASK)
+               return mask;
+         }
+      }
+   }
+
+   return mask;
+}
+
+static bool
+handle_uses_gen10_border_sampler(nir_scalar s, unsigned depth)
+{
+   if (depth > 16)
+      return false;
+
+   s = nir_scalar_chase_movs(s);
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_bindless_sampler_agx)
+         return false;
+      nir_scalar idx = nir_scalar_chase_movs(nir_get_scalar(intr->src[1].ssa, 0));
+      nir_instr *idx_instr = nir_def_instr(idx.def);
+      return idx_instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(idx_instr)->intrinsic ==
+                nir_intrinsic_hk_border_sampler_agx;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_bcsel) {
+         return handle_uses_gen10_border_sampler(nir_scalar_chase_alu_src(s, 1),
+                                                 depth + 1) ||
+                handle_uses_gen10_border_sampler(nir_scalar_chase_alu_src(s, 2),
+                                                 depth + 1);
+      }
+   }
+   return false;
+}
+
+/* Rebuild a sampler handle tree replacing only each leaf's heap index with the
+ * already-loaded unbiased index (and unbiased white alt on Gen10 standalone
+ * border samplers), preserving bindless_sampler_agx metadata for downstream
+ * minLod / minmax lowering without adding speculative loads on bcsel arms. */
+static nir_def *
+rewrite_g17p_unbiased_handle(nir_builder *b, nir_scalar s,
+                             nir_def *unbiased_idx, nir_def *unbiased_white)
+{
+   s = nir_scalar_chase_movs(s);
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *handle = nir_instr_as_intrinsic(instr);
+      assert(handle->intrinsic == nir_intrinsic_bindless_sampler_agx);
+      nir_def *new_idx = unbiased_idx;
+      nir_scalar old_idx =
+         nir_scalar_chase_movs(nir_get_scalar(handle->src[1].ssa, 0));
+      nir_instr *old_idx_instr = nir_def_instr(old_idx.def);
+      if (old_idx_instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(old_idx_instr)->intrinsic ==
+             nir_intrinsic_hk_border_sampler_agx) {
+         nir_intrinsic_instr *bs = nir_instr_as_intrinsic(old_idx_instr);
+         assert(unbiased_white != NULL);
+         new_idx = nir_hk_border_sampler_agx(b, unbiased_idx, bs->src[1].ssa,
+                                             unbiased_white);
+      }
+      return nir_bindless_sampler_agx(
+         b, handle->src[0].ssa, new_idx,
+         .desc_set = nir_intrinsic_desc_set(handle));
+   }
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_iand)
+      return unbiased_idx;
+
+   assert(alu->op == nir_op_bcsel);
+   nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
+   nir_def *t = rewrite_g17p_unbiased_handle(
+      b, nir_scalar_chase_alu_src(s, 1), unbiased_idx, unbiased_white);
+   nir_def *f = rewrite_g17p_unbiased_handle(
+      b, nir_scalar_chase_alu_src(s, 2), unbiased_idx, unbiased_white);
+   return nir_bcsel(b, cond, t, f);
+}
+
+struct g17p_lod_bias_cache_entry {
+   nir_def *key;
+   nir_block *block;
+   nir_def *sw_addr;
+   nir_def *bias;
+};
+
+static bool
+lower_g17p_sampler_bias_post_desc_tex(
+   nir_builder *b, nir_tex_instr *tex,
+   const struct hk_sampled_image_descriptor_layout *native,
+   int64_t clamp0_delta_B, bool gen10_alt_border, struct util_dynarray *cache)
+{
+   if ((tex->op != nir_texop_txb && tex->op != nir_texop_txl) ||
+       tex->is_shadow || (tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS))
+      return false;
+
+   const int handle_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   if (handle_idx < 0)
+      return false;
+
+   const int bias_src_idx = nir_tex_instr_src_index(
+      tex, tex->op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias);
+   if (bias_src_idx < 0)
+      return false;
+
+   nir_def *key = tex->src[handle_idx].src.ssa;
+   nir_scalar s = nir_get_scalar(key, 0);
+   if (!can_resolve_lod_bias_addr(s, 0))
+      return false;
+
+   nir_def *sw_addr = NULL;
+   nir_def *bias = NULL;
+   if (cache && !nir_block_is_unreachable(tex->instr.block)) {
+      util_dynarray_foreach(cache, struct g17p_lod_bias_cache_entry, e) {
+         if (e->key == key && !nir_block_is_unreachable(e->block) &&
+             nir_block_dominates(e->block, tex->instr.block)) {
+            sw_addr = e->sw_addr;
+            bias = e->bias;
+            break;
+         }
+      }
+   }
+
+   b->cursor = nir_before_instr(&tex->instr);
+   if (!bias) {
+      sw_addr = resolve_lod_bias_addr(b, s, 0, clamp0_delta_B);
+      bias = nir_load_global_constant(
+         b, 1, 32,
+         nir_iadd_imm(b, sw_addr,
+                      offsetof(struct hk_sampled_image_descriptor_sw,
+                               g17p.lod_bias)),
+         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+
+      if (cache && !nir_block_is_unreachable(tex->instr.block)) {
+         struct g17p_lod_bias_cache_entry entry = {
+            .key = key,
+            .block = tex->instr.block,
+            .sw_addr = sw_addr,
+            .bias = bias,
+         };
+         util_dynarray_append(cache, entry);
+      }
+   }
+
+   const bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
+   const bool marked = tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+   const bool clamp_to_1_alt = marked && !gen10_alt_border;
+
+   unsigned idx_off;
+   if (clamp_to_1_alt) {
+      idx_off = native->min_lod - native->sampler;
+   } else if (clamp_to_0) {
+      idx_off = offsetof(struct hk_sampled_image_descriptor_sw,
+                         g17p.unbiased_clamp_0_sampler_index);
+   } else {
+      idx_off = offsetof(struct hk_sampled_image_descriptor_sw,
+                         g17p.unbiased_sampler_index);
+   }
+
+   nir_def *unbiased_idx = nir_load_global_constant(
+      b, 1, 16, idx_off ? nir_iadd_imm(b, sw_addr, idx_off) : sw_addr,
+      .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
+
+   nir_def *unbiased_white = NULL;
+   if (gen10_alt_border && marked && handle_uses_gen10_border_sampler(s, 0)) {
+      const unsigned white_off = native->min_lod - native->sampler;
+      unbiased_white = nir_load_global_constant(
+         b, 1, 16, nir_iadd_imm(b, sw_addr, white_off),
+         .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
+   }
+
+   nir_def *new_handle =
+      rewrite_g17p_unbiased_handle(b, s, unbiased_idx, unbiased_white);
+   nir_src_rewrite(&tex->src[handle_idx].src, new_handle);
+
+   nir_src *shader_bias = &tex->src[bias_src_idx].src;
+   nir_src_rewrite(shader_bias,
+                   nir_fadd(b, nir_f2f32(b, shader_bias->ssa),
+                            nir_f2f32(b, bias)));
+   tex->backend_flags |= HK_TEXTURE_FLAG_COMBINED_BIAS;
+   return true;
+}
+
+bool
+hk_nir_lower_g17p_sampler_bias_post_desc(nir_shader *nir,
+                                         unsigned descriptor_generation,
+                                         bool gen10_alt_border)
+{
+   const struct hk_sampled_image_descriptor_layout native =
+      hk_sampled_image_descriptor_layout(descriptor_generation);
+   assert(native.stride);
+   assert(descriptor_generation == 9 || descriptor_generation == 10);
+   assert(native.clamp_0_sampler_index > native.sampler);
+   assert(native.min_lod > native.sampler);
+   const int64_t clamp0_delta_B =
+      (int64_t)native.sampler - (int64_t)native.clamp_0_sampler_index;
+
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      nir_builder b = nir_builder_create(impl);
+      struct util_dynarray cache = UTIL_DYNARRAY_INIT;
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               impl_progress |= lower_g17p_sampler_bias_post_desc_tex(
+                  &b, nir_instr_as_tex(instr), &native, clamp0_delta_B,
+                  gen10_alt_border, &cache);
+            }
+         }
+      }
+
+      util_dynarray_fini(&cache);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+bool
+hk_nir_clear_combined_bias_flags(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            const unsigned clear =
+               HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+            if (tex->backend_flags & clear) {
+               tex->backend_flags &= ~clear;
+               impl_progress = true;
+            }
+         }
+      }
+      progress |= nir_progress(impl_progress, impl, nir_metadata_all);
    }
 
    return progress;

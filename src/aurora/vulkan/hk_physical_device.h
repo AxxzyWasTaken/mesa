@@ -173,13 +173,19 @@ struct hk_physical_device {
     * submits can skip rescanning lazy-twin sites in O(1) when unchanged. */
    uint32_t minmax_desc_update_gen;
 
-   /* Set once a device of this GPU with Gen4 samplers creates a sampler with
-    * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
-    * leave software LOD-bias lowering out and switch to a biased twin when
-    * bound or drawn/dispatched with (hk_lod_bias_twin);
-    * hk_deserialize_api_shader_impl() eagerly promotes deferred-twin entries
-    * (reusing promoted twins from disk_cache) and refuses demotions while
-    * shaders without eligible sampling stay cached. */
+   /* Bitmask of active lazy LOD-bias emulation classes (hk_CreateSampler):
+    * - HK_LOD_BIAS_EMU_ALL: any non-zero mipLodBias on Gen4, or any non-zero
+    *   sampler bias on AGX3 hardware-bias parts that is not a d3d_nearest_mip
+    *   no-op at explicit level 0.
+    * - HK_LOD_BIAS_EMU_NONZERO_ONLY: a d3d_nearest_mip sampler whose +1/64
+    *   adjustment is a no-op at explicit level 0 on AGX3 hardware-bias parts;
+    *   shaders whose only eligible ops are txl(0.0) stay bias-free until
+    *   HK_LOD_BIAS_EMU_ALL is set.
+    * Shaders compiled before their trigger bit is set switch to a biased twin
+    * when bound or drawn/dispatched (hk_lod_bias_twin). */
+#define HK_LOD_BIAS_EMU_ALL          (1u << 0)
+#define HK_LOD_BIAS_EMU_NONZERO_ONLY (1u << 1)
+#define HK_LOD_BIAS_EMU_MASK    (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY)
    uint32_t lod_bias_emulation;
 
    /* Set once a device of this GPU creates a texel buffer view past 2^28
