@@ -63,9 +63,6 @@
 #define M5_NODE_CAPACITY_SHIFT 1u
 #define M5_NODE_CAPACITY_MASK  0x7u
 
-/* Child box quantization: lower X, Y, Z then upper X, Y, Z. */
-static const unsigned m5_box_shift[6] = {57, 50, 43, 36, 29, 22};
-
 /* Triangle pair record, 64 bytes: marker (opacity type), X, Y and Z of four
  * vertices, geometry index, primitive words of triangles A = (v0, v1, v2)
  * and B = (v2, v1, v3). A record that holds one triangle repeats word A. */
@@ -466,21 +463,36 @@ struct m5_ray_flags {
    nir_def *skip_aabbs;
 };
 
+static nir_def *
+m5_flag_test(nir_builder *b, nir_def *flags, const struct m5_rq_site *site,
+             uint32_t mask)
+{
+   if (site && site->flags_analyzed) {
+      if (site->flag_bits.ones & mask)
+         return nir_imm_true(b);
+      if (site->flag_bits.zeros & mask)
+         return nir_imm_false(b);
+   }
+   return nir_test_mask(b, flags, mask);
+}
+
 static struct m5_ray_flags
-m5_ray_flags(nir_builder *b, nir_def *flags)
+m5_ray_flags(nir_builder *b, nir_def *flags, const struct m5_rq_site *site)
 {
    return (struct m5_ray_flags){
-      .force_opaque = nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask),
-      .force_no_opaque = nir_test_mask(b, flags, SpvRayFlagsNoOpaqueKHRMask),
+      .force_opaque = m5_flag_test(b, flags, site, SpvRayFlagsOpaqueKHRMask),
+      .force_no_opaque = m5_flag_test(b, flags, site, SpvRayFlagsNoOpaqueKHRMask),
       .terminate_on_first_hit =
-         nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask),
-      .cull_back = nir_test_mask(b, flags, SpvRayFlagsCullBackFacingTrianglesKHRMask),
+         m5_flag_test(b, flags, site, SpvRayFlagsTerminateOnFirstHitKHRMask),
+      .cull_back = m5_flag_test(b, flags, site, SpvRayFlagsCullBackFacingTrianglesKHRMask),
       .cull_front =
-         nir_test_mask(b, flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
-      .cull_opaque = nir_test_mask(b, flags, SpvRayFlagsCullOpaqueKHRMask),
-      .cull_no_opaque = nir_test_mask(b, flags, SpvRayFlagsCullNoOpaqueKHRMask),
-      .skip_triangles = nir_test_mask(b, flags, SpvRayFlagsSkipTrianglesKHRMask),
-      .skip_aabbs = nir_test_mask(b, flags, SpvRayFlagsSkipAABBsKHRMask),
+         m5_flag_test(b, flags, site, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
+      .cull_opaque = m5_flag_test(b, flags, site, SpvRayFlagsCullOpaqueKHRMask),
+      .cull_no_opaque = m5_flag_test(b, flags, site, SpvRayFlagsCullNoOpaqueKHRMask),
+      .skip_triangles = m5_flag_test(b, flags, site, SpvRayFlagsSkipTrianglesKHRMask),
+      .skip_aabbs = (site && !site->needs_aabb)
+                       ? nir_imm_true(b)
+                       : m5_flag_test(b, flags, site, SpvRayFlagsSkipAABBsKHRMask),
    };
 }
 
@@ -500,33 +512,46 @@ m5_effective_opaque(nir_builder *b, const struct m5_ray_flags *rf,
 }
 
 /* Whether the ray interval [tmin, tmax] meets the box, inclusively and
- * widened by M5_BOX_EPSILON. */
+ * widened by M5_BOX_EPSILON. When handle_still is false, callers guarantee no
+ * component of inv_dir is +-FLT_MAX (i.e. no ray direction component is zero). */
 static nir_def *
-m5_box_hit(nir_builder *b, nir_def *lo, nir_def *hi, nir_def *origin,
-           nir_def *inv_dir, nir_def *tmin, nir_def *tmax)
+m5_box_hit_ex(nir_builder *b, nir_def *lo, nir_def *hi, nir_def *origin,
+              nir_def *inv_dir, nir_def *tmin, nir_def *tmax,
+              bool handle_still, nir_def **out_tn)
 {
    nir_def *t0 = nir_fmul(b, nir_fsub(b, lo, origin), inv_dir);
    nir_def *t1 = nir_fmul(b, nir_fsub(b, hi, origin), inv_dir);
    nir_def *tn3 = nir_fmin(b, t0, t1);
    nir_def *tf3 = nir_fmax(b, t0, t1);
-   /* An axis the ray does not move along (m5_inv_dir() gave it +-FLT_MAX)
-    * admits every t when the origin is in the closed slab and none
-    * otherwise. The products above would give t = 0 for an origin on a
-    * face and lose a ray that runs along it. */
-   nir_def *still = nir_ieq_imm(b, nir_iand_imm(b, inv_dir, 0x7fffffffu), 0x7f7fffffu);
-   nir_def *in_slab = nir_iand(b, nir_fge(b, origin, lo), nir_fge(b, hi, origin));
-   nir_def *big = nir_imm_vec3(b, FLT_MAX, FLT_MAX, FLT_MAX);
-   nir_def *nbig = nir_fneg(b, big);
-   tn3 = nir_bcsel(b, still, nir_bcsel(b, in_slab, nbig, big), tn3);
-   tf3 = nir_bcsel(b, still, nir_bcsel(b, in_slab, big, nbig), tf3);
+   if (handle_still) {
+      /* An axis the ray does not move along (m5_inv_dir() gave it +-FLT_MAX)
+       * admits every t when the origin is in the closed slab and none
+       * otherwise. The products above would give t = 0 for an origin on a
+       * face and lose a ray that runs along it. */
+      nir_def *still = nir_ieq_imm(b, nir_iand_imm(b, inv_dir, 0x7fffffffu), 0x7f7fffffu);
+      nir_def *in_slab = nir_iand(b, nir_fge(b, origin, lo), nir_fge(b, hi, origin));
+      nir_def *big = nir_imm_vec3(b, FLT_MAX, FLT_MAX, FLT_MAX);
+      nir_def *nbig = nir_fneg(b, big);
+      tn3 = nir_bcsel(b, still, nir_bcsel(b, in_slab, nbig, big), tn3);
+      tf3 = nir_bcsel(b, still, nir_bcsel(b, in_slab, big, nbig), tf3);
+   }
    nir_def *tn = nir_fmax(b, nir_fmax(b, nir_channel(b, tn3, 0), nir_channel(b, tn3, 1)),
                           nir_channel(b, tn3, 2));
    nir_def *tf = nir_fmin(b, nir_fmin(b, nir_channel(b, tf3, 0), nir_channel(b, tf3, 1)),
                           nir_channel(b, tf3, 2));
    tn = nir_fsub(b, tn, nir_fmul_imm(b, nir_fabs(b, tn), M5_BOX_EPSILON));
    tf = nir_fadd(b, tf, nir_fmul_imm(b, nir_fabs(b, tf), M5_BOX_EPSILON));
+   if (out_tn)
+      *out_tn = tn;
    return nir_iand(b, nir_fge(b, tf, tn),
                    nir_iand(b, nir_fge(b, tf, tmin), nir_fge(b, tmax, tn)));
+}
+
+static nir_def *
+m5_box_hit(nir_builder *b, nir_def *lo, nir_def *hi, nir_def *origin,
+           nir_def *inv_dir, nir_def *tmin, nir_def *tmax)
+{
+   return m5_box_hit_ex(b, lo, hi, origin, inv_dir, tmin, tmax, true, NULL);
 }
 
 static nir_def *
@@ -570,8 +595,8 @@ m5_intersect_triangle(nir_builder *b, nir_def *v[3], nir_def *origin,
       b, nir_fge(b, ax_, ay_),
       nir_bcsel(b, nir_fge(b, ax_, az_), nir_imm_int(b, 0), nir_imm_int(b, 2)),
       nir_bcsel(b, nir_fge(b, ay_, az_), nir_imm_int(b, 1), nir_imm_int(b, 2)));
-   nir_def *kx = nir_imod_imm(b, nir_iadd_imm(b, kz, 1), 3);
-   nir_def *ky = nir_imod_imm(b, nir_iadd_imm(b, kx, 1), 3);
+   nir_def *kx = nir_bcsel(b, nir_ieq_imm(b, kz, 2), nir_imm_int(b, 0), nir_iadd_imm(b, kz, 1));
+   nir_def *ky = nir_bcsel(b, nir_ieq_imm(b, kx, 2), nir_imm_int(b, 0), nir_iadd_imm(b, kx, 1));
    /* Swap kx and ky to preserve the winding when the major axis is negative. */
    nir_def *neg = nir_flt_imm(b, nir_vector_extract(b, dir, kz), 0.0f);
    nir_def *kx2 = nir_bcsel(b, neg, ky, kx);
@@ -604,42 +629,53 @@ m5_intersect_triangle(nir_builder *b, nir_def *v[3], nir_def *origin,
                               nir_fgt_imm(b, w, 0.0f));
    nir_def *inside = nir_inot(b, nir_iand(b, any_neg, any_pos));
 
-   /* A ray through an edge or vertex: report it for one triangle only. */
-   nir_def *edge_a = nir_feq_imm(b, u, 0.0f);
-   nir_def *edge_b = nir_feq_imm(b, vv, 0.0f);
-   nir_def *edge_c = nir_feq_imm(b, w, 0.0f);
-   nir_def *tie = inside;
-   nir_push_if(b, nir_ior(b, edge_a, nir_ior(b, edge_b, edge_c)));
+   nir_def *false_def = nir_imm_false(b);
+   nir_def *hit_out = false_def;
+   nir_def *res_miss = nir_imm_vec4(b, INFINITY, 0.0f, 0.0f, 0.0f);
+   nir_def *res_hit = res_miss;
+   nir_push_if(b, inside);
    {
-      nir_def *own_edge =
-         nir_ior(b, nir_ior(b, nir_iand(b, edge_a, m5_intersect_edge(b, bx, by, cx, cy)),
-                            nir_iand(b, edge_b, m5_intersect_edge(b, cx, cy, ax, ay))),
-                 nir_iand(b, edge_c, m5_intersect_edge(b, ax, ay, bx, by)));
-      nir_def *vert_a = nir_iand(b, edge_b, edge_c);
-      nir_def *vert_b = nir_iand(b, edge_a, edge_c);
-      nir_def *vert_c = nir_iand(b, edge_a, edge_b);
-      nir_def *own_vertex =
-         nir_ior(b, nir_ior(b, nir_iand(b, vert_a, m5_intersect_vertex(b, ax, bx, cx)),
-                            nir_iand(b, vert_b, m5_intersect_vertex(b, bx, cx, ax))),
-                 nir_iand(b, vert_c, m5_intersect_vertex(b, cx, ax, bx)));
-      nir_def *is_vertex = nir_ior(b, nir_ior(b, vert_a, vert_b), vert_c);
-      tie = nir_iand(b, inside,
-                     nir_iand(b, own_edge, nir_ior(b, nir_inot(b, is_vertex), own_vertex)));
+      /* A ray through an edge or vertex: report it for one triangle only. */
+      nir_def *edge_a = nir_feq_imm(b, u, 0.0f);
+      nir_def *edge_b = nir_feq_imm(b, vv, 0.0f);
+      nir_def *edge_c = nir_feq_imm(b, w, 0.0f);
+      nir_def *true_def = nir_imm_true(b);
+      nir_def *tie = true_def;
+      nir_push_if(b, nir_ior(b, edge_a, nir_ior(b, edge_b, edge_c)));
+      {
+         nir_def *own_edge =
+            nir_ior(b, nir_ior(b, nir_iand(b, edge_a, m5_intersect_edge(b, bx, by, cx, cy)),
+                               nir_iand(b, edge_b, m5_intersect_edge(b, cx, cy, ax, ay))),
+                    nir_iand(b, edge_c, m5_intersect_edge(b, ax, ay, bx, by)));
+         nir_def *vert_a = nir_iand(b, edge_b, edge_c);
+         nir_def *vert_b = nir_iand(b, edge_a, edge_c);
+         nir_def *vert_c = nir_iand(b, edge_a, edge_b);
+         nir_def *own_vertex =
+            nir_ior(b, nir_ior(b, nir_iand(b, vert_a, m5_intersect_vertex(b, ax, bx, cx)),
+                               nir_iand(b, vert_b, m5_intersect_vertex(b, bx, cx, ax))),
+                    nir_iand(b, vert_c, m5_intersect_vertex(b, cx, ax, bx)));
+         nir_def *is_vertex = nir_ior(b, nir_ior(b, vert_a, vert_b), vert_c);
+         tie = nir_iand(b, own_edge, nir_ior(b, nir_inot(b, is_vertex), own_vertex));
+      }
+      nir_pop_if(b, NULL);
+      tie = nir_if_phi(b, tie, true_def);
+
+      nir_def *det = nir_fadd(b, u, nir_fadd(b, vv, w));
+      nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, va, kz));
+      nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, vb, kz));
+      nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, vc, kz));
+      nir_def *t = nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, vv, bz)),
+                            nir_fmul(b, w, cz));
+      nir_def *inv_det = nir_frcp(b, det);
+
+      hit_out = nir_iand(b, tie, nir_fneu_imm(b, det, 0.0f));
+      res_hit = nir_vec4(b, nir_fmul(b, t, inv_det), det, nir_fmul(b, vv, inv_det),
+                         nir_fmul(b, w, inv_det));
    }
    nir_pop_if(b, NULL);
-   inside = nir_if_phi(b, tie, inside);
 
-   nir_def *det = nir_fadd(b, u, nir_fadd(b, vv, w));
-   nir_def *az = nir_fmul(b, sz, nir_vector_extract(b, va, kz));
-   nir_def *bz = nir_fmul(b, sz, nir_vector_extract(b, vb, kz));
-   nir_def *cz = nir_fmul(b, sz, nir_vector_extract(b, vc, kz));
-   nir_def *t = nir_fadd(b, nir_fadd(b, nir_fmul(b, u, az), nir_fmul(b, vv, bz)),
-                         nir_fmul(b, w, cz));
-   nir_def *inv_det = nir_frcp(b, det);
-
-   *hit = nir_iand(b, inside, nir_fneu_imm(b, det, 0.0f));
-   nir_def *res = nir_vec4(b, nir_fmul(b, t, inv_det), det, nir_fmul(b, vv, inv_det),
-                           nir_fmul(b, w, inv_det));
+   *hit = nir_if_phi(b, hit_out, false_def);
+   nir_def *res = nir_if_phi(b, res_hit, res_miss);
    b->fp_math_ctrl = fp_math_ctrl;
    return res;
 }
@@ -860,14 +896,46 @@ struct m5_node_eval {
    nir_def *kind;
    nir_def *count;
    nir_def *mask;
+   nir_def *best_idx;
+   nir_def *best_t;
+   nir_def *second_t;
    nir_def *inner;
    nir_def *instances;
    nir_def *triangles;
    nir_def *aabbs;
 };
 
+static void
+m5_unpack_child_q(nir_builder *b, nir_def *w_lo, nir_def *w_hi,
+                  nir_def **out_qlo, nir_def **out_qhi)
+{
+   /* Box bit shifts are {57, 50, 43, 36, 29, 22}. Only shift 29 straddles
+    * w_lo/w_hi; extract the other five directly in 32-bit so AGX3 does not
+    * emit 64-bit extr instructions for pure 32-bit fields. */
+   nir_def *word = nir_pack_64_2x32_split(b, w_lo, w_hi);
+   nir_def *q[6] = {
+      nir_u2f32(b, nir_ushr_imm(b, w_hi, 25)),
+      nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w_hi, 18), 0x7f)),
+      nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w_hi, 11), 0x7f)),
+      nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w_hi, 4), 0x7f)),
+      nir_u2f32(b, nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, word, 29)), 0x7f)),
+      nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w_lo, 22), 0x7f)),
+   };
+   *out_qlo = nir_vec3(b, q[0], q[1], q[2]);
+   *out_qhi = nir_vec3(b, q[3], q[4], q[5]);
+}
+
+static nir_def *
+m5_encode_entry_t(nir_builder *b, nir_def *t)
+{
+   /* Conservative lower bound in the upper 16 bits of hi (truncated positive
+    * IEEE-754 float <= t). Non-positive distances encode as 0 (never pruned). */
+   return nir_bcsel(b, nir_fgt_imm(b, t, 0.0f), nir_iand_imm(b, t, 0xffff0000u),
+                    nir_imm_int(b, 0));
+}
+
 static struct m5_node_eval
-m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
+m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot, bool track_order)
 {
    struct m5_rq_vars *vars = p->vars;
    nir_def *base = rq_load(b, p->index, vars->base);
@@ -909,32 +977,130 @@ m5_eval_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
    nir_def *tmin = rq_load(b, p->index, vars->tmin);
    nir_def *tmax = rq_load(b, p->index, vars->closest.t);
 
-   nir_def *mask = nir_imm_int(b, 0);
-   for (unsigned t = 0; t < 8; ++t) {
-      nir_def *word = nir_pack_64_2x32_split(b, d[2 * t], d[2 * t + 1]);
-      nir_def *q[6];
-      for (unsigned i = 0; i < 6; ++i)
-         q[i] = nir_u2f32(b, nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, word, m5_box_shift[i])),
-                                         0x7f));
-      nir_def *lo = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[0], q[1], q[2]), qstep));
-      nir_def *hi = nir_fadd(b, qbase, nir_fmul(b, nir_vec3(b, q[3], q[4], q[5]), qstep));
-      nir_def *hit = nir_iand(b, nir_ult(b, nir_imm_int(b, t), count),
-                     m5_box_hit(b, lo, hi, origin, inv_dir, tmin, tmax));
-      mask = nir_ior(b, mask, nir_ishl_imm(b, nir_b2i32(b, hit), t));
+   /* Hoist the parallel-ray (+-FLT_MAX reciprocal) check out of the 8-child
+    * slab loop. Non-parallel rays skip 144 per-node still/in_slab instructions
+    * and let nir_opt_algebraic factor (qbase - origin) once per node; parallel
+    * rays take a compact rolled loop with exact closed-slab checks. */
+   nir_def *still3 = nir_ieq_imm(b, nir_iand_imm(b, inv_dir, 0x7fffffffu), 0x7f7fffffu);
+   nir_def *any_still = nir_ior(b, nir_channel(b, still3, 0),
+                                nir_ior(b, nir_channel(b, still3, 1),
+                                        nir_channel(b, still3, 2)));
+
+   nir_def *mask_fast = nir_imm_int(b, 0);
+   nir_def *best_idx_fast = nir_imm_int(b, 0);
+   nir_def *best_t_fast = nir_imm_float(b, INFINITY);
+   nir_def *second_t_fast = nir_imm_float(b, INFINITY);
+   nir_def *mask_slow = nir_imm_int(b, 0);
+   nir_def *best_idx_slow = nir_imm_int(b, 0);
+   nir_def *best_t_slow = nir_imm_float(b, INFINITY);
+   nir_def *second_t_slow = nir_imm_float(b, INFINITY);
+
+   nir_push_if(b, nir_inot(b, any_still));
+   {
+      for (unsigned t = 0; t < 8; ++t) {
+         nir_def *qlo, *qhi;
+         m5_unpack_child_q(b, d[2 * t], d[2 * t + 1], &qlo, &qhi);
+         nir_def *lo = nir_fadd(b, qbase, nir_fmul(b, qlo, qstep));
+         nir_def *hi = nir_fadd(b, qbase, nir_fmul(b, qhi, qstep));
+         nir_def *tn = NULL;
+         nir_def *hit = nir_iand(
+            b, nir_ult(b, nir_imm_int(b, t), count),
+            m5_box_hit_ex(b, lo, hi, origin, inv_dir, tmin, tmax, false,
+                          track_order ? &tn : NULL));
+         if (track_order) {
+            nir_def *is_better =
+               nir_iand(b, hit, nir_ior(b, nir_ieq_imm(b, mask_fast, 0),
+                                        nir_flt(b, tn, best_t_fast)));
+            nir_def *second_cand = nir_bcsel(b, is_better, best_t_fast, tn);
+            second_t_fast = nir_bcsel(b, hit, nir_fmin(b, second_t_fast, second_cand),
+                                      second_t_fast);
+            best_t_fast = nir_bcsel(b, is_better, tn, best_t_fast);
+            best_idx_fast = nir_bcsel(b, is_better, nir_imm_int(b, t), best_idx_fast);
+         }
+         mask_fast = nir_ior(b, mask_fast, nir_ishl_imm(b, nir_b2i32(b, hit), t));
+      }
    }
+   nir_push_else(b, NULL);
+   {
+      nir_variable *v_t = nir_local_variable_create(b->impl, glsl_uint_type(), "m5_s_t");
+      nir_variable *v_mask = nir_local_variable_create(b->impl, glsl_uint_type(), "m5_s_mask");
+      nir_variable *v_best_idx =
+         track_order ? nir_local_variable_create(b->impl, glsl_uint_type(), "m5_s_bidx") : NULL;
+      nir_variable *v_best_t =
+         track_order ? nir_local_variable_create(b->impl, glsl_float_type(), "m5_s_bt") : NULL;
+      nir_variable *v_second_t =
+         track_order ? nir_local_variable_create(b->impl, glsl_float_type(), "m5_s_st") : NULL;
+      nir_store_var(b, v_t, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, v_mask, nir_imm_int(b, 0), 0x1);
+      if (track_order) {
+         nir_store_var(b, v_best_idx, nir_imm_int(b, 0), 0x1);
+         nir_store_var(b, v_best_t, nir_imm_float(b, INFINITY), 0x1);
+         nir_store_var(b, v_second_t, nir_imm_float(b, INFINITY), 0x1);
+      }
+      nir_loop *slow_loop = nir_push_loop(b);
+      slow_loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *t = nir_load_var(b, v_t);
+         nir_break_if(b, nir_uge(b, t, count));
+         nir_def *cw = m5_load(b, nir_iadd(b, node, nir_ishl_imm(b, nir_u2u64(b, t), 3)),
+                               0, 2, 8);
+         nir_def *qlo, *qhi;
+         m5_unpack_child_q(b, nir_channel(b, cw, 0), nir_channel(b, cw, 1), &qlo, &qhi);
+         nir_def *lo = nir_fadd(b, qbase, nir_fmul(b, qlo, qstep));
+         nir_def *hi = nir_fadd(b, qbase, nir_fmul(b, qhi, qstep));
+         nir_def *tn = NULL;
+         nir_def *hit = m5_box_hit_ex(b, lo, hi, origin, inv_dir, tmin, tmax, true,
+                                      track_order ? &tn : NULL);
+         nir_def *cur_mask = nir_load_var(b, v_mask);
+         if (track_order) {
+            nir_def *bt = nir_load_var(b, v_best_t);
+            nir_def *st = nir_load_var(b, v_second_t);
+            nir_def *bi = nir_load_var(b, v_best_idx);
+            nir_def *is_better =
+               nir_iand(b, hit, nir_ior(b, nir_ieq_imm(b, cur_mask, 0),
+                                        nir_flt(b, tn, bt)));
+            nir_def *second_cand = nir_bcsel(b, is_better, bt, tn);
+            nir_store_var(b, v_second_t,
+                          nir_bcsel(b, hit, nir_fmin(b, st, second_cand), st), 0x1);
+            nir_store_var(b, v_best_t, nir_bcsel(b, is_better, tn, bt), 0x1);
+            nir_store_var(b, v_best_idx, nir_bcsel(b, is_better, t, bi), 0x1);
+         }
+         nir_store_var(b, v_mask,
+                       nir_ior(b, cur_mask, nir_ishl(b, nir_b2i32(b, hit), t)), 0x1);
+         nir_store_var(b, v_t, nir_iadd_imm(b, t, 1), 0x1);
+      }
+      nir_pop_loop(b, NULL);
+      mask_slow = nir_load_var(b, v_mask);
+      if (track_order) {
+         best_idx_slow = nir_load_var(b, v_best_idx);
+         best_t_slow = nir_load_var(b, v_best_t);
+         second_t_slow = nir_load_var(b, v_second_t);
+      }
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def *mask = nir_if_phi(b, mask_fast, mask_slow);
+   nir_def *best_idx = track_order ? nir_if_phi(b, best_idx_fast, best_idx_slow) : NULL;
+   nir_def *best_t = track_order ? nir_if_phi(b, best_t_fast, best_t_slow) : NULL;
+   nir_def *second_t = track_order ? nir_if_phi(b, second_t_fast, second_t_slow) : NULL;
 
    nir_def *triangles = nir_iand(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 0xf1), M5_NODE_INNER),
                                  nir_inot(b, inner));
-   nir_def *aabbs = nir_ieq_imm(b, kind, M5_NODE_AABBS);
+   nir_def *aabbs = vars->site.needs_aabb ? nir_ieq_imm(b, kind, M5_NODE_AABBS)
+                                          : nir_imm_false(b);
    nir_def *instances = nir_ieq_imm(b, kind, M5_NODE_INSTANCES);
    mask = nir_bcsel(b, nir_iand(b, triangles, p->rf.skip_triangles), nir_imm_int(b, 0), mask);
-   mask = nir_bcsel(b, nir_iand(b, aabbs, p->rf.skip_aabbs), nir_imm_int(b, 0), mask);
+   if (vars->site.needs_aabb)
+      mask = nir_bcsel(b, nir_iand(b, aabbs, p->rf.skip_aabbs), nir_imm_int(b, 0), mask);
 
    return (struct m5_node_eval){
       .first = first,
       .kind = kind,
       .count = count,
       .mask = mask,
+      .best_idx = best_idx,
+      .best_t = best_t,
+      .second_t = second_t,
       .inner = inner,
       .instances = instances,
       .triangles = triangles,
@@ -976,7 +1142,7 @@ m5_short_stack_refill(nir_builder *b, struct m5_proceed *p, nir_def *top)
    }
    nir_pop_loop(b, NULL);
 
-   struct m5_node_eval ev = m5_eval_node(b, p, nir_load_var(b, cur_slot));
+   struct m5_node_eval ev = m5_eval_node(b, p, nir_load_var(b, cur_slot), false);
    nir_def *done_child = m5_trail_get(b, p->index, vars, top);
    nir_def *rem_filter =
       nir_inot(b, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 2), done_child), -1));
@@ -989,6 +1155,9 @@ m5_short_stack_refill(nir_builder *b, struct m5_proceed *p, nir_def *top)
    rq_store(b, p->index, vars->stack_lo, top);
 }
 
+static void
+m5_enter_instance(nir_builder *b, struct m5_proceed *p, nir_def *slot);
+
 /* Visit the node at a slot of the current image: test its child boxes and
  * queue the children it hits. */
 static void
@@ -996,7 +1165,7 @@ m5_visit_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
 {
    struct m5_rq_vars *vars = p->vars;
    nir_def *base = rq_load(b, p->index, vars->base);
-   struct m5_node_eval ev = m5_eval_node(b, p, slot);
+   struct m5_node_eval ev = m5_eval_node(b, p, slot, !vars->short_stack);
    nir_def *first = ev.first;
    nir_def *kind = ev.kind;
    nir_def *count = ev.count;
@@ -1008,32 +1177,78 @@ m5_visit_node(nir_builder *b, struct m5_proceed *p, nir_def *slot)
 
    /* The kinds are exclusive: one independent branch each. */
    nir_def *any = nir_ine_imm(b, mask, 0);
-   nir_push_if(b, nir_iand(b, any, nir_ior(b, inner, instances)));
-   {
-      m5_push(b, p, first, nir_bcsel(b, instances, nir_ior_imm(b, mask, M5_ENTRY_INSTANCES), mask));
+   if (!vars->short_stack) {
+      /* Descend directly into the nearest hit inner child without pushing and
+       * popping it through scratch; stack only remaining siblings along with a
+       * conservative lower bound on their entry distance. */
+      nir_push_if(b, nir_iand(b, any, inner));
+      {
+         nir_def *best = ev.best_idx;
+         rq_store(b, p->index, vars->pending, nir_iadd(b, first, best));
+         nir_def *rest = nir_iand(b, mask, nir_inot(b, nir_ishl(b, nir_imm_int(b, 1), best)));
+         nir_push_if(b, nir_ine_imm(b, rest, 0));
+         {
+            nir_def *t_hi = m5_encode_entry_t(b, ev.second_t);
+            m5_push(b, p, first, nir_ior(b, rest, t_hi));
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+      nir_push_if(b, nir_iand(b, any, instances));
+      {
+         /* Enter the nearest hit instance directly and push remaining
+          * instances with their own conservative entry distance (second_t)
+          * so a hit in the first BLAS prunes farther instances without
+          * loading their instance records or traversing their BLASes. */
+         nir_def *best = ev.best_idx;
+         nir_def *rest = nir_iand(b, mask, nir_inot(b, nir_ishl(b, nir_imm_int(b, 1), best)));
+         nir_push_if(b, nir_ine_imm(b, rest, 0));
+         {
+            nir_def *t_hi = m5_encode_entry_t(b, ev.second_t);
+            m5_push(b, p, first, nir_ior(b, nir_ior_imm(b, rest, M5_ENTRY_INSTANCES), t_hi));
+         }
+         nir_pop_if(b, NULL);
+         m5_enter_instance(
+            b, p, nir_iadd(b, first, nir_imul_imm(b, best, M5_INST_RECORD_SLOTS)));
+      }
+      nir_pop_if(b, NULL);
+   } else {
+      nir_push_if(b, nir_iand(b, any, nir_ior(b, inner, instances)));
+      {
+         m5_push(b, p, first, nir_bcsel(b, instances, nir_ior_imm(b, mask, M5_ENTRY_INSTANCES), mask));
+      }
+      nir_pop_if(b, NULL);
    }
-   nir_pop_if(b, NULL);
    nir_push_if(b, nir_iand(b, any, triangles));
    {
-      /* Records follow ceil(count / capacity) quantized blocks. Each record
-       * may hold a pair: bit t + 8 is triangle B. */
+      /* Records follow ceil(count / capacity) quantized blocks. Spread each
+       * record bit r into bits 2*r (triangle A) and 2*r+1 (triangle B) so B
+       * executes immediately after A while the 64B record is hot in L1 and
+       * single-triangle records can clear bit 2*r+1 on A. */
       nir_def *capacity = nir_ubitfield_extract_imm(b, kind, M5_NODE_CAPACITY_SHIFT, 3);
       nir_def *blocks = nir_udiv(b, nir_iadd(b, count, nir_iadd_imm(b, capacity, -1)), capacity);
       rq_store(b, p->index, vars->leaf_records,
                nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, nir_iadd(b, first, blocks)),
                                               M5_SLOT_B)));
-      rq_store(b, p->index, vars->leaf_aabbs, nir_imm_false(b));
-      rq_store(b, p->index, vars->leaf_mask, nir_ior(b, mask, nir_ishl_imm(b, mask, 8)));
+      if (vars->site.needs_aabb)
+         rq_store(b, p->index, vars->leaf_aabbs, nir_imm_false(b));
+      nir_def *m = mask;
+      m = nir_iand_imm(b, nir_ior(b, m, nir_ishl_imm(b, m, 4)), 0x0f0fu);
+      m = nir_iand_imm(b, nir_ior(b, m, nir_ishl_imm(b, m, 2)), 0x3333u);
+      m = nir_iand_imm(b, nir_ior(b, m, nir_ishl_imm(b, m, 1)), 0x5555u);
+      rq_store(b, p->index, vars->leaf_mask, nir_ior(b, m, nir_ishl_imm(b, m, 1)));
    }
    nir_pop_if(b, NULL);
-   nir_push_if(b, nir_iand(b, any, aabbs));
-   {
-      rq_store(b, p->index, vars->leaf_records,
-               nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, first), M5_SLOT_B)));
-      rq_store(b, p->index, vars->leaf_aabbs, nir_imm_true(b));
-      rq_store(b, p->index, vars->leaf_mask, mask);
+   if (vars->site.needs_aabb) {
+      nir_push_if(b, nir_iand(b, any, aabbs));
+      {
+         rq_store(b, p->index, vars->leaf_records,
+                  nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, first), M5_SLOT_B)));
+         rq_store(b, p->index, vars->leaf_aabbs, nir_imm_true(b));
+         rq_store(b, p->index, vars->leaf_mask, mask);
+      }
+      nir_pop_if(b, NULL);
    }
-   nir_pop_if(b, NULL);
 }
 
 /* Apply a record's rotation to barycentrics computed in stored vertex order,
@@ -1053,9 +1268,9 @@ static void
 m5_test_triangle(nir_builder *b, struct m5_proceed *p, nir_def *bit)
 {
    struct m5_rq_vars *vars = p->vars;
-   nir_def *second = nir_uge_imm(b, bit, 8);
+   nir_def *second = nir_test_mask(b, bit, 1u);
    nir_def *record = nir_iadd(b, rq_load(b, p->index, vars->leaf_records),
-                              nir_u2u64(b, nir_imul_imm(b, nir_iand_imm(b, bit, 7), M5_SLOT_B)));
+                              nir_u2u64(b, nir_imul_imm(b, nir_ushr_imm(b, bit, 1), M5_SLOT_B)));
    nir_def *d[16];
    for (unsigned i = 0; i < 4; ++i) {
       nir_def *v = m5_load(b, record, 16 * i, 4, 16);
@@ -1064,74 +1279,78 @@ m5_test_triangle(nir_builder *b, struct m5_proceed *p, nir_def *bit)
    }
    nir_def *word_a = d[14], *word_b = d[15];
 
-   /* A record with one triangle repeats word A: it has no triangle B. */
-   nir_push_if(b, nir_inot(b, nir_iand(b, second, nir_ieq(b, word_a, word_b))));
+   /* A record with one triangle repeats word A: clear bit 2*r+1 now while
+    * visiting triangle A so we skip the wasted iteration and 64B reload. */
+   nir_def *single_tri = nir_iand(b, nir_inot(b, second), nir_ieq(b, word_a, word_b));
+   nir_def *cur_lm = rq_load(b, p->index, vars->leaf_mask);
+   nir_def *cleared_lm = nir_iand(b, cur_lm, nir_inot(b, nir_ishl(b, nir_imm_int(b, 2), bit)));
+   rq_store(b, p->index, vars->leaf_mask, nir_bcsel(b, single_tri, cleared_lm, cur_lm));
+
+   nir_def *vtx[4];
+   for (unsigned i = 0; i < 4; ++i)
+      vtx[i] = nir_vec3(b, d[1 + i], d[5 + i], d[9 + i]);
+   nir_def *tri[3] = {
+      nir_bcsel(b, second, vtx[2], vtx[0]),
+      vtx[1],
+      nir_bcsel(b, second, vtx[3], vtx[2]),
+   };
+   nir_def *word = nir_bcsel(b, second, word_b, word_a);
+
+   nir_def *hit;
+   nir_def *res = m5_intersect_triangle(b, tri, rq_load(b, p->index, vars->trav_origin),
+                                        rq_load(b, p->index, vars->trav_direction), &hit);
+   nir_def *t = nir_channel(b, res, 0);
+   nir_def *iflags = rq_load(b, p->index, vars->instance_flags);
+
+   nir_def *frontface = nir_fgt_imm(b, nir_channel(b, res, 1), 0.0f);
+   frontface = nir_ixor(b, frontface, nir_test_mask(b, iflags, M5_INST_FLIP_FACING));
+   nir_def *facing_cull = nir_bcsel(b, frontface, p->rf.cull_front, p->rf.cull_back);
+   facing_cull = nir_iand(b, facing_cull,
+                          nir_inot(b, nir_test_mask(b, iflags, M5_INST_FACING_CULL_DISABLE)));
+
+   nir_def *opaque = m5_effective_opaque(b, &p->rf, iflags,
+                                         nir_test_mask(b, d[0], M5_TRI_MARKER_OPAQUE));
+   nir_def *opacity_cull = nir_bcsel(b, opaque, p->rf.cull_opaque, p->rf.cull_no_opaque);
+
+   nir_def *in_interval = nir_iand(b, nir_fge(b, t, rq_load(b, p->index, vars->tmin)),
+                                   m5_interval_upper(b, p, t));
+   nir_def *accept = nir_iand(b, nir_iand(b, hit, in_interval),
+                              nir_inot(b, nir_ior(b, facing_cull, opacity_cull)));
+
+   nir_push_if(b, accept);
    {
-      nir_def *vtx[4];
-      for (unsigned i = 0; i < 4; ++i)
-         vtx[i] = nir_vec3(b, d[1 + i], d[5 + i], d[9 + i]);
-      nir_def *tri[3] = {
-         nir_bcsel(b, second, vtx[2], vtx[0]),
-         vtx[1],
-         nir_bcsel(b, second, vtx[3], vtx[2]),
-      };
-      nir_def *word = nir_bcsel(b, second, word_b, word_a);
+      struct m5_hit_vars *c = &vars->candidate;
+      rq_store(b, p->index, c->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+      rq_store(b, p->index, c->t, t);
+      rq_store(b, p->index, c->primitive, nir_iand_imm(b, word, M5_PRIM_INDEX_MASK));
+      rq_store(b, p->index, c->geometry, nir_iand_imm(b, d[13], M5_TRI_GEOMETRY_MASK));
+      rq_store(b, p->index, c->barycentrics,
+               m5_rotate_barycentrics(b, nir_ushr_imm(b, word, M5_PRIM_ROTATION_SHIFT),
+                                      nir_channel(b, res, 2), nir_channel(b, res, 3)));
+      rq_store(b, p->index, c->frontface, frontface);
+      rq_store(b, p->index, c->opaque, opaque);
+      rq_store(b, p->index, c->instance, rq_load(b, p->index, vars->instance));
+      rq_store(b, p->index, c->leaf_tag,
+               nir_bcsel(b, second,
+                         nir_ior_imm(b, record, HK_M5_RT_S10_LEAF_TRI_B),
+                         record));
 
-      nir_def *hit;
-      nir_def *res = m5_intersect_triangle(b, tri, rq_load(b, p->index, vars->trav_origin),
-                                           rq_load(b, p->index, vars->trav_direction), &hit);
-      nir_def *t = nir_channel(b, res, 0);
-      nir_def *iflags = rq_load(b, p->index, vars->instance_flags);
-
-      nir_def *frontface = nir_fgt_imm(b, nir_channel(b, res, 1), 0.0f);
-      frontface = nir_ixor(b, frontface, nir_test_mask(b, iflags, M5_INST_FLIP_FACING));
-      nir_def *facing_cull = nir_bcsel(b, frontface, p->rf.cull_front, p->rf.cull_back);
-      facing_cull = nir_iand(b, facing_cull,
-                             nir_inot(b, nir_test_mask(b, iflags, M5_INST_FACING_CULL_DISABLE)));
-
-      nir_def *opaque = m5_effective_opaque(b, &p->rf, iflags,
-                                            nir_test_mask(b, d[0], M5_TRI_MARKER_OPAQUE));
-      nir_def *opacity_cull = nir_bcsel(b, opaque, p->rf.cull_opaque, p->rf.cull_no_opaque);
-
-      nir_def *in_interval = nir_iand(b, nir_fge(b, t, rq_load(b, p->index, vars->tmin)),
-                                      m5_interval_upper(b, p, t));
-      nir_def *accept = nir_iand(b, nir_iand(b, hit, in_interval),
-                                 nir_inot(b, nir_ior(b, facing_cull, opacity_cull)));
-
-      nir_push_if(b, accept);
+      nir_push_if(b, opaque);
       {
-         struct m5_hit_vars *c = &vars->candidate;
-         rq_store(b, p->index, c->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
-         rq_store(b, p->index, c->t, t);
-         rq_store(b, p->index, c->primitive, nir_iand_imm(b, word, M5_PRIM_INDEX_MASK));
-         rq_store(b, p->index, c->geometry, nir_iand_imm(b, d[13], M5_TRI_GEOMETRY_MASK));
-         rq_store(b, p->index, c->barycentrics,
-                  m5_rotate_barycentrics(b, nir_ushr_imm(b, word, M5_PRIM_ROTATION_SHIFT),
-                                         nir_channel(b, res, 2), nir_channel(b, res, 3)));
-         rq_store(b, p->index, c->frontface, frontface);
-         rq_store(b, p->index, c->opaque, opaque);
-         rq_store(b, p->index, c->instance, rq_load(b, p->index, vars->instance));
-         rq_store(b, p->index, c->leaf_tag,
-                  nir_bcsel(b, second,
-                            nir_ior_imm(b, record, HK_M5_RT_S10_LEAF_TRI_B),
-                            record));
-
-         nir_push_if(b, opaque);
+         /* Opaque triangles commit without the application. */
+         copy_hit(b, p->index, &vars->closest, c);
+         nir_push_if(b, p->rf.terminate_on_first_hit);
          {
-            /* Opaque triangles commit without the application. */
-            copy_hit(b, p->index, &vars->closest, c);
-            nir_push_if(b, p->rf.terminate_on_first_hit);
-            {
-               rq_store(b, p->index, vars->active, nir_imm_false(b));
-               m5_leave(b, p);
-            }
-            nir_pop_if(b, NULL);
+            rq_store(b, p->index, vars->active, nir_imm_false(b));
+            m5_leave(b, p);
          }
+         nir_pop_if(b, NULL);
+      }
+      if (vars->site.needs_candidates) {
          nir_push_else(b, NULL);
          {
             m5_yield(b, p);
          }
-         nir_pop_if(b, NULL);
       }
       nir_pop_if(b, NULL);
    }
@@ -1978,7 +2197,7 @@ m5_sw_proceed(nir_builder *b, struct m5_proceed *p)
 {
    nir_def *index = p->index;
    struct m5_rq_vars *vars = p->vars;
-      p->rf = m5_ray_flags(b, rq_load(b, index, vars->flags));
+      p->rf = m5_ray_flags(b, rq_load(b, index, vars->flags), &vars->site);
       nir_store_var(b, p->inv_dir, m5_inv_dir(b, rq_load(b, index, vars->trav_direction)), 0x7);
 
       nir_loop *loop = nir_push_loop(b);
@@ -1994,15 +2213,19 @@ m5_sw_proceed(nir_builder *b, struct m5_proceed *p)
             nir_def *bit = nir_find_lsb(b, leaf_mask);
             rq_store(b, index, vars->leaf_mask,
                      nir_iand(b, leaf_mask, nir_iadd_imm(b, leaf_mask, -1)));
-            nir_push_if(b, rq_load(b, index, vars->leaf_aabbs));
-            {
-               m5_test_aabb(b, p, bit);
-            }
-            nir_push_else(b, NULL);
-            {
+            if (vars->site.needs_aabb) {
+               nir_push_if(b, rq_load(b, index, vars->leaf_aabbs));
+               {
+                  m5_test_aabb(b, p, bit);
+               }
+               nir_push_else(b, NULL);
+               {
+                  m5_test_triangle(b, p, bit);
+               }
+               nir_pop_if(b, NULL);
+            } else {
                m5_test_triangle(b, p, bit);
             }
-            nir_pop_if(b, NULL);
          }
          nir_push_else(b, NULL);
          nir_push_if(b, nir_ine_imm(b, pending, M5_NONE));
@@ -2078,31 +2301,43 @@ m5_sw_proceed(nir_builder *b, struct m5_proceed *p)
                      b, nir_build_deref_array(b, rq_deref(b, index, vars->stack), top));
                   nir_def *first = nir_unpack_64_2x32_split_x(b, entry);
                   nir_def *hi = nir_unpack_64_2x32_split_y(b, entry);
-                  nir_def *mask = nir_iand_imm(b, hi, 0xff);
-                  nir_def *bit = nir_find_lsb(b, mask);
-                  nir_def *rest = nir_iand(b, mask, nir_iadd_imm(b, mask, -1));
-                  nir_push_if(b, nir_ieq_imm(b, rest, 0));
+                  nir_def *entry_t = nir_iand_imm(b, hi, 0xffff0000u);
+                  nir_def *prune = nir_iand(
+                     b, nir_ine_imm(b, entry_t, 0),
+                     nir_flt(b, rq_load(b, index, vars->closest.t), entry_t));
+                  nir_push_if(b, prune);
                   {
                      rq_store(b, index, vars->sp, top);
                   }
                   nir_push_else(b, NULL);
                   {
-                     nir_store_deref(
-                        b, nir_build_deref_array(b, rq_deref(b, index, vars->stack), top),
-                        nir_pack_64_2x32_split(b, first,
-                                               nir_ior(b, nir_iand_imm(b, hi, ~0xffu), rest)),
-                        0x1);
-                  }
-                  nir_pop_if(b, NULL);
+                     nir_def *mask = nir_iand_imm(b, hi, 0xff);
+                     nir_def *bit = nir_find_lsb(b, mask);
+                     nir_def *rest = nir_iand(b, mask, nir_iadd_imm(b, mask, -1));
+                     nir_push_if(b, nir_ieq_imm(b, rest, 0));
+                     {
+                        rq_store(b, index, vars->sp, top);
+                     }
+                     nir_push_else(b, NULL);
+                     {
+                        nir_store_deref(
+                           b, nir_build_deref_array(b, rq_deref(b, index, vars->stack), top),
+                           nir_pack_64_2x32_split(b, first,
+                                                  nir_ior(b, nir_iand_imm(b, hi, ~0xffu), rest)),
+                           0x1);
+                     }
+                     nir_pop_if(b, NULL);
 
-                  nir_push_if(b, nir_test_mask(b, hi, M5_ENTRY_INSTANCES));
-                  {
-                     m5_enter_instance(
-                        b, p, nir_iadd(b, first, nir_imul_imm(b, bit, M5_INST_RECORD_SLOTS)));
-                  }
-                  nir_push_else(b, NULL);
-                  {
-                     rq_store(b, index, vars->pending, nir_iadd(b, first, bit));
+                     nir_push_if(b, nir_test_mask(b, hi, M5_ENTRY_INSTANCES));
+                     {
+                        m5_enter_instance(
+                           b, p, nir_iadd(b, first, nir_imul_imm(b, bit, M5_INST_RECORD_SLOTS)));
+                     }
+                     nir_push_else(b, NULL);
+                     {
+                        rq_store(b, index, vars->pending, nir_iadd(b, first, bit));
+                     }
+                     nir_pop_if(b, NULL);
                   }
                   nir_pop_if(b, NULL);
                }

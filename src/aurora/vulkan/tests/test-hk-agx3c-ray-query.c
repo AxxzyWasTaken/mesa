@@ -1581,6 +1581,141 @@ check_g18g_gfx_short_stack(void)
    return true;
 }
 
+/* Verify software BVH8 traversal optimizations (hoisted parallel-ray branch
+ * with dont_unroll cold loop, conservative bfloat16 entry_t stack pruning on
+ * full-stack queries, interleaved triangle-pair leaf_mask, and site-based AABB
+ * / candidate specialization) across G18G compute and graphics pipelines. */
+static bool
+check_sw_traversal_opts(unsigned mode)
+{
+   const bool short_stack = mode == 2;
+   const bool needs_aabb = mode == 1;
+   const bool tri_alpha = mode == 3;
+   nir_builder b = nir_builder_init_simple_shader(
+      short_stack ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE,
+      &agx_nir_options, "m5_rq_sw_opts");
+   if (!short_stack) {
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+   }
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *dir = nir_load_global(&b, 3, 32, nir_imm_int64(&b, 0x180000000ull),
+                                  .align_mul = 4);
+   nir_def *flags =
+      mode == 0
+         ? nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                              SpvRayFlagsTerminateOnFirstHitKHRMask)
+         : nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x190000000ull),
+                           .align_mul = 4);
+   nir_def *q = new_query(&b, "q");
+   nir_rq_initialize(&b, q, as, flags, nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f), nir_imm_float(&b, 0.0f),
+                     dir, nir_imm_float(&b, 100.0f));
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+      if (needs_aabb) {
+         nir_def *ct = nir_rq_load(&b, 1, 32, q, .committed = false,
+                                   .ray_query_value = nir_ray_query_value_intersection_type);
+         nir_push_if(&b, nir_ieq_imm(&b, ct, 0));
+         nir_rq_confirm_intersection(&b, q);
+         nir_push_else(&b, NULL);
+         nir_rq_generate_intersection(&b, q, nir_imm_float(&b, 1.0f));
+         nir_pop_if(&b, NULL);
+      } else if (tri_alpha || short_stack) {
+         nir_def *ct = nir_rq_load(&b, 1, 32, q, .committed = false,
+                                   .ray_query_value = nir_ray_query_value_intersection_type);
+         nir_push_if(&b, nir_ieq_imm(&b, ct, 0));
+         nir_rq_confirm_intersection(&b, q);
+         nir_pop_if(&b, NULL);
+      }
+   }
+   nir_pop_loop(&b, loop);
+   store_committed_t(&b, q, 0);
+   nir_validate_shader(b.shader, "sw traversal opts built");
+
+   CHECK(hk_nir_lower_m5_ray_queries_ex(b.shader, NULL, short_stack));
+   nir_validate_shader(b.shader, "sw traversal opts lowered");
+
+   bool saw_dont_unroll = false;
+   bool saw_still_check = false;
+   bool saw_entry_t_mask = false;
+   bool saw_interleave_mask = false;
+   bool saw_aabb_node_cmp = false;
+   nir_foreach_block(block, b.impl) {
+      if (block->cf_node.parent &&
+          block->cf_node.parent->type == nir_cf_node_loop &&
+          nir_cf_node_as_loop(block->cf_node.parent)->control ==
+             nir_loop_control_dont_unroll)
+         saw_dont_unroll = true;
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ieq) {
+            for (unsigned i = 0; i < 2; ++i) {
+               if (nir_src_num_components(alu->src[i].src) == 1 &&
+                   nir_src_bit_size(alu->src[i].src) == 32 &&
+                   nir_src_is_const(alu->src[i].src)) {
+                  uint32_t c = nir_src_as_uint(alu->src[i].src);
+                  if (c == 0x7f7fffffu)
+                     saw_still_check = true;
+                  if (c == 0x81u)
+                     saw_aabb_node_cmp = true;
+               }
+            }
+         }
+         if (alu->op == nir_op_iand) {
+            for (unsigned i = 0; i < 2; ++i) {
+               if (nir_src_num_components(alu->src[i].src) == 1 &&
+                   nir_src_bit_size(alu->src[i].src) == 32 &&
+                   nir_src_is_const(alu->src[i].src)) {
+                  uint32_t c = nir_src_as_uint(alu->src[i].src);
+                  if (c == 0xffff0000u)
+                     saw_entry_t_mask = true;
+                  if (c == 0x5555u)
+                     saw_interleave_mask = true;
+               }
+            }
+         }
+      }
+   }
+   CHECK(saw_dont_unroll);
+   CHECK(saw_still_check);
+   CHECK(saw_interleave_mask);
+   CHECK(saw_entry_t_mask == !short_stack);
+   CHECK(saw_aabb_node_cmp == needs_aabb);
+
+   b.shader->info.ray_queries = 0;
+   struct agx_shader_key key = {
+      .no_stop = short_stack,
+      .has_scratch = !short_stack,
+      .max_scratch_B = short_stack ? 0 : (1u << 16),
+   };
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+   struct agx_shader_part out = {0};
+   if (!agx_compile_shader_nir(b.shader, &key, &out)) {
+      const char *why = agx_last_compile_refusal();
+      fprintf(stderr, "sw traversal opts mode %u compile refused: %s\n", mode,
+              why ? why : "(no reason)");
+      ralloc_free(b.shader);
+      return false;
+   }
+   if (short_stack)
+      CHECK(out.info.scratch_size == 0);
+   printf("sw traversal opts mode %u (g18g): %u bytes, %u regs, %u scratch\n",
+          mode, out.info.binary_size, out.info.nr_gprs, out.info.scratch_size);
+   free(out.binary);
+   ralloc_free(b.shader);
+   return true;
+}
+
 /* Verify recognition of dxil-spirv rotated do-while ray-query proceed loops:
  *   mode 0: empty rotated loop -> CullNoOpaque | SkipAABBs, 0 cand loads
  *   mode 1: triangle-only rotated loop -> SkipAABBs (no CullNoOpaque)
@@ -4295,6 +4430,10 @@ main(void)
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
              check_g18g_gfx_short_stack() &&
+             check_sw_traversal_opts(0) &&
+             check_sw_traversal_opts(1) &&
+             check_sw_traversal_opts(2) &&
+             check_sw_traversal_opts(3) &&
              check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
