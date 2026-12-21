@@ -15,7 +15,20 @@ extern "C" {
 
 namespace {
 
-enum lowering { M5, M5_FTZ32, M5_PRESERVE32, M5_FTZ16, M5_NO_MINMAX, G17P, G17P_FTZ32, G17P_PRESERVE32, AGX2 };
+enum lowering {
+   M5,
+   M5_FTZ32,
+   M5_PRESERVE32,
+   M5_FTZ16,
+   M5_NO_MINMAX,
+   G17P,
+   G17P_FTZ32,
+   G17P_PRESERVE32,
+   G18G,
+   G18G_PRESERVE32,
+   AGX2,
+   AGX2_PRESERVE32,
+};
 
 struct op_case {
    nir_intrinsic_op intrinsic;
@@ -67,7 +80,18 @@ kept(struct op_case c, mesa_shader_stage stage, enum lowering l)
             FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
       agx_nir_lower_subgroups_g17p(b.shader);
       break;
+   case G18G:
+   case G18G_PRESERVE32:
+      if (l == G18G_PRESERVE32)
+         b.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+      agx_nir_lower_subgroups_for_target(b.shader, false, false, true);
+      break;
    case AGX2:
+   case AGX2_PRESERVE32:
+      if (l == AGX2_PRESERVE32)
+         b.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
       agx_nir_lower_subgroups(b.shader);
       break;
    }
@@ -206,6 +230,98 @@ TEST(M5FloatMinMaxReduce, FlushToZeroFlushesInputsAndKeepsNativeReduce)
          << "op " << op;
       EXPECT_TRUE(kept_reduce) << "op " << op;
    }
+}
+
+TEST(M5FloatMinMaxReduce, G17PClusteredFloatMinMaxLowersUnderDenormPreserve)
+{
+   for (nir_op op : {nir_op_fmin, nir_op_fmax}) {
+      struct op_case quad = {nir_intrinsic_reduce, op, 32, 1, 4};
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+         EXPECT_TRUE(kept(quad, stage, G17P))
+            << "op " << op << " stage " << stage;
+         EXPECT_TRUE(kept(quad, stage, G17P_FTZ32))
+            << "op " << op << " stage " << stage;
+         EXPECT_FALSE(kept(quad, stage, G17P_PRESERVE32))
+            << "op " << op << " stage " << stage;
+         EXPECT_TRUE(kept(quad, stage, G18G))
+            << "op " << op << " stage " << stage;
+         EXPECT_FALSE(kept(quad, stage, G18G_PRESERVE32))
+            << "op " << op << " stage " << stage;
+      }
+   }
+}
+
+TEST(M5FloatMinMaxReduce, FP32ArithReduceAndScanLowerUnderDenormPreserveOnPreG18G)
+{
+   for (nir_op op : {nir_op_fadd, nir_op_fmul}) {
+      const struct op_case shapes[] = {
+         {nir_intrinsic_reduce, op, 32, 1, 0},
+         {nir_intrinsic_reduce, op, 32, 1, 4},
+         {nir_intrinsic_reduce, op, 32, 1, 32},
+         {nir_intrinsic_inclusive_scan, op, 32, 1, 0},
+         {nir_intrinsic_exclusive_scan, op, 32, 1, 0},
+      };
+      for (const struct op_case &c : shapes) {
+         EXPECT_TRUE(kept(c, MESA_SHADER_COMPUTE, AGX2))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+         EXPECT_TRUE(kept(c, MESA_SHADER_COMPUTE, G17P))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+         EXPECT_TRUE(kept(c, MESA_SHADER_COMPUTE, M5))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+         EXPECT_TRUE(kept(c, MESA_SHADER_COMPUTE, G18G))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+
+         /* Pre-G18G native FP32 reductions and scans flush denormals, so
+          * DenormPreserve(32) must lower them to shuffle + ALU for
+          * agx_nir_lower_denorm_preserve(). G18G preserves FP32 denormals in
+          * hardware and keeps the native instructions. */
+         EXPECT_FALSE(kept(c, MESA_SHADER_COMPUTE, AGX2_PRESERVE32))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+         EXPECT_FALSE(kept(c, MESA_SHADER_COMPUTE, G17P_PRESERVE32))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+         EXPECT_FALSE(kept(c, MESA_SHADER_COMPUTE, M5_PRESERVE32))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+         EXPECT_TRUE(kept(c, MESA_SHADER_COMPUTE, G18G_PRESERVE32))
+            << "op " << op << " intr " << c.intrinsic << " cluster " << c.cluster;
+      }
+
+      /* FP16 reductions remain native under FP32 DenormPreserve. */
+      struct op_case fp16 = {nir_intrinsic_reduce, op, 16, 1, 0};
+      EXPECT_TRUE(kept(fp16, MESA_SHADER_COMPUTE, AGX2_PRESERVE32)) << "op " << op;
+      EXPECT_TRUE(kept(fp16, MESA_SHADER_COMPUTE, G17P_PRESERVE32)) << "op " << op;
+      EXPECT_TRUE(kept(fp16, MESA_SHADER_COMPUTE, M5_PRESERVE32)) << "op " << op;
+   }
+
+   /* End-to-end G17P shader: lowering subgroups then agx_nir_lower_denorm_preserve
+    * leaves no surviving FP32 float reduce/scan intrinsics and validates cleanly. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g17p_denorm_preserve_sg");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+   nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+   nir_def *r_add = nir_reduce(&b, x, .reduction_op = nir_op_fadd);
+   nir_def *r_min4 =
+      nir_reduce(&b, x, .reduction_op = nir_op_fmin, .cluster_size = 4);
+   nir_def *s_mul = nir_exclusive_scan(&b, x, .reduction_op = nir_op_fmul);
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, r_add, r_min4), s_mul);
+   agx_test_store_preamble(&b, sum, 16);
+
+   EXPECT_TRUE(agx_nir_lower_subgroups_g17p(b.shader));
+   EXPECT_TRUE(agx_nir_lower_denorm_preserve(b.shader));
+   nir_validate_shader(b.shader, "g17p denorm preserve subgroups");
+
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         EXPECT_NE(intr->intrinsic, nir_intrinsic_reduce);
+         EXPECT_NE(intr->intrinsic, nir_intrinsic_inclusive_scan);
+         EXPECT_NE(intr->intrinsic, nir_intrinsic_exclusive_scan);
+      }
+   }
+   ralloc_free(b.shader);
 }
 
 } // namespace
