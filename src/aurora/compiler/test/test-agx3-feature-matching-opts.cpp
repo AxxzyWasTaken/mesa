@@ -1127,6 +1127,61 @@ TEST(FeatureMatchingOpts, KeepMultiBlockImmediatesUnderLowPressure)
    ralloc_free(memctx);
 }
 
+TEST(FeatureMatchingOpts, SinkOnlyImmediateLiveAtPressureFloor)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *high = agx_test_block(ctx);
+   agx_block *low = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, high);
+   agx_block_add_successor(high, low);
+   agx_block_add_successor(low, exit);
+
+   /* The 31 preloads and the first immediate contribute exactly 64 halves
+    * to the live-in set of high. This is the only block at the threshold.
+    */
+   b->cursor = agx_after_block(entry);
+   agx_index live[31];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+   agx_index first = agx_mov_imm(b, 32, 0x3f4ccccdu);
+
+   b->cursor = agx_after_block(high);
+   agx_index acc = first;
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      acc = agx_fadd(b, acc, live[i]);
+
+   /* The second immediate also has two consuming blocks, but neither
+    * has enough live-in pressure to justify cloning it.
+    */
+   agx_index second = agx_mov_imm(b, 32, 0x3eb33333u);
+   b->cursor = agx_after_block(low);
+   acc = agx_fadd(b, agx_fadd(b, acc, first), second);
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, agx_fadd(b, acc, second));
+   agx_stop(b);
+
+   EXPECT_TRUE(agx_opt_sink_immediates(ctx));
+   auto count_imm = [](agx_block *block, unsigned imm) {
+      unsigned count = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM && I->imm == imm)
+            count++;
+      }
+      return count;
+   };
+   EXPECT_EQ(count_imm(entry, 0x3f4ccccdu), 0u);
+   EXPECT_EQ(count_imm(high, 0x3f4ccccdu), 1u);
+   EXPECT_EQ(count_imm(low, 0x3f4ccccdu), 1u);
+   EXPECT_EQ(count_imm(high, 0x3eb33333u), 1u);
+   EXPECT_EQ(count_imm(low, 0x3eb33333u), 0u);
+   EXPECT_EQ(count_imm(exit, 0x3eb33333u), 0u);
+   ralloc_free(memctx);
+}
+
 /* Never clone a multi-block mov_imm into a strictly deeper loop even under
  * high cross-block register pressure. */
 TEST(FeatureMatchingOpts, DoNotCloneMultiBlockImmediateIntoLoop)

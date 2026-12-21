@@ -3978,26 +3978,28 @@ agx_opt_sink_immediates(agx_context *ctx)
             have_liveness = true;
          }
 
-         unsigned stack_block_live_in[128];
-         unsigned *block_live_in =
-            nr_blocks <= ARRAY_SIZE(stack_block_live_in)
-               ? stack_block_live_in
-               : calloc(nr_blocks, sizeof(*block_live_in));
-         if (block_live_in == stack_block_live_in)
-            memset(stack_block_live_in, 0, nr_blocks * sizeof(*block_live_in));
+         bool stack_high_pressure[128];
+         bool *high_pressure = nr_blocks <= ARRAY_SIZE(stack_high_pressure)
+                                  ? stack_high_pressure
+                                  : malloc(nr_blocks * sizeof(*high_pressure));
 
-         if (block_live_in) {
-            unsigned max_live_in = 0;
+         if (high_pressure) {
+            bool any_high = false;
             agx_foreach_block(ctx, block) {
+               /* Only the threshold matters here. The scan for crossing
+                * definitions below still needs the entire live set.
+                */
                unsigned halves = 0;
                U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
                   halves += (v < orig_alloc && ssa_size16[v]) ? ssa_size16[v] : 2;
+                  if (halves >= pressure_floor)
+                     break;
                }
-               block_live_in[block->index] = halves;
-               max_live_in = MAX2(max_live_in, halves);
+               high_pressure[block->index] = halves >= pressure_floor;
+               any_high |= high_pressure[block->index];
             }
 
-            if (max_live_in >= pressure_floor) {
+            if (any_high) {
                bool *multi_elig = calloc(orig_alloc, sizeof(*multi_elig));
                unsigned *multi_use_blocks =
                   calloc(orig_alloc, sizeof(*multi_use_blocks));
@@ -4091,20 +4093,17 @@ agx_opt_sink_immediates(agx_context *ctx)
                    * above), so keeping depth-0 uses before first_high_blk[v] on
                    * the original def avoids redundant early clones without
                    * extending liveness into any high-pressure block. */
-                  bool *crosses_pressure =
-                     calloc(orig_alloc, sizeof(*crosses_pressure));
                   unsigned *first_high_blk =
                      malloc(orig_alloc * sizeof(*first_high_blk));
-                  if (crosses_pressure && first_high_blk) {
+                  if (first_high_blk) {
                      for (unsigned v = 0; v < orig_alloc; ++v)
                         first_high_blk[v] = UINT_MAX;
 
                      agx_foreach_block(ctx, block) {
-                        if (block_live_in[block->index] < pressure_floor)
+                        if (!high_pressure[block->index])
                            continue;
                         U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
                            if (v < orig_alloc && multi_elig[v]) {
-                              crosses_pressure[v] = true;
                               if (block->index < first_high_blk[v])
                                  first_high_blk[v] = block->index;
                            }
@@ -4117,7 +4116,8 @@ agx_opt_sink_immediates(agx_context *ctx)
                            continue;
                         const unsigned max_blocks =
                            def_instr[v]->op == AGX_OPCODE_MOV_IMM ? 128u : 8u;
-                        if (!crosses_pressure[v] || multi_use_blocks[v] == 0 ||
+                        if (first_high_blk[v] == UINT_MAX ||
+                            multi_use_blocks[v] == 0 ||
                             multi_use_blocks[v] > max_blocks) {
                            multi_elig[v] = false;
                         } else {
@@ -4251,7 +4251,6 @@ agx_opt_sink_immediates(agx_context *ctx)
                      }
                   }
                   free(first_high_blk);
-                  free(crosses_pressure);
                }
                free(last_seen_blk);
                free(def_block_first_use);
@@ -4261,8 +4260,8 @@ agx_opt_sink_immediates(agx_context *ctx)
             }
          }
 
-         if (block_live_in != stack_block_live_in)
-            free(block_live_in);
+         if (high_pressure != stack_high_pressure)
+            free(high_pressure);
       }
    }
 
