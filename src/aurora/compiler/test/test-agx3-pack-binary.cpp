@@ -28322,3 +28322,112 @@ TEST_F(AGX3PackBinary, AGX3BStaticSpillStoresJoinSharedSlot)
       << agx3_last_pack_refusal();
    EXPECT_GT(mbin.size, 0u);
 }
+
+/* G18G split texture coordinates let staged 2D, 2D_ARRAY, and 3D samples and
+ * fetches read independent scalar coordinate GPRs up to half 126 (7-bit COPY
+ * / PACK_SMPIR limit) without requiring a contiguous vector below half 64. */
+TEST_F(AGX3PackBinary, G18GSplitCoordsPackAndTranscodeAboveLow64Bank)
+{
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+      SCOPED_TRACE(testing::Message() << "sample dim=" << dim);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 127;
+
+      /* Place independent scalar X/Y/Z registers above the old 64-half bank. */
+      agx_index x = agx_register(80, AGX_SIZE_32);
+      agx_index y = agx_register(94, AGX_SIZE_32);
+      agx_index z = dim == AGX_DIM_2D ? agx_null() : agx_register(110, AGX_SIZE_32);
+      x.discard = true;
+      y.discard = true;
+      if (dim != AGX_DIM_2D)
+         z.discard = true;
+
+      agx_index lod = agx_register(14, AGX_SIZE_16);
+      lod.discard = true;
+      agx_index tex = agx_register(0, AGX_SIZE_64);
+      tex.cache = true;
+      agx_index smp = agx_register(2, AGX_SIZE_64);
+      smp.cache = true;
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 0;
+
+      agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      I->dest[0] = dst;
+      I->src[0] = x;
+      I->src[1] = lod;
+      I->src[2] = agx_immediate(0);
+      I->src[3] = tex;
+      I->src[4] = smp;
+      I->src[5] = agx_null();
+      I->src[6] = y;
+      I->src[7] = z;
+      I->dim = dim;
+      I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      I->mask = 0x1;
+      I->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, I);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+         << (why ? why : "?");
+   }
+
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+      SCOPED_TRACE(testing::Message() << "fetch dim=" << dim);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 127;
+
+      agx_index x = agx_register(84, AGX_SIZE_32);
+      agx_index y = agx_register(102, AGX_SIZE_32);
+      agx_index z = dim == AGX_DIM_2D ? agx_null() : agx_register(116, AGX_SIZE_32);
+      x.discard = true;
+      y.discard = true;
+      if (dim != AGX_DIM_2D)
+         z.discard = true;
+
+      agx_index tex = agx_register(4, AGX_SIZE_64);
+      tex.cache = true;
+      agx_index dst = agx_register(36, AGX_SIZE_32);
+      dst.channels_m1 = 0;
+
+      agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 8);
+      I->dest[0] = dst;
+      I->src[0] = x;
+      I->src[1] = agx_immediate(0);
+      I->src[2] = agx_immediate(0);
+      I->src[3] = tex;
+      I->src[4] = agx_immediate(0);
+      I->src[5] = agx_null();
+      I->src[6] = y;
+      I->src[7] = z;
+      I->dim = dim;
+      I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      I->mask = 0x1;
+      I->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, I);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+         << (why ? why : "?");
+   }
+}

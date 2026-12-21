@@ -2080,7 +2080,7 @@ agx3_g18g_rotated_fetch_block(const agx_instr *I, bool compact_image_banks)
            I->op == AGX_OPCODE_IMAGE_LOAD) &&
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
            I->dim == AGX_DIM_3D) &&
-          I->nr_srcs == 6 && I->nr_dests == 1 &&
+          I->nr_srcs == agx3_fetch_nr_srcs(I) && I->nr_dests == 1 &&
           (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
            I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
           (I->dest[0].size == AGX_SIZE_16 ||
@@ -2099,7 +2099,9 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                         uint16_t ms_array_scratch, bool pixel_entry,
                         uint32_t *pixel_entry_offset, const char **why)
 {
-   const bool immediate = I->nr_srcs == 6 &&
+   const bool split = I->agx3_split_coords;
+   const unsigned source_count = agx3_fetch_nr_srcs(I);
+   const bool immediate = I->nr_srcs == source_count &&
       I->src[3].type == AGX_INDEX_IMMEDIATE;
    const bool immediate_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
       I->src[1].type == AGX_INDEX_IMMEDIATE && !I->src[1].memory &&
@@ -2176,7 +2178,28 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
          outside = (reason);                                                    \
    } while (0)
 
-   M5_FETCH_OUTSIDE(I->nr_dests != 1 || I->nr_srcs != 6, "operand count");
+   const unsigned coord_count =
+      (I->dim == AGX_DIM_2D_ARRAY || ms_array || ms_2d || three_d) ? 3 : 2;
+   bool split_coords_ok = !split;
+   if (split && g18g && stage_coordinates && !ms_2d && !ms_array &&
+       I->nr_srcs == 8 && (coord_count == 3 || agx_is_null(I->src[7]))) {
+      split_coords_ok = true;
+      for (unsigned c = 0; c < coord_count && split_coords_ok; ++c) {
+         const agx_index coord = agx3_tex_coord(I, c);
+         split_coords_ok &= agx3_tex_plain_reg(coord) &&
+                            coord.size == AGX_SIZE_32 &&
+                            agx_channels(coord) == 1 && !(coord.value & 1) &&
+                            coord.value <= 126;
+         for (unsigned s = 1; s < 6 && split_coords_ok; ++s) {
+            const agx_index other = I->src[s];
+            if (agx3_tex_plain_reg(other) &&
+                other.value < coord.value + 2 &&
+                coord.value < other.value + agx_index_size_16(other))
+               split_coords_ok = false;
+         }
+      }
+   }
+   M5_FETCH_OUTSIDE(I->nr_dests != 1 || I->nr_srcs != source_count, "operand count");
    M5_FETCH_OUTSIDE(g18g && array && !stage_coordinates,
                     "G18G array fetch without staged coordinates");
    /* The staged block is keyed by the staging slot like every G17G fetch's
@@ -2205,18 +2228,16 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                        (I->dest[0].size == AGX_SIZE_32 &&
                         (I->dest[0].value & 1)),
                     "result register shape");
-   M5_FETCH_OUTSIDE(!agx3_tex_plain_reg(I->src[0]) ||
-                       I->src[0].size != AGX_SIZE_32 ||
-                       agx_channels(I->src[0]) !=
-                          ((I->dim == AGX_DIM_2D_ARRAY || ms_array || ms_2d ||
-                            three_d)
-                              ? 3
-                              : 2),
+   M5_FETCH_OUTSIDE(split ? !split_coords_ok
+                          : (!agx3_tex_plain_reg(I->src[0]) ||
+                             I->src[0].size != AGX_SIZE_32 ||
+                             agx_channels(I->src[0]) != coord_count),
                     "coordinate register shape");
-   M5_FETCH_OUTSIDE(stage_coordinates
-                       ? ((I->src[0].value & 1) ||
-                          I->src[0].value + 2 * agx_channels(I->src[0]) > 128)
-                       : ((I->src[0].value & 3) || I->src[0].value > 60),
+   M5_FETCH_OUTSIDE(!split &&
+                    (stage_coordinates
+                        ? ((I->src[0].value & 1) ||
+                           I->src[0].value + 2 * agx_channels(I->src[0]) > 128)
+                        : ((I->src[0].value & 3) || I->src[0].value > 60)),
                     "coordinate register alignment");
    M5_FETCH_OUTSIDE((ms_array || ms_2d)
                        ? !agx3_tex_imm(I->src[1], 0)
@@ -2328,12 +2349,20 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
          /* G18G reads the level at Y + 2 (AGX3_TEX_G18G_LEVEL_WORD); an
           * array block publishes it with the layer instead of the layer
           * alone below. */
+         const agx_index layer_c = g18g_array ? agx3_tex_coord(I, 2) : agx_null();
+         const bool layer_discard =
+            split ? (layer_c.discard &&
+                     !agx_is_equiv(layer_c, agx3_tex_coord(I, 0)) &&
+                     !agx_is_equiv(layer_c, agx3_tex_coord(I, 1)))
+                  : I->src[0].discard;
+         const bool layer_cache =
+            split ? (layer_c.cache || !layer_discard) : I->src[0].cache;
          const bool staged_lod =
             g18g_array
                ? agx3_tex_stage_array_typed_lod_g18g_at(
-                    g18g_array_base, I->src[0].value + 4, I->src[1].value,
+                    g18g_array_base, layer_c.value, I->src[1].value,
                     AGX3_TEX_LEVEL_INTEGER, staging_slot, staging_wait,
-                    I->src[0].cache, I->src[0].discard, I->src[1].cache,
+                    layer_cache, layer_discard, I->src[1].cache,
                     I->src[1].discard, lod, &lod_len)
             : g18g
                ? agx3_tex_stage_typed_lod_g18g(
@@ -2356,7 +2385,9 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
       }
 
       const unsigned plain_coords =
-         (ms_2d || ms_array || array) ? 2 : agx_channels(I->src[0]);
+         (ms_2d || ms_array || array) ? 2 : coord_count;
+      const unsigned active_coords =
+         (g18g_array && register_lod) ? 2 : coord_count;
       for (unsigned i = 0; i < plain_coords; i++) {
          uint8_t copy[AGX3_TEX_MAX_LENGTH], copy_len = 0;
          /* G18G reads a 3D Z at Y + 4, not X + 4 (AGX3_TEX_G18G_Z_WORD). */
@@ -2368,11 +2399,17 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                ? (i == 0 ? AGX3_TEX_G18G_ARRAY_X : AGX3_TEX_G18G_ARRAY_Y)
             : g18g && three_d && i == 2 ? staging_coord + AGX3_TEX_G18G_Z_WORD
                                         : staging_coord + 2 * i;
+         const agx_index ci = agx3_tex_coord(I, i);
+         const bool ci_discard =
+            split ? agx3_tex_coord_discard(I, i, active_coords)
+                  : I->src[0].discard;
+         const bool ci_cache =
+            enc == AGX_ISA_ENCODING_AGX3C ? !ci_discard
+                                          : (split ? ci.cache : I->src[0].cache);
          if (!agx3_tex_stage_copy_hints(enc, staged_half,
-                                  I->src[0].value + 2 * i,
+                                  ci.value,
                                   staging_slot, i == 0 ? staging_wait : 0,
-                                  enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard : I->src[0].cache,
-                                  I->src[0].discard,
+                                  ci_cache, ci_discard,
                                   copy, &copy_len) ||
              !agx3_append(emission, copy, copy_len)) {
             if (why)
@@ -2387,13 +2424,19 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
        * lowered layer is the low16 bits of the third coordinate word. */
       if (array && !(g18g_array && register_lod)) {
          uint8_t packed[AGX3_TEX_MAX_LENGTH], packed_len = 0;
+         const agx_index layer_c = agx3_tex_coord(I, 2);
+         const bool layer_discard =
+            split ? agx3_tex_coord_discard(I, 2, coord_count)
+                  : I->src[0].discard;
+         const bool layer_cache =
+            split ? (layer_c.cache || !layer_discard) : I->src[0].cache;
          const bool staged_layer = g18g_array
             ? agx3_tex_stage_array_layer_g18g_at(
-                 g18g_array_base, I->src[0].value + 4, staging_slot, 0,
-                 I->src[0].cache, I->src[0].discard, packed, &packed_len)
+                 g18g_array_base, layer_c.value, staging_slot, 0,
+                 layer_cache, layer_discard, packed, &packed_len)
             : agx3_tex_stage_array_layer(
-                 enc, I->src[0].value + 4, staging_slot, 0,
-                 I->src[0].cache, I->src[0].discard,
+                 enc, layer_c.value, staging_slot, 0,
+                 layer_cache, layer_discard,
                  packed, &packed_len);
          if (!staged_layer ||
              !agx3_append(emission, packed, packed_len)) {
@@ -3559,7 +3602,7 @@ static bool
 agx3_g17g_basic_gather(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
-          I->gather != AGX_GATHER_NONE && I->nr_srcs == 6 &&
+          I->gather != AGX_GATHER_NONE && I->nr_srcs == agx3_fetch_nr_srcs(I) &&
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
@@ -3576,7 +3619,7 @@ static bool
 agx3_g17g_array_gather(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D_ARRAY &&
-          I->gather != AGX_GATHER_NONE && I->nr_srcs == 6 &&
+          I->gather != AGX_GATHER_NONE && I->nr_srcs == agx3_fetch_nr_srcs(I) &&
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
@@ -3591,7 +3634,7 @@ agx3_g17g_runtime_gather(const agx_instr *I)
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
           I->gather != AGX_GATHER_NONE && I->offset && !I->offset_xyz &&
-          I->nr_srcs == 6 &&
+          I->nr_srcs == agx3_fetch_nr_srcs(I) &&
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
@@ -3609,8 +3652,8 @@ agx3_g18g_indirect_gather(const agx_instr *I)
 {
    /* Callers ask about every instruction. Check the shape before reading
     * the descriptor operands. */
-   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs != 6 ||
-       I->nr_dests != 1)
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+       I->nr_srcs != agx3_fetch_nr_srcs(I) || I->nr_dests != 1)
       return false;
 
    const bool cube = I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY;
@@ -3626,7 +3669,7 @@ agx3_g18g_indirect_gather(const agx_instr *I)
        I->src[4].size == AGX_SIZE_64 && agx_channels(I->src[4]) == 1);
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY || cube) &&
-          I->gather != AGX_GATHER_NONE && I->nr_srcs == 6 &&
+          I->gather != AGX_GATHER_NONE && I->nr_srcs == agx3_fetch_nr_srcs(I) &&
           I->nr_dests == 1 && tex_ok && smp_ok && !(tex_imm && smp_imm) &&
           (!cube || !I->offset) &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
@@ -3653,7 +3696,8 @@ static bool
 agx3_g17g_plain_2d_sample(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
-          I->nr_srcs == 6 && I->src[3].type == AGX_INDEX_IMMEDIATE &&
+          I->nr_srcs == agx3_fetch_nr_srcs(I) &&
+          I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->gather == AGX_GATHER_NONE && !I->query_lod && !I->sparse &&
           !I->agx3_tex_coords_staged &&
@@ -3717,8 +3761,8 @@ agx3_g18g_binding_sample(const agx_instr *I)
     * descriptor pairs for full-vector cube colour and scalar depth compares,
     * with explicit levels or implicit fragment LOD. Native816 adds fragment
     * register bias for the same descriptor pairs and masks. */
-   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs != 6 ||
-       I->nr_dests != 1)
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+       I->nr_srcs != agx3_fetch_nr_srcs(I) || I->nr_dests != 1)
       return false;
 
    const bool cube = I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY;
@@ -3735,7 +3779,7 @@ agx3_g18g_binding_sample(const agx_instr *I)
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
             I->dim == AGX_DIM_3D || cube) &&
            (!I->shadow || comparison_dim) &&
-          I->nr_srcs == 6 && I->nr_dests == 1 &&
+          I->nr_srcs == agx3_fetch_nr_srcs(I) && I->nr_dests == 1 &&
           ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
             agx3_tex_imm(I->src[1], 0)) ||
            imm_lod ||
@@ -3761,7 +3805,7 @@ agx3_g18g_colour_sample(const agx_instr *I)
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           (I->dim == AGX_DIM_3D || I->dim == AGX_DIM_CUBE ||
            I->dim == AGX_DIM_CUBE_ARRAY) &&
-          I->nr_srcs == 6 && I->nr_dests == 1 &&
+          I->nr_srcs == agx3_fetch_nr_srcs(I) && I->nr_dests == 1 &&
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
@@ -3914,13 +3958,15 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
     * descriptor operands, with the coordinate staging the AGX3C cube
     * publication already encodes. A cube sample without a comparison has no
     * witness and stays refused. */
+   const bool split = I->agx3_split_coords;
+   const unsigned source_count = agx3_fetch_nr_srcs(I);
    const bool gpu1_gather = enc == AGX_ISA_ENCODING_AGX3C &&
       (agx3_g17g_basic_gather(I) || agx3_g17g_runtime_gather(I) ||
        agx3_g17g_array_gather(I) || agx3_g17g_cube_gather(I) ||
        (g18g && agx3_g18g_indirect_gather(I)));
    const bool gpu1_plain_2d = enc == AGX_ISA_ENCODING_AGX3C &&
       !three_d && !cube && !gather && !query_lod && !min_lod &&
-      I->nr_srcs == 6 &&
+      I->nr_srcs == source_count &&
       I->src[3].type == AGX_INDEX_IMMEDIATE &&
       I->src[4].type == AGX_INDEX_IMMEDIATE;
    const bool gpu1_cube = (gpu1_gather && cube) || (enc == AGX_ISA_ENCODING_AGX3C &&
@@ -3937,7 +3983,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
     * shapes retain their existing gates. */
    const bool g18g_gradient = g18g && enc == AGX_ISA_ENCODING_AGX3C &&
                              !three_d && !cube && !gather && !query_lod &&
-                             !min_lod && I->nr_srcs == 6 && gradient_lod &&
+                             !min_lod && I->nr_srcs == source_count && gradient_lod &&
                              !shadow && !native_coord_slot;
    const bool g18g_binding = g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       agx3_g18g_binding_sample(I) &&
@@ -3970,9 +4016,9 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          : (implicit_lod &&
             (zero_bias || agx3_tex_imm(I->src[1], 0)));
    const bool texture_immediate =
-      I->nr_srcs == 6 && I->src[3].type == AGX_INDEX_IMMEDIATE;
+      I->nr_srcs == source_count && I->src[3].type == AGX_INDEX_IMMEDIATE;
    const bool sampler_immediate =
-      I->nr_srcs == 6 && I->src[4].type == AGX_INDEX_IMMEDIATE;
+      I->nr_srcs == source_count && I->src[4].type == AGX_INDEX_IMMEDIATE;
    const bool immediate = texture_immediate && sampler_immediate;
    /* agx_emit_tex() publishes the packed offset on the instruction rather
     * than through src[5], because a comparison sample needs that operand for
@@ -4004,7 +4050,33 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          outside = (reason);                                                    \
    } while (0)
 
-   M5_SMP_OUTSIDE(I->nr_dests != 1 || I->nr_srcs != 6, "operand count");
+   const unsigned coord_count =
+      query_lod ? (three_d || cube ? 3 : 2)
+      : cube_array ? 4
+      : (array || three_d || cube) ? 3
+                                   : 2;
+   bool split_coords_ok = !split;
+   if (split && g18g && !cube && !query_lod && !native_coord_slot &&
+       I->nr_srcs == 8 && (coord_count == 3 || agx_is_null(I->src[7])) &&
+       (g18g_binding || g18g_colour_level || g18g_gradient || gpu1_gather ||
+        explicit_lod || register_bias || array || three_d || shadow)) {
+      split_coords_ok = true;
+      for (unsigned c = 0; c < coord_count && split_coords_ok; ++c) {
+         const agx_index coord = agx3_tex_coord(I, c);
+         split_coords_ok &= agx3_tex_plain_reg(coord) &&
+                            coord.size == AGX_SIZE_32 &&
+                            agx_channels(coord) == 1 && !(coord.value & 1) &&
+                            coord.value <= 126;
+         for (unsigned s = 1; s < 6 && split_coords_ok; ++s) {
+            const agx_index other = I->src[s];
+            if (agx3_tex_plain_reg(other) &&
+                other.value < coord.value + 2 &&
+                coord.value < other.value + agx_index_size_16(other))
+               split_coords_ok = false;
+         }
+      }
+   }
+   M5_SMP_OUTSIDE(I->nr_dests != 1 || I->nr_srcs != source_count, "operand count");
    M5_SMP_OUTSIDE(!agx3_tex_plain_reg(I->dest[0]) ||
                      (I->dest[0].size != AGX_SIZE_16 &&
                       I->dest[0].size != AGX_SIZE_32) ||
@@ -4018,16 +4090,13 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                      (I->dest[0].size == AGX_SIZE_32 &&
                       (I->dest[0].value & 1)),
                   "destination shape");
-   M5_SMP_OUTSIDE(!agx3_tex_plain_reg(I->src[0]) ||
-                     I->src[0].size != AGX_SIZE_32,
+   M5_SMP_OUTSIDE(split ? !split_coords_ok
+                        : (!agx3_tex_plain_reg(I->src[0]) ||
+                           I->src[0].size != AGX_SIZE_32),
                   "coordinate is not a plain 32-bit register");
-   M5_SMP_OUTSIDE(agx_channels(I->src[0]) !=
-                     (query_lod ? (three_d || cube ? 3 : 2)
-                      : cube_array ? 4
-                      : (array || three_d || cube) ? 3
-                                                   : 2),
+   M5_SMP_OUTSIDE(!split && agx_channels(I->src[0]) != coord_count,
                   "coordinate channel count");
-   M5_SMP_OUTSIDE((I->src[0].value & 3) || I->src[0].value > max_coord,
+   M5_SMP_OUTSIDE(!split && ((I->src[0].value & 3) || I->src[0].value > max_coord),
                   "coordinate register out of the staging bound");
    M5_SMP_OUTSIDE(!valid_lod, "level-of-detail shape");
    M5_SMP_OUTSIDE(!agx3_tex_imm(I->src[2], 0), "source 2 is not immediate 0");
@@ -4302,14 +4371,22 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          return agx3_tex_decline(I, __LINE__);
       wait_mask = 0;
    } else if (combined_array_lod) {
+      const agx_index layer_c = agx3_tex_coord(I, 2);
+      const bool layer_discard =
+         split ? (layer_c.discard &&
+                  !agx_is_equiv(layer_c, agx3_tex_coord(I, 0)) &&
+                  !agx_is_equiv(layer_c, agx3_tex_coord(I, 1)))
+               : I->src[0].discard;
+      const bool layer_cache =
+         split ? (layer_c.cache || !layer_discard) : I->src[0].cache;
       const bool packed = g18g_array
          ? agx3_tex_stage_array_lod_g18g_at(
-              g18g_array_base, I->src[0].value + 4, I->src[1].value, stage_slot,
-              wait_mask, I->src[0].cache, I->src[0].discard,
+              g18g_array_base, layer_c.value, I->src[1].value, stage_slot,
+              wait_mask, layer_cache, layer_discard,
               I->src[1].cache, I->src[1].discard, bytes, &len)
          : agx3_tex_stage_array_lod(
-              enc, I->src[0].value + 4, I->src[1].value, stage_slot, wait_mask,
-              I->src[0].cache, I->src[0].discard,
+              enc, layer_c.value, I->src[1].value, stage_slot, wait_mask,
+              layer_cache, layer_discard,
               I->src[1].cache, I->src[1].discard, bytes, &len);
       if (!packed || !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
@@ -4396,10 +4473,23 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
             return agx3_tex_decline(I, __LINE__);
       }
    } else if (!native_staged_coords) {
+      const unsigned active_coords = combined_array_lod ? 2 : coord_count;
+      const agx_index c0 = agx3_tex_coord(I, 0);
+      const agx_index c1 = agx3_tex_coord(I, 1);
+      const bool c0_discard =
+         split ? agx3_tex_coord_discard(I, 0, active_coords) : coord_discard;
+      const bool c0_cache =
+         split ? (enc == AGX_ISA_ENCODING_AGX3B ? c0.cache : !c0_discard)
+               : coord_cache;
+      const bool c1_discard =
+         split ? agx3_tex_coord_discard(I, 1, active_coords) : coord_discard;
+      const bool c1_cache =
+         split ? (enc == AGX_ISA_ENCODING_AGX3B ? c1.cache : !c1_discard)
+               : coord_cache;
       if (!agx3_tex_stage_copy_hints(enc,
                                     gpu1_query_lod && g18g && three_d && !register_bias ? 8 : coord,
-                                    I->src[0].value, stage_slot,
-                                    wait_mask, coord_cache, coord_discard,
+                                    c0.value, stage_slot,
+                                    wait_mask, c0_cache, c0_discard,
                                     bytes, &len) ||
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
@@ -4410,27 +4500,32 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                                           (gpu1_query_lod && g18g && three_d && !register_bias))
                                                ? AGX3_TEX_G18G_ARRAY_Y
                                                : coord + 2,
-                                    I->src[0].value + 2,
-                                    stage_slot, 0, coord_cache, coord_discard,
+                                    c1.value,
+                                    stage_slot, 0, c1_cache, c1_discard,
                                     bytes, &len) ||
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
    }
 
-   if (three_d &&
-       (!agx3_tex_stage_copy_hints(
-           enc, gpu1_query_lod && g18g && !register_bias ? 4 :
-                coord + (g18g ? AGX3_TEX_G18G_Z_WORD : AGX3_TEX_G17G_Z_WORD),
-           I->src[0].value + 4, stage_slot, 0,
-           (g18g_colour_level || gpu1_query_lod)
-              ? coord_cache
-              : (enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard
-                                               : I->src[0].cache),
-           (g18g_colour_level || gpu1_query_lod) ? coord_discard
-                                                 : I->src[0].discard,
-           bytes, &len) ||
-        !agx3_append(emission, bytes, len)))
-      return agx3_tex_decline(I, __LINE__);
+   if (three_d) {
+      const agx_index c2 = agx3_tex_coord(I, 2);
+      const bool c2_discard =
+         split ? agx3_tex_coord_discard(I, 2, coord_count)
+               : ((g18g_colour_level || gpu1_query_lod) ? coord_discard
+                                                        : I->src[0].discard);
+      const bool c2_cache =
+         split ? (enc == AGX_ISA_ENCODING_AGX3B ? c2.cache : !c2_discard)
+               : ((g18g_colour_level || gpu1_query_lod)
+                     ? coord_cache
+                     : (enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard
+                                                      : I->src[0].cache));
+      if (!agx3_tex_stage_copy_hints(
+              enc, gpu1_query_lod && g18g && !register_bias ? 4 :
+                   coord + (g18g ? AGX3_TEX_G18G_Z_WORD : AGX3_TEX_G17G_Z_WORD),
+              c2.value, stage_slot, 0, c2_cache, c2_discard, bytes, &len) ||
+          !agx3_append(emission, bytes, len))
+         return agx3_tex_decline(I, __LINE__);
+   }
 
    /* The driver's noncube array ABI stages the layer into the sampler-private
     * bank and selects it with SMP f77=2.  Apple's direct f31/f37 form belongs
@@ -4440,16 +4535,22 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    if (array && !cube && !query_lod && !combined_array_lod &&
        !register_offset &&
        (vertex_stage || shadow || implicit_lod || offset ||
-        enc == AGX_ISA_ENCODING_AGX3C) &&
-       (!((g18g_array || g18g_gradient || g18g_fixed_gather)
-             ? agx3_tex_stage_array_layer_g18g_at(
-                  g18g_array_base, I->src[0].value + 4, stage_slot, 0,
-                  I->src[0].cache, I->src[0].discard, bytes, &len)
-             : agx3_tex_stage_array_layer(
-                  enc, I->src[0].value + 4, stage_slot, 0, I->src[0].cache,
-                  I->src[0].discard, bytes, &len)) ||
-        !agx3_append(emission, bytes, len)))
-      return agx3_tex_decline(I, __LINE__);
+        enc == AGX_ISA_ENCODING_AGX3C)) {
+      const agx_index layer_c = agx3_tex_coord(I, 2);
+      const bool layer_discard =
+         split ? agx3_tex_coord_discard(I, 2, coord_count) : I->src[0].discard;
+      const bool layer_cache =
+         split ? (layer_c.cache || !layer_discard) : I->src[0].cache;
+      if (!((g18g_array || g18g_gradient || g18g_fixed_gather)
+               ? agx3_tex_stage_array_layer_g18g_at(
+                    g18g_array_base, layer_c.value, stage_slot, 0,
+                    layer_cache, layer_discard, bytes, &len)
+               : agx3_tex_stage_array_layer(
+                    enc, layer_c.value, stage_slot, 0, layer_cache,
+                    layer_discard, bytes, &len)) ||
+          !agx3_append(emission, bytes, len))
+         return agx3_tex_decline(I, __LINE__);
+   }
 
    if (cube) {
       /* G17G normalizes a cube-array comparison's integer layer into a
@@ -4507,12 +4608,19 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    }
 
    if (register_offset) {
-      if (array &&
-          (!agx3_tex_pack_ms_array_layer(
-              enc, I->src[0].value + 4, array_scratch,
-              I->src[0].cache, I->src[0].discard, bytes, &len) ||
-           !agx3_append(emission, bytes, len)))
-         return agx3_tex_decline(I, __LINE__);
+      if (array) {
+         const agx_index layer_c = agx3_tex_coord(I, 2);
+         const bool layer_discard =
+            split ? agx3_tex_coord_discard(I, 2, coord_count)
+                  : I->src[0].discard;
+         const bool layer_cache =
+            split ? (layer_c.cache || !layer_discard) : I->src[0].cache;
+         if (!agx3_tex_pack_ms_array_layer(
+                enc, layer_c.value, array_scratch,
+                layer_cache, layer_discard, bytes, &len) ||
+             !agx3_append(emission, bytes, len))
+            return agx3_tex_decline(I, __LINE__);
+      }
       if (!agx3_tex_stage_gather_offset_at(
              enc, g18g_runtime_gather ? 2 : 6,
              I->src[5].value + (shadow ? 2 : 0), array, array_scratch,
@@ -14481,7 +14589,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          switch (scan_I->op) {
          case AGX_OPCODE_IMAGE_LOAD:
             g18g_low_bank_reads &=
-               scan_I->nr_srcs == 6 && scan_I->dim == AGX_DIM_2D &&
+               scan_I->nr_srcs == agx3_fetch_nr_srcs(scan_I) &&
+               scan_I->dim == AGX_DIM_2D &&
                !scan_I->agx3_tex_coords_staged &&
                agx3_tex_imm(scan_I->src[1], 0) &&
                agx3_tex_imm(scan_I->src[2], 0);
@@ -17591,7 +17700,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    I->dim == AGX_DIM_2D_MS_ARRAY ||
                    I->dim == AGX_DIM_2D_ARRAY)
                      ? 2
-                     : agx_channels(I->src[0]);
+                     : (I->agx3_split_coords ? (I->dim == AGX_DIM_3D ? 3 : 2)
+                                             : agx_channels(I->src[0]));
                ctx->agx3_staging_halfs = MAX2(
                   ctx->agx3_staging_halfs,
                   block_base + coord_base + 2 * coord_count);

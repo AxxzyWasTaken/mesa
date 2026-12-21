@@ -305,6 +305,70 @@ TEST(M5CopySchedule, G18GComputeCopyLoopMeasuresPeakWithoutCrash)
    ralloc_free(s.mem);
 }
 
+/* G18G rotated 2D/2D_ARRAY/3D compute-loop texture samples batch across
+ * consumer ALU instead of serializing half-batches. */
+TEST(M5CopySchedule, G18GComputeLoopRotatedSamplesIssueAheadOfUses)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
+   s.key.dev.chip = AGX_CHIP_G18G;
+   s.key.dev.emit_agx3d = true;
+   s.b->shader->nir->info.workgroup_size[0] = 16;
+   s.b->shader->nir->info.workgroup_size[1] = 16;
+   s.b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_builder *b = s.b;
+   b->cursor = agx_after_block(s.body);
+   agx_index tex = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index smp = agx_preload(b, agx_register(2, AGX_SIZE_64));
+   agx_index lod = agx_preload(b, agx_register(4, AGX_SIZE_16));
+   agx_index base = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index acc = agx_mov_imm(b, 32, 0);
+
+   for (unsigned i = 0; i < 8; ++i) {
+      agx_index x = agx_fadd(b, base, agx_mov_imm(b, 32, 0x3f800000u + i));
+      agx_index y = agx_fadd(b, base, agx_mov_imm(b, 32, 0x40000000u + i));
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+      agx_index res = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_texture_sample_to(
+         b, res, coord, lod, agx_immediate(0), tex, smp, agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      I->mask = 0x1;
+      acc = agx_fadd(b, acc, res);
+   }
+   b->cursor = agx_after_block(s.body->successors[1]);
+   agx_device_store(b, acc, agx_preload(b, agx_register(8, AGX_SIZE_64)),
+                    agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, false);
+
+   agx_ilp_schedule(s.b->shader);
+
+   unsigned samples_before_use = 0;
+   bool seen_use = false;
+   agx_foreach_instr_in_block(s.body, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (!seen_use)
+            samples_before_use++;
+      } else if (I->op == AGX_OPCODE_FADD && samples_before_use > 0) {
+         /* Check if this FADD consumes a texture sample result. */
+         agx_foreach_ssa_src(I, src) {
+            agx_foreach_instr_in_block(s.body, J) {
+               if (J->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                   J->dest[0].value == I->src[src].value) {
+                  seen_use = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   EXPECT_GE(samples_before_use, 6u);
+   ralloc_free(s.mem);
+}
+
 namespace {
 
 /* n device loads of `channels` words, each consumed right after it, with

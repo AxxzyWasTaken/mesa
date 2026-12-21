@@ -1531,6 +1531,31 @@ ilp_dynamic_caching(const agx_context *ctx)
           ctx->stage != MESA_SHADER_FRAGMENT && !ctx->key->is_helper && !(ctx->out && ctx->out->uses_ray_traversal);
 }
 
+static bool
+ilp_g18g_sample_relocatable(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+      if (I->query_lod || I->sparse || I->agx3_tex_coords_staged ||
+          I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+          I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN)
+         return false;
+      if (I->gather != AGX_GATHER_NONE)
+         return I->dim == AGX_DIM_2D && (!I->offset || I->offset_xyz > 0);
+      return I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+             I->dim == AGX_DIM_3D;
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+              I->dim == AGX_DIM_3D) &&
+             !I->offset && !I->shadow && !I->query_lod && !I->sparse &&
+             I->gather == AGX_GATHER_NONE;
+   default:
+      return false;
+   }
+}
+
 /* A sample for the sample-issue schedule. AGX3 encodes a storage-image read as
  * the same native SMP as a texture fetch (Apple's texture.read), so it has
  * the same latency to hide and is batched the same way. */
@@ -1540,6 +1565,8 @@ ilp_is_sample(const agx_context *ctx, const agx_instr *I)
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        (ctx->stage == MESA_SHADER_FRAGMENT || ilp_dynamic_caching(ctx)))
       return ilp_agx3b_sample_relocatable(I);
+   if (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE)
+      return ilp_g18g_sample_relocatable(I);
 
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD ||
@@ -5220,8 +5247,13 @@ agx_ilp_schedule(agx_context *ctx)
          (compute_loads && (!in_loop[block->index] || loads) &&
           (samples + loads >= AGX_ILP_FS_MIN_SAMPLES || small_loop_loads ||
            agx3_subpeak_nonloop_loads));
+      const bool g18_compute_sample_loop =
+         ctx->key->dev.emit_agx3d && m5_compute && !copy &&
+         in_loop[block->index] && !loads &&
+         samples >= AGX_ILP_FS_MIN_SAMPLES;
       if (take_compute_hoist) {
          if ((!in_loop[block->index] || copy || loop_samples || loads ||
+              g18_compute_sample_loop ||
               (dynamic && samples >= AGX_ILP_FS_MIN_SAMPLES) ||
               agx3_small_compute_samples || agx3b_dense_block ||
               agx3b_pf_subpeak_block) &&
@@ -5232,13 +5264,24 @@ agx_ilp_schedule(agx_context *ctx)
               agx3_small_compute_samples || agx3b_dense_block ||
               agx3b_pf_subpeak_block)) {
             const signed peak = ilp_block_peak(ctx, block, size16, memctx);
-            const unsigned sample_halves = dynamic || loop_samples
-               ? ilp_block_sample_halves(ctx, block) : 0;
+            const unsigned sample_halves =
+               (dynamic || loop_samples || g18_compute_sample_loop)
+                  ? ilp_block_sample_halves(ctx, block) : 0;
             signed growth = dynamic
                ? ilp_dynamic_growth(program_peak, peak, budget,
                                     MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
                                        AGX_ILP_FS_SAMPLE_SLACK)
                : MAX2(occupancy_cap - peak, 0);
+            if (g18_compute_sample_loop) {
+               const unsigned g18_budget = agx3_register_budget(ctx);
+               const signed dyn_g = ilp_dynamic_growth(
+                  program_peak, peak, g18_budget,
+                  MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
+                     AGX_ILP_FS_SAMPLE_SLACK);
+               const unsigned vec4_halves = 4 * agx_size_align_16(AGX_SIZE_32);
+               growth = MIN2(dyn_g,
+                             (signed)(AGX_ILP_FS_HOIST_SAMPLES * vec4_halves));
+            }
             /* A loop block's samples otherwise complete one after another
              * on every iteration. Let the block hold all of its sample
              * results in flight, plus the fragment sample-issue slack for

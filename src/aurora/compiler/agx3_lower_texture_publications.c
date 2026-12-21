@@ -804,6 +804,34 @@ split_coords_candidate(const agx_instr *I)
 }
 
 static bool
+g18g_split_coords_candidate(const agx_instr *I)
+{
+   if (I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD) {
+      return I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+             I->dim == AGX_DIM_3D;
+   }
+
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE)
+      return false;
+
+   if (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D)
+      return true;
+
+   /* Plain immediate-descriptor 2D implicit/const-bias/const-level samples
+    * may address or bound their staging block from src[0].value directly;
+    * keep their contiguous coordinate vector. Every other 2D sample stages
+    * each coordinate independently into its own staging block. */
+   return I->dim == AGX_DIM_2D &&
+          (I->src[3].type != AGX_INDEX_IMMEDIATE ||
+           I->src[4].type != AGX_INDEX_IMMEDIATE || I->shadow ||
+           I->gather != AGX_GATHER_NONE ||
+           I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+           ((I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+            I->src[1].type != AGX_INDEX_IMMEDIATE));
+}
+
+static bool
 split_texture_coordinates(agx_context *ctx, bool zero_only)
 {
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
@@ -811,12 +839,8 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
        ctx->is_preamble)
       return false;
 
-   /* G18G re-encodes the vector-coordinate fetch/sample forms. Its emitter
-    * publishes components from consecutive registers and does not consume
-    * the eight-source split-coordinate representation used by M5. Keep the
-    * collect so register allocation preserves that input layout.
-    */
-   if (agx_is_g18g(&ctx->key->dev))
+   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   if (is_g18g && zero_only)
       return false;
 
    /* Every M5 stage and every non-task AGX3B stage stages its fetch and sample
@@ -843,6 +867,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
    bool has_candidate = false;
    agx_foreach_instr_global(ctx, I) {
       if (split_coords_candidate(I) &&
+          (!is_g18g || g18g_split_coords_candidate(I)) &&
           (!zero_only || agx3_standalone_layer(I))) {
          has_candidate = true;
          break;
@@ -890,7 +915,8 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
 
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
-      if (!split_coords_candidate(I))
+      if (!split_coords_candidate(I) ||
+          (is_g18g && !g18g_split_coords_candidate(I)))
          continue;
       if (zero_only && (!agx3_standalone_layer(I) ||
                         (fetches && I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
