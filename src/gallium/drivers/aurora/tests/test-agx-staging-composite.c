@@ -16,6 +16,8 @@
  *     bounded (no extra staging-blit submits per transfer).
  *  3. Partial sub-rectangle staged writes likewise avoid eager batch flushes.
  */
+#include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -50,6 +52,27 @@
 static unsigned submit_calls;
 static unsigned submit_renders;
 static unsigned submit_computes;
+static bool mock_gpu_busy;
+static unsigned mock_wait_calls;
+static unsigned mock_blocking_wait_calls;
+
+int
+drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
+               unsigned flags, uint32_t *first_signaled)
+{
+   mock_wait_calls++;
+   if (timeout != 0)
+      mock_blocking_wait_calls++;
+   if (mock_gpu_busy) {
+      if (timeout == 0)
+         return -ETIME;
+      mock_gpu_busy = false;
+   }
+   int (*real_wait)(int, uint32_t *, unsigned, int64_t, unsigned, uint32_t *) =
+      dlsym(RTLD_NEXT, "drmSyncobjWait");
+   CHECK(real_wait != NULL);
+   return real_wait(fd, handles, count, timeout, flags, first_signaled);
+}
 
 static int
 count_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
@@ -221,6 +244,113 @@ main(void)
    flush_frame(screen, pctx);
    CHECK(submit_calls > submits_partial);
    CHECK(submit_renders + submit_computes > 0);
+
+   /* 3. Cross-frame CPU texture_subdata() uploads after a submitted reader has
+    *    already completed on the GPU must retire that batch and update in
+    *    place instead of allocating a shadow BO and bumping desc_generation.
+    *    Use PIPE_BIND_SHADER_IMAGE so the 256x256 surface is uncompressed
+    *    twiddled on all chips and enters agx_prepare_for_map() directly. */
+   struct pipe_resource ui_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 256,
+      .height0 = 256,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE,
+      .usage = PIPE_USAGE_DEFAULT,
+   };
+   struct pipe_resource *ui = screen->resource_create(screen, &ui_templ);
+   CHECK(ui != NULL);
+   CHECK(ail_is_level_twiddled_uncompressed(&agx_resource(ui)->layout, 0));
+
+   uint32_t *ui_pixels = calloc(256 * 256, sizeof(uint32_t));
+   CHECK(ui_pixels != NULL);
+   struct pipe_box ui_full, ui_dirty;
+   u_box_2d(0, 0, 256, 256, &ui_full);
+   u_box_2d(0, 0, 64, 64, &ui_dirty);
+
+   /* Initial upload marks level 0 valid. */
+   pctx->texture_subdata(pctx, ui, 0, PIPE_MAP_WRITE, &ui_full, ui_pixels,
+                         256 * 4, 0);
+
+   struct pipe_blit_info ui_blit = {
+      .dst = {
+         .resource = dst,
+         .level = 0,
+         .format = dst->format,
+         .box = { .x = 0, .y = 0, .z = 0, .width = 256, .height = 256, .depth = 1 },
+      },
+      .src = {
+         .resource = ui,
+         .level = 0,
+         .format = ui->format,
+         .box = { .x = 0, .y = 0, .z = 0, .width = 256, .height = 256, .depth = 1 },
+      },
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+
+   /* 3a. Partial dirty-rect upload after GPU finishes previous frame. */
+   struct agx_bo *orig_bo = agx_resource(ui)->bo;
+   uint32_t orig_gen = agx_resource(ui)->desc_generation;
+   mock_gpu_busy = true;
+   pctx->blit(pctx, &ui_blit);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(!BITSET_IS_EMPTY(ctx->batches.submitted));
+
+   mock_gpu_busy = false;
+   pctx->texture_subdata(pctx, ui, 0, PIPE_MAP_WRITE, &ui_dirty, ui_pixels,
+                         64 * 4, 0);
+   CHECK(agx_resource(ui)->bo == orig_bo);
+   CHECK(agx_resource(ui)->desc_generation == orig_gen);
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+
+   /* 3b. Full-surface upload (DISCARD_WHOLE_RESOURCE) after GPU finishes. */
+   mock_gpu_busy = true;
+   pctx->blit(pctx, &ui_blit);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(!BITSET_IS_EMPTY(ctx->batches.submitted));
+
+   mock_gpu_busy = false;
+   pctx->texture_subdata(pctx, ui, 0, PIPE_MAP_WRITE, &ui_full, ui_pixels,
+                         256 * 4, 0);
+   CHECK(agx_resource(ui)->bo == orig_bo);
+   CHECK(agx_resource(ui)->desc_generation == orig_gen);
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+
+   /* 3c. Contrasting busy-GPU case: while submitted reader is still running,
+    *     shadow asynchronously without blocking. */
+   mock_gpu_busy = true;
+   pctx->blit(pctx, &ui_blit);
+   pctx->flush(pctx, NULL, 0);
+   CHECK(!BITSET_IS_EMPTY(ctx->batches.submitted));
+
+   const unsigned blocking_before = mock_blocking_wait_calls;
+   pctx->texture_subdata(pctx, ui, 0, PIPE_MAP_WRITE, &ui_dirty, ui_pixels,
+                         64 * 4, 0);
+   CHECK(mock_blocking_wait_calls == blocking_before);
+   CHECK(agx_resource(ui)->bo != orig_bo);
+   CHECK(agx_resource(ui)->desc_generation != orig_gen);
+
+   mock_gpu_busy = false;
+   while (agx_cleanup_batches(ctx) >= 0)
+      ;
+
+   /* 3d. Contrasting intra-frame hot path: when an active batch reads the
+    *     texture, shadowing must not issue any drmSyncobjWait poll. */
+   struct agx_bo *pre_active_bo = agx_resource(ui)->bo;
+   pctx->blit(pctx, &ui_blit);
+   CHECK(!BITSET_IS_EMPTY(ctx->batches.active));
+   const unsigned waits_before = mock_wait_calls;
+   pctx->texture_subdata(pctx, ui, 0, PIPE_MAP_WRITE, &ui_dirty, ui_pixels,
+                         64 * 4, 0);
+   CHECK(mock_wait_calls == waits_before);
+   CHECK(agx_resource(ui)->bo != pre_active_bo);
+   flush_frame(screen, pctx);
+
+   free(ui_pixels);
+   pipe_resource_reference(&ui, NULL);
 
    pipe_resource_reference(&dst, NULL);
    pipe_resource_reference(&src, NULL);
