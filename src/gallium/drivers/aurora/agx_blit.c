@@ -1053,11 +1053,36 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    agx_blit_render(pipe, info);
 }
 
+static bool
+agx_blit_aliases_bo(const struct pipe_blit_info *info)
+{
+   struct agx_resource *src = agx_resource(info->src.resource);
+   struct agx_resource *dst = agx_resource(info->dst.resource);
+   if (!src->bo || !dst->bo)
+      return false;
+
+   if (src->bo == dst->bo)
+      return true;
+
+   if (src->separate_stencil && src->separate_stencil->bo &&
+       src->separate_stencil->bo == dst->bo)
+      return true;
+
+   if (dst->separate_stencil && dst->separate_stencil->bo &&
+       (src->bo == dst->separate_stencil->bo ||
+        (src->separate_stencil &&
+         src->separate_stencil->bo == dst->separate_stencil->bo)))
+      return true;
+
+   return false;
+}
+
 /* u_blitter writes depth with ALWAYS and no discard, or replaces the
  * enabled colour channels. Only a single, unconditional full-surface draw
  * makes the initial tile contents dead. Array blits can switch framebuffers
  * (and flush the previous layer's writer) between draws.
  */
+
 static void
 agx_blit_elide_reload(struct agx_context *ctx,
                       const struct pipe_blit_info *info)
@@ -1070,7 +1095,7 @@ agx_blit_elide_reload(struct agx_context *ctx,
        (info->render_condition_enable && ctx->cond_query) ||
        info->sample0_only || info->dst_sample || info->swizzle_enable ||
        dst->nr_samples > 1 || info->src.resource->nr_samples > 1 ||
-       agx_resource(dst)->bo == agx_resource(info->src.resource)->bo)
+       agx_blit_aliases_bo(info))
       return;
 
    if (info->dst.level > dst->last_level || info->src.box.width <= 0 ||
@@ -1136,9 +1161,7 @@ agx_blit_needs_dst_flush(struct agx_context *ctx,
     * that also wrote the source (e.g. via image store) so the sampler reads
     * prior writes instead of self-reading the active pass.
     */
-   if (src->bo == dst->bo ||
-       (src->separate_stencil && src->separate_stencil->bo == dst->bo) ||
-       (dst->separate_stencil && src->bo == dst->separate_stencil->bo) ||
+   if (agx_blit_aliases_bo(info) ||
        agx_writer_get(ctx, src->bo->handle) == dst_writer ||
        (src->separate_stencil && src->separate_stencil->bo &&
         agx_writer_get(ctx, src->separate_stencil->bo->handle) == dst_writer))
@@ -1240,11 +1263,17 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
+   const bool self_blit = agx_blit_aliases_bo(info);
+
    /* Handle self-blits and aliasing writers without breaking disjoint batches.
     * Mismatched-framebuffer writers are still flushed by agx_batch_writes().
     */
-   if (agx_blit_needs_dst_flush(ctx, info))
-      agx_flush_writer(ctx, agx_resource(info->dst.resource), "Blit");
+   if (self_blit || agx_blit_needs_dst_flush(ctx, info)) {
+      struct agx_resource *dst = agx_resource(info->dst.resource);
+      agx_flush_writer(ctx, dst, "Blit");
+      if (dst->separate_stencil && dst->separate_stencil->bo)
+         agx_flush_writer(ctx, dst->separate_stencil, "Blit stencil");
+   }
 
    agx_blitter_save(
       ctx, ctx->blitter,
@@ -1254,6 +1283,18 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
       fprintf(stderr, "M5_BLIT entering u_blitter\n");
    util_blitter_blit(ctx->blitter, info, NULL);
    agx_blit_elide_reload(ctx, info);
+
+   /* A render self-blit samples and writes the same backing BO in one TBDR
+    * pass. Close its batch immediately so a later draw, clear, or disjoint
+    * blit targeting dst cannot join the pass and overwrite tiles the self-blit
+    * still needs to sample (WAR hazard across tiles).
+    */
+   if (self_blit) {
+      struct agx_resource *dst = agx_resource(info->dst.resource);
+      agx_flush_writer(ctx, dst, "Self-blit");
+      if (dst->separate_stencil && dst->separate_stencil->bo)
+         agx_flush_writer(ctx, dst->separate_stencil, "Self-blit stencil");
+   }
 
    /* The first DRI drawable validation seeds its private MSAA colourbuffer
     * from the WSI image. Keep that copy in the same tile batch, and publish

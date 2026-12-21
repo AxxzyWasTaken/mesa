@@ -25,8 +25,12 @@
    } while (0)
 
 static pipe_draw_func draw;
-static enum { NORMAL, STENCIL_LOAD, PRIOR_DRAW, PRIOR_CLEAR } setup;
+static enum { NORMAL, STENCIL_LOAD, PRIOR_DRAW, PRIOR_CLEAR, ZS_SELF_BLIT } setup;
 static unsigned draw_count;
+static struct agx_batch *last_draw_batch;
+static unsigned last_draw_clear;
+static unsigned last_draw_load;
+static unsigned last_draw_count_in_batch;
 
 static void
 observe_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
@@ -43,8 +47,17 @@ observe_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
    struct agx_batch *batch = agx_context(pipe)->batch;
    CHECK(batch && !batch->native_rejected && !batch->draws_refused);
-   if (batch->key.zsbuf.texture)
-      CHECK(batch->load == PIPE_CLEAR_DEPTH);
+   last_draw_batch = batch;
+   last_draw_clear = batch->clear;
+   last_draw_load = batch->load;
+   last_draw_count_in_batch = batch->draws;
+   if (batch->key.zsbuf.texture) {
+      if (setup == ZS_SELF_BLIT)
+         CHECK(batch->load == PIPE_CLEAR_DEPTH ||
+               batch->load == PIPE_CLEAR_DEPTHSTENCIL);
+      else
+         CHECK(batch->load == PIPE_CLEAR_DEPTH);
+   }
 
    /* Depth-only Z24S8 normally doesn't access the separate S8 plane at all.
     * Also exercise the case where a stencil load is already requested.
@@ -305,8 +318,11 @@ check_disjoint_blit_merge(struct pipe_context *pipe)
          b2->draws == 2);
    pipe->flush(pipe, NULL, 0);
 
-   /* 2. Contrasting case: a true self-blit (src == dst) must still flush the
-    * prior writer so the sampler sees the cleared pixels.
+   /* 2. Contrasting case: a true self-blit (src == dst) must flush the prior
+    * writer so the sampler sees the cleared pixels, AND flush its own batch
+    * immediately after so a subsequent draw or disjoint blit cannot join the
+    * same TBDR render pass and overwrite source tiles before destination tiles
+    * sample them (cross-tile WAR hazard).
     */
    pipe->set_framebuffer_state(pipe, &fb);
    pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &clear_color, 0.0, 0);
@@ -316,11 +332,64 @@ check_disjoint_blit_merge(struct pipe_context *pipe)
    struct pipe_blit_info self_blit = right_half;
    self_blit.src.resource = dst;
    self_blit.src.box = left_half.src.box;
+   last_draw_batch = NULL;
+   pipe->blit(pipe, &self_blit);
+   CHECK(last_draw_batch && last_draw_clear == 0 &&
+         last_draw_load == PIPE_CLEAR_COLOR0 && last_draw_count_in_batch == 1);
+   b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(!b1 || !agx_batch_is_active(b1));
+
+   /* A following disjoint blit overwriting the self-blit source must start a
+    * fresh render pass instead of joining the self-blit batch.
+    */
+   pipe->blit(pipe, &left_half);
+   b2 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b2 && agx_batch_is_active(b2));
+   CHECK(b2->clear == 0 && b2->load == PIPE_CLEAR_COLOR0 && b2->draws == 1);
+   pipe->flush(pipe, NULL, 0);
+
+   /* Same boundary before a subsequent clear/draw targeting dst. */
+   pipe->set_framebuffer_state(pipe, &fb);
    pipe->blit(pipe, &self_blit);
    b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
-   CHECK(b1 && agx_batch_is_active(b1));
-   CHECK(b1->clear == 0 && b1->load == PIPE_CLEAR_COLOR0 && b1->draws == 1);
+   CHECK(!b1 || !agx_batch_is_active(b1));
+
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &clear_color, 0.0, 0);
+   b2 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b2 && agx_batch_is_active(b2) && b2->clear == PIPE_CLEAR_COLOR0 &&
+         b2->draws == 0);
    pipe->flush(pipe, NULL, 0);
+
+   /* Combined depth+stencil self-blit closes both depth and separate stencil
+    * writers immediately.
+    */
+   struct pipe_resource ds_templ = depth_templ;
+   ds_templ.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   struct pipe_resource *ds = screen->resource_create(screen, &ds_templ);
+   CHECK(ds && agx_resource(ds)->separate_stencil);
+   agx_resource_set_valid(agx_resource(ds), 0);
+   agx_resource_set_valid(agx_resource(ds)->separate_stencil, 0);
+   struct pipe_blit_info ds_self = {
+      .src = {.resource = ds,
+              .format = ds->format,
+              .level = 0,
+              .box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .dst = {.resource = ds,
+              .format = ds->format,
+              .level = 0,
+              .box = {.x = 64, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .mask = PIPE_MASK_ZS,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   setup = ZS_SELF_BLIT;
+   pipe->blit(pipe, &ds_self);
+   setup = NORMAL;
+   struct agx_batch *dw = agx_writer_get(ctx, agx_resource(ds)->bo->handle);
+   struct agx_batch *sw =
+      agx_writer_get(ctx, agx_resource(ds)->separate_stencil->bo->handle);
+   CHECK(!dw || !agx_batch_is_active(dw));
+   CHECK(!sw || !agx_batch_is_active(sw));
+   pipe_resource_reference(&ds, NULL);
 
    /* 3. Contrasting case: a writer batch with a different framebuffer key
     * (color + depth) still flushes cleanly before a color-only blit.
