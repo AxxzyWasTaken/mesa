@@ -767,6 +767,7 @@ struct fs2cs_grad_ctx {
    nir_def *raw_x, *raw_y;
    nir_def *raw_x_alt, *raw_y_alt;
    struct set *uniforms;
+   bool has_tex_extent_spare;
 };
 
 static bool
@@ -979,21 +980,48 @@ fs2cs_try_lower_tex_to_uniform_txl(nir_builder *b, nir_tex_instr *tex,
        !fs2cs_scalar_affine_grad(b, coord, 1, ctx, 0, &dv_dx, &dv_dy))
       return false;
 
-   /* Read Gen10 packed level-0 extent (w | (h << 16)) at AGX_GEN10_IMAGE_EXTENT_OFFSET
-    * of the texture descriptor (hoists cleanly to CProg preamble and CSEs across taps). */
    nir_def *desc_ptr = NULL;
    if (tex_h_idx >= 0) {
-      desc_ptr = nir_load_from_texture_handle_agx(b, tex->src[tex_h_idx].src.ssa);
-   } else if (tex_off_idx >= 0 && tex->src[tex_off_idx].src.ssa->bit_size == 64) {
+      desc_ptr =
+         nir_load_from_texture_handle_agx(b, tex->src[tex_h_idx].src.ssa);
+   } else if (tex_off_idx >= 0 &&
+              tex->src[tex_off_idx].src.ssa->bit_size == 64) {
       desc_ptr = tex->src[tex_off_idx].src.ssa;
    } else {
       return false;
    }
-   nir_def *extent = nir_load_global_constant(
-      b, 1, 32, nir_iadd_imm(b, desc_ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET),
-      .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
-   nir_def *tx_w = nir_i2f32(b, nir_iand_imm(b, extent, 0xffff));
-   nir_def *tx_h = nir_i2f32(b, nir_ushr_imm(b, extent, 16));
+
+   nir_def *tx_w = NULL;
+   nir_def *tx_h = NULL;
+   if (ctx->has_tex_extent_spare) {
+      /* Read Gen9/Gen10 packed level-0 extent (w | (h << 16)) at
+       * AGX_GEN10_IMAGE_EXTENT_OFFSET of the 32-byte texture descriptor
+       * (hoists cleanly to CProg preamble and CSEs across taps). */
+      nir_def *extent = nir_load_global_constant(
+         b, 1, 32, nir_iadd_imm(b, desc_ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET),
+         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+      tx_w = nir_i2f32(b, nir_iand_imm(b, extent, 0xffff));
+      tx_h = nir_i2f32(b, nir_ushr_imm(b, extent, 16));
+   } else {
+      /* AGX2 24-byte texture descriptors have no spare word at offset 28.
+       * Unpack Width (bits 28..41, minus 1), Height (bits 42..55, minus 1),
+       * and First level (bits 56..59) from words 0..1 of struct Texture and
+       * minify by First level to recover the view's level-0 extent. */
+      nir_def *w01 = nir_load_global_constant(
+         b, 2, 32, desc_ptr, .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+      nir_def *u0 = nir_channel(b, w01, 0);
+      nir_def *u1 = nir_channel(b, w01, 1);
+      nir_def *w_m1 =
+         nir_ior(b, nir_ushr_imm(b, u0, 28),
+                 nir_ishl_imm(b, nir_iand_imm(b, u1, 0x3ff), 4));
+      nir_def *h_m1 = nir_ubfe_imm(b, u1, 10, 14);
+      nir_def *first_lvl = nir_ubfe_imm(b, u1, 24, 4);
+      nir_def *w0 = nir_iadd_imm(b, w_m1, 1);
+      nir_def *h0 = nir_iadd_imm(b, h_m1, 1);
+      nir_def *one = nir_imm_int(b, 1);
+      tx_w = nir_u2f32(b, nir_umax(b, nir_ushr(b, w0, first_lvl), one));
+      tx_h = nir_u2f32(b, nir_umax(b, nir_ushr(b, h0, first_lvl), one));
+   }
 
    nir_def *sx = nir_fmul(b, du_dx, tx_w);
    nir_def *sy = nir_fmul(b, dv_dx, tx_h);
@@ -3440,6 +3468,7 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
       .raw_x_alt = raw_x_fast,
       .raw_y_alt = raw_y_fast,
       .uniforms = non_uniform,
+      .has_tex_extent_spare = !key->no_tex_extent_spare,
    };
    NIR_PASS(_, cs, nir_shader_instructions_pass, lower_cs_derivs_and_tex,
             nir_metadata_control_flow, &grad_ctx);

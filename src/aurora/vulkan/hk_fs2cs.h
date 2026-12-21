@@ -162,7 +162,8 @@ struct hk_fs2cs_key {
    uint8_t dynamic_strides : 1; /* 0 or 1 */
    uint8_t raw_tex_desc : 1;    /* 0 = AGX3 heap index, 1 = AGX2 raw tex desc */
    uint8_t legacy_vbo : 1;      /* 0 = agx_nir_lower_vbo_raw (AGX3), 1 = agx_nir_lower_vbo (AGX2) */
-   uint8_t _flags_pad : 3;
+   uint8_t no_tex_extent_spare : 1; /* 1 when !agx_chip_texture_descriptor_spare_word() */
+   uint8_t _flags_pad : 2;
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
@@ -349,6 +350,11 @@ bool hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 bool hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, uint64_t root_gpu,
                             uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz);
+bool hk_fs2cs_dispatch_precomp_agx2(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *cs, uint32_t grid_x,
+                                    uint32_t grid_y, uint32_t grid_z,
+                                    unsigned idx, const void *data,
+                                    size_t data_size);
 
 /* Lookup or compile a fused FS2CS compute shader for (vs, fs, key). */
 struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,

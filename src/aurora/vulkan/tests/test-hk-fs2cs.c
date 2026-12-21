@@ -3035,6 +3035,204 @@ check_d3d_float_rt_rtz(void)
    ralloc_free(vs);
 }
 
+static void
+check_agx2_tex_extent_unpack(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   /* AGX2 24-byte texture descriptors have no spare extent word at offset 28:
+    * with no_tex_extent_spare=1, uniform-gradient 2D tex must still lower to
+    * txl by unpacking words 0..1 at descriptor offset 0, with zero loads at
+    * AGX_GEN10_IMAGE_EXTENT_OFFSET. */
+   struct hk_fs2cs_key key = {
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .no_tex_extent_spare = 1,
+      .rt_count = 1,
+      .pbe_set = 1,
+      .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+   };
+   bool uses_txd = true;
+   nir_shader *cs_agx2 = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+   CHECK(cs_agx2 != NULL);
+   CHECK(!uses_txd);
+   nir_validate_shader(cs_agx2, "fs2cs_agx2_tex_extent");
+
+   bool saw_txl = false;
+   bool saw_w01_load = false;
+   bool saw_spare_offset_load = false;
+   nir_foreach_function_impl(impl, cs_agx2) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               CHECK(t->op != nir_texop_tex);
+               if (t->op == nir_texop_txl)
+                  saw_txl = true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global_constant)
+               continue;
+            nir_def *addr = intr->src[0].ssa;
+            nir_intrinsic_instr *ai = nir_src_as_intrinsic(intr->src[0]);
+            if (ai && ai->intrinsic == nir_intrinsic_load_from_texture_handle_agx &&
+                intr->def.num_components == 2 && intr->def.bit_size == 32) {
+               saw_w01_load = true;
+            } else if (nir_def_instr(addr)->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(addr));
+               if (alu->op == nir_op_iadd) {
+                  for (unsigned s = 0; s < 2; ++s) {
+                     if (nir_src_is_const(alu->src[s].src) &&
+                         nir_src_as_uint(alu->src[s].src) ==
+                            AGX_GEN10_IMAGE_EXTENT_OFFSET) {
+                        nir_intrinsic_instr *other =
+                           nir_src_as_intrinsic(alu->src[1 - s].src);
+                        if (other &&
+                            other->intrinsic ==
+                               nir_intrinsic_load_from_texture_handle_agx)
+                           saw_spare_offset_load = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+   CHECK(saw_txl);
+   CHECK(saw_w01_load);
+   CHECK(!saw_spare_offset_load);
+
+   agx_preprocess_nir_for_encoding(cs_agx2, AGX_ISA_ENCODING_AGX2);
+   nir_validate_shader(cs_agx2, "fs2cs_agx2_tex_extent_preproc");
+
+   /* Contrast: Gen9/Gen10 (no_tex_extent_spare=0) uses the single packed
+    * level-0 extent load at AGX_GEN10_IMAGE_EXTENT_OFFSET. */
+   key.no_tex_extent_spare = 0;
+   uses_txd = true;
+   nir_shader *cs_agx3 = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+   CHECK(cs_agx3 != NULL);
+   CHECK(!uses_txd);
+
+   bool saw_gen10_load = false;
+   nir_foreach_function_impl(impl, cs_agx3) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+                intr->def.num_components != 1 || intr->def.bit_size != 32)
+               continue;
+            nir_def *addr = intr->src[0].ssa;
+            if (nir_def_instr(addr)->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(addr));
+            if (alu->op != nir_op_iadd)
+               continue;
+            for (unsigned s = 0; s < 2; ++s) {
+               if (nir_src_is_const(alu->src[s].src) &&
+                   nir_src_as_uint(alu->src[s].src) ==
+                      AGX_GEN10_IMAGE_EXTENT_OFFSET) {
+                  nir_intrinsic_instr *other =
+                     nir_src_as_intrinsic(alu->src[1 - s].src);
+                  if (other &&
+                      other->intrinsic ==
+                         nir_intrinsic_load_from_texture_handle_agx)
+                     saw_gen10_load = true;
+               }
+            }
+         }
+      }
+   }
+   CHECK(saw_gen10_load);
+
+   ralloc_free(cs_agx3);
+   ralloc_free(cs_agx2);
+   ralloc_free(fs);
+   ralloc_free(vs);
+}
+
+static void
+check_agx2_precomp_direct_cs_preserves_open_fs2cs(void)
+{
+   /* Regression test for AGX2 coalesced FS2CS compressed-metadata reset:
+    * emitting the reset precomp directly onto open_cs while cmd->current_cs.gfx
+    * depends on open_cs must keep cmd->current_cs.cs == &open_cs (never closing
+    * open_cs via hk_cmd_buffer_get_cs_general()) and append both the precomp
+    * launch and its trailing CDM flush directly into open_cs. */
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *open_cs = calloc(1, sizeof(*open_cs));
+   struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+   CHECK(dev && cmd && open_cs && vdm_cs);
+
+   dev->dev.chip = AGX_CHIP_G13G;
+   dev->dev.shader_base = 0x100000000ULL;
+   dev->cdm_barrier_default_mask = AGX_CDM_BARRIER_FULL_WORD;
+
+   struct agx_precompiled_shader prog = {0};
+   prog.b.workgroup = agx_workgroup(8, 8, 1);
+   const unsigned prog_idx = LIBAGX_RESET_COMPRESSION_METADATA(1);
+   dev->bg_eot.precomp[prog_idx] = &prog;
+
+   cmd->vk.base.device = &dev->vk;
+   uint8_t usc_mem[4096] = {0};
+   uint8_t main_mem[4096] = {0};
+   uint8_t cs_mem[0x4000] = {0};
+
+   cmd->uploader.usc.map = usc_mem;
+   cmd->uploader.usc.base = dev->dev.shader_base + 0x1000;
+   cmd->uploader.usc.capacity = sizeof(usc_mem);
+   cmd->uploader.main.map = main_mem;
+   cmd->uploader.main.base = 0x200000000ULL;
+   cmd->uploader.main.capacity = sizeof(main_mem);
+
+   open_cs->cmd = cmd;
+   open_cs->type = HK_CS_CDM;
+   open_cs->start = cs_mem;
+   open_cs->current = cs_mem;
+   open_cs->end = cs_mem + sizeof(cs_mem);
+   open_cs->stats.cmds = 1;
+   open_cs->sync.kind = HK_SYNC_GFX;
+   open_cs->cdm_flush_pending = true;
+
+   vdm_cs->cmd = cmd;
+   vdm_cs->type = HK_CS_VDM;
+   vdm_cs->sync.dep[HK_SYNC_CDM].cut = open_cs;
+
+   cmd->current_cs.cs = open_cs;
+   cmd->current_cs.gfx = vdm_cs;
+
+   const uint64_t dummy_args[4] = {0x300000000ULL, 0x1234, 64, 16};
+   CHECK(hk_fs2cs_dispatch_precomp_agx2(cmd, open_cs, 8, 8, 1, prog_idx,
+                                        dummy_args, sizeof(dummy_args)));
+   CHECK(cmd->current_cs.cs == open_cs);
+   CHECK(cmd->current_cs.gfx == vdm_cs);
+   CHECK(open_cs->stats.cmds == 2);
+   CHECK(open_cs->stats.flushes == 2);
+   CHECK(!open_cs->cdm_flush_pending);
+   CHECK(open_cs->strong_flush_end == open_cs->current);
+   CHECK(open_cs->current > open_cs->start);
+   CHECK(hk_fs2cs_cs_coalesceable(open_cs));
+
+   /* Non-AGX2 chips and non-CDM streams are rejected cleanly. */
+   CHECK(!hk_fs2cs_dispatch_precomp_agx2(cmd, vdm_cs, 8, 8, 1, prog_idx,
+                                         dummy_args, sizeof(dummy_args)));
+   dev->dev.chip = AGX_CHIP_G17G;
+   CHECK(!hk_fs2cs_dispatch_precomp_agx2(cmd, open_cs, 8, 8, 1, prog_idx,
+                                         dummy_args, sizeof(dummy_args)));
+
+   free(vdm_cs);
+   free(open_cs);
+   free(cmd);
+   free(dev);
+}
+
 int
 main(void)
 {
@@ -3064,6 +3262,8 @@ main(void)
    check_agx2_raw_tex_desc_and_chip_gate();
    check_agx2_legacy_vbo_lowering();
    check_d3d_float_rt_rtz();
+   check_agx2_tex_extent_unpack();
+   check_agx2_precomp_direct_cs_preserves_open_fs2cs();
 
    glsl_type_singleton_decref();
    return 0;

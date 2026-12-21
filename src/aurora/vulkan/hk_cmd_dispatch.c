@@ -4536,6 +4536,44 @@ hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 bool
+hk_fs2cs_dispatch_precomp_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                               uint32_t grid_x, uint32_t grid_y,
+                               uint32_t grid_z, unsigned idx,
+                               const void *data, size_t data_size)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_is_agx2(dev->dev.chip) || !cs || cs->type != HK_CS_CDM ||
+       (data_size && !data))
+      return false;
+   if (!grid_x || !grid_y || !grid_z)
+      return true;
+
+   struct agx_precompiled_shader *prog =
+      agx_get_precompiled(&dev->bg_eot, (enum libagx_program)idx);
+   if (!prog)
+      return false;
+
+   struct agx_ptr t = hk_pool_usc_alloc(cmd, agx_usc_size(15), 64);
+   uint64_t uploaded_data =
+      data_size ? hk_pool_upload(cmd, data, data_size, 4) : 0;
+   if (!t.cpu || (data_size && !uploaded_data))
+      return false;
+
+   agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
+   cmd->used_cs = true;
+   if (cs == cmd->current_cs.cs) {
+      cmd->state.cs.cdm_barrier_full_needed = true;
+      cmd->state.cs.cdm_barrier_war_only = false;
+      cmd->state.cs.cdm_stream_has_images = true;
+   }
+   hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
+                               agx_usc_addr(&dev->dev, t.gpu),
+                               agx_3d(grid_x, grid_y, grid_z),
+                               prog->b.workgroup, false);
+   return true;
+}
+
+bool
 hk_gen1_trace_rays_indirect_setup_info_valid(
    const struct agx_precompiled_kernel_info *info)
 {
