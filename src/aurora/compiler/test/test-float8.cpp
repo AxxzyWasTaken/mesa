@@ -215,14 +215,20 @@ TEST(AGXFloat8, E5M2ToFloat16All256)
 {
    glsl_type_singleton_init_or_ref();
    const nir_op ops[] = {nir_op_f2f16, nir_op_f2f16_rtne, nir_op_f2f16_rtz};
-   for (nir_op f16_op : ops) {
-      for (unsigned i = 0; i < 256; ++i) {
-         uint16_t got = eval_fp8_to_f16(nir_op_e5m22f, f16_op, i);
-         uint16_t exp = _mesa_float_to_half(_mesa_e5m2_to_float(i));
-         if (is_f16_nan(exp))
-            EXPECT_TRUE(is_f16_nan(got)) << "op=" << f16_op << " i=" << i;
-         else
-            EXPECT_EQ(got, exp) << "op=" << f16_op << " i=" << i;
+   for (bool ftz16 : {false, true}) {
+      for (nir_op f16_op : ops) {
+         for (unsigned i = 0; i < 256; ++i) {
+            uint16_t got = eval_fp8_to_f16(nir_op_e5m22f, f16_op, i, ftz16);
+            uint16_t exp = _mesa_float_to_half(_mesa_e5m2_to_float(i));
+            if (ftz16 && (exp & 0x7c00u) == 0)
+               exp &= 0x8000u;
+            if (is_f16_nan(exp))
+               EXPECT_TRUE(is_f16_nan(got))
+                  << "ftz16=" << ftz16 << " op=" << f16_op << " i=" << i;
+            else
+               EXPECT_EQ(got, exp)
+                  << "ftz16=" << ftz16 << " op=" << f16_op << " i=" << i;
+         }
       }
    }
    glsl_type_singleton_decref();

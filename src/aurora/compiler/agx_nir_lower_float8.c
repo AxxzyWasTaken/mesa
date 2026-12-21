@@ -217,8 +217,19 @@ static nir_def *
 lower_e5m22f16_scalar(nir_builder *b, nir_def *x)
 {
    /* E5M2 shares FP16's 5-bit exponent (bias 15), so shifting left by 8 is
-    * exact for every normal, subnormal, signed zero, infinity, and NaN. */
-   return nir_ishl_imm(b, nir_u2u16(b, x), 8);
+    * exact for every normal, subnormal, signed zero, infinity, and NaN.
+    * Because this replaces f2f16/f2f16_rtne/f2f16_rtz with an integer shift
+    * before agx_nir_lower_fp16_ftz() runs, flush E5M2 subnormals (exponent
+    * bits [6:2] == 0) to signed zero when the shader declares
+    * DenormFlushToZero(16). */
+   nir_def *u = nir_u2u16(b, x);
+   nir_def *res = nir_ishl_imm(b, u, 8);
+   if (nir_is_denorm_flush_to_zero(
+          b->shader->info.float_controls_execution_mode, 16)) {
+      nir_def *exp_zero = nir_ieq_imm(b, nir_iand_imm(b, u, 0x7cu), 0);
+      res = nir_bcsel(b, exp_zero, nir_iand_imm(b, res, 0x8000u), res);
+   }
+   return res;
 }
 
 /* Follow mov/vecN chains (such as those left by nir_lower_alu_to_scalar
