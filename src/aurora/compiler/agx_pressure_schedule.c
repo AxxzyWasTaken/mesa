@@ -5147,12 +5147,32 @@ agx_ilp_schedule(agx_context *ctx)
    const bool m5_frag_has_headroom =
       m5_frag_step_cap >=
       program_step_ra_peak + AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
+   /* After sinking copies and DCE, scheduling only reorders instructions.
+    * Compute the file alignment and texture limits once for the shader,
+    * rather than walking every instruction for each fragment block.
+    */
+   const signed file_budget =
+      (dynamic || m5_fragment_ilp || agx3b_fragment_ilp)
+         ? (signed)agx3_register_budget(ctx)
+         : 0;
+   const signed agx3b_frag_max =
+      agx3b_fragment_ilp ? agx_ilp_agx3b_fragment_max_halves(ctx) : 0;
+   const signed agx3b_frag_budget = MIN2(file_budget, agx3b_frag_max);
+   const bool agx3b_frag_spilling =
+      agx3b_frag_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
+      (program_ra_peak >= agx3b_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
+       program_peak >= agx3b_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN);
+   const bool m5_frag_spilling =
+      m5_fragment_ilp && !dynamic && file_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
+      (program_ra_peak >= file_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
+       program_peak >= file_budget - AGX_ILP_M5_OCCUPANCY_MARGIN);
+
    signed m5_frag_occ_ceil = occupancy_cap;
    signed m5_frag_ra_ceil = m5_ra_cap;
    signed m5_frag_subpeak_cap = 0;
    if (m5_fragment_ilp && !dynamic) {
       const signed max_ra_ceil =
-         (signed)agx3_register_budget(ctx) - AGX_ILP_M5_LOAD_HEADROOM;
+         file_budget - AGX_ILP_M5_LOAD_HEADROOM;
       signed occ_step_top = 0, ra_step_top = 0;
       if (program_peak >= 0) {
          const int eff_peak = MIN2(program_peak, AGX_ILP_M5_MAX_HALVES);
@@ -5185,7 +5205,7 @@ agx_ilp_schedule(agx_context *ctx)
    signed agx3b_ra_cap = 0;
    signed agx3b_frag_subpeak_cap = 0;
    if (agx3b_fragment_ilp && program_ra_peak >= 0) {
-      const int max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
+      const int max_halves = agx3b_frag_max;
       if (program_ra_peak + 4 <= max_halves) {
          const int ra_step_top =
             agx_occupancy_for_register_count(program_ra_peak).max_registers;
@@ -5203,7 +5223,7 @@ agx_ilp_schedule(agx_context *ctx)
       if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= max_halves &&
           program_ra_peak + 4 <= max_halves) {
          const signed max_ra_ceil =
-            MIN2((signed)agx3_register_budget(ctx) - AGX_ILP_M5_LOAD_HEADROOM,
+            MIN2(file_budget - AGX_ILP_M5_LOAD_HEADROOM,
                  max_halves - AGX_ILP_M5_OCCUPANCY_MARGIN);
          signed occ_step_top = 0;
          if (program_peak >= 0) {
@@ -5222,7 +5242,7 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
 
-   const unsigned budget = dynamic ? agx3_register_budget(ctx) : 0;
+   const unsigned budget = dynamic ? file_budget : 0;
    const unsigned load_budget =
       dynamic ? agx_ilp_effective_register_budget(ctx) : 0;
    const signed g18_static_compute_cap =
@@ -6193,23 +6213,6 @@ agx_ilp_schedule(agx_context *ctx)
        *   samples (no discard/zs_emit/single-tile-blend) batch in-flight
        *   device loads within the shader's occupancy step so memory latency
        *   overlaps instead of serializing one load at a time. */
-      const signed m5_frag_budget =
-         (m5_fragment_ilp && !dynamic) ? (signed)agx3_register_budget(ctx) : 0;
-      const bool m5_frag_spilling =
-         m5_fragment_ilp && !dynamic && m5_frag_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
-         (program_ra_peak >= m5_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
-          program_peak >= m5_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN);
-      const signed agx3b_frag_max =
-         agx3b_fragment_ilp ? agx_ilp_agx3b_fragment_max_halves(ctx) : 0;
-      const signed agx3b_frag_budget =
-         agx3b_fragment_ilp
-            ? MIN2((signed)agx3_register_budget(ctx), agx3b_frag_max)
-            : 0;
-      const bool agx3b_frag_spilling =
-         agx3b_fragment_ilp &&
-         agx3b_frag_budget > AGX_ILP_M5_OCCUPANCY_MARGIN &&
-         (program_ra_peak >= agx3b_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN ||
-          program_peak >= agx3b_frag_budget - AGX_ILP_M5_OCCUPANCY_MARGIN);
       /* Long straight-line vertex blocks can contain independent chains of
        * descriptor and constant-buffer reads. Schedule within the block,
        * leaving stores and loops to their existing paths.
@@ -6265,7 +6268,7 @@ agx_ilp_schedule(agx_context *ctx)
                agx3b_frag_step_cap >=
                program_step_ra_peak + AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
             const signed agx3b_max_ra_ceil =
-               MIN2((signed)agx3_register_budget(ctx) - AGX_ILP_M5_LOAD_HEADROOM,
+               MIN2(file_budget - AGX_ILP_M5_LOAD_HEADROOM,
                     agx3b_frag_max - AGX_ILP_M5_OCCUPANCY_MARGIN);
             if (agx3b_max_ra_ceil > 0) {
                agx3b_occ_ceil = agx3b_granule_cap;
@@ -6544,7 +6547,7 @@ agx_ilp_schedule(agx_context *ctx)
                      const signed ra_peak =
                         ilp_block_ra_demand(ctx, block, ra_size16, memctx);
                      const signed spill_ceil =
-                        m5_frag_budget - 2 * AGX_ILP_M5_OCCUPANCY_MARGIN;
+                        file_budget - 2 * AGX_ILP_M5_OCCUPANCY_MARGIN;
                      const signed eff_occ_cap =
                         gfx_fs_subpeak_spill
                            ? MIN2(spill_ceil, program_peak - AGX_ILP_M5_OCCUPANCY_MARGIN)
@@ -6913,8 +6916,7 @@ agx_ilp_schedule(agx_context *ctx)
                   frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                const signed step_ra_peak =
                   ilp_block_ra_demand(ctx, block, step_sizes, memctx);
-               if (step_ra_peak > 0 &&
-                   step_ra_peak <= (signed)agx3_register_budget(ctx)) {
+               if (step_ra_peak > 0 && step_ra_peak <= file_budget) {
                   static const unsigned windows[] = {6, 4, 3, 2};
                   for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
                        ++w) {
@@ -7028,9 +7030,8 @@ agx_ilp_schedule(agx_context *ctx)
                   frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                const signed step_ra_peak =
                   ilp_block_ra_demand(ctx, block, step_sizes, memctx);
-               const signed max_halves = agx_ilp_agx3b_fragment_max_halves(ctx);
-               if (step_ra_peak > 0 && step_ra_peak <= max_halves &&
-                   program_ra_peak <= max_halves) {
+               if (step_ra_peak > 0 && step_ra_peak <= agx3b_frag_max &&
+                   program_ra_peak <= agx3b_frag_max) {
                   static const unsigned windows[] = {6, 4, 3, 2};
                   for (unsigned w = 0; w < ARRAY_SIZE(windows) && !scheduled;
                        ++w) {
