@@ -1374,18 +1374,20 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
  * complete. This may require syncing batches.
  */
 /*
- * A writer on another context is not in this context's writer table. That is
- * the window-system case: the EGL context renders a GBM surface buffer and
- * flushes it at eglSwapBuffers, and gbm_bo_map() maps it through the GBM
- * device's own context, which then read the buffer before the GPU had
- * written it (gbm-scanout-test read black on the M5 Pro unless the client
- * called glFinish first). Wait for the syncobj the writing submission left
- * on the BO (agx_batch_submit records it for every BO a batch writes), and
- * for the implicit fences of an exported BO, which also cover writers in
- * other processes.
+ * A writer or reader on another context is not in this context's tracking
+ * tables. That is the window-system case: an EGL context renders a GBM surface
+ * buffer and flushes it at eglSwapBuffers before gbm_bo_map() reads it through
+ * the GBM device's own context, or a Wayland compositor samples a client's
+ * shared dmabuf (attaching a DMA_BUF_SYNC_READ fence) before the client maps
+ * it for CPU write. Wait for the syncobj the writing submission left on the BO
+ * (agx_batch_submit records it for every BO a batch writes), and for the
+ * implicit fences of an exported BO via DMA_BUF_IOCTL_SYNC using
+ * DMA_BUF_SYNC_RW for CPU writes (waiting on both foreign writers and in-flight
+ * foreign readers) and DMA_BUF_SYNC_READ for CPU reads (writers only).
  */
 static void
-agx_sync_foreign_writer(struct agx_context *ctx, struct agx_resource *rsrc)
+agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
+                        bool write)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_bo *bos[2] = {rsrc->bo,
@@ -1408,11 +1410,12 @@ agx_sync_foreign_writer(struct agx_context *ctx, struct agx_resource *rsrc)
       }
 
       if ((bo->flags & AGX_BO_SHARED) && bo->prime_fd >= 0) {
+         const uint64_t rw = write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ;
          struct dma_buf_sync sync = {
-            .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+            .flags = DMA_BUF_SYNC_START | rw,
          };
          if (!drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync)) {
-            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            sync.flags = DMA_BUF_SYNC_END | rw;
             drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync);
          }
       }
@@ -1471,10 +1474,10 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
    const bool ignore_valid =
       (usage & TC_TRANSFER_MAP_NO_INFER_UNSYNCHRONIZED) != 0;
 
-   /* Before the validity test: a write on another context need not have
-    * marked the level valid here. */
+   /* Before the validity test: a write or read on another context need not
+    * have marked the level valid here. */
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
-      agx_sync_foreign_writer(ctx, rsrc);
+      agx_sync_foreign_access(ctx, rsrc, (usage & PIPE_MAP_WRITE) != 0);
 
    /* If the level has not been written, we may freely do CPU access (writes),
     * even if other levels are being written by the GPU. This lets us write some
