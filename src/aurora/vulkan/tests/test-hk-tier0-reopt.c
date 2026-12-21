@@ -199,6 +199,65 @@ test_texture_loop(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_reopt_budget_reservation(void)
+{
+   uint32_t jobs = 0;
+   uint64_t bytes = 0;
+
+   /* Single job exceeding byte cap is rejected without modifying counters. */
+   CHECK(!hk_reopt_try_reserve(&jobs, &bytes, 1025, 4, 1024));
+   CHECK(jobs == 0 && bytes == 0);
+
+   /* Byte cap rejection rolls back pending_jobs cleanly. */
+   CHECK(hk_reopt_try_reserve(&jobs, &bytes, 600, 4, 1024));
+   CHECK(jobs == 1 && bytes == 600);
+   CHECK(!hk_reopt_try_reserve(&jobs, &bytes, 500, 4, 1024));
+   CHECK(jobs == 1 && bytes == 600);
+   CHECK(hk_reopt_try_reserve(&jobs, &bytes, 424, 4, 1024));
+   CHECK(jobs == 2 && bytes == 1024);
+
+   /* Release restores exact budget. */
+   hk_reopt_release(&jobs, &bytes, 600);
+   hk_reopt_release(&jobs, &bytes, 424);
+   CHECK(jobs == 0 && bytes == 0);
+
+   /* Job-count cap enforced strictly. */
+   CHECK(hk_reopt_try_reserve(&jobs, &bytes, 100, 2, 1024));
+   CHECK(hk_reopt_try_reserve(&jobs, &bytes, 100, 2, 1024));
+   CHECK(!hk_reopt_try_reserve(&jobs, &bytes, 100, 2, 1024));
+   CHECK(jobs == 2 && bytes == 200);
+   hk_reopt_release(&jobs, &bytes, 100);
+   hk_reopt_release(&jobs, &bytes, 100);
+   CHECK(jobs == 0 && bytes == 0);
+}
+
+static void
+test_reopt_nested_nir_options_roundtrip(void)
+{
+   nir_shader_compiler_options custom_opts = agx_nir_options;
+   custom_opts.bounded_ssbo_loads_whole_access = true;
+
+   nir_shader *orig = build_looped_compute_nir();
+   orig->options = &custom_opts;
+
+   void *packed = NULL;
+   size_t packed_size = 0;
+   CHECK(hk_serialize_nested_nir(orig, &packed, &packed_size));
+   CHECK(packed != NULL && packed_size > 0);
+
+   nir_shader *restored = hk_deserialize_nested_nir_with_options(
+      NULL, packed, packed_size, MESA_SHADER_COMPUTE, &custom_opts);
+   free(packed);
+   CHECK(restored != NULL);
+   CHECK(restored->options == &custom_opts);
+   CHECK(restored->info.stage == MESA_SHADER_COMPUTE);
+   CHECK(restored->info.workgroup_size[0] == 32);
+
+   ralloc_free(restored);
+   ralloc_free(orig);
+}
+
 int
 main(void)
 {
@@ -207,6 +266,8 @@ main(void)
    test_tier0_reopt_chip_matrix();
    test_fast_compile_cross_chip();
    test_texture_loop();
+   test_reopt_budget_reservation();
+   test_reopt_nested_nir_options_roundtrip();
    glsl_type_singleton_decref();
    puts("PASS hk_tier0_reopt");
    return 0;
