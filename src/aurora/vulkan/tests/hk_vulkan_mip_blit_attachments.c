@@ -23,6 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#include "hk_g18_batch.h"
 
 #define CHECK(call)                                                            \
    do {                                                                        \
@@ -864,14 +865,15 @@ test_g18g_meta_loop_split(const char *log_path)
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_STORAGE_BIT;
 
-   /* 1. 65 layers crosses HK_G18_BATCH_LAUNCHES (64), rotating the compute
-    *    stream inside hk_g17p_copy_uncompressed_buffer_to_image()'s tiled
-    *    slice loop. Use R32_UINT (atomic-capable storage, always uncompressed
+   /* 1. HK_G18_BATCH_LAUNCHES + 1 layers crosses the batch cap, rotating
+    *    the compute stream inside
+    *    hk_g17p_copy_uncompressed_buffer_to_image()'s tiled slice loop.
+    *    Use R32_UINT (atomic-capable storage, always uncompressed
     *    on Gen10) so the upload takes the uncompressed tiled compute path.
     *    Every emitted compute stream must carry the destination image in
     *    DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
    {
-      const uint32_t layers = 65;
+      const uint32_t layers = HK_G18_BATCH_LAUNCHES + 1;
       VkDeviceMemory img_mem, buf_mem;
       VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, layers,
                                     plain_usage, &img_mem);
@@ -903,7 +905,7 @@ test_g18g_meta_loop_split(const char *log_path)
       CHECK(vkQueueWaitIdle(queue));
       vkFreeCommandBuffers(dev, pool, 1, &cmd);
 
-      verify_every_compute_has_attachments("g18g-tiled-upload-65-layers-split",
+      verify_every_compute_has_attachments("g18g-tiled-upload-cap-plus-1-split",
                                            log_path, 2, 1);
 
       vkDestroyBuffer(dev, buf, NULL);
@@ -912,21 +914,23 @@ test_g18g_meta_loop_split(const char *log_path)
       vkFreeMemory(dev, img_mem, NULL);
    }
 
-   /* 2. 63-layer tiled upload to img_a followed by a 2-layer tiled upload to
-    *    img_b in the same command buffer: img_b's slice 0 is launch 64 and
-    *    seals stream 1, while slice 1 rotates to stream 2. Stream 1 must carry
-    *    both img_a and img_b (2 attachments) and stream 2 must carry img_b (1).
-    *    Without per-dispatch recording, stream 1 only carries img_a. */
+   /* 2. HK_G18_BATCH_LAUNCHES - 1 layer tiled upload to img_a followed by
+    *    a 2-layer tiled upload to img_b in the same command buffer: img_b's
+    *    slice 0 is launch HK_G18_BATCH_LAUNCHES and seals stream 1, while
+    *    slice 1 rotates to stream 2. Stream 1 must carry both img_a and
+    *    img_b (2 attachments) and stream 2 must carry img_b (1). Without
+    *    per-dispatch recording, stream 1 only carries img_a. */
    {
       VkDeviceMemory a_mem, b_mem, buf_mem;
-      VkImage img_a = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 63,
+      VkImage img_a = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1,
+                                      HK_G18_BATCH_LAUNCHES - 1,
                                       plain_usage, &a_mem);
       VkImage img_b = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 2,
                                       plain_usage, &b_mem);
       uint64_t buf_addr = 0;
-      VkBuffer buf = buffer_create_bda((VkDeviceSize)63 * 64 * 64 * 4,
-                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                       &buf_mem, &buf_addr);
+      VkBuffer buf = buffer_create_bda(
+         (VkDeviceSize)(HK_G18_BATCH_LAUNCHES - 1) * 64 * 64 * 4,
+         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buf_mem, &buf_addr);
       const VkImage imgs[2] = {img_a, img_b};
       transition_images_to_general(imgs, 2);
 
@@ -936,7 +940,8 @@ test_g18g_meta_loop_split(const char *log_path)
       CHECK(vkBeginCommandBuffer(cmd, &bi));
       const VkBufferImageCopy reg_a = {
          .bufferOffset = 0,
-         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 63},
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0,
+                              HK_G18_BATCH_LAUNCHES - 1},
          .imageExtent = {64, 64, 1},
       };
       const VkBufferImageCopy reg_b = {

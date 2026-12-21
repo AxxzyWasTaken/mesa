@@ -682,8 +682,8 @@ test_boundary(void)
      !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
                          false));
 
-   /* G18G planner cap: 100 single-launch CBs split at HK_G18_BATCH_LAUNCHES
-    * (64) into a 64-member run and a 36-member run. */
+   /* G18G planner cap: HK_G18_BATCH_LAUNCHES + 36 single-launch CBs split
+    * at HK_G18_BATCH_LAUNCHES into a cap-member run and a 36-member run. */
    {
       const unsigned total_cbs = HK_G18_BATCH_LAUNCHES + 36u;
       struct hk_pack_member *g18_members =
@@ -723,7 +723,7 @@ test_boundary(void)
       const unsigned g18_run_count = hk_pack_plan(
          g18_members, total_cbs, &g18_limits, g18_runs, &g18_packed,
          &g18_total_bytes);
-      T("G18G packs 100 CBs into 64 + 36 under HK_G18_BATCH_LAUNCHES",
+      T("G18G packs cap + 36 CBs into cap + 36 under HK_G18_BATCH_LAUNCHES",
         g18_elig == total_cbs && g18_run_count == 2 &&
            g18_packed == total_cbs &&
            g18_runs[0].first == 0 &&
