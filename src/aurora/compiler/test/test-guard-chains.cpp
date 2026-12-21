@@ -609,9 +609,8 @@ TEST(GuardChains, HoistPreservesDominanceAcrossUnhoistedMidBlock)
 
 TEST(GuardChains, HoistSkipsLargeAndLoopContainingIfBodies)
 {
-   /* 1. Large (> 64 ALU instrs) if body must not have subsequent loads hoisted
-    * across it. */
-   {
+   /* Only the wider policy admits a small live set across a large branch. */
+   for (bool wide : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-skip-large-if");
       b.shader->info.workgroup_size[0] = 32;
@@ -638,7 +637,10 @@ TEST(GuardChains, HoistSkipsLargeAndLoopContainingIfBodies)
 
       make_store_global(&b, p1, a0, 4);
 
-      agx_nir_opt_guard_chains(b.shader);
+      if (wide)
+         agx_nir_opt_guard_chains_wide(b.shader);
+      else
+         agx_nir_opt_guard_chains(b.shader);
       nir_validate_shader(b.shader, "after hoist-skip-large-if");
 
       nir_block *entry = nir_start_block(b.impl);
@@ -648,12 +650,12 @@ TEST(GuardChains, HoistSkipsLargeAndLoopContainingIfBodies)
              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
             entry_loads++;
       }
-      EXPECT_EQ(entry_loads, 1u);
+      EXPECT_EQ(entry_loads, wide ? 2u : 1u);
       ralloc_free(b.shader);
    }
 
    /* 2. Pure if body containing a loop must not be hoisted across. */
-   {
+   for (bool wide : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-skip-loop-if");
       b.shader->info.workgroup_size[0] = 32;
@@ -680,7 +682,10 @@ TEST(GuardChains, HoistSkipsLargeAndLoopContainingIfBodies)
 
       make_store_global(&b, p1, a0, 4);
 
-      agx_nir_opt_guard_chains(b.shader);
+      if (wide)
+         agx_nir_opt_guard_chains_wide(b.shader);
+      else
+         agx_nir_opt_guard_chains(b.shader);
       nir_validate_shader(b.shader, "after hoist-skip-loop-if");
 
       nir_block *entry = nir_start_block(b.impl);

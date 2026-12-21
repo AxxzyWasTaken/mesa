@@ -283,13 +283,14 @@ instr_is_lane_dependent(const nir_intrinsic_instr *intr)
 
 /* Maximum non-constant/non-phi instructions inside an `if` body across which
  * hoist_independent_blocks_in_list() may hoist subsequent independent loads.
- * Hoisting across large or loop-containing `if` bodies extends live ranges
- * across high-pressure regions and increases spills without meaningful wait
- * reduction. */
+ * Full compilation can afford to scan larger unrolled branches. Both
+ * policies reject loops and keep the same live-value budget. */
 #define MAX_HOIST_ACROSS_IF_INSTRS 64
+#define MAX_UNROLLED_IF_INSTRS     4096
 
 static bool
-cf_node_is_pure_read_only_bounded(nir_cf_node *node, unsigned *instrs)
+cf_node_is_pure_read_only_bounded(nir_cf_node *node, unsigned *instrs,
+                                  unsigned limit)
 {
    switch (node->type) {
    case nir_cf_node_loop:
@@ -299,7 +300,7 @@ cf_node_is_pure_read_only_bounded(nir_cf_node *node, unsigned *instrs)
       struct exec_list *lists[2] = {&nif->then_list, &nif->else_list};
       for (unsigned i = 0; i < 2; ++i) {
          foreach_list_typed(nir_cf_node, child, node, lists[i]) {
-            if (!cf_node_is_pure_read_only_bounded(child, instrs))
+            if (!cf_node_is_pure_read_only_bounded(child, instrs, limit))
                return false;
          }
       }
@@ -335,7 +336,7 @@ cf_node_is_pure_read_only_bounded(nir_cf_node *node, unsigned *instrs)
          default:
             return false;
          }
-         if (++(*instrs) > MAX_HOIST_ACROSS_IF_INSTRS)
+         if (++(*instrs) > limit)
             return false;
       }
       return true;
@@ -349,10 +350,10 @@ cf_node_is_pure_read_only_bounded(nir_cf_node *node, unsigned *instrs)
  * lane-mask-dependent operations, or excessive body size, so hoisting
  * independent loads across it preserves semantics without blowing live ranges. */
 static bool
-cf_node_is_pure_read_only(nir_cf_node *node)
+cf_node_is_pure_read_only(nir_cf_node *node, unsigned limit)
 {
    unsigned instrs = 0;
-   return cf_node_is_pure_read_only_bounded(node, &instrs);
+   return cf_node_is_pure_read_only_bounded(node, &instrs, limit);
 }
 
 /* Match `cond` as `a != b` (or `!(a == b)`). */
@@ -897,7 +898,7 @@ def_dwords(const nir_def *def)
  * `if`s in the same CF list so consecutive unrolled iterations issue their
  * loads together before any control-flow wait barrier. */
 static bool
-hoist_independent_blocks_in_list(struct exec_list *list)
+hoist_independent_blocks_in_list(struct exec_list *list, unsigned limit)
 {
    bool progress = false;
 
@@ -905,11 +906,11 @@ hoist_independent_blocks_in_list(struct exec_list *list)
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         progress |= hoist_independent_blocks_in_list(&nif->then_list);
-         progress |= hoist_independent_blocks_in_list(&nif->else_list);
+         progress |= hoist_independent_blocks_in_list(&nif->then_list, limit);
+         progress |= hoist_independent_blocks_in_list(&nif->else_list, limit);
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= hoist_independent_blocks_in_list(&loop->body);
+         progress |= hoist_independent_blocks_in_list(&loop->body, limit);
       }
    }
 
@@ -936,13 +937,13 @@ hoist_independent_blocks_in_list(struct exec_list *list)
          nir_cf_node_as_block(nir_cf_node_prev(&first_if->cf_node));
       if (prev_block->dom_pre_index == UINT32_MAX ||
           nir_block_ends_in_jump(prev_block) ||
-          !cf_node_is_pure_read_only(&first_if->cf_node)) {
+          !cf_node_is_pure_read_only(&first_if->cf_node, limit)) {
          node = nir_cf_node_next(node);
          continue;
       }
 
       nir_if *next_if = nir_cf_node_as_if(next_if_node);
-      if (!cf_node_is_pure_read_only(&next_if->cf_node)) {
+      if (!cf_node_is_pure_read_only(&next_if->cf_node, limit)) {
          node = cur;
          continue;
       }
@@ -961,7 +962,7 @@ hoist_independent_blocks_in_list(struct exec_list *list)
             if (!next_if_node || next_if_node->type != nir_cf_node_if)
                break;
             next_if = nir_cf_node_as_if(next_if_node);
-            if (!cf_node_is_pure_read_only(&next_if->cf_node))
+            if (!cf_node_is_pure_read_only(&next_if->cf_node, limit))
                break;
          }
 
@@ -2043,8 +2044,8 @@ cf_list_scan_ifs(struct exec_list *list, bool in_fuse_outer,
    return has_loop;
 }
 
-bool
-agx_nir_opt_guard_chains(nir_shader *shader)
+static bool
+opt_guard_chains(nir_shader *shader, unsigned limit)
 {
    bool pre_progress = false;
    bool any_coalesce_cand = false;
@@ -2071,7 +2072,7 @@ agx_nir_opt_guard_chains(nir_shader *shader)
       }
 
       if (scan.has_adjacent_ifs &&
-          hoist_independent_blocks_in_list(&impl->body)) {
+          hoist_independent_blocks_in_list(&impl->body, limit)) {
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_none);
       }
@@ -2110,4 +2111,16 @@ agx_nir_opt_guard_chains(nir_shader *shader)
    }
 
    return pre_progress || coalesce_progress;
+}
+
+bool
+agx_nir_opt_guard_chains(nir_shader *shader)
+{
+   return opt_guard_chains(shader, MAX_HOIST_ACROSS_IF_INSTRS);
+}
+
+bool
+agx_nir_opt_guard_chains_wide(nir_shader *shader)
+{
+   return opt_guard_chains(shader, MAX_UNROLLED_IF_INSTRS);
 }

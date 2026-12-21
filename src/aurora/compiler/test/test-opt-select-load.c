@@ -335,7 +335,8 @@ test_fold_different_base_same_index(void)
 }
 
 static void
-test_ray_constant_bases(const uint8_t *module, bool nested, bool same_base)
+test_ray_constant_bases(const uint8_t *module, bool nested, bool same_base,
+                        bool uniform_cond, bool loop)
 {
    const nir_shader_compiler_options opts = {
       .max_unroll_iterations_nested = nested ? 4 : 0,
@@ -348,9 +349,17 @@ test_ray_constant_bases(const uint8_t *module, bool nested, bool same_base)
              sizeof(b.shader->info.source_blake3));
 
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
-   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 0), 0);
+   nir_def *value = uniform_cond ? nir_load_preamble(&b, 1, 32, .base = 8)
+                                 : nir_channel(&b, gid, 0);
+   nir_def *cond = nir_ine_imm(&b, value, 0);
    nir_def *a = nir_load_preamble(&b, 1, 64, .base = 0);
    nir_def *z = same_base ? a : nir_load_preamble(&b, 1, 64, .base = 4);
+   if (loop) {
+      nir_push_loop(&b);
+      nir_def *coord = nir_trim_vector(&b, gid, 2);
+      make_tex2d(&b, nir_texop_txf, coord, 0);
+      make_tex2d(&b, nir_texop_txf, coord, 1);
+   }
    nir_def *lt = nir_load_constant_agx(&b, 4, 32, a, nir_imm_int(&b, 0),
                                        .format = PIPE_FORMAT_R32_UINT);
    nir_def *lf = nir_load_constant_agx(&b, 4, 32, z, nir_imm_int(&b, 4),
@@ -358,8 +367,14 @@ test_ray_constant_bases(const uint8_t *module, bool nested, bool same_base)
    nir_store_global(&b, nir_bcsel(&b, cond, lt, lf), a, .write_mask = 0xf,
                     .align_mul = 4);
 
+   if (loop) {
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+
    nir_validate_shader(b.shader, "before ray constant bases");
-   const bool fold = !module || !nested || same_base;
+   const bool fold = same_base ||
+                     ((!loop || uniform_cond) && (!module || !nested));
    CHECK(agx_nir_opt_select_load(b.shader) == fold);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "after ray constant bases");
@@ -390,8 +405,12 @@ test_ray_select_policy(void)
    const uint8_t *modules[] = {ray3, ray4, NULL};
    for (unsigned i = 0; i < ARRAY_SIZE(modules); ++i) {
       for (unsigned nested = 0; nested < 2; ++nested) {
-         test_ray_constant_bases(modules[i], nested, false);
-         test_ray_constant_bases(modules[i], nested, true);
+         for (unsigned uniform = 0; uniform < 2; ++uniform) {
+            for (unsigned loop = 0; loop < 2; ++loop) {
+               test_ray_constant_bases(modules[i], nested, false, uniform, loop);
+               test_ray_constant_bases(modules[i], nested, true, uniform, loop);
+            }
+         }
       }
    }
 }

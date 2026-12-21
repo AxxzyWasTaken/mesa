@@ -45,6 +45,7 @@ struct agx_shader_profile {
    bool pairs_only;
    bool volume_shadow, skin_shadow;
    bool keep_order, guard_descriptor;
+   bool keep_light_phi;
 };
 
 const struct agx_shader_profile *agx_shader_profile(const nir_shader *nir);
@@ -73,4 +74,5 @@ void agx_opt_profile_nir(nir_shader *nir);
 void agx_schedule_profile(agx_context *ctx,
                           const struct agx_shader_profile *profile);
 bool agx_remat_profile(agx_context *ctx, enum agx_profile_remat group);
+bool agx_interleave_ray_checks(agx_block *block, agx_instr *first);
 bool agx_fill_ray_step(agx_context *ctx, unsigned rays);

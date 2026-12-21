@@ -152,6 +152,115 @@ TEST(ShaderProfile, SkinnedShadowRequiresExactVertexModule)
    ralloc_free(nir);
 }
 
+TEST(ShaderProfile, TransparentFillPreservesQuadDependencies)
+{
+   for (bool barrier : {false, true}) {
+      SCOPED_TRACE(barrier);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *xy = agx_collect_to(b, coord, 2);
+      xy->src[0] = xy->src[1] = x;
+      auto sample = [&](unsigned i, unsigned channels) {
+         return agx_texture_sample_to(
+            b, agx_vec_temp(ctx, AGX_SIZE_32, channels), coord, agx_immediate(0),
+            agx_immediate(i), agx_immediate(0), agx_immediate(0), agx_null(),
+            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, BITFIELD_MASK(channels), false,
+            false, false, AGX_GATHER_NONE, false);
+      };
+      sample(0, 1);
+      agx_instr *a = sample(1, 2);
+      agx_instr *split = agx_split(b, 2, a->dest[0]);
+      split->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+      split->dest[1] = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *z = sample(2, 1);
+      agx_instr *use = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                   split->dest[0], z->dest[0]);
+      agx_instr *dx = agx_dfdx_to(b, agx_temp(ctx, AGX_SIZE_32), x);
+      if (barrier)
+         agx_unit_test(b, x);
+      agx_instr *dy = agx_dfdy_to(b, agx_temp(ctx, AGX_SIZE_32), use->dest[0]);
+      agx_unit_test(b, dy->dest[0]);
+
+      struct agx_shader_profile profile = {};
+      profile.kind = AGX_PROFILE_TRANSPARENT;
+      agx_schedule_profile(ctx, &profile);
+      EXPECT_EQ(a->link.next, &split->link);
+      EXPECT_EQ(split->link.next, &z->link);
+      EXPECT_EQ(z->link.next, barrier ? &use->link : &dx->link);
+      if (!barrier) {
+         EXPECT_EQ(dx->link.next, &use->link);
+         EXPECT_EQ(use->link.next, &dy->link);
+      }
+      ralloc_free(mem);
+   }
+}
+
+TEST(ShaderProfile, TransparentVolumeUniformDoesNotSplitArithmetic)
+{
+   for (bool uniform : {false, true}) {
+      SCOPED_TRACE(uniform);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+
+      /* Neither side of the move is long enough to schedule on its own. */
+      agx_index y = x;
+      for (unsigned i = 0; i < 6; ++i)
+         y = agx_fadd(b, y, x);
+      agx_instr *move = agx_mov_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                   uniform ? agx_uniform(2, AGX_SIZE_32) : x);
+      agx_instr *use = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                   move->dest[0], y);
+      agx_index z = agx_rcp(b, x);
+      agx_instr *first = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), z, x);
+      z = agx_log2(b, first->dest[0]);
+      agx_unit_test(b, agx_fmul(b, z, use->dest[0]));
+
+      struct agx_shader_profile profile = {};
+      profile.kind = AGX_PROFILE_TRANSPARENT;
+      profile.special = 8;
+      profile.simple = 2;
+      profile.priority = 12;
+      agx_schedule_profile(ctx, &profile);
+
+      unsigned pos = 0, moved = 0, used = 0, rcp = 0, consumed = 0;
+      agx_foreach_instr_global(ctx, I) {
+         ++pos;
+         if (I == move)
+            moved = pos;
+         if (I == use)
+            used = pos;
+         if (I->op == AGX_OPCODE_RCP)
+            rcp = pos;
+         if (I == first)
+            consumed = pos;
+      }
+      EXPECT_LT(moved, used);
+      if (uniform) {
+         EXPECT_LT(rcp, moved);
+         EXPECT_GT(consumed - rcp, 1u);
+      } else {
+         EXPECT_GT(rcp, used);
+         EXPECT_EQ(consumed, rcp + 1);
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(ShaderProfile, FillRayStepRespectsSampleDependencies)
 {
    for (unsigned rays : {3u, 4u}) {
@@ -213,6 +322,140 @@ TEST(ShaderProfile, FillRayStepRespectsSampleDependencies)
             EXPECT_EQ(literal[i]->link.next, &consume[i]->link);
          }
       }
+      ralloc_free(mem);
+   }
+}
+
+TEST(ShaderProfile, RayDepthsStayAfterTheirInputs)
+{
+   enum Mode { Independent, HitInput, SampleInput, ShortBlock };
+   for (Mode mode : {Independent, HitInput, SampleInput, ShortBlock}) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      agx_block *header = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *mid = agx_test_block(ctx);
+      agx_block *tail = agx_test_block(ctx);
+      agx_block *next = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(header, exit);
+      agx_block_add_successor(header, mid);
+      agx_block_add_successor(mid, tail);
+      agx_block_add_successor(tail, exit);
+      agx_block_add_successor(tail, next);
+
+      b->cursor = agx_after_block(header);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *xy = agx_collect_to(b, coord, 2);
+      xy->src[0] = xy->src[1] = x;
+      agx_index t[4];
+      for (unsigned j = 0; j < 4; ++j) {
+         t[j] = agx_temp(ctx, AGX_SIZE_32);
+         agx_texture_sample_to(b, t[j], coord, agx_immediate(0),
+                               agx_immediate(j), agx_immediate(0),
+                               agx_immediate(0), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 1, false, false, false,
+                               AGX_GATHER_NONE, false);
+      }
+      auto fma = [&](agx_index a, agx_index c) {
+         return agx_ffma_to(b, agx_temp(ctx, AGX_SIZE_32), a, a, c);
+      };
+      agx_instr *first = fma(t[0], x);
+      agx_instr *d1 = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), x, x);
+      agx_instr *hit = fma(t[1], d1->dest[0]);
+      agx_instr *d2 = fma(x, x);
+      agx_instr *second = fma(t[2], d2->dest[0]);
+      agx_instr *d3 = nullptr;
+      if (mode != ShortBlock) {
+         agx_index input = mode == HitInput ? hit->dest[0] :
+                           mode == SampleInput ? t[3] : x;
+         d3 = fma(x, input);
+         fma(t[3], d3->dest[0]);
+      }
+
+      b->cursor = agx_after_block(tail);
+      fma(x, x);
+      agx_instr *prefix = fma(x, x);
+      EXPECT_TRUE(agx_fill_ray_step(ctx, 3));
+      EXPECT_EQ(hit->link.next, &d2->link);
+      EXPECT_EQ(d2->link.next, &second->link);
+      if (mode == Independent) {
+         EXPECT_EQ(prefix->link.next, &d1->link);
+         EXPECT_EQ(d1->link.next, &d3->link);
+         EXPECT_EQ(d3->link.next, &first->link);
+         EXPECT_EQ(first->link.next, &hit->link);
+      } else {
+         EXPECT_EQ(prefix->link.next, &first->link);
+         EXPECT_EQ(first->link.next, &d1->link);
+         if (d3) {
+            EXPECT_EQ(second->link.next, &d3->link);
+         }
+      }
+      ralloc_free(mem);
+   }
+}
+
+TEST(ShaderProfile, InterleaveSecondaryRayChecks)
+{
+   enum Mode { Valid, CrossedHit, CrossedBound, Staging, ShortBlock };
+   for (Mode mode : {Valid, CrossedHit, CrossedBound, Staging, ShortBlock}) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      agx_block *block = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      auto temp = [&]() { return agx_temp(ctx, AGX_SIZE_32); };
+      auto half = [&]() { return agx_temp(ctx, AGX_SIZE_16); };
+      auto hit = [&](agx_index d) { return agx_ffma_to(b, temp(), x, x, d); };
+      auto mag = [&](agx_instr *t) {
+         return agx_fadd_to(b, temp(), agx_abs(t->dest[0]), agx_zero());
+      };
+      auto minimum = [&](agx_instr *a, agx_instr *c) {
+         return agx_fcmpsel_to(b, temp(), a->dest[0], c->dest[0],
+                               a->dest[0], c->dest[0], AGX_FCOND_LT);
+      };
+
+      agx_instr *h3 = hit(x);
+      agx_instr *d2 = hit(x);
+      agx_instr *h2 = hit(d2->dest[0]);
+      agx_instr *d1 = agx_fadd_to(b, temp(), x, x);
+      agx_instr *h1 = hit(d1->dest[0]);
+      agx_instr *m3 = mag(mode == CrossedHit ? h2 : h3);
+      agx_instr *m2 = mag(h2);
+      agx_instr *h0 = hit(x);
+      agx_instr *m32 = minimum(m3, m2);
+      agx_instr *m0 = mag(h0);
+      agx_instr *m320 = minimum(m32, m0);
+      agx_instr *m1 = mag(h1);
+      agx_instr *dist = minimum(m320, m1);
+      agx_instr *test = agx_fcmp_to(b, half(), dist->dest[0], x,
+                                    AGX_FCOND_LT, false);
+      agx_instr *imm = agx_mov_imm_to(b, temp(), 0xcffffff);
+      agx_index src = mode == CrossedBound ? imm->dest[0] : x;
+      agx_instr *offset = agx_iadd_to(b, temp(), src, x, 0);
+      agx_instr *cmp = agx_icmp_to(b, half(), offset->dest[0], imm->dest[0],
+                                   AGX_ICOND_ULT, false);
+      agx_instr *limit = agx_icmpsel_to(b, half(), x, x, cmp->dest[0],
+                                        agx_zero(), AGX_ICOND_UEQ);
+      if (mode == Staging)
+         m1->agx3_tex_coord_stage = true;
+      agx_instr *advance = mode == ShortBlock ? nullptr : hit(x);
+
+      agx_instr *original[] = {h3, d2, h2, d1, h1, m3, m2, h0, m32, m0,
+                               m320, m1, dist, test, imm, offset, cmp, limit,
+                               advance};
+      agx_instr *scheduled[] = {h3, d2, m3, h2, d1, h1, m2, m1, m32, h0,
+                                offset, m0, imm, cmp, m320, limit, dist,
+                                advance, test};
+      EXPECT_EQ(agx_interleave_ray_checks(block, h3), mode == Valid);
+      agx_instr **expected = mode == Valid ? scheduled : original;
+      unsigned count = ARRAY_SIZE(original) - (mode == ShortBlock);
+      for (unsigned i = 1; i < count; ++i)
+         EXPECT_EQ(expected[i - 1]->link.next, &expected[i]->link);
+      EXPECT_EQ(agx_last_instr(block), expected[count - 1]);
       ralloc_free(mem);
    }
 }

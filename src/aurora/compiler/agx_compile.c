@@ -16150,7 +16150,18 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * kernel is smaller without it. */
    if (!single_block && (byte_indices || m5)) {
       bool guarded = false;
-      NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
+      /* The full compiler can pair the independent reads exposed across
+       * large, unrolled read-only branches. Keep the ordinary budget for
+       * fast variants, which are more likely to spill the extra live values.
+       */
+      const struct agx_shader_profile *profile = agx_shader_profile(nir);
+      if (m5 && !fast_compile &&
+          (profile->kind == AGX_PROFILE_LIGHT ||
+           profile->remat == AGX_REMAT_COMPOSITE ||
+           nir->info.stage == MESA_SHADER_VERTEX))
+         NIR_PASS(guarded, nir, agx_nir_opt_guard_chains_wide);
+      else
+         NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
       if (guarded) {
          NIR_PASS(_, nir, nir_opt_algebraic);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -16436,14 +16447,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * algebraic/constant-folding/copy-prop/CSE/DCE to a fixpoint, leaving the
     * shader CSE/DCE-clean on return.
     */
-   const bool skip_heavy_pre_preamble = fast_compile && !pre_preamble_blob;
-   if (!skip_heavy_pre_preamble &&
-       nir_opt_reassociate_loop(
+   if (nir_opt_reassociate_loop(
           nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
-   if (has_loops && !skip_heavy_pre_preamble) {
+   if (has_loops) {
       agx_factor_loop_mac(nir);
 
       bool fma_reassoc = false;
@@ -16464,7 +16473,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
-   if (m5 && !g18_scans && !skip_heavy_pre_preamble) {
+   if (m5 && !g18_scans) {
       bool affine_sel = false;
       NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
       if (affine_sel) {
@@ -24040,8 +24049,11 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * generic nir_move_alu, because agx_nir_opt_sink_branch_alu() guards
        * implicit-derivative texture and quad/subgroup uses per consumer.
        */
-      if (!post_lower)
-         NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu);
+      if (!post_lower) {
+         bool keep_light_phi = m5 && nir->info.stage == MESA_SHADER_COMPUTE &&
+                               agx_shader_profile(nir)->keep_light_phi;
+         NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu, keep_light_phi);
+      }
    }
    /* Local-memory offsets are narrowed before the key-dependent optimizer so
     * conversion lowering and cleanup remain part of the normal pipeline.

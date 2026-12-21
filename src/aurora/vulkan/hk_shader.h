@@ -9,6 +9,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_texture_loop.h"
 #include "poly/nir/poly_nir.h"
 #include "util/disk_cache.h"
 #include "util/hash_table.h"
@@ -491,27 +492,7 @@ struct hk_fast_link_key_fs {
 static inline bool
 hk_compute_has_texture_loop(const nir_shader *nir)
 {
-   if (nir->info.stage != MESA_SHADER_COMPUTE)
-      return false;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         const nir_cf_node *parent = block->cf_node.parent;
-         while (parent && parent->type == nir_cf_node_if)
-            parent = parent->parent;
-         if (!parent || parent->type != nir_cf_node_loop)
-            continue;
-
-         unsigned samples = 0;
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex &&
-                !nir_tex_instr_is_query(nir_instr_as_tex(instr)) &&
-                ++samples == 2)
-               return true;
-         }
-      }
-   }
-   return false;
+   return agx_compute_has_texture_loop(nir);
 }
 
 struct hk_shader {

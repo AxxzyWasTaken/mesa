@@ -7,6 +7,7 @@
 #include "util/u_math.h"
 #include "agx_nir.h"
 #include "agx_shader_profile.h"
+#include "agx_texture_loop.h"
 #include "nir.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
@@ -476,7 +477,7 @@ try_opt_select_tex(nir_builder *b, nir_alu_instr *alu, nir_scalar norm_cond,
 }
 
 static bool
-opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+opt_select_load(nir_builder *b, nir_alu_instr *alu, void *data)
 {
    if (alu->op != nir_op_bcsel || list_is_empty(&alu->def.uses))
       return false;
@@ -604,6 +605,17 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
        agx_profile_ray(b->shader))
       return false;
 
+   /* In texture loops, keep uniform reads eligible for the preamble.
+    * Selecting the base per lane can otherwise leave both address math
+    * and a divergent memory operation live alongside the samples. */
+   if (diff_base && load_t->intrinsic == nir_intrinsic_load_constant_agx &&
+       *(const bool *)data) {
+      nir_metadata_require(b->impl, nir_metadata_divergence);
+      if (norm_cond.def->divergent && !load_t->def.divergent &&
+          !load_f->def.divergent)
+         return false;
+   }
+
    /* Both loads dominate the select, so a base/index selected here does too. */
    b->cursor = nir_before_instr(&alu->instr);
    nir_def *c = nir_channel(b, norm_cond.def, norm_cond.comp);
@@ -640,6 +652,7 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 bool
 agx_nir_opt_select_load(nir_shader *shader)
 {
+   bool protect_uniform = shader->options && agx_compute_has_texture_loop(shader);
    return nir_shader_alu_pass(shader, opt_select_load,
-                              nir_metadata_control_flow, NULL);
+                              nir_metadata_control_flow, &protect_uniform);
 }

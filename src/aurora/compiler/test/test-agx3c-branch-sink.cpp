@@ -768,6 +768,27 @@ make_tex2d(nir_builder *b, nir_texop op, nir_def *coord)
    return &tex->def;
 }
 
+TEST(Agx3cBranchSink, PreserveIndependentComputeFetches)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "compute-fetch-pair");
+   b.shader->info.workgroup_size[0] = 32;
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *a = make_tex2d(&b, nir_texop_txf, nir_vec2(&b, tid, tid));
+   nir_def *z = make_tex2d(&b, nir_texop_txf,
+                            nir_vec2(&b, tid, nir_imm_int(&b, 1)));
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   make_store_global(&b, nir_channel(&b, z, 0), base, 4);
+   nir_pop_if(&b, NULL);
+   make_store_global(&b, nir_channel(&b, a, 0), nir_iadd_imm(&b, base, 4), 4);
+
+   agx_nir_opt_sink_conditional_loads(b.shader);
+   nir_validate_shader(b.shader, "after compute fetch pair");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(z)));
+   ralloc_free(b.shader);
+}
+
 TEST(Agx3cBranchSink, SinkConditionalLoadsHandlesSharedAndImageLoadsAndHazards)
 {
    /* 1. Shared load + dependent txf cascade-sink into the consuming if arm. */

@@ -3184,3 +3184,44 @@ TEST_F(HoistLoads, Agx3BFragmentNonCliffUnhoistRecoversOccupancy)
    EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
              agx_occupancy_for_register_count(128).max_threads);
 }
+
+TEST_F(HoistLoads, FogKeepsTextureLoadsInReductionOrder)
+{
+   static const uint8_t module[32] = {
+      0xfb, 0x7b, 0xc8, 0xe9, 0x96, 0xab, 0xc0, 0x8e,
+      0xb4, 0xc0, 0xf4, 0xa2, 0x5c, 0xad, 0xfb, 0x6b,
+      0xa0, 0xf6, 0xc8, 0x93, 0x01, 0xf7, 0x21, 0x07,
+      0xd7, 0xde, 0x04, 0xaf, 0x8f, 0x2d, 0x9c, 0x29,
+   };
+   for (bool fog : {false, true}) {
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      nir_builder n = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fog");
+      n.shader->info.internal = false;
+      if (fog)
+         memcpy(n.shader->info.source_blake3, module, sizeof(module));
+      b->shader->nir = n.shader;
+
+      agx_index coords = agx_uniform(0, AGX_SIZE_64);
+      auto tap = [&]() {
+         agx_instr *I = agx_texture_sample_to(
+            b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+            agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD,
+            0x1, false, false, false, AGX_GATHER_NONE, false);
+         I->op = AGX_OPCODE_TEXTURE_LOAD;
+         return I;
+      };
+      agx_instr *first = tap();
+      agx_index alu = agx_fadd(b, first->dest[0], first->dest[0]);
+      agx_instr *second = tap();
+      agx_unit_test(b, agx_fadd(b, alu, second->dest[0]));
+      ASSERT_TRUE(agx_hoist_loads(b->shader));
+      EXPECT_EQ(fog ? first->link.next : second->link.next,
+                fog ? &second->link : &first->link);
+      ralloc_free(n.shader);
+   }
+}

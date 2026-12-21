@@ -5171,6 +5171,22 @@ agx_ilp_schedule(agx_context *ctx)
       const bool agx3_cs_subpeak_small =
          (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
          agx3_cs_step_ra_cap > 0;
+
+      /* One sample and one buffer read in the fog shader fall below both
+       * batching thresholds. Fill their latency with independent arithmetic
+       * using the dependency scheduler, without a sample hoist window.
+       * Allow four more scalar values locally within the occupancy step.
+       */
+      if (samples == 1 && device_loads == 1 && loads == 1 && m5_compute &&
+          agx3_cs_subpeak_small && !in_loop[block->index] && !ctx->ra_budget_cut &&
+          ra_size16 && agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG &&
+          ilp_schedule_block(
+             ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+             8, agx3_cs_step_ra_cap, ra_size16, false, true, 0, 0, false, false,
+             false, false, false, false, false, false, false, true, false,
+             &dag_state))
+         continue;
+
       const bool small_loop_loads =
          compute_loads && in_loop[block->index] &&
          loads >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
@@ -7181,6 +7197,11 @@ agx_hoist_loads(agx_context *ctx)
    const bool keep_other_base_order =
       agx3 && ctx->stage != MESA_SHADER_VERTEX;
    const bool hoist_tex = agx3 && !ctx->is_preamble;
+   const bool keep_tex_order =
+      hoist_tex && ctx->stage == MESA_SHADER_COMPUTE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && !ctx->key->fast_compile &&
+      agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG;
    const unsigned chain_limit = agx3 ? 8u : 4u;
    bool moved = false;
    const unsigned hoist_window =
@@ -7306,6 +7327,14 @@ agx_hoist_loads(agx_context *ctx)
          for (agx_instr *P = list_entry(I->link.prev, agx_instr, link);
               &P->link != &block->instructions && n < hoist_window;
               P = list_entry(P->link.prev, agx_instr, link), ++n) {
+
+            /* The fog reduction consumes its taps in issue order. Still
+             * hoist each tap over ALU, without reversing the stream and
+             * putting the first tap just before its comparison.
+             */
+            if (keep_tex_order && I->op == AGX_OPCODE_TEXTURE_LOAD &&
+                P->op == AGX_OPCODE_TEXTURE_LOAD)
+               break;
 
             bool dep = false;
             for (unsigned ci = 0; ci < chain_len && !dep; ++ci) {
@@ -9589,6 +9618,12 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
             case AGX_OPCODE_GET_SR:
                valid &= I->sr == AGX_SR_INPUT_SAMPLE_MASK;
                break;
+            /* Derivatives read the current quad. This straight-line region
+             * cannot change coverage, and the same SSA dependency check
+             * below keeps sample-dependent derivatives after their inputs.
+             */
+            case AGX_OPCODE_DFDX:
+            case AGX_OPCODE_DFDY:
             case AGX_OPCODE_INTERP_AGX3:
             case AGX_OPCODE_PERSP_MUL_AGX3:
             case AGX_OPCODE_PERSP_RCP_AGX3:
@@ -9744,6 +9779,18 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
                case AGX_OPCODE_RSQRT:
                case AGX_OPCODE_SRSQRT:
                   latency[n] = delay;
+                  break;
+               case AGX_OPCODE_MOV:
+                  /* The transparency shader builds independent volume sample
+                   * coordinates. A scalar read from an immutable uniform can
+                   * travel with its consumers while the reciprocal runs.
+                   */
+                  keep = profile->kind == AGX_PROFILE_TRANSPARENT &&
+                         I->nr_srcs == 1 &&
+                         I->src[0].type == AGX_INDEX_UNIFORM &&
+                         I->src[0].size == AGX_SIZE_32 &&
+                         I->src[0].channels_m1 == 0;
+                  latency[n] = simple;
                   break;
                case AGX_OPCODE_FMUL:
                case AGX_OPCODE_FADD:
@@ -10146,6 +10193,117 @@ join_ray_checks(agx_context *ctx, agx_block *block, agx_block *mid,
    return true;
 }
 
+/* Four depth tests alternate with three ray depth calculations. Pull the
+ * first and last independent depths ahead of the first test. Leaving the
+ * middle one in place limits live ranges in the register-capped retry.
+ */
+static void
+schedule_ray_depths(agx_block *block, agx_instr *first,
+                    const agx_index result[4])
+{
+   agx_instr *ops[6];
+   struct list_head *p = &first->link;
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); ++i, p = p->next) {
+      if (p == &block->instructions)
+         return;
+
+      agx_instr *I = list_entry(p, agx_instr, link);
+      if (I->op != (i == 1 ? AGX_OPCODE_FADD : AGX_OPCODE_FFMA) ||
+          !remat_chain_is_pure_alu(I, false))
+         return;
+
+      ops[i] = I;
+      if (i != 1 && i != 5)
+         continue;
+
+      /* Neither depth may consume a sample or cross its producer. */
+      agx_foreach_ssa_src(I, s) {
+         for (unsigned j = 0; j < 4; ++j) {
+            if (I->src[s].value == result[j].value)
+               return;
+         }
+         for (unsigned j = 0; j < i; ++j) {
+            if (I->src[s].value == ops[j]->dest[0].value)
+               return;
+         }
+      }
+   }
+
+   list_del(&ops[1]->link);
+   list_addtail(&ops[1]->link, &first->link);
+   list_del(&ops[5]->link);
+   list_addtail(&ops[5]->link, &first->link);
+}
+
+/* Once the two exits are joined, the hit reduction and bounds checks
+ * are independent scalar work in the same block. Interleave them on the
+ * short interior steps. Start reducing earlier hits before consuming the
+ * last sample, then fill the compare chain with bounds arithmetic.
+ */
+bool
+agx_interleave_ray_checks(agx_block *block, agx_instr *first)
+{
+   static const enum agx_opcode shape[] = {
+      /* Four hits, their absolute values and the minimum distance. */
+      AGX_OPCODE_FFMA, AGX_OPCODE_FFMA, AGX_OPCODE_FFMA, AGX_OPCODE_FADD,
+      AGX_OPCODE_FFMA, AGX_OPCODE_FADD, AGX_OPCODE_FADD, AGX_OPCODE_FFMA,
+      AGX_OPCODE_FCMPSEL, AGX_OPCODE_FADD, AGX_OPCODE_FCMPSEL,
+      AGX_OPCODE_FADD, AGX_OPCODE_FCMPSEL, AGX_OPCODE_FCMP,
+      /* Bounds on the next point. */
+      AGX_OPCODE_MOV_IMM, AGX_OPCODE_IADD, AGX_OPCODE_ICMP,
+      AGX_OPCODE_ICMPSEL, AGX_OPCODE_FFMA,
+   };
+   static const uint8_t order[] = {
+      0, 1, 5, 2, 3, 4, 6, 11, 8, 7, /* First minimum, then last hit */
+      15, 9, 14, 16, 10, 17, 12, 18, 13, /* Alternate bounds and hits */
+   };
+   static_assert(ARRAY_SIZE(order) == ARRAY_SIZE(shape), "Incomplete step");
+
+   agx_instr *ops[ARRAY_SIZE(shape)];
+   struct list_head *pos = &first->link;
+   for (unsigned i = 0; i < ARRAY_SIZE(shape); ++i, pos = pos->next) {
+      if (pos == &block->instructions)
+         return false;
+
+      agx_instr *I = list_entry(pos, agx_instr, link);
+      if (I->op != shape[i])
+         return false;
+
+      if (I->op == AGX_OPCODE_MOV_IMM) {
+         if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].memory || agx_channels(I->dest[0]) != 1 ||
+             I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+             I->agx3_tex_coord_start)
+            return false;
+      } else if (!remat_chain_is_pure_alu(I, false)) {
+         return false;
+      }
+      ops[i] = I;
+   }
+
+   /* An opcode match alone does not guarantee independence. Check every
+    * reversed pair against SSA before touching the list.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      agx_instr *I = ops[order[i]];
+      for (unsigned j = i + 1; j < ARRAY_SIZE(order); ++j) {
+         if (order[j] > order[i])
+            continue;
+         agx_foreach_ssa_src(I, s) {
+            if (I->src[s].value == ops[order[j]]->dest[0].value)
+               return false;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      agx_instr *I = ops[order[i]];
+      list_del(&I->link);
+      list_addtail(&I->link, pos);
+   }
+   return true;
+}
+
 /* The first sample of a ray step is immediately consumed even though the
  * next point and bounds depend only on loop inputs. Move pure scalar work
  * into that gap. Keep both exits and all texture operations in place. */
@@ -10242,7 +10400,14 @@ agx_fill_ray_step(agx_context *ctx, unsigned rays)
          list_addtail(&prefix[i]->link, &first->link);
          progress = true;
       }
+      /* Only the primary step advances both coordinates with FMAs. */
+      if (amount >= 2 && prefix[0]->op == AGX_OPCODE_FFMA &&
+          prefix[1]->op == AGX_OPCODE_FFMA)
+         schedule_ray_depths(block, first, result);
+
       if (join_ray_checks(ctx, block, mid, tail)) {
+         if (amount == 1 && count == ARRAY_SIZE(prefix))
+            agx_interleave_ray_checks(block, first);
          progress = true;
       }
    }
