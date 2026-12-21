@@ -1027,9 +1027,229 @@ test_g18g_msaa_native_spills(void)
    return true;
 }
 
+static bool
+test_agx3_16bit_tilebuffer_lowering(void)
+{
+   static const struct {
+      const char *name;
+      enum agx_chip chip;
+      enum pipe_format format;
+      uint8_t colormask;
+      bool additive;
+      bool g18_native_mixed;
+      unsigned expected_load_bits;
+      unsigned expected_store_bits;
+   } cases[] = {
+      /* Zero-masked 16-bit outputs must preserve the tile at its native
+       * precision/width instead of inheriting the discarded 16-bit output. */
+      {"G17P RGBA32F zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0x0, false, false, 32, 32},
+      {"G17G RGBA32F zero-mask 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0x0, false, false, 32, 32},
+      {"G18G RGBA32F zero-mask 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0x0, false, false, 32, 32},
+      {"G17P RGBA32UI zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R32G32B32A32_UINT, 0x0, false, false, 32, 32},
+      {"G17P RGB10A2 zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0x0, false, false, 32, 32},
+      {"G17G RGB10A2 zero-mask 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0x0, false, false, 32, 32},
+      {"G18G RGB10A2 zero-mask 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0x0, false, false, 32, 32},
+      {"G17P RGB9E5 zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0x0, false, false, 32, 32},
+      {"G17G RGB9E5 zero-mask 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0x0, false, false, 32, 32},
+      {"G17P RGBA16_UNORM zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R16G16B16A16_UNORM, 0x0, false, false, 32, 32},
+      /* Pure half-float zero-mask preservation stays raw 16-bit. */
+      {"G17P RGBA16F zero-mask 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R16G16B16A16_FLOAT, 0x0, false, false, 16, 16},
+      /* 16-bit blended loads and stores on 32-bit, packed-float, and RGB10A2 tiles. */
+      {"G17P RGBA32F blend 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, true, false, 32, 32},
+      {"G17G RGBA32F blend 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G RGBA32F blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R32G32B32A32_FLOAT, 0xf, true, false, 32, 32},
+      {"G17P RGB9E5 store 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, false, false, 0, 32},
+      {"G17G RGB9E5 store 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, false, false, 0, 32},
+      {"G17P RGB9E5 blend 16-bit", AGX_CHIP_G17P,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, true, false, 32, 32},
+      {"G17G RGB9E5 blend 16-bit", AGX_CHIP_G17G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G R11G11B10 store 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R11G11B10_FLOAT, 0xf, false, false, 0, 32},
+      {"G18G R11G11B10 blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R11G11B10_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G RGB9E5 store 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, false, false, 0, 32},
+      {"G18G RGB9E5 blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R9G9B9E5_FLOAT, 0xf, true, false, 32, 32},
+      {"G18G RGB10A2 blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0xf, true, false, 32, 16},
+      {"G18G RGB10A2 native-mixed blend 16-bit", AGX_CHIP_G18G,
+       PIPE_FORMAT_R10G10B10A2_UNORM, 0xf, true, true, 32, 16},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const bool g18g = agx_chip_is_agx3d(cases[i].chip);
+      struct agx_fs_epilog_key key = {
+         .link.loc_written = BITFIELD_BIT(0),
+         .link.size_32 = 0,
+         .link.colour_comps = 0x4,
+         .nr_samples = 1,
+         .g18_native_mixed = cases[i].g18_native_mixed,
+      };
+      agx_fs_epilog_apply_device_policy(cases[i].chip, &key);
+      memset(key.remap, -1, sizeof(key.remap));
+      key.remap[0] = 0;
+      key.rt_formats[0] = cases[i].format;
+      key.blend.rt[0].colormask = cases[i].colormask;
+      key.blend.rt[0].mode = blend_mode(cases[i].additive);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", cases[i].name);
+      agx_nir_fs_epilog(&b, &key);
+      nir_validate_shader(b.shader, cases[i].name);
+
+      unsigned loads = 0, stores = 0;
+      unsigned load_bits = 0, store_bits = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+               loads++;
+               load_bits = intr->def.bit_size;
+            } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+               stores++;
+               store_bits = intr->src[0].ssa->bit_size;
+            }
+         }
+      }
+
+      if (cases[i].expected_load_bits == 0) {
+         if (loads != 0) {
+            fprintf(stderr, "%s: unexpected tile load (%u)\n",
+                    cases[i].name, loads);
+            ralloc_free(b.shader);
+            return false;
+         }
+      } else if (loads != 1 || load_bits != cases[i].expected_load_bits) {
+         fprintf(stderr,
+                 "%s: expected 1 tile load of %u-bit, got %u loads of %u-bit\n",
+                 cases[i].name, cases[i].expected_load_bits, loads, load_bits);
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      if (stores != 1 || store_bits != cases[i].expected_store_bits) {
+         fprintf(stderr,
+                 "%s: expected 1 tile store of %u-bit, got %u stores of %u-bit\n",
+                 cases[i].name, cases[i].expected_store_bits, stores,
+                 store_bits);
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      if (cases[i].chip == AGX_CHIP_G17P)
+         agx_nir_lower_g17p_1x_tile_samples(b.shader);
+      if (g18g)
+         agx_preprocess_nir_g18g(b.shader);
+      else
+         agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key backend = {
+         .dev.chip = g18g ? AGX_CHIP_G17G : cases[i].chip,
+         .dev.encoding = g18g ? AGX_ISA_ENCODING_AGX3C
+                              : agx_chip_isa_encoding(cases[i].chip),
+         .dev.emit_agx3d = g18g,
+         .secondary = true,
+         .no_preamble = true,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled =
+         agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+      free(part.binary);
+      ralloc_free(b.shader);
+      if (!compiled) {
+         fprintf(stderr, "%s: epilog failed to compile\n", cases[i].name);
+         return false;
+      }
+   }
+
+   /* Direct 16-bit load_output from 32-bit RTs (e.g. fbfetch) must issue a
+    * 32-bit I32 tile load and narrow explicitly. */
+   static const struct {
+      enum pipe_format format;
+      nir_alu_type dest_type;
+      nir_op narrow_op;
+   } r32_fbfetch_cases[] = {
+      {PIPE_FORMAT_R32G32B32A32_UINT, nir_type_uint16, nir_op_u2u16},
+      {PIPE_FORMAT_R32G32B32A32_SINT, nir_type_int16, nir_op_u2u16},
+      {PIPE_FORMAT_R32G32B32A32_FLOAT, nir_type_float16, nir_op_f2f16},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(r32_fbfetch_cases); ++i) {
+      enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+         r32_fbfetch_cases[i].format,
+      };
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(formats, 1, 1, false);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "r32_fbfetch_16bit");
+      nir_def *dst = nir_load_output(
+         &b, 4, 16, nir_imm_int(&b, 0),
+         .io_semantics.location = FRAG_RESULT_DATA0,
+         .dest_type = r32_fbfetch_cases[i].dest_type);
+      nir_export_agx(&b, dst, .base = 0);
+
+      bool translucent = false;
+      if (!agx_nir_lower_tilebuffer(b.shader, &tib, NULL, NULL, NULL,
+                                    &translucent, false, true)) {
+         fprintf(stderr, "r32 fbfetch 16-bit lowering made no progress\n");
+         ralloc_free(b.shader);
+         return false;
+      }
+      nir_validate_shader(b.shader, "r32_fbfetch_16bit");
+
+      unsigned load_bits = 0, loads = 0, narrows = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == r32_fbfetch_cases[i].narrow_op)
+               narrows++;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+               loads++;
+               load_bits = intr->def.bit_size;
+            }
+         }
+      }
+      ralloc_free(b.shader);
+      if (loads != 1 || load_bits != 32 || narrows != 1) {
+         fprintf(stderr,
+                 "r32 fbfetch 16-bit: expected 1 32-bit load + 1 narrow, "
+                 "got %u loads of %u-bit, %u narrows\n",
+                 loads, load_bits, narrows);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
+   if (!test_agx3_16bit_tilebuffer_lowering())
+      return 1;
+
    if (!test_r11g11b10_mrt_layout())
       return 1;
 
