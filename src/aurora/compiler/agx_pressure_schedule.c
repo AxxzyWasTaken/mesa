@@ -5171,6 +5171,22 @@ agx_ilp_schedule(agx_context *ctx)
       const bool agx3_cs_subpeak_small =
          (m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
          agx3_cs_step_ra_cap > 0;
+
+      /* One sample and one buffer read in the fog shader fall below both
+       * batching thresholds. Fill their latency with independent arithmetic
+       * using the dependency scheduler, without a sample hoist window.
+       * Allow four more scalar values locally within the occupancy step.
+       */
+      if (samples == 1 && device_loads == 1 && loads == 1 && m5_compute &&
+          agx3_cs_subpeak_small && !in_loop[block->index] && !ctx->ra_budget_cut &&
+          ra_size16 && agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG &&
+          ilp_schedule_block(
+             ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+             8, agx3_cs_step_ra_cap, ra_size16, false, true, 0, 0, false, false,
+             false, false, false, false, false, false, false, true, false,
+             &dag_state))
+         continue;
+
       const bool small_loop_loads =
          compute_loads && in_loop[block->index] &&
          loads >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
