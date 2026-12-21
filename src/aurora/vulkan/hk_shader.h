@@ -1158,8 +1158,57 @@ bool hk_serialize_nested_nir(const nir_shader *nir, void **out_data,
 /* Deserialize NIR that a shader keeps in a blob of its own (from the shader
  * binary or the cache) to build from later. NULL unless the blob holds exactly
  * one shader of `stage` with an entrypoint. */
+nir_shader *
+hk_deserialize_nested_nir_with_options(
+   void *mem_ctx, const void *data, size_t size, mesa_shader_stage stage,
+   const nir_shader_compiler_options *options);
+
 nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
                                       size_t size, mesa_shader_stage stage);
+
+/* Bound queued Tier 1 re-optimization work well below util_queue's 512-job /
+ * 256 MiB blocking watermark so bulk PSO precompile thread pools never sleep
+ * on has_space_cond waiting for background reopt workers; once saturated,
+ * callers compile Tier 1 directly across all available caller threads.
+ * Queued jobs store compressed serialized NIR instead of live ralloc IR trees.
+ */
+#define HK_REOPT_MAX_PENDING_JOBS  256u
+#define HK_REOPT_MAX_PENDING_BYTES (32u * 1024u * 1024u)
+
+static inline bool
+hk_reopt_try_reserve(uint32_t *pending_jobs, uint64_t *pending_bytes,
+                     size_t job_size, uint32_t max_jobs, uint64_t max_bytes)
+{
+   if (job_size > max_bytes)
+      return false;
+
+   uint32_t jobs = __atomic_load_n(pending_jobs, __ATOMIC_RELAXED);
+   do {
+      if (jobs >= max_jobs)
+         return false;
+   } while (!__atomic_compare_exchange_n(pending_jobs, &jobs, jobs + 1u, true,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+
+   uint64_t bytes = __atomic_load_n(pending_bytes, __ATOMIC_RELAXED);
+   do {
+      if (bytes > max_bytes - job_size) {
+         __atomic_fetch_sub(pending_jobs, 1u, __ATOMIC_RELAXED);
+         return false;
+      }
+   } while (!__atomic_compare_exchange_n(pending_bytes, &bytes,
+                                         bytes + job_size, true,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+
+   return true;
+}
+
+static inline void
+hk_reopt_release(uint32_t *pending_jobs, uint64_t *pending_bytes,
+                 size_t job_size)
+{
+   __atomic_fetch_sub(pending_bytes, job_size, __ATOMIC_RELAXED);
+   __atomic_fetch_sub(pending_jobs, 1u, __ATOMIC_RELAXED);
+}
 
 /* The custom-border-emulating twin of a shader with a border source, built
  * on first use. Thread-safe; NULL if it cannot be built. */
