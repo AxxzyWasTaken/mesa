@@ -1207,9 +1207,40 @@ test_g18_indirect_stream_padding_cleaned(void)
    printf("PASS test_g18_indirect_stream_padding_cleaned\n");
 }
 
+static void
+test_rt_launch_slot_read_ahead(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   /* Leave one aligned slot and the required read-ahead in the first BO. */
+   const uint32_t tail = HK_CMD_BO_SIZE - HK_CS_SPACE_PADDING - 64;
+   assert(hk_pool_alloc(&f.cmd, tail, 64).cpu);
+   struct hk_uploader *u = &f.cmd.uploader.main;
+   struct hk_cmd_bo *first = u->current_bo;
+   struct agx_ptr slot = hk_pool_alloc_rt_launch(&f.cmd);
+   assert(slot.cpu && slot.gpu == first->addr + tail);
+   assert(u->offset == tail + HK_RT_LAUNCH_SLOT_B);
+
+   /* Ordinary uploads can reuse the tail. The next launch would fit in
+    * the last cache line, but its command fetch would cross the mapping.
+    */
+   assert(hk_pool_alloc(&f.cmd, HK_CS_SPACE_PADDING - 64, 64).cpu);
+   assert(u->offset == HK_CMD_BO_SIZE - 64);
+   slot = hk_pool_alloc_rt_launch(&f.cmd);
+   assert(slot.cpu && u->current_bo != first);
+   assert(slot.gpu == u->base && !(slot.gpu & 63));
+   assert(u->offset == HK_RT_LAUNCH_SLOT_B);
+   assert(u->capacity - u->offset >= HK_CS_SPACE_PADDING);
+   assert(first->used_size == HK_CMD_BO_SIZE - 64);
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
+   test_rt_launch_slot_read_ahead();
    test_retired_and_burned_bo_bounds();
    test_retired_vdm_span_bounds();
    test_per_bo_stream_linked_isolation();

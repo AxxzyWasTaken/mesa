@@ -232,7 +232,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    }
 
    struct agx_ptr templates = hk_pool_alloc(cmd, count * T, 64);
-   struct agx_ptr slot = hk_pool_alloc(cmd, 13 * 4, 64);
+   struct agx_ptr slot = hk_pool_alloc_rt_launch(cmd);
    struct agx_ptr groups =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
    if (!templates.cpu || !slot.cpu || !groups.cpu)
@@ -270,7 +270,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       return false;
 
    uint32_t *words = slot.cpu;
-   memset(words, 0, 13 * 4);
+   memset(words, 0, HK_RT_LAUNCH_SLOT_B);
    words[0] = 0x60000000; /* the empty barrier slot Metal leads a record with */
    words[12] = 0x80000000; /* Stream Return */
 
