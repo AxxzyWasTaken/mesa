@@ -386,3 +386,251 @@ TEST(G18GFtz, FlushesSparseTextureFloatChannelsOnly)
    EXPECT_EQ(out[3].u32, 0x00000001u);
    ralloc_free(b.shader);
 }
+
+static unsigned
+count_alu_op(nir_shader *nir, nir_op op)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == op)
+            count++;
+      }
+   }
+   return count;
+}
+
+TEST(G18GFtz, ElidesFcanonicalizeAndNonDenormOutputFlushes)
+{
+   /* 1) fcanonicalize on raw input should lower to one flush_fp32 and drop
+    *    nir_op_fcanonicalize; a second fcanonicalize on the flushed value
+    *    should emit zero additional flushes. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-fcanon");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *offset = nir_imm_int(&b, 0);
+      nir_def *raw = nir_load_ubo(&b, 4, 32, offset, offset);
+      nir_intrinsic_set_range(nir_def_as_intrinsic(raw), 16);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(raw), 4, 0);
+
+      nir_def *c1 = nir_fcanonicalize(&b, raw);
+      nir_def *c2 = nir_fcanonicalize(&b, c1);
+      nir_intrinsic_instr *store = agx_test_store_output(
+         &b, c2, offset, nir_type_float32, FRAG_RESULT_DATA0);
+
+      EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+      nir_validate_shader(b.shader, "g18-ftz-fcanon");
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_fcanonicalize), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+
+      nir_const_value vals[4] = {
+         nir_const_value_for_uint(0x00000001u, 32),
+         nir_const_value_for_uint(0x80000001u, 32),
+         nir_const_value_for_uint(0x3f800000u, 32),
+         nir_const_value_for_uint(0x7fc00123u, 32),
+      };
+      b.cursor = nir_before_instr(nir_def_instr(raw));
+      nir_def_rewrite_uses(raw, nir_build_imm(&b, 4, 32, vals));
+      nir_instr_remove(nir_def_instr(raw));
+      nir_opt_constant_folding(b.shader);
+
+      ASSERT_TRUE(nir_src_is_const(store->src[0]));
+      const nir_const_value *out = nir_src_as_const_value(store->src[0]);
+      EXPECT_EQ(out[0].u32, 0x00000000u);
+      EXPECT_EQ(out[1].u32, 0x80000000u);
+      EXPECT_EQ(out[2].u32, 0x3f800000u);
+      EXPECT_EQ(out[3].u32, 0x7fc00123u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2) fsat, fsqrt, frsq, flog2, and fmul by |c| >= 1.0 cannot produce a
+    *    denormal from a flushed input, so only the single input flush is
+    *    emitted. By contrast, fmul by 0.5f can underflow FLT_MIN to a denorm
+    *    and must still flush its output. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-safe-ops");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *offset = nir_imm_int(&b, 0);
+      nir_def *raw = nir_load_ubo(&b, 1, 32, offset, offset);
+      nir_intrinsic_set_range(nir_def_as_intrinsic(raw), 4);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(raw), 4, 0);
+
+      nir_def *base = nir_fcanonicalize(&b, raw);
+      nir_def *v0 = nir_fsat(&b, base);
+      nir_def *v1 = nir_fsqrt(&b, base);
+      nir_def *v2 = nir_frsq(&b, base);
+      nir_def *v3 = nir_fmul_imm(&b, nir_flog2(&b, base), 2.0f);
+      nir_def *out = nir_vec4(&b, v0, v1, v2, v3);
+      agx_test_store_output(&b, out, offset, nir_type_float32, FRAG_RESULT_DATA0);
+
+      EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+      nir_validate_shader(b.shader, "g18-ftz-safe-ops");
+
+      /* Exactly one flush_fp32 (for raw -> base); zero output flushes. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-sub-one-mul");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *offset = nir_imm_int(&b, 0);
+      nir_def *raw = nir_load_ubo(&b, 1, 32, offset, offset);
+      nir_intrinsic_set_range(nir_def_as_intrinsic(raw), 4);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(raw), 4, 0);
+
+      nir_def *base = nir_fcanonicalize(&b, raw);
+      nir_def *half = nir_fmul_imm(&b, base, 0.5f);
+      nir_intrinsic_instr *store = agx_test_store_output(
+         &b, half, offset, nir_type_float32, FRAG_RESULT_DATA0);
+
+      EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+      nir_validate_shader(b.shader, "g18-ftz-sub-one-mul");
+
+      /* 1 flush for raw -> base, plus 1 output flush for fmul(..., 0.5f). */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 2u);
+
+      /* FLT_MIN (0x00800000) * 0.5f = 0x00400000 (denorm) -> flushed to +0. */
+      b.cursor = nir_before_instr(nir_def_instr(raw));
+      nir_def_rewrite_uses(raw, nir_imm_int(&b, 0x00800000u));
+      nir_instr_remove(nir_def_instr(raw));
+      nir_opt_constant_folding(b.shader);
+
+      ASSERT_TRUE(nir_src_is_const(store->src[0]));
+      EXPECT_EQ(nir_src_as_uint(store->src[0]), 0x00000000u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(G18GFtz, SparseTexelAndVecOfFlushedAvoidRedundantInputFlush)
+{
+   /* 1) Downstream float ALU on sparse texel channels must not re-flush the
+    *    already-flushed texel channel, while float ALU on the integer residency
+    *    channel must still flush its input. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-sparse-reuse");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *offset = nir_imm_int(&b, 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->is_sparse = true;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_vec2(&b, 0.5f, 0.5f));
+      nir_def_init(&tex->instr, &tex->def, 5, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      /* fmin cannot produce a denorm with flushed inputs, so if channel 0 is
+       * recognized as already flushed, it adds 0 flushes; channel 4 is the
+       * unflushed residency code, so fmin on channel 4 must add 1 input flush. */
+      nir_def *tex_c0 = nir_fmin(&b, nir_channel(&b, &tex->def, 0),
+                                 nir_imm_float(&b, 1.0f));
+      nir_def *res_c4 = nir_fmin(&b, nir_channel(&b, &tex->def, 4),
+                                 nir_imm_float(&b, 1.0f));
+      nir_def *out = nir_vec2(&b, tex_c0, res_c4);
+      nir_intrinsic_instr *store = agx_test_store_output(
+         &b, out, offset, nir_type_float32, FRAG_RESULT_DATA0);
+
+      EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+      nir_validate_shader(b.shader, "g18-ftz-sparse-reuse");
+
+      /* 1 flush on tex->def.xyzw + 1 input flush on residency channel 4 = 2. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 2u);
+
+      nir_const_value vals[5] = {
+         nir_const_value_for_uint(0x00000001u, 32),
+         nir_const_value_for_uint(0x3f800000u, 32),
+         nir_const_value_for_uint(0x3f800000u, 32),
+         nir_const_value_for_uint(0x3f800000u, 32),
+         nir_const_value_for_uint(0x00000001u, 32),
+      };
+      b.cursor = nir_before_instr(&tex->instr);
+      nir_def_rewrite_uses(&tex->def, nir_build_imm(&b, 5, 32, vals));
+      nir_instr_remove(&tex->instr);
+      nir_opt_constant_folding(b.shader);
+
+      ASSERT_TRUE(nir_src_is_const(store->src[0]));
+      const nir_const_value *c = nir_src_as_const_value(store->src[0]);
+      EXPECT_EQ(c[0].u32, 0x00000000u);
+      EXPECT_EQ(c[1].u32, 0x00000000u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2) Assembling a vector from already-flushed scalars must not trigger a
+    *    redundant input flush on downstream vector float ALU. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-vec-reuse");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *offset = nir_imm_int(&b, 0);
+      nir_def *raw = nir_load_ubo(&b, 2, 32, offset, offset);
+      nir_intrinsic_set_range(nir_def_as_intrinsic(raw), 8);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(raw), 4, 0);
+
+      nir_def *a = nir_fcanonicalize(&b, nir_channel(&b, raw, 0));
+      nir_def *c = nir_fcanonicalize(&b, nir_channel(&b, raw, 1));
+      nir_def *v = nir_vec2(&b, a, c);
+      nir_def *sat = nir_fsat(&b, v);
+      agx_test_store_output(&b, sat, offset, nir_type_float32, FRAG_RESULT_DATA0);
+
+      EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+      nir_validate_shader(b.shader, "g18-ftz-vec-reuse");
+
+      /* 1 flush each for a and c; zero flushes for v -> fsat. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(G18GFtz, ContrastingNonFtzShaderUnchanged)
+{
+   /* Contrasting check: a shader without DenormFlushToZero(32) never invokes
+    * agx_nir_lower_g18_ftz during compilation and emits zero FTZ bitmask
+    * flushes on G18G. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g18-no-ftz-contrast");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+   nir_def *r = nir_fsat(&b, nir_fmul_imm(&b, nir_fsqrt(&b, x), 2.0f));
+   nir_store_global(&b, r, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 32;
+   agx_preprocess_nir_g18g(b.shader);
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}

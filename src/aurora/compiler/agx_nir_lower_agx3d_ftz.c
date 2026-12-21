@@ -46,15 +46,36 @@ is_texel_fetch(nir_texop op)
 }
 
 static bool
+is_fp32_denorm_bits(uint32_t bits)
+{
+   return (bits & 0x7f800000u) == 0 && (bits & 0x007fffffu) != 0;
+}
+
+static bool
+is_const_comp_without_fp32_denorm(nir_def *def, unsigned comp)
+{
+   if (nir_def_instr(def)->type != nir_instr_type_load_const)
+      return false;
+
+   nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
+   if (lc->def.bit_size != 32 || comp >= lc->def.num_components)
+      return false;
+
+   return !is_fp32_denorm_bits(lc->value[comp].u32);
+}
+
+static bool
 is_const_without_fp32_denorm(nir_def *def)
 {
    if (nir_def_instr(def)->type != nir_instr_type_load_const)
       return false;
 
    nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
+   if (lc->def.bit_size != 32)
+      return false;
+
    for (unsigned c = 0; c < lc->def.num_components; ++c) {
-      uint32_t bits = lc->value[c].u32;
-      if ((bits & 0x7f800000u) == 0 && (bits & 0x007fffffu) != 0)
+      if (is_fp32_denorm_bits(lc->value[c].u32))
          return false;
    }
    return true;
@@ -72,7 +93,7 @@ flush_fp32(nir_builder *b, nir_def *x)
       bool changed = false;
       for (unsigned c = 0; c < lc->def.num_components; ++c) {
          uint32_t bits = lc->value[c].u32;
-         if ((bits & 0x7f800000u) == 0 && (bits & 0x007fffffu) != 0) {
+         if (is_fp32_denorm_bits(bits)) {
             bits &= 0x80000000u;
             changed = true;
          }
@@ -92,12 +113,61 @@ already_flushed(struct set *flushed, nir_def *def)
           is_const_without_fp32_denorm(def);
 }
 
+static bool
+scalar_already_flushed(struct set *flushed, nir_scalar s)
+{
+   return (flushed && _mesa_set_search(flushed, s.def) != NULL) ||
+          is_const_comp_without_fp32_denorm(s.def, s.comp);
+}
+
+/* Resolve through bit-exact mov/vec chains per used component so sparse
+ * texture float channels and vectors assembled from flushed scalars avoid
+ * redundant input flushes without trusting unflushed sibling channels (such
+ * as a sparse texture's integer residency component). */
+static bool
+alu_src_already_flushed(struct set *flushed, const nir_alu_src *src,
+                        unsigned num_comp)
+{
+   if (already_flushed(flushed, src->src.ssa))
+      return true;
+
+   for (unsigned c = 0; c < num_comp; ++c) {
+      nir_scalar s = nir_scalar_resolved(src->src.ssa, src->swizzle[c]);
+      if (!scalar_already_flushed(flushed, s))
+         return false;
+   }
+   return true;
+}
+
 static void
 mark_flushed(struct set **flushed, nir_def *def)
 {
    if (!*flushed)
       *flushed = _mesa_pointer_set_create(NULL);
    _mesa_set_add(*flushed, def);
+}
+
+/* Multiplying a flushed fp32 value by ±0.0 or a constant with |c| >= 1.0
+ * (including ±inf) can never underflow a normal into a denormal under any
+ * rounding mode. */
+static bool
+fmul_src_preserves_normal_magnitude(const nir_alu_src *src, unsigned num_comp)
+{
+   for (unsigned c = 0; c < num_comp; ++c) {
+      nir_scalar s = nir_scalar_resolved(src->src.ssa, src->swizzle[c]);
+      if (nir_def_instr(s.def)->type != nir_instr_type_load_const)
+         return false;
+
+      nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(s.def));
+      if (lc->def.bit_size != 32 || s.comp >= lc->def.num_components)
+         return false;
+
+      uint32_t abs_bits = lc->value[s.comp].u32 & 0x7fffffffu;
+      if (abs_bits != 0 &&
+          (abs_bits < 0x3f800000u || abs_bits > 0x7f800000u))
+         return false;
+   }
+   return true;
 }
 
 static bool
@@ -112,6 +182,10 @@ op_output_cannot_be_denorm_with_flushed_inputs(nir_alu_instr *alu)
    case nir_op_ftrunc:
    case nir_op_fround_even:
    case nir_op_fsign:
+   case nir_op_fsat:
+   case nir_op_fsqrt:
+   case nir_op_frsq:
+   case nir_op_flog2:
    case nir_op_fmin:
    case nir_op_fmax:
    case nir_op_fmin_agx:
@@ -120,6 +194,11 @@ op_output_cannot_be_denorm_with_flushed_inputs(nir_alu_instr *alu)
    case nir_op_unpack_half_2x16:
    case nir_op_fquantize2f16:
       return true;
+   case nir_op_fmul:
+      return fmul_src_preserves_normal_magnitude(&alu->src[0],
+                                                 alu->def.num_components) ||
+             fmul_src_preserves_normal_magnitude(&alu->src[1],
+                                                 alu->def.num_components);
    case nir_op_f2f32:
       return nir_src_bit_size(alu->src[0].src) <= 16;
    default:
@@ -136,6 +215,19 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       const nir_op_info *info = &nir_op_infos[alu->op];
+
+      if (alu->op == nir_op_fcanonicalize && alu->def.bit_size == 32) {
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def *src = nir_mov_alu(b, alu->src[0], alu->def.num_components);
+         nir_def *res =
+            alu_src_already_flushed(*flushed, &alu->src[0],
+                                    alu->def.num_components)
+               ? src
+               : flush_fp32(b, src);
+         mark_flushed(flushed, res);
+         nir_def_replace(&alu->def, res);
+         return true;
+      }
 
       /* fmin_agx and fmax_agx operate on fp32 values but declare uint32
        * operand/output types in NIR so constant folding preserves raw bits. */
@@ -154,11 +246,11 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
                 !fp32_type(info->input_types[i],
                            nir_src_bit_size(alu->src[i].src)))
                continue;
-            if (already_flushed(*flushed, alu->src[i].src.ssa))
+            unsigned num_comp = nir_ssa_alu_instr_src_components(alu, i);
+            if (alu_src_already_flushed(*flushed, &alu->src[i], num_comp))
                continue;
 
             b->cursor = nir_before_instr(&alu->instr);
-            unsigned num_comp = nir_ssa_alu_instr_src_components(alu, i);
             nir_def *src = nir_mov_alu(b, alu->src[i], num_comp);
             nir_def *f = flush_fp32(b, src);
             nir_src_rewrite(&alu->src[i].src, f);
@@ -171,7 +263,9 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
       if (!is_fminmax_agx && !fp32_type(info->output_type, alu->def.bit_size))
          return progress;
 
-      if (sign_op && already_flushed(*flushed, alu->src[0].src.ssa)) {
+      if (sign_op &&
+          alu_src_already_flushed(*flushed, &alu->src[0],
+                                  alu->def.num_components)) {
          mark_flushed(flushed, &alu->def);
          return progress;
       }
@@ -201,9 +295,12 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
             const unsigned n_float = tex->def.num_components - 1;
             nir_def *flushed_texels =
                flush_fp32(b, nir_trim_vector(b, &tex->def, n_float));
+            mark_flushed(flushed, flushed_texels);
             nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-            for (unsigned c = 0; c < n_float; ++c)
+            for (unsigned c = 0; c < n_float; ++c) {
                comps[c] = nir_channel(b, flushed_texels, c);
+               mark_flushed(flushed, comps[c]);
+            }
             comps[n_float] = nir_channel(b, &tex->def, n_float);
             nir_def *res = nir_vec(b, comps, tex->def.num_components);
             nir_def_rewrite_uses_after(&tex->def, res);
