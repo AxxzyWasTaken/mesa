@@ -839,6 +839,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (priority_info)
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
+   list_inithead(&mem->image_va_binds);
+   list_inithead(&mem->buffer_va_binds);
+   if (dedicated_info)
+      mem->dedicated_buffer = dedicated_info->buffer;
+
+   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
+
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
    if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
@@ -859,13 +866,6 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        */
       close(fd_info->fd);
    }
-
-   list_inithead(&mem->image_va_binds);
-   list_inithead(&mem->buffer_va_binds);
-   if (dedicated_info)
-      mem->dedicated_buffer = dedicated_info->buffer;
-
-   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -931,7 +931,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (!mem)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_memory_submissions(dev, _mem);
 
    const VkMemoryType *type = &pdev->mem_types[mem->vk.memory_type_index];
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];

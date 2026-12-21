@@ -729,7 +729,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (!buffer)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_buffer_submissions(dev, _buffer);
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);

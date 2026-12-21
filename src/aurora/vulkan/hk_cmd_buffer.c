@@ -1455,7 +1455,9 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    if (list_is_linked(&cmd->dirty_link))
       list_del(&cmd->dirty_link);
-   hk_device_quiesce_lost_submissions(hk_cmd_pool_device(pool));
+   if (!pool->submissions_quiesced)
+      hk_device_quiesce_cmd_buffer_submissions(hk_cmd_pool_device(pool),
+                                               &cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, false);
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
    util_dynarray_fini(&cmd->alias_sites);
@@ -1822,7 +1824,8 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
        !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT))
       return;
 
-   hk_device_quiesce_lost_submissions(hk_cmd_pool_device(hk_cmd_buffer_pool(cmd)));
+   hk_device_quiesce_cmd_buffer_submissions(
+      hk_cmd_pool_device(hk_cmd_buffer_pool(cmd)), &cmd->vk);
    hk_reset_cmd_buffer_quiesced(cmd, flags, false);
 }
 

@@ -823,6 +823,223 @@ vk_queue_wait_lost_submissions(struct vk_queue *queue)
    mtx_unlock(&queue->submit.mutex);
 }
 
+struct vk_sync_pair {
+   const struct vk_sync *permanent;
+   const struct vk_sync *temporary;
+};
+
+typedef bool (*vk_queue_submit_match_fn)(const struct vk_queue_submit *submit,
+                                         const void *target);
+
+static bool
+vk_queue_submit_matches_sync(const struct vk_queue_submit *submit,
+                             const void *target)
+{
+   const struct vk_sync_pair *pair = target;
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      const struct vk_sync *s = submit->waits[i].sync;
+      if (s != NULL && (s == pair->permanent || s == pair->temporary))
+         return true;
+   }
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
+      const struct vk_sync *s = submit->signals[i].sync;
+      if (s != NULL && (s == pair->permanent || s == pair->temporary))
+         return true;
+   }
+   return false;
+}
+
+static bool
+vk_queue_submit_matches_cmd_pool(const struct vk_queue_submit *submit,
+                                 const void *target)
+{
+   const struct vk_command_pool *pool = target;
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      if (submit->command_buffers[i]->pool == pool)
+         return true;
+   }
+   return false;
+}
+
+static bool
+vk_queue_submit_matches_cmd_buffer(const struct vk_queue_submit *submit,
+                                   const void *target)
+{
+   const struct vk_command_buffer *cmd = target;
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      if (submit->command_buffers[i] == cmd)
+         return true;
+   }
+   return false;
+}
+
+static bool
+vk_queue_submit_matches_sparse_buffer(const struct vk_queue_submit *submit,
+                                      const void *target)
+{
+   VkBuffer buffer = *(const VkBuffer *)target;
+   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
+      if (submit->buffer_binds[i].buffer == buffer)
+         return true;
+   }
+   return false;
+}
+
+static bool
+vk_queue_submit_matches_sparse_image(const struct vk_queue_submit *submit,
+                                     const void *target)
+{
+   VkImage image = *(const VkImage *)target;
+   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
+      if (submit->image_opaque_binds[i].image == image)
+         return true;
+   }
+   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
+      if (submit->image_binds[i].image == image)
+         return true;
+   }
+   return false;
+}
+
+static bool
+vk_queue_submit_matches_sparse_memory(const struct vk_queue_submit *submit,
+                                      const void *target)
+{
+   VkDeviceMemory memory = *(const VkDeviceMemory *)target;
+   for (uint32_t i = 0; i < submit->buffer_bind_count; i++) {
+      const VkSparseBufferMemoryBindInfo *info = &submit->buffer_binds[i];
+      for (uint32_t j = 0; j < info->bindCount; j++) {
+         if (info->pBinds[j].memory == memory)
+            return true;
+      }
+   }
+   for (uint32_t i = 0; i < submit->image_opaque_bind_count; i++) {
+      const VkSparseImageOpaqueMemoryBindInfo *info =
+         &submit->image_opaque_binds[i];
+      for (uint32_t j = 0; j < info->bindCount; j++) {
+         if (info->pBinds[j].memory == memory)
+            return true;
+      }
+   }
+   for (uint32_t i = 0; i < submit->image_bind_count; i++) {
+      const VkSparseImageMemoryBindInfo *info = &submit->image_binds[i];
+      for (uint32_t j = 0; j < info->bindCount; j++) {
+         if (info->pBinds[j].memory == memory)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+vk_queue_quiesce_pending_matching(struct vk_queue *queue,
+                                  vk_queue_submit_match_fn match,
+                                  const void *target)
+{
+   if (!vk_queue_has_deferred_submit(queue) &&
+       p_atomic_read(&queue->submit.mode) == VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
+      return false;
+
+   mtx_lock(&queue->submit.mutex);
+   while (queue->submit.flushing) {
+      if (cnd_wait(&queue->submit.pop, &queue->submit.mutex) == thrd_error)
+         abort();
+   }
+
+   bool found_unsubmitted = false;
+   bool is_head = true;
+   list_for_each_entry(struct vk_queue_submit, submit,
+                       &queue->submit.submits, link) {
+      /* Once the worker has finished waiting on the head submit, driver_submit
+       * may already have signalled completion and the application may legally
+       * have destroyed its command buffers/pools. Never dereference head
+       * submit objects once head_waits_completed is set.
+       */
+      const bool submitted =
+         is_head &&
+         queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+         p_atomic_read(&queue->submit.head_waits_completed);
+      if (!submitted && match(submit, target)) {
+         found_unsubmitted = true;
+         break;
+      }
+      is_head = false;
+   }
+
+   if (!found_unsubmitted) {
+      mtx_unlock(&queue->submit.mutex);
+      return false;
+   }
+
+   vk_queue_set_lost(queue,
+                     "Object destroyed while referenced by pending submission");
+   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+      while (!list_is_empty(&queue->submit.submits)) {
+         if (cnd_wait(&queue->submit.pop, &queue->submit.mutex) == thrd_error)
+            abort();
+      }
+   } else if (!list_is_empty(&queue->submit.submits)) {
+      vk_queue_drop_pending_locked(queue);
+   }
+   mtx_unlock(&queue->submit.mutex);
+   return true;
+}
+
+bool
+vk_queue_quiesce_pending_sync(struct vk_queue *queue,
+                              const struct vk_sync *permanent,
+                              const struct vk_sync *temporary)
+{
+   struct vk_sync_pair pair = {
+      .permanent = permanent,
+      .temporary = temporary,
+   };
+   return vk_queue_quiesce_pending_matching(queue, vk_queue_submit_matches_sync,
+                                            &pair);
+}
+
+bool
+vk_queue_quiesce_pending_cmd_pool(struct vk_queue *queue,
+                                  const struct vk_command_pool *pool)
+{
+   return vk_queue_quiesce_pending_matching(queue,
+                                            vk_queue_submit_matches_cmd_pool,
+                                            pool);
+}
+
+bool
+vk_queue_quiesce_pending_cmd_buffer(struct vk_queue *queue,
+                                    const struct vk_command_buffer *cmd)
+{
+   return vk_queue_quiesce_pending_matching(queue,
+                                            vk_queue_submit_matches_cmd_buffer,
+                                            cmd);
+}
+
+bool
+vk_queue_quiesce_pending_sparse_buffer(struct vk_queue *queue,
+                                       VkBuffer buffer)
+{
+   return vk_queue_quiesce_pending_matching(
+      queue, vk_queue_submit_matches_sparse_buffer, &buffer);
+}
+
+bool
+vk_queue_quiesce_pending_sparse_image(struct vk_queue *queue,
+                                      VkImage image)
+{
+   return vk_queue_quiesce_pending_matching(
+      queue, vk_queue_submit_matches_sparse_image, &image);
+}
+
+bool
+vk_queue_quiesce_pending_sparse_memory(struct vk_queue *queue,
+                                       VkDeviceMemory memory)
+{
+   return vk_queue_quiesce_pending_matching(
+      queue, vk_queue_submit_matches_sparse_memory, &memory);
+}
+
 static VkResult
 vk_queue_submit_final(struct vk_queue *queue,
                       struct vk_queue_submit *submit,
@@ -1122,6 +1339,8 @@ vk_queue_submit_thread_func(void *_data)
          goto lost_locked;
       }
 
+      p_atomic_set(&queue->submit.head_waits_completed, 1);
+
       const bool had_signals = submit->signal_count > 0;
 
       /* The callback may walk sibling queues under driver locks. Register
@@ -1154,6 +1373,7 @@ vk_queue_submit_thread_func(void *_data)
        * vk_queue_drain() completes, there are no more pending jobs.
        */
       list_del(&submit->link);
+      p_atomic_set(&queue->submit.head_waits_completed, 0);
       vk_queue_submit_free(queue, submit);
 
       cnd_broadcast(&queue->submit.pop);
@@ -1163,6 +1383,7 @@ vk_queue_submit_thread_func(void *_data)
    return 0;
 
 lost_locked:
+   p_atomic_set(&queue->submit.head_waits_completed, 0);
    vk_queue_drop_pending_locked(queue);
    mtx_unlock(&queue->submit.mutex);
    vk_device_flush_deferred(queue->base.device);
@@ -1409,6 +1630,63 @@ vk_queue_start_submit_thread(struct vk_queue *queue)
                        "thrd_create failed");
 
    return VK_SUCCESS;
+}
+
+void
+vk_queue_stop_submissions(struct vk_queue *queue)
+{
+   mtx_lock(&queue->submit.mutex);
+   while (queue->submit.flushing) {
+      if (cnd_wait(&queue->submit.pop, &queue->submit.mutex) == thrd_error)
+         abort();
+   }
+
+   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+      while (!list_is_empty(&queue->submit.submits) &&
+             !vk_device_is_lost_no_report(queue->base.device)) {
+         if (p_atomic_read(&queue->submit.head_waits_completed)) {
+            if (cnd_wait(&queue->submit.pop, &queue->submit.mutex) == thrd_error)
+               abort();
+            continue;
+         }
+
+         struct timespec deadline;
+         if (timespec_get(&deadline, TIME_UTC) != 0) {
+            deadline.tv_nsec += 50000000L;
+            if (deadline.tv_nsec >= 1000000000L) {
+               deadline.tv_sec += 1;
+               deadline.tv_nsec -= 1000000000L;
+            }
+            while (!list_is_empty(&queue->submit.submits) &&
+                   !vk_device_is_lost_no_report(queue->base.device) &&
+                   !p_atomic_read(&queue->submit.head_waits_completed)) {
+               int ret = cnd_timedwait(&queue->submit.pop, &queue->submit.mutex,
+                                       &deadline);
+               if (ret == thrd_timedout)
+                  break;
+               if (ret == thrd_error)
+                  abort();
+            }
+         }
+         if (!list_is_empty(&queue->submit.submits) &&
+             !vk_device_is_lost_no_report(queue->base.device) &&
+             !p_atomic_read(&queue->submit.head_waits_completed)) {
+            vk_queue_set_lost(queue,
+                              "Device destroyed with unsatisfied pending submission");
+            break;
+         }
+      }
+      mtx_unlock(&queue->submit.mutex);
+      vk_queue_stop_submit_thread(queue);
+      return;
+   }
+
+   if (!list_is_empty(&queue->submit.submits)) {
+      vk_queue_set_lost(queue,
+                        "Device destroyed with pending deferred submission");
+      vk_queue_drop_pending_locked(queue);
+   }
+   mtx_unlock(&queue->submit.mutex);
 }
 
 void
@@ -2127,6 +2405,11 @@ vk_queue_finish(struct vk_queue *queue)
       mtx_lock(&queue->submit.mutex);
       while (queue->submit.flushing)
          cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+      if (!list_is_empty(&queue->submit.submits)) {
+         vk_queue_set_lost(queue,
+                           "Queue finished with pending deferred submission");
+         vk_queue_drop_pending_locked(queue);
+      }
       uint32_t remaining = p_atomic_read(&queue->submit.deferred_count);
       if (remaining) {
          p_atomic_set(&queue->submit.deferred_count, 0);

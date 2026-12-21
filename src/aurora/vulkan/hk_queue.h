@@ -19,6 +19,7 @@
 #include "vk_queue.h"
 
 struct hk_device;
+struct vk_command_pool;
 struct hk_pack_cache;
 struct hk_packed_submit;
 struct hk_render_packet;
@@ -750,6 +751,18 @@ VkResult hk_queue_init_kick(struct hk_device *dev,
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_device_quiesce_lost_submissions(struct hk_device *dev);
+void hk_device_quiesce_sync_submissions(struct hk_device *dev,
+                                        const struct vk_sync *permanent,
+                                        const struct vk_sync *temporary);
+void hk_device_quiesce_cmd_pool_submissions(struct hk_device *dev,
+                                            const struct vk_command_pool *pool);
+void hk_device_quiesce_cmd_buffer_submissions(
+   struct hk_device *dev, const struct vk_command_buffer *cmd);
+void hk_device_quiesce_buffer_submissions(struct hk_device *dev,
+                                          VkBuffer buffer);
+void hk_device_quiesce_image_submissions(struct hk_device *dev, VkImage image);
+void hk_device_quiesce_memory_submissions(struct hk_device *dev,
+                                          VkDeviceMemory memory);
 void hk_queue_host_seq_init(struct hk_device *dev, struct hk_queue *queue);
 void hk_queue_host_seq_finish(struct hk_device *dev, struct hk_queue *queue);
 enum vk_host_seq_status hk_queue_host_seq_status(struct vk_device *vk_dev,

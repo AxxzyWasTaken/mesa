@@ -1754,6 +1754,19 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
+   /* Join queue submit threads first (aliases before backing queues) so no
+    * worker can call hk_queue_submit() while device caches, kernels, or
+    * external BO tracking are being torn down, and so any ready threaded
+    * submit can flush deferred siblings before parked submits are dropped. */
+   if (dev->vk.queues.next) {
+      list_for_each_entry_rev(struct vk_queue, iter, &dev->vk.queues, link) {
+         if (p_atomic_read(&iter->submit.mode) == VK_QUEUE_SUBMIT_MODE_THREADED)
+            vk_queue_stop_submissions(iter);
+      }
+      list_for_each_entry_rev(struct vk_queue, iter, &dev->vk.queues, link)
+         vk_queue_stop_submissions(iter);
+   }
+
    /* Its thread and kicks use the queues and the device's kernels. */
    hk_compute_kick_stop(dev);
 
@@ -1762,6 +1775,14 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * application did not wait for. Bounded, so a submission that cannot
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
+
+   /* Join host query-copy workers before tearing down device-wide state. */
+   if (dev->vk.queues.next) {
+      list_for_each_entry_rev(struct vk_queue, iter, &dev->vk.queues, link) {
+         struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+         hk_host_qcopy_worker_finish(dev, queue);
+      }
+   }
 
    /* Stop and drain any background Tier 1 re-optimization jobs before tearing
     * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */

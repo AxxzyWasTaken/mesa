@@ -2217,7 +2217,7 @@ hk_DestroyImage(VkDevice device, VkImage _image,
    if (!image)
       return;
 
-   hk_device_quiesce_lost_submissions(dev);
+   hk_device_quiesce_image_submissions(dev, _image);
 
    hk_image_finish(dev, image, pAllocator);
    vk_free2(&dev->vk.alloc, pAllocator, image);

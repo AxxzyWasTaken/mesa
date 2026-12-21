@@ -36,6 +36,7 @@ extern "C" {
 #endif
 
 struct vk_command_buffer;
+struct vk_command_pool;
 struct vk_queue_submit;
 struct vk_sync;
 struct vk_sync_wait;
@@ -100,6 +101,7 @@ struct vk_queue {
       bool flush_needed;
 
       bool thread_run;
+      int head_waits_completed;
       thrd_t thread;
    } submit;
 
@@ -209,6 +211,46 @@ vk_queue_finish(struct vk_queue *queue);
  */
 void
 vk_queue_wait_lost_submissions(struct vk_queue *queue);
+
+/** Quiesce any still-unsubmitted parked/threaded submissions on `queue` that
+ * reference an object being destroyed or reset on a non-lost device (for
+ * example, during error-path teardown after a retryable OOM).
+ *
+ * Returns true if an unsubmitted reference was found and quiesced (marking the
+ * queue lost so pending waits exit cleanly before the caller frees the object).
+ * Already-submitted work in driver_submit is left undisturbed.
+ */
+bool
+vk_queue_quiesce_pending_sync(struct vk_queue *queue,
+                              const struct vk_sync *permanent,
+                              const struct vk_sync *temporary);
+
+bool
+vk_queue_quiesce_pending_cmd_pool(struct vk_queue *queue,
+                                  const struct vk_command_pool *pool);
+
+bool
+vk_queue_quiesce_pending_cmd_buffer(struct vk_queue *queue,
+                                    const struct vk_command_buffer *cmd);
+
+bool
+vk_queue_quiesce_pending_sparse_buffer(struct vk_queue *queue,
+                                       VkBuffer buffer);
+
+bool
+vk_queue_quiesce_pending_sparse_image(struct vk_queue *queue,
+                                      VkImage image);
+
+bool
+vk_queue_quiesce_pending_sparse_memory(struct vk_queue *queue,
+                                       VkDeviceMemory memory);
+
+/** Stop host-side submission workers or drop parked deferred submissions
+ * during device teardown, before device-wide resources are destroyed.
+ * Idempotent and safe to call before vk_queue_finish().
+ */
+void
+vk_queue_stop_submissions(struct vk_queue *queue);
 
 /** Mark a queue as an emulated alias of another queue.
  *

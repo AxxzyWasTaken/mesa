@@ -334,6 +334,13 @@ struct hk_cmd_pool {
    /* Two CPU-only uniform schedules, one each for mesh and object/task.
     * Externally synchronized with command recording on this pool. */
    struct agx3_g17g_mesh_body_cache *mesh_bodies;
+
+   /* Set only while the pool is externally synchronized inside
+    * hk_DestroyCommandPool() or hk_ResetCommandPool() immediately after
+    * hk_device_quiesce_cmd_pool_submissions() has covered every command buffer
+    * in this pool, so hk_destroy_cmd_buffer() does not repeat per-buffer
+    * queue scans. */
+   bool submissions_quiesced;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,
