@@ -1466,6 +1466,7 @@ struct hk_rendering_state {
     * hk_g17p_elide_untouched_color(). */
    uint8_t color_written;
    bool color_read;
+   bool color_tib_touched;
 
    /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See

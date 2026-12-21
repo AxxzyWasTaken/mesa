@@ -11482,6 +11482,7 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
       if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
          const uint8_t bit = BITFIELD_BIT(att.colorAttachment);
          cmd->state.gfx.render.color_written |= bit;
+         cmd->state.gfx.render.color_tib_touched = true;
          if (!cmd->in_begin_rendering_clear && cmd->current_cs.gfx)
             cmd->current_cs.gfx->user_color_written_mask |= bit;
       }

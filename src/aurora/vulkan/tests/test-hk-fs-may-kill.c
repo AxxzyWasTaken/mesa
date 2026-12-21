@@ -2621,6 +2621,98 @@ check_chip(enum agx_chip chip, unsigned clusters)
       gfx->render = saved_render;
    }
 
+   /* Shrinking unused colour tilebuffer to 0B (DONT_CARE/DONT_CARE and
+    * elided LOAD/STORE with no colour draws) drops imageblock allocation and
+    * enables ZLS_DEPTH_ONLY on single-sample depth-only passes. */
+   {
+      struct hk_rendering_state saved_render = gfx->render;
+      const VkRenderingAttachmentInfo dd_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view),
+         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      gfx->render.color_att_count = 1;
+      hk_attachment_init(&gfx->render.color_att[0], &dd_att);
+      gfx->render.color_written = 0;
+      gfx->render.color_read = false;
+      gfx->render.color_tib_touched = false;
+      gfx->render.view_mask = 0;
+      gfx->render.layer_count = 1;
+      gfx->render.flags = 0;
+      gfx->render.tilebuffer = saved_render.tilebuffer;
+
+      struct hk_cs dd_stream = {
+         .type = HK_CS_VDM,
+         .tib = saved_render.tilebuffer,
+      };
+      dd_stream.tib.nr_samples = 1;
+      dd_stream.tile_resources.imageblock_bytes =
+         dd_stream.tib.tile_size * dd_stream.tib.sample_size_B;
+      gfx->render.zls_first_cs = &dd_stream;
+
+      /* Positive case: DONT_CARE/DONT_CARE with no colour writes/reads. */
+      CHECK(hk_g17p_shrink_unused_color_tib(cmd, &dd_stream));
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(dd_stream.tib.sample_size_B == 0);
+      CHECK(dd_stream.tib.logical_format[0] == PIPE_FORMAT_NONE);
+      CHECK(dd_stream.tib.tile_size == saved_render.tilebuffer.tile_size);
+      CHECK(!dd_stream.render_pack_has_full_programs);
+      CHECK(dd_stream.render_pack_elided == 0);
+      if (agx_chip_g17_m5(dev->dev.chip)) {
+         CHECK(dd_stream.tile_resources.imageblock_bytes == 0);
+         CHECK(dd_stream.tile_resources.multisample_bytes == 0);
+      }
+
+      /* Already 0B: idempotent no-op. */
+      CHECK(!hk_g17p_shrink_unused_color_tib(cmd, &dd_stream));
+
+      /* Negative control 1: draw touched colour tilebuffer. */
+      struct hk_cs touched_stream = {
+         .type = HK_CS_VDM,
+         .tib = saved_render.tilebuffer,
+      };
+      touched_stream.tib.nr_samples = 1;
+      gfx->render.zls_first_cs = &touched_stream;
+      gfx->render.color_tib_touched = true;
+      CHECK(!hk_g17p_shrink_unused_color_tib(cmd, &touched_stream));
+      CHECK(touched_stream.tib.sample_size_B == saved_render.tilebuffer.sample_size_B);
+      gfx->render.color_tib_touched = false;
+
+      /* Negative control 2: LOAD_OP_CLEAR is not unused. */
+      gfx->render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      CHECK(!hk_g17p_shrink_unused_color_tib(cmd, &touched_stream));
+      CHECK(touched_stream.tib.sample_size_B == saved_render.tilebuffer.sample_size_B);
+
+      /* Negative control 3: unelided LOAD/STORE is not unused. */
+      gfx->render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      gfx->render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+      CHECK(!hk_g17p_shrink_unused_color_tib(cmd, &touched_stream));
+
+      /* Positive case 2: elided LOAD/STORE shrinks to 0B and clears
+       * render_pack_has_full_programs / render_pack_elided. */
+      touched_stream.render_pack_elided = 0x1;
+      touched_stream.render_pack_has_full_programs = true;
+      CHECK(hk_g17p_shrink_unused_color_tib(cmd, &touched_stream));
+      CHECK(touched_stream.tib.sample_size_B == 0);
+      CHECK(touched_stream.tib.logical_format[0] == PIPE_FORMAT_NONE);
+      CHECK(!touched_stream.render_pack_has_full_programs);
+      CHECK(touched_stream.render_pack_elided == 0);
+
+      /* Negative control 4: multisampled stream stays untouched. */
+      struct hk_cs ms_stream = {
+         .type = HK_CS_VDM,
+         .tib = saved_render.tilebuffer,
+      };
+      ms_stream.tib.nr_samples = 4;
+      gfx->render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      gfx->render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      gfx->render.zls_first_cs = &ms_stream;
+      CHECK(!hk_g17p_shrink_unused_color_tib(cmd, &ms_stream));
+
+      gfx->render = saved_render;
+   }
+
    /* Negative-Z fullscreen triangle (z = -0.5, w = 1.0): sets
     * HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT; rejected under default [0,1] depth
     * clip, accepted with negativeOneToOne or depthClampEnable. */

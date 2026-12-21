@@ -4724,6 +4724,17 @@ hk_g17p_note_stream_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       render->cover_stream = cs;
 }
 
+static inline bool
+hk_fast_link_fs_touches_color_tib(const struct hk_graphics_state *gfx)
+{
+   return gfx->fast_link_fs.color_written != 0 ||
+          gfx->fast_link_fs.reads_tib ||
+          gfx->fast_link_fs.key.epilog.preserve_rt != 0 ||
+          gfx->fast_link_fs.key.epilog.clear_fill_rt != 0 ||
+          (gfx->fast_link_fs.shader != NULL &&
+           gfx->fast_link_fs.key.epilog.link.loc_written != 0);
+}
+
 static void
 hk_g17p_finish_color(struct hk_cmd_buffer *cmd, struct hk_cs *last)
 {
@@ -4732,6 +4743,123 @@ hk_g17p_finish_color(struct hk_cmd_buffer *cmd, struct hk_cs *last)
       hk_g17p_elide_untouched_color(cmd, first);
    if (last)
       hk_g17p_elide_untouched_color(cmd, last);
+}
+
+/* When a single-stream, single-sample pass binds colour attachments that are
+ * neither loaded, cleared, stored, resolved (either originally or after
+ * hk_g17p_elide_untouched_color()), nor touched by any draw or clear in the
+ * pass, shrink cs->tib to a colour-free 0B layout with empty BG/EOT programs.
+ * This drops the per-tile colour imageblock allocation and lets depth-only
+ * passes (e.g. occlusion query or Z-prepasses carrying DONT_CARE colour RTs)
+ * enable ZLS_DEPTH_ONLY at submit time. */
+static struct agx_tilebuffer_layout
+hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
+                     size_t stride, unsigned count, unsigned samples,
+                     bool layered, bool g17p_wide_ms_to_memory,
+                     uint8_t resident_mask);
+
+static bool
+hk_g17p_shrink_unused_color_tib(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (!(agx_chip_agx3_path(dev->dev.chip) || agx_chip_is_agx2(dev->dev.chip)))
+      return false;
+   if (!cs || cs != render->zls_first_cs || cs->m5_continued_pass ||
+       cmd->in_meta || render->view_mask || render->layer_count > 1 ||
+       (render->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+       !render->color_att_count || cs->tib.nr_samples != 1 ||
+       cs->cover_draw.mask || render->color_written || render->color_read ||
+       render->color_tib_touched)
+      return false;
+
+   bool has_color_tib = cs->tib.sample_size_B != 0;
+   for (unsigned i = 0; !has_color_tib && i < ARRAY_SIZE(cs->tib.logical_format);
+        ++i) {
+      if (cs->tib.logical_format[i] != PIPE_FORMAT_NONE)
+         has_color_tib = true;
+   }
+   if (!has_color_tib)
+      return false;
+
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      const struct hk_attachment *att = &render->color_att[i];
+      if (!att->iview)
+         continue;
+      if (att->flags || att->resolve_mode != VK_RESOLVE_MODE_NONE)
+         return false;
+      const bool elided = (cs->render_pack_elided & BITFIELD_BIT(i)) != 0;
+      const bool load_unused =
+         elided || att->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+         att->load_op == VK_ATTACHMENT_LOAD_OP_NONE;
+      const bool store_unused =
+         elided || att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+         att->store_op == VK_ATTACHMENT_STORE_OP_NONE;
+      if (!load_unused || !store_unused)
+         return false;
+   }
+
+   const struct agx_tilebuffer_layout new_tib =
+      hk_tilebuffer_layout(dev, NULL, 0, 0, cs->tib.nr_samples, false, false, 0);
+   if (new_tib.sample_size_B != 0 || new_tib.tile_size != cs->tib.tile_size ||
+       new_tib.nr_samples != cs->tib.nr_samples)
+      return false;
+
+   const bool incomplete_render_area =
+      render->area.offset.x > 0 || render->area.offset.y > 0 ||
+      render->area.extent.width < render->cr.width ||
+      render->area.extent.height < render->cr.height;
+   const VkRenderingInfo empty_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = render->area,
+      .layerCount = render->layer_count,
+      .viewMask = render->view_mask,
+      .colorAttachmentCount = 0,
+   };
+
+   const struct agx_tilebuffer_layout saved_tib = render->tilebuffer;
+   render->tilebuffer = new_tib;
+   const struct hk_bg_eot bg_main = hk_build_bg_eot(
+      cmd, &empty_info, false, false, incomplete_render_area, NULL);
+   const struct hk_bg_eot bg_partial = hk_build_bg_eot(
+      cmd, &empty_info, false, true, incomplete_render_area, NULL);
+   const struct hk_bg_eot eot_main = hk_build_bg_eot(
+      cmd, &empty_info, true, false, incomplete_render_area, NULL);
+   const struct hk_bg_eot eot_partial = hk_build_bg_eot(
+      cmd, &empty_info, true, true, incomplete_render_area, NULL);
+   render->tilebuffer = saved_tib;
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   cs->tib = new_tib;
+   cs->cr.bg.main = bg_main;
+   cs->cr.bg.partial = bg_partial;
+   cs->cr.eot.main = eot_main;
+   cs->cr.eot.partial = eot_partial;
+   cs->render_pack_has_full_programs = false;
+   cs->render_pack_elided = 0;
+
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      cs->tile_resources = (struct drm_asahi_render_program){
+         .stage = 1,
+      };
+      const struct hk_bg_eot *programs[] = {
+         &cs->cr.bg.main,
+         &cs->cr.bg.partial,
+         &cs->cr.eot.main,
+         &cs->cr.eot.partial,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(programs); i++) {
+         cs->tile_resources.primary_bytes = MAX2(
+            cs->tile_resources.primary_bytes, programs[i]->primary_storage_B);
+         cs->tile_resources.secondary_bytes = MAX2(
+            cs->tile_resources.secondary_bytes, programs[i]->staging_storage_B);
+      }
+   }
+
+   perf_debug(cmd, "Shrunk unused colour tilebuffer to 0B");
+   return true;
 }
 
 #undef HK_COVER_REJECT_IF
@@ -8749,7 +8877,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct hk_pass_merge_candidate *susp = &cmd->suspended_pass;
    susp->valid = false;
    const char *refusal = cs ? hk_m5_pass_merge_refusal(cmd, cs) : "no stream";
-   const bool continuable = !refusal;
+   bool continuable = !refusal;
    const char *rpack_refusal =
       !cs                            ? "no stream"
       : cmd->state.oq_pending_render ? "occlusion query"
@@ -8835,6 +8963,14 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    }
 
    hk_g17p_finish_color(cmd, cs);
+   if (hk_g17p_shrink_unused_color_tib(cmd, cs)) {
+      continuable = false;
+      rpack_refusal = "unused color tib shrunk";
+      if (cmd->render_pack.head_stream == cs) {
+         cmd->render_pack.head = false;
+         cmd->render_pack.head_stream = NULL;
+      }
+   }
 
    /* Apply after the final control word, including already closed streams. */
    const VkImageAspectFlags zls_elided_store =
@@ -20625,6 +20761,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    gfx->render.color_written |= gfx->fast_link_fs.app_color_written;
    gfx->render.color_read |= gfx->fast_link_fs.reads_tib;
+   gfx->render.color_tib_touched |= hk_fast_link_fs_touches_color_tib(gfx);
 
    hk_flush_draw_params_and_id(cmd, sw_vs, gfx->linked[MESA_SHADER_VERTEX],
                                draw_id, draw);
@@ -21610,6 +21747,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    gfx->render.color_written |= gfx->fast_link_fs.color_written;
    gfx->render.color_read |= gfx->fast_link_fs.reads_tib;
+   gfx->render.color_tib_touched |= hk_fast_link_fs_touches_color_tib(gfx);
 
    hk_flush_draw_params_and_id(cmd, sw_vs, linked_vs, draw_id, draw);
 
@@ -21739,6 +21877,7 @@ hk_agx2_flush_root(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    gfx->render.color_written |= gfx->fast_link_fs.app_color_written;
    gfx->render.color_read |= gfx->fast_link_fs.reads_tib;
+   gfx->render.color_tib_touched |= hk_fast_link_fs_touches_color_tib(gfx);
    hk_flush_draw_params_and_id(cmd, vs, linked_vs, draw_id, draw);
    gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (!gfx->root)
@@ -21958,6 +22097,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    "HK_GFX_DRAW_RESERVATION already ensured space");
             gfx->render.color_written |= gfx->fast_link_fs.color_written;
             gfx->render.color_read |= gfx->fast_link_fs.reads_tib;
+            gfx->render.color_tib_touched |=
+               hk_fast_link_fs_touches_color_tib(gfx);
 
             if (vs_draw_params)
                hk_flush_draw_params_and_id(cmd, sw_vs, linked_vs, draw_id,
