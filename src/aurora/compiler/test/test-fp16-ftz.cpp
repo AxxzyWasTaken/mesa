@@ -188,7 +188,7 @@ TEST(Fp16Ftz, EarlyFlushesFrexpAndLowersFp16SubgroupArith)
    ralloc_free(b.shader);
 }
 
-TEST(Fp16Ftz, TextureSampleFlushesButTxfAndSparseDoNot)
+TEST(Fp16Ftz, TextureSampleAndSparseTexFlushButTxfDoesNot)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_tex");
@@ -223,15 +223,107 @@ TEST(Fp16Ftz, TextureSampleFlushesButTxfAndSparseDoNot)
    nir_def_init(&sparse->instr, &sparse->def, 5, 16);
    nir_builder_instr_insert(&b, &sparse->instr);
 
+   nir_tex_instr *sparse_txf = nir_tex_instr_create(b.shader, 1);
+   sparse_txf->op = nir_texop_txf;
+   sparse_txf->is_sparse = true;
+   sparse_txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   sparse_txf->dest_type = nir_type_float16;
+   sparse_txf->src[0] =
+      nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_ivec2(&b, 0, 0));
+   nir_def_init(&sparse_txf->instr, &sparse_txf->def, 5, 16);
+   nir_builder_instr_insert(&b, &sparse_txf->instr);
+
    nir_store_global(&b, &sample->def, p, .align_mul = 8);
    nir_store_global(&b, &txf->def, nir_iadd_imm(&b, p, 16), .align_mul = 8);
    nir_store_global(&b, nir_channel(&b, &sparse->def, 0),
                     nir_iadd_imm(&b, p, 32), .align_mul = 2);
+   nir_store_global(&b, nir_channel(&b, &sparse_txf->def, 0),
+                    nir_iadd_imm(&b, p, 36), .align_mul = 2);
 
    EXPECT_TRUE(agx_nir_lower_fp16_ftz(b.shader));
-   EXPECT_EQ(count_bcsel_16(b.shader), 1u);
+   /* Regular sample + sparse sample flush; txf and sparse txf do not. */
+   EXPECT_EQ(count_bcsel_16(b.shader), 2u);
    nir_validate_shader(b.shader, "fp16_tex");
    ralloc_free(b.shader);
+}
+
+TEST(Fp16Ftz, SparseTexFlushesFloatChannelsOnlyAndRespectsMode)
+{
+   /* 1. Under DenormFlushToZero(16), sparse non-texelFetch float16 textures
+    *    flush channels 0..N-2 while preserving the integer residency code in
+    *    channel N-1 even when its bits look like an fp16 denormal (0x0001). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_sparse_tex_eval");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+
+      nir_tex_instr *sparse = nir_tex_instr_create(b.shader, 1);
+      sparse->op = nir_texop_tex;
+      sparse->is_sparse = true;
+      sparse->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      sparse->coord_components = 2;
+      sparse->dest_type = nir_type_float16;
+      sparse->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_imm_vec2(&b, 0.5f, 0.5f));
+      nir_def_init(&sparse->instr, &sparse->def, 5, 16);
+      nir_builder_instr_insert(&b, &sparse->instr);
+
+      nir_def *out_vec = nir_vec4(
+         &b, nir_channel(&b, &sparse->def, 0), nir_channel(&b, &sparse->def, 1),
+         nir_channel(&b, &sparse->def, 2), nir_channel(&b, &sparse->def, 4));
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, out_vec, p, .align_mul = 8);
+
+      EXPECT_TRUE(agx_nir_lower_fp16_ftz(b.shader));
+      nir_validate_shader(b.shader, "fp16_sparse_tex_eval");
+
+      nir_const_value vals[5] = {
+         nir_const_value_for_uint(0x0001u, 16),
+         nir_const_value_for_uint(0x8001u, 16),
+         nir_const_value_for_uint(0x3c00u, 16),
+         nir_const_value_for_uint(0x0000u, 16),
+         nir_const_value_for_uint(0x0001u, 16),
+      };
+      b.cursor = nir_before_instr(&sparse->instr);
+      nir_def_rewrite_uses(&sparse->def, nir_build_imm(&b, 5, 16, vals));
+      nir_instr_remove(&sparse->instr);
+      nir_opt_constant_folding(b.shader);
+
+      ASSERT_TRUE(nir_src_is_const(store->src[0]));
+      const nir_const_value *out = nir_src_as_const_value(store->src[0]);
+      EXPECT_EQ(out[0].u16, 0x0000u);
+      EXPECT_EQ(out[1].u16, 0x8000u);
+      EXPECT_EQ(out[2].u16, 0x3c00u);
+      EXPECT_EQ(out[3].u16, 0x0001u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Contrasting unaffected input: without DenormFlushToZero(16), sparse
+    *    float16 sampling is untouched and emits zero FTZ instructions. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16_sparse_no_ftz");
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+
+      nir_tex_instr *sparse = nir_tex_instr_create(b.shader, 1);
+      sparse->op = nir_texop_tex;
+      sparse->is_sparse = true;
+      sparse->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      sparse->coord_components = 2;
+      sparse->dest_type = nir_type_float16;
+      sparse->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_imm_vec2(&b, 0.5f, 0.5f));
+      nir_def_init(&sparse->instr, &sparse->def, 5, 16);
+      nir_builder_instr_insert(&b, &sparse->instr);
+      nir_store_global(&b, nir_channel(&b, &sparse->def, 0), p, .align_mul = 2);
+
+      EXPECT_FALSE(agx_nir_lower_fp16_ftz(b.shader));
+      EXPECT_EQ(count_bcsel_16(b.shader), 0u);
+      nir_validate_shader(b.shader, "fp16_sparse_no_ftz");
+      ralloc_free(b.shader);
+   }
 }
 
 static uint16_t

@@ -15,7 +15,8 @@
  * - Late (after nir_opt_algebraic_late): flush fp16 inputs to float-consuming
  *   ALU instructions (preserving raw bits for loads, stores, selects, and
  *   bitcasts), and flush fp16 results of float-producing ALU instructions and
- *   non-sparse, non-texelFetch texture instructions.
+ *   non-texelFetch texture instructions (preserving the integer residency
+ *   channel on sparse samples).
  */
 
 #include "compiler/nir/nir.h"
@@ -256,11 +257,28 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 
    if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
-      if (tex->is_sparse || is_texel_fetch(tex->op))
+      if (is_texel_fetch(tex->op))
          return false;
       if (nir_alu_type_get_type_size(tex->dest_type) == tex->def.bit_size &&
           fp16_type(tex->dest_type, tex->def.bit_size)) {
          b->cursor = nir_after_instr(&tex->instr);
+         if (tex->is_sparse) {
+            if (tex->def.num_components < 2)
+               return false;
+            const unsigned n_float = tex->def.num_components - 1;
+            nir_def *flushed_texels =
+               flush_fp16(b, nir_trim_vector(b, &tex->def, n_float));
+            mark_flushed(flushed, flushed_texels);
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < n_float; ++c) {
+               comps[c] = nir_channel(b, flushed_texels, c);
+               mark_flushed(flushed, comps[c]);
+            }
+            comps[n_float] = nir_channel(b, &tex->def, n_float);
+            nir_def *res = nir_vec(b, comps, tex->def.num_components);
+            nir_def_rewrite_uses_after(&tex->def, res);
+            return true;
+         }
          nir_def *res = flush_fp16(b, &tex->def);
          mark_flushed(flushed, res);
          nir_def_rewrite_uses_after(&tex->def, res);
