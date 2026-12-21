@@ -420,6 +420,12 @@ agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
    size = ALIGN_POT(size, AIL_PAGESIZE);
    align = MAX2(align, AIL_PAGESIZE);
 
+   if ((flags & (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE)) ==
+       (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE))
+      return false;
+
+   flags &= ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE);
+
    if (!agx_bo_cache_eligible(dev, size, flags))
       return false;
 
@@ -1011,7 +1017,8 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
       return NULL;
    }
    const bool count_live = !(flags & AGX_BO_UNCOUNTED);
-   flags = (flags & ~AGX_BO_UNCOUNTED) | AGX_BO_NO_CACHE;
+   flags =
+      (flags & ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE)) | AGX_BO_NO_CACHE;
 
    struct agx_bo *bo = dev->ops.bo_alloc(dev, ALIGN_POT(size, AIL_PAGESIZE),
                                          AIL_PAGESIZE, flags, va);
@@ -1029,21 +1036,20 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    if (size > SIZE_MAX - (AIL_PAGESIZE - 1))
       return NULL;
    const bool count_live = !(flags & AGX_BO_UNCOUNTED);
-   flags &= ~AGX_BO_UNCOUNTED;
+   const bool zero_on_reuse = (flags & AGX_BO_ZERO_ON_REUSE) != 0;
+
+   /* GPU-cached BOs cannot be safely zeroed from the CPU while bound with
+    * PTE_ATTR_CACHED. Allocate a fresh kernel-zeroed BO instead of reusing
+    * one from the BO cache. Strip both AGX_BO_UNCOUNTED and
+    * AGX_BO_ZERO_ON_REUSE before cache lookup and backend allocation so
+    * bo->flags never carries transient allocation-policy bits and cached BOs
+    * stay shared across zero-on-reuse and ordinary callers. */
+   const bool skip_cache = zero_on_reuse && (flags & AGX_BO_GPU_CACHED);
+   flags &= ~(AGX_BO_UNCOUNTED | AGX_BO_ZERO_ON_REUSE);
 
    /* BOs are allocated in pages */
    size = ALIGN_POT(size, AIL_PAGESIZE);
    align = MAX2(align, AIL_PAGESIZE);
-
-   /* GPU-cached BOs cannot be safely zeroed from the CPU while bound with
-    * PTE_ATTR_CACHED. Allocate a fresh kernel-zeroed BO instead of reusing
-    * one from the BO cache, and strip AGX_BO_ZERO_ON_REUSE so it can still
-    * recycle for ordinary GPU-cached allocations when freed. */
-   const bool skip_cache =
-      (flags & (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE)) ==
-      (AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE);
-   if (skip_cache)
-      flags &= ~AGX_BO_ZERO_ON_REUSE;
 
    /* See if we have a BO already in the cache */
    bo = skip_cache ? NULL : agx_bo_cache_fetch(dev, size, align, flags, true);
@@ -1125,7 +1131,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    /* A cache fetch owns this unreferenced, unlinked BO exclusively. Clear it
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
-   if (reused && (flags & AGX_BO_ZERO_ON_REUSE)) {
+   if (reused && zero_on_reuse) {
       assert(!(bo->flags & AGX_BO_GPU_CACHED));
       void *map = agx_bo_map(bo);
       if (!map) {

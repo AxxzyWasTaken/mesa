@@ -2515,6 +2515,217 @@ test_ram_scaled_unpurgeable_cap_and_oversize_policy(void)
    finish_mock_device(&dev);
 }
 
+static bool
+bytes_all_eq(const uint8_t *buf, size_t len, uint8_t expected)
+{
+   for (size_t i = 0; i < len; ++i) {
+      if (buf[i] != expected)
+         return false;
+   }
+   return true;
+}
+
+static struct agx_bo *
+mock_bo_alloc_at(struct agx_device *dev, size_t size, size_t align,
+                 enum agx_bo_flags flags, struct agx_va *va)
+{
+   mock.alloc_calls++;
+   const uint32_t handle = ++mock.next_handle;
+
+   simple_mtx_lock(&dev->bo_map_lock);
+   struct agx_bo *bo = agx_lookup_bo(dev, handle);
+   agx_include_bo_handle(dev, handle);
+   simple_mtx_unlock(&dev->bo_map_lock);
+
+   bo->dev = dev;
+   bo->size = size;
+   bo->align = align;
+   bo->flags = flags;
+   bo->handle = bo->uapi_handle = handle;
+   bo->prime_fd = -1;
+   bo->va = va;
+   return bo;
+}
+
+#define CHECK(expr) do { \
+   if (!(expr)) { \
+      fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #expr); \
+      exit(1); \
+   } \
+} while (0)
+
+static void
+test_zero_on_reuse_cache_interop(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.real_maps = true;
+
+   const size_t sz = 64 * 1024;
+
+   /* 1. Ordinary unzeroed BO -> cached -> reallocated with AGX_BO_ZERO_ON_REUSE
+    *    hits the same cached BO, zeroes stale bytes, and keeps bo->flags free
+    *    of AGX_BO_ZERO_ON_REUSE. */
+   struct agx_bo *bo1 = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "ord");
+   CHECK(bo1 != NULL);
+   CHECK((bo1->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   const uint32_t h1 = bo1->handle;
+   uint8_t *map1 = agx_bo_map(bo1);
+   CHECK(map1 != NULL);
+   memset(map1, 0xa5, sz);
+   agx_bo_unreference(&dev, bo1);
+
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, 0));
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_ZERO_ON_REUSE));
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE,
+                          AGX_BO_ZERO_ON_REUSE | AGX_BO_UNCOUNTED));
+
+   const unsigned allocs_before = mock.alloc_calls;
+   struct agx_bo *bo2 =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_ZERO_ON_REUSE, "zeroed");
+   CHECK(bo2 != NULL);
+   CHECK(bo2->handle == h1);
+   CHECK(mock.alloc_calls == allocs_before);
+   CHECK((bo2->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   uint8_t *map2 = agx_bo_map(bo2);
+   CHECK(map2 != NULL);
+   CHECK(bytes_all_eq(map2, sz, 0x00));
+
+   /* 2. Reverse direction: AGX_BO_ZERO_ON_REUSE BO -> cached -> reallocated
+    *    without AGX_BO_ZERO_ON_REUSE hits the same BO and preserves bytes
+    *    (no redundant zeroing). */
+   memset(map2, 0x5a, sz);
+   agx_bo_unreference(&dev, bo2);
+
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, 0));
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_ZERO_ON_REUSE));
+
+   struct agx_bo *bo3 = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "ord-reuse");
+   CHECK(bo3 != NULL);
+   CHECK(bo3->handle == h1);
+   CHECK(mock.alloc_calls == allocs_before);
+   CHECK((bo3->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   const uint8_t *map3 = agx_bo_map(bo3);
+   CHECK(map3 != NULL);
+   CHECK(bytes_all_eq(map3, sz, 0x5a));
+   agx_bo_unreference(&dev, bo3);
+   agx_bo_cache_evict_all(&dev);
+
+   /* Fresh AGX_BO_ZERO_ON_REUSE allocation (cache miss) skips CPU mmap/zeroing
+    * and still strips AGX_BO_ZERO_ON_REUSE so ordinary callers can reuse it. */
+   const unsigned mmaps_before_fresh = mock.mmap_calls;
+   struct agx_bo *fresh_z = agx_bo_create(&dev, sz, AIL_PAGESIZE,
+                                          AGX_BO_ZERO_ON_REUSE, "fresh-z");
+   CHECK(fresh_z != NULL);
+   CHECK((fresh_z->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   CHECK(mock.mmap_calls == mmaps_before_fresh);
+   const uint32_t fresh_z_h = fresh_z->handle;
+   uint8_t *fresh_z_map = agx_bo_map(fresh_z);
+   CHECK(fresh_z_map != NULL);
+   memset(fresh_z_map, 0x3c, sz);
+   agx_bo_unreference(&dev, fresh_z);
+
+   struct agx_bo *ord_from_z =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "ord-from-z");
+   CHECK(ord_from_z != NULL);
+   CHECK(ord_from_z->handle == fresh_z_h);
+   CHECK(bytes_all_eq(agx_bo_map(ord_from_z), sz, 0x3c));
+   agx_bo_unreference(&dev, ord_from_z);
+   agx_bo_cache_evict_all(&dev);
+
+   /* 3. Same bidirectional interoperability with AGX_BO_WRITEBACK while keeping
+    *    writeback and write-combine buckets isolated. */
+   struct agx_bo *wb1 =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_WRITEBACK, "wb-ord");
+   CHECK(wb1 != NULL);
+   CHECK(wb1->flags == AGX_BO_WRITEBACK);
+   const uint32_t wb_h = wb1->handle;
+   uint8_t *wb_map1 = agx_bo_map(wb1);
+   CHECK(wb_map1 != NULL);
+   memset(wb_map1, 0xa5, sz);
+   agx_bo_unreference(&dev, wb1);
+
+   CHECK(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_ZERO_ON_REUSE));
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE,
+                          AGX_BO_WRITEBACK | AGX_BO_ZERO_ON_REUSE));
+
+   const unsigned allocs_before_wb = mock.alloc_calls;
+   struct agx_bo *wb2 = agx_bo_create(
+      &dev, sz, AIL_PAGESIZE, AGX_BO_WRITEBACK | AGX_BO_ZERO_ON_REUSE, "wb-z");
+   CHECK(wb2 != NULL);
+   CHECK(wb2->handle == wb_h);
+   CHECK(mock.alloc_calls == allocs_before_wb);
+   CHECK(wb2->flags == AGX_BO_WRITEBACK);
+   uint8_t *wb_map2 = agx_bo_map(wb2);
+   CHECK(wb_map2 != NULL);
+   CHECK(bytes_all_eq(wb_map2, sz, 0x00));
+
+   memset(wb_map2, 0x5a, sz);
+   agx_bo_unreference(&dev, wb2);
+
+   struct agx_bo *wb3 =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_WRITEBACK, "wb-ord2");
+   CHECK(wb3 != NULL);
+   CHECK(wb3->handle == wb_h);
+   CHECK(mock.alloc_calls == allocs_before_wb);
+   CHECK(wb3->flags == AGX_BO_WRITEBACK);
+   CHECK(bytes_all_eq(agx_bo_map(wb3), sz, 0x5a));
+   agx_bo_unreference(&dev, wb3);
+   agx_bo_cache_evict_all(&dev);
+
+   /* 4. AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE bypasses the BO cache (never
+    *    CPU-zeroes GPU-cached memory), agx_bo_cache_has() reports false, and
+    *    the fresh BO still recycles for ordinary AGX_BO_GPU_CACHED callers. */
+   struct agx_bo *gpu1 =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_GPU_CACHED, "gpu1");
+   CHECK(gpu1 != NULL);
+   CHECK(gpu1->flags == AGX_BO_GPU_CACHED);
+   const uint32_t gpu_h1 = gpu1->handle;
+   agx_bo_unreference(&dev, gpu1);
+
+   CHECK(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_GPU_CACHED));
+   CHECK(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE,
+                           AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE));
+   CHECK(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE,
+                           AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE |
+                              AGX_BO_UNCOUNTED));
+
+   const unsigned allocs_before_gpu = mock.alloc_calls;
+   const unsigned mmaps_before_gpu = mock.mmap_calls;
+   struct agx_bo *gpu2 = agx_bo_create(
+      &dev, sz, AIL_PAGESIZE, AGX_BO_GPU_CACHED | AGX_BO_ZERO_ON_REUSE, "gpu2");
+   CHECK(gpu2 != NULL);
+   CHECK(gpu2->handle != gpu_h1);
+   CHECK(mock.alloc_calls == allocs_before_gpu + 1);
+   CHECK(mock.mmap_calls == mmaps_before_gpu);
+   CHECK(gpu2->flags == AGX_BO_GPU_CACHED);
+   const uint32_t gpu_h2 = gpu2->handle;
+   agx_bo_unreference(&dev, gpu2);
+
+   struct agx_bo *gpu3 =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_GPU_CACHED, "gpu3");
+   CHECK(gpu3 != NULL);
+   CHECK(gpu3->handle == gpu_h2);
+   agx_bo_unreference(&dev, gpu3);
+   agx_bo_cache_evict_all(&dev);
+
+   /* 5. agx_bo_create_at() strips AGX_BO_ZERO_ON_REUSE from bo->flags. */
+   struct agx_va *va = agx_va_alloc(&dev, sz, AIL_PAGESIZE, 0, 0);
+   CHECK(va != NULL);
+   dev.ops.bo_alloc = mock_bo_alloc_at;
+   struct agx_bo *at_bo = agx_bo_create_at(
+      &dev, sz, AGX_BO_ZERO_ON_REUSE | AGX_BO_UNCOUNTED, va, "at");
+   dev.ops.bo_alloc = mock_bo_alloc;
+   CHECK(at_bo != NULL);
+   CHECK((at_bo->flags & (AGX_BO_ZERO_ON_REUSE | AGX_BO_UNCOUNTED)) == 0);
+   CHECK((at_bo->flags & AGX_BO_NO_CACHE) != 0);
+   agx_bo_unreference(&dev, at_bo);
+
+   finish_mock_device(&dev);
+}
+
+#undef CHECK
+
 int
 main(int argc, char **argv)
 {
@@ -2589,6 +2800,7 @@ main(int argc, char **argv)
    test_stock_asahi_bo_free_no_bo_range_unbind();
    test_aurora_v2_gpu_cached_alias_binds_and_publish();
    test_aurora_v2_bo_madvise();
+   test_zero_on_reuse_cache_interop();
 
    printf("agx bo cache: ok\n");
    return 0;
