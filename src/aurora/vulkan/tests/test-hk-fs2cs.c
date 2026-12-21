@@ -2937,6 +2937,104 @@ check_agx2_legacy_vbo_lowering(void)
    ralloc_free(vb.shader);
 }
 
+static unsigned
+count_alu_op(const nir_shader *s, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+check_d3d_float_rt_rtz(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_d3d_float_rtz");
+   nir_def *p = nir_load_frag_coord(&fb);
+   nir_def *c = nir_fmul_imm(&fb, p, 1000.0f);
+   nir_store_output(&fb, c, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1. Block-store F16_4: float_rtz selects f2f16_rtz over f2f16. */
+   struct hk_fs2cs_key blk_key = {
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 1,
+      .pbe_set = 1,
+      .block_fmt = HK_FS2CS_BLOCK_F16_4,
+      .rts = {
+         {
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_NONE,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+            .float_rtz = HK_FS2CS_FLOAT_RTZ_NONE,
+         },
+      },
+   };
+   nir_shader *cs_blk_off =
+      hk_nir_build_fs2cs(vs, fb.shader, &blk_key, vbo_rs, NULL);
+   CHECK(cs_blk_off != NULL);
+   nir_validate_shader(cs_blk_off, "fs2cs_blk_f16_off");
+   CHECK(count_alu_op(cs_blk_off, nir_op_f2f16) > 0);
+   CHECK(count_alu_op(cs_blk_off, nir_op_f2f16_rtz) == 0);
+
+   blk_key.rts[0].float_rtz = HK_FS2CS_FLOAT_RTZ_F16;
+   nir_shader *cs_blk_on =
+      hk_nir_build_fs2cs(vs, fb.shader, &blk_key, vbo_rs, NULL);
+   CHECK(cs_blk_on != NULL);
+   nir_validate_shader(cs_blk_on, "fs2cs_blk_f16_on");
+   CHECK(count_alu_op(cs_blk_on, nir_op_f2f16) == 0);
+   CHECK(count_alu_op(cs_blk_on, nir_op_f2f16_rtz) > 0);
+
+   /* 2. Scalar PBE F16: float_rtz narrows via f2f16_rtz before widening for PBE. */
+   struct hk_fs2cs_key pbe_key = blk_key;
+   pbe_key.block_fmt = HK_FS2CS_BLOCK_NONE;
+   pbe_key.rts[0].float_rtz = HK_FS2CS_FLOAT_RTZ_NONE;
+   nir_shader *cs_pbe_off =
+      hk_nir_build_fs2cs(vs, fb.shader, &pbe_key, vbo_rs, NULL);
+   CHECK(cs_pbe_off != NULL);
+   nir_validate_shader(cs_pbe_off, "fs2cs_pbe_f16_off");
+   CHECK(count_alu_op(cs_pbe_off, nir_op_f2f16_rtz) == 0);
+
+   pbe_key.rts[0].float_rtz = HK_FS2CS_FLOAT_RTZ_F16;
+   nir_shader *cs_pbe_f16 =
+      hk_nir_build_fs2cs(vs, fb.shader, &pbe_key, vbo_rs, NULL);
+   CHECK(cs_pbe_f16 != NULL);
+   nir_validate_shader(cs_pbe_f16, "fs2cs_pbe_f16_on");
+   CHECK(count_alu_op(cs_pbe_f16, nir_op_f2f16_rtz) > 0);
+
+   /* 3. Scalar PBE R11G11B10F: float_rtz clamps finite RGB to [0, 65024]/[0, 64512]. */
+   pbe_key.rts[0].float_rtz = HK_FS2CS_FLOAT_RTZ_R11G11B10F;
+   nir_shader *cs_pbe_r11 =
+      hk_nir_build_fs2cs(vs, fb.shader, &pbe_key, vbo_rs, NULL);
+   CHECK(cs_pbe_r11 != NULL);
+   nir_validate_shader(cs_pbe_r11, "fs2cs_pbe_r11_on");
+   CHECK(count_alu_op(cs_pbe_r11, nir_op_fmin) > 0);
+   CHECK(count_alu_op(cs_pbe_r11, nir_op_fmax) > 0);
+
+   ralloc_free(cs_pbe_r11);
+   ralloc_free(cs_pbe_f16);
+   ralloc_free(cs_pbe_off);
+   ralloc_free(cs_blk_on);
+   ralloc_free(cs_blk_off);
+   ralloc_free(fb.shader);
+   ralloc_free(vs);
+}
+
 int
 main(void)
 {
@@ -2965,6 +3063,7 @@ main(void)
    check_agx3b_block_store_and_chip_support();
    check_agx2_raw_tex_desc_and_chip_gate();
    check_agx2_legacy_vbo_lowering();
+   check_d3d_float_rt_rtz();
 
    glsl_type_singleton_decref();
    return 0;

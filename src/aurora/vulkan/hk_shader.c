@@ -260,6 +260,7 @@ hk_fs_structure_key_bits(void)
  * cache with other applications, so each one needs its own key bit:
  *  - bit 32: hk_d3d_nearest_mip (changes LOD query code in descriptor lowering)
  *  - bit 33: hk_clamp_unorm16_unit_z_sqrt (clamps unorm16 unit-Z fsqrt in CS)
+ *  - bit 34: hk_d3d_clamp_float_rt (RTZ float RT stores in FS epilog / FS2CS)
  */
 static uint64_t
 hk_drirc_key_bits(const struct hk_physical_device *pdev)
@@ -268,7 +269,8 @@ hk_drirc_key_bits(const struct hk_physical_device *pdev)
       (const struct hk_instance *)pdev->vk.instance;
 
    return ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 32) |
-          ((uint64_t)instance->drirc.misc.clamp_unorm16_unit_z_sqrt << 33);
+          ((uint64_t)instance->drirc.misc.clamp_unorm16_unit_z_sqrt << 33) |
+          ((uint64_t)instance->drirc.misc.d3d_clamp_float_rt << 34);
 }
 
 uint64_t

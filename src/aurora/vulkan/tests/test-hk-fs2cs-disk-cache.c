@@ -499,7 +499,7 @@ main(int argc, char **argv)
                                TEST_FS_UINT_SOLID,
                                disabled ? DISABLED : cold ? MISS : HIT);
    struct hk_fs2cs_key key = test_key(100);
-   key.rts[0]._pad0 = 0x1f;
+   key.rts[0]._pad0 = 0x7;
    key.rts[0]._pad1 = 0xff;
    struct hk_shader *b = build(dev, key, 3, TEST_FS_UINT_SOLID,
                                disabled ? DISABLED : HIT);

@@ -20,6 +20,7 @@
 #include "hk_device.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "hk_sync.h"
@@ -282,6 +283,25 @@ format_clamp_mode(enum pipe_format fmt)
    if (util_format_is_snorm(fmt))
       return HK_FS2CS_CLAMP_SNORM;
    return HK_FS2CS_CLAMP_NONE;
+}
+
+static inline enum hk_fs2cs_float_rtz
+format_float_rtz_mode(enum pipe_format fmt, bool d3d_clamp_float_rt)
+{
+   if (!d3d_clamp_float_rt)
+      return HK_FS2CS_FLOAT_RTZ_NONE;
+   switch (fmt) {
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16B16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16X16_FLOAT:
+      return HK_FS2CS_FLOAT_RTZ_F16;
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      return HK_FS2CS_FLOAT_RTZ_R11G11B10F;
+   default:
+      return HK_FS2CS_FLOAT_RTZ_NONE;
+   }
 }
 
 static inline bool
@@ -999,6 +1019,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    key.pbe_set = (uint8_t)hk_fs2cs_pbe_set(vs, fs);
 
    const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+   const bool d3d_clamp_float_rt =
+      hk_physical_device_instance(hk_device_physical(dev))
+         ->drirc.misc.d3d_clamp_float_rt;
    const bool supports_compressed_pbe =
       hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
    uint32_t mip_w = UINT32_MAX, mip_h = UINT32_MAX;
@@ -1089,6 +1112,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          .write_mask = eff_mask == req_mask ? 0xf : eff_mask,
          .fs_loc = (uint8_t)dyn->cal.color_map[i],
          .blend_enable = rt_blend ? 1 : 0,
+         .float_rtz = (uint8_t)format_float_rtz_mode(rt_fmt, d3d_clamp_float_rt),
          .color_op = rt_blend ? (uint8_t)cb.color_blend_op : 0,
          .alpha_op = rt_blend ? (uint8_t)cb.alpha_blend_op : 0,
          .src_color = rt_blend ? (uint8_t)cb.src_color_blend_factor : 0,

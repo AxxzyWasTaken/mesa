@@ -54,6 +54,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_instance.h"
 #include "hk_inline_blend_layout.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_agx3b_ppp_indices.h"
@@ -18967,6 +18968,10 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->epilog = (struct agx_fs_epilog_key){
       .link = fs->info.fs.epilog_key,
       .colour_unit_range = fs->info.fs.colour_unit_range,
+      .d3d_clamp_float_rt =
+         hk_physical_device_instance(
+            (struct hk_physical_device *)dev->vk.physical)
+            ->drirc.misc.d3d_clamp_float_rt,
       .nr_samples = samples,
       .a2c_in_main = fs->info.fs.a2c_in_main,
       .blend.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable,

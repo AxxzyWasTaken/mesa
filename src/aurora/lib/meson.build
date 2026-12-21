@@ -449,6 +449,18 @@ if with_tests
   )
 
   test(
+    'asahi-d3d-float-rt-rtz',
+    executable(
+      'asahi-d3d-float-rt-rtz',
+      files('tests/test-d3d-float-rt-rtz.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-uvs-relocatable',
     executable(
       'asahi-uvs-relocatable',

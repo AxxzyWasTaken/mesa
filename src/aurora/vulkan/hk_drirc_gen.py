@@ -48,6 +48,12 @@ def declare_options():
           "Round a nearest mip selection halfway between levels up, as "
           "Direct3D does, rather than down, as Vulkan does",
           c_name="d3d_nearest_mip"),
+        B("hk_d3d_clamp_float_rt", False,
+          "Convert float render target stores toward zero (R16*_FLOAT via "
+          "f2f16_rtz, clamping finite R11G11B10_FLOAT where hardware does not "
+          "already round RTZ) as Direct3D's data conversion rules require, "
+          "preventing finite blends and stores from overflowing to infinity",
+          c_name="d3d_clamp_float_rt"),
         B("hk_image_view_min_lod", False,
           "Emulate VK_EXT_image_view_min_lod (conformant but slower)",
           c_name="image_view_min_lod"),

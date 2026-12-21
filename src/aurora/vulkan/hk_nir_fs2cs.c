@@ -7,6 +7,7 @@
 
 #include "hk_fs2cs.h"
 
+#include <math.h>
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/layout/layout.h"
@@ -2001,8 +2002,60 @@ fs2cs_block_var_type(enum hk_fs2cs_block_fmt fmt)
 }
 
 static nir_def *
+emit_fs2cs_float_rtz(nir_builder *b, nir_def *v, uint8_t float_rtz)
+{
+   if (float_rtz == HK_FS2CS_FLOAT_RTZ_NONE)
+      return v;
+
+   const uint32_t prev_fp_ctrl = b->fp_math_ctrl;
+   if (float_rtz == HK_FS2CS_FLOAT_RTZ_F16) {
+      b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+      nir_def *res = nir_f2f32(b, nir_f2f16_rtz(b, v));
+      b->fp_math_ctrl = prev_fp_ctrl;
+      return res;
+   }
+
+   /* HK_FS2CS_FLOAT_RTZ_R11G11B10F: clamp finite RGB to [0, 65024]/[0, 64512],
+    * map -Inf to 0, preserve +Inf and NaN before scalar PBE store. */
+   b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *inf = nir_imm_float(b, INFINITY);
+   nir_def *ninf = nir_imm_float(b, -INFINITY);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *max_rg = nir_imm_float(b, 65024.0f);
+   nir_def *max_b = nir_imm_float(b, 64512.0f);
+   nir_def *ch[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_def *x = nir_channel(b, v, c);
+      if (c < 3) {
+         nir_def *is_finite = nir_flt(b, nir_fabs(b, x), inf);
+         nir_def *is_ninf = nir_feq(b, x, ninf);
+         nir_def *hi = (c == 2) ? max_b : max_rg;
+         nir_def *clamped = nir_fclamp(b, x, zero, hi);
+         ch[c] = nir_bcsel(b, is_finite, clamped,
+                           nir_bcsel(b, is_ninf, zero, x));
+      } else {
+         ch[c] = x;
+      }
+   }
+   b->fp_math_ctrl = prev_fp_ctrl;
+   return nir_vec(b, ch, 4);
+}
+
+static nir_def *
+emit_fs2cs_f2f16(nir_builder *b, nir_def *x, bool rtz)
+{
+   if (!rtz)
+      return nir_f2f16(b, x);
+   const uint32_t prev_fp_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+   nir_def *res = nir_f2f16_rtz(b, x);
+   b->fp_math_ctrl = prev_fp_ctrl;
+   return res;
+}
+
+static nir_def *
 emit_fs2cs_block_pack_val(nir_builder *b, enum hk_fs2cs_block_fmt fmt,
-                          nir_def *v)
+                          nir_def *v, bool f16_rtz)
 {
    switch (fmt) {
    case HK_FS2CS_BLOCK_U8NORM_1:
@@ -2014,17 +2067,18 @@ emit_fs2cs_block_pack_val(nir_builder *b, enum hk_fs2cs_block_fmt fmt,
    case HK_FS2CS_BLOCK_I32_2:
       return nir_trim_vector(b, v, 2);
    case HK_FS2CS_BLOCK_F16_1:
-      return nir_u2u32(b, nir_f2f16(b, nir_channel(b, v, 0)));
+      return nir_u2u32(b, emit_fs2cs_f2f16(b, nir_channel(b, v, 0), f16_rtz));
    case HK_FS2CS_BLOCK_F16_2:
-      return nir_pack_32_2x16_split(b, nir_f2f16(b, nir_channel(b, v, 0)),
-                                    nir_f2f16(b, nir_channel(b, v, 1)));
+      return nir_pack_32_2x16_split(
+         b, emit_fs2cs_f2f16(b, nir_channel(b, v, 0), f16_rtz),
+         emit_fs2cs_f2f16(b, nir_channel(b, v, 1), f16_rtz));
    case HK_FS2CS_BLOCK_F16_4: {
       nir_def *w0 = nir_pack_32_2x16_split(
-         b, nir_f2f16(b, nir_channel(b, v, 0)),
-         nir_f2f16(b, nir_channel(b, v, 1)));
+         b, emit_fs2cs_f2f16(b, nir_channel(b, v, 0), f16_rtz),
+         emit_fs2cs_f2f16(b, nir_channel(b, v, 1), f16_rtz));
       nir_def *w1 = nir_pack_32_2x16_split(
-         b, nir_f2f16(b, nir_channel(b, v, 2)),
-         nir_f2f16(b, nir_channel(b, v, 3)));
+         b, emit_fs2cs_f2f16(b, nir_channel(b, v, 2), f16_rtz),
+         emit_fs2cs_f2f16(b, nir_channel(b, v, 3), f16_rtz));
       return nir_vec2(b, w0, w1);
    }
    case HK_FS2CS_BLOCK_I16_1:
@@ -2308,6 +2362,7 @@ emit_fs2cs_rt_stores(nir_builder *b, const struct hk_fs2cs_key *key,
       } else {
          nir_def *out_val = emit_fs2cs_blend_and_mask(
             b, rk, fs_colors[rt], dst_vals[rt], blend_constants);
+         out_val = emit_fs2cs_float_rtz(b, out_val, rk->float_rtz);
 
          do_store = fast_covered
                        ? covered
@@ -3001,7 +3056,9 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          nir_def *val_q = emit_fs2cs_block_rt_val(
             &b, key, px_fast, py_fast, in_mip_q, in_ra_q, in_disp,
             load_clear_mask, clear_colors[0], fs_colors[0], blend_constants);
-         nir_def *packed_q = emit_fs2cs_block_pack_val(&b, block_fmt, val_q);
+         nir_def *packed_q = emit_fs2cs_block_pack_val(
+            &b, block_fmt, val_q,
+            key->rts[0].float_rtz == HK_FS2CS_FLOAT_RTZ_F16);
          nir_def *q = nir_load_var(&b, fast_q_var);
          for (unsigned k = 0; k < 4; ++k) {
             nir_def *sel = nir_bcsel(&b, nir_ieq_imm(&b, q, k), packed_q,
@@ -3307,7 +3364,9 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
          nir_def *val_q = emit_fs2cs_block_rt_val(
             &b, key, px, py, in_mip_q, in_ra, covered, load_clear_mask,
             clear_colors[0], fs_colors[0], blend_constants);
-         nir_def *packed_q = emit_fs2cs_block_pack_val(&b, block_fmt, val_q);
+         nir_def *packed_q = emit_fs2cs_block_pack_val(
+            &b, block_fmt, val_q,
+            key->rts[0].float_rtz == HK_FS2CS_FLOAT_RTZ_F16);
          nir_def *q = nir_load_var(&b, slow_q_var);
          for (unsigned k = 0; k < 4; ++k) {
             nir_def *sel = nir_bcsel(&b, nir_ieq_imm(&b, q, k), packed_q,

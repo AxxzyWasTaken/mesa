@@ -228,6 +228,29 @@ main(void)
    instance.drirc.misc.clamp_unorm16_unit_z_sqrt = false;
    CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
 
+   instance.drirc.misc.d3d_clamp_float_rt = true;
+   const uint64_t clamp_rt = hk_physical_device_compiler_flags(&pdev);
+   CHECK((clamp_rt & vulkan_mip) == vulkan_mip);
+   CHECK(clamp_rt & ~vulkan_mip);
+   CHECK(clamp_rt != d3d_mip && clamp_rt != clamp_z);
+   CHECK((uint32_t)clamp_rt == (uint32_t)vulkan_mip);
+   flags = clamp_rt;
+   const struct id clamp_rt_id = identity(&dev);
+   CHECK(both_differ(vulkan_id, clamp_rt_id));
+   CHECK(both_differ(clamp_z_id, clamp_rt_id));
+
+   instance.drirc.misc.d3d_nearest_mip = true;
+   instance.drirc.misc.clamp_unorm16_unit_z_sqrt = true;
+   const uint64_t all_opts = hk_physical_device_compiler_flags(&pdev);
+   CHECK(all_opts == (d3d_mip | clamp_z | clamp_rt));
+   flags = all_opts;
+   CHECK(both_differ(clamp_rt_id, identity(&dev)));
+
+   instance.drirc.misc.d3d_nearest_mip = false;
+   instance.drirc.misc.clamp_unorm16_unit_z_sqrt = false;
+   instance.drirc.misc.d3d_clamp_float_rt = false;
+   CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
+
    printf("hk_cache_identity: OK\n");
    return 0;
 }

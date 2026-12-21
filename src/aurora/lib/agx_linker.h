@@ -540,6 +540,11 @@ struct agx_fs_epilog_key {
     * target whose write mask selects none of its channels is neither loaded
     * nor stored. Set by the driver; zero elsewhere. */
    uint8_t g18_native_mixed;
+
+   /* Round/clamp float render target outputs toward zero (D3D11.3/D3D12
+    * conversion rule: finite values > +-MAX_FLOAT clamp instead of
+    * overflowing to +-Inf). */
+   uint8_t d3d_clamp_float_rt;
 };
 
 static inline enum agx_epilog_clear_fill
@@ -625,6 +630,12 @@ void agx_nir_fs_epilog_g17p(struct nir_builder *b, const void *key);
 void agx_nir_fs_epilog_g17p_ex(struct nir_builder *b,
                                const struct agx_fs_epilog_key *key,
                                struct agx_fs_epilog_result *res);
+bool agx_nir_widen_d3d_float_rt_blend_inputs(
+   struct nir_shader *s, const struct agx_fs_epilog_key *key,
+   const nir_lower_blend_options *opts);
+bool agx_nir_clamp_d3d_float_rt_outputs(
+   struct nir_shader *s, const struct agx_fs_epilog_key *key,
+   const struct agx_tilebuffer_layout *tib, bool native_r11g11b10_rtz);
 bool agx_nir_lower_g17p_sample_shading(
    nir_shader *nir, struct agx_fs_epilog_link_info *link, unsigned samples);
 bool agx_nir_lower_g17p_sample_shading_file(

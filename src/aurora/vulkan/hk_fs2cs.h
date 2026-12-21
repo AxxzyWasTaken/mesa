@@ -61,6 +61,12 @@ enum hk_fs2cs_rt_clamp {
    HK_FS2CS_CLAMP_SNORM = 2,
 };
 
+enum hk_fs2cs_float_rtz {
+   HK_FS2CS_FLOAT_RTZ_NONE = 0,
+   HK_FS2CS_FLOAT_RTZ_F16 = 1,
+   HK_FS2CS_FLOAT_RTZ_R11G11B10F = 2,
+};
+
 enum hk_fs2cs_param_flags {
    HK_FS2CS_FLAG_CULL_FRONT = BITFIELD_BIT(0),
    HK_FS2CS_FLAG_CULL_BACK = BITFIELD_BIT(1),
@@ -132,7 +138,8 @@ struct hk_fs2cs_rt_key {
    uint8_t write_mask : 4;   /* 4-bit mask (0xf when all format channels written) */
    uint8_t fs_loc : 2;       /* mapped FS output location (0..HK_FS2CS_MAX_RTS-1) */
    uint8_t blend_enable : 1;
-   uint8_t _pad0 : 5;
+   uint8_t float_rtz : 2;    /* enum hk_fs2cs_float_rtz */
+   uint8_t _pad0 : 3;
    uint8_t color_op : 4;     /* VkBlendOp (0..4) */
    uint8_t alpha_op : 4;     /* VkBlendOp (0..4) */
    uint8_t _pad1;
