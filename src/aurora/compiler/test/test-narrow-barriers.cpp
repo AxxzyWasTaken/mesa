@@ -418,3 +418,114 @@ TEST(NarrowBarriers, Wave7FastOutsSkipUnneededMetadata)
    nir_validate_shader(b.shader, "wave7-fastout");
    ralloc_free(b.shader);
 }
+
+static nir_def *
+emit_tex_fetch(nir_builder *b, nir_def *coord, nir_texop op)
+{
+   const bool is_txl = op == nir_texop_txl;
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, is_txl ? 4 : 3);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(
+      nir_tex_src_lod, is_txl ? nir_imm_float(b, 0.0f) : nir_imm_int(b, 0));
+   tex->src[2] =
+      nir_tex_src_for_ssa(nir_tex_src_texture_handle, nir_imm_int(b, 0));
+   if (is_txl) {
+      tex->src[3] =
+         nir_tex_src_for_ssa(nir_tex_src_sampler_handle, nir_imm_int(b, 0));
+   }
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+TEST(NarrowBarriers, Subgroup0TexReadsPreserveCrossSubgroupOrder)
+{
+   /* 1. WAR: 64-thread compute nir_tex (txf / txl) -> barrier -> imageStore
+    *    must keep SCOPE_WORKGROUP so subgroup 1 cannot overwrite the image
+    *    before subgroup 0's texture fetch completes. */
+   for (nir_texop op : {nir_texop_txf, nir_texop_txl}) {
+      nir_builder b = compute_shader("tex-war-image-store", 64);
+      b.shader->info.shared_size = 4;
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *coord2 =
+         op == nir_texop_txl ? nir_vec2(&b, nir_u2f32(&b, t), nir_imm_float(&b, 0.0f))
+                             : nir_vec2(&b, t, nir_imm_int(&b, 0));
+      nir_def *val = emit_tex_fetch(&b, coord2, op);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+      nir_bindless_image_store(
+         &b, nir_imm_int(&b, 0),
+         nir_vec4(&b, t, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                  nir_imm_int(&b, 0)),
+         nir_imm_int(&b, 0), val, nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .src_type = nir_type_float32);
+
+      EXPECT_FALSE(agx_nir_narrow_subgroup0_barriers(b.shader))
+         << "WAR op=" << op;
+      nir_validate_shader(b.shader, "tex-war-image-store");
+      mesa_scope scope;
+      ASSERT_NO_FATAL_FAILURE(collect_barrier_exec_scopes(b.shader, &scope, 1));
+      EXPECT_EQ(scope, SCOPE_WORKGROUP) << "WAR op=" << op;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. RAW: 64-thread compute store_ssbo -> barrier -> nir_tex (txf / txl)
+    *    must keep SCOPE_WORKGROUP so subgroup 0's texture fetch does not run
+    *    ahead of subgroup 1's storage write. */
+   for (nir_texop op : {nir_texop_txf, nir_texop_txl}) {
+      nir_builder b = compute_shader("ssbo-raw-tex", 64);
+      b.shader->info.shared_size = 4;
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_store_ssbo(&b, t, nir_imm_int(&b, 0), nir_ishl_imm(&b, t, 2),
+                     .write_mask = 1, .align_mul = 4);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+      nir_def *coord2 =
+         op == nir_texop_txl ? nir_vec2(&b, nir_u2f32(&b, t), nir_imm_float(&b, 0.0f))
+                             : nir_vec2(&b, t, nir_imm_int(&b, 0));
+      nir_def *val = emit_tex_fetch(&b, coord2, op);
+      nir_push_if(&b, nir_ieq_imm(&b, t, 0));
+      store_shared_word(&b, nir_channel(&b, val, 0), nir_imm_intN_t(&b, 0, 16));
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_narrow_subgroup0_barriers(b.shader))
+         << "RAW op=" << op;
+      nir_validate_shader(b.shader, "ssbo-raw-tex");
+      mesa_scope scope;
+      ASSERT_NO_FATAL_FAILURE(collect_barrier_exec_scopes(b.shader, &scope, 1));
+      EXPECT_EQ(scope, SCOPE_WORKGROUP) << "RAW op=" << op;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Read-only positive control: nir_tex before and after a subgroup-0-only
+    *    shared barrier with no non-shared writes in either gap still narrows. */
+   {
+      nir_builder b = compute_shader("tex-ro-narrows", 64);
+      b.shader->info.shared_size = 128;
+      nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *v0 =
+         emit_tex_fetch(&b, nir_vec2(&b, t, nir_imm_int(&b, 0)), nir_texop_txf);
+      nir_push_if(&b, nir_ult_imm(&b, t, 32));
+      store_shared_word(&b, nir_channel(&b, v0, 0),
+                        nir_u2u16(&b, nir_ishl_imm(&b, t, 2)));
+      nir_pop_if(&b, NULL);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+      nir_def *v1 =
+         emit_tex_fetch(&b, nir_vec2(&b, t, nir_imm_int(&b, 1)), nir_texop_txf);
+      nir_push_if(&b, nir_ieq_imm(&b, t, 0));
+      nir_def *s0 = load_shared_word(&b, nir_imm_intN_t(&b, 0, 16));
+      store_shared_word(&b, nir_iadd(&b, s0, nir_channel(&b, v1, 0)),
+                        nir_imm_intN_t(&b, 0, 16));
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader));
+      nir_validate_shader(b.shader, "tex-ro-narrows");
+      mesa_scope scope;
+      ASSERT_NO_FATAL_FAILURE(collect_barrier_exec_scopes(b.shader, &scope, 1));
+      EXPECT_EQ(scope, SCOPE_SUBGROUP);
+      ralloc_free(b.shader);
+   }
+}
