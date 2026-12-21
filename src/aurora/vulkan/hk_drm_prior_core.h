@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "drm-uapi/asahi_drm.h"
 #include "util/macros.h"
 
@@ -35,9 +36,53 @@ hk_drm_serialize_prefix(struct drm_asahi_cmd_header *h, uint64_t prior[2],
    return true;
 }
 
+/* Rebase a single (barrier, prior) pair for one subqueue across an ioctl slice
+ * boundary. Relative barriers pointing into an earlier slice are promoted to
+ * exact priors (or legacy header0), while an exact prior that overflowed the
+ * submit-wide 16-bit barrier field is folded back into this slice's local
+ * barrier field if it references an earlier command in the same slice. */
+static inline bool
+hk_drm_rebase_one_prefix(uint16_t *barrier, uint64_t *prior, uint32_t before,
+                         uint64_t initial, bool exact)
+{
+   const uint16_t value = *barrier;
+   if (value != DRM_ASAHI_BARRIER_NONE && value != 0) {
+      if (value > before) {
+         *barrier = value - before;
+      } else if (exact) {
+         if (initial > UINT64_MAX - value)
+            return false;
+         const uint64_t absolute = initial + value;
+         if (absolute > *prior)
+            *prior = absolute;
+         *barrier = DRM_ASAHI_BARRIER_NONE;
+      } else {
+         *barrier = 0;
+      }
+   }
+
+   if (exact) {
+      if (initial > UINT64_MAX - before)
+         return false;
+      const uint64_t slice_base = initial + before;
+      if (*prior > slice_base) {
+         const uint64_t local = *prior - slice_base;
+         if (local >= DRM_ASAHI_BARRIER_NONE)
+            return false;
+         *barrier = *barrier == DRM_ASAHI_BARRIER_NONE
+                       ? local
+                       : MAX2(*barrier, local);
+         *prior = slice_base;
+      }
+   }
+
+   return true;
+}
+
 /* Rebase one command when an API submission is split into ioctl slices.
  * Preserve an intentional header0 (all earlier ioctls), but an exact source
  * N in an earlier slice becomes initial_ordinal+N, not the broader header0.
+ * Validate and compute all fields before mutating the header or payload.
  * The caller validates packet framing before passing its payload here. */
 static inline bool
 hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
@@ -65,40 +110,17 @@ hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
       }
    }
    for (unsigned sq = 0; sq < 2; ++sq) {
-      const uint16_t value = barriers[sq];
-      if (value == DRM_ASAHI_BARRIER_NONE || value == 0)
-         continue;
-      if (value > before[sq]) {
-         barriers[sq] = value - before[sq];
-      } else if (exact) {
-         if (initial[sq] > UINT64_MAX - value)
-            return false;
-         const uint64_t absolute = initial[sq] + value;
-         if (absolute > prior[sq])
-            prior[sq] = absolute;
-         barriers[sq] = DRM_ASAHI_BARRIER_NONE;
-      } else {
-         barriers[sq] = 0;
-      }
-   }
-   /* A CDM index that overflowed the submit-wide barrier field may still
-    * fit in this ioctl's local field. Exact priors only cover older ioctls. */
-   if (exact) {
-      if (initial[1] > UINT64_MAX - cdm_before)
+      if (!hk_drm_rebase_one_prefix(&barriers[sq], &prior[sq], before[sq],
+                                    initial[sq], exact))
          return false;
-      const uint64_t slice_cdm_base = initial[1] + cdm_before;
-      if (prior[1] > slice_cdm_base) {
-         const uint64_t local = prior[1] - slice_cdm_base;
-         if (local >= DRM_ASAHI_BARRIER_NONE)
-            return false;
-         barriers[1] = barriers[1] == DRM_ASAHI_BARRIER_NONE
-                          ? local
-                          : MAX2(barriers[1], local);
-         prior[1] = slice_cdm_base;
-      }
    }
-   h->vdm_barrier = barriers[0];
-   h->cdm_barrier = barriers[1];
+
+   uint8_t *stage_prefixes_dst = NULL;
+   struct drm_asahi_render_stage_prefixes stage_prefixes = {0};
+   struct drm_asahi_cmd_render_with_stage_prior *stage_prior = NULL;
+   uint16_t ta_barriers[2] = {0, 0};
+   uint64_t ta_priors[2] = {0, 0};
+
    if (exact && h->cmd_type == DRM_ASAHI_CMD_RENDER &&
        (r->legacy.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES)) {
       /* Both tiling prefixes are rebased like the header's. The prefix block
@@ -107,44 +129,42 @@ hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
       if (h->size != sizeof(struct drm_asahi_cmd_render_with_stage_prefixes) &&
           h->size != sizeof(struct drm_asahi_cmd_render_staged))
          return false;
-      struct drm_asahi_render_stage_prefixes *s =
-         (void *)((uint8_t *)payload + h->size - sizeof(*s));
-      __u16 *ta[2] = {&s->ta_vdm_barrier, &s->ta_cdm_barrier};
-      __u64 *ta_prior[2] = {&s->ta_prior_vdm, &s->ta_prior_cdm};
+      stage_prefixes_dst =
+         (uint8_t *)payload + h->size - sizeof(stage_prefixes);
+      memcpy(&stage_prefixes, stage_prefixes_dst, sizeof(stage_prefixes));
+      ta_barriers[0] = stage_prefixes.ta_vdm_barrier;
+      ta_barriers[1] = stage_prefixes.ta_cdm_barrier;
+      ta_priors[0] = stage_prefixes.ta_prior_vdm;
+      ta_priors[1] = stage_prefixes.ta_prior_cdm;
       for (unsigned sq = 0; sq < 2; ++sq) {
-         const uint16_t value = *ta[sq];
-         if (value == DRM_ASAHI_BARRIER_NONE || value == 0)
-            continue;
-         if (value > before[sq]) {
-            *ta[sq] = value - before[sq];
-         } else {
-            if (initial[sq] > UINT64_MAX - value)
-               return false;
-            const uint64_t absolute = initial[sq] + value;
-            if (absolute > *ta_prior[sq])
-               *ta_prior[sq] = absolute;
-            *ta[sq] = DRM_ASAHI_BARRIER_NONE;
-         }
+         if (!hk_drm_rebase_one_prefix(&ta_barriers[sq], &ta_priors[sq],
+                                       before[sq], initial[sq], true))
+            return false;
       }
    } else if (exact && h->cmd_type == DRM_ASAHI_CMD_RENDER &&
               (r->legacy.flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS)) {
       /* The tiling half's compute prefix is rebased like the header's. */
-      struct drm_asahi_cmd_render_with_stage_prior *s = payload;
-      if (h->size != sizeof(*s))
+      stage_prior = payload;
+      if (h->size != sizeof(*stage_prior))
          return false;
-      const uint16_t value = s->ta_cdm_barrier;
-      if (value != DRM_ASAHI_BARRIER_NONE && value != 0) {
-         if (value > before[1]) {
-            s->ta_cdm_barrier = value - before[1];
-         } else {
-            if (initial[1] > UINT64_MAX - value)
-               return false;
-            const uint64_t absolute = initial[1] + value;
-            if (absolute > s->ta_prior_cdm)
-               s->ta_prior_cdm = absolute;
-            s->ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
-         }
-      }
+      ta_barriers[1] = stage_prior->ta_cdm_barrier;
+      ta_priors[1] = stage_prior->ta_prior_cdm;
+      if (!hk_drm_rebase_one_prefix(&ta_barriers[1], &ta_priors[1], before[1],
+                                    initial[1], true))
+         return false;
+   }
+
+   h->vdm_barrier = barriers[0];
+   h->cdm_barrier = barriers[1];
+   if (stage_prefixes_dst) {
+      stage_prefixes.ta_vdm_barrier = ta_barriers[0];
+      stage_prefixes.ta_cdm_barrier = ta_barriers[1];
+      stage_prefixes.ta_prior_vdm = ta_priors[0];
+      stage_prefixes.ta_prior_cdm = ta_priors[1];
+      memcpy(stage_prefixes_dst, &stage_prefixes, sizeof(stage_prefixes));
+   } else if (stage_prior) {
+      stage_prior->ta_cdm_barrier = ta_barriers[1];
+      stage_prior->ta_prior_cdm = ta_priors[1];
    }
    if (exact && h->cmd_type == DRM_ASAHI_CMD_RENDER) {
       r->prior_vdm = prior[0];
