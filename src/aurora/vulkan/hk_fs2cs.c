@@ -222,11 +222,10 @@ hk_fs2cs_get_or_compile(struct hk_device *dev, const struct hk_shader *vs,
    struct hk_shader *compiled = NULL;
    bool uses_txd = false;
    if (vs_nir && fs_nir) {
+      STATIC_ASSERT(AGX_ROBUSTNESS_D3D <= 3);
       struct agx_robustness vbo_rs = {
          .soft_fault = agx_has_soft_fault(&dev->dev),
-         .level = vs->info.vs.has_vertex_robustness
-                     ? (enum agx_robustness_level)vs->info.vs.vertex_robustness
-                     : AGX_ROBUSTNESS_DISABLED,
+         .level = (enum agx_robustness_level)key->vbo_robustness,
       };
       nir_shader *cs_nir =
          hk_nir_build_fs2cs(vs_nir, fs_nir, key, vbo_rs, &uses_txd);
@@ -627,6 +626,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
        dyn->cb.logic_op_enable ||
        dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
        dyn->ms.rasterization_samples != VK_SAMPLE_COUNT_1_BIT ||
+       dyn->ms.sample_locations_enable ||
        (dyn->ms.sample_mask & 1) == 0) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DYNAMIC_STATE);
       return false;
@@ -1237,6 +1237,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    key.legacy_vbo = !hk_chip_raw_vbo_fetch(dev->dev.chip) ? 1 : 0;
    key.no_tex_extent_spare =
       !agx_chip_texture_descriptor_spare_word(dev->dev.chip) ? 1 : 0;
+   key.vbo_robustness =
+      vs->info.vs.attribs_read
+         ? (uint8_t)hk_vertex_robustness_level(dev, vs,
+                                               dyn->vertex_input_robustness)
+         : (uint8_t)AGX_ROBUSTNESS_DISABLED;
 
    /* Pack PBE descriptors into descs.pbe[0..rt_count-1]. For RTs that read
     * dst, pack raw texture descriptors into descs.tex[i] on AGX2, or populate

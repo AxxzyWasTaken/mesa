@@ -3475,13 +3475,20 @@ hk_nir_build_fs2cs(const nir_shader *vs_src, const nir_shader *fs_src,
    _mesa_set_destroy(non_uniform, NULL);
 
    /* If the fast branch lowered every texture/derivative cleanly (no
-    * shuffle_xor inside then_list), replace (px_fast, py_fast) with direct
-    * hardware global_invocation_id.xy, eliminating all 2x2 quad bit-twiddling! */
-   const bool fast_uses_txd =
-      fs2cs_block_list_uses_shuffle_xor(&full_cover_if->then_list);
+    * shuffle_xor inside the live branch), replace (px_fast, py_fast) with
+    * direct hardware global_invocation_id.xy, eliminating all 2x2 quad
+    * bit-twiddling! When full_cover is statically false (e.g. 6-vertex
+    * TRIANGLE_LIST or PrimitiveID draws), then_list is dead and else_list is
+    * the sole live branch, so inspect else_list for uses_txd. */
+   const bool full_cover_always_false =
+      nir_src_is_const(full_cover_if->condition) &&
+      !nir_src_as_bool(full_cover_if->condition);
+   const bool fast_uses_txd = fs2cs_block_list_uses_shuffle_xor(
+      full_cover_always_false ? &full_cover_if->else_list
+                              : &full_cover_if->then_list);
    if (out_uses_txd)
       *out_uses_txd = fast_uses_txd;
-   if (!fast_uses_txd) {
+   if (!full_cover_always_false && !fast_uses_txd) {
       if (block_store) {
          b.cursor = nir_before_instr(nir_def_instr(lx_fast));
          nir_def *lid2d = nir_load_local_invocation_id(&b);
