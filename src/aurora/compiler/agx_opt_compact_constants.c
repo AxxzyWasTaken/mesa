@@ -62,13 +62,21 @@ agx_opt_compact_constants(agx_context *ctx)
 
    /* An AGX3 f32 add takes at most one half register, so a constant added to
     * a half in an f32 add must stay 32-bit. */
-   const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+   const bool agx3 = ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding);
 
    /* Analyze the types that we read constants as */
    agx_foreach_instr_global(ctx, I) {
       const bool wide_float_op =
          agx3 && (I->op == AGX_OPCODE_FLTNORM_AGX3 ||
+                  I->op == AGX_OPCODE_NORMFLT_AGX3 ||
                   I->op == AGX_OPCODE_PACK_RGB10A2_AGX3 ||
+                  I->op == AGX_OPCODE_SINC_AGX3 ||
+                  I->op == AGX_OPCODE_BITTEST_SELECT_AGX3 ||
+                  I->op == AGX_OPCODE_PERSP_MUL_AGX3 ||
+                  I->op == AGX_OPCODE_PERSP_RCP_AGX3 ||
+                  I->op == AGX_OPCODE_UNIFORM_FADD_AGX3 ||
+                  I->op == AGX_OPCODE_UNIFORM_FMUL_AGX3 ||
+                  I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3 ||
                   (I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
                    (I->src[0].abs || I->src[0].neg)));
 

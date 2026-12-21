@@ -554,3 +554,148 @@ TEST_F(CompactConstants, PromoteConstantsRejectsNarrowSlotFor64BitRead)
       }
    }
 }
+
+TEST_F(CompactConstants, Agx3WideOnlyFloatOpsKeepWordConstant)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C,
+         AGX_ISA_ENCODING_AGX3D}) {
+      SCOPED_TRACE(enc);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      key->dev.encoding = enc;
+      b->shader->key = key;
+
+      agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+
+      /* AGX3 wide-only ops marked is_float=True must keep 32-bit constants
+       * wide: their packers require AGX_SIZE_32 (and bittest_select src[0]
+       * holds integer quadrant bits, not a float). */
+      agx_index c_sinc = agx_mov_imm(b, 32, fui(0.5f));
+      agx_instr *sinc =
+         agx_sinc_agx3_to(b, agx_temp(b->shader, AGX_SIZE_32), c_sinc);
+
+      agx_index c_bt0 = agx_mov_imm(b, 32, 0x3f800000u);
+      agx_index c_bt1 = agx_mov_imm(b, 32, fui(1.5f));
+      agx_index c_bt2 = agx_mov_imm(b, 32, fui(2.0f));
+      agx_instr *bt = agx_bittest_select_agx3_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), c_bt0, c_bt1, c_bt2, 1);
+
+      agx_index c_prcp = agx_mov_imm(b, 32, fui(1.0f));
+      agx_instr *prcp =
+         agx_persp_rcp_agx3_to(b, agx_temp(b->shader, AGX_SIZE_32), c_prcp, 0);
+
+      agx_index c_pmul0 = agx_mov_imm(b, 32, fui(2.5f));
+      agx_index c_pmul1 = agx_mov_imm(b, 32, fui(3.0f));
+      agx_instr *pmul = agx_persp_mul_agx3_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), c_pmul0, c_pmul1, 1);
+
+      agx_index c_ufadd = agx_mov_imm(b, 32, fui(4.0f));
+      agx_instr *ufadd = agx_uniform_fadd_agx3(b, x32, c_ufadd, 0);
+
+      agx_index c_ufmul = agx_mov_imm(b, 32, fui(5.0f));
+      agx_instr *ufmul = agx_uniform_fmul_agx3(b, x32, c_ufmul, 2);
+
+      agx_index c_uffma = agx_mov_imm(b, 32, fui(6.0f));
+      agx_instr *uffma = agx_uniform_ffma_agx3(b, x32, y32, c_uffma, 4);
+
+      /* Contrasting hot-path input: an ordinary f32 FADD alongside these ops
+       * must still compact its own constant to f16 without paying any cost. */
+      agx_index c_hot = agx_mov_imm(b, 32, fui(8.0f));
+      agx_instr *hot_add =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x32, c_hot);
+
+      agx_unit_test(b, sinc->dest[0]);
+      agx_unit_test(b, bt->dest[0]);
+      agx_unit_test(b, prcp->dest[0]);
+      agx_unit_test(b, pmul->dest[0]);
+      agx_unit_test(b, hot_add->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+
+      EXPECT_EQ(sinc->src[0].size, AGX_SIZE_32);
+      EXPECT_EQ(bt->src[0].size, AGX_SIZE_32);
+      EXPECT_EQ(bt->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(bt->src[2].size, AGX_SIZE_32);
+      EXPECT_EQ(prcp->src[0].size, AGX_SIZE_32);
+      EXPECT_EQ(pmul->src[0].size, AGX_SIZE_32);
+      EXPECT_EQ(pmul->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(ufadd->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(ufmul->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(uffma->src[2].size, AGX_SIZE_32);
+      EXPECT_EQ(hot_add->src[1].size, AGX_SIZE_16);
+
+      /* Verify the backing MOV_IMM for bittest_select src[0] kept its 32-bit
+       * bit pattern rather than being rewritten to 16-bit 0x3c00. */
+      bool found_bt0 = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM &&
+             I->dest[0].value == c_bt0.value) {
+            found_bt0 = true;
+            EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+            EXPECT_EQ(I->imm, 0x3f800000u);
+         }
+      }
+      EXPECT_TRUE(found_bt0);
+   }
+}
+
+TEST_F(CompactConstants, Agx3WideOnlyEndToEndPack)
+{
+   /* End-to-end compile through RA and agx3_pack_binary() for a compute shader
+    * whose fsinc_agx3 and bittest_select_agx3 read lossless-f16 32-bit
+    * constants. Without wide_float_op exemptions, agx_opt_compact_constants()
+    * shrinks those constants to AGX_SIZE_16 and agx3_pack_binary() refuses. */
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_wide_const_pack");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *ptr = nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2)));
+      nir_def *x = nir_load_global(&b, 1, 32, ptr);
+
+      /* 5.15625f (0x40a50000) is an exact binary16 constant (0x4528) that is
+       * not an 8-bit minifloat, so it reaches agx_opt_compact_constants() as a
+       * 32-bit MOV_IMM rather than being inlined by agx_optimizer. */
+      nir_def *s = nir_fsinc_agx3(&b, nir_imm_float(&b, 5.15625f));
+      nir_def *res = nir_fadd(&b, s, x);
+      if (t.enc == AGX_ISA_ENCODING_AGX3B) {
+         nir_def *sel = nir_bittest_select_agx3(
+            &b, nir_imm_int(&b, 0x40a50000), nir_imm_int(&b, 1),
+            nir_imm_float(&b, 5.15625f), res);
+         res = sel;
+      }
+      nir_store_global(&b, res, ptr);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = t.chip;
+      key.dev.encoding = t.enc;
+      key.dev.emit_agx3d = t.emit_agx3d;
+
+      struct agx_shader_part part = {};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      EXPECT_TRUE(ok) << "chip=" << t.chip;
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_GT(part.info.nr_gprs, 0u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
