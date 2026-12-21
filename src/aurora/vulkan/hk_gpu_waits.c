@@ -283,14 +283,19 @@ gw_timeline_take_locked(struct hk_gpu_waits *gw, const struct hk_queue *queue,
 }
 
 /* Lock held. The payload changed or left: a submission between begin and
- * end must not publish its records over it. */
-static void
+ * end must not publish its records over it. Returns whether any active
+ * reservation for sync was removed. */
+static bool
 gw_unreserve_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync)
 {
+   bool removed = false;
    for (unsigned i = 0; i < HK_GPU_WAIT_RESERVATIONS; ++i) {
-      if (gw->reserved[i].sync == sync)
+      if (gw->reserved[i].sync == sync) {
          gw->reserved[i].sync = NULL;
+         removed = true;
+      }
    }
+   return removed;
 }
 
 /* Lock held. Opaque FD operations can fail without replacing the payload.
@@ -376,27 +381,45 @@ gw_init(struct vk_device *vk, struct vk_sync *sync, uint64_t initial_value)
 /* The base payload operations call the DRM sync provider directly without
  * waiting for fences or calling back into the wrapper. Keep invalidation and
  * the operation under one lock so a submit cannot insert a tag between them. */
-/* Lock held. Host vkSignalSemaphore: disqualifies single-queue ordinal
- * lowering and clears prior GPU-only watermark, without permanently tainting
- * future GPU-submitted signals on this non-shared timeline. */
+/* Lock held. Prepare for host vkSignalSemaphore: disqualifies single-queue
+ * ordinal lowering and clears prior GPU-only watermark without permanently
+ * tainting future GPU-submitted signals on this non-shared timeline. If an
+ * in-flight submission's reservation is dropped here, preserve its potential
+ * external-wait taint via gpu_only_ext_value so end_submit's skipped record
+ * cannot leave a pending external fence untracked. */
 static void
-gw_host_signal_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
-                      uint64_t value)
+gw_host_signal_prepare_locked(struct hk_gpu_waits *gw,
+                              const struct vk_sync *sync)
 {
+   const bool had_inflight = gw_unreserve_locked(gw, sync);
    struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
    if (tl) {
       gw_timeline_disqualify_single_queue_locked(tl);
       tl->gpu_only_value = 0;
-      if (value >= tl->gpu_only_ext_value)
-         tl->gpu_only_ext_value = 0;
+      if (had_inflight && !tl->gpu_only_perm_tainted) {
+         if (tl->gpu_max_value > tl->gpu_only_ext_value)
+            tl->gpu_only_ext_value = tl->gpu_max_value;
+         else if (!tl->gpu_max_value)
+            tl->gpu_only_perm_tainted = true;
+      }
    }
-   gw_unreserve_locked(gw, sync);
    struct hk_gpu_wait_tag *tag = gw_find(gw, sync);
    if (tag)
       tag->sync = NULL;
    struct hk_sync_done_tag *dtag = gw_done_find(gw, sync);
    if (dtag)
       dtag->sync = NULL;
+}
+
+/* Lock held. Called only after gw_base(vk)->signal()/signal_many() succeeds:
+ * any prior external-wait watermark <= value is now completed on the host. */
+static void
+gw_host_signal_commit_locked(struct hk_gpu_waits *gw,
+                             const struct vk_sync *sync, uint64_t value)
+{
+   struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+   if (tl && !tl->gpu_only_perm_tainted && value >= tl->gpu_only_ext_value)
+      tl->gpu_only_ext_value = 0;
 }
 
 static VkResult
@@ -407,8 +430,10 @@ gw_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
       return gw_base(vk)->signal(vk, sync, value);
 
    simple_mtx_lock(&gw->lock);
-   gw_host_signal_locked(gw, sync, value);
+   gw_host_signal_prepare_locked(gw, sync);
    VkResult result = gw_base(vk)->signal(vk, sync, value);
+   if (result == VK_SUCCESS)
+      gw_host_signal_commit_locked(gw, sync, value);
    simple_mtx_unlock(&gw->lock);
    return result;
 }
@@ -423,8 +448,13 @@ gw_signal_many(struct vk_device *vk, uint32_t count,
 
    simple_mtx_lock(&gw->lock);
    for (uint32_t i = 0; i < count; ++i)
-      gw_host_signal_locked(gw, signals[i].sync, signals[i].signal_value);
+      gw_host_signal_prepare_locked(gw, signals[i].sync);
    VkResult result = gw_base(vk)->signal_many(vk, count, signals);
+   if (result == VK_SUCCESS) {
+      for (uint32_t i = 0; i < count; ++i)
+         gw_host_signal_commit_locked(gw, signals[i].sync,
+                                      signals[i].signal_value);
+   }
    simple_mtx_unlock(&gw->lock);
    return result;
 }
@@ -1270,12 +1300,16 @@ hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
           done < ext_val)
          return false;
 
+      bool ok = false;
       simple_mtx_lock(&gw->lock);
       tl = gw_timeline_find(gw, sync);
-      if (tl && tl->gpu_only_ext_value <= done)
+      if (tl && !tl->gpu_only_perm_tainted &&
+          tl->gpu_only_ext_value <= done) {
          tl->gpu_only_ext_value = 0;
+         ok = tl->gpu_only_value >= wait_value;
+      }
       simple_mtx_unlock(&gw->lock);
-      return true;
+      return ok;
    }
 
    bool ok = false;
