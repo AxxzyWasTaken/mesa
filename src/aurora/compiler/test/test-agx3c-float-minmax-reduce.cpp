@@ -116,8 +116,13 @@ TEST(M5FloatMinMaxReduce, FullSubgroupReductionsSurviveOnM5Compute)
 TEST(M5FloatMinMaxReduce, EverythingElseIsLowered)
 {
    for (nir_op op : {nir_op_fmin, nir_op_fmax}) {
-      /* Clusters smaller than the subgroup. */
-      for (unsigned cluster : {1u, 2u, 4u, 8u, 16u}) {
+      /* Quad (cluster 4) float min/max uses native AGX3C qRedfmin/qRedfmax
+       * unless DenormPreserve32 is requested. */
+      struct op_case quad = {nir_intrinsic_reduce, op, 32, 1, 4u};
+      EXPECT_TRUE(kept(quad, MESA_SHADER_COMPUTE, M5));
+      EXPECT_FALSE(kept(quad, MESA_SHADER_COMPUTE, M5_PRESERVE32));
+      /* Other clusters smaller than the subgroup. */
+      for (unsigned cluster : {1u, 2u, 8u, 16u}) {
          struct op_case c = {nir_intrinsic_reduce, op, 32, 1, cluster};
          EXPECT_FALSE(kept(c, MESA_SHADER_COMPUTE, M5))
             << "op " << op << " cluster " << cluster;

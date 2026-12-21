@@ -1450,7 +1450,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
          .optimize_ballot_count = s->info.stage != MESA_SHADER_FRAGMENT,
-         .g17p_clustered_float = g18g && !preserve32,
+         .g17p_clustered_float = !preserve32,
          .native_shuffle_xor = true,
          .m5_float_minmax = !preserve32,
          .native_quad = true,

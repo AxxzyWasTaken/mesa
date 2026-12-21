@@ -1159,7 +1159,8 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
     * 24 halves. A non-spilling texture-sampling compute shader landing in
     * 177..184 halves must still retry under remat_cap = 160 and reach <= 160
     * halves with zero scratch. */
-   auto compile = [](bool with_tex, struct agx_shader_info *info_out) {
+   auto compile = [](bool with_tex, enum agx_isa_encoding encoding,
+                     enum agx_chip chip, struct agx_shader_info *info_out) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_tier_lift_184_160");
       b.shader->info.workgroup_size[0] = 64;
@@ -1259,8 +1260,8 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
 
       agx_preprocess_nir(b.shader);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = encoding;
+      key.dev.chip = chip;
       key.no_preamble = true;
       key.reserved_preamble = 16;
 
@@ -1273,7 +1274,7 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
    };
 
    struct agx_shader_info tex_info = {};
-   ASSERT_TRUE(compile(true, &tex_info));
+   ASSERT_TRUE(compile(true, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, &tex_info));
    EXPECT_GT(tex_info.stats.texture_operations, 0u);
    EXPECT_EQ(tex_info.stats.spills, 0u);
    EXPECT_EQ(tex_info.stats.fills, 0u);
@@ -1281,9 +1282,21 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLifts24HalfStepTo160OnAgx3b)
    EXPECT_LE(tex_info.nr_gprs, 160u);
 
    struct agx_shader_info buf_info = {};
-   ASSERT_TRUE(compile(false, &buf_info));
+   ASSERT_TRUE(compile(false, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, &buf_info));
    EXPECT_EQ(buf_info.stats.texture_operations, 0u);
-   EXPECT_GT(buf_info.nr_gprs, 176u);
+   EXPECT_EQ(buf_info.stats.spills, 0u);
+   EXPECT_EQ(buf_info.stats.fills, 0u);
+   EXPECT_EQ(buf_info.scratch_size, 0u);
+   EXPECT_LE(buf_info.nr_gprs, 160u);
+
+   struct agx_shader_info m5_buf_info = {};
+   ASSERT_TRUE(
+      compile(false, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, &m5_buf_info));
+   EXPECT_EQ(m5_buf_info.stats.texture_operations, 0u);
+   EXPECT_EQ(m5_buf_info.stats.spills, 0u);
+   EXPECT_EQ(m5_buf_info.stats.fills, 0u);
+   EXPECT_EQ(m5_buf_info.scratch_size, 0u);
+   EXPECT_LE(m5_buf_info.nr_gprs, 160u);
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, M5NonMatmadLoopKeepsZeroGrowthLoadIlp)

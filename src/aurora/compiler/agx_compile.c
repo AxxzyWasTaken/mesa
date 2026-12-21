@@ -28924,7 +28924,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    if (retry_rt_budgets && out->nr_gprs > 0 &&
        (post_nir_rt_clean || post_nir_rt_fixed_frame) &&
        out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
-      static const unsigned post_nir_rt_steps[] = {144u, 136u, 128u};
+      static const unsigned post_nir_rt_steps[] = {
+         184u, 160u, 144u, 136u, 128u,
+      };
+      const bool started_above_160 = out->nr_gprs > 160u;
+      unsigned misses = 0;
       for (unsigned si = 0; si < ARRAY_SIZE(post_nir_rt_steps); ++si) {
          const unsigned tier = post_nir_rt_steps[si];
          if (tier >= selected_budget)
@@ -28996,17 +29000,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             char *buf = agx_refusal_buffer(false);
             if (buf)
                memcpy(buf, refusal, strlen(refusal) + 1);
+            if (started_above_160 && ++misses <= 1u)
+               continue;
             break;
          }
       }
    }
 
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. On
-    * AGX3B keep stepping while each trial lifts a tier: every accepted step
+    * AGX3 keep stepping while each trial lifts a tier: every accepted step
     * still has to pass the same zero-spill, zero-scratch, scoreboard and
     * instruction-overhead gates below, and stops at the first tier that
     * fails them. */
-   const unsigned max_occ_steps = agx_occupancy_lift_max_steps(agx3b_main);
+   const unsigned max_occ_steps = agx_occupancy_lift_max_steps(agx3_main);
    for (unsigned step = 0; step < max_occ_steps; ++step) {
       const bool spilling = agx_spill_ops(&out->stats) != 0;
       const bool had_ra_spills =
@@ -29065,9 +29071,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          /* Match agx_remat_high_pressure_chains()'s 24-half step window so
           * shaders in the 184-half (576-thread) tier can also retry for the
-          * 160-half (640-thread) tier, which is 24 halves below 184; keep
-          * non-texture compute shaders on a tighter 16-half window. */
-         const unsigned max_delta = agx3_ssbo_remat ? 16u : 24u;
+          * 160-half (640-thread) tier, which is 24 halves below 184. */
+         const unsigned max_delta = 24u;
          if (gprs > next && gprs - next <= max_delta)
             remat_cap = next;
       }
@@ -29245,13 +29250,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           * native instructions (at least 2, at most 32) as long as nothing
           * spills, no control-flow drain is added and memory loads stay
           * within budget. */
+         const bool allow_occ_carrier_slack = agx3b_main || m5_compute;
          const unsigned agx3b_occ_carrier_slack =
             ok ? agx3b_occupancy_lift_carrier_slack(
-                    agx3b_main, target, spilling, out, &info, threads,
-                    cand_threads)
+                    allow_occ_carrier_slack, target, spilling, out, &info,
+                    threads, cand_threads)
                : 0u;
          const bool clean_big_occ_lift =
-            agx3b_main && target != 0 && !spilling && ok &&
+            allow_occ_carrier_slack && target != 0 && !spilling && ok &&
             cand_threads > threads && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info) &&
             info.stats.carriers <= out->stats.carriers + agx3b_occ_carrier_slack &&
@@ -29329,7 +29335,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                (!out->has_pure_load_block ||
                 info.pure_load_stream_overlaps >=
                    out->pure_load_stream_overlaps) &&
-               info.stats.carriers <= out->stats.carriers &&
+               info.stats.carriers <=
+                  out->stats.carriers +
+                     (clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u) &&
                info.stats.cf_drains <= out->stats.cf_drains &&
                info.stats.loop_cf_drains <= out->stats.loop_cf_drains)) &&
              agx_occupancy_for_register_count(info.nr_gprs).max_threads >
