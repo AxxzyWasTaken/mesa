@@ -2137,4 +2137,91 @@ TEST(GuardChains, NonAdjacentAndTwoSidedIfsSkipDivergence)
    }
 }
 
+TEST(GuardChains, ForwardMergeLoadsDistinguishesPreambleClass)
+{
+   /* 1. Direct 64-bit load_preamble base pointers at the same slot but
+    *    different preamble classes (general vs image) must never alias. */
+   for (unsigned same_cls = 0; same_cls < 2; ++same_cls) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fwd-preamble-base-class");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *base_store = nir_load_preamble(
+         &b, 1, 64, .base = 0, .preamble_class = nir_preamble_class_general);
+      nir_def *base_load = nir_load_preamble(
+         &b, 1, 64, .base = 0,
+         .preamble_class = same_cls ? nir_preamble_class_general
+                                    : nir_preamble_class_image);
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 8);
+
+      nir_store_agx(&b, tid, base_store, tid,
+                    .access = (gl_access_qualifier)0, .base = 2,
+                    .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *ld = nir_load_agx(&b, 1, 32, base_load, tid,
+                                 .access = (gl_access_qualifier)0, .base = 2,
+                                 .format = PIPE_FORMAT_R32_UINT,
+                                 .sign_extend = 0);
+      nir_store_agx(&b, ld, out_base, tid, .access = (gl_access_qualifier)0,
+                    .base = 2, .format = PIPE_FORMAT_R32_UINT,
+                    .sign_extend = 0);
+
+      EXPECT_EQ(agx_nir_opt_forward_merge_loads(b.shader), same_cls != 0)
+         << "same_cls=" << same_cls;
+      nir_validate_shader(b.shader, "fwd-preamble-base-class");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. 32-bit load_preamble index expressions (and pack_64_2x32_split base
+    *    pointers) at the same slot with different preamble classes must not
+    *    match in scalar_atom(). */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fwd-preamble-atom-class");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 16);
+
+      nir_def *base_store;
+      nir_def *base_load;
+      nir_def *idx_store;
+      nir_def *idx_load;
+      if (mode == 0) {
+         /* Distinct index preamble class. */
+         base_store = base_load = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *off_gen = nir_load_preamble(
+            &b, 1, 32, .base = 4, .preamble_class = nir_preamble_class_general);
+         nir_def *off_img = nir_load_preamble(
+            &b, 1, 32, .base = 4, .preamble_class = nir_preamble_class_image);
+         idx_store = nir_iadd(&b, tid, off_gen);
+         idx_load = nir_iadd(&b, tid, off_img);
+      } else {
+         /* Distinct pack_64_2x32_split base pointer preamble class. */
+         nir_def *lo_gen = nir_load_preamble(
+            &b, 1, 32, .base = 4, .preamble_class = nir_preamble_class_general);
+         nir_def *lo_img = nir_load_preamble(
+            &b, 1, 32, .base = 4, .preamble_class = nir_preamble_class_image);
+         nir_def *hi = nir_load_preamble(&b, 1, 32, .base = 6);
+         base_store = nir_pack_64_2x32_split(&b, lo_gen, hi);
+         base_load = nir_pack_64_2x32_split(&b, lo_img, hi);
+         idx_store = idx_load = tid;
+      }
+
+      nir_store_agx(&b, tid, base_store, idx_store,
+                    .access = (gl_access_qualifier)0, .base = 2,
+                    .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *ld = nir_load_agx(&b, 1, 32, base_load, idx_load,
+                                 .access = (gl_access_qualifier)0, .base = 2,
+                                 .format = PIPE_FORMAT_R32_UINT,
+                                 .sign_extend = 0);
+      nir_store_agx(&b, ld, out_base, tid, .access = (gl_access_qualifier)0,
+                    .base = 2, .format = PIPE_FORMAT_R32_UINT,
+                    .sign_extend = 0);
+
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader))
+         << "mode=" << mode;
+      nir_validate_shader(b.shader, "fwd-preamble-atom-class");
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
