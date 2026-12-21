@@ -1022,6 +1022,7 @@ agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
  * toward the fog colour as (fog - c) * t + c, three times per fragment.
  */
 struct agx3c_uni_diff_uses {
+   uint8_t *cand;
    uint32_t *off;
    uint32_t *cnt;
    agx_instr **instrs;
@@ -1114,7 +1115,7 @@ agx3c_uni_diff_uses_init(agx_context *ctx, struct agx3c_uni_diff_uses *u)
       }
    }
 
-   free(cand);
+   u->cand = cand;
    u->off = off;
    u->cnt = cnt;
    u->instrs = instrs;
@@ -1143,6 +1144,7 @@ agx3c_uni_diff_uses_replace(struct agx3c_uni_diff_uses *u, agx_instr *old_I,
 static void
 agx3c_uni_diff_uses_fini(struct agx3c_uni_diff_uses *u)
 {
+   free(u->cand);
    free(u->off);
    free(u->cnt);
    free(u->instrs);
@@ -1167,7 +1169,9 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
    const unsigned value = I->dest[0].value;
    bool all_abs = true;
    bool any_abs = false;
-   if (uses && uses->off && value < uses->nr_values) {
+   /* A value that became eligible after collection has no cached uses. */
+   const bool cached = uses && value < uses->nr_values && uses->cand[value];
+   if (cached) {
       const uint32_t start = uses->off[value];
       const uint32_t end = start + uses->cnt[value];
       for (uint32_t k = start; k < end; ++k) {
@@ -1215,7 +1219,7 @@ agx3c_negate_uniform_difference(agx_context *ctx, agx_instr *I,
    n.neg = true;
    I->src[0] = r;
    I->src[1] = n;
-   if (uses && uses->off && value < uses->nr_values) {
+   if (cached) {
       const uint32_t start = uses->off[value];
       const uint32_t end = start + uses->cnt[value];
       for (uint32_t k = start; k < end; ++k) {

@@ -4156,6 +4156,8 @@ analyze_all_query_usages(nir_shader *shader, struct hash_table *usage_ht)
                continue;
             nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
             nir_variable *var = nir_deref_instr_get_variable(deref);
+            if (!var)
+               continue;
             struct hash_entry *e = _mesa_hash_table_search(usage_ht, var);
             if (!e)
                continue;
