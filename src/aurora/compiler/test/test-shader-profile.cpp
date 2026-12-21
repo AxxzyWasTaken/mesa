@@ -203,6 +203,100 @@ TEST(ShaderProfile, TransparentFillPreservesQuadDependencies)
    }
 }
 
+TEST(ShaderProfile, TransparentVolumeIssuesBothBeforeFirstWait)
+{
+   enum variant { valid, early_use, skip_work, outside_use, reverse_edges };
+   for (variant v : {valid, early_use, skip_work, outside_use, reverse_edges}) {
+      SCOPED_TRACE(v);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      ctx->any_cf = true;
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      agx_block *head = agx_start_block(ctx);
+      agx_block *take = agx_test_block(ctx);
+      agx_block *skip = agx_test_block(ctx);
+      agx_block *join = agx_test_block(ctx);
+      agx_block_add_successor(head, take);
+      agx_block_add_successor(head, skip);
+      agx_block_add_successor(v == reverse_edges ? skip : take, join);
+      agx_block_add_successor(v == reverse_edges ? take : skip, join);
+
+      b->cursor = agx_after_block(head);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 3);
+      agx_instr *xyz = agx_collect_to(b, coord, 3);
+      xyz->src[0] = xyz->src[1] = xyz->src[2] = x;
+      auto sample = [&]() {
+         agx_index rgba = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_texture_sample_to(
+            b, rgba, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_3D,
+            AGX_LOD_MODE_AUTO_LOD, 15, false, false, false, AGX_GATHER_NONE,
+            false);
+         agx_instr *split = agx_split(b, 4, rgba);
+         for (unsigned c = 0; c < 4; ++c)
+            split->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         return split;
+      };
+      agx_instr *first = sample();
+      agx_index scaled[3], sum[3];
+      for (unsigned c = 0; c < 3; ++c)
+         scaled[c] = agx_fmul(b, first->dest[c], agx_uniform(2, AGX_SIZE_32));
+      agx_if_fcmp(b, x, agx_zero(), 1, AGX_FCOND_LT, false, skip);
+
+      b->cursor = agx_after_block(take);
+      if (v == early_use)
+         agx_unit_test(b, scaled[1]);
+      agx_instr *second = sample();
+      for (unsigned c = 0; c < 3; ++c)
+         sum[c] = agx_fadd(b, scaled[c], second->dest[c]);
+
+      b->cursor = agx_after_block(skip);
+      agx_else_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, join);
+      if (v == skip_work)
+         agx_unit_test(b, x);
+      agx_pop_exec(b, 1);
+
+      b->cursor = agx_after_block(join);
+      unsigned edge = agx_predecessor_index(join, skip);
+      agx_instr *phi[3];
+      for (unsigned c = 0; c < 3; ++c) {
+         phi[c] = agx_phi_to(b, agx_temp(ctx, AGX_SIZE_32), 2);
+         phi[c]->src[edge] = scaled[c];
+         phi[c]->src[1 - edge] = sum[c];
+      }
+      for (unsigned c = 0; c < 3; ++c)
+         agx_unit_test(b, phi[c]->dest[0]);
+      if (v == outside_use)
+         agx_unit_test(b, scaled[2]);
+
+      struct agx_shader_profile profile = {};
+      profile.kind = AGX_PROFILE_TRANSPARENT;
+      agx_schedule_profile(ctx, &profile);
+      const bool changed = v == valid || v == reverse_edges;
+      agx_instr *left = second, *right = agx_first_instr(skip);
+      for (unsigned c = 0; c < 3; ++c) {
+         EXPECT_TRUE(agx_is_equiv(phi[c]->src[1 - edge], sum[c]));
+         EXPECT_EQ(!agx_is_equiv(phi[c]->src[edge], scaled[c]), changed);
+         if (changed) {
+            left = agx_next_op(left);
+            right = agx_next_op(right);
+            ASSERT_EQ(left->op, AGX_OPCODE_FMUL);
+            ASSERT_EQ(right->op, AGX_OPCODE_FMUL);
+            EXPECT_TRUE(agx_is_equiv(left->dest[0], scaled[c]));
+            EXPECT_TRUE(agx_is_equiv(right->dest[0], phi[c]->src[edge]));
+            EXPECT_TRUE(agx_is_equiv(right->src[0], first->dest[c]));
+         }
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(ShaderProfile, TransparentVolumeUniformDoesNotSplitArithmetic)
 {
    for (bool uniform : {false, true}) {
