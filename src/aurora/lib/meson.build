@@ -226,6 +226,24 @@ if with_tests
     suite : ['asahi'],
   )
   test(
+    'asahi-agx-bo-cache-bestfit',
+    executable(
+      'asahi-agx-bo-cache-bestfit',
+      files('tests/test-agx-bo-cache-bestfit.c'),
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_agx_pack, idep_mesautil, idep_libagx_shaders_h,
+      ],
+      link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
     'asahi-agx-scratch',
     executable(
       'asahi-agx-scratch',

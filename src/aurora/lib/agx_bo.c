@@ -311,6 +311,27 @@ agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
    return entry->size <= max_size;
 }
 
+/* Bound the per-bucket best-fit refinement scan so deep buckets stay low-latency
+ * under bo_cache.lock while avoiding oversized stealing on mixed-size workloads.
+ * Only counted after finding a first fit so deep buckets never false-miss. */
+#define AGX_BO_CACHE_SEARCH_LIMIT 8u
+
+static bool
+agx_bo_cache_entry_better(const struct agx_bo *entry,
+                          const struct agx_bo *best)
+{
+   if (!best)
+      return true;
+   /* Warm non-purgeable BOs avoid GEM_MADVISE(WILLNEED) ioctls and cannot
+    * have been discarded by the kernel under memory pressure. */
+   if (!entry->purgeable && best->purgeable)
+      return true;
+   if (entry->purgeable && !best->purgeable)
+      return false;
+   /* Prefer the tightest size fit (strictly smaller keeps LIFO warmth on ties). */
+   return entry->size < best->size;
+}
+
 static void
 agx_bo_cache_free_list(struct agx_device *dev, struct list_head *evicted)
 {
@@ -338,19 +359,29 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       struct agx_bo *candidate = NULL;
       simple_mtx_lock(&dev->bo_cache.lock);
 
-      /* Search the matching power-of-two bucket first (LIFO for exact/same-band
-       * reuse), then the next bucket up where <= 2x oversized BOs can reside. */
+      /* Search the matching power-of-two bucket first, then the next bucket up
+       * where oversized BOs can reside. Prefer warm non-purgeable BOs and the
+       * tightest size fit within a bounded scan so mixed-size allocations in
+       * the same bucket do not steal larger BOs and trigger avoidable cache
+       * misses or GEM_MADVISE(WILLNEED) ioctls; exact warm matches stop at the
+       * LIFO head in O(1). */
       for (unsigned b = first_bucket; b <= last_bucket && !candidate; ++b) {
          struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
-         list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
-            if (!agx_bo_cache_entry_fits(entry, size, align, flags))
-               continue;
-
-            agx_bo_cache_remove_locked(dev, entry);
-            candidate = entry;
-            break;
+         unsigned scanned = 0;
+         list_for_each_entry(struct agx_bo, entry, bucket, bucket_link) {
+            if (agx_bo_cache_entry_fits(entry, size, align, flags)) {
+               if (agx_bo_cache_entry_better(entry, candidate)) {
+                  candidate = entry;
+                  if (entry->size == size && !entry->purgeable)
+                     break;
+               }
+            }
+            if (candidate && ++scanned >= AGX_BO_CACHE_SEARCH_LIMIT)
+               break;
          }
       }
+      if (candidate)
+         agx_bo_cache_remove_locked(dev, candidate);
       simple_mtx_unlock(&dev->bo_cache.lock);
 
       if (!candidate)
