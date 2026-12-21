@@ -275,3 +275,151 @@ TEST_F(LowerPseudo, DivergentShuffleZeroesScratchAfterLastShuffle)
    agx_lower_divergent_shuffle(actual->shader);
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
+
+TEST_F(LowerPseudo, Agx3ImmediateFcmpselHalfMinifloatAndUnorderedFcond)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   agx_index hx = agx_register(0, AGX_SIZE_16);
+
+   /* 0x30 decodes to 1.0f (fp16 0x3c00), 0x40 decodes to 2.0f (fp16 0x4000).
+    * Folding a 16-bit minifloat select must encode fp16 bits rather than
+    * truncating the 32-bit float representation (0x3f800000 -> 0x0000). */
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   actual->shader->key = &key;
+   agx_instr *sel_half_lt = agx_fcmpsel_to(actual, hx, agx_immediate(0x30),
+                                           agx_immediate(0x40),
+                                           agx_immediate(0x30),
+                                           agx_immediate(0x40), AGX_FCOND_LT);
+   sel_half_lt->fcmpsel_minifloat_select = true;
+
+   agx_instr *sel_half_ltn = agx_fcmpsel_to(actual, hx, agx_immediate(0x30),
+                                            agx_immediate(0x40),
+                                            agx_immediate(0x30),
+                                            agx_immediate(0x40), AGX_FCOND_LTN);
+   sel_half_ltn->fcmpsel_minifloat_select = true;
+
+   agx_instr *sel_word = agx_fcmpsel_to(actual, wx, agx_immediate(0x40),
+                                        agx_immediate(0x30),
+                                        agx_immediate(0x40),
+                                        agx_immediate(0x30), AGX_FCOND_GTN);
+   sel_word->fcmpsel_minifloat_select = true;
+
+   /* A negated minifloat select immediate must not have its sign dropped. */
+   agx_instr *sel_neg = agx_fcmpsel_to(actual, wx, agx_immediate(0x30),
+                                       agx_immediate(0x40),
+                                       agx_neg(agx_immediate(0x30)),
+                                       agx_immediate(0x40), AGX_FCOND_LT);
+   sel_neg->fcmpsel_minifloat_select = true;
+
+   agx_builder *expected = agx_test_builder(mem_ctx);
+   expected->shader->key = &key;
+   agx_mov_imm_to(expected, hx, 0x3c00);
+   agx_mov_imm_to(expected, hx, 0x3c00);
+   agx_mov_imm_to(expected, wx, 0x40000000);
+   agx_instr *exp_neg = agx_fcmpsel_to(expected, wx, agx_immediate(0x30),
+                                       agx_immediate(0x40),
+                                       agx_neg(agx_immediate(0x30)),
+                                       agx_immediate(0x40), AGX_FCOND_LT);
+   exp_neg->fcmpsel_minifloat_select = true;
+
+   agx_lower_pseudo(actual->shader);
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+TEST_F(LowerPseudo, Agx3ConstantFloatAndAgx3dControlFlowCompares)
+{
+   const enum agx_isa_encoding encodings[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+      AGX_ISA_ENCODING_AGX3D,
+   };
+   agx_index r0l = agx_register(0, AGX_SIZE_16);
+
+   for (auto encoding : encodings) {
+      SCOPED_TRACE(encoding);
+      agx_shader_key key = {};
+      key.dev.encoding = encoding;
+
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      actual->shader->key = &key;
+      agx_begin_cf(actual);
+      /* Integer CF compare must lower on AGX3D as well as AGX3B/AGX3C. */
+      agx_if_icmp(actual, agx_immediate(1), agx_zero(), 1, AGX_ICOND_UEQ, true,
+                  NULL);
+      /* Float CF compares of two minifloats lower to the r0l == r0l identity. */
+      agx_if_fcmp(actual, agx_immediate(0x30), agx_immediate(0x40), 1,
+                  AGX_FCOND_LTN, false, NULL);
+      agx_else_fcmp(actual, agx_immediate(0x30), agx_immediate(0x40), 1,
+                    AGX_FCOND_GTN, false, NULL);
+      agx_while_fcmp(actual, agx_immediate(0x40), agx_immediate(0x30), 1,
+                     AGX_FCOND_GT, true, NULL);
+      agx_break_if_fcmp(actual, agx_immediate(0x30), agx_immediate(0x30), 1,
+                        false, AGX_FCOND_EQ, NULL);
+
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      expected->shader->key = &key;
+      agx_begin_cf(expected);
+      agx_if_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, false, NULL);
+      agx_if_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, false, NULL);
+      agx_else_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, true, NULL);
+      agx_while_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, true, NULL);
+      agx_break_if_icmp(expected, r0l, r0l, 1, false, AGX_ICOND_UEQ, NULL);
+
+      agx_lower_pseudo(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
+TEST_F(LowerPseudo, Agx3PreservesCanonicalZeroFloatControlFlowShapes)
+{
+   const enum agx_isa_encoding encodings[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+      AGX_ISA_ENCODING_AGX3D,
+   };
+   agx_index r0l = agx_register(0, AGX_SIZE_16);
+
+   for (auto encoding : encodings) {
+      SCOPED_TRACE(encoding);
+      agx_shader_key key = {};
+      key.dev.encoding = encoding;
+
+      agx_block target = {};
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      actual->shader->key = &key;
+      agx_begin_cf(actual);
+      /* Canonical packer-matched shapes must remain untouched: */
+      agx_push_exec(actual, 0);
+      agx_push_exec(actual, 1);
+      agx_else_fcmp(actual, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    NULL);
+      agx_else_fcmp(actual, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    &target);
+      /* Non-canonical two-immediate float CF compares must still lower: */
+      agx_if_fcmp(actual, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                  &target);
+      agx_if_fcmp(actual, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, true, NULL);
+      agx_if_fcmp(actual, agx_immediate(0x30), agx_immediate(0x40), 1,
+                  AGX_FCOND_LT, false, NULL);
+      agx_else_fcmp(actual, agx_immediate(0x30), agx_immediate(0x40), 1,
+                    AGX_FCOND_EQ, false, NULL);
+
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      expected->shader->key = &key;
+      agx_begin_cf(expected);
+      agx_push_exec(expected, 0);
+      agx_push_exec(expected, 1);
+      agx_else_fcmp(expected, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    NULL);
+      agx_else_fcmp(expected, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false,
+                    &target);
+      agx_if_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, false, &target);
+      agx_if_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, true, NULL);
+      agx_if_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, false, NULL);
+      agx_else_icmp(expected, r0l, r0l, 1, AGX_ICOND_UEQ, true, NULL);
+
+      agx_lower_pseudo(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}

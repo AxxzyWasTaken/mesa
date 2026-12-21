@@ -4,6 +4,7 @@
  */
 
 #include <stdlib.h>
+#include "util/half_float.h"
 #include "util/lut.h"
 #include "agx_builder.h"
 #include "aurora/isa/agx_minifloat.h"
@@ -81,6 +82,22 @@ swap(agx_builder *b, agx_index x, agx_index y)
  * integer immediates go through agx_eval_immediate_icond(). Returns the truth
  * value, or -1 to leave the instruction alone.
  */
+static bool
+agx3_is_fcmp_op(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_FCMP:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_IF_FCMP:
+   case AGX_OPCODE_ELSE_FCMP:
+   case AGX_OPCODE_WHILE_FCMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static int
 agx3_immediate_compare(agx_context *ctx, const agx_instr *I)
 {
@@ -89,13 +106,17 @@ agx3_immediate_compare(agx_context *ctx, const agx_instr *I)
        a.abs || a.neg || c.abs || c.neg)
       return -1;
 
-   if (I->op == AGX_OPCODE_FCMP || I->op == AGX_OPCODE_FCMPSEL) {
+   if (agx3_is_fcmp_op(I->op)) {
+      if (a.value > UINT8_MAX || c.value > UINT8_MAX)
+         return -1;
       const float x = agx_minifloat_decode(a.value);
       const float y = agx_minifloat_decode(c.value);
       switch (I->fcond) {
       case AGX_FCOND_EQ: return x == y;
-      case AGX_FCOND_LT: return x < y;
-      case AGX_FCOND_GT: return x > y;
+      case AGX_FCOND_LT:
+      case AGX_FCOND_LTN: return x < y;
+      case AGX_FCOND_GT:
+      case AGX_FCOND_GTN: return x > y;
       case AGX_FCOND_GE: return x >= y;
       case AGX_FCOND_LE: return x <= y;
       default: return -1;
@@ -103,7 +124,33 @@ agx3_immediate_compare(agx_context *ctx, const agx_instr *I)
    }
 
    bool cond;
-   return agx_eval_immediate_icond(ctx, I->icond, a, c, &cond) ? cond : -1;
+   if (agx_eval_immediate_icond(ctx, I->icond, a, c, &cond))
+      return cond;
+
+   /* agx_eval_immediate_icond() only covers AGX3B/AGX3C; AGX3D lacks
+    * two-immediate integer compares as well. */
+   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3D)
+      return -1;
+
+   const bool is_signed = I->icond == AGX_ICOND_SEQ ||
+                          I->icond == AGX_ICOND_SLT ||
+                          I->icond == AGX_ICOND_SGT;
+   if (is_signed && (a.value >= 0x8000 || c.value >= 0x8000))
+      return -1;
+
+   switch (I->icond) {
+   case AGX_ICOND_UEQ:
+   case AGX_ICOND_SEQ:
+      return a.value == c.value;
+   case AGX_ICOND_ULT:
+   case AGX_ICOND_SLT:
+      return a.value < c.value;
+   case AGX_ICOND_UGT:
+   case AGX_ICOND_SGT:
+      return a.value > c.value;
+   default:
+      return -1;
+   }
 }
 
 static agx_instr *
@@ -121,16 +168,30 @@ lower(agx_builder *b, agx_instr *I)
    if (agx3 && !I->invert_cond &&
        (I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_ICMPSEL)) {
       const int truth = agx3_immediate_compare(b->shader, I);
-      const agx_index chosen = I->src[truth ? 2 : 3];
-      if (truth >= 0 && chosen.type == AGX_INDEX_IMMEDIATE)
-         return agx_mov_imm_to(b, I->dest[0],
-                               I->fcmpsel_minifloat_select
-                                  ? fui(agx_minifloat_decode(chosen.value))
-                                  : chosen.value);
-      if (truth >= 0 && !chosen.abs && !chosen.neg &&
-          chosen.size == I->dest[0].size)
-         return agx_bitop_to(b, I->dest[0], chosen, agx_zero(),
-                             UTIL_LUT2(a));
+      if (truth >= 0) {
+         const agx_index chosen = I->src[truth ? 2 : 3];
+         if (chosen.type == AGX_INDEX_IMMEDIATE) {
+            if (!chosen.abs && !chosen.neg) {
+               if (I->op == AGX_OPCODE_FCMPSEL && I->fcmpsel_minifloat_select) {
+                  if (chosen.value <= UINT8_MAX &&
+                      (I->dest[0].size == AGX_SIZE_16 ||
+                       I->dest[0].size == AGX_SIZE_32)) {
+                     const float f = agx_minifloat_decode(chosen.value);
+                     const uint64_t bits = I->dest[0].size == AGX_SIZE_16
+                                              ? _mesa_float_to_half(f)
+                                              : fui(f);
+                     return agx_mov_imm_to(b, I->dest[0], bits);
+                  }
+               } else {
+                  return agx_mov_imm_to(b, I->dest[0], chosen.value);
+               }
+            }
+         } else if (!chosen.abs && !chosen.neg &&
+                    chosen.size == I->dest[0].size) {
+            return agx_bitop_to(b, I->dest[0], chosen, agx_zero(),
+                                UTIL_LUT2(a));
+         }
+      }
    }
 
    switch (I->op) {
@@ -303,22 +364,77 @@ lower(agx_builder *b, agx_instr *I)
  * identity r0l == r0l, as an AGX3 unconditional break already does, inverted
  * to preserve the constant outcome.
  */
+static bool
+agx3_cf_src_is_zero(agx_index src)
+{
+   return src.type == AGX_INDEX_IMMEDIATE && src.value == 0 && !src.abs &&
+          !src.neg;
+}
+
+/*
+ * The AGX3 binary packer matches two canonical (0.0 == 0.0) float CF shapes
+ * directly and emits native CND transitions without a compare:
+ *   - agx_push_exec(0|1): IF_FCMP(0, 0, EQ, !invert, target=NULL, nest=0|1)
+ *   - unconditional else: ELSE_FCMP(0, 0, EQ, !invert, nest=1)
+ * Rewriting either to *_ICMP breaks packing (ELSE_ICMP is rejected, IF_ICMP
+ * rejects nest=0, and IF_ICMP with nest=1 loses loop-entry CND(2) lowering).
+ */
+static bool
+agx3_is_canonical_cf_fcmp(const agx_instr *I)
+{
+   if (I->nr_srcs != 2 || I->fcond != AGX_FCOND_EQ || I->invert_cond ||
+       !agx3_cf_src_is_zero(I->src[0]) || !agx3_cf_src_is_zero(I->src[1]))
+      return false;
+
+   if (I->op == AGX_OPCODE_ELSE_FCMP)
+      return I->nest == 1;
+
+   if (I->op == AGX_OPCODE_IF_FCMP)
+      return I->target == NULL && (I->nest == 0 || I->nest == 1);
+
+   return false;
+}
+
 static void
 agx3_lower_constant_cf_compare(agx_context *ctx, agx_instr *I)
 {
-   if (I->op != AGX_OPCODE_IF_ICMP && I->op != AGX_OPCODE_ELSE_ICMP &&
-       I->op != AGX_OPCODE_WHILE_ICMP && I->op != AGX_OPCODE_BREAK_IF_ICMP)
+   enum agx_opcode icmp_op;
+   switch (I->op) {
+   case AGX_OPCODE_IF_ICMP:
+   case AGX_OPCODE_ELSE_ICMP:
+   case AGX_OPCODE_WHILE_ICMP:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+      icmp_op = I->op;
+      break;
+   case AGX_OPCODE_IF_FCMP:
+      icmp_op = AGX_OPCODE_IF_ICMP;
+      break;
+   case AGX_OPCODE_ELSE_FCMP:
+      icmp_op = AGX_OPCODE_ELSE_ICMP;
+      break;
+   case AGX_OPCODE_WHILE_FCMP:
+      icmp_op = AGX_OPCODE_WHILE_ICMP;
+      break;
+   case AGX_OPCODE_BREAK_IF_FCMP:
+      icmp_op = AGX_OPCODE_BREAK_IF_ICMP;
+      break;
+   default:
+      return;
+   }
+
+   if (agx3_is_canonical_cf_fcmp(I))
       return;
 
-   bool cond;
-   if (!agx_eval_immediate_icond(ctx, I->icond, I->src[0], I->src[1], &cond))
+   const int truth = agx3_immediate_compare(ctx, I);
+   if (truth < 0)
       return;
 
    agx_index r0l = agx_register(0, AGX_SIZE_16);
+   I->op = icmp_op;
    I->src[0] = r0l;
    I->src[1] = r0l;
    I->icond = AGX_ICOND_UEQ;
-   I->invert_cond = cond == I->invert_cond;
+   I->invert_cond = (truth != 0) == I->invert_cond;
 }
 
 void
@@ -327,7 +443,7 @@ agx_lower_pseudo(agx_context *ctx)
    agx_foreach_instr_global_safe(ctx, I) {
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
 
-      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding))
+      if (ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding))
          agx3_lower_constant_cf_compare(ctx, I);
 
       if (lower(&b, I))
