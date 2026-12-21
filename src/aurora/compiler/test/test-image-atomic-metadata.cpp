@@ -688,3 +688,175 @@ TEST(EarlyTextureLowering, Widens16BitCoordsInAgx3EarlyPasses)
       ralloc_free(b.shader);
    }
 }
+
+TEST(EarlyTextureLowering, RewritesCoordAfterStealingPrecedingSources)
+{
+   /* 1. G17P projected 3D runtime offset when projector/offset precede coord
+    *    and another source (bias) follows coord: stealing projector and offset
+    *    shifts coord's slot left, so rewriting the stale index would overwrite
+    *    bias (or write out of bounds). */
+   for (unsigned order = 0; order < 2; ++order) {
+      SCOPED_TRACE(order);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g17p_proj3d_src_order");
+      nir_def *bary =
+         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in =
+         nir_load_interpolated_input(&b, 4, 32, bary, nir_imm_int(&b, 0));
+      nir_def *coord = nir_trim_vector(&b, in, 3);
+      nir_def *proj = nir_channel(&b, in, 3);
+      nir_def *off = nir_load_preamble(&b, 3, 32, .base = 0);
+      nir_def *bias = nir_load_preamble(&b, 1, 32, .base = 6);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txb;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->coord_components = 3;
+      tex->dest_type = nir_type_float32;
+      if (order == 0) {
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_projector, proj);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_offset, off);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_bias, bias);
+      } else {
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_projector, proj);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_bias, bias);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_offset, off);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      }
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      EXPECT_TRUE(agx_nir_lower_g17p_texture_early(b.shader, false, false));
+      nir_validate_shader(b.shader, "g17p_proj3d_src_order");
+      EXPECT_EQ(nir_tex_instr_src_index(tex, nir_tex_src_projector), -1);
+      EXPECT_EQ(nir_tex_instr_src_index(tex, nir_tex_src_offset), -1);
+      const int cidx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      const int bidx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+      ASSERT_GE(cidx, 0);
+      ASSERT_GE(bidx, 0);
+      EXPECT_NE(tex->src[cidx].src.ssa, coord);
+      EXPECT_EQ(tex->src[cidx].src.ssa->num_components, 3u);
+      EXPECT_EQ(tex->src[bidx].src.ssa, bias);
+      EXPECT_EQ(tex->src[bidx].src.ssa->num_components, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. AGX3D txl runtime offset when offset precedes coord (with lod either
+    *    after coord so the stale index overwrites lod, or before coord so the
+    *    stale index lands out of bounds). */
+   for (unsigned order = 0; order < 2; ++order) {
+      SCOPED_TRACE(order);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3d_txl_src_order");
+      nir_def *bary =
+         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *coord =
+         nir_load_interpolated_input(&b, 2, 32, bary, nir_imm_int(&b, 0));
+      nir_def *lod = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *off = nir_load_preamble(&b, 2, 32, .base = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      if (order == 0) {
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_offset, off);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      } else {
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_offset, off);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      }
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      EXPECT_TRUE(agx_nir_lower_agx3d_texture_early(b.shader, false, false));
+      nir_validate_shader(b.shader, "agx3d_txl_src_order");
+      EXPECT_EQ(nir_tex_instr_src_index(tex, nir_tex_src_offset), -1);
+      const int cidx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      const int lidx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      ASSERT_GE(cidx, 0);
+      ASSERT_GE(lidx, 0);
+      EXPECT_NE(tex->src[cidx].src.ssa, coord);
+      EXPECT_EQ(tex->src[cidx].src.ssa->num_components, 2u);
+      EXPECT_EQ(tex->src[lidx].src.ssa, lod);
+      EXPECT_EQ(tex->src[lidx].src.ssa->num_components, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Contrasting unaffected inputs: constant-offset projected 3D (G17P)
+    *    leaves the constant offset intact without emitting txs, and
+    *    constant-offset txl (AGX3D) is a strict no-op. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "const_offset_proj3d");
+      nir_def *bary =
+         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in =
+         nir_load_interpolated_input(&b, 4, 32, bary, nir_imm_int(&b, 0));
+      nir_def *coord3 = nir_trim_vector(&b, in, 3);
+      nir_def *proj = nir_channel(&b, in, 3);
+
+      nir_tex_instr *t3d = nir_tex_instr_create(b.shader, 3);
+      t3d->op = nir_texop_tex;
+      t3d->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      t3d->coord_components = 3;
+      t3d->dest_type = nir_type_float32;
+      t3d->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_offset, nir_imm_ivec3(&b, 1, -1, 0));
+      t3d->src[1] = nir_tex_src_for_ssa(nir_tex_src_projector, proj);
+      t3d->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, coord3);
+      nir_def_init(&t3d->instr, &t3d->def, 4, 32);
+      nir_builder_instr_insert(&b, &t3d->instr);
+      nir_store_output(&b, &t3d->def, nir_imm_int(&b, 0));
+
+      EXPECT_TRUE(agx_nir_lower_g17p_texture_early(b.shader, false, false));
+      EXPECT_GE(nir_tex_instr_src_index(t3d, nir_tex_src_offset), 0);
+      unsigned txs_count = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex &&
+                   nir_instr_as_tex(instr)->op == nir_texop_txs)
+                  ++txs_count;
+            }
+         }
+      }
+      EXPECT_EQ(txs_count, 0u);
+      nir_validate_shader(b.shader, "const_offset_proj3d");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "const_offset_txl_noop");
+      nir_def *bary =
+         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *coord2 =
+         nir_load_interpolated_input(&b, 2, 32, bary, nir_imm_int(&b, 0));
+      nir_def *lod = nir_imm_float(&b, 1.0f);
+
+      nir_tex_instr *txl = nir_tex_instr_create(b.shader, 3);
+      txl->op = nir_texop_txl;
+      txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txl->coord_components = 2;
+      txl->dest_type = nir_type_float32;
+      txl->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_offset, nir_imm_ivec2(&b, 1, -1));
+      txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord2);
+      txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&txl->instr, &txl->def, 4, 32);
+      nir_builder_instr_insert(&b, &txl->instr);
+      nir_store_output(&b, &txl->def, nir_imm_int(&b, 0));
+
+      EXPECT_FALSE(agx_nir_lower_agx3d_texture_early(b.shader, false, false));
+      EXPECT_GE(nir_tex_instr_src_index(txl, nir_tex_src_offset), 0);
+      nir_validate_shader(b.shader, "const_offset_txl_noop");
+      ralloc_free(b.shader);
+   }
+}
