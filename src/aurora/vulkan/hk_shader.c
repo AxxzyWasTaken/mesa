@@ -256,9 +256,10 @@ hk_fs_structure_key_bits(void)
                        AGX_FS_STRUCTURE_INLINE_BLEND) << 30;
 }
 
-/* hk_d3d_nearest_mip changes the LOD query code hk_nir_lower_descriptors_ex()
- * emits. driconf sets it per engine and users can override it, but the disk
- * cache is shared, so the option has to be part of the cache identity.
+/* driconf options that alter generated code share the disk cache and pipeline
+ * cache with other applications, so each one needs its own key bit:
+ *  - bit 32: hk_d3d_nearest_mip (changes LOD query code in descriptor lowering)
+ *  - bit 33: hk_clamp_unorm16_unit_z_sqrt (clamps unorm16 unit-Z fsqrt in CS)
  */
 static uint64_t
 hk_drirc_key_bits(const struct hk_physical_device *pdev)
@@ -266,7 +267,8 @@ hk_drirc_key_bits(const struct hk_physical_device *pdev)
    const struct hk_instance *instance =
       (const struct hk_instance *)pdev->vk.instance;
 
-   return (uint64_t)instance->drirc.misc.d3d_nearest_mip << 32;
+   return ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 32) |
+          ((uint64_t)instance->drirc.misc.clamp_unorm16_unit_z_sqrt << 33);
 }
 
 uint64_t
@@ -18724,6 +18726,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       .optional_spills =
          !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&
          hk_compute_launch_takes_scratch(&dev->dev),
+      .clamp_unorm16_unit_z_sqrt =
+         ((const struct hk_instance *)dev->vk.physical->instance)
+            ->drirc.misc.clamp_unorm16_unit_z_sqrt &&
+         nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal,
       .promote_constants = true,
       .promote_textures = true,
       /* hk_buffer_addr_format() and hk_ubo_addr_format() bound robust

@@ -75,6 +75,11 @@ def declare_options():
           "Report VK_DRIVER_ID_MESA_HONEYKRISP instead of the Borealis ID, "
           "for translation layers that do not know the Borealis ID yet",
           c_name="report_honeykrisp_driver_id"),
+        B("hk_clamp_unorm16_unit_z_sqrt", False,
+          "Clamp the radicand of sqrt(1 - x*x - y*y) to >= 0 when x and y "
+          "are decoded from 16-bit unsigned integers via u * (2/65535) - 1, "
+          "avoiding NaN from quantization overshoot on unit-length XY vectors",
+          c_name="clamp_unorm16_unit_z_sqrt"),
     ]
 
     debug_options = []
