@@ -23,13 +23,12 @@
  *     and marks lazy_twin_patched_minmax only once all minmax sites are patched.
  */
 
-#undef NDEBUG
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir_texture.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "aurora/lib/agx_device.h"
 #include "aurora/vulkan/hk_agx3_vdm_decode.h"
@@ -1225,9 +1224,159 @@ test_chip_scoped_minmax(enum agx_chip chip)
    free(f);
 }
 
+static nir_tex_instr *
+build_bindless_tex_sample(nir_builder *b, enum glsl_sampler_dim dim,
+                          bool is_array, nir_def *coord, uint32_t tex_off_B,
+                          uint32_t samp_off_B, uint32_t backend_flags)
+{
+   nir_def *tex_h =
+      nir_bindless_image_agx(b, nir_imm_int(b, tex_off_B), .desc_set = 0);
+   nir_def *samp_h = nir_bindless_sampler_agx(
+      b, nir_imm_int(b, samp_off_B), nir_imm_intN_t(b, 0, 16), .desc_set = 0);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = dim;
+   tex->is_array = is_array;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = coord->num_components;
+   tex->backend_flags = backend_flags;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return tex;
+}
+
+static void
+test_minmax_border_guard_and_fp16_coords(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+
+   /* 1. Candidate sample inside nir_if->else_list whose merge phi pairs it
+    *    with a clamp-to-0 sample in then_list must NOT hoist !is_minmax onto
+    *    nif->condition (would reference a non-dominating is_minmax and fail
+    *    NIR dominance validation). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &opts, "minmax_dom_if");
+      nir_def *cond = nir_ine_imm(&b, nir_load_subgroup_invocation(&b), 0);
+      nir_def *uv = nir_imm_vec2(&b, 0.25f, 0.75f);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t_then = build_bindless_tex_sample(
+         &b, GLSL_SAMPLER_DIM_2D, false, uv, 0, 0, AGX_TEXTURE_FLAG_CLAMP_TO_0);
+      nir_push_else(&b, nif);
+      nir_tex_instr *t_else =
+         build_bindless_tex_sample(&b, GLSL_SAMPLER_DIM_2D, false, uv, 64, 64, 0);
+      nir_pop_if(&b, nif);
+
+      nir_def *res = nir_if_phi(&b, &t_then->def, &t_else->def);
+      nir_store_output(&b, res, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "before minmax dom");
+
+      CHECK(hk_nir_lower_sampler_minmax(b.shader, AGX_CHIP_G16G, true));
+      nir_validate_shader(b.shader, "after minmax dom");
+      CHECK(nif->condition.ssa == cond);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Unrelated user if whose then_list contains a clamp-to-0 sample of a
+    *    different texture and whose empty else merges a dominating candidate
+    *    sample must NOT have its condition corrupted by !is_minmax. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_unrelated_if");
+      nir_def *user_cond = nir_ine_imm(&b, nir_load_subgroup_invocation(&b), 0);
+      nir_def *uv = nir_imm_vec2(&b, 0.25f, 0.75f);
+
+      nir_tex_instr *tex_a =
+         build_bindless_tex_sample(&b, GLSL_SAMPLER_DIM_2D, false, uv, 0, 0, 0);
+
+      nir_if *user_if = nir_push_if(&b, user_cond);
+      nir_tex_instr *tex_b_c0 = build_bindless_tex_sample(
+         &b, GLSL_SAMPLER_DIM_2D, false, uv, 64, 64, AGX_TEXTURE_FLAG_CLAMP_TO_0);
+      nir_pop_if(&b, user_if);
+
+      nir_def *res = nir_if_phi(&b, &tex_b_c0->def, &tex_a->def);
+      nir_store_output(&b, res, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "before minmax unrelated if");
+
+      CHECK(hk_nir_lower_sampler_minmax(b.shader, AGX_CHIP_G16G, true));
+      nir_validate_shader(b.shader, "after minmax unrelated if");
+      CHECK(user_if->condition.ssa == user_cond);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Genuine custom-border wrapper (same texture handle + coord, empty else
+    *    feeding merge phi) MUST still be guarded with has_custom && !is_minmax. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_real_border_if");
+      nir_def *has_custom = nir_ine_imm(&b, nir_load_subgroup_invocation(&b), 0);
+      nir_def *uv = nir_imm_vec2(&b, 0.25f, 0.75f);
+
+      nir_tex_instr *orig =
+         build_bindless_tex_sample(&b, GLSL_SAMPLER_DIM_2D, false, uv, 0, 0, 0);
+
+      nir_if *border_if = nir_push_if(&b, has_custom);
+      nir_tex_instr *clamp0 = build_bindless_tex_sample(
+         &b, GLSL_SAMPLER_DIM_2D, false, uv, 0, 0, AGX_TEXTURE_FLAG_CLAMP_TO_0);
+      nir_def *blended =
+         nir_flrp(&b, &clamp0->def, &orig->def, nir_imm_vec4(&b, 0, 0, 0, 1));
+      nir_pop_if(&b, border_if);
+
+      nir_def *res = nir_if_phi(&b, blended, &orig->def);
+      nir_store_output(&b, res, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "before minmax real border if");
+
+      CHECK(hk_nir_lower_sampler_minmax(b.shader, AGX_CHIP_G16G, true));
+      nir_validate_shader(b.shader, "after minmax real border if");
+      CHECK(border_if->condition.ssa != has_custom);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. 16-bit (fp16 / mediump) coordinates for 2D, 2D array, and CUBE must
+    *    widen cleanly to fp32 inside min/max emulation without NIR validation
+    *    bit-size mismatches. */
+   const struct {
+      enum glsl_sampler_dim dim;
+      bool is_array;
+      unsigned comps;
+   } fp16_cases[] = {
+      {GLSL_SAMPLER_DIM_2D, false, 2},
+      {GLSL_SAMPLER_DIM_2D, true, 3},
+      {GLSL_SAMPLER_DIM_CUBE, false, 3},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fp16_cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_fp16_coord");
+      nir_def *c16[3] = {
+         nir_imm_float16(&b, 0.25f),
+         nir_imm_float16(&b, 0.75f),
+         nir_imm_float16(&b, 0.5f),
+      };
+      nir_def *coord16 = nir_vec(&b, c16, fp16_cases[i].comps);
+      nir_tex_instr *tex = build_bindless_tex_sample(
+         &b, fp16_cases[i].dim, fp16_cases[i].is_array, coord16, 0, 0, 0);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "before minmax fp16");
+
+      CHECK(hk_nir_lower_sampler_minmax(b.shader, AGX_CHIP_G16G, false));
+      nir_validate_shader(b.shader, "after minmax fp16");
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
+   test_minmax_border_guard_and_fp16_coords();
    test_chip_scoped_minmax(AGX_CHIP_G13G);
    test_chip_scoped_minmax(AGX_CHIP_G15S);
    test_chip_scoped_minmax(AGX_CHIP_G16G);
