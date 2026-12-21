@@ -41,6 +41,8 @@ static int shared_fd = -1;
 static int shared_ro_fd = -1;
 static uint64_t shared_export_flags, shared_import_flags;
 static uint64_t shared_ro_export_flags, shared_ro_import_flags;
+static uint64_t shared_sync_start_flags, shared_sync_end_flags;
+static unsigned shared_sync_count;
 static bool released;
 int __real_drmIoctl(int fd, unsigned long request, void *arg);
 int __wrap_drmIoctl(int fd, unsigned long request, void *arg);
@@ -49,6 +51,15 @@ int
 __wrap_drmIoctl(int fd, unsigned long request, void *arg)
 {
    if (shared_fd >= 0 && fd == shared_fd) {
+      if (request == DMA_BUF_IOCTL_SYNC) {
+         struct dma_buf_sync *sync = arg;
+         if (sync->flags & DMA_BUF_SYNC_END)
+            shared_sync_end_flags = sync->flags;
+         else
+            shared_sync_start_flags = sync->flags;
+         shared_sync_count++;
+         return 0;
+      }
       if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
          struct dma_buf_export_sync_file *sync = arg;
          shared_export_flags = sync->flags;
@@ -3531,6 +3542,106 @@ main(int argc, char **argv)
       CHECK(coalesced_calls == 1 && coalesced_log[0].in_binary_sync_count == 1);
       CHECK(shared_ro_export_flags == DMA_BUF_SYNC_RW);
       CHECK(shared_ro_import_flags == DMA_BUF_SYNC_WRITE);
+
+      /* 4. CPU map and texture_subdata on a shared dmabuf: PIPE_MAP_READ uses
+       * DMA_BUF_SYNC_READ, while PIPE_MAP_WRITE and texture_subdata must use
+       * DMA_BUF_SYNC_RW so CPU writes wait for in-flight foreign readers. */
+      struct pipe_resource lin_templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 16,
+         .height0 = 16,
+         .depth0 = 1,
+         .array_size = 1,
+         .nr_samples = 1,
+         .nr_storage_samples = 1,
+         .bind = PIPE_BIND_LINEAR | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *lin_res =
+         screen->resource_create(screen, &lin_templ);
+      CHECK(lin_res != NULL);
+      struct agx_resource *lin_agx = agx_resource(lin_res);
+      CHECK(lin_agx->modifier == DRM_FORMAT_MOD_LINEAR);
+      lin_agx->bo->flags |= AGX_BO_SHARED;
+      lin_agx->bo->prime_fd = shared_fd;
+
+      struct pipe_box box16 = {.width = 16, .height = 16, .depth = 1};
+      struct pipe_transfer *xfer = NULL;
+
+      shared_sync_count = 0;
+      shared_sync_start_flags = shared_sync_end_flags = 0;
+      void *map = pctx->texture_map(pctx, lin_res, 0, PIPE_MAP_READ, &box16,
+                                    &xfer);
+      CHECK(map != NULL && xfer != NULL);
+      pctx->texture_unmap(pctx, xfer);
+      CHECK(shared_sync_count == 2);
+      CHECK(shared_sync_start_flags ==
+            (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ));
+      CHECK(shared_sync_end_flags == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ));
+
+      shared_sync_count = 0;
+      shared_sync_start_flags = shared_sync_end_flags = 0;
+      map = pctx->texture_map(pctx, lin_res, 0, PIPE_MAP_WRITE, &box16, &xfer);
+      CHECK(map != NULL && xfer != NULL);
+      pctx->texture_unmap(pctx, xfer);
+      CHECK(shared_sync_count == 2);
+      CHECK(shared_sync_start_flags == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW));
+      CHECK(shared_sync_end_flags == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW));
+
+      shared_sync_count = 0;
+      shared_sync_start_flags = shared_sync_end_flags = 0;
+      map = pctx->texture_map(pctx, lin_res, 0, PIPE_MAP_READ | PIPE_MAP_WRITE,
+                              &box16, &xfer);
+      CHECK(map != NULL && xfer != NULL);
+      pctx->texture_unmap(pctx, xfer);
+      CHECK(shared_sync_count == 2);
+      CHECK(shared_sync_start_flags == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW));
+      CHECK(shared_sync_end_flags == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW));
+
+      shared_sync_count = 0;
+      shared_sync_start_flags = shared_sync_end_flags = 0;
+      map = pctx->texture_map(pctx, lin_res, 0,
+                              PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, &box16,
+                              &xfer);
+      CHECK(map != NULL && xfer != NULL);
+      pctx->texture_unmap(pctx, xfer);
+      CHECK(shared_sync_count == 0);
+
+      lin_agx->bo->prime_fd = -1;
+      pipe_resource_reference(&lin_res, NULL);
+
+      /* Twiddled uncompressed texture_subdata() path also calls
+       * agx_prepare_for_map(..., PIPE_MAP_WRITE | ...). */
+      struct pipe_resource twid_templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 16,
+         .height0 = 16,
+         .depth0 = 1,
+         .array_size = 1,
+         .nr_samples = 1,
+         .nr_storage_samples = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE,
+      };
+      struct pipe_resource *twid_res =
+         screen->resource_create(screen, &twid_templ);
+      CHECK(twid_res != NULL);
+      struct agx_resource *twid_agx = agx_resource(twid_res);
+      CHECK(ail_is_level_twiddled_uncompressed(&twid_agx->layout, 0));
+      twid_agx->bo->flags |= AGX_BO_SHARED;
+      twid_agx->bo->prime_fd = shared_fd;
+
+      uint32_t pixels[16 * 16] = {0};
+      shared_sync_count = 0;
+      shared_sync_start_flags = shared_sync_end_flags = 0;
+      pctx->texture_subdata(pctx, twid_res, 0, 0, &box16, pixels, 16 * 4,
+                            sizeof(pixels));
+      CHECK(shared_sync_count == 2);
+      CHECK(shared_sync_start_flags == (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW));
+      CHECK(shared_sync_end_flags == (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW));
+
+      twid_agx->bo->prime_fd = -1;
+      pipe_resource_reference(&twid_res, NULL);
 
       agx_sync_all(ctx, "shared bo sync checks");
       dev->ops.submit = saved_submit;
