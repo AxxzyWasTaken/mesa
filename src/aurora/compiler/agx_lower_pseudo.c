@@ -165,31 +165,45 @@ lower(agx_builder *b, agx_instr *I)
          return agx_mov_imm_to(b, I->dest[0], truth != I->invert_cond);
    }
 
-   if (agx3 && !I->invert_cond &&
-       (I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_ICMPSEL)) {
+   if (agx3 && (I->op == AGX_OPCODE_FCMPSEL || I->op == AGX_OPCODE_ICMPSEL)) {
       const int truth = agx3_immediate_compare(b->shader, I);
       if (truth >= 0) {
-         const agx_index chosen = I->src[truth ? 2 : 3];
+         const bool take_true = (truth != 0) != I->invert_cond;
+         const agx_index chosen = I->src[take_true ? 2 : 3];
          if (chosen.type == AGX_INDEX_IMMEDIATE) {
             if (!chosen.abs && !chosen.neg) {
                if (I->op == AGX_OPCODE_FCMPSEL && I->fcmpsel_minifloat_select) {
                   if (chosen.value <= UINT8_MAX &&
                       (I->dest[0].size == AGX_SIZE_16 ||
                        I->dest[0].size == AGX_SIZE_32)) {
-                     const float f = agx_minifloat_decode(chosen.value);
+                     float f = agx_minifloat_decode(chosen.value);
+                     if (I->saturate)
+                        f = !(f > 0.0f) ? 0.0f : (f > 1.0f ? 1.0f : f);
                      const uint64_t bits = I->dest[0].size == AGX_SIZE_16
                                               ? _mesa_float_to_half(f)
                                               : fui(f);
                      return agx_mov_imm_to(b, I->dest[0], bits);
                   }
-               } else {
+               } else if (!I->saturate) {
                   return agx_mov_imm_to(b, I->dest[0], chosen.value);
                }
             }
          } else if (!chosen.abs && !chosen.neg &&
                     chosen.size == I->dest[0].size) {
-            return agx_bitop_to(b, I->dest[0], chosen, agx_zero(),
-                                UTIL_LUT2(a));
+            if (!I->saturate) {
+               return agx_bitop_to(b, I->dest[0], chosen, agx_zero(),
+                                   UTIL_LUT2(a));
+            } else if (I->op == AGX_OPCODE_FCMPSEL &&
+                       chosen.type == AGX_INDEX_REGISTER && !chosen.memory &&
+                       (chosen.size == AGX_SIZE_16 ||
+                        chosen.size == AGX_SIZE_32)) {
+               agx_instr *sat =
+                  chosen.size == AGX_SIZE_16
+                     ? agx_hadd_to(b, I->dest[0], chosen, agx_negzero())
+                     : agx_fadd_to(b, I->dest[0], chosen, agx_negzero());
+               sat->saturate = true;
+               return sat;
+            }
          }
       }
    }
