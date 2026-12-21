@@ -2395,6 +2395,16 @@ check_agx3b_block_store_and_chip_support(void)
       CHECK(hk_fs2cs_pbe_set(&vs_s, &fs_s) == 2);
    }
 
+   /* Block-store register/spill budget gate. */
+   CHECK(hk_fs2cs_block_store_fs_ok(0));
+   CHECK(hk_fs2cs_block_store_fs_ok(HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS));
+   CHECK(!hk_fs2cs_block_store_fs_ok(HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS + 1));
+   CHECK(hk_fs2cs_block_store_cs_ok(HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS, 0, 0, 0));
+   CHECK(!hk_fs2cs_block_store_cs_ok(HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS + 1, 0, 0, 0));
+   CHECK(!hk_fs2cs_block_store_cs_ok(48, 16, 0, 0));
+   CHECK(!hk_fs2cs_block_store_cs_ok(48, 0, 1, 0));
+   CHECK(!hk_fs2cs_block_store_cs_ok(48, 0, 0, 1));
+
    /* Block-format classification & stride contract. */
    CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8B8A8_UNORM) ==
          HK_FS2CS_BLOCK_U8NORM_4);

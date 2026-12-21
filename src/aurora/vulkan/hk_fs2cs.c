@@ -630,6 +630,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    bool any_load_clear = false;
+   bool any_block_store = false;
    uint32_t rt_w = UINT32_MAX, rt_h = UINT32_MAX;
    enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
    for (unsigned i = 0; i < render->color_att_count; ++i) {
@@ -698,6 +699,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
                return false;
             }
+            any_block_store = true;
          }
       }
       rt_fmts[i] = rt_fmt;
@@ -715,6 +717,10 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    struct hk_shader *vs = NULL, *fs = NULL;
    if (!hk_fs2cs_get_bound_shaders(cmd, &vs, &fs)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
+      return false;
+   }
+   if (any_block_store && !hk_fs2cs_block_store_fs_ok(fs->b.info.nr_gprs)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
       return false;
    }
 
@@ -1075,6 +1081,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
                return false;
             }
+            if (!hk_fs2cs_block_store_fs_ok(fs->b.info.nr_gprs)) {
+               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+               return false;
+            }
             use_block_store = true;
             key.block_fmt = (uint8_t)bfmt;
          }
@@ -1266,7 +1276,12 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, vs, fs, &key, &uses_txd);
    if (!fs2cs_cs || !fs2cs_cs->only_linked || fs2cs_cs->data_size != 0 ||
-       (!agx2 && any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid)) {
+       (!agx2 && any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid) ||
+       (use_block_store &&
+        !hk_fs2cs_block_store_cs_ok(fs2cs_cs->b.info.nr_gprs,
+                                    fs2cs_cs->b.info.scratch_size,
+                                    fs2cs_cs->b.info.stats.spills,
+                                    fs2cs_cs->b.info.stats.fills))) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
       return false;
    }

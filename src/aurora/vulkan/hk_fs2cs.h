@@ -239,6 +239,27 @@ bool hk_fs2cs_stats_enabled(void);
 enum hk_fs2cs_block_fmt hk_fs2cs_block_fmt_for_pipe(enum pipe_format fmt);
 unsigned hk_fs2cs_block_fmt_stride_B(enum hk_fs2cs_block_fmt fmt);
 
+/* AGX3B 32x32 block-store FS2CS evaluates four 16x16 quadrants per thread
+ * with all four outputs live across a barrier before IMGWBLK. Heavy fragment
+ * shaders lose occupancy or spill in that wrapper and run faster on the native
+ * hardware 3D tile path. */
+#define HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS 48u
+#define HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS 104u
+
+static inline bool
+hk_fs2cs_block_store_fs_ok(unsigned nr_gprs)
+{
+   return nr_gprs <= HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
+}
+
+static inline bool
+hk_fs2cs_block_store_cs_ok(unsigned nr_gprs, unsigned scratch_size,
+                           unsigned spills, unsigned fills)
+{
+   return nr_gprs <= HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS &&
+          scratch_size == 0 && spills == 0 && fills == 0;
+}
+
 /* Device cache lifecycle. */
 void hk_fs2cs_cache_init(struct hk_device *dev);
 void hk_fs2cs_cache_finish(struct hk_device *dev);
