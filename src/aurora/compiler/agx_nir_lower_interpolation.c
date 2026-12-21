@@ -431,6 +431,8 @@ resolve_bary_phi(nir_builder *b, nir_intrinsic_instr *load,
    unsigned num_leaves = 0;
    bool all_same_bary = true;
    bool same_arg = true;
+   bool arg_type_ok = true;
+   unsigned arg_comps = 0, arg_bits = 0;
    nir_intrinsic_op common_op = nir_num_intrinsics;
    enum glsl_interp_mode common_mode = INTERP_MODE_NONE;
    nir_def *common_arg = NULL;
@@ -473,20 +475,27 @@ resolve_bary_phi(nir_builder *b, nir_intrinsic_instr *load,
             common_op = bary->intrinsic;
             common_mode = mode;
             common_arg = arg;
+            if (arg) {
+               arg_comps = arg->num_components;
+               arg_bits = arg->bit_size;
+            }
          } else {
             if (bary->intrinsic != common_op || mode != common_mode)
                all_same_bary = false;
             if (arg != common_arg)
                same_arg = false;
+            if (!arg || arg->num_components != arg_comps ||
+                arg->bit_size != arg_bits)
+               arg_type_ok = false;
          }
       }
    }
 
    util_dynarray_fini(&worklist);
-   _mesa_set_destroy(visited, NULL);
 
    /* All reachable phi edges were undef (or self-cycles). */
    if (num_leaves == 0) {
+      _mesa_set_destroy(visited, NULL);
       b->cursor = nir_before_instr(&load->instr);
       nir_def_replace(&load->def,
                       nir_undef(b, load->def.num_components, load->def.bit_size));
@@ -496,14 +505,37 @@ resolve_bary_phi(nir_builder *b, nir_intrinsic_instr *load,
    if (all_same_bary && common_op != nir_num_intrinsics) {
       unsigned num_srcs = nir_intrinsic_infos[common_op].num_srcs;
       if (num_srcs == 0) {
+         _mesa_set_destroy(visited, NULL);
          b->cursor = nir_before_instr(&load->instr);
          nir_def *fresh = emit_bary_intrinsic(b, common_op, common_mode, NULL);
          nir_src_rewrite(&load->src[0], fresh);
          return true;
       }
 
-      if (same_arg && common_arg &&
-          nir_block_dominates(nir_def_block(common_arg), load->instr.block)) {
+      /* common_arg can bypass phi lowering only when its block strictly
+       * dominates every phi in the visited web as well as load's block.
+       * Same-block dominance (nir_block_dominates(B, B) == true) would either
+       * emit a use before common_arg's definition or read the current loop
+       * iteration's value instead of the backedge-carried one. */
+      bool common_arg_invariant = same_arg && common_arg != NULL;
+      if (common_arg_invariant) {
+         nir_block *arg_blk = nir_def_block(common_arg);
+         if (arg_blk == load->instr.block ||
+             !nir_block_dominates(arg_blk, load->instr.block)) {
+            common_arg_invariant = false;
+         }
+         set_foreach(visited, entry) {
+            nir_phi_instr *cur = (nir_phi_instr *)entry->key;
+            if (arg_blk == cur->instr.block ||
+                !nir_block_dominates(arg_blk, cur->instr.block)) {
+               common_arg_invariant = false;
+               break;
+            }
+         }
+      }
+
+      if (common_arg_invariant) {
+         _mesa_set_destroy(visited, NULL);
          b->cursor = nir_before_instr(&load->instr);
          nir_def *fresh =
             emit_bary_intrinsic(b, common_op, common_mode, common_arg);
@@ -511,54 +543,57 @@ resolve_bary_phi(nir_builder *b, nir_intrinsic_instr *load,
          return true;
       }
 
-      /* Direct phi of at_offset / at_sample with the same interp_mode: phi
-       * their ordinary offset/sample operand and rematerialize the token. */
-      bool direct_args_ok = true;
-      unsigned arg_comps = 0, arg_bits = 0;
-      nir_foreach_phi_src(phi_src, phi) {
-         nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
-         if (nir_def_is_undef(s))
-            continue;
-         nir_intrinsic_instr *bi = nir_def_as_intrinsic_or_null(s);
-         if (!bi || bi->intrinsic != common_op ||
-             nir_intrinsic_interp_mode(bi) != common_mode) {
-            direct_args_ok = false;
-            break;
+      /* Homogeneous web of at_offset / at_sample phis (including loop-carried
+       * backedges, self-edges, and nested phis): build a parallel phi web for
+       * the ordinary offset/sample operand and rematerialize the token. */
+      if (num_srcs == 1 && arg_type_ok && arg_comps) {
+         struct hash_table *arg_phis = _mesa_pointer_hash_table_create(NULL);
+         set_foreach(visited, entry) {
+            nir_phi_instr *cur = (nir_phi_instr *)entry->key;
+            nir_phi_instr *arg_phi = nir_phi_instr_create(b->shader);
+            nir_def_init(&arg_phi->instr, &arg_phi->def, arg_comps, arg_bits);
+            _mesa_hash_table_insert(arg_phis, cur, arg_phi);
          }
-         nir_def *arg = bi->src[0].ssa;
-         if (!arg_comps) {
-            arg_comps = arg->num_components;
-            arg_bits = arg->bit_size;
-         } else if (arg->num_components != arg_comps ||
-                    arg->bit_size != arg_bits) {
-            direct_args_ok = false;
-            break;
-         }
-      }
 
-      if (direct_args_ok && arg_comps) {
-         nir_phi_instr *arg_phi = nir_phi_instr_create(b->shader);
-         nir_def_init(&arg_phi->instr, &arg_phi->def, arg_comps, arg_bits);
-         nir_foreach_phi_src(phi_src, phi) {
-            nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
-            nir_def *arg;
-            if (nir_def_is_undef(s)) {
-               b->cursor = nir_before_impl(b->impl);
-               arg = nir_undef(b, arg_comps, arg_bits);
-            } else {
-               arg = nir_def_as_intrinsic(s)->src[0].ssa;
+         set_foreach(visited, entry) {
+            nir_phi_instr *cur = (nir_phi_instr *)entry->key;
+            nir_phi_instr *arg_phi =
+               _mesa_hash_table_search(arg_phis, cur)->data;
+
+            nir_foreach_phi_src(phi_src, cur) {
+               nir_def *s = unwrap_bary_copy(phi_src->src.ssa);
+               nir_instr *si = nir_def_instr(s);
+               nir_def *arg;
+               if (si->type == nir_instr_type_undef) {
+                  b->cursor = nir_before_impl(b->impl);
+                  arg = nir_undef(b, arg_comps, arg_bits);
+               } else if (si->type == nir_instr_type_phi) {
+                  nir_phi_instr *sp = nir_instr_as_phi(si);
+                  nir_phi_instr *sp_arg =
+                     _mesa_hash_table_search(arg_phis, sp)->data;
+                  arg = &sp_arg->def;
+               } else {
+                  arg = nir_instr_as_intrinsic(si)->src[0].ssa;
+               }
+               nir_phi_instr_add_src(arg_phi, phi_src->pred, arg);
             }
-            nir_phi_instr_add_src(arg_phi, phi_src->pred, arg);
+            nir_instr_insert_before_block(cur->instr.block, &arg_phi->instr);
          }
-         nir_instr_insert_before_block(phi->instr.block, &arg_phi->instr);
+
+         nir_phi_instr *root_arg_phi =
+            _mesa_hash_table_search(arg_phis, phi)->data;
+         _mesa_hash_table_destroy(arg_phis, NULL);
+         _mesa_set_destroy(visited, NULL);
 
          b->cursor = nir_before_instr(&load->instr);
-         nir_def *fresh =
-            emit_bary_intrinsic(b, common_op, common_mode, &arg_phi->def);
+         nir_def *fresh = emit_bary_intrinsic(b, common_op, common_mode,
+                                              &root_arg_phi->def);
          nir_src_rewrite(&load->src[0], fresh);
          return true;
       }
    }
+
+   _mesa_set_destroy(visited, NULL);
 
    /* Heterogeneous barycentric phi: evaluate the load in each predecessor and
     * phi the interpolated values instead of the opaque barycentric tokens. */

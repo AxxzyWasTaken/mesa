@@ -496,6 +496,250 @@ test_lower_interpolation_end_to_end_compile(enum agx_chip chip)
    ralloc_free(b.shader);
 }
 
+static bool
+block_has_vec2_phi_with_src(nir_block *block, nir_def *expected_src)
+{
+   nir_foreach_phi(phi, block) {
+      if (phi->def.num_components != 2 || phi->def.bit_size != 32)
+         continue;
+      nir_foreach_phi_src(src, phi) {
+         if (src->src.ssa == expected_src)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+def_used_in_block(nir_def *def, nir_block *block)
+{
+   nir_foreach_use(use, def) {
+      if (nir_src_use_instr(use)->block == block)
+         return true;
+   }
+   return false;
+}
+
+/* Single-block loop with a loop-carried at_offset barycentric phi whose
+ * offset is computed AFTER the load_interpolated_input in the same block.
+ * resolve_bary_phi() must not treat same-block dominance as loop-invariant
+ * dominance (which emits a use before definition). */
+static void
+test_lower_interpolation_loop_same_block_def_after_load(void)
+{
+   nir_builder b = init_fs("loop_same_block_def_after_load");
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *bary_undef = nir_undef(&b, 2, 32);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *bary_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&bary_phi->instr, &bary_phi->def, 2, 32);
+   nir_phi_instr_add_src(bary_phi, preheader, bary_undef);
+
+   nir_phi_instr *iter_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iter_phi->instr, &iter_phi->def, 1, 32);
+   nir_phi_instr_add_src(iter_phi, preheader, zero_i);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, preheader, zero_f);
+
+   nir_def *v = nir_load_interpolated_input(
+      &b, 1, 32, &bary_phi->def, nir_imm_int(&b, 0),
+      .dest_type = nir_type_float32, .io_semantics = var0_sem());
+   nir_def *next_acc = nir_fadd(&b, &acc_phi->def, v);
+   nir_def *next_iter = nir_iadd_imm(&b, &iter_phi->def, 1);
+
+   /* Offset is defined in the loop header AFTER load_interpolated_input. */
+   nir_def *off_x = nir_fmul_imm(&b, nir_i2f32(&b, next_iter), 0.125f);
+   nir_def *off = nir_vec2(&b, off_x, nir_imm_float(&b, 0.0f));
+   nir_def *next_bary = nir_load_barycentric_at_offset(
+      &b, 32, off, .interp_mode = INTERP_MODE_SMOOTH);
+
+   nir_break_if(&b, nir_ige_imm(&b, next_iter, 4));
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(bary_phi, latch, next_bary);
+   nir_phi_instr_add_src(iter_phi, latch, next_iter);
+   nir_phi_instr_add_src(acc_phi, latch, next_acc);
+
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &bary_phi->instr);
+   nir_builder_instr_insert(&b, &iter_phi->instr);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_export_agx(&b, next_acc, .base = 0);
+
+   nir_validate_shader(b.shader, "before loop_same_block_def_after_load");
+   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   nir_validate_shader(b.shader, "after loop_same_block_def_after_load");
+   CHECK(block_has_vec2_phi_with_src(header, off));
+   assert_all_interp_loads_have_direct_bary(b.shader, true);
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_load_coefficients_agx) > 0);
+
+   ralloc_free(b.shader);
+}
+
+/* Loop header defines `off` before an `if` block containing the load, while
+ * `bary_phi` carries the PREVIOUS iteration's `at_offset(off)`. Even though
+ * header strictly dominates the `if` block, `off` does not strictly dominate
+ * `bary_phi`, so lowering must create an offset phi rather than reading the
+ * current iteration's `off`. */
+static void
+test_lower_interpolation_loop_carried_offset_in_body(void)
+{
+   nir_builder b = init_fs("loop_carried_offset_in_body");
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *bary_undef = nir_undef(&b, 2, 32);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *bary_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&bary_phi->instr, &bary_phi->def, 2, 32);
+   nir_phi_instr_add_src(bary_phi, preheader, bary_undef);
+
+   nir_phi_instr *iter_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iter_phi->instr, &iter_phi->def, 1, 32);
+   nir_phi_instr_add_src(iter_phi, preheader, zero_i);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, preheader, zero_f);
+
+   nir_def *off_x = nir_fmul_imm(&b, nir_i2f32(&b, &iter_phi->def), 0.125f);
+   nir_def *off = nir_vec2(&b, off_x, nir_imm_float(&b, 0.0f));
+
+   nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, &iter_phi->def, 0));
+   nir_block *then_block = nir_cursor_current_block(b.cursor);
+   nir_def *v_then = nir_load_interpolated_input(
+      &b, 1, 32, &bary_phi->def, nir_imm_int(&b, 0),
+      .dest_type = nir_type_float32, .io_semantics = var0_sem());
+   nir_push_else(&b, nif);
+   nir_def *v_else = nir_imm_float(&b, 0.0f);
+   nir_pop_if(&b, nif);
+
+   nir_def *v = nir_if_phi(&b, v_then, v_else);
+   nir_def *next_acc = nir_fadd(&b, &acc_phi->def, v);
+   nir_def *next_bary = nir_load_barycentric_at_offset(
+      &b, 32, off, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *next_iter = nir_iadd_imm(&b, &iter_phi->def, 1);
+
+   nir_break_if(&b, nir_ige_imm(&b, next_iter, 4));
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(bary_phi, latch, next_bary);
+   nir_phi_instr_add_src(iter_phi, latch, next_iter);
+   nir_phi_instr_add_src(acc_phi, latch, next_acc);
+
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &bary_phi->instr);
+   nir_builder_instr_insert(&b, &iter_phi->instr);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_export_agx(&b, next_acc, .base = 0);
+
+   nir_validate_shader(b.shader, "before loop_carried_offset_in_body");
+   CHECK(agx_nir_lower_interpolation(b.shader, true, true));
+   nir_validate_shader(b.shader, "after loop_carried_offset_in_body");
+   assert_all_interp_loads_have_direct_bary(b.shader, true);
+   CHECK(block_has_vec2_phi_with_src(header, off));
+   CHECK(!def_used_in_block(off, then_block));
+
+   ralloc_free(b.shader);
+}
+
+/* Nested cyclic phi web of at_offset barycentrics (conditionally updated in a
+ * loop, carrying the previous barycentric through a self-referencing merge).
+ * Lowering must build a parallel offset phi web and compile cleanly. */
+static void
+test_lower_interpolation_loop_cyclic_at_offset_phi(enum agx_chip chip)
+{
+   nir_builder b = init_fs("loop_cyclic_at_offset_phi");
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_def *cond = nir_load_back_face_agx(&b, 1);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *init_bary = nir_load_barycentric_at_offset(
+      &b, 32, nir_imm_vec2(&b, 0.25f, 0.0f),
+      .interp_mode = INTERP_MODE_SMOOTH);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr *bary_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&bary_phi->instr, &bary_phi->def, 2, 32);
+   nir_phi_instr_add_src(bary_phi, preheader, init_bary);
+
+   nir_phi_instr *iter_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iter_phi->instr, &iter_phi->def, 1, 32);
+   nir_phi_instr_add_src(iter_phi, preheader, zero_i);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, preheader, zero_f);
+
+   nir_def *v = nir_load_interpolated_input(
+      &b, 1, 32, &bary_phi->def, nir_imm_int(&b, 0),
+      .dest_type = nir_type_float32, .io_semantics = var0_sem());
+   nir_def *next_acc = nir_fadd(&b, &acc_phi->def, v);
+   nir_def *next_iter = nir_iadd_imm(&b, &iter_phi->def, 1);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *updated_off =
+      nir_vec2(&b, nir_fmul_imm(&b, nir_i2f32(&b, next_iter), -0.125f),
+               nir_imm_float(&b, 0.25f));
+   nir_def *updated_bary = nir_load_barycentric_at_offset(
+      &b, 32, updated_off, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_push_else(&b, nif);
+   nir_pop_if(&b, nif);
+
+   nir_def *merged_bary = nir_if_phi(&b, updated_bary, &bary_phi->def);
+   nir_break_if(&b, nir_ige_imm(&b, next_iter, 4));
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(bary_phi, latch, merged_bary);
+   nir_phi_instr_add_src(iter_phi, latch, next_iter);
+   nir_phi_instr_add_src(acc_phi, latch, next_acc);
+
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &bary_phi->instr);
+   nir_builder_instr_insert(&b, &iter_phi->instr);
+   nir_builder_instr_insert(&b, &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_export_agx(&b, next_acc, .base = 0);
+
+   nir_validate_shader(b.shader, "before loop_cyclic_at_offset_phi");
+   CHECK(agx_nir_lower_interpolation(b.shader, agx_chip_agx3_path(chip),
+                                     agx_chip_clipped_barycentrics(chip)));
+   nir_validate_shader(b.shader, "after loop_cyclic_at_offset_phi");
+   assert_all_interp_loads_have_direct_bary(b.shader, true);
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_load_coefficients_agx) > 0);
+
+   struct agx_shader_key key = {
+      .dev = {
+         .chip = chip,
+         .encoding = agx_chip_isa_encoding(chip),
+         .emit_agx3d = agx_chip_is_agx3d(chip),
+      },
+      .no_preamble = true,
+   };
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   CHECK(out.binary != NULL && out.info.binary_size > 0);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -512,6 +756,10 @@ main(void)
    test_lower_interpolation_phi_mixed_barycentric();
    test_lower_interpolation_bcsel_and_mov_barycentric();
    test_lower_interpolation_scalarized_phi_vec2();
+   test_lower_interpolation_loop_same_block_def_after_load();
+   test_lower_interpolation_loop_carried_offset_in_body();
+   test_lower_interpolation_loop_cyclic_at_offset_phi(AGX_CHIP_G16S);
+   test_lower_interpolation_loop_cyclic_at_offset_phi(AGX_CHIP_G17G);
    test_lower_interpolation_end_to_end_compile(AGX_CHIP_G13G);
    test_lower_interpolation_end_to_end_compile(AGX_CHIP_G16S);
    test_lower_interpolation_end_to_end_compile(AGX_CHIP_G17G);
