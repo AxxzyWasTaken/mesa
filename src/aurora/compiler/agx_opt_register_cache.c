@@ -623,13 +623,16 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
 }
 
 /* agx_opt_break_if moves a conditional break into the block after its if,
- * but the edge to the break target stays on the emptied then block. The
- * target's live-in is live at the break itself. */
+ * but the edge to the break target stays on the emptied then block. On AGX2,
+ * agx_lower_pseudo lowers nest==1 BREAK_IF_{I,F}CMP to WHILE_{I,F}CMP while
+ * retaining the break target. The target's live-in is live at the break. */
 static agx_block *
 fused_break_target(const agx_instr *I)
 {
    return (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
-           I->op == AGX_OPCODE_BREAK_IF_FCMP)
+           I->op == AGX_OPCODE_BREAK_IF_FCMP ||
+           I->op == AGX_OPCODE_WHILE_ICMP ||
+           I->op == AGX_OPCODE_WHILE_FCMP)
              ? I->target
              : NULL;
 }
@@ -827,6 +830,7 @@ physical_liveness(agx_context *ctx, struct physical_live *p)
    const unsigned bw = BITSET_WORDS(n);
    agx_block **order = calloc(n, sizeof(*order));
    unsigned *loop_end = calloc(n, sizeof(unsigned));
+   bool *has_backedge = calloc(n, sizeof(bool));
    BITSET_WORD *pending = calloc((size_t)n * bw, sizeof(BITSET_WORD));
    BITSET_WORD *live_in = calloc((size_t)n * rw, sizeof(BITSET_WORD));
    BITSET_WORD *gen = calloc((size_t)n * rw, sizeof(BITSET_WORD));
@@ -837,8 +841,8 @@ physical_liveness(agx_context *ctx, struct physical_live *p)
    p->pos = calloc(n, sizeof(unsigned));
    p->inactive = calloc((size_t)n * rw, sizeof(BITSET_WORD));
    p->live_out = calloc((size_t)n * rw, sizeof(BITSET_WORD));
-   bool ok = order && loop_end && pending && live_in && gen && kill &&
-             blk_fused && p->pos && p->inactive && p->live_out;
+   bool ok = order && loop_end && has_backedge && pending && live_in && gen &&
+             kill && blk_fused && p->pos && p->inactive && p->live_out;
 
    unsigned count = 0;
    if (ok) {
@@ -856,14 +860,29 @@ physical_liveness(agx_context *ctx, struct physical_live *p)
    }
 
    if (ok) {
-      /* A loop runs again from its header up to its last back edge. */
+      /* A loop runs again from its header up to its last back edge, including
+       * single-block self-loops where loop_end[h] == h. */
       for (unsigned a = 0; a < count; ++a)
          loop_end[a] = a;
       for (unsigned a = 0; a < count; ++a) {
          agx_foreach_successor(order[a], succ) {
             const unsigned t = p->pos[succ->index];
-            if (t <= a)
+            if (t <= a) {
+               has_backedge[t] = true;
                loop_end[t] = MAX2(loop_end[t], a);
+            }
+         }
+         if (blk_fused[a]) {
+            agx_foreach_instr_in_block(order[a], I) {
+               agx_block *target = fused_break_target(I);
+               if (!target)
+                  continue;
+               const unsigned t = p->pos[target->index];
+               if (t <= a) {
+                  has_backedge[t] = true;
+                  loop_end[t] = MAX2(loop_end[t], a);
+               }
+            }
          }
       }
 
@@ -877,6 +896,47 @@ physical_liveness(agx_context *ctx, struct physical_live *p)
             for (unsigned b = a + 1; b <= last && b < count; ++b)
                BITSET_SET(pending + (size_t)b * bw, t);
          }
+         if (blk_fused[a]) {
+            agx_foreach_instr_in_block(order[a], I) {
+               agx_block *target = fused_break_target(I);
+               if (!target)
+                  continue;
+               const unsigned t = p->pos[target->index];
+               const unsigned last = t > a ? t - 1 : loop_end[t];
+               for (unsigned b = a + 1; b <= last && b < count; ++b)
+                  BITSET_SET(pending + (size_t)b * bw, t);
+            }
+         }
+      }
+
+      /* Any exit edge leaving a loop (including a bottom-tested latch edge
+       * l -> l + 1 or a single-block self-loop exit h -> h + 1) leaves exited
+       * threads waiting at its target while remaining threads iterate again. */
+      for (unsigned h = 0; h < count; ++h) {
+         if (!has_backedge[h])
+            continue;
+         const unsigned l = loop_end[h];
+         for (unsigned a = h; a <= l; ++a) {
+            agx_foreach_successor(order[a], succ) {
+               const unsigned t = p->pos[succ->index];
+               if (t < h || t > l) {
+                  for (unsigned b = h; b <= l; ++b)
+                     BITSET_SET(pending + (size_t)b * bw, t);
+               }
+            }
+            if (blk_fused[a]) {
+               agx_foreach_instr_in_block(order[a], I) {
+                  agx_block *target = fused_break_target(I);
+                  if (!target)
+                     continue;
+                  const unsigned t = p->pos[target->index];
+                  if (t < h || t > l) {
+                     for (unsigned b = h; b <= l; ++b)
+                        BITSET_SET(pending + (size_t)b * bw, t);
+                  }
+               }
+            }
+         }
       }
 
       /* Threads waiting outside a loop keep waiting while it runs again. */
@@ -884,9 +944,9 @@ physical_liveness(agx_context *ctx, struct physical_live *p)
       do {
          changed = false;
          for (unsigned h = 0; h < count; ++h) {
-            const unsigned l = loop_end[h];
-            if (l == h)
+            if (!has_backedge[h])
                continue;
+            const unsigned l = loop_end[h];
             const BITSET_WORD *tail = pending + (size_t)l * bw;
             unsigned t;
             BITSET_FOREACH_SET(t, tail, count) {
@@ -954,6 +1014,7 @@ physical_liveness(agx_context *ctx, struct physical_live *p)
 
    free(order);
    free(loop_end);
+   free(has_backedge);
    free(pending);
    free(gen);
    free(kill);

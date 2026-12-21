@@ -1122,3 +1122,203 @@ TEST(RegisterCache, BitopAndIaddPhysicalCopyAndImmediateTracking)
       EXPECT_EQ(iadds, 3u);
    }
 }
+
+/* Single-block divergent loop (h == l) with a self-edge and a direct exit
+ * edge h -> h + 1: threads that exit on an earlier iteration wait at exit
+ * with r0 live while remaining threads keep iterating and overwrite r0. */
+TEST(DivergentLastUse, SingleBlockLoopKeepsExitRegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+      loop->loop_header = true;
+      loop->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, reg(0), 1);
+      agx_mov_imm_to(b, reg(2), 7);
+
+      b->cursor = agx_after_block(loop);
+      agx_instr *acc = agx_iadd_to(b, reg(0), reg(0), reg(2), 0);
+      agx_mov_imm_to(b, reg(6), 3);
+      agx_instr *tmp = agx_iadd_to(b, reg(8), reg(6), reg(2), 0);
+      agx_unit_test(b, reg(8));
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, reg(0));
+
+      agx_opt_register_cache(b->shader);
+
+      /* Exited threads wait at exit with r0 live: do not release r0. */
+      EXPECT_FALSE(acc->src[0].discard);
+      /* r6 is purely local to the loop and dead at exit: still released. */
+      EXPECT_TRUE(tmp->src[0].discard);
+   }
+}
+
+/* Multi-block bottom-tested divergent loop whose latch block exits directly
+ * to the immediately following exit block (l -> l + 1): every block in the
+ * loop must keep exit-live registers in its inactive set. */
+TEST(DivergentLastUse, BottomTestedMultiBlockLoopKeepsExitRegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *header = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      agx_block_add_successor(entry, header);
+      agx_block_add_successor(header, latch);
+      agx_block_add_successor(latch, header);
+      agx_block_add_successor(latch, exit);
+      header->loop_header = true;
+      header->cf_divergent = latch->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, reg(0), 1);
+      agx_mov_imm_to(b, reg(2), 7);
+
+      b->cursor = agx_after_block(header);
+      agx_instr *hdr_read = agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+      agx_iadd_to(b, reg(0), reg(4), reg(2), 0);
+
+      b->cursor = agx_after_block(latch);
+      agx_instr *latch_acc = agx_iadd_to(b, reg(0), reg(0), reg(2), 0);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, reg(0));
+
+      agx_opt_register_cache(b->shader);
+
+      EXPECT_FALSE(hdr_read->src[0].discard);
+      EXPECT_FALSE(latch_acc->src[0].discard);
+   }
+}
+
+/* Nested divergent loops with distinct inner and outer exits plus dead
+ * temporaries and a post-inner-loop use before the outer backedge:
+ * - r0 (live at outer exit) must stay protected across both loops.
+ * - r2 (live at inner exit / outer_latch, overwritten in outer_hdr, dead at
+ *   outer exit) must stay protected inside the inner loop, yet still release
+ *   its last-use hint in outer_latch after inner-loop reconvergence.
+ * - r6 (dead temporary in inner loop) and r10 (dead temporary in outer_latch)
+ *   must both retain last-use discard hints on AGX3B and AGX3C. */
+TEST(DivergentLastUse, NestedLoopsDistinctExitsPreserveDeadTempHints)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      Shader s(enc);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *outer_hdr = agx_test_block(b->shader);
+      agx_block *inner = agx_test_block(b->shader);
+      agx_block *outer_latch = agx_test_block(b->shader);
+      agx_block *outer_exit = agx_test_block(b->shader);
+
+      agx_block_add_successor(entry, outer_hdr);
+      agx_block_add_successor(outer_hdr, inner);
+      agx_block_add_successor(inner, inner);
+      agx_block_add_successor(inner, outer_latch);
+      agx_block_add_successor(outer_latch, outer_hdr);
+      agx_block_add_successor(outer_latch, outer_exit);
+      outer_hdr->loop_header = true;
+      inner->loop_header = true;
+      outer_hdr->cf_divergent = inner->cf_divergent =
+         outer_latch->cf_divergent = true;
+
+      b->cursor = agx_after_block(entry);
+      agx_mov_imm_to(b, reg(0), 1); /* outer exit value */
+      agx_mov_imm_to(b, reg(4), 7); /* loop-invariant stride */
+
+      b->cursor = agx_after_block(outer_hdr);
+      agx_mov_imm_to(b, reg(2), 2); /* inner exit value, redefined each outer iter */
+
+      b->cursor = agx_after_block(inner);
+      agx_instr *inner_r2 = agx_iadd_to(b, reg(2), reg(2), reg(4), 0);
+      agx_mov_imm_to(b, reg(6), 3); /* dead temporary in inner loop */
+      agx_instr *inner_tmp = agx_iadd_to(b, reg(8), reg(6), reg(4), 0);
+      agx_unit_test(b, reg(8));
+
+      b->cursor = agx_after_block(outer_latch);
+      /* Last use of r2 after inner loop reconverges, before outer backedge. */
+      agx_instr *latch_combine = agx_iadd_to(b, reg(0), reg(0), reg(2), 0);
+      agx_mov_imm_to(b, reg(10), 5); /* dead temporary in outer latch */
+      agx_instr *latch_tmp = agx_iadd_to(b, reg(12), reg(10), reg(4), 0);
+      agx_unit_test(b, reg(12));
+
+      b->cursor = agx_after_block(outer_exit);
+      agx_unit_test(b, reg(0));
+
+      agx_opt_register_cache(b->shader);
+
+      /* Inner-exit value r2 is live for exited inner-loop lanes: protected. */
+      EXPECT_FALSE(inner_r2->src[0].discard);
+      /* Outer-exit value r0 is live for exited outer-loop lanes: protected. */
+      EXPECT_FALSE(latch_combine->src[0].discard);
+      /* After inner-loop reconvergence, r2 is dead at outer_exit and redefined
+       * at outer_hdr: its last-use hint in outer_latch is preserved. */
+      EXPECT_TRUE(latch_combine->src[1].discard);
+      /* Temporaries dead at both exits keep their last-use discard hints. */
+      EXPECT_TRUE(inner_tmp->src[0].discard);
+      EXPECT_TRUE(latch_tmp->src[0].discard);
+   }
+}
+
+/* On AGX2, agx_lower_pseudo() runs before agx_opt_register_cache() and turns
+ * nest==1 BREAK_IF_{I,F}CMP into WHILE_{I,F}CMP. Preserving target lets
+ * post-RA liveness see exit-live registers at the lowered compare. */
+TEST(RegisterCache, LoweredAgx2WhileKeepsFusedBreakExitValue)
+{
+   Shader s(AGX_ISA_ENCODING_AGX2);
+   agx_builder *b = s.b;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *then_ = agx_test_block(b->shader);
+   agx_block *else_ = agx_test_block(b->shader);
+   agx_block *after = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, then_);
+   agx_block_add_successor(header, else_);
+   agx_block_add_successor(then_, exit);
+   agx_block_add_successor(else_, after);
+   agx_block_add_successor(after, header);
+   header->loop_header = true;
+
+   b->cursor = agx_after_block(entry);
+   agx_mov_imm_to(b, reg(2), 0);
+   b->cursor = agx_after_block(header);
+   agx_iadd_to(b, reg(0), reg(2), reg(2), 0);
+   b->cursor = agx_after_block(after);
+   agx_break_if_icmp(b, reg(0), agx_immediate(9), 1, false, AGX_ICOND_UEQ,
+                     exit);
+   agx_iadd_to(b, reg(2), reg(2), agx_immediate(1), 0);
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, reg(0));
+
+   agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+
+   agx_instr *whl = NULL;
+   agx_foreach_instr_in_block(after, I) {
+      if (I->op == AGX_OPCODE_WHILE_ICMP) {
+         whl = I;
+         break;
+      }
+   }
+   ASSERT_NE(whl, nullptr);
+   EXPECT_EQ(whl->target, exit);
+   EXPECT_FALSE(whl->src[0].discard);
+}
