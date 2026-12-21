@@ -30,6 +30,7 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/bitscan.h"
+#include "util/cache_ops.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/half_float.h"
@@ -1064,6 +1065,43 @@ agx_select_best_modifier(const struct agx_resource *pres)
       return DRM_FORMAT_MOD_INVALID;
 }
 
+/* On Gen9 (G15/G16/G17P), zeroed compression metadata (0x00) does not decode
+ * as zero; for 4-byte colour formats such as RGBA8, the texture unit decodes
+ * 0x00 metadata as the #FF00FF error sentinel. Recycled BOs from the BO cache
+ * can likewise hold 0x00 or mismatched-format metadata from a prior owner.
+ *
+ * Initialize the contiguous metadata region [metadata_offset_B .. size_B) of
+ * every newly allocated or discarded Gen9 compressed resource to the format's
+ * uncompressed subtile mode (ail_subtile_uncompressed_mode()). Untouched tiles
+ * then read cleanly from the body buffer (zeros on a fresh kernel BO) instead
+ * of decoding invalid metadata, while any subsequent render-pass EOT store,
+ * fast clear, or compressed PBE upload recompresses written tiles normally.
+ * Gen10 (M5/G18G) decodes zeroed metadata as zero natively, so it needs no
+ * initialization.
+ */
+static void
+agx_init_gen9_compressed_metadata(const struct agx_device *dev,
+                                  const struct ail_layout *layout,
+                                  struct agx_bo *bo)
+{
+   if (agx_chip_descriptor_generation(dev->chip) !=
+          AGX_DESCRIPTOR_GENERATION_9 ||
+       !layout->compressed || !layout->metadata_offset_B ||
+       layout->size_B <= layout->metadata_offset_B || !bo ||
+       layout->size_B > bo->size)
+      return;
+
+   uint8_t *map = agx_bo_map(bo);
+   if (!map)
+      return;
+
+   const size_t meta_size = (size_t)(layout->size_B - layout->metadata_offset_B);
+   uint8_t *meta = map + layout->metadata_offset_B;
+   memset(meta, ail_subtile_uncompressed_mode(layout->format), meta_size);
+   if ((bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
+      util_flush_range(meta, meta_size);
+}
+
 static struct pipe_resource *
 agx_resource_create_with_modifiers(struct pipe_screen *screen,
                                    const struct pipe_resource *templ,
@@ -1178,6 +1216,8 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       FREE(nresource);
       return NULL;
    }
+
+   agx_init_gen9_compressed_metadata(dev, &nresource->layout, nresource->bo);
 
    threaded_resource_init(&nresource->base.b, false);
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
@@ -1315,6 +1355,8 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
       agx_resource_debug(rsrc, "Shadowed: ");
 
       memcpy(agx_bo_map(new_), agx_bo_map(old), size);
+   } else {
+      agx_init_gen9_compressed_metadata(dev, &rsrc->layout, new_);
    }
 
    /* Swap the pointers, dropping a reference */
@@ -2327,9 +2369,6 @@ agx_zls_layer_stride(struct agx_device *dev, const struct ail_layout *layout,
    return ((pages - 1) << 14) | 1;
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
-                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
-
 static bool
 agx_render_has_color_attachments(const struct pipe_framebuffer_state *fb,
                                  const struct agx_tilebuffer_layout *tib)
@@ -2369,10 +2408,6 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
     * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
-      return;
-
-   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B. */
-   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
       return;
 
    agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);

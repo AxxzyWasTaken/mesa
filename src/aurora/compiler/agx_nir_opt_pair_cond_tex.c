@@ -36,24 +36,71 @@
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
+#include "util/u_math.h"
 
 #define AGX_PAIR_COND_TEX_MAX_INSTRS 16
 #define AGX_PAIR_COND_TEX_MAX_ACCUMS 8
 #define AGX_PAIR_COND_TEX_MAX_REWRITES 8
 
-/* Match c1 || c2 represented as ior(a, b) or bcsel(a, true, b). */
+struct bool_cond {
+   nir_def *def;
+   bool inv;
+};
+
 static bool
-match_bool_or(nir_def *cond, nir_def **a_out, nir_def **b_out)
+bool_cond_equal(struct bool_cond a, struct bool_cond b)
+{
+   return a.def == b.def && a.inv == b.inv;
+}
+
+static struct bool_cond
+bool_cond_flip(struct bool_cond c)
+{
+   c.inv = !c.inv;
+   return c;
+}
+
+static struct bool_cond
+normalize_cond(nir_def *c)
+{
+   bool inv = false;
+   while (c->bit_size == 1 && c->num_components == 1) {
+      nir_instr *instr = nir_def_instr(c);
+      if (instr->type != nir_instr_type_alu)
+         break;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov && alu->src[0].swizzle[0] == 0 &&
+          alu->src[0].src.ssa->num_components == 1) {
+         c = alu->src[0].src.ssa;
+      } else if (alu->op == nir_op_inot && alu->src[0].swizzle[0] == 0 &&
+                 alu->src[0].src.ssa->num_components == 1) {
+         c = alu->src[0].src.ssa;
+         inv = !inv;
+      } else {
+         break;
+      }
+   }
+   return (struct bool_cond){ .def = c, .inv = inv };
+}
+
+/* Match disjunction (want_true: cond == a || b; !want_true: !cond == a || b)
+ * across ior, bcsel, and De Morgan iand/inot forms. */
+static bool
+match_bool_or(nir_def *cond, bool want_true, struct bool_cond *a_out,
+              struct bool_cond *b_out)
 {
    if (cond->bit_size != 1 || cond->num_components != 1)
       return false;
 
-   nir_instr *instr = nir_def_instr(cond);
+   struct bool_cond nc = normalize_cond(cond);
+   const bool want_or = want_true != nc.inv;
+
+   nir_instr *instr = nir_def_instr(nc.def);
    if (instr->type != nir_instr_type_alu)
       return false;
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->op == nir_op_ior) {
+   if (want_or && alu->op == nir_op_ior) {
       nir_def *a = alu->src[0].src.ssa;
       nir_def *b = alu->src[1].src.ssa;
       if (a->bit_size != 1 || a->num_components != 1 ||
@@ -61,8 +108,21 @@ match_bool_or(nir_def *cond, nir_def **a_out, nir_def **b_out)
           b->bit_size != 1 || b->num_components != 1 ||
           alu->src[1].swizzle[0] != 0)
          return false;
-      *a_out = a;
-      *b_out = b;
+      *a_out = normalize_cond(a);
+      *b_out = normalize_cond(b);
+      return true;
+   }
+
+   if (!want_or && alu->op == nir_op_iand) {
+      nir_def *a = alu->src[0].src.ssa;
+      nir_def *b = alu->src[1].src.ssa;
+      if (a->bit_size != 1 || a->num_components != 1 ||
+          alu->src[0].swizzle[0] != 0 ||
+          b->bit_size != 1 || b->num_components != 1 ||
+          alu->src[1].swizzle[0] != 0)
+         return false;
+      *a_out = bool_cond_flip(normalize_cond(a));
+      *b_out = bool_cond_flip(normalize_cond(b));
       return true;
    }
 
@@ -71,19 +131,85 @@ match_bool_or(nir_def *cond, nir_def **a_out, nir_def **b_out)
       if (c->bit_size != 1 || c->num_components != 1 ||
           alu->src[0].swizzle[0] != 0)
          return false;
-      if (nir_src_is_const(alu->src[1].src) &&
-          nir_src_comp_as_bool(alu->src[1].src, alu->src[1].swizzle[0])) {
-         nir_def *b = alu->src[2].src.ssa;
-         if (b->bit_size != 1 || b->num_components != 1 ||
-             alu->src[2].swizzle[0] != 0)
-            return false;
-         *a_out = c;
-         *b_out = b;
-         return true;
+      if (want_or) {
+         if (nir_src_is_const(alu->src[1].src) &&
+             nir_src_comp_as_bool(alu->src[1].src, alu->src[1].swizzle[0])) {
+            nir_def *b = alu->src[2].src.ssa;
+            if (b->bit_size != 1 || b->num_components != 1 ||
+                alu->src[2].swizzle[0] != 0)
+               return false;
+            *a_out = normalize_cond(c);
+            *b_out = normalize_cond(b);
+            return true;
+         }
+         if (nir_src_is_const(alu->src[2].src) &&
+             nir_src_comp_as_bool(alu->src[2].src, alu->src[2].swizzle[0])) {
+            nir_def *b = alu->src[1].src.ssa;
+            if (b->bit_size != 1 || b->num_components != 1 ||
+                alu->src[1].swizzle[0] != 0)
+               return false;
+            *a_out = bool_cond_flip(normalize_cond(c));
+            *b_out = normalize_cond(b);
+            return true;
+         }
+      } else {
+         if (nir_src_is_const(alu->src[2].src) &&
+             !nir_src_comp_as_bool(alu->src[2].src, alu->src[2].swizzle[0])) {
+            nir_def *b = alu->src[1].src.ssa;
+            if (b->bit_size != 1 || b->num_components != 1 ||
+                alu->src[1].swizzle[0] != 0)
+               return false;
+            *a_out = bool_cond_flip(normalize_cond(c));
+            *b_out = bool_cond_flip(normalize_cond(b));
+            return true;
+         }
+         if (nir_src_is_const(alu->src[1].src) &&
+             !nir_src_comp_as_bool(alu->src[1].src, alu->src[1].swizzle[0])) {
+            nir_def *b = alu->src[2].src.ssa;
+            if (b->bit_size != 1 || b->num_components != 1 ||
+                alu->src[2].swizzle[0] != 0)
+               return false;
+            *a_out = normalize_cond(c);
+            *b_out = bool_cond_flip(normalize_cond(b));
+            return true;
+         }
       }
    }
 
    return false;
+}
+
+static bool
+const_comp_equal(nir_const_value a, nir_const_value b, unsigned bit_size)
+{
+   if (bit_size == 1)
+      return a.b == b.b;
+   const uint64_t mask = BITFIELD64_MASK(bit_size);
+   return (a.u64 & mask) == (b.u64 & mask);
+}
+
+static bool
+load_consts_equal(const nir_load_const_instr *a, const nir_load_const_instr *b)
+{
+   if (a->def.num_components != b->def.num_components ||
+       a->def.bit_size != b->def.bit_size)
+      return false;
+   for (unsigned i = 0; i < a->def.num_components; ++i) {
+      if (!const_comp_equal(a->value[i], b->value[i], a->def.bit_size))
+         return false;
+   }
+   return true;
+}
+
+static nir_def *
+clone_load_const(nir_builder *b, const nir_load_const_instr *lc)
+{
+   nir_load_const_instr *n = nir_load_const_instr_create(
+      b->shader, lc->def.num_components, lc->def.bit_size);
+   memcpy(n->value, lc->value,
+          lc->def.num_components * sizeof(nir_const_value));
+   nir_builder_instr_insert(b, &n->instr);
+   return &n->def;
 }
 
 static bool
@@ -150,8 +276,35 @@ tex_src_must_match(nir_tex_src_type type)
 }
 
 static bool
+alu_src_must_be_const(nir_op op, unsigned s)
+{
+   switch (op) {
+   case nir_op_imadshl_agx:
+   case nir_op_imsubshl_agx:
+   case nir_op_extr_agx:
+      return s == 3;
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+   case nir_op_ubfe:
+   case nir_op_ibfe:
+      return s == 2;
+   case nir_op_bittest_select_agx3:
+   case nir_op_extract_u8:
+   case nir_op_extract_i8:
+   case nir_op_extract_u16:
+   case nir_op_extract_i16:
+   case nir_op_insert_u8:
+   case nir_op_insert_u16:
+   case nir_op_bounds_agx:
+      return s == 1;
+   default:
+      return false;
+   }
+}
+
+static bool
 tex_instrs_compatible(const nir_tex_instr *t1, const nir_tex_instr *t2,
-                      nir_block *outer_entry)
+                      unsigned *src_map_out)
 {
    if (nir_tex_instr_has_implicit_derivative(t1) ||
        nir_tex_instr_has_implicit_derivative(t2))
@@ -185,7 +338,7 @@ tex_instrs_compatible(const nir_tex_instr *t1, const nir_tex_instr *t2,
        t1->input_attachment_stencil != t2->input_attachment_stencil ||
        t1->def.num_components != t2->def.num_components ||
        t1->def.bit_size != t2->def.bit_size ||
-       t1->num_srcs != t2->num_srcs)
+       t1->num_srcs != t2->num_srcs || t1->num_srcs > 16)
       return false;
 
    if (memcmp(t1->tg4_offsets, t2->tg4_offsets, sizeof(t1->tg4_offsets)) != 0)
@@ -196,21 +349,27 @@ tex_instrs_compatible(const nir_tex_instr *t1, const nir_tex_instr *t2,
    if (halves > 8)
       return false;
 
-   for (unsigned s = 0; s < t1->num_srcs; ++s) {
-      if (t1->src[s].src_type != t2->src[s].src_type)
-         return false;
-      nir_def *d1 = t1->src[s].src.ssa;
-      nir_def *d2 = t2->src[s].src.ssa;
-      if (d1->num_components != d2->num_components ||
-          d1->bit_size != d2->bit_size)
-         return false;
-      if (tex_src_must_match(t1->src[s].src_type)) {
-         if (d1 != d2)
-            return false;
+   /* Match texture sources by src_type bijection so reordered src lists pair. */
+   bool used[16] = {false};
+   for (unsigned s1 = 0; s1 < t1->num_srcs; ++s1) {
+      int match = -1;
+      for (unsigned s2 = 0; s2 < t2->num_srcs; ++s2) {
+         if (used[s2] || t1->src[s1].src_type != t2->src[s2].src_type)
+            continue;
+         nir_def *d1 = t1->src[s1].src.ssa;
+         nir_def *d2 = t2->src[s2].src.ssa;
+         if (d1->num_components != d2->num_components ||
+             d1->bit_size != d2->bit_size)
+            continue;
+         if (tex_src_must_match(t1->src[s1].src_type) && d1 != d2)
+            continue;
+         match = (int)s2;
+         break;
       }
-      /* Ensure both sources dominate the outer_if entry (or are internal
-       * pre-tex instructions matched separately below). */
-      (void)outer_entry;
+      if (match < 0)
+         return false;
+      used[match] = true;
+      src_map_out[s1] = (unsigned)match;
    }
 
    return true;
@@ -233,8 +392,20 @@ find_instr_index(nir_instr *const *arr, unsigned count, const nir_def *def)
    return -1;
 }
 
+static bool
+scalar_const_equal(nir_scalar a, nir_scalar b)
+{
+   if (!nir_scalar_is_const(a) || !nir_scalar_is_const(b) ||
+       a.def->bit_size != b.def->bit_size)
+      return false;
+   const nir_load_const_instr *la = nir_instr_as_load_const(nir_def_instr(a.def));
+   const nir_load_const_instr *lb = nir_instr_as_load_const(nir_def_instr(b.def));
+   return const_comp_equal(la->value[a.comp], lb->value[b.comp], a.def->bit_size);
+}
+
 /* Build a scalar-clean select between two equal-shaped SSA defs, skipping
- * bcsel on vector components that already resolve to the same scalar. */
+ * bcsel on vector components that already resolve to the same scalar or equal
+ * constant value. */
 static nir_def *
 build_scalar_clean_bcsel(nir_builder *b, nir_def *cond, nir_def *a, nir_def *c)
 {
@@ -248,7 +419,7 @@ build_scalar_clean_bcsel(nir_builder *b, nir_def *cond, nir_def *a, nir_def *c)
    for (unsigned i = 0; i < a->num_components; ++i) {
       nir_scalar sa = nir_scalar_resolved(a, i);
       nir_scalar sc = nir_scalar_resolved(c, i);
-      if (nir_scalar_equal(sa, sc)) {
+      if (nir_scalar_equal(sa, sc) || scalar_const_equal(sa, sc)) {
          comps[i] = (sa.def->num_components == 1 && sa.comp == 0)
                        ? sa.def
                        : nir_channel(b, sa.def, sa.comp);
@@ -393,22 +564,132 @@ classify_src_pair(nir_def *d1, nir_def *d2, unsigned cur_idx,
 }
 
 static bool
+alu_can_commute_01(const nir_alu_instr *alu)
+{
+   if (!(nir_op_infos[alu->op].algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE))
+      return false;
+   /* Avoid swapping signed-zero/NaN-sensitive fmin/fmax under strict FP controls. */
+   if ((alu->op == nir_op_fmin || alu->op == nir_op_fmax ||
+        alu->op == nir_op_fmin_agx || alu->op == nir_op_fmax_agx) &&
+       (alu->fp_math_ctrl & (nir_fp_preserve_signed_zero | nir_fp_preserve_nan)))
+      return false;
+   return true;
+}
+
+static bool
+match_alu_src_order(const nir_alu_instr *a1, const nir_alu_instr *a2,
+                    bool swap_01, unsigned cur_idx,
+                    nir_instr *const *ins1, nir_instr *const *ins2,
+                    unsigned num_accums, nir_def *const *init_vals,
+                    nir_phi_instr *const *phi8, nir_block *b5,
+                    bool allow_accum,
+                    struct matched_src out[NIR_MAX_VEC_COMPONENTS])
+{
+   unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
+   for (unsigned s = 0; s < num_inputs; ++s) {
+      unsigned s2 = (swap_01 && s < 2) ? (1u - s) : s;
+      unsigned comps = nir_ssa_alu_instr_src_components(a1, s);
+      nir_def *d1 = a1->src[s].src.ssa;
+      nir_def *d2 = a2->src[s2].src.ssa;
+      bool matched_scalar_accum = false;
+
+      /* Arm 1 may read a swizzled component of a vector (e.g. %22.y)
+       * while b8's merge phi carries a scalar mov of that component
+       * (%36 = mov %22.y) and arm 2 reads the scalar phi directly. */
+      if (allow_accum && comps == 1 && d2->num_components == 1 &&
+          a2->src[s2].swizzle[0] == 0) {
+         for (unsigned k = 0; k < num_accums; ++k) {
+            if (d2 == &phi8[k]->def && init_vals[k]->num_components == 1 &&
+                d1->bit_size == d2->bit_size) {
+               nir_scalar s1_res =
+                  nir_scalar_resolved(d1, a1->src[s].swizzle[0]);
+               nir_scalar init_res =
+                  nir_scalar_resolved(init_vals[k], 0);
+               if (nir_scalar_equal(s1_res, init_res)) {
+                  out[s] = (struct matched_src){
+                     .kind = SRC_ACCUM,
+                     .idx = k,
+                     .d1 = init_vals[k],
+                     .d2 = d2,
+                     .accum_zero_swizzle = true,
+                  };
+                  matched_scalar_accum = true;
+                  break;
+               }
+            }
+         }
+      }
+      if (matched_scalar_accum)
+         continue;
+
+      for (unsigned c = 0; c < comps; ++c) {
+         if (a1->src[s].swizzle[c] != a2->src[s2].swizzle[c])
+            return false;
+      }
+      out[s].accum_zero_swizzle = false;
+      if (!classify_src_pair(d1, d2, cur_idx, ins1, ins2, num_accums, init_vals,
+                             phi8, b5, allow_accum, &out[s]))
+         return false;
+   }
+   return true;
+}
+
+/* Extract the single non-empty arm and single empty arm of a one-sided nir_if,
+ * returning its normalized effective execution condition. */
+static bool
+split_one_sided_if(nir_if *nif, nir_block **body_out, nir_block **empty_out,
+                   struct bool_cond *eff_cond_out)
+{
+   nir_block *tb = NULL, *eb = NULL;
+   if (!cf_list_is_single_block(&nif->then_list, &tb) ||
+       !cf_list_is_single_block(&nif->else_list, &eb))
+      return false;
+
+   const bool t_empty = block_is_empty(tb);
+   const bool e_empty = block_is_empty(eb);
+   if (t_empty == e_empty)
+      return false;
+
+   if (e_empty) {
+      *body_out = tb;
+      *empty_out = eb;
+      *eff_cond_out = normalize_cond(nif->condition.ssa);
+   } else {
+      *body_out = eb;
+      *empty_out = tb;
+      *eff_cond_out = bool_cond_flip(normalize_cond(nif->condition.ssa));
+   }
+   return true;
+}
+
+static bool
 try_pair_outer_if(nir_builder *b, nir_if *outer_if)
 {
-   nir_def *or_a = NULL, *or_b = NULL;
-   if (!match_bool_or(outer_if->condition.ssa, &or_a, &or_b) || or_a == or_b)
+   nir_block *outer_empty = NULL;
+   struct exec_list *outer_body = NULL;
+   bool outer_want_true = false;
+
+   if (cf_list_is_single_block(&outer_if->else_list, &outer_empty) &&
+       block_is_empty(outer_empty)) {
+      outer_body = &outer_if->then_list;
+      outer_want_true = true;
+   } else if (cf_list_is_single_block(&outer_if->then_list, &outer_empty) &&
+              block_is_empty(outer_empty)) {
+      outer_body = &outer_if->else_list;
+      outer_want_true = false;
+   } else {
+      return false;
+   }
+
+   struct bool_cond or_a = {0}, or_b = {0};
+   if (!match_bool_or(outer_if->condition.ssa, outer_want_true, &or_a, &or_b) ||
+       bool_cond_equal(or_a, or_b))
       return false;
 
-   nir_block *outer_else = NULL;
-   if (!cf_list_is_single_block(&outer_if->else_list, &outer_else) ||
-       !block_is_empty(outer_else))
-      return false;
-
-   /* Expect exact CF sequence inside outer_if->then_list:
+   /* Expect exact CF sequence inside outer_body:
     *   b5 (empty), if1, b8 (phis only), if2, b11 (phis only). */
-   nir_cf_node *n0 = exec_node_data(nir_cf_node,
-                                    exec_list_get_head(&outer_if->then_list),
-                                    node);
+   nir_cf_node *n0 =
+      exec_node_data(nir_cf_node, exec_list_get_head(outer_body), node);
    if (!n0 || n0->type != nir_cf_node_block)
       return false;
    nir_block *b5 = nir_cf_node_as_block(n0);
@@ -439,16 +720,14 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
    if (!block_has_only_phis(b11))
       return false;
 
-   nir_def *c1 = if1->condition.ssa;
-   nir_def *c2 = if2->condition.ssa;
-   if (!((c1 == or_a && c2 == or_b) || (c1 == or_b && c2 == or_a)))
+   nir_block *b6 = NULL, *b7 = NULL, *b9 = NULL, *b10 = NULL;
+   struct bool_cond c1_cond = {0}, c2_cond = {0};
+   if (!split_one_sided_if(if1, &b6, &b7, &c1_cond) ||
+       !split_one_sided_if(if2, &b9, &b10, &c2_cond))
       return false;
 
-   nir_block *b6 = NULL, *b7 = NULL, *b9 = NULL, *b10 = NULL;
-   if (!cf_list_is_single_block(&if1->then_list, &b6) ||
-       !cf_list_is_single_block(&if1->else_list, &b7) || !block_is_empty(b7) ||
-       !cf_list_is_single_block(&if2->then_list, &b9) ||
-       !cf_list_is_single_block(&if2->else_list, &b10) || !block_is_empty(b10))
+   if (!((bool_cond_equal(c1_cond, or_a) && bool_cond_equal(c2_cond, or_b)) ||
+         (bool_cond_equal(c1_cond, or_b) && bool_cond_equal(c2_cond, or_a))))
       return false;
 
    /* Collect instructions in b6 and b9. */
@@ -560,7 +839,10 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
    /* Match instructions 1-to-1 and find the unique compatible texture pair. */
    int tex_pos = -1;
    struct matched_src alu_srcs[AGX_PAIR_COND_TEX_MAX_INSTRS][NIR_MAX_VEC_COMPONENTS];
+   bool alu_swap_01[AGX_PAIR_COND_TEX_MAX_INSTRS] = {false};
+   bool const_equal[AGX_PAIR_COND_TEX_MAX_INSTRS] = {false};
    struct matched_src tex_srcs[16];
+   unsigned tex_src_map[16];
    unsigned num_tex_srcs = 0;
 
    for (unsigned i = 0; i < n_ins1; ++i) {
@@ -574,10 +856,11 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
          nir_tex_instr *t1 = nir_instr_as_tex(ins1[i]);
          nir_tex_instr *t2 = nir_instr_as_tex(ins2[i]);
          if (t1->num_srcs > ARRAY_SIZE(tex_srcs) ||
-             !tex_instrs_compatible(t1, t2, b5))
+             !tex_instrs_compatible(t1, t2, tex_src_map))
             return false;
          for (unsigned s = 0; s < t1->num_srcs; ++s) {
-            if (!classify_src_pair(t1->src[s].src.ssa, t2->src[s].src.ssa, i,
+            if (!classify_src_pair(t1->src[s].src.ssa,
+                                   t2->src[tex_src_map[s]].src.ssa, i,
                                    ins1, ins2, num_accums, init_vals, phi8, b5,
                                    false /* tex2 cannot depend on b6/b8 */,
                                    &tex_srcs[s]))
@@ -601,50 +884,33 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
             return false;
 
          bool allow_accum = (tex_pos >= 0);
+         if (match_alu_src_order(a1, a2, false, i, ins1, ins2, num_accums,
+                                 init_vals, phi8, b5, allow_accum,
+                                 alu_srcs[i])) {
+            alu_swap_01[i] = false;
+         } else if (alu_can_commute_01(a1) &&
+                    match_alu_src_order(a1, a2, true, i, ins1, ins2, num_accums,
+                                        init_vals, phi8, b5, allow_accum,
+                                        alu_srcs[i])) {
+            alu_swap_01[i] = true;
+         } else {
+            return false;
+         }
+
+         /* Reject differing constants/operands on ALU source slots that
+          * agx_emit_alu() requires to remain compile-time load_const nodes
+          * (otherwise the merged else arm would feed a dynamic bcsel). */
          for (unsigned s = 0; s < num_inputs; ++s) {
-            unsigned comps = nir_ssa_alu_instr_src_components(a1, s);
-            nir_def *d1 = a1->src[s].src.ssa;
-            nir_def *d2 = a2->src[s].src.ssa;
-            bool matched_scalar_accum = false;
-
-            /* Arm 1 may read a swizzled component of a vector (e.g. %22.y)
-             * while b8's merge phi carries a scalar mov of that component
-             * (%36 = mov %22.y) and arm 2 reads the scalar phi directly. */
-            if (allow_accum && comps == 1 && d2->num_components == 1 &&
-                a2->src[s].swizzle[0] == 0) {
-               for (unsigned k = 0; k < num_accums; ++k) {
-                  if (d2 == &phi8[k]->def && init_vals[k]->num_components == 1 &&
-                      d1->bit_size == d2->bit_size) {
-                     nir_scalar s1_res =
-                        nir_scalar_resolved(d1, a1->src[s].swizzle[0]);
-                     nir_scalar init_res =
-                        nir_scalar_resolved(init_vals[k], 0);
-                     if (nir_scalar_equal(s1_res, init_res)) {
-                        alu_srcs[i][s] = (struct matched_src){
-                           .kind = SRC_ACCUM,
-                           .idx = k,
-                           .d1 = init_vals[k],
-                           .d2 = d2,
-                           .accum_zero_swizzle = true,
-                        };
-                        matched_scalar_accum = true;
-                        break;
-                     }
-                  }
-               }
-            }
-            if (matched_scalar_accum)
+            if (!alu_src_must_be_const(a1->op, s))
                continue;
-
-            for (unsigned c = 0; c < comps; ++c) {
-               if (a1->src[s].swizzle[c] != a2->src[s].swizzle[c])
-                  return false;
-            }
-            alu_srcs[i][s].accum_zero_swizzle = false;
-            if (!classify_src_pair(d1, d2, i, ins1, ins2, num_accums,
-                                   init_vals, phi8, b5, allow_accum,
-                                   &alu_srcs[i][s]))
-               return false;
+            const struct matched_src *ms = &alu_srcs[i][s];
+            if (ms->kind == SRC_EXT_SAME)
+               continue;
+            if (ms->kind == SRC_INTERNAL &&
+                ins1[ms->idx]->type == nir_instr_type_load_const &&
+                const_equal[ms->idx])
+               continue;
+            return false;
          }
          break;
       }
@@ -652,10 +918,9 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
          nir_load_const_instr *c1_lc = nir_instr_as_load_const(ins1[i]);
          nir_load_const_instr *c2_lc = nir_instr_as_load_const(ins2[i]);
          if (c1_lc->def.num_components != c2_lc->def.num_components ||
-             c1_lc->def.bit_size != c2_lc->def.bit_size ||
-             memcmp(c1_lc->value, c2_lc->value,
-                    c1_lc->def.num_components * sizeof(nir_const_value)) != 0)
+             c1_lc->def.bit_size != c2_lc->def.bit_size)
             return false;
+         const_equal[i] = load_consts_equal(c1_lc, c2_lc);
          break;
       }
       default:
@@ -666,8 +931,8 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
    if (tex_pos < 0)
       return false;
 
-   /* Rewrite inside outer_if->then_list right before if1:
-    *   both = iand(c1, c2)
+   /* Rewrite inside outer_body right before if1:
+    *   both = iand(eff_c1, eff_c2)
     *   if (both) {
     *      pre-tex ALU 1, pre-tex ALU 2
     *      tex1, tex2   (back-to-back!)
@@ -680,6 +945,8 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
     *   merge_phis = phi(then: acc2, else: accm)
     */
    b->cursor = nir_after_block(b5);
+   nir_def *c1 = c1_cond.inv ? nir_inot(b, c1_cond.def) : c1_cond.def;
+   nir_def *c2 = c2_cond.inv ? nir_inot(b, c2_cond.def) : c2_cond.def;
    nir_def *both = nir_iand(b, c1, c2);
    nir_if *new_if = nir_push_if(b, both);
 
@@ -690,24 +957,22 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
    /* 1. Pre-tex instructions for arm 1, then arm 2. */
    for (unsigned i = 0; i < (unsigned)tex_pos; ++i) {
       if (ins1[i]->type == nir_instr_type_load_const) {
-         nir_load_const_instr *lc = nir_instr_as_load_const(ins1[i]);
-         nir_load_const_instr *n =
-            nir_load_const_instr_create(b->shader, lc->def.num_components,
-                                        lc->def.bit_size);
-         memcpy(n->value, lc->value,
-                lc->def.num_components * sizeof(nir_const_value));
-         nir_builder_instr_insert(b, &n->instr);
-         then1_defs[i] = &n->def;
-         then2_defs[i] = &n->def;
+         then1_defs[i] = clone_load_const(b, nir_instr_as_load_const(ins1[i]));
+         then2_defs[i] =
+            const_equal[i]
+               ? then1_defs[i]
+               : clone_load_const(b, nir_instr_as_load_const(ins2[i]));
       } else {
          nir_alu_instr *a1 = nir_instr_as_alu(ins1[i]);
          unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
          nir_def *s1[NIR_MAX_VEC_COMPONENTS];
          nir_def *s2[NIR_MAX_VEC_COMPONENTS];
          for (unsigned s = 0; s < num_inputs; ++s) {
+            unsigned s2_idx = (alu_swap_01[i] && s < 2) ? (1u - s) : s;
             struct matched_src *ms = &alu_srcs[i][s];
             s1[s] = (ms->kind == SRC_INTERNAL) ? then1_defs[ms->idx] : ms->d1;
-            s2[s] = (ms->kind == SRC_INTERNAL) ? then2_defs[ms->idx] : ms->d2;
+            s2[s2_idx] =
+               (ms->kind == SRC_INTERNAL) ? then2_defs[ms->idx] : ms->d2;
          }
          then1_defs[i] = clone_alu_with_srcs(b, a1, s1, NULL);
          then2_defs[i] =
@@ -723,7 +988,8 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
       for (unsigned s = 0; s < num_tex_srcs; ++s) {
          struct matched_src *ms = &tex_srcs[s];
          s1[s] = (ms->kind == SRC_INTERNAL) ? then1_defs[ms->idx] : ms->d1;
-         s2[s] = (ms->kind == SRC_INTERNAL) ? then2_defs[ms->idx] : ms->d2;
+         s2[tex_src_map[s]] =
+            (ms->kind == SRC_INTERNAL) ? then2_defs[ms->idx] : ms->d2;
       }
       then1_defs[tex_pos] = &clone_tex_with_srcs(b, t1, s1)->def;
       then2_defs[tex_pos] = &clone_tex_with_srcs(b, t2, s2)->def;
@@ -732,14 +998,7 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
    /* 3. Post-tex ALU for arm 1, then arm 2 (chained on arm 1's accum outputs). */
    for (unsigned i = (unsigned)tex_pos + 1; i < n_ins1; ++i) {
       if (ins1[i]->type == nir_instr_type_load_const) {
-         nir_load_const_instr *lc = nir_instr_as_load_const(ins1[i]);
-         nir_load_const_instr *n =
-            nir_load_const_instr_create(b->shader, lc->def.num_components,
-                                        lc->def.bit_size);
-         memcpy(n->value, lc->value,
-                lc->def.num_components * sizeof(nir_const_value));
-         nir_builder_instr_insert(b, &n->instr);
-         then1_defs[i] = &n->def;
+         then1_defs[i] = clone_load_const(b, nir_instr_as_load_const(ins1[i]));
       } else {
          nir_alu_instr *a1 = nir_instr_as_alu(ins1[i]);
          unsigned num_inputs = nir_op_infos[a1->op].num_inputs;
@@ -766,22 +1025,26 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
 
    for (unsigned i = (unsigned)tex_pos + 1; i < n_ins2; ++i) {
       if (ins2[i]->type == nir_instr_type_load_const) {
-         then2_defs[i] = then1_defs[i];
+         then2_defs[i] =
+            const_equal[i]
+               ? then1_defs[i]
+               : clone_load_const(b, nir_instr_as_load_const(ins2[i]));
       } else {
          nir_alu_instr *a2 = nir_instr_as_alu(ins2[i]);
          unsigned num_inputs = nir_op_infos[a2->op].num_inputs;
          nir_def *s2[NIR_MAX_VEC_COMPONENTS];
          for (unsigned s = 0; s < num_inputs; ++s) {
+            unsigned s2_idx = (alu_swap_01[i] && s < 2) ? (1u - s) : s;
             struct matched_src *ms = &alu_srcs[i][s];
             switch (ms->kind) {
             case SRC_INTERNAL:
-               s2[s] = then2_defs[ms->idx];
+               s2[s2_idx] = then2_defs[ms->idx];
                break;
             case SRC_ACCUM:
-               s2[s] = then1_defs[accum_out_idx[ms->idx]];
+               s2[s2_idx] = then1_defs[accum_out_idx[ms->idx]];
                break;
             default:
-               s2[s] = ms->d2;
+               s2[s2_idx] = ms->d2;
                break;
             }
          }
@@ -803,14 +1066,14 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
 
    for (unsigned i = 0; i < n_ins1; ++i) {
       if (ins1[i]->type == nir_instr_type_load_const) {
-         nir_load_const_instr *lc = nir_instr_as_load_const(ins1[i]);
-         nir_load_const_instr *n =
-            nir_load_const_instr_create(b->shader, lc->def.num_components,
-                                        lc->def.bit_size);
-         memcpy(n->value, lc->value,
-                lc->def.num_components * sizeof(nir_const_value));
-         nir_builder_instr_insert(b, &n->instr);
-         else_defs[i] = &n->def;
+         nir_def *lc1 = clone_load_const(b, nir_instr_as_load_const(ins1[i]));
+         if (const_equal[i]) {
+            else_defs[i] = lc1;
+         } else {
+            nir_def *lc2 =
+               clone_load_const(b, nir_instr_as_load_const(ins2[i]));
+            else_defs[i] = build_scalar_clean_bcsel(b, c1, lc1, lc2);
+         }
       } else if (ins1[i]->type == nir_instr_type_tex) {
          nir_tex_instr *t1 = nir_instr_as_tex(ins1[i]);
          nir_def *sm[16];
@@ -950,13 +1213,42 @@ pair_cf_list(nir_builder *b, struct exec_list *list, unsigned *rewrites)
    return progress;
 }
 
+static bool
+cf_list_has_nested_if_tex(struct exec_list *list, unsigned if_depth)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         if (if_depth >= 2) {
+            nir_block *block = nir_cf_node_as_block(node);
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex)
+                  return true;
+            }
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         const unsigned next_depth = if_depth < 2 ? if_depth + 1 : 2;
+         if (cf_list_has_nested_if_tex(&nif->then_list, next_depth) ||
+             cf_list_has_nested_if_tex(&nif->else_list, next_depth))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (cf_list_has_nested_if_tex(&loop->body, if_depth) ||
+             cf_list_has_nested_if_tex(&loop->continue_list, if_depth))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_pair_cond_tex(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl->function->is_preamble) {
+      if (impl->function->is_preamble ||
+          !cf_list_has_nested_if_tex(&impl->body, 0)) {
          nir_no_progress(impl);
          continue;
       }

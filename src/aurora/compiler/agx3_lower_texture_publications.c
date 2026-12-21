@@ -682,14 +682,37 @@ bool
 agx3_lower_scalar_cube_coordinates(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
+       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble || !ctx->alloc)
       return false;
 
-   agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
-   BITSET_WORD *vector_uses =
-      rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
-   if (!defs || !vector_uses)
+   bool has_candidate = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (scalar_cube_sample(I)) {
+         has_candidate = true;
+         break;
+      }
+   }
+   if (!has_candidate)
       return false;
+
+   agx_instr *stack_defs[1024];
+   BITSET_DECLARE(stack_vector_uses, 1024);
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
+   BITSET_WORD *vector_uses =
+      ctx->alloc <= 1024 ? stack_vector_uses : BITSET_CALLOC(ctx->alloc);
+   if (!defs || !vector_uses) {
+      if (vector_uses != stack_vector_uses)
+         free(vector_uses);
+      if (defs != stack_defs)
+         free(defs);
+      return false;
+   }
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
+   if (vector_uses == stack_vector_uses)
+      memset(stack_vector_uses, 0, BITSET_BYTES(ctx->alloc));
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_ssa_dest(I, d)
          defs[I->dest[d].value] = I;
@@ -739,6 +762,10 @@ agx3_lower_scalar_cube_coordinates(agx_context *ctx)
       agx_remove_instruction(I);
       progress = true;
    }
+   if (vector_uses != stack_vector_uses)
+      free(vector_uses);
+   if (defs != stack_defs)
+      free(defs);
    return progress;
 }
 
@@ -810,7 +837,25 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
       return false;
    }
 
-   agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
+   if (!ctx->alloc)
+      return false;
+
+   bool has_candidate = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (split_coords_candidate(I) &&
+          (!zero_only || agx3_standalone_layer(I))) {
+         has_candidate = true;
+         break;
+      }
+   }
+   if (!has_candidate)
+      return false;
+
+   agx_instr *stack_defs[1024];
+   unsigned stack_fetches[1024];
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
    if (!defs)
       return false;
 
@@ -819,12 +864,20 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
     * split it normally. Splitting these early increased fragment spills.
     */
    const bool group_fetches = zero_only && ctx->stage == MESA_SHADER_FRAGMENT;
-   unsigned *fetches = group_fetches ? rzalloc_array(defs, unsigned, ctx->alloc)
-                                     : NULL;
+   unsigned *fetches =
+      !group_fetches ? NULL
+                     : (ctx->alloc <= ARRAY_SIZE(stack_fetches)
+                           ? stack_fetches
+                           : calloc(ctx->alloc, sizeof(*fetches)));
    if (group_fetches && !fetches) {
-      ralloc_free(defs);
+      if (defs != stack_defs)
+         free(defs);
       return false;
    }
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
+   if (fetches == stack_fetches)
+      memset(stack_fetches, 0, ctx->alloc * sizeof(*fetches));
 
    agx_foreach_instr_global(ctx, I) {
       agx_foreach_ssa_dest(I, d)
@@ -912,7 +965,10 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
       agx_remove_instruction(I);
       progress = true;
    }
-   ralloc_free(defs);
+   if (fetches != stack_fetches)
+      free(fetches);
+   if (defs != stack_defs)
+      free(defs);
    return progress;
 }
 
@@ -1025,6 +1081,28 @@ scalar_publication_lod_ok(const agx_instr *I, bool compute)
            I->src[1].type == AGX_INDEX_IMMEDIATE);
 }
 
+static bool
+scalar_texture_publication_candidate(const agx_instr *I, bool m5, bool compute)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(I) &&
+          !I->agx3_tex_coords_staged &&
+          I->dim == (m5 ? AGX_DIM_3D : AGX_DIM_2D) && !I->query_lod &&
+          (!I->offset || I->offset_xyz) && I->nr_dests == 1 && I->nr_srcs == 6 &&
+          I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+          !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_32 &&
+          agx_channels(I->src[0]) == (m5 ? 3 : 2) &&
+          (!compute ||
+           (!I->shadow && !I->sparse && I->gather == AGX_GATHER_NONE &&
+            (!I->offset ||
+             (I->src[5].type == AGX_INDEX_IMMEDIATE &&
+              I->src[5].value == I->offset_xyz)))) &&
+          (!m5 || (I->dest[0].size == AGX_SIZE_32 &&
+                   !I->shadow && !I->offset && !I->sparse &&
+                   I->gather == AGX_GATHER_NONE &&
+                   I->lod_mode == AGX_LOD_MODE_AUTO_LOD)) &&
+          scalar_publication_lod_ok(I, compute);
+}
+
 bool
 agx3_lower_scalar_texture_publications(agx_context *ctx)
 {
@@ -1033,12 +1111,27 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    if ((!m5 && ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        agx_is_g18g(&ctx->key->dev) ||
        (ctx->stage != MESA_SHADER_FRAGMENT && (m5 || !compute)) ||
-       ctx->is_preamble)
+       ctx->is_preamble || !ctx->alloc)
       return false;
 
-   agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
+   bool has_candidate = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (scalar_texture_publication_candidate(I, m5, compute)) {
+         has_candidate = true;
+         break;
+      }
+   }
+   if (!has_candidate)
+      return false;
+
+   agx_instr *stack_defs[1024];
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
    if (!defs)
       return false;
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
    bool immutable_uniforms = true;
    uint32_t next = 0;
    agx_foreach_instr_global(ctx, I) {
@@ -1061,23 +1154,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
       struct scalar_publication available[AGX3_STAGING_HALFS / 4];
       unsigned count = 0, reserved = 0;
       agx_foreach_instr_in_block_safe(block, I) {
-         bool eligible =
-            I->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(I) &&
-            !I->agx3_tex_coords_staged && I->dim == (m5 ? AGX_DIM_3D : AGX_DIM_2D) && !I->query_lod &&
-            (!I->offset || I->offset_xyz) && I->nr_dests == 1 && I->nr_srcs == 6 &&
-            I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
-            !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_32 &&
-            agx_channels(I->src[0]) == (m5 ? 3 : 2) &&
-            (!compute ||
-             (!I->shadow && !I->sparse && I->gather == AGX_GATHER_NONE &&
-              (!I->offset ||
-               (I->src[5].type == AGX_INDEX_IMMEDIATE &&
-                I->src[5].value == I->offset_xyz)))) &&
-            (!m5 || (I->dest[0].size == AGX_SIZE_32 &&
-                     !I->shadow && !I->offset && !I->sparse &&
-                     I->gather == AGX_GATHER_NONE &&
-                     I->lod_mode == AGX_LOD_MODE_AUTO_LOD)) &&
-            scalar_publication_lod_ok(I, compute);
+         bool eligible = scalar_texture_publication_candidate(I, m5, compute);
          agx_instr *collect = eligible ? defs[I->src[0].value] : NULL;
          eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
                      collect->nr_srcs == (m5 ? 3 : 2) &&
@@ -1147,7 +1224,8 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
             count = reserved = 0;
       }
    }
-   ralloc_free(defs);
+   if (defs != stack_defs)
+      free(defs);
    return progress;
 }
 
@@ -1321,7 +1399,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE) ||
-       ctx->is_preamble ||
+       ctx->is_preamble || !ctx->alloc ||
        (ctx->stage == MESA_SHADER_FRAGMENT &&
         ctx->key->fs.ignore_tib_dependencies))
       return false;
@@ -1335,15 +1413,33 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
    }
    if (!has_pub)
       return false;
-   agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
-   agx_block **def_block = rzalloc_array(ctx, agx_block *, ctx->alloc);
-   unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
+   agx_instr *stack_defs[1024];
+   agx_block *stack_def_block[1024];
+   unsigned stack_uses[1024];
+   agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
+                         ? stack_defs
+                         : calloc(ctx->alloc, sizeof(*defs));
+   agx_block **def_block = ctx->alloc <= ARRAY_SIZE(stack_def_block)
+                              ? stack_def_block
+                              : calloc(ctx->alloc, sizeof(*def_block));
+   unsigned *uses = ctx->alloc <= ARRAY_SIZE(stack_uses)
+                       ? stack_uses
+                       : calloc(ctx->alloc, sizeof(*uses));
    if (!defs || !def_block || !uses) {
-      ralloc_free(defs);
-      ralloc_free(def_block);
-      ralloc_free(uses);
+      if (uses != stack_uses)
+         free(uses);
+      if (def_block != stack_def_block)
+         free(def_block);
+      if (defs != stack_defs)
+         free(defs);
       return false;
    }
+   if (defs == stack_defs)
+      memset(stack_defs, 0, ctx->alloc * sizeof(*defs));
+   if (def_block == stack_def_block)
+      memset(stack_def_block, 0, ctx->alloc * sizeof(*def_block));
+   if (uses == stack_uses)
+      memset(stack_uses, 0, ctx->alloc * sizeof(*uses));
    bool immutable = true;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
@@ -1521,8 +1617,11 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
       }
    }
-   ralloc_free(defs);
-   ralloc_free(def_block);
-   ralloc_free(uses);
+   if (uses != stack_uses)
+      free(uses);
+   if (def_block != stack_def_block)
+      free(def_block);
+   if (defs != stack_defs)
+      free(defs);
    return progress;
 }

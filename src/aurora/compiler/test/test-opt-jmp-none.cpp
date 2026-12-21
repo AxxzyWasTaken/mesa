@@ -752,3 +752,156 @@ TEST(OptJmpNone, WeightsImageMemorySpillAndRayQueryOps)
       ralloc_free(mem);
    }
 }
+
+TEST(OptJmpNone, UnindexedBlocksDeepNestingAndThresholdBoundary)
+{
+   /* Exact threshold boundary on AGX3C divergent compute (COST_JMP * 2 = 38):
+    * 37 ALU ops stay jump-free, while 38 ALU ops emit JMP_EXEC_NONE. */
+   for (unsigned alu_ops : {37u, 38u}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *end = agx_test_block(b->shader);
+
+      agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                  AGX_ICOND_UEQ, true, end);
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+      for (unsigned i = 0; i < alu_ops; ++i)
+         agx_iadd_to(&mb, agx_register(4, AGX_SIZE_32),
+                     agx_register(4, AGX_SIZE_32), agx_immediate(1), 0);
+      agx_builder eb = agx_init_builder(b->shader, agx_after_block(end));
+      agx_pop_exec(&eb, 1);
+      agx_stop(&eb);
+
+      agx_opt_jmp_none(b->shader);
+      if (alu_ops >= 38u)
+         EXPECT_EQ(agx_last_instr(entry)->op, AGX_OPCODE_JMP_EXEC_NONE);
+      else
+         EXPECT_NE(agx_last_instr(entry)->op, AGX_OPCODE_JMP_EXEC_NONE);
+      ralloc_free(mem);
+   }
+
+   /* Deeply nested (> 32) ifs spill the inline scope stack to heap cleanly and
+    * emit forward jumps for every level over a large innermost body. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      const unsigned depth = 40;
+      agx_block *if_blocks[depth];
+      agx_block *end_blocks[depth];
+      if_blocks[0] = list_first_entry(&b->shader->blocks, agx_block, link);
+      for (unsigned d = 1; d < depth; ++d)
+         if_blocks[d] = agx_test_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      for (unsigned d = depth; d > 0; --d)
+         end_blocks[d - 1] = agx_test_block(b->shader);
+
+      for (unsigned d = 0; d < depth; ++d) {
+         agx_builder ib =
+            agx_init_builder(b->shader, agx_after_block(if_blocks[d]));
+         agx_if_icmp(&ib, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                     AGX_ICOND_UEQ, true, end_blocks[d]);
+      }
+
+      agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+      for (unsigned i = 0; i < 40; ++i)
+         agx_iadd_to(&mb, agx_register(4, AGX_SIZE_32),
+                     agx_register(4, AGX_SIZE_32), agx_immediate(1), 0);
+
+      for (unsigned d = depth; d > 0; --d) {
+         agx_builder eb =
+            agx_init_builder(b->shader, agx_after_block(end_blocks[d - 1]));
+         agx_pop_exec(&eb, 1);
+         if (d == 1)
+            agx_stop(&eb);
+      }
+
+      agx_opt_jmp_none(b->shader);
+      for (unsigned d = 0; d < depth; ++d) {
+         agx_instr *last = agx_last_instr(if_blocks[d]);
+         ASSERT_NE(last, nullptr);
+         EXPECT_EQ(last->op, AGX_OPCODE_JMP_EXEC_NONE) << "d=" << d;
+         EXPECT_EQ(last->target, end_blocks[d]) << "d=" << d;
+      }
+      ralloc_free(mem);
+   }
+
+   /* Non-linear / unindexed blk->index values must still resolve loop spans
+    * and forward-vs-backward targets identically via the hash-table fallback. */
+   for (bool reversed : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *pre = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_block *header = agx_test_block(b->shader);
+      agx_block *inner = agx_test_block(b->shader);
+      agx_block *if_end = agx_test_block(b->shader);
+      agx_block *footer = agx_test_block(b->shader);
+      agx_block *after = agx_test_block(b->shader);
+
+      agx_builder hb = agx_init_builder(b->shader, agx_after_block(header));
+      agx_if_icmp(&hb, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                  AGX_ICOND_UEQ, true, if_end);
+
+      agx_builder ib = agx_init_builder(b->shader, agx_after_block(inner));
+      agx_break_if_icmp(&ib, agx_register(2, AGX_SIZE_16), agx_zero(), 2, true,
+                        AGX_ICOND_UEQ, after);
+      agx_threadgroup_barrier(&ib);
+
+      agx_builder ieb = agx_init_builder(b->shader, agx_after_block(if_end));
+      agx_pop_exec(&ieb, 1);
+
+      agx_builder fb = agx_init_builder(b->shader, agx_after_block(footer));
+      agx_threadgroup_barrier(&fb);
+      agx_jmp_exec_any(&fb, header);
+      agx_pop_exec(&fb, 1);
+
+      agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+      agx_stop(&ab);
+
+      (void)pre;
+      unsigned idx = reversed ? 100u : 0u;
+      agx_foreach_block(b->shader, blk)
+         blk->index = reversed ? idx-- : 0u;
+
+      agx_opt_jmp_none(b->shader);
+
+      /* The deep break inside inner must emit a jump to if_end (skipping the
+       * barrier), and the post-if pop_exec must cascade to footer's exit pop
+       * (skipping footer's barrier). */
+      agx_instr *first_inner = agx_first_instr(inner);
+      ASSERT_NE(first_inner, nullptr);
+      ASSERT_NE(first_inner->link.next, &inner->instructions);
+      agx_instr *after_brk =
+         list_entry(first_inner->link.next, agx_instr, link);
+      EXPECT_EQ(after_brk->op, AGX_OPCODE_JMP_EXEC_NONE)
+         << "reversed=" << reversed;
+      EXPECT_EQ(after_brk->target, if_end) << "reversed=" << reversed;
+
+      agx_instr *first_footer = agx_first_instr(footer);
+      ASSERT_NE(first_footer, nullptr);
+      EXPECT_EQ(first_footer->op, AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+         << "reversed=" << reversed;
+      EXPECT_EQ(first_footer->target, footer) << "reversed=" << reversed;
+      EXPECT_TRUE(first_footer->loop_exit) << "reversed=" << reversed;
+      ralloc_free(mem);
+   }
+}

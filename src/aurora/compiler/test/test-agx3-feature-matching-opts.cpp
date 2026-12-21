@@ -194,9 +194,22 @@ eval_lut_expr(nir_scalar s, const uint8_t bytes[16], nir_def *const loads[16],
       src[i][0] = nir_const_value_for_uint(v, in.def->bit_size);
       srcs[i] = src[i];
    }
+   unsigned bit_size = 0;
+   if (!nir_alu_type_get_type_size(info->output_type)) {
+      bit_size = alu->def.bit_size;
+   } else {
+      for (unsigned i = 0; i < info->num_inputs; ++i) {
+         if (!nir_alu_type_get_type_size(info->input_types[i])) {
+            bit_size = alu->src[i].src.ssa->bit_size;
+            break;
+         }
+      }
+   }
+   if (bit_size == 0)
+      bit_size = 32;
    nir_const_value dest[NIR_MAX_VEC_COMPONENTS] = {};
    uint16_t poison = 0;
-   nir_eval_const_opcode(alu->op, dest, &poison, 1, alu->def.bit_size, srcs, 0);
+   nir_eval_const_opcode(alu->op, dest, &poison, 1, bit_size, srcs, 0);
    return (uint32_t)nir_const_value_as_uint(dest[0], alu->def.bit_size);
 }
 

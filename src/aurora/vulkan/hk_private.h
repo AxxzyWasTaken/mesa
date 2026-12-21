@@ -236,8 +236,8 @@ hk_gen1_as_enabled(const struct agx_device *dev)
  * device. Every feature here is advertised only with the ray-tracing
  * extensions. G16S also admits an AS-only device without traversal state.
  *
- * Shaders compiled for the two kinds of device differ, so this is part of
- * every shader cache key (HK_FEAT_RAY_TRACING). */
+ * HK_FEAT_RAY_TRACING distinguishes shader cache keys when the device's
+ * traversal state can affect lowering. */
 static inline bool
 hk_rt_features_enabled(const struct vk_features *f)
 {

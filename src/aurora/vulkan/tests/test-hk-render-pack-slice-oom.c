@@ -511,7 +511,7 @@ pack_stamped_pair(struct hk_device *dev, bool stamp0, bool stamp1,
 /* Both command buffers end their render with a fragment-end stamp. The
  * packet has one fragment-end slot, so the second stamp overflows onto
  * queue->ts_carrier_bo (barrier-only on AGX_RECORD_CDM_BARRIER_ONLY_COMMAND
- * chips, 1-thread dummy launch on G16G). Elsewhere (G15S, G18G) the run stops
+ * chips, 1-thread dummy launch on G16G). Elsewhere (G15S) the run stops
  * at the second command buffer, which keeps its own render and stamp. */
 static void
 test_overflow_stamp_carrier(struct hk_device *dev)

@@ -10,6 +10,19 @@
 #include "agx_compiler.h"
 #include "agx_opcodes.h"
 
+static bool
+has_compactable_f32_imm(agx_context *ctx)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].size == AGX_SIZE_32) {
+         uint16_t compact = _mesa_float_to_half(uif(I->imm));
+         if (I->imm == fui(_mesa_half_to_float(compact)))
+            return true;
+      }
+   }
+   return false;
+}
+
 /*
  * AGX can convert 16-bit sources to 32-bit for free, so it's beneficial to
  * compact 32-bit constants down to 16-bit when doing so is lossless. This
@@ -19,7 +32,7 @@
 void
 agx_opt_compact_constants(agx_context *ctx)
 {
-   if (ctx->alloc == 0)
+   if (ctx->alloc == 0 || !has_compactable_f32_imm(ctx))
       return;
 
    /* TODO: Handle ints too */
@@ -75,6 +88,7 @@ agx_opt_compact_constants(agx_context *ctx)
       }
    }
 
+   bool any_replaced = false;
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].size == AGX_SIZE_32) {
          unsigned v = I->dest[0].value;
@@ -88,13 +102,19 @@ agx_opt_compact_constants(agx_context *ctx)
                I->dest[0].size = AGX_SIZE_16;
                I->imm = compact;
                BITSET_SET(replaced, v);
+               any_replaced = true;
             }
          }
-      } else {
+      }
+   }
+
+   if (any_replaced) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM)
+            continue;
          agx_foreach_ssa_src(I, s) {
-            if (BITSET_TEST(replaced, I->src[s].value)) {
+            if (BITSET_TEST(replaced, I->src[s].value))
                I->src[s].size = AGX_SIZE_16;
-            }
          }
       }
    }

@@ -465,16 +465,15 @@ opaque_fastpath_and_per_query_hw_fields(void)
           cand_loads, uv_loads, node_loads, const_as_loads);
 }
 
-/* A standalone `rayQueryProceedEXT(q);` with an unused boolean result must
- * keep single-step candidate traversal so an AABB suspension returns before
- * traversing later triangles, allowing committed state to be inspected prior
- * to `rayQueryTerminateEXT(q)`. */
+/* Exercise single-step Proceed on the full layout, e.g. when another
+ * query in the shader requires candidates. An AABB or a non-opaque triangle
+ * may suspend before a later committed hit even if Proceed's result is unused. */
 static void
-unused_proceed_keeps_candidate_step(void)
+single_step_proceed(uint32_t flags, bool expect_candidates, bool expect_box_t)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
-      "Gen1 unused proceed keeps single-step candidate path");
+      "Gen1 single-step Proceed");
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.ray_queries = 1;
@@ -486,7 +485,7 @@ unused_proceed_keeps_candidate_step(void)
       &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
 
    nir_def *rq = &nir_build_deref_var(&b, query)->def;
-   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, 1), nir_imm_int(&b, 255),
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, flags), nir_imm_int(&b, 255),
                      nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
                      nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
    /* Statement-level Proceed (unused boolean), followed by committed load
@@ -506,7 +505,7 @@ unused_proceed_keeps_candidate_step(void)
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
 
-   unsigned cand_loads = 0;
+   unsigned cand_loads = 0, box_t_loads = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -515,15 +514,16 @@ unused_proceed_keeps_candidate_step(void)
          if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
              !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
             unsigned base = nir_intrinsic_base(intr);
-            if (base == 1920 || base == 9152)
+            if (base == 1920)
                cand_loads++;
+            /* No barycentric reads here. Only AABBs need union word 0. */
+            if (base == 1928)
+               box_t_loads++;
          }
       }
    }
-   /* Single-step candidate path must remain active when Proceed is not in an
-    * empty drain loop (base 1920 candidate header load stays live even when
-    * unused base 9152 instance-pointer loads are pruned). */
-   CHECK(cand_loads >= 1);
+   CHECK((cand_loads != 0) == expect_candidates);
+   CHECK((box_t_loads != 0) == expect_box_t);
 
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
@@ -536,7 +536,8 @@ unused_proceed_keeps_candidate_step(void)
    CHECK(part.info.uses_ray_traversal && part.info.main_size);
    free(part.binary);
    ralloc_free(b.shader);
-   printf("Gen1_UNUSED_PROCEED_KEEPS_CANDIDATE_STEP_PASS cand=%u\n", cand_loads);
+   printf("Gen1_SINGLE_STEP_PASS flags=%x cand=%u box_t=%u\n",
+          flags, cand_loads, box_t_loads);
 }
 
 /* Count non-speculative load_global_constant instructions emitted for a single
@@ -755,7 +756,12 @@ int main(void) {
  standard_ray_query(1, 0, true, true, true);
  sequential_ray_query_liveness();
  opaque_fastpath_and_per_query_hw_fields();
- unused_proceed_keeps_candidate_step();
+ single_step_proceed(SpvRayFlagsOpaqueKHRMask, true, true);
+ single_step_proceed(SpvRayFlagsSkipAABBsKHRMask, true, false);
+ single_step_proceed(SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
+                     false, false);
+ single_step_proceed(SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask |
+                     SpvRayFlagsCullBackFacingTrianglesKHRMask, true, false);
  candidate_field_pruning();
  hw_commit_merge_accepts_exact_tmax();
  glsl_type_singleton_decref();

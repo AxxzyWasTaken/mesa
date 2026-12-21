@@ -43,6 +43,18 @@ static unsigned checks;
       }                                                                        \
    } while (0)
 
+/* Compare two packed HAL300 graphics cores member by member. The struct has
+ * a byte of tail padding after lengths[], which neither the packer nor a
+ * struct copy defines, so a whole-struct memcmp() can fail on equal cores. */
+static bool
+hal300_core_equal(const struct agx_ppp_hal300_graphics_core *a,
+                  const struct agx_ppp_hal300_graphics_core *b)
+{
+   return memcmp(a->bytes, b->bytes, sizeof(a->bytes)) == 0 &&
+          memcmp(a->offsets, b->offsets, sizeof(a->offsets)) == 0 &&
+          memcmp(a->lengths, b->lengths, sizeof(a->lengths)) == 0;
+}
+
 struct test_fixture {
    struct hk_physical_device pdev;
    struct hk_device dev;
@@ -312,7 +324,7 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
          const struct agx_ppp_hal300_graphics_core *hit =
             hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
          CHECK(hit != NULL);
-         CHECK(memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+         CHECK(hal300_core_equal(hit, &cores[i]));
       }
    }
 
@@ -325,8 +337,9 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
                                            &expected_repatched));
    CHECK(hk_m5_ppp_pack_memo_get_or_pack(&f->cmd, AGX_CHIP_G17S, &repatched_f,
                                          &got_repatched));
-   CHECK(memcmp(&got_repatched, &expected_repatched,
-                sizeof(expected_repatched)) == 0);
+   CHECK(hal300_core_equal(&got_repatched, &expected_repatched));
+   /* The memo hit really patched the program pair. */
+   CHECK(!hal300_core_equal(&got_repatched, &cores[0]));
 
    /* Command-buffer reset clears BO-backed PPP record cache while keeping the
     * pure-function M5 pack memo warm across resets. */
@@ -341,7 +354,7 @@ test_ppp_record_upload_cache_and_m5_pack_memo(void)
    for (unsigned i = 0; i < 5; ++i) {
       const struct agx_ppp_hal300_graphics_core *hit =
          hk_m5_ppp_pack_memo_lookup(&f->cmd, &fields[i]);
-      CHECK(hit != NULL && memcmp(hit, &cores[i], sizeof(cores[i])) == 0);
+      CHECK(hit != NULL && hal300_core_equal(hit, &cores[i]));
    }
 
    /* Manual validity-mask clear drops all pack-memo entries. */
@@ -501,21 +514,24 @@ test_push_constants_and_cache_reset_invalidation(void)
    CHECK(!f->cmd.state.gfx.g17p_draw_id_host_valid);
    CHECK(hk_cs_should_emit_agx3_vdm_vs(&f->cs, vdm, sizeof(vdm)));
 
-   /* After secondary-CB invalidation (host_valid == false), the first upload
-    * publishes fresh host memory; subsequent alternating draws hit the
-    * 16-entry per-recording cache again with 0 new pool bytes. */
+   /* Rebinding after a secondary restores both host copies from immutable
+    * uploads in this recording, without advancing the pool. */
    const uint32_t off_before = f->cmd.uploader.main.offset;
    hk_cmd_upload_draw_params(&f->cmd, 42, 7);
    hk_cmd_upload_draw_id(&f->cmd, 3);
-   const uint64_t dp_va2 = f->cmd.state.gfx.draw_params;
-   const uint64_t id_va2 = f->cmd.state.gfx.draw_id_ptr;
-   CHECK(dp_va2 != dp_va && id_va2 != id_va);
-   CHECK(f->cmd.uploader.main.offset > off_before);
+   CHECK(f->cmd.state.gfx.draw_params == dp_va);
+   CHECK(f->cmd.state.gfx.g17p_draw_params_host_valid);
+   CHECK(f->cmd.state.gfx.g17p_draw_params_value[0] == 42);
+   CHECK(f->cmd.state.gfx.g17p_draw_params_value[1] == 7);
+   CHECK(f->cmd.state.gfx.draw_id_ptr == id_va);
+   CHECK(f->cmd.state.gfx.g17p_draw_id_host_valid);
+   CHECK(f->cmd.state.gfx.g17p_draw_id_value == 3);
+   CHECK(f->cmd.uploader.main.offset == off_before);
 
    hk_cmd_upload_draw_params(&f->cmd, 99, 1);
    const uint32_t off_after_alt = f->cmd.uploader.main.offset;
    hk_cmd_upload_draw_params(&f->cmd, 42, 7);
-   CHECK(f->cmd.state.gfx.draw_params == dp_va2);
+   CHECK(f->cmd.state.gfx.draw_params == dp_va);
    CHECK(f->cmd.uploader.main.offset == off_after_alt);
 
    fixture_fini(f);

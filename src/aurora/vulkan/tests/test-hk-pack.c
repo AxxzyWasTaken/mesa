@@ -636,6 +636,13 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G18G;
    T("G18G: non-M5 HAL300 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   T("G18G without visible completion: hk_cdm_visible_completion is false",
+     !hk_cdm_visible_completion(dev));
+   dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   T("G18G with visible completion: visible completion boundary",
+     hk_cdm_visible_completion(dev) &&
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_VISIBLE_COMPLETION);
+   dev->dev.params.features = 0;
 
    uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t g18_term_size =
@@ -793,32 +800,6 @@ test_boundary(void)
    T("G17P: a strong-flush tail, and the trace says so",
      hk_pack_run_member(dev_with(AGX_CHIP_G17P, 0), p, terminate, false) &&
         hk_pack_admits_strong_tail(HK_PACK_BOUNDARY_STRONG_FLUSH));
-}
-
-/* HK_PACK_ATOMICS: on by default where the kernel runs a VM's compute
- * commands one after another (G16G), opt-in elsewhere with one kernel queue;
- * an unparsable value keeps the default. */
-static void
-test_atomics_choice(void)
-{
-   T("G16G: atomics packed by default", hk_pack_atomics_choice(true, NULL, 1));
-   T("G16G: HK_PACK_ATOMICS=0 keeps them apart",
-     !hk_pack_atomics_choice(true, "0", 1));
-   T("G16G: HK_PACK_ATOMICS=1", hk_pack_atomics_choice(true, "1", 1));
-   T("G16G: an unparsable value keeps the default",
-     hk_pack_atomics_choice(true, "maybe", 1));
-   T("G16G: HK_PACK_ATOMICS=off keeps them apart",
-     !hk_pack_atomics_choice(true, "off", 1) &&
-        !hk_pack_atomics_choice(true, "OFF", 1));
-   T("M5: atomics apart by default", !hk_pack_atomics_choice(false, NULL, 1));
-   T("M5: HK_PACK_ATOMICS=1 with one kernel queue",
-     hk_pack_atomics_choice(false, "1", 1));
-   T("M5: HK_PACK_ATOMICS=1 with two kernel queues",
-     !hk_pack_atomics_choice(false, "1", 2));
-   T("M5: an unparsable value keeps the default",
-     !hk_pack_atomics_choice(false, "maybe", 1));
-   T("M5: HK_PACK_ATOMICS=on with one kernel queue",
-     hk_pack_atomics_choice(false, "on", 1));
 }
 
 /* hk_sync_forget_stream() leaves a command buffer's latest render of a kind
@@ -1423,12 +1404,6 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
    abort();
-}
-
-bool
-hk_fs2cs_enabled(void)
-{
-   return false;
 }
 
 void
@@ -3125,7 +3100,6 @@ main(int argc, char **argv)
       return failures ? EXIT_FAILURE : EXIT_SUCCESS;
    }
    test_boundary();
-   test_atomics_choice();
    test_alias_stream_copy();
    test_rejections();
    test_m5_tails();

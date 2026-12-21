@@ -385,18 +385,17 @@ hk_CreateSampler(VkDevice device,
          reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN
             ? HK_SAMPLER_REDUCTION_MODE_MIN
             : HK_SAMPLER_REDUCTION_MODE_MAX;
-      if (!p_atomic_read(&pdev->minmax_emulation) &&
-          p_atomic_cmpxchg(&pdev->minmax_emulation, 0, 1) == 0)
-         hk_minmax_emulation_remember(pdev);
+      if (!p_atomic_read(&pdev->minmax_emulation))
+         p_atomic_set(&pdev->minmax_emulation, 1);
    }
 
    bool deferred_rgba4_border = false;
-   /* G17S uses Gen10 descriptors with the same alternate heap slots.
-    * Keep comparison samplers on the existing depth-gather path. */
-   const bool defer_g17s =
-      dev->dev.chip == AGX_CHIP_G17S && workaround_rgba4 &&
-      !info->compareEnable && !HK_PERF(dev, NOBORDER);
-   if ((is_native_agx3 || defer_g17s) &&
+   /* Gen10 descriptors use the same alternate heap slots for deferred RGBA4
+    * border emulation. Keep comparison samplers on the depth-gather path. */
+   const bool defer_gen10 =
+      agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
+      workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
+   if ((is_native_agx3 || defer_gen10) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&

@@ -31,71 +31,6 @@
 #include "vk_image.h"
 #include "vk_queue.h"
 
-static util_once_flag g17p_storage_opt_once = UTIL_ONCE_FLAG_INIT;
-static bool g17p_storage_rt_compress_flag = true;
-static uint32_t g17p_storage_demote_threshold_val = 2;
-static bool g17p_storage_stats_flag = false;
-
-bool
-hk_g17p_storage_rt_compress_parse_opt(const char *val)
-{
-   if (!val || !val[0])
-      return true;
-   if (!strcmp(val, "0") || !strcasecmp(val, "false") ||
-       !strcasecmp(val, "no") || !strcasecmp(val, "off"))
-      return false;
-   return true;
-}
-
-uint32_t
-hk_g17p_storage_demote_threshold_parse(const char *val)
-{
-   if (!val || !val[0])
-      return 2;
-   char *end = NULL;
-   unsigned long long parsed = strtoull(val, &end, 10);
-   if (end == val || !end || *end != '\0')
-      return 2;
-   return parsed > UINT32_MAX ? UINT32_MAX : (uint32_t)parsed;
-}
-
-static void
-hk_g17p_storage_opt_init(void)
-{
-   g17p_storage_rt_compress_flag =
-      hk_g17p_storage_rt_compress_parse_opt(
-         getenv("HK_G17P_STORAGE_RT_COMPRESS"));
-   g17p_storage_demote_threshold_val =
-      hk_g17p_storage_demote_threshold_parse(
-         getenv("HK_G17P_STORAGE_DEMOTE_THRESHOLD"));
-
-   const char *stats_env = getenv("HK_G17P_STORAGE_COMPRESS_STATS");
-   g17p_storage_stats_flag =
-      stats_env && stats_env[0] && strcmp(stats_env, "0") != 0 &&
-      strcasecmp(stats_env, "false") != 0 && strcasecmp(stats_env, "off") != 0;
-}
-
-bool
-hk_g17p_storage_rt_compress_enabled(void)
-{
-   util_call_once(&g17p_storage_opt_once, hk_g17p_storage_opt_init);
-   return g17p_storage_rt_compress_flag;
-}
-
-uint32_t
-hk_g17p_storage_demote_threshold(void)
-{
-   util_call_once(&g17p_storage_opt_once, hk_g17p_storage_opt_init);
-   return g17p_storage_demote_threshold_val;
-}
-
-bool
-hk_g17p_storage_compress_stats_enabled(void)
-{
-   util_call_once(&g17p_storage_opt_once, hk_g17p_storage_opt_init);
-   return g17p_storage_stats_flag;
-}
-
 static inline bool
 range_covers(uint32_t a_start, uint32_t a_count,
              uint32_t b_start, uint32_t b_count)
@@ -727,10 +662,9 @@ hk_g17p_storage_decomp_device_init(struct hk_device *dev, enum agx_chip chip)
    st->inflight = UTIL_DYNARRAY_INIT;
    st->mem_binds = UTIL_DYNARRAY_INIT;
    st->sync_signals = UTIL_DYNARRAY_INIT;
-   st->demote_threshold = hk_g17p_storage_demote_threshold();
-   st->stats_enabled = hk_g17p_storage_compress_stats_enabled();
-   st->enabled = agx_chip_native_agx3(chip) &&
-                 hk_g17p_storage_rt_compress_enabled();
+   st->demote_threshold = 2;
+   st->stats_enabled = (dev->dev.debug & AGX_DBG_PERF) != 0;
+   st->enabled = agx_chip_native_agx3(chip);
    st->initialized = true;
 }
 

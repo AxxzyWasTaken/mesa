@@ -26,11 +26,16 @@
 
 /* Warm watermarks retained per command pool across hk_ResetCommandPool(..., 0)
  * so steady-state recording hits lock-free local memory without pinning peak-
- * frame spikes indefinitely (at most 4 * 128 KiB = 512 KiB per BO type,
- * <= 1.5 MiB total per pool). */
-#define HK_CMD_POOL_RESET_WARM_BO_MAX          4u
-#define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX 16u
-#define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX 4u
+ * frame spikes indefinitely. Tight caps (4 BOs = 512 KiB/type, <= 1.5 MiB
+ * total per pool) apply on <= 16 GiB unified-memory systems and virtio; > 16 GiB
+ * native systems retain larger working sets (16 BOs / 64 small / 16 stream) to
+ * avoid per-frame BO/slab churn. */
+#define HK_CMD_POOL_RESET_WARM_BO_MAX                   4u
+#define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX          16u
+#define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX          4u
+#define HK_CMD_POOL_RESET_WARM_BO_MAX_HIGH_RAM         16u
+#define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX_HIGH_RAM 64u
+#define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX_HIGH_RAM 16u
 
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
@@ -82,6 +87,38 @@ hk_cmd_ram_scale_cap(const struct agx_device *dev, unsigned cap)
          return MAX2(cap / 2u, 1u);
    }
    return cap;
+}
+
+static inline bool
+hk_cmd_pool_use_tight_reset_warm_caps(const struct agx_device *dev)
+{
+   return dev->is_virtio ||
+          (dev->total_ram_B > 0 &&
+           dev->total_ram_B <= 16ull * 1024 * 1024 * 1024);
+}
+
+static inline unsigned
+hk_cmd_pool_reset_warm_bo_max(const struct agx_device *dev)
+{
+   return hk_cmd_pool_use_tight_reset_warm_caps(dev)
+             ? HK_CMD_POOL_RESET_WARM_BO_MAX
+             : HK_CMD_POOL_RESET_WARM_BO_MAX_HIGH_RAM;
+}
+
+static inline unsigned
+hk_cmd_pool_reset_warm_small_span_max(const struct agx_device *dev)
+{
+   return hk_cmd_pool_use_tight_reset_warm_caps(dev)
+             ? HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX
+             : HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX_HIGH_RAM;
+}
+
+static inline unsigned
+hk_cmd_pool_reset_warm_stream_span_max(const struct agx_device *dev)
+{
+   return hk_cmd_pool_use_tight_reset_warm_caps(dev)
+             ? HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX
+             : HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX_HIGH_RAM;
 }
 
 static inline unsigned
@@ -293,6 +330,10 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
+
+   /* Two CPU-only uniform schedules, one each for mesh and object/task.
+    * Externally synchronized with command recording on this pool. */
+   struct agx3_g17g_mesh_body_cache *mesh_bodies;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,
@@ -324,6 +365,9 @@ VkResult hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool,
 VkResult hk_cmd_pool_alloc_ioto_span(struct hk_cmd_pool *pool,
                                      struct agx_ptr *ptr,
                                      struct hk_vdm_allocation **allocation);
+VkResult hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool,
+                                          uint32_t size, struct agx_ptr *ptr,
+                                          struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
                                 struct hk_vdm_allocation *allocation);
 VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,

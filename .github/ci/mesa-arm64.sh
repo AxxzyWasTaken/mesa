@@ -27,5 +27,9 @@ meson setup build \
   -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
   -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
 meson compile -C build
-meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" --print-errorlogs
+# Per-test timeouts only catch hangs. The default ones (30 s for most tests) are
+# close to the compile-heavy unit tests' runtime on a loaded shared runner, where
+# several of them time out together and pass on re-run, so give them 3x.
+meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" \
+  --timeout-multiplier 3 --print-errorlogs
 ccache --show-stats

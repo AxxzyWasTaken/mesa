@@ -784,7 +784,7 @@ check_sparse_translation(void)
    const enum agx_chip chips[] = {
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
       AGX_CHIP_G17D, AGX_CHIP_G16G, AGX_CHIP_G15G, AGX_CHIP_G15S,
-      AGX_CHIP_G15C,
+      AGX_CHIP_G15C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
@@ -797,7 +797,7 @@ check_sparse_translation(void)
 
    /* Chips without that row do not get it. */
    const enum agx_chip unmeasured[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(unmeasured); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];

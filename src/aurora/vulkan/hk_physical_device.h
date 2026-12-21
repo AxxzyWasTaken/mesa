@@ -47,7 +47,9 @@ struct hk_heap_usage {
 };
 
 struct hk_memory_heap {
-   uint64_t size, allocation_limit;
+   uint64_t size;             /* VkMemoryHeap and single-allocation ceiling */
+   uint64_t allocation_limit; /* Cumulative application allocations */
+   uint64_t capacity;         /* Shared by applications and live driver BOs */
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
    p_atomic_uint64_t *internal;
@@ -67,7 +69,8 @@ hk_heap_internal(const struct hk_memory_heap *heap)
 static inline uint64_t
 hk_heap_app_limit(const struct hk_memory_heap *heap, uint64_t internal)
 {
-   return MIN2(heap->allocation_limit, heap->size - MIN2(heap->size, internal));
+   const uint64_t remaining = heap->capacity - MIN2(heap->capacity, internal);
+   return MIN2(heap->allocation_limit, remaining);
 }
 
 struct hk_physical_device {
@@ -88,7 +91,6 @@ struct hk_physical_device {
    VkMemoryType mem_types[3];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
-   uint64_t sysmem;
 
    struct {
       simple_mtx_t lock;
@@ -152,11 +154,24 @@ struct hk_physical_device {
 
    /* Set once a device of this GPU creates a non-point MIN/MAX sampler on a
     * Gen4/Gen4_HAL200 chip without native hardware sampler reduction
-    * (hk_CreateSampler). Shaders compiled before then leave minmax lowering
-    * out and switch to emulating twins when bound or drawn/dispatched
-    * (hk_minmax_twin). Gen5 chips (M5/M6) keep native hardware minmax and
-    * never set this flag. */
+    * (hk_CreateSampler). Acts as a fast-path guard: when zero, no draw or
+    * dispatch can bind an emulated MIN/MAX sampler; once set, draws and
+    * dispatches promote to hk_minmax_twin() only when a bound descriptor set
+    * intersecting the shader's minmax_set_mask carries a MIN/MAX sampler.
+    * Gen5 chips (M5/M6) keep native hardware minmax and never set this flag. */
    uint32_t minmax_emulation;
+
+   /* Set atomically once an emulated MIN/MAX sampler is serialized into a
+    * VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a non-embedded
+    * descriptor-buffer set layout's immutable sampler. Draws/dispatches with
+    * non-embedded descriptor-buffer sets overlapping minmax_set_mask then
+    * promote to hk_minmax_twin(). */
+   uint32_t minmax_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set first gains
+    * a MIN/MAX sampler or minmax_desc_buffer_used flips to 1, so repeated
+    * submits can skip rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t minmax_desc_update_gen;
 
    /* Set once a device of this GPU with Gen4 samplers creates a sampler with
     * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
@@ -200,9 +215,9 @@ void hk_layout_identity(const struct agx_device *dev,
                         uint8_t uuid[VK_UUID_SIZE]);
 
 /* pipelineCacheUUID (and shaderBinaryUUID) and the disk cache's driver flags:
- * the build, the generation contract, the compiler flags, the codegen
+ * the compiler ABI, the generation contract, the compiler flags, the codegen
  * environment and the kernel's feature bits. */
-void hk_cache_identity(const uint8_t build_sha[32],
+void hk_cache_identity(const uint8_t compiler_id[32],
                        const struct agx_device *dev, uint64_t compiler_flags,
                        uint64_t env_hash, uint8_t uuid[VK_UUID_SIZE],
                        uint64_t *disk_cache_id);
@@ -222,8 +237,6 @@ bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
-void hk_minmax_emulation_recall(struct hk_physical_device *pdev);
-void hk_minmax_emulation_remember(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);
@@ -237,26 +250,13 @@ void hk_get_device_properties(const struct agx_device *dev,
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);
 
-uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
+void hk_init_sysmem_heap(struct hk_physical_device *pdev,
+                         struct hk_memory_heap *heap, bool swapless,
+                         uint64_t sysmem_override);
 
-/* Size Borealis's UMA system-memory heap from the kernel's exported memacct
- * admission capacities (drm_asahi_params_global::memory_limit and
- * client_memory_limit, where 0 means no driver limit when has_memory_limits is
- * true) so VkMemoryHeap::size matches what GEM_CREATE will admit:
- *
- * - When has_memory_limits is true, kernel_limit_B is the smaller non-zero
- *   limit of client_memory_limit_B and memory_limit_B, or 0 if both driver
- *   limits are disabled.
- * - An explicit driconf heap_memory_percent (> 0) scales total_ram_B up to
- *   total_aligned_B, clamped to kernel_limit_B when non-zero so the advertised
- *   heap never exceeds kernel admission (and able to raise the heap above 50%
- *   when driver limits are disabled).
- * - With OS_GPU_HEAP_SIZE_HEURISTIC (0.0f), use kernel_limit_B when non-zero,
- *   else all of total_ram_B (both driver limits disabled, legacy 600-byte
- *   kernels, and virtio). The heap is the memory a device can address, not
- *   what it can get: VK_EXT_memory_budget's heapBudget follows free memory,
- *   and the kernel refuses what the system or the client's memory cgroup
- *   cannot back.
+/* Resolve the shared capacity before applying any reporting policy. A zero
+ * kernel limit means unlimited. Explicit driconf shares cannot exceed either
+ * kernel limit or physical RAM.
  */
 static inline uint64_t
 hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,

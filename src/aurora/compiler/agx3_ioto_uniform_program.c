@@ -347,6 +347,7 @@ agx3_ioto_uniform_program_body_generate(
 
    for (size_t i = 0; i < desc->range_count; ++i) {
       const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
+      const size_t reloc_start = core.relocation_count;
       uint32_t dword = 0;
       if (desc->patchable)
          agx_ioto_load_core_forget_bases(&core);
@@ -382,6 +383,10 @@ agx3_ioto_uniform_program_body_generate(
 
          cprog_dest_half += 2u * (2u * count);
          dword += count;
+      }
+      if (core.relocations) {
+         for (size_t r = reloc_start; r < core.relocation_count; ++r)
+            core.relocations[r].range_index = (uint16_t)i;
       }
    }
 

@@ -19,6 +19,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
+#include "hk_agx3b_compression.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
@@ -1010,9 +1011,10 @@ hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
 }
 
 bool
-hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
-                             const struct hk_image_view *view,
-                             struct hk_native_pbe_descriptor *out)
+hk_image_view_pack_fs2cs_pbe_ex(struct hk_device *dev,
+                                const struct hk_image_view *view,
+                                bool force_uncompressed,
+                                struct hk_native_pbe_descriptor *out)
 {
    if (!view || view->plane_count != 1 || view->vk.image->samples != 1 ||
        view->vk.image->image_type != VK_IMAGE_TYPE_2D)
@@ -1030,7 +1032,16 @@ hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
       return false;
 
    return pack_pbe(dev, (struct hk_image_view *)view, 0, HK_DESC_USAGE_FS2CS,
-                   out, NULL, NULL, false);
+                   out, NULL, NULL, force_uncompressed);
+}
+
+bool
+hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
+                             const struct hk_image_view *view,
+                             struct hk_native_pbe_descriptor *out)
+{
+   return hk_image_view_pack_fs2cs_pbe_ex(
+      dev, view, !hk_chip_supports_compressed_storage_pbe(dev->dev.chip), out);
 }
 
 bool
@@ -1253,7 +1264,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                        logical == PIPE_FORMAT_A4R4G4B4_UNORM;
       if (unlikely(view->is_rgba4) &&
           (agx_chip_native_agx3(dev->dev.chip) ||
-           dev->dev.chip == AGX_CHIP_G17S)) {
+           agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
          p_atomic_xchg(&pdev->has_rgba4_image, 1);
          if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&

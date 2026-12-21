@@ -85,6 +85,7 @@ bool agx_nir_fold_ineg_add(struct nir_shader *shader);
 bool agx_nir_m5_split_or_selects(struct nir_shader *shader);
 bool agx_nir_shift_amount_zero_or_16(struct nir_def *def, unsigned comp);
 bool agx_nir_opt_select_load(struct nir_shader *shader);
+bool agx_nir_pair_record_loads(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
                                unsigned max_loads);
@@ -98,6 +99,7 @@ bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
+bool agx_nir_opt_workgroup_origin(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
 bool agx_nir_opt_factor_loop_mac(struct nir_shader *shader);
 bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);
@@ -213,6 +215,9 @@ bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
 #define AGX_GLOBAL_ATOMIC64_LOCKS 65536u
 bool agx_nir_lower_global_atomic64(struct nir_shader *s,
                                    uint32_t lock_table_root_offset);
+bool agx_nir_lower_global_atomic64_ex(struct nir_shader *s,
+                                      uint32_t lock_table_root_offset,
+                                      bool native_minmax64);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
@@ -465,9 +470,20 @@ bool agx_nir_lower_g18g_storage_images(
  * sampled textures and storage images in one compute shader, in any sets. */
 #define AGX_G18G_TABLE_MAX_TEXTURES 16
 #define AGX_G18G_TABLE_MAX_SAMPLERS 8
+enum agx_g18g_alt_border {
+   AGX_G18G_ALT_BORDER_NONE = 0,
+   /* Deferred Gen10 standalone FLOAT_OPAQUE_BLACK sampler:
+    * offset_B points to sw.sampler_index; flags at +2, OPAQUE_WHITE at +4. */
+   AGX_G18G_ALT_BORDER_BIASED = 1,
+   /* Unbiased variant (HK_TEXTURE_FLAG_COMBINED_BIAS):
+    * offset_B points to sw.g17p.unbiased_sampler_index; flags at +10,
+    * OPAQUE_WHITE unbiased index at +14. */
+   AGX_G18G_ALT_BORDER_UNBIASED = 2,
+};
 struct agx_g18g_table_entry {
    uint8_t set;
    bool clamp_0;
+   uint8_t alt_border;
    uint32_t offset_B;
 };
 struct agx_g18g_table_binding {

@@ -539,7 +539,10 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
       key.dev.emit_agx3d = false;
       ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      key.dev.emit_agx3d = true;
       EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      key.dev.emit_agx3d = false;
       ralloc_free(mem);
    }
 }

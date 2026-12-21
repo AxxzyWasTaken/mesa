@@ -100,6 +100,9 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
    if (ctx->alloc == 0)
       return;
 
+   agx_instr *stack_loads[1024];
+   uint8_t stack_live_bits[1024];
+   bool stack_ineligible[1024];
    agx_instr **loads = NULL;
    uint8_t *live_bits = NULL;
    bool *ineligible = NULL;
@@ -110,14 +113,23 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
          continue;
 
       if (!loads) {
-         loads = calloc(ctx->alloc, sizeof(*loads));
-         live_bits = calloc(ctx->alloc, sizeof(*live_bits));
-         ineligible = calloc(ctx->alloc, sizeof(*ineligible));
-         if (!loads || !live_bits || !ineligible) {
-            free(loads);
-            free(live_bits);
-            free(ineligible);
-            return;
+         if (ctx->alloc <= ARRAY_SIZE(stack_loads)) {
+            memset(stack_loads, 0, ctx->alloc * sizeof(*loads));
+            memset(stack_live_bits, 0, ctx->alloc * sizeof(*live_bits));
+            memset(stack_ineligible, 0, ctx->alloc * sizeof(*ineligible));
+            loads = stack_loads;
+            live_bits = stack_live_bits;
+            ineligible = stack_ineligible;
+         } else {
+            loads = calloc(ctx->alloc, sizeof(*loads));
+            live_bits = calloc(ctx->alloc, sizeof(*live_bits));
+            ineligible = calloc(ctx->alloc, sizeof(*ineligible));
+            if (!loads || !live_bits || !ineligible) {
+               free(loads);
+               free(live_bits);
+               free(ineligible);
+               return;
+            }
          }
       }
 
@@ -232,9 +244,11 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
       }
    }
 
-   free(loads);
-   free(live_bits);
-   free(ineligible);
+   if (loads != stack_loads) {
+      free(loads);
+      free(live_bits);
+      free(ineligible);
+   }
 }
 
 /**

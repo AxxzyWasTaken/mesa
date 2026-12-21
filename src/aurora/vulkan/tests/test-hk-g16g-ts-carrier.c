@@ -139,9 +139,9 @@ init_test_dev(struct hk_device *dev, enum agx_chip chip)
    dev->dev.shader_base = UINT64_C(0x10000000000);
    dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    dev->lead_ts_detach_enabled = true;
-   dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev, true);
+   dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
    dev->ts_alias_pack_enabled =
-      hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled, true);
+      hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
 }
 
 static void
@@ -194,19 +194,18 @@ test_chip_capability_matrix(void)
        * stay disabled on every chip (including G16G). */
       dev.dev.params.features = 0;
       CHECK(!hk_render_pack_overflow_stamps_ok(&dev));
-      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, true, true));
+      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, true));
 
       /* With COMPUTE_NO_QUERY_ACCESS: virtio still disables overflow stamps;
-       * HK_TS_ALIAS_PACK=0 and !host_qcopy disable ts_alias_pack. */
+       * !host_qcopy disables ts_alias_pack. */
       dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       dev.dev.is_virtio = true;
       CHECK(!hk_render_pack_overflow_stamps_ok(&dev));
       dev.dev.is_virtio = false;
 
-      CHECK(hk_queue_ts_alias_pack_supported(&dev.dev, true, true) ==
+      CHECK(hk_queue_ts_alias_pack_supported(&dev.dev, true) ==
             expect_supported);
-      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, true, false));
-      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, false, true));
+      CHECK(!hk_queue_ts_alias_pack_supported(&dev.dev, false));
    }
 
    /* Verify realistic G16G device init enables ts_alias_pack_enabled. */
@@ -237,11 +236,11 @@ test_chip_capability_matrix(void)
    agx_bo_unreference(&g15.dev, g15_q.ts_carrier_bo);
    CHECK(bo_live_count == 0);
 
-   /* G18G stays off (no barrier-only command record or native AGX3 launch). */
+   /* G18G has AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (8B barrier-only carrier). */
    struct hk_device g18;
    init_test_dev(&g18, AGX_CHIP_G18G);
-   CHECK(!g18.ts_alias_pack_enabled);
-   CHECK(!hk_render_pack_overflow_stamps_ok(&g18));
+   CHECK(g18.ts_alias_pack_enabled);
+   CHECK(hk_render_pack_overflow_stamps_ok(&g18));
 }
 
 static void
@@ -375,7 +374,7 @@ static void
 test_barrier_only_chips_unchanged(void)
 {
    static const enum agx_chip barrier_chips[] = {
-      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G18G,
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(barrier_chips); ++c) {
@@ -560,13 +559,12 @@ test_g16g_lead_ts_detach_preserves_ta_3d_barriers(void)
    check_launch_lead_ts_detach_for_chip(AGX_CHIP_G16G);
    check_launch_lead_ts_detach_for_chip(AGX_CHIP_G15S);
 
-   /* 3. Negative checks on chips without ts_carrier support (AGX2 G13G/G14G
-    *    and bring-up AGX3D G18G): lead_ts_detach stays disabled even with
-    *    exact_prior and COMPUTE_NO_QUERY_ACCESS set. */
+   /* 3. Negative checks on chips without ts_carrier support (AGX2 G13G/G14G):
+    *    lead_ts_detach stays disabled even with exact_prior and
+    *    COMPUTE_NO_QUERY_ACCESS set. */
    static const enum agx_chip unsupported_chips[] = {
       AGX_CHIP_G13G,
       AGX_CHIP_G14G,
-      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(unsupported_chips); ++i) {
       struct hk_device udev;

@@ -7,12 +7,16 @@
 
 #pragma once
 
+#include <strings.h>
+
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/u_queue.h"
 
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_device.h"
 #include "util/rwlock.h"
+#include "util/rb_tree.h"
 
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
@@ -22,6 +26,7 @@
 #include "decode.h"
 #include "vk_cmd_queue.h"
 #include "vk_dispatch_table.h"
+#include "vk_instance.h"
 
 #include "hk_fs2cs.h"
 #include "hk_private.h"
@@ -192,6 +197,13 @@ struct hk_device {
     * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
     * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
    simple_mtx_t image_va_binds_lock;
+   /* Direct allocations by VA, including descriptor targets.
+    * Protected by image_va_binds_lock. */
+   struct rb_tree cover_inputs;
+   /* Sticky across queues and recordings, including cached shaders. */
+   uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
+   bool cover_physical_writes;
+   bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
     * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed
@@ -817,7 +829,7 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * host-flush compute command at the end of the submission,
  * hk_sync_host_flush() / hk_sync_defer_host_flush()).
  *
- * Needed on G17P and M5 (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
+ * Needed on G17P, M5, and G18G (AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY), where
  * command completion alone does not reliably write GPU caches back for the
  * host when render and compute share a queue.
  *
@@ -830,11 +842,13 @@ static inline bool
 hk_cdm_host_flush_needed(const struct hk_device *dev)
 {
    return agx_chip_has_record(dev->dev.chip,
-                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY);
+                              AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) &&
+          agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
 }
 
-/* Whether hk_cdm_flush_impl() records a flush for a dependency. G18G has no
- * grounded standalone strong flush, so its stream is left as it is. */
+/* Whether hk_cdm_flush_impl() records a flush for a dependency. Chips without
+ * AGX_RECORD_CDM_STANDALONE_FLUSH leave their stream as is. */
 static inline bool
 hk_cdm_flush_recorded(const struct hk_device *dev)
 {
@@ -868,7 +882,8 @@ hk_cdm_flush_orders_image_writes(const struct hk_device *dev)
 static inline bool
 hk_cdm_visible_completion(const struct hk_device *dev)
 {
-   return agx_chip_g17_m5(dev->dev.chip) &&
+   return (agx_chip_g17_m5(dev->dev.chip) ||
+           agx_chip_is_agx3d(dev->dev.chip)) &&
           (dev->dev.params.features &
            DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION);
 }
@@ -1126,6 +1141,28 @@ void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
 uint32_t hk_code_heap_max_chunk_size(uint64_t sysmem_B);
 void hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B);
 void hk_code_heap_finish(struct hk_device *dev);
+
+static inline bool
+hk_is_fossilize_name(const char *name)
+{
+   return name && (!strcasecmp(name, "Fossilize") ||
+                   !strcasecmp(name, "fossilize_replay") ||
+                   !strcasecmp(name, "fossilize-replay"));
+}
+
+static inline bool
+hk_device_tier0_reopt_requested(const struct vk_app_info *app,
+                                const char *process)
+{
+   /* Replay can retain the game's application info. Compile Tier 1 up front
+    * so the pipeline cache gets the optimized binary even if teardown cancels
+    * queued work. An explicit HK_TIER0_REOPT still takes precedence.
+    */
+   const bool replay = hk_is_fossilize_name(process) ||
+                       hk_is_fossilize_name(app->app_name) ||
+                       hk_is_fossilize_name(app->engine_name);
+   return debug_get_bool_option("HK_TIER0_REOPT", !replay);
+}
 
 /* Whether a device may use Tier 0 fast-compile mode and background Tier 1
  * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the

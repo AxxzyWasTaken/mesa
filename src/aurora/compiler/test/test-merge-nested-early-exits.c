@@ -852,6 +852,58 @@ test_merge_jump_break_and_exit_phi_guard(void)
    }
 }
 
+static void
+test_fastouts_skip_metadata_when_inapplicable(void)
+{
+   /* Loop with a simple 32-bit comparison non-break if (cannot produce >= 2
+    * comparisons): agx_nir_hoist_loop_invariant_guard_bits must skip
+    * dominance analysis. Also verify guard_uniform_blend (< 3 bcsels),
+    * has_shareable_diamond_loads, lower_bitfield_u2f, and lower_g18_ftz
+    * skip unnecessary metadata/allocations. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "wave9_fastouts");
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *lim = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *cond = nir_ilt(&b, x, lim);
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *s0 = nir_bcsel(&b, cond, x, lim);
+   nir_def *s1 = nir_bcsel(&b, cond, lim, x);
+   nir_store_agx(&b, nir_iadd(&b, s0, s1), out_ptr, x,
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_pop_if(&b, nif);
+   nir_if *brk = nir_push_if(&b, nir_ige(&b, x, lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "wave9 fastouts before");
+
+   b.impl->valid_metadata = nir_metadata_none;
+   CHECK(!agx_nir_hoist_loop_invariant_guard_bits(b.shader));
+   CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   CHECK(!agx_nir_guard_uniform_blend(b.shader));
+   CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   CHECK(!agx_nir_has_shareable_diamond_loads(b.shader));
+   CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   CHECK(!agx_nir_lower_bitfield_u2f(b.shader, false));
+   CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+   b.impl->valid_metadata = nir_metadata_none;
+   CHECK(!agx_nir_lower_g18_ftz(b.shader));
+   CHECK(b.impl->valid_metadata == nir_metadata_none);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -869,6 +921,7 @@ main(void)
    test_merge_image_store_with_sysval_prelude();
    test_merge_fragment_demote_with_frag_coord_prelude();
    test_merge_jump_break_and_exit_phi_guard();
+   test_fastouts_skip_metadata_when_inapplicable();
 
    if (failures) {
       fprintf(stderr, "FAILED: %u checks\n", failures);

@@ -377,10 +377,18 @@ enum narrow_addr_kind {
    NARROW_ADDR_BYTE_SHL1,      /* base = INDEX_BYTES, idx = off << 1 */
 };
 
+static struct hash_table *
+get_range_ht(struct hash_table **range_ht_p)
+{
+   if (!*range_ht_p)
+      *range_ht_p = _mesa_pointer_hash_table_create(NULL);
+   return *range_ht_p;
+}
+
 static bool
 opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
-   struct hash_table *range_ht = data;
+   struct hash_table **range_ht_p = data;
 
    if (load->intrinsic != nir_intrinsic_load_agx &&
        load->intrinsic != nir_intrinsic_load_constant_agx)
@@ -451,8 +459,8 @@ opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
          if (match_byte_halfword_bit_shift(cons.shift, byte_off, has_even_elem,
                                            elem_off, cons.modulo32_ok)) {
             if (has_even_elem &&
-                nir_unsigned_upper_bound(b->shader, range_ht, elem_off) <=
-                   INT32_MAX) {
+                nir_unsigned_upper_bound(b->shader, get_range_ht(range_ht_p),
+                                         elem_off) <= INT32_MAX) {
                off = elem_off;
                addr_kind = NARROW_ADDR_ELEM;
             } else if (has_even_elem) {
@@ -469,8 +477,8 @@ opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
                  match_subword_bit_shift(cons.shift, byte_off, 2u,
                                          cons.modulo32_ok)) {
          off = byte_off;
-         if (nir_unsigned_upper_bound(b->shader, range_ht, byte_off) <=
-             INT32_MAX)
+         if (nir_unsigned_upper_bound(b->shader, get_range_ht(range_ht_p),
+                                      byte_off) <= INT32_MAX)
             addr_kind = NARROW_ADDR_ELEM;
          else
             addr_kind = NARROW_ADDR_BYTE_SHL1;
@@ -533,10 +541,11 @@ opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 bool
 agx_nir_opt_narrow_subword_loads(nir_shader *shader)
 {
-   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *range_ht = NULL;
    bool progress = nir_shader_intrinsics_pass(
-      shader, opt_narrow_subword_load, nir_metadata_control_flow, range_ht);
-   _mesa_hash_table_destroy(range_ht, NULL);
+      shader, opt_narrow_subword_load, nir_metadata_control_flow, &range_ht);
+   if (range_ht)
+      _mesa_hash_table_destroy(range_ht, NULL);
    if (progress)
       nir_opt_dce(shader);
    return progress;

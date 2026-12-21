@@ -214,12 +214,6 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
-bool
-hk_fs2cs_enabled(void)
-{
-   return false;
-}
-
 void
 hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
 {
@@ -869,9 +863,10 @@ test_flush_lists(void)
    util_dynarray_fini(&p);
 }
 
-/* Host-availability flush gating by chip: G17P and M5 take deferred host
- * flushes; G16G keeps hk_cdm_memory_scope_form() for intra-stream VA-alias
- * flushes but must not submit standalone shader-less host-flush streams. */
+/* Host-availability flush gating by chip: G17P, M5, and G18G take deferred
+ * host flushes; G16G keeps hk_cdm_memory_scope_form() for intra-stream
+ * VA-alias flushes but must not submit standalone shader-less host-flush
+ * streams. */
 static void
 test_chip_gating(void)
 {
@@ -889,7 +884,7 @@ test_chip_gating(void)
       {AGX_CHIP_G17S, true, true},
       {AGX_CHIP_G17C, true, true},
       {AGX_CHIP_G17D, true, true},
-      {AGX_CHIP_G18G, false, false},
+      {AGX_CHIP_G18G, true, true},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {

@@ -2131,6 +2131,233 @@ TEST(AGX3VisionOpts, Top2MinRejectsNonScalarCondition)
    ralloc_free(b.shader);
 }
 
+TEST(AGX3VisionOpts, Top2MaxIntegerAnd16Bit)
+{
+   /* 1. 32-bit signed top-2 max + 16-bit unsigned top-2 min both collapse,
+    *    while misordered initializers (init1 < init2 for max) stay untouched. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      const bool is_max = (mode != 1);
+      const unsigned bits = (mode == 1) ? 16u : 32u;
+      const bool bad_init = (mode == 2);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "top2_max_16");
+      nir_def *base =
+         nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+      nir_def *n =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *init1 =
+         mode == 1 ? nir_imm_intN_t(&b, 0xffffu, 16)
+                   : nir_imm_int(&b, bad_init ? 10 : INT32_MIN);
+      nir_def *init2 =
+         mode == 1 ? nir_imm_intN_t(&b, 0xffffu, 16)
+                   : nir_imm_int(&b, bad_init ? 20 : INT32_MIN);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *hdr = nir_loop_first_block(loop);
+
+      nir_phi_instr *phi_i = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b1 = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b2 = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_idx = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi_i->instr, &phi_i->def, 1, 32);
+      nir_def_init(&phi_b1->instr, &phi_b1->def, 1, bits);
+      nir_def_init(&phi_b2->instr, &phi_b2->def, 1, bits);
+      nir_def_init(&phi_idx->instr, &phi_idx->def, 1, 32);
+      nir_phi_instr_add_src(phi_i, pre, zero);
+      nir_phi_instr_add_src(phi_b1, pre, init1);
+      nir_phi_instr_add_src(phi_b2, pre, init2);
+      nir_phi_instr_add_src(phi_idx, pre, zero);
+
+      nir_push_if(&b, nir_ige(&b, &phi_i->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *d = nir_load_global(
+         &b, 1, bits,
+         nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, &phi_i->def, 2))),
+         .access =
+            (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+
+      nir_def *better1 = is_max ? nir_ilt(&b, &phi_b1->def, d)
+                                : nir_ult(&b, d, &phi_b1->def);
+      nir_def *better2 = is_max ? nir_ilt(&b, &phi_b2->def, d)
+                                : nir_ult(&b, d, &phi_b2->def);
+      nir_def *b1_next = nir_bcsel(&b, better1, d, &phi_b1->def);
+      nir_def *b2_next = nir_bcsel(
+         &b, better1, &phi_b1->def, nir_bcsel(&b, better2, d, &phi_b2->def));
+      nir_def *idx_next = nir_bcsel(&b, better1, &phi_i->def, &phi_idx->def);
+      nir_def *i_next = nir_iadd_imm(&b, &phi_i->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(phi_i, latch, i_next);
+      nir_phi_instr_add_src(phi_b1, latch, b1_next);
+      nir_phi_instr_add_src(phi_b2, latch, b2_next);
+      nir_phi_instr_add_src(phi_idx, latch, idx_next);
+      nir_instr_insert(nir_before_block(hdr), &phi_i->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b1->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b2->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_idx->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *out1 = bits == 16 ? nir_u2u32(&b, &phi_b1->def) : &phi_b1->def;
+      nir_def *out2 = bits == 16 ? nir_u2u32(&b, &phi_b2->def) : &phi_b2->def;
+      nir_store_global(&b, nir_vec3(&b, out1, out2, &phi_idx->def), base,
+                       .write_mask = 7);
+      nir_validate_shader(b.shader, "before_top2_max_16");
+
+      EXPECT_EQ(agx_nir_opt_top2_min(b.shader), !bad_init);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after_top2_max_16");
+
+      unsigned bcsels = 0, pri_ops = 0;
+      const nir_op expect_pri = is_max ? nir_op_imax : nir_op_umin;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            bcsels += (op == nir_op_bcsel);
+            pri_ops += (op == expect_pri);
+         }
+      }
+      if (!bad_init) {
+         /* Only idx_next keeps a bcsel; b1 and b2 use min/max directly. */
+         EXPECT_EQ(bcsels, 1u);
+         EXPECT_EQ(pri_ops, 2u);
+      } else {
+         EXPECT_EQ(pri_ops, 0u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, Top2MinMaxFastMathFloatAndStrictRejection)
+{
+   struct {
+      bool is_max;
+      unsigned bits;
+      unsigned fp_ctrl;
+      bool nan_init;
+      bool raw_bcsel;
+      bool expect_opt;
+   } cases[] = {
+      {false, 32, nir_fp_fast_math, false, false, true},
+      {true, 16, nir_fp_fast_math, false, false, true},
+      {false, 32, nir_fp_preserve_inf, false, false, true},
+      {false, 32, nir_fp_preserve_nan, false, false, false},
+      {false, 32, nir_fp_preserve_signed_zero, false, false, false},
+      {true, 32, nir_fp_exact | nir_fp_preserve_sz_inf_nan, false, false, false},
+      {false, 32, nir_fp_fast_math, true, false, false},
+      {false, 32, nir_fp_fast_math, false, true, false},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.fp_ctrl);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "top2_float");
+      nir_def *base =
+         nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+      nir_def *n =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 16);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      float init_val = c.nan_init ? NAN : (c.is_max ? -1e4f : 1e4f);
+      nir_def *init1 = c.bits == 16 ? nir_imm_float16(&b, init_val)
+                                    : nir_imm_float(&b, init_val);
+      nir_def *init2 = c.bits == 16 ? nir_imm_float16(&b, init_val)
+                                    : nir_imm_float(&b, init_val);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *hdr = nir_loop_first_block(loop);
+
+      nir_phi_instr *phi_i = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b1 = nir_phi_instr_create(b.shader);
+      nir_phi_instr *phi_b2 = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi_i->instr, &phi_i->def, 1, 32);
+      nir_def_init(&phi_b1->instr, &phi_b1->def, 1, c.bits);
+      nir_def_init(&phi_b2->instr, &phi_b2->def, 1, c.bits);
+      nir_phi_instr_add_src(phi_i, pre, zero);
+      nir_phi_instr_add_src(phi_b1, pre, init1);
+      nir_phi_instr_add_src(phi_b2, pre, init2);
+
+      nir_push_if(&b, nir_ige(&b, &phi_i->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *d = nir_load_global(
+         &b, 1, c.bits,
+         nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, &phi_i->def, 2))),
+         .access =
+            (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+
+      b.fp_math_ctrl = c.fp_ctrl;
+      nir_def *better1 = c.is_max ? nir_flt(&b, &phi_b1->def, d)
+                                  : nir_flt(&b, d, &phi_b1->def);
+      nir_def *b1_next;
+      nir_def *b2_next;
+      if (c.raw_bcsel) {
+         nir_def *better2 = c.is_max ? nir_flt(&b, &phi_b2->def, d)
+                                     : nir_flt(&b, d, &phi_b2->def);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         b1_next = nir_bcsel(&b, better1, d, &phi_b1->def);
+         b2_next = nir_bcsel(
+            &b, better1, &phi_b1->def, nir_bcsel(&b, better2, d, &phi_b2->def));
+      } else {
+         b1_next = c.is_max ? nir_fmax(&b, d, &phi_b1->def)
+                            : nir_fmin(&b, d, &phi_b1->def);
+         nir_def *b2_else = c.is_max ? nir_fmax(&b, d, &phi_b2->def)
+                                     : nir_fmin(&b, d, &phi_b2->def);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         b2_next = nir_bcsel(&b, better1, &phi_b1->def, b2_else);
+      }
+      nir_def *i_next = nir_iadd_imm(&b, &phi_i->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(phi_i, latch, i_next);
+      nir_phi_instr_add_src(phi_b1, latch, b1_next);
+      nir_phi_instr_add_src(phi_b2, latch, b2_next);
+      nir_instr_insert(nir_before_block(hdr), &phi_i->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b1->instr);
+      nir_instr_insert(nir_before_block(hdr), &phi_b2->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *out1 = c.bits == 16 ? nir_f2f32(&b, &phi_b1->def) : &phi_b1->def;
+      nir_def *out2 = c.bits == 16 ? nir_f2f32(&b, &phi_b2->def) : &phi_b2->def;
+      nir_store_global(&b, nir_vec2(&b, out1, out2), base, .write_mask = 3);
+      nir_validate_shader(b.shader, "before_top2_float");
+
+      EXPECT_EQ(agx_nir_opt_top2_min(b.shader), c.expect_opt);
+      if (c.expect_opt && (c.fp_ctrl & nir_fp_preserve_inf)) {
+         unsigned checked = 0;
+         bool saw_flt = false;
+         nir_foreach_block(blk, b.impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_flt || alu->op == nir_op_fmin ||
+                   alu->op == nir_op_fmax) {
+                  EXPECT_TRUE(alu->fp_math_ctrl & nir_fp_preserve_inf);
+                  saw_flt |= (alu->op == nir_op_flt);
+                  checked++;
+               }
+            }
+         }
+         EXPECT_TRUE(saw_flt);
+         EXPECT_GE(checked, 4u);
+      }
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after_top2_float");
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(AGX3VisionOpts, SharedIndexSortNegativeNonSort)
 {
    /* A non-sort compute shader must remain untouched by agx_nir_opt_shared_index_sort. */

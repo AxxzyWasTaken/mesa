@@ -325,7 +325,7 @@ build_ssbo_vs(enum agx_chip chip)
 }
 
 static nir_shader *
-build_bda_vs(void)
+build_bda_vs(bool write)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "bda vs");
@@ -337,6 +337,8 @@ build_bda_vs(void)
    nir_deref_instr *deref = nir_build_deref_cast_with_alignment(
       &b, nir_iadd(&b, ptr, off), nir_var_mem_global, glsl_vec4_type(), 0, 16, 0);
    emit_pos_out(&b, nir_load_deref(&b, deref));
+   if (write)
+      nir_store_deref(&b, deref, nir_imm_vec4(&b, 0, 0, 0, 1), 0xf);
    return b.shader;
 }
 
@@ -612,6 +614,7 @@ check_chip(enum agx_chip chip)
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
 
       struct hk_api_shader *copy = round_trip(&f, vs);
+      CHECK(vs->cover_no_physical && copy->cover_no_physical);
       CHECK(!copy->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
       CHECK(copy->variants[HK_VS_VARIANT_HW].info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
@@ -698,10 +701,14 @@ check_chip(enum agx_chip chip)
       free(ssbo_layout);
    }
 
-   /* 5. BDA / physical storage buffer read VS -> true. */
-   {
-      struct hk_api_shader *vs = compile_vs_via_ops(&f, build_bda_vs(), NULL);
+   /* 5. Conservatively exclude physical pointers, even a read-only one.
+    * A cached physical store must still disqualify addressable slabs. */
+   for (unsigned write = 0; write < 2; ++write) {
+      struct hk_api_shader *vs = compile_vs_via_ops(&f, build_bda_vs(write), NULL);
       CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      struct hk_api_shader *copy = round_trip(&f, vs);
+      CHECK(!vs->cover_no_physical && !copy->cover_no_physical);
+      hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
    }
 

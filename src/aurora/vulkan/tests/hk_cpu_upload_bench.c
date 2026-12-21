@@ -207,7 +207,8 @@ correctness(struct fixture *f)
    cmd->state.gfx.draw_params = 0x600000;
    cmd->state.gfx.g17p_draw_params_host_valid = false;
    hk_cmd_upload_draw_params(cmd, (uint32_t)-7, 3);
-   CHECK(cmd->state.gfx.draw_params != 0x600000);
+   CHECK(cmd->state.gfx.draw_params == params);
+   CHECK(cmd->state.gfx.g17p_draw_params_host_valid);
    hk_cmd_upload_draw_params(cmd, 9, 4);
    CHECK(data[0] == (uint32_t)-7 && data[1] == 3);
    hk_cmd_upload_draw_id(cmd, 65535);
@@ -962,8 +963,10 @@ reuse_correctness(struct fixture *f)
    const uint64_t compute = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    CHECK(compute != root);
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == compute);
-   /* A shader switch must not reuse a shorter root allocation. Test the
-    * copied prefix, omitted footer, reuse, expansion and contraction. */
+   /* A shader switch must not reuse a shorter root allocation, while a
+    * narrower shader may reuse an already-uploaded wider root preserving its
+    * uploaded size. Test contraction reuse, fresh prefix upload, reuse, and
+    * expansion. */
    struct hk_api_shader *cs = calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, false));
    CHECK(cs);
    cs->vk.stage = MESA_SHADER_COMPUTE;
@@ -972,20 +975,30 @@ reuse_correctness(struct fixture *f)
    const size_t small_B = 64;
    cs->variants[0].root_descriptor_size = small_B;
    cd->root.push[0] = 0x78;
+   /* Contraction from full compute root reuses the wider upload. */
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == compute);
+   CHECK(cd->uploaded_root_size == sizeof(cd->root));
+   /* Mutating the prefix forces a fresh small_B upload. */
+   cd->root.sets[0] ^= 1;
    uint64_t small = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    CHECK(small != compute && cd->uploaded_root_size == small_B);
    CHECK(memcmp(cd->uploaded_root.cpu, &cd->root, small_B) == 0);
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == small);
+   /* Expansion must not reuse the shorter root allocation. */
    cs->variants[0].root_descriptor_size = sizeof(cd->root);
    uint64_t full = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    CHECK(full != small && cd->uploaded_root_size == sizeof(cd->root));
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == full);
+   /* Contraction back to small_B reuses full and keeps its uploaded size. */
    cs->variants[0].root_descriptor_size = small_B;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) != full);
-   CHECK(cd->uploaded_root_size == small_B);
+   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE) == full);
+   CHECK(cd->uploaded_root_size == sizeof(cd->root));
    /* Alternate compute variants (identity_copy4, im2col_vec4, depthwise_vec4,
     * byte_stencil) upload their own measured prefix rather than the bound API
     * shader's. */
+   cd->generation++;
+   small = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   CHECK(cd->uploaded_root_size == small_B);
    struct hk_shader alt_cs = {.root_descriptor_size = small_B * 2};
    cs->depthwise_vec4 = &alt_cs;
    const uint64_t alt_large = hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4);
@@ -993,7 +1006,7 @@ reuse_correctness(struct fixture *f)
    CHECK(hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4) == alt_large);
    alt_cs.root_descriptor_size = small_B / 2;
    const uint64_t alt_small = hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4);
-   CHECK(alt_small != alt_large && cd->uploaded_root_size == small_B / 2);
+   CHECK(alt_small == alt_large && cd->uploaded_root_size == small_B * 2);
    alt_cs.root_descriptor_size = 0;
    CHECK(hk_cmd_buffer_upload_compute_root(cmd, cs->depthwise_vec4) != alt_small);
    CHECK(cd->uploaded_root_size == sizeof(cd->root));
@@ -1037,6 +1050,7 @@ reuse_correctness(struct fixture *f)
     * and native-encoding M3 paths, and an unmeasured shader the whole table. */
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
       f->dev.dev.chip = chip;
+      cd->generation++;
       cs->variants[0].root_descriptor_size = small_B;
       CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
       CHECK(cd->uploaded_root_size == small_B);
@@ -1055,10 +1069,12 @@ reuse_correctness(struct fixture *f)
       ALIGN_POT(hk_root_descriptor_offset(push) + 64, 16);
    for (unsigned i = 0; i < ARRAY_SIZE(trimmed_chips); ++i) {
       f->dev.dev.chip = trimmed_chips[i];
+      cd->generation++;
       CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
       CHECK(cd->uploaded_root_size == small_B);
 
       /* Graphics root trimming + growth detection on HAL200 and M5. */
+      desc->generation++;
       f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
       f->fs_api->variants[0].root_descriptor_size =
          ALIGN_POT(hk_root_descriptor_offset(push), 16);
@@ -1089,21 +1105,15 @@ reuse_correctness(struct fixture *f)
     * trim graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
-   f->dev.dev.chip = AGX_CHIP_G15G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G15S;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G13G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G14G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
-   f->dev.dev.chip = AGX_CHIP_G18G;
-   CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == gfx_small_B);
+   const enum agx_chip extra_trim_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_trim_chips); ++i) {
+      f->dev.dev.chip = extra_trim_chips[i];
+      desc->generation++;
+      CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
+      CHECK(desc->uploaded_root_size == gfx_small_B);
+   }
 
    f->dev.dev.chip = AGX_CHIP_G17P;
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = 0;
@@ -1164,8 +1174,8 @@ reuse_correctness(struct fixture *f)
    f->fs_api->variants[0].info.agx3_combined_sampler_valid = false;
 
    const enum agx_chip upload_reuse_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1177,10 +1187,22 @@ reuse_correctness(struct fixture *f)
       CHECK(cmd->state.gfx.draw_params == params);
       CHECK(cmd->state.upload_stats.draw_param_uploads == 1);
       CHECK(cmd->state.upload_stats.draw_param_reuses == 1);
-      /* Indirect draw invalidation forces a fresh direct upload. */
+      /* An indirect draw leaves stale matching host values. Restore the
+       * direct address without reading or reusing the indirect pointer. */
+      const uint32_t params_off = cmd->uploader.main.offset;
+      cmd->state.gfx.draw_params = 0x600000;
       cmd->state.gfx.g17p_draw_params_host_valid = false;
       hk_cmd_upload_draw_params(cmd, 7, 3);
+      CHECK(cmd->state.gfx.draw_params == params);
+      CHECK(cmd->state.gfx.g17p_draw_params_host_valid);
+      CHECK(cmd->uploader.main.offset == params_off);
+      CHECK(cmd->state.upload_stats.draw_param_reuses == 2);
+
+      /* (7, 5) hashes to the same slot as (7, 3). */
+      cmd->state.gfx.g17p_draw_params_host_valid = false;
+      hk_cmd_upload_draw_params(cmd, 7, 5);
       CHECK(cmd->state.gfx.draw_params != params);
+      CHECK(cmd->state.upload_stats.draw_param_uploads == 2);
       const uint64_t params2 = cmd->state.gfx.draw_params;
       hk_cmd_upload_draw_params(cmd, 7, 4);
       CHECK(cmd->state.gfx.draw_params != params2);
@@ -1192,8 +1214,23 @@ reuse_correctness(struct fixture *f)
       CHECK(cmd->state.gfx.draw_id_ptr == id);
       CHECK(cmd->state.upload_stats.draw_id_uploads == 1);
       CHECK(cmd->state.upload_stats.draw_id_reuses == 1);
-      hk_cmd_upload_draw_id(cmd, 1235);
+      /* A shader without DrawID drops the current binding. */
+      const uint32_t id_off = cmd->uploader.main.offset;
+      cmd->state.gfx.draw_id_ptr = 0;
+      cmd->state.gfx.g17p_draw_id_host_valid = false;
+      hk_cmd_upload_draw_id(cmd, 1234);
+      CHECK(cmd->state.gfx.draw_id_ptr == id);
+      CHECK(cmd->state.gfx.g17p_draw_id_host_valid);
+      CHECK(cmd->uploader.main.offset == id_off);
+      CHECK(cmd->state.upload_stats.draw_id_reuses == 2);
+
+      cmd->state.gfx.g17p_draw_id_host_valid = false;
+      hk_cmd_upload_draw_id(cmd, 1234 + ARRAY_SIZE(cmd->draw_id_cache));
       CHECK(cmd->state.gfx.draw_id_ptr != id);
+      CHECK(cmd->state.upload_stats.draw_id_uploads == 2);
+      const uint64_t id2 = cmd->state.gfx.draw_id_ptr;
+      hk_cmd_upload_draw_id(cmd, 1235);
+      CHECK(cmd->state.gfx.draw_id_ptr != id2);
 
       const uint64_t data = hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
       CHECK(data != 0);
@@ -1218,9 +1255,13 @@ reuse_correctness(struct fixture *f)
    reset(f);
    CHECK(cmd->state.gfx.descriptors.uploaded_root.gpu == 0);
    CHECK(cmd->state.constant_data[MESA_SHADER_VERTEX].id == 0);
+   /* A new recording must upload even the last keys of the previous one. */
    CHECK(!cmd->state.gfx.g17p_draw_params_host_valid);
-   hk_cmd_upload_draw_params(cmd, 7, 3);
+   CHECK(!cmd->state.gfx.g17p_draw_id_host_valid);
+   hk_cmd_upload_draw_id(cmd, 1235);
+   hk_cmd_upload_draw_params(cmd, 7, 4);
    hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
+   CHECK(cmd->state.upload_stats.draw_id_uploads == 1);
    CHECK(cmd->state.upload_stats.draw_param_uploads == 1);
    CHECK(cmd->state.upload_stats.constant_uploads == 1);
 

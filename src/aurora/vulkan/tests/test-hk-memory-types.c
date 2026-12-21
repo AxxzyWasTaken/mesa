@@ -27,9 +27,10 @@ __wrap_agx_bo_import(struct agx_device *dev, int fd)
    return &shared_bo;
 }
 
+/* expect_force_vendor is 0 when no force_vk_vendor override applies. */
 static void
 test_memory_types(const char *app, const char *engine, bool expect_dev_local,
-                  uint32_t expect_vendor)
+                  uint32_t expect_force_vendor, uint32_t expect_vendor_id)
 {
    struct hk_instance instance = {0};
    struct hk_physical_device pdev = {0};
@@ -46,7 +47,7 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
       .engineName = engine,
    };
    hk_parse_dri_options(&instance.drirc, &params);
-   assert(instance.drirc.debug.force_vk_vendor == expect_vendor);
+   assert(instance.drirc.debug.force_vk_vendor == expect_force_vendor);
 
    hk_init_memory_types(&pdev, 0);
    assert(pdev.mem_type_count == (expect_dev_local ? 3 : 2));
@@ -65,6 +66,7 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    struct vk_features features = {0};
    struct vk_properties dev_props = {0};
    hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+   assert(dev_props.vendorID == expect_vendor_id);
    assert(dev_props.identicalMemoryTypeRequirements == !expect_dev_local);
 
    if (expect_dev_local) {
@@ -115,25 +117,78 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
 int
 main(void)
 {
-   /* Verify the executable="RDR2.exe" split in a fresh process before
-    * xmlconfig caches execname for the parent test binary. */
+   /* Verify an RDR2.exe executable override selects no per-app rule;
+    * Apple's PCI vendor ID (0x106b) is the default. Run in a fresh process
+    * before xmlconfig caches execname for the parent test binary. */
    pid_t pid = fork();
    assert(pid >= 0);
    if (pid == 0) {
       assert(setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE", "RDR2.exe", 1) == 0);
-      test_memory_types(NULL, NULL, false, 0x106b);
-      test_memory_types("RDR2.exe", "vkd3d", false, 0x106b);
-      test_memory_types("Red Dead Redemption 2", "SGA", true, 0x106b);
+      test_memory_types(NULL, NULL, false, 0, 0x106b);
+      test_memory_types("RDR2.exe", "vkd3d", false, 0, 0x106b);
+      test_memory_types("Red Dead Redemption 2", "SGA", true, 0, 0x106b);
       _exit(0);
    }
    int status = 0;
    assert(waitpid(pid, &status, 0) == pid);
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
-   test_memory_types("Other game", "vkd3d-proton", false, 0);
-   test_memory_types("Test Red Dead Redemption 2", "SGA", false, 0);
-   test_memory_types("Red Dead Redemption 2 Demo", "SGA", false, 0);
-   test_memory_types("Red Dead Redemption 2", "SGA", true, 0);
+   /* Verify force_vk_vendor still overrides the default Apple PCI vendor ID,
+    * including restoring VK_VENDOR_ID_MESA (0x10005 = 65541). */
+   pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      assert(setenv("force_vk_vendor", "4098", 1) == 0);
+      test_memory_types("Other game", "vkd3d-proton", false, 0x1002, 0x1002);
+      _exit(0);
+   }
+   status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+   pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      assert(setenv("force_vk_vendor", "65541", 1) == 0);
+      test_memory_types("Other game", "vkd3d-proton", false,
+                        VK_VENDOR_ID_MESA, VK_VENDOR_ID_MESA);
+      _exit(0);
+   }
+   status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+   /* Verify ggml-vulkan keeps hk_report_honeykrisp_driver_id while inheriting
+    * the default Apple PCI vendor ID. */
+   {
+      struct hk_instance instance = {0};
+      struct hk_physical_device pdev = {0};
+      pdev.vk.instance = &instance.vk;
+      pdev.dev.chip = AGX_CHIP_G13G;
+      strcpy(pdev.dev.name, "test");
+
+      const driConfigFileParseParams params = {
+         .driverName = "hk",
+         .applicationName = "ggml-vulkan",
+      };
+      hk_parse_dri_options(&instance.drirc, &params);
+      assert(instance.drirc.debug.force_vk_vendor == 0);
+      assert(instance.drirc.misc.report_honeykrisp_driver_id);
+
+      struct vk_features features = {0};
+      struct vk_properties dev_props = {0};
+      hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+      assert(dev_props.vendorID == 0x106b);
+      assert(dev_props.driverID == VK_DRIVER_ID_MESA_HONEYKRISP);
+
+      driDestroyOptionCache(&instance.drirc.options);
+      driDestroyOptionInfo(&instance.drirc.available_options);
+   }
+
+   test_memory_types("Other game", "vkd3d-proton", false, 0, 0x106b);
+   test_memory_types("Test Red Dead Redemption 2", "SGA", false, 0, 0x106b);
+   test_memory_types("Red Dead Redemption 2 Demo", "SGA", false, 0, 0x106b);
+   test_memory_types("Red Dead Redemption 2", "SGA", true, 0, 0x106b);
 
    /* On drm/aurora (aurora_v2 != NULL), pure DEVICE_LOCAL is always exposed at
     * index 0 in strict-subset order, and external dma-buf/HOST_TRANSFER
@@ -173,6 +228,7 @@ main(void)
       struct vk_features features = {0};
       struct vk_properties dev_props = {0};
       hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
+      assert(dev_props.vendorID == 0x106b);
       assert(!dev_props.identicalMemoryTypeRequirements);
 
       VkMemoryFdPropertiesKHR props = {

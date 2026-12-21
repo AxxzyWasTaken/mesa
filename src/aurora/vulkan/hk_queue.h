@@ -312,6 +312,9 @@ struct hk_queue {
     * vk_queue_lock(): avoids repeating drmSyncobjQuery() across lazy-twin,
     * host-qreset, and submit-body wait checks for the same submit wait list. */
    bool waits_known_internal_active;
+   struct hk_cover_shadow *cover_pending;
+   const struct vk_queue_submit *cover_submit;
+   bool cover_inputs_ready; /* No pending host or external dependencies. */
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
 
@@ -625,35 +628,30 @@ hk_queue_sibling_compute_supported(const struct agx_device *dev,
  * vkCmdCopyQueryPoolResults streams asynchronously on a per-queue host-CPU
  * worker thread instead of stalling the GPU compute queue. */
 static inline bool
-hk_queue_host_qcopy_supported(const struct agx_device *dev,
-                              bool host_qcopy_enabled)
+hk_queue_host_qcopy_supported(const struct agx_device *dev)
 {
-   return host_qcopy_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_SYNC) && agx_chip_is_admitted(dev->chip);
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_SYNC) &&
+          agx_chip_is_admitted(dev->chip);
 }
 
 /* Whether a device may elide pure VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool
- * command buffers and control streams on the host (controlled by
- * HK_HOST_QRESET, default enabled on NO_QUERY_ACCESS devices). */
+ * command buffers and control streams on the host (enabled on
+ * NO_QUERY_ACCESS devices). */
 static inline bool
-hk_queue_host_qreset_supported(const struct agx_device *dev,
-                               bool host_qreset_enabled)
+hk_queue_host_qreset_supported(const struct agx_device *dev)
 {
-   return host_qreset_enabled && !dev->is_virtio &&
-          !(dev->debug & AGX_DBG_TRACE) &&
+   return !dev->is_virtio && !(dev->debug & AGX_DBG_TRACE) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
 /* Whether a device may pack aliased end-timestamps onto a producing stream and
  * fall back to queue->ts_carrier_bo carriers when host qcopy cannot satisfy a
- * consumer (controlled by HK_TS_ALIAS_PACK, default enabled). */
+ * consumer. */
 static inline bool
 hk_queue_ts_alias_pack_supported(const struct agx_device *dev,
-                                 bool host_qcopy_enabled,
-                                 bool ts_alias_pack_env)
+                                 bool host_qcopy_enabled)
 {
-   return ts_alias_pack_env && host_qcopy_enabled &&
-          hk_ts_carrier_supported(dev->chip) &&
+   return host_qcopy_enabled && hk_ts_carrier_supported(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 

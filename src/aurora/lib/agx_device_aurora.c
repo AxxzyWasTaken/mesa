@@ -298,11 +298,13 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
               agx_aurora_v2_narrows_render_prior(info.feat_compat)) {
       /* A HAL200 kernel reports exact render prefixes and attachment lists
        * only while its queues may run renders on two render pairs. Ask for
-       * whole-attachment renders then, so that prefixes past disjoint renders
-       * can be narrowed (agx_aurora_v2_submit()): with a prefix of one, every
-       * dependent render waits for the other pair as well. The packet flag
-       * stays HAL300's. */
-      f |= DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
+       * whole-attachment renders and shader-write markers then, so that
+       * prefixes past disjoint renders can be narrowed without skipping
+       * memory-writing shaders (agx_aurora_v2_submit()): with a prefix of one,
+       * every dependent render waits for the other pair as well. Both packet
+       * flags stay HAL300's. */
+      f |= DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
+           DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS;
    }
    /* Where the kernel's kicks wait in firmware for other queues' compute once
     * its stream ends with the memory-scoped flush, which the kernel reports
@@ -355,6 +357,24 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
    if (info.feat_compat & DRM_AURORA_FEAT_ZLS_DEPTH_ONLY)
       f |= DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
+   /* HAL400 (G18G) writes ppp_multisamplectl (0x10019) directly without
+    * restricting sample positions and forces depth store (bit 19) on partial
+    * renders whenever depth_base != 0. Kernels reporting a 128 KiB tile buffer
+    * (aurora-silicon/linux#7044) also admit 40/56/72 B 1x native mixed tiles
+    * and 96 KiB (48 B/sample) layered 2x/4x MSAA tiles with scaled
+    * isp_sample_ctrl. */
+   if (info.hal_generation >= 400) {
+      f |= DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS |
+           DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE;
+      if (info.max_tile_buffer_bytes >= 131072) {
+         f |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES |
+              DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B;
+      }
+   }
+   if (info.feat_compat & DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES)
+      f |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   if (info.feat_compat & DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH)
+      f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
    p->features = f;
 
    return sizeof(*p);
@@ -1493,16 +1513,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rflags |= DRM_AURORA_RENDER_DBIAS_IS_INT;
          if (r.flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES)
             rflags |= DRM_AURORA_RENDER_FEW_PRIMITIVES;
-         if (r.flags & DRM_ASAHI_RENDER_SHADER_WRITES)
+         /* HAL200 kernels refuse both flags, which this backend asks for there
+          * only to narrow prefixes (render_footprint_from_cmd()). */
+         const bool hal200 =
+            st->info.hal_generation >= 200 && st->info.hal_generation < 300;
+         if ((r.flags & DRM_ASAHI_RENDER_SHADER_WRITES) && !hal200)
             rflags |= DRM_AURORA_RENDER_SHADER_WRITES;
          if (r.flags & DRM_ASAHI_RENDER_VERTEX_SCRATCH)
             rflags |= DRM_AURORA_RENDER_VERTEX_SCRATCH;
          if (r.flags & DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING)
             rflags |= DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
-         /* HAL200 kernels refuse the flag, which this backend asks for there
-          * only to narrow prefixes (render_footprint_from_cmd()). */
-         if ((r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) &&
-             (st->info.hal_generation < 200 || st->info.hal_generation >= 300))
+         if ((r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) && !hal200)
             rflags |= DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
          if (r.flags & DRM_ASAHI_RENDER_MESH_OUTPUT)
             rflags |= DRM_AURORA_RENDER_MESH_OUTPUT;
@@ -1649,6 +1670,53 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rres_sub.size_bytes = rres_sz;
             total_sz += rres_sz;
          }
+         struct {
+            struct drm_aurora_sub_hdr hdr;
+            struct drm_aurora_g18_render_resources res;
+         } g18_rres_sub;
+         size_t g18_rres_sz = 0;
+         if (r.flags & DRM_ASAHI_RENDER_G18_RESOURCES) {
+            if (!(st->info.feat_compat &
+                  DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH)) {
+               errno = EOPNOTSUPP;
+               ret = -1;
+               break;
+            }
+            if (rres_count ||
+                (r.flags & (DRM_ASAHI_RENDER_STAGE_PREFIXES |
+                            DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS)) ||
+                hdr.size != sizeof(struct drm_asahi_cmd_render_g18)) {
+               errno = EINVAL;
+               ret = -1;
+               break;
+            }
+            struct drm_asahi_g18_render_resources in;
+            memcpy(&in,
+                   ptr + offsetof(struct drm_asahi_cmd_render_g18, resources),
+                   sizeof(in));
+            memset(&g18_rres_sub, 0, sizeof(g18_rres_sub));
+            g18_rres_sub.hdr.type = DRM_AURORA_SUB_G18_RENDER_RESOURCES;
+            g18_rres_sub.hdr.count = 1;
+            g18_rres_sub.hdr.size_bytes = sizeof(g18_rres_sub);
+            g18_rres_sub.res = (struct drm_aurora_g18_render_resources){
+               .version = in.version,
+               .flags = in.flags,
+               .vertex_registers_16 = in.vertex_registers_16,
+               .vertex_scratch_bytes = in.vertex_scratch_bytes,
+               .vertex_staging_16 = in.vertex_staging_16,
+               .fragment_registers_16 = in.fragment_registers_16,
+               .fragment_scratch_bytes = in.fragment_scratch_bytes,
+               .fragment_staging_16 = in.fragment_staging_16,
+            };
+            memcpy(g18_rres_sub.res.tile_registers_16, in.tile_registers_16,
+                   sizeof(g18_rres_sub.res.tile_registers_16));
+            memcpy(g18_rres_sub.res.tile_staging_16, in.tile_staging_16,
+                   sizeof(g18_rres_sub.res.tile_staging_16));
+            memcpy(g18_rres_sub.res.reserved, in.reserved,
+                   sizeof(g18_rres_sub.res.reserved));
+            g18_rres_sz = sizeof(g18_rres_sub);
+            total_sz += g18_rres_sz;
+         }
          total_sz += fatt.hdr.size_bytes;
          struct agx_aurora_v2_ray_sub rq_sub;
          const ssize_t rq_sz =
@@ -1692,6 +1760,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, rres_progs, rres_sz - sizeof(rres_sub));
             }
          }
+         if (g18_rres_sz)
+            agx_aurora_v2_ring_write(q, &g18_rres_sub, g18_rres_sz);
          agx_aurora_v2_write_attachments(q, &fatt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
@@ -1788,6 +1858,52 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             res_sub.size_bytes = res_sz;
             total_sz += res_sz;
          }
+         struct {
+            struct drm_aurora_sub_hdr hdr;
+            struct drm_aurora_g18_compute_resources res;
+         } g18_res_sub;
+         size_t g18_res_sz = 0;
+         if (c.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) {
+            if (!(st->info.feat_compat &
+                  DRM_AURORA_FEAT_G18_COMPUTE_RESOURCES)) {
+               errno = EOPNOTSUPP;
+               ret = -1;
+               break;
+            }
+            if (res_count ||
+                hdr.size != sizeof(struct drm_asahi_cmd_compute_g18)) {
+               errno = EINVAL;
+               ret = -1;
+               break;
+            }
+            struct drm_asahi_g18_compute_resources in;
+            memcpy(&in,
+                   ptr + offsetof(struct drm_asahi_cmd_compute_g18, resources),
+                   sizeof(in));
+            memset(&g18_res_sub, 0, sizeof(g18_res_sub));
+            g18_res_sub.hdr.type = DRM_AURORA_SUB_G18_COMPUTE_RESOURCES;
+            g18_res_sub.hdr.count = 1;
+            g18_res_sub.hdr.size_bytes = sizeof(g18_res_sub);
+            g18_res_sub.res = (struct drm_aurora_g18_compute_resources){
+               .version = in.version,
+               .flags = in.flags,
+               .registers_16 = in.registers_16,
+               .scratch_bytes = in.scratch_bytes,
+               .spectpr_scratch_bytes = in.spectpr_scratch_bytes,
+               .staging_16 = in.staging_16,
+               .constant_registers_16 = in.constant_registers_16,
+               .constant_scratch_bytes = in.constant_scratch_bytes,
+               .constant_staging_16 = in.constant_staging_16,
+               .local_bytes = in.local_bytes,
+               .imageblock_stride = in.imageblock_stride,
+               .variable_shared_bytes = in.variable_shared_bytes,
+               .local_size = {in.local_size[0], in.local_size[1],
+                              in.local_size[2]},
+               .reserved = in.reserved,
+            };
+            g18_res_sz = sizeof(g18_res_sub);
+            total_sz += g18_res_sz;
+         }
          total_sz += catt.hdr.size_bytes;
          struct agx_aurora_v2_ray_sub rq_sub;
          const ssize_t rq_sz =
@@ -1837,6 +1953,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
+         if (g18_res_sz)
+            agx_aurora_v2_ring_write(q, &g18_res_sub, g18_res_sz);
          agx_aurora_v2_write_attachments(q, &catt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);

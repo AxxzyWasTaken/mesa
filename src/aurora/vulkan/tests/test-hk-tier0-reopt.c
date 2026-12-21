@@ -16,6 +16,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/vulkan/hk_device.h"
+#include "aurora/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 
@@ -29,6 +30,43 @@ check_cond(bool cond, const char *expr, int line)
 }
 
 #define CHECK(cond) check_cond((cond), #cond, __LINE__)
+
+static void
+test_tier0_reopt_policy(void)
+{
+   const struct vk_app_info game = {
+      .app_name = "Game",
+      .engine_name = "DXVK",
+   };
+   const struct vk_app_info unnamed = {0};
+   const char *const names[] = {
+      "fossilize_replay",
+      "fossilize-replay",
+      "Fossilize",
+      "Fossilize-Replay",
+   };
+
+   unsetenv("HK_TIER0_REOPT");
+   CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
+   CHECK(hk_device_tier0_reopt_requested(&unnamed, NULL));
+   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize-replay-helper"));
+   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize_capture"));
+   for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
+      const struct vk_app_info app = {.app_name = names[i]};
+      const struct vk_app_info engine = {.engine_name = names[i]};
+      CHECK(!hk_device_tier0_reopt_requested(&game, names[i]));
+      CHECK(!hk_device_tier0_reopt_requested(&app, NULL));
+      CHECK(!hk_device_tier0_reopt_requested(&engine, "wrapper"));
+   }
+
+   setenv("HK_TIER0_REOPT", "1", 1);
+   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
+   CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
+   setenv("HK_TIER0_REOPT", "0", 1);
+   CHECK(!hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
+   CHECK(!hk_device_tier0_reopt_requested(&game, "game.exe"));
+   unsetenv("HK_TIER0_REOPT");
+}
 
 static void
 test_tier0_reopt_chip_matrix(void)
@@ -135,12 +173,40 @@ test_fast_compile_cross_chip(void)
    }
 }
 
+static void
+test_texture_loop(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "tier0_texture_loop");
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT), "tex");
+   nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_txf(&b, idx, .texture_deref = deref);
+   nir_txf(&b, nir_iadd_imm(&b, idx, 1), .texture_deref = deref);
+   CHECK(!hk_compute_has_texture_loop(b.shader));
+
+   nir_push_loop(&b);
+   nir_push_if(&b, nir_ine_imm(&b, idx, 0));
+   nir_txf(&b, idx, .texture_deref = deref);
+   CHECK(!hk_compute_has_texture_loop(b.shader));
+   nir_txf(&b, nir_iadd_imm(&b, idx, 1), .texture_deref = deref);
+   nir_pop_if(&b, NULL);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, NULL);
+   CHECK(hk_compute_has_texture_loop(b.shader));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+   test_tier0_reopt_policy();
    test_tier0_reopt_chip_matrix();
    test_fast_compile_cross_chip();
+   test_texture_loop();
    glsl_type_singleton_decref();
    puts("PASS hk_tier0_reopt");
    return 0;

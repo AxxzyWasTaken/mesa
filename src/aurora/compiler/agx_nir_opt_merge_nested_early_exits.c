@@ -1213,6 +1213,33 @@ collect_hoist_order(nir_instr *instr, nir_loop *loop,
 }
 
 static bool
+cond_can_have_multi_cmp_guard(nir_def *cond)
+{
+   if (cond->bit_size != 1 || cond->num_components != 1)
+      return false;
+   nir_instr *instr = nir_def_instr(cond);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_bcsel:
+   case nir_op_ior:
+   case nir_op_iand:
+   case nir_op_inot:
+      return true;
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_ieq:
+   case nir_op_ine:
+      return alu->src[0].src.ssa->bit_size == 1;
+   default:
+      return false;
+   }
+}
+
+static bool
 hoist_guard_bit_in_loop(nir_loop *loop)
 {
    if (!nir_loop_has_back_edge(loop))
@@ -1234,6 +1261,10 @@ hoist_guard_bit_in_loop(nir_loop *loop)
           nir_block_ends_in_break(nir_if_last_else_block(nif)))
          continue;
 
+      if (!cond_can_have_multi_cmp_guard(nif->condition.ssa) ||
+          nir_block_dominates(nir_def_instr(nif->condition.ssa)->block, pre))
+         continue;
+
       /* Walk down the 1-bit bcsel/ior/iand chain from nif->condition to find
        * the maximal loop-invariant 1-bit root sub-expression. */
       struct util_dynarray worklist;
@@ -1242,6 +1273,7 @@ hoist_guard_bit_in_loop(nir_loop *loop)
 
       void *mem_ctx = ralloc_context(NULL);
       struct hash_table *seen_roots = _mesa_pointer_hash_table_create(mem_ctx);
+      struct hash_table *visited = _mesa_pointer_hash_table_create(mem_ctx);
       unsigned hoisted_roots = 0;
 
       while (util_dynarray_num_elements(&worklist, nir_def *) > 0 &&
@@ -1255,7 +1287,7 @@ hoist_guard_bit_in_loop(nir_loop *loop)
          if (nir_block_dominates(instr->block, pre))
             continue;
 
-         struct hash_table *visited = _mesa_pointer_hash_table_create(mem_ctx);
+         _mesa_hash_table_clear(visited, NULL);
          unsigned cmp_count = 0;
          if (cur->bit_size == 1 && cur->num_components == 1 &&
              guard_instr_hoistable(instr, loop, visited, &cmp_count) &&
@@ -1367,12 +1399,43 @@ hoist_guard_bits_in_list(struct exec_list *cf_list)
    return progress;
 }
 
+static bool
+cf_list_has_loop_with_non_break_if(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_loop_with_non_break_if(&nif->then_list) ||
+             cf_list_has_loop_with_non_break_if(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         foreach_list_typed(nir_cf_node, child, node, &loop->body) {
+            if (child->type == nir_cf_node_if) {
+               nir_if *nif = nir_cf_node_as_if(child);
+               if (!nir_block_ends_in_break(nir_if_last_then_block(nif)) &&
+                   !nir_block_ends_in_break(nir_if_last_else_block(nif)) &&
+                   cond_can_have_multi_cmp_guard(nif->condition.ssa))
+                  return true;
+            }
+         }
+         if (cf_list_has_loop_with_non_break_if(&loop->body))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_hoist_loop_invariant_guard_bits(nir_shader *shader)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_loop_with_non_break_if(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_metadata_require(impl, nir_metadata_dominance);
       if (hoist_guard_bits_in_list(&impl->body)) {
          nir_progress(true, impl, nir_metadata_control_flow);

@@ -29,6 +29,7 @@ enum rq_test_kind {
    RQ_CANDIDATE_LOAD_ONLY,
    RQ_SINGLE_STEP_PROCEED,
    RQ_MIXED_TWO_QUERIES,
+   RQ_REINITIALIZED,
 };
 
 static nir_shader *
@@ -48,8 +49,9 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *as = nir_imm_int64(&b, 0x100000000ull);
-   nir_def *flags = dynamic_flags ? nir_iand_imm(&b, gid, 0x1ffu)
-                                  : nir_imm_int(&b, const_flags);
+   nir_def *flags = nir_imm_int(&b, const_flags);
+   if (dynamic_flags)
+      flags = nir_ior(&b, nir_iand_imm(&b, gid, 0xffu), flags);
    nir_def *mask = nir_imm_int(&b, 0xff);
    nir_def *origin = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
    nir_def *dir = nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f);
@@ -58,7 +60,15 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 
    nir_rq_initialize(&b, &qd->def, as, flags, mask, origin, tmin, dir, tmax);
 
-   if (kind == RQ_SINGLE_STEP_PROCEED) {
+   if (kind == RQ_REINITIALIZED) {
+      /* One possible initializer allows procedural hits. */
+      nir_push_if(&b, nir_ieq_imm(&b, gid, 0));
+      nir_rq_initialize(&b, &qd->def, as, nir_imm_int(&b, 1), mask,
+                        origin, tmin, dir, tmax);
+      nir_pop_if(&b, NULL);
+   }
+
+   if (kind == RQ_SINGLE_STEP_PROCEED || kind == RQ_REINITIALIZED) {
       (void)nir_rq_proceed(&b, 1, &qd->def);
    } else {
       nir_push_loop(&b);
@@ -137,10 +147,11 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 }
 
 static void
-check_compact_lowering(uint32_t flags, uint32_t expected_control,
+check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
+                       uint32_t expected_control,
                        bool load_instance_and_uv, bool load_positions)
 {
-   nir_shader *nir = build_rq_shader(RQ_EMPTY_LOOP, flags, false,
+   nir_shader *nir = build_rq_shader(kind, flags, false,
                                      load_instance_and_uv, load_positions);
    CHECK(agx3b_nir_ray_query_can_use_compact_scs(nir, load_positions));
    if (load_positions)
@@ -225,7 +236,11 @@ static void
 check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
                          bool dynamic_flags)
 {
-   nir_shader *nir = build_rq_shader(kind, flags, dynamic_flags, true, false);
+   /* Without barycentric reads, the load at 1928 can only be a box entry. */
+   const bool check_box_t = kind == RQ_REINITIALIZED ||
+                            (kind == RQ_SINGLE_STEP_PROCEED && dynamic_flags);
+   nir_shader *nir = build_rq_shader(kind, flags, dynamic_flags, !check_box_t,
+                                     false);
    CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
 
    const struct agx_gen1_ray_query_layout layout = {
@@ -243,19 +258,27 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
    nir_validate_shader(nir, "candidate_lowered");
 
    unsigned intersects = 0;
+   bool saw_box_t = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_intersect_ray_gen1_agx) {
-               CHECK(nir_intrinsic_base(nir_instr_as_intrinsic(instr)) == 123);
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
+                nir_intrinsic_base(intr) == 1928)
+               saw_box_t = true;
+            if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
+               CHECK(nir_intrinsic_base(intr) == 123);
                intersects++;
             }
          }
       }
    }
    CHECK(intersects >= 1);
+   if (check_box_t)
+      CHECK(saw_box_t == (kind == RQ_REINITIALIZED || !(flags & 0x200u)));
    ralloc_free(nir);
 }
 
@@ -298,14 +321,25 @@ int
 main(void)
 {
    /* Opaque-only & safe-flag empty-loop ray queries use compact 88 B/thread SCS. */
-   check_compact_lowering(0x1u, 0x4922u, false, false);
-   check_compact_lowering(0x1u | 0x4u | 0x8u | 0x200u, 0x4922u, true, true);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x1u, 0x4922u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x1u | 0x4u | 0x8u | 0x200u,
+                          0x4922u, true, true);
    /* No ForceOpaque with empty proceed loop commits opaque hits via 0x0122
     * and cleanly ignores non-opaque triangles and AABBs. */
-   check_compact_lowering(0x0u, 0x0122u, false, false);
-   check_compact_lowering(0x4u | 0x200u, 0x0122u, true, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x0u, 0x0122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x4u | 0x200u, 0x0122u, true, false);
 
-   /* Candidate-inspecting, confirm/generate, single-step, and mixed shaders
+   /* A single Proceed can finish immediately only when hardware commits
+    * every triangle and the query skips procedural boxes. */
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x201u, 0x4922u, true, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x205u, 0x4922u, false, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x211u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x0u, true);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, true);
+   check_candidate_fallback(RQ_REINITIALIZED, 0x201u, false);
+
+   /* Candidate-inspecting, confirm/generate, and mixed shaders
     * stay on the 304 B/thread candidate-queue ABI. */
    check_candidate_fallback(RQ_ALPHA_TEST_CONFIRM, 0x0u, false);
    check_candidate_fallback(RQ_PROCEDURAL_GENERATE, 0x0u, false);

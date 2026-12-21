@@ -50,9 +50,108 @@
  * FP arithmetic instruction.
  */
 
-#define MAX_AFFINE_SCALES 4
+#define MAX_AFFINE_SCALES       4
 #define MAX_DERIVED_IVS_PER_LOOP 4
 #define MAX_VERSION_LOOP_INSTRS 160
+#define INV_GEN_STACK_SSA       2048
+
+/* Reusable function-level generation-stamped cache for loop-invariant
+ * hoistability queries. Each epoch reserves two consecutive generations:
+ *   cur_gen     -> cached false (also used as cycle-breaking pre-mark)
+ *   cur_gen + 1 -> cached true
+ * Advancing epochs bumps cur_gen += 2 in O(1), with rollover reset. */
+struct inv_gen_cache {
+   uint32_t stack_gen[INV_GEN_STACK_SSA];
+   uint32_t *gen;
+   uint32_t cap;
+   uint32_t cur_gen;
+};
+
+struct iv_sr_scratch {
+   struct inv_gen_cache inv_cache;
+   struct util_dynarray phis;
+   struct util_dynarray cands;
+};
+
+static bool
+inv_gen_init(struct inv_gen_cache *c, uint32_t ssa_alloc)
+{
+   uint32_t cap = MAX2(ssa_alloc, 64u);
+   c->cur_gen = 1u;
+   if (cap <= INV_GEN_STACK_SSA) {
+      c->gen = c->stack_gen;
+      c->cap = cap;
+      memset(c->gen, 0, cap * sizeof(*c->gen));
+      return true;
+   }
+   c->gen = calloc(cap, sizeof(*c->gen));
+   if (!c->gen) {
+      c->cap = 0;
+      return false;
+   }
+   c->cap = cap;
+   return true;
+}
+
+static void
+inv_gen_fini(struct inv_gen_cache *c)
+{
+   if (c->gen && c->gen != c->stack_gen)
+      free(c->gen);
+   c->gen = NULL;
+   c->cap = 0;
+}
+
+static void
+inv_gen_next_epoch(struct inv_gen_cache *c)
+{
+   if (c->cur_gen >= UINT32_MAX - 2u) {
+      if (c->cap > 0)
+         memset(c->gen, 0, c->cap * sizeof(*c->gen));
+      c->cur_gen = 1u;
+   } else {
+      c->cur_gen += 2u;
+   }
+}
+
+static bool
+inv_gen_ensure(struct inv_gen_cache *c, uint32_t idx)
+{
+   if (idx < c->cap)
+      return true;
+   /* Guard against uninserted defs whose index is UINT_MAX. */
+   if (idx >= (1u << 24))
+      return false;
+   uint32_t new_cap = MAX2(c->cap, 64u);
+   while (new_cap <= idx) {
+      if (new_cap > (1u << 23)) {
+         new_cap = idx + 1u;
+         break;
+      }
+      new_cap *= 2u;
+   }
+   if (c->gen == c->stack_gen && new_cap <= INV_GEN_STACK_SSA) {
+      memset(c->gen + c->cap, 0, (new_cap - c->cap) * sizeof(*c->gen));
+      c->cap = new_cap;
+      return true;
+   }
+   uint32_t *new_gen;
+   if (c->gen == c->stack_gen || !c->gen) {
+      new_gen = calloc(new_cap, sizeof(*new_gen));
+      if (!new_gen)
+         return false;
+      if (c->cap > 0 && c->gen)
+         memcpy(new_gen, c->gen, c->cap * sizeof(*new_gen));
+   } else {
+      new_gen = realloc(c->gen, new_cap * sizeof(*new_gen));
+      if (!new_gen)
+         return false;
+      memset(new_gen + c->cap, 0, (new_cap - c->cap) * sizeof(*new_gen));
+   }
+   c->gen = new_gen;
+   c->cap = new_cap;
+   return true;
+}
 
 static bool
 cf_node_inside(const nir_cf_node *node, const nir_cf_node *ancestor)
@@ -119,12 +218,20 @@ header_has_terminate(nir_block *header)
  * loads in `header` can be cloned into `pre` without speculation. */
 static bool
 def_is_loop_inv_hoistable(nir_def *def, nir_loop *loop, nir_block *pre,
-                          nir_block *header, struct hash_table *cache,
+                          nir_block *header, struct inv_gen_cache *cache,
                           unsigned depth)
 {
-   struct hash_entry *he = _mesa_hash_table_search(cache, def);
-   if (he)
-      return (uintptr_t)he->data != 0;
+   const uint32_t idx = def->index;
+   const uint32_t g_false = cache->cur_gen;
+   const uint32_t g_true = g_false + 1u;
+   const bool cacheable = inv_gen_ensure(cache, idx);
+   if (cacheable) {
+      uint32_t st = cache->gen[idx];
+      if (st == g_false)
+         return false;
+      if (st == g_true)
+         return true;
+   }
 
    if (depth == 0)
       return false;
@@ -132,25 +239,29 @@ def_is_loop_inv_hoistable(nir_def *def, nir_loop *loop, nir_block *pre,
    nir_instr *instr = nir_def_instr(def);
    if (!block_inside_loop(instr->block, loop)) {
       bool ok = nir_block_dominates(instr->block, pre);
-      _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)(ok ? 1 : 0));
+      if (cacheable)
+         cache->gen[idx] = ok ? g_true : g_false;
       return ok;
    }
 
    if (instr->type == nir_instr_type_load_const ||
        instr->type == nir_instr_type_undef) {
-      _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)1);
+      if (cacheable)
+         cache->gen[idx] = g_true;
       return true;
    }
 
    if (instr->type == nir_instr_type_intrinsic &&
        nir_instr_as_intrinsic(instr)->intrinsic ==
           nir_intrinsic_load_preamble) {
-      _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)1);
+      if (cacheable)
+         cache->gen[idx] = g_true;
       return true;
    }
 
    /* Break cycles conservatively before recursing. */
-   _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)0);
+   if (cacheable)
+      cache->gen[idx] = g_false;
 
    bool ok = false;
    switch (instr->type) {
@@ -227,13 +338,14 @@ def_is_loop_inv_hoistable(nir_def *def, nir_loop *loop, nir_block *pre,
       break;
    }
 
-   _mesa_hash_table_insert(cache, def, (void *)(uintptr_t)(ok ? 1 : 0));
+   if (cacheable && idx < cache->cap)
+      cache->gen[idx] = ok ? g_true : g_false;
    return ok;
 }
 
 static bool
 scalar_is_loop_inv_f32(nir_scalar s, nir_loop *loop, nir_block *pre,
-                       nir_block *header, struct hash_table *cache)
+                       nir_block *header, struct inv_gen_cache *cache)
 {
    return s.def && s.def->bit_size == 32 &&
           def_is_loop_inv_hoistable(s.def, loop, pre, header, cache, 16);
@@ -550,7 +662,7 @@ countdown_exits(nir_def *def, bool value, nir_loop *loop, nir_block *latch,
 static bool
 try_countdown_loop_counter(nir_builder *b, nir_phi_instr *phi, nir_loop *loop,
                            nir_block *pre, nir_block *header,
-                           struct hash_table *inv_cache)
+                           struct inv_gen_cache *inv_cache)
 {
    if (phi->def.num_components != 1 || phi->def.bit_size != 32 ||
        !list_is_singular(&phi->def.uses))
@@ -784,8 +896,8 @@ sig_equal(const struct affine_sig *a, const struct affine_sig *b)
  * flt is not exact/preserve_signed_zero. */
 static bool
 match_bounds_test(nir_alu_instr *add, nir_def *val, nir_loop *loop,
-                  nir_block *pre, nir_block *header, struct hash_table *cache,
-                  struct iv_bounds_test *out)
+                  nir_block *pre, nir_block *header,
+                  struct inv_gen_cache *cache, struct iv_bounds_test *out)
 {
    if (add->op != nir_op_fadd || add->fp_math_ctrl != nir_fp_fast_math ||
        add->def.num_components != 1 || add->def.bit_size != 32 ||
@@ -850,8 +962,8 @@ match_bounds_test(nir_alu_instr *add, nir_def *val, nir_loop *loop,
  * fast-math scalar f32 affine ALU instructions inside `loop`. */
 static bool
 walk_affine_chain(nir_alu_instr *start_alu, nir_def *base_def, nir_loop *loop,
-                  nir_block *pre, nir_block *header, struct hash_table *cache,
-                  struct iv_tap *tap)
+                  nir_block *pre, nir_block *header,
+                  struct inv_gen_cache *cache, struct iv_tap *tap)
 {
    struct affine_sig sig = {0};
    nir_def *cur = base_def;
@@ -958,7 +1070,7 @@ walk_affine_chain(nir_alu_instr *start_alu, nir_def *base_def, nir_loop *loop,
 
 static bool
 match_iv_latch(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
-               nir_block *header, struct hash_table *cache,
+               nir_block *header, struct inv_gen_cache *cache,
                nir_def **init_out, nir_block **latch_pred_out,
                nir_alu_instr **latch_alu_out, nir_scalar *dz_out,
                bool *has_mult_out, nir_scalar *mult_out)
@@ -1101,7 +1213,7 @@ can_use_recovered_exit(nir_instr *instr)
 
 static bool
 analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
-                     nir_block *header, struct hash_table *inv_cache,
+                     nir_block *header, struct inv_gen_cache *inv_cache,
                      struct iv_candidate *c)
 {
    memset(c, 0, sizeof(*c));
@@ -1897,7 +2009,9 @@ loop_eligible_for_uniform_versioning(nir_loop *loop, nir_block *succ)
 static nir_if *
 version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
                              nir_loop *loop, nir_block *pre, nir_block *succ,
-                             const struct iv_candidate *cands, unsigned n_cands)
+                             const struct iv_candidate *cands, unsigned n_cands,
+                             struct inv_gen_cache *inv_cache,
+                             struct util_dynarray *fast_phis)
 {
    /* 1. Emit one combined preamble-hoistable uniform guard before `loop`. */
    struct hash_table *clone_map = _mesa_pointer_hash_table_create(NULL);
@@ -2040,7 +2154,6 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
 
    /* 5. Recompute divergence & dominance, then full-replace the guarded IVs
     *    inside `fast_loop` (leaving `else`'s original loop untouched!). */
-   nir_divergence_analysis(b->shader);
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance |
                                  nir_metadata_divergence);
 
@@ -2057,15 +2170,17 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
    nir_block *fast_header = nir_loop_first_block(fast_loop);
    nir_block *fast_succ = nir_loop_successor_block(fast_loop);
 
-   struct hash_table *fast_inv = _mesa_pointer_hash_table_create(NULL);
-   struct util_dynarray fast_phis = UTIL_DYNARRAY_INIT;
-   nir_foreach_phi(phi, fast_header)
-      util_dynarray_append(&fast_phis, phi);
+   inv_gen_next_epoch(inv_cache);
+   util_dynarray_clear(fast_phis);
+   nir_foreach_phi(phi, fast_header) {
+      if (phi->def.num_components == 1 && phi->def.bit_size == 32)
+         util_dynarray_append(fast_phis, phi);
+   }
 
-   util_dynarray_foreach(&fast_phis, nir_phi_instr *, pp) {
+   util_dynarray_foreach(fast_phis, nir_phi_instr *, pp) {
       struct iv_candidate fc;
-      if (!analyze_iv_candidate(*pp, fast_loop, fast_pre, fast_header, fast_inv,
-                                &fc))
+      if (!analyze_iv_candidate(*pp, fast_loop, fast_pre, fast_header,
+                                inv_cache, &fc))
          continue;
       if (fc.scale_uniform_guardable || candidate_can_full_replace_uncond(&fc)) {
          apply_iv_transform(b, &fc, fast_loop, fast_pre, fast_header, fast_succ,
@@ -2074,15 +2189,13 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
    }
 
    loop_local_dce(fast_loop);
-   util_dynarray_fini(&fast_phis);
-   _mesa_hash_table_destroy(fast_inv, NULL);
 
    return nif;
 }
 
 static bool
 process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
-                bool *cf_modified)
+                bool *cf_modified, struct iv_sr_scratch *scratch)
 {
    bool progress = false;
    struct exec_node *cur = exec_list_get_head_raw(list);
@@ -2092,12 +2205,12 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
 
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         progress |= process_cf_list(b, impl, &nif->then_list, cf_modified);
-         progress |= process_cf_list(b, impl, &nif->else_list, cf_modified);
+         progress |= process_cf_list(b, impl, &nif->then_list, cf_modified, scratch);
+         progress |= process_cf_list(b, impl, &nif->else_list, cf_modified, scratch);
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= process_cf_list(b, impl, &loop->body, cf_modified);
-         progress |= process_cf_list(b, impl, &loop->continue_list, cf_modified);
+         progress |= process_cf_list(b, impl, &loop->body, cf_modified, scratch);
+         progress |= process_cf_list(b, impl, &loop->continue_list, cf_modified, scratch);
 
          if (!nir_loop_has_back_edge(loop)) {
             cur = next;
@@ -2117,36 +2230,52 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
             continue;
          }
 
-         struct hash_table *inv_cache = _mesa_pointer_hash_table_create(NULL);
+         /* Collect scalar 32-bit header phis; both countdown and affine IV SR
+          * operate strictly on scalar 32-bit phis. */
+         util_dynarray_clear(&scratch->phis);
+         nir_foreach_phi(phi, header) {
+            if (phi->def.num_components == 1 && phi->def.bit_size == 32)
+               util_dynarray_append(&scratch->phis, phi);
+         }
+         if (util_dynarray_num_elements(&scratch->phis, nir_phi_instr *) == 0) {
+            cur = next;
+            continue;
+         }
+
+         inv_gen_next_epoch(&scratch->inv_cache);
 
          /* Step 1: Countdown loop counter optimization. */
-         struct util_dynarray phis = UTIL_DYNARRAY_INIT;
-         nir_foreach_phi(phi, header)
-            util_dynarray_append(&phis, phi);
-
-         util_dynarray_foreach(&phis, nir_phi_instr *, pp) {
+         bool countdown_changed = false;
+         util_dynarray_foreach(&scratch->phis, nir_phi_instr *, pp) {
             if (try_countdown_loop_counter(b, *pp, loop, pre, header,
-                                           inv_cache))
+                                           &scratch->inv_cache)) {
                progress = true;
+               countdown_changed = true;
+            }
          }
 
          /* Step 2: Analyze all FP IV candidates in this loop. */
-         util_dynarray_clear(&phis);
-         nir_foreach_phi(phi, header)
-            util_dynarray_append(&phis, phi);
+         if (countdown_changed) {
+            util_dynarray_clear(&scratch->phis);
+            nir_foreach_phi(phi, header) {
+               if (phi->def.num_components == 1 && phi->def.bit_size == 32)
+                  util_dynarray_append(&scratch->phis, phi);
+            }
+         }
 
-         struct util_dynarray cands = UTIL_DYNARRAY_INIT;
-         util_dynarray_foreach(&phis, nir_phi_instr *, pp) {
+         util_dynarray_clear(&scratch->cands);
+         util_dynarray_foreach(&scratch->phis, nir_phi_instr *, pp) {
             struct iv_candidate cand;
-            if (analyze_iv_candidate(*pp, loop, pre, header, inv_cache, &cand))
-               util_dynarray_append(&cands, cand);
+            if (analyze_iv_candidate(*pp, loop, pre, header,
+                                     &scratch->inv_cache, &cand))
+               util_dynarray_append(&scratch->cands, cand);
          }
 
          /* Step 3: Apply unconditional full-replace IVs (Z-bias, statically
           * proven positive scales, or no bounds/exit uses) first, shrinking
           * both the loop and any cold fallback before versioning. */
          bool did_uncond_full = false;
-         util_dynarray_foreach(&cands, struct iv_candidate, c) {
+         util_dynarray_foreach(&scratch->cands, struct iv_candidate, c) {
             if (candidate_can_full_replace_uncond(c)) {
                apply_iv_transform(b, c, loop, pre, header, succ, true, NULL,
                                   NULL);
@@ -2157,23 +2286,25 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
          if (did_uncond_full) {
             loop_local_dce(loop);
             /* Re-analyze remaining phis cleanly after unconditional transforms. */
-            util_dynarray_clear(&phis);
-            nir_foreach_phi(phi, header)
-               util_dynarray_append(&phis, phi);
-            util_dynarray_clear(&cands);
-            _mesa_hash_table_clear(inv_cache, NULL);
-            util_dynarray_foreach(&phis, nir_phi_instr *, pp) {
+            util_dynarray_clear(&scratch->phis);
+            nir_foreach_phi(phi, header) {
+               if (phi->def.num_components == 1 && phi->def.bit_size == 32)
+                  util_dynarray_append(&scratch->phis, phi);
+            }
+            util_dynarray_clear(&scratch->cands);
+            inv_gen_next_epoch(&scratch->inv_cache);
+            util_dynarray_foreach(&scratch->phis, nir_phi_instr *, pp) {
                struct iv_candidate cand;
-               if (analyze_iv_candidate(*pp, loop, pre, header, inv_cache,
-                                        &cand))
-                  util_dynarray_append(&cands, cand);
+               if (analyze_iv_candidate(*pp, loop, pre, header,
+                                        &scratch->inv_cache, &cand))
+                  util_dynarray_append(&scratch->cands, cand);
             }
          }
 
          /* Step 4: Uniform-guarded full IV replacement for remaining uniform
           * runtime-scaled IVs in small inner loops. */
          unsigned n_guardable = 0;
-         util_dynarray_foreach(&cands, struct iv_candidate, c) {
+         util_dynarray_foreach(&scratch->cands, struct iv_candidate, c) {
             if (c->scale_uniform_guardable)
                n_guardable++;
          }
@@ -2181,15 +2312,15 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
          nir_if *versioned_if = NULL;
          if (n_guardable > 0 && loop_eligible_for_uniform_versioning(loop, succ)) {
             versioned_if = version_loop_for_uniform_ivs(
-               b, impl, loop, pre, succ, util_dynarray_begin(&cands),
-               util_dynarray_num_elements(&cands, struct iv_candidate));
+               b, impl, loop, pre, succ, util_dynarray_begin(&scratch->cands),
+               util_dynarray_num_elements(&scratch->cands, struct iv_candidate),
+               &scratch->inv_cache, &scratch->phis);
             if (versioned_if) {
                progress = true;
                *cf_modified = true;
                nir_progress(true, impl, nir_metadata_none);
                nir_metadata_require(impl, nir_metadata_block_index |
-                                             nir_metadata_dominance |
-                                             nir_metadata_divergence);
+                                             nir_metadata_dominance);
                next = versioned_if->cf_node.node.next;
             }
          }
@@ -2197,13 +2328,13 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
          /* Step 5: Pressure-gated derived IV fallback when versioning did not
           * apply (e.g. divergent runtime scale or large/barrier loop). */
          if (!versioned_if &&
-             util_dynarray_num_elements(&cands, struct iv_candidate) > 0) {
+             util_dynarray_num_elements(&scratch->cands, struct iv_candidate) > 0) {
             unsigned derived_count = 0;
             unsigned derived_added_halves = 0;
             bool computed_peak = false;
             unsigned loop_peak = 0;
 
-            util_dynarray_foreach(&cands, struct iv_candidate, c) {
+            util_dynarray_foreach(&scratch->cands, struct iv_candidate, c) {
                if (candidate_can_full_replace_uncond(c))
                   continue;
                if (derived_count >= MAX_DERIVED_IVS_PER_LOOP)
@@ -2225,10 +2356,6 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
                progress = true;
             }
          }
-
-         util_dynarray_fini(&cands);
-         util_dynarray_fini(&phis);
-         _mesa_hash_table_destroy(inv_cache, NULL);
       }
 
       cur = next;
@@ -2632,31 +2759,109 @@ prune_dead_on_exit_cf_list(nir_builder *b, struct exec_list *list)
    return progress;
 }
 
+struct iv_sr_scan {
+   bool has_iv_sr_loop;
+   bool has_prune_loop;
+};
+
+static void
+cf_list_scan_iv_sr_candidates(struct exec_list *list, struct iv_sr_scan *scan)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         cf_list_scan_iv_sr_candidates(&nif->then_list, scan);
+         cf_list_scan_iv_sr_candidates(&nif->else_list, scan);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         cf_list_scan_iv_sr_candidates(&loop->body, scan);
+         cf_list_scan_iv_sr_candidates(&loop->continue_list, scan);
+
+         if (!nir_loop_has_back_edge(loop))
+            continue;
+
+         nir_block *header = nir_loop_first_block(loop);
+         if (!header)
+            continue;
+
+         bool has_scalar_phi = false;
+         bool has_scalar32_phi = false;
+         nir_foreach_phi(phi, header) {
+            if (phi->def.num_components == 1) {
+               has_scalar_phi = true;
+               if (phi->def.bit_size == 32) {
+                  has_scalar32_phi = true;
+                  break;
+               }
+            }
+         }
+
+         if (has_scalar32_phi)
+            scan->has_iv_sr_loop = true;
+
+         if (has_scalar_phi && !scan->has_prune_loop) {
+            nir_block *succ = nir_loop_successor_block(loop);
+            if (succ &&
+                util_dynarray_num_elements(&succ->predecessors, nir_block *) >= 2) {
+               nir_foreach_phi(phi, succ) {
+                  if (phi->def.bit_size == 1 && phi->def.num_components == 1) {
+                     scan->has_prune_loop = true;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
 bool
 agx_nir_opt_affine_iv_sr(nir_shader *shader)
 {
    bool progress = false;
-   nir_divergence_analysis(shader);
-
    nir_foreach_function_impl(impl, shader) {
       if (impl->function->is_preamble) {
          nir_no_progress(impl);
          continue;
       }
 
+      struct iv_sr_scan scan = {0};
+      cf_list_scan_iv_sr_candidates(&impl->body, &scan);
+      if (!scan.has_iv_sr_loop && !scan.has_prune_loop) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      /* Require only block_index + dominance up front; nir_metadata_divergence
+       * is demanded lazily inside analyze_iv_candidate() only when a loop
+       * actually matches an affine FP32 IV candidate with taps. */
       nir_metadata_require(impl, nir_metadata_block_index |
-                                    nir_metadata_dominance |
-                                    nir_metadata_divergence);
+                                    nir_metadata_dominance);
 
       nir_builder b = nir_builder_create(impl);
       bool cf_modified = false;
-      bool impl_progress = process_cf_list(&b, impl, &impl->body, &cf_modified);
+      bool impl_progress = false;
+
+      if (scan.has_iv_sr_loop) {
+         struct iv_sr_scratch scratch;
+         scratch.phis = UTIL_DYNARRAY_INIT;
+         scratch.cands = UTIL_DYNARRAY_INIT;
+         if (inv_gen_init(&scratch.inv_cache, impl->ssa_alloc)) {
+            impl_progress =
+               process_cf_list(&b, impl, &impl->body, &cf_modified, &scratch);
+            inv_gen_fini(&scratch.inv_cache);
+         }
+         util_dynarray_fini(&scratch.cands);
+         util_dynarray_fini(&scratch.phis);
+      }
+
       if (cf_modified) {
          nir_progress(true, impl, nir_metadata_none);
          nir_metadata_require(impl, nir_metadata_block_index |
                                        nir_metadata_dominance);
       }
-      if (prune_dead_on_exit_cf_list(&b, &impl->body))
+      if ((scan.has_prune_loop || cf_modified) &&
+          prune_dead_on_exit_cf_list(&b, &impl->body))
          impl_progress = true;
 
       if (impl_progress) {

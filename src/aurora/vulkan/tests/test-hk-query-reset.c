@@ -119,12 +119,6 @@ hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
    abort();
 }
 
-bool
-hk_robust_idx_batch_enabled(void)
-{
-   return true;
-}
-
 void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -165,12 +159,6 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
    abort();
-}
-
-bool
-hk_fs2cs_enabled(void)
-{
-   return false;
 }
 
 void

@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "agx_chip.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
@@ -44,6 +45,7 @@ enum hk_fs2cs_topology {
 };
 
 #define HK_FS2CS_MAX_COALESCED_BATCH 512u
+#define HK_FS2CS_MAX_PIXELS 600000u
 
 #define HK_FS2CS_MAX_RTS 4
 
@@ -95,6 +97,33 @@ struct hk_fs2cs_params {
    uint64_t index_buffer_addr;
    uint32_t index_buffer_range_B;
    uint32_t index_size_B;
+   int32_t mip_w, mip_h;
+};
+
+/* AGX3B compressed 32x32 compute imageblock + block-store (IMGWBLK) mode.
+ * HK_FS2CS_BLOCK_NONE uses scalar bindless_image_store (M5 Gen10 compressed
+ * storage PBE, or uncompressed targets on AGX3B). */
+enum hk_fs2cs_block_fmt {
+   HK_FS2CS_BLOCK_NONE = 0,
+   HK_FS2CS_BLOCK_U8NORM_4,
+   HK_FS2CS_BLOCK_S8NORM_4,
+   HK_FS2CS_BLOCK_SRGBA8_4,
+   HK_FS2CS_BLOCK_U8NORM_1,
+   HK_FS2CS_BLOCK_S8NORM_1,
+   HK_FS2CS_BLOCK_SRGBA8_1,
+   HK_FS2CS_BLOCK_I8_4,
+   HK_FS2CS_BLOCK_I8_1,
+   HK_FS2CS_BLOCK_RGB10A2,
+   HK_FS2CS_BLOCK_RG11B10F,
+   HK_FS2CS_BLOCK_F16_1,
+   HK_FS2CS_BLOCK_F16_2,
+   HK_FS2CS_BLOCK_F16_4,
+   HK_FS2CS_BLOCK_I16_1,
+   HK_FS2CS_BLOCK_I16_2,
+   HK_FS2CS_BLOCK_I16_4,
+   HK_FS2CS_BLOCK_I32_1,
+   HK_FS2CS_BLOCK_I32_2,
+   HK_FS2CS_BLOCK_I32_4,
 };
 
 struct hk_fs2cs_rt_key {
@@ -119,14 +148,17 @@ struct hk_fs2cs_key {
    uint64_t fs_id;
    uint32_t attribs_read;
    struct agx_velem_key attribs[AGX_MAX_ATTRIBS];
-   uint8_t num_verts;       /* 3, 4, or 6 */
-   uint8_t topology;        /* enum hk_fs2cs_topology */
-   uint8_t indexed;         /* 0 or 1 */
-   uint8_t rt_count;        /* 1..HK_FS2CS_MAX_RTS */
-   uint8_t needs_dst_read;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
-   uint8_t dynamic_strides; /* 0 or 1 */
-   uint8_t pbe_set;         /* descriptor set slot carrying RT PBEs (+ texs) */
-   uint8_t _pad;
+   uint8_t num_verts;           /* 3, 4, or 6 */
+   uint8_t topology;            /* enum hk_fs2cs_topology */
+   uint8_t indexed : 1;         /* 0 or 1 */
+   uint8_t needs_dst_read : 1;  /* 0 or 1 -> 16x16 tile-aligned WG + barrier */
+   uint8_t dynamic_strides : 1; /* 0 or 1 */
+   uint8_t raw_tex_desc : 1;    /* 0 = AGX3 heap index, 1 = AGX2 raw tex desc */
+   uint8_t legacy_vbo : 1;      /* 0 = agx_nir_lower_vbo_raw (AGX3), 1 = agx_nir_lower_vbo (AGX2) */
+   uint8_t _flags_pad : 3;
+   uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
+   uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
+   uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -181,9 +213,23 @@ struct hk_fs2cs_pending {
    bool has_saved_vi;
 };
 
-/* Runtime environment gates (default ON on M5; HK_FS2CS=0 disables). */
-bool hk_fs2cs_enabled(void);
+/* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
+static inline bool
+hk_fs2cs_supported_chip(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
+}
+
+/* First descriptor-set slot past all sets referenced by VS/FS fs2cs_nir. */
+unsigned hk_fs2cs_pbe_set(const struct hk_shader *vs,
+                          const struct hk_shader *fs);
+
+/* Diagnostic stats reporting (HK_FS2CS_STATS / HK_FS2CS_STATS_FILE). */
 bool hk_fs2cs_stats_enabled(void);
+
+/* AGX3B compressed block-store format mapping helpers. */
+enum hk_fs2cs_block_fmt hk_fs2cs_block_fmt_for_pipe(enum pipe_format fmt);
+unsigned hk_fs2cs_block_fmt_stride_B(enum hk_fs2cs_block_fmt fmt);
 
 /* Device cache lifecycle. */
 void hk_fs2cs_cache_init(struct hk_device *dev);
@@ -202,17 +248,22 @@ nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
 /* Descriptor table uploaded into root.sets[key.pbe_set].
  *
  * Hardware PBE stores read raw 32-byte descriptors at pbe[rt] (offset rt * 32).
- * On M5, agx_nir_lower_g17g_indexed_reads() rewrites bindless_image_load(off)
- * to load a 32-bit dev->sampled_images heap index from
- * set + off + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET (+64 B) and requires 8-byte
- * alignment on off. Placing each RT's heap index at tex_heap[rt].index
- * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned). */
+ * On HAL300 (raw_tex_desc == 0), agx_nir_lower_g17g_indexed_reads() rewrites
+ * bindless_image_load(off) to load a 32-bit dev->sampled_images heap index
+ * from set + off + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET (+64 B) and requires
+ * 8-byte alignment on off. Placing each RT's heap index at tex_heap[rt].index
+ * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned).
+ * On AGX2 (raw_tex_desc == 1), bindless_image_load(off) reads a raw texture
+ * descriptor directly from set + off, placed at tex[rt] (offset 128 + rt * 32). */
 struct hk_fs2cs_desc_table {
    struct hk_native_pbe_descriptor pbe[HK_FS2CS_MAX_RTS];
-   struct {
-      uint32_t index;
-      uint32_t _pad;
-   } tex_heap[HK_FS2CS_MAX_RTS];
+   union {
+      struct {
+         uint32_t index;
+         uint32_t _pad;
+      } tex_heap[HK_FS2CS_MAX_RTS];
+      struct hk_native_texture_descriptor tex[HK_FS2CS_MAX_RTS];
+   };
 };
 
 #define HK_FS2CS_TEX_DESC_OFF(rt)                                              \
@@ -221,6 +272,10 @@ struct hk_fs2cs_desc_table {
                AGX_G17P_STORAGE_HEAP_INDEX_OFFSET))
 
 /* PBE and texture descriptor packing / heap lookup for single-sample 2D RTs. */
+bool hk_image_view_pack_fs2cs_pbe_ex(struct hk_device *dev,
+                                     const struct hk_image_view *view,
+                                     bool force_uncompressed,
+                                     struct hk_native_pbe_descriptor *out);
 bool hk_image_view_pack_fs2cs_pbe(struct hk_device *dev,
                                   const struct hk_image_view *view,
                                   struct hk_native_pbe_descriptor *out);
@@ -244,6 +299,15 @@ bool hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
                                    bool att_feedback_loop,
                                    VkImageAspectFlags feedback_loops);
 
+/* Whether the fragment shader writes the output mapped to an attachment's
+ * fs_loc (either directly via loc_written or via gl_FragColor broadcast_rt0). */
+static inline bool
+hk_fs2cs_rt_written(const struct agx_fs_epilog_link_info *link, uint8_t fs_loc)
+{
+   const unsigned src = link->broadcast_rt0 ? 0 : fs_loc;
+   return (link->loc_written & BITFIELD_BIT(src)) != 0;
+}
+
 /* Deferred draw hooks called from hk_cmd_draw.c / hk_cmd_buffer.c. */
 bool hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd,
                                 struct hk_shader **vs_out,
@@ -263,12 +327,21 @@ void hk_fs2cs_refresh_vbo_root(struct hk_cmd_buffer *cmd,
                                const struct hk_shader *vs,
                                const struct vk_dynamic_graphics_state *dyn);
 
-/* Implemented in hk_cmd_dispatch.c: M5 native CDM launch with graphics root. */
+/* Implemented in hk_cmd_dispatch.c: native CDM launches with graphics root. */
 bool hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           struct hk_shader *s,
                           const struct hk_root_descriptor_table *root_copy,
                           uint64_t root_gpu, uint32_t tiles_x,
                           uint32_t tiles_y, uint32_t wg_sz, void **record_out);
+bool hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            struct hk_shader *s,
+                            const struct hk_root_descriptor_table *root_copy,
+                            uint64_t root_gpu, uint32_t tiles_x,
+                            uint32_t tiles_y, uint32_t wg_sz,
+                            void **record_out);
+bool hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                            struct hk_shader *s, uint64_t root_gpu,
+                            uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz);
 
 /* Lookup or compile a fused FS2CS compute shader for (vs, fs, key). */
 struct hk_shader *hk_fs2cs_get_or_compile(struct hk_device *dev,

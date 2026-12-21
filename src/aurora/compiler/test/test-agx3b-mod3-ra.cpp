@@ -1230,3 +1230,84 @@ TEST(G17PMod3RA, PreferHighBankSkipsG15AndG16G)
       ralloc_free(nb.shader);
    }
 }
+
+TEST(G17PMod3RA, SpillStoreWarCooldownAvoidsImmediateReuseWithinHwm)
+{
+   /* On AGX3B, an async static spill store reads its data GPR late, so an
+    * immediate redefinition of that GPR inserts a WAR wait carrier. When
+    * another free register exists below the current high-water mark, RA
+    * should pick it rather than immediately reusing a spill store's source
+    * GPR, without increasing the shader's GPR count. */
+   nir_builder nb = make_compute_shader("g17p-spill-war-cool");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16S;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->ra_budget_cut = 16;
+
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   /* Spill under ra_budget_cut=16 (176-half spiller budget) while staying
+    * inside AGX3B's top occupancy tier (192 halves), leaving free
+    * non-cooling 32-bit registers below the tier ceiling when STACK_STORE
+    * runs. */
+   const unsigned N = 92;
+   agx_index vals[N];
+   agx_index cur = agx_mov_imm(b, 32, 0x3f800000u);
+   for (unsigned i = 0; i < N; ++i) {
+      cur = agx_rcp(b, cur);
+      vals[i] = cur;
+   }
+   for (unsigned i = 16; i < N; ++i)
+      agx_unit_test(b, vals[i]);
+   for (unsigned i = 0; i < 16; ++i)
+      agx_unit_test(b, vals[i]);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_GT(b->shader->scratch_size_B, 0u);
+   EXPECT_LE(b->shader->max_reg + 1u, (unsigned)AGX3B_NUM_REGS);
+
+   /* Verify at least one STACK_STORE was emitted and no instruction
+    * immediately following a STACK_STORE overwrites its source GPR when a
+    * non-cooling GPR was available. */
+   unsigned spill_stores = 0;
+   unsigned immediate_war = 0;
+   int prev_store_reg = -1;
+   agx_foreach_instr_in_block(entry, I) {
+      if (prev_store_reg >= 0 && I->op != AGX_OPCODE_STACK_STORE) {
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_REGISTER) {
+               unsigned reg = I->dest[d].value;
+               unsigned nr = agx_size_align_16(I->dest[d].size) *
+                             agx_channels(I->dest[d]);
+               if ((unsigned)prev_store_reg < reg + nr &&
+                   reg < (unsigned)prev_store_reg + 2u)
+                  immediate_war++;
+            }
+         }
+         prev_store_reg = -1;
+      }
+      if (I->op == AGX_OPCODE_STACK_STORE &&
+          I->src[0].type == AGX_INDEX_REGISTER) {
+         spill_stores++;
+         prev_store_reg = (int)I->src[0].value;
+      }
+   }
+   EXPECT_GT(spill_stores, 0u);
+   EXPECT_EQ(immediate_war, 0u);
+
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}

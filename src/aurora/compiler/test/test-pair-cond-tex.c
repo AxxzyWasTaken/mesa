@@ -365,6 +365,303 @@ test_swizzled_vec4_init_accum(void)
    ralloc_free(b.shader);
 }
 
+/* Symmetric 2-tap filter with sunk differing load_const offsets (+1,0)/(-1,0),
+ * swapped commutative ffma(t1, w1, acc) vs ffma(w2, t2, acc), and reordered
+ * texture sources between arm 1 and arm 2. */
+static void
+test_symmetric_const_offsets_commutative_and_reordered_tex(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_sym_const_comm");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *px = nir_channel(&b, gid, 0);
+   nir_def *py = nir_channel(&b, gid, 1);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_h = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *init = nir_imm_float(&b, 0.0f);
+
+   nir_def *w1 = nir_u2f32(&b, px);
+   nir_def *w2 = nir_u2f32(&b, py);
+   nir_def *c1 = nir_flt(&b, nir_imm_float(&b, 0.0f), w1);
+   nir_def *c2 = nir_flt(&b, nir_imm_float(&b, 0.0f), w2);
+   nir_def *either = nir_ior(&b, c1, c2);
+   nir_def *xy = nir_vec2(&b, px, py);
+
+   nir_if *outer = nir_push_if(&b, either);
+
+   nir_if *if1 = nir_push_if(&b, c1);
+   nir_def *off1 = nir_imm_ivec2(&b, 1, 0);
+   nir_def *c1_xy = nir_iadd(&b, xy, off1);
+   nir_def *coord1 = nir_vec3(&b, nir_channel(&b, c1_xy, 0),
+                              nir_channel(&b, c1_xy, 1), zero);
+   nir_tex_instr *t1 = nir_tex_instr_create(b.shader, 2);
+   t1->op = nir_texop_txf;
+   t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t1->is_array = true;
+   t1->coord_components = 3;
+   t1->dest_type = nir_type_float32;
+   t1->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord1);
+   t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   nir_def_init(&t1->instr, &t1->def, 4, 32);
+   nir_builder_instr_insert(&b, &t1->instr);
+   nir_def *a1 = nir_ffma(&b, nir_channel(&b, &t1->def, 0), w1, init);
+   nir_block *b4 = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if1);
+   nir_block *b5 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if1);
+
+   nir_phi_instr *mid = nir_phi_instr_create(b.shader);
+   nir_def_init(&mid->instr, &mid->def, 1, 32);
+   nir_phi_instr_add_src(mid, b4, a1);
+   nir_phi_instr_add_src(mid, b5, init);
+   nir_builder_instr_insert(&b, &mid->instr);
+
+   nir_if *if2 = nir_push_if(&b, c2);
+   nir_def *off2 = nir_imm_ivec2(&b, -1, 0);
+   nir_def *c2_xy = nir_iadd(&b, xy, off2);
+   nir_def *coord2 = nir_vec3(&b, nir_channel(&b, c2_xy, 0),
+                              nir_channel(&b, c2_xy, 1), zero);
+   /* Reversed tex src order: texture_handle first, coord second. */
+   nir_tex_instr *t2 = nir_tex_instr_create(b.shader, 2);
+   t2->op = nir_texop_txf;
+   t2->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t2->is_array = true;
+   t2->coord_components = 3;
+   t2->dest_type = nir_type_float32;
+   t2->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   t2->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord2);
+   nir_def_init(&t2->instr, &t2->def, 4, 32);
+   nir_builder_instr_insert(&b, &t2->instr);
+   /* Swapped commutative ffma inputs: (w2, t2) vs (t1, w1). */
+   nir_def *a2 = nir_ffma(&b, w2, nir_channel(&b, &t2->def, 0), &mid->def);
+   nir_block *b7 = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if2);
+   nir_block *b8 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if2);
+
+   nir_phi_instr *out9 = nir_phi_instr_create(b.shader);
+   nir_def_init(&out9->instr, &out9->def, 1, 32);
+   nir_phi_instr_add_src(out9, b7, a2);
+   nir_phi_instr_add_src(out9, b8, &mid->def);
+   nir_builder_instr_insert(&b, &out9->instr);
+   nir_block *b9 = nir_cursor_current_block(b.cursor);
+
+   nir_push_else(&b, outer);
+   nir_block *b10 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, outer);
+
+   nir_phi_instr *out11 = nir_phi_instr_create(b.shader);
+   nir_def_init(&out11->instr, &out11->def, 1, 32);
+   nir_phi_instr_add_src(out11, b9, &out9->def);
+   nir_phi_instr_add_src(out11, b10, init);
+   nir_builder_instr_insert(&b, &out11->instr);
+
+   nir_store_agx(&b, &out11->def, base, zero, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before sym_const_comm");
+   CHECK(agx_nir_opt_pair_cond_tex(b.shader));
+   nir_validate_shader(b.shader, "after sym_const_comm");
+   CHECK(count_tex_in_shader(b.shader) == 3);
+   CHECK(has_back_to_back_tex(b.shader));
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+/* De Morgan outer guard `if (!c1 && !c2) {} else { if (!c1) {} else { ... }
+ * if (!c2) {} else { ... } }` pairs cleanly across else-arm bodies. */
+static void
+test_demorgan_outer_and_else_arm_bodies(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_demorgan");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *px = nir_channel(&b, gid, 0);
+   nir_def *py = nir_channel(&b, gid, 1);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_h = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *init = nir_imm_float(&b, 0.0f);
+
+   nir_def *w1 = nir_u2f32(&b, px);
+   nir_def *w2 = nir_u2f32(&b, py);
+   nir_def *c1 = nir_flt(&b, nir_imm_float(&b, 0.0f), w1);
+   nir_def *c2 = nir_flt(&b, nir_imm_float(&b, 0.0f), w2);
+   nir_def *nc1 = nir_inot(&b, c1);
+   nir_def *nc2 = nir_inot(&b, c2);
+   nir_def *neither = nir_iand(&b, nc1, nc2);
+
+   nir_def *coord1 = nir_vec3(&b, nir_iadd_imm(&b, px, 1), py, zero);
+   nir_def *coord2 = nir_vec3(&b, nir_iadd_imm(&b, px, -1), py, zero);
+
+   nir_if *outer = nir_push_if(&b, neither);
+   nir_block *outer_then = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, outer);
+
+   nir_if *if1 = nir_push_if(&b, nc1);
+   nir_block *if1_then = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if1);
+   nir_def *t1 = emit_txf2d(&b, coord1, tex_h, nir_texop_txf);
+   nir_def *a1 = nir_ffma(&b, nir_channel(&b, t1, 0), w1, init);
+   nir_block *if1_else = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if1);
+
+   nir_phi_instr *mid = nir_phi_instr_create(b.shader);
+   nir_def_init(&mid->instr, &mid->def, 1, 32);
+   nir_phi_instr_add_src(mid, if1_then, init);
+   nir_phi_instr_add_src(mid, if1_else, a1);
+   nir_builder_instr_insert(&b, &mid->instr);
+
+   nir_if *if2 = nir_push_if(&b, nc2);
+   nir_block *if2_then = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if2);
+   nir_def *t2 = emit_txf2d(&b, coord2, tex_h, nir_texop_txf);
+   nir_def *a2 = nir_ffma(&b, nir_channel(&b, t2, 0), w2, &mid->def);
+   nir_block *if2_else = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if2);
+
+   nir_phi_instr *out9 = nir_phi_instr_create(b.shader);
+   nir_def_init(&out9->instr, &out9->def, 1, 32);
+   nir_phi_instr_add_src(out9, if2_then, &mid->def);
+   nir_phi_instr_add_src(out9, if2_else, a2);
+   nir_builder_instr_insert(&b, &out9->instr);
+   nir_block *outer_else_end = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, outer);
+
+   nir_phi_instr *out11 = nir_phi_instr_create(b.shader);
+   nir_def_init(&out11->instr, &out11->def, 1, 32);
+   nir_phi_instr_add_src(out11, outer_then, init);
+   nir_phi_instr_add_src(out11, outer_else_end, &out9->def);
+   nir_builder_instr_insert(&b, &out11->instr);
+
+   nir_store_agx(&b, &out11->def, base, zero, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before demorgan pair_cond_tex");
+   CHECK(agx_nir_opt_pair_cond_tex(b.shader));
+   nir_validate_shader(b.shader, "after demorgan pair_cond_tex");
+   CHECK(count_tex_in_shader(b.shader) == 3);
+   CHECK(has_back_to_back_tex(b.shader));
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+/* Negative: differing sunk constants feeding a constant-only ALU source slot
+ * (`extr_agx` src[3]) must not be merged via bcsel. */
+static void
+test_rejects_differing_const_only_alu_slot(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_const_only_slot");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *px = nir_channel(&b, gid, 0);
+   nir_def *py = nir_channel(&b, gid, 1);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *init = nir_imm_int(&b, 0);
+
+   nir_def *c1 = nir_ine_imm(&b, px, 0);
+   nir_def *c2 = nir_ine_imm(&b, py, 0);
+   nir_def *either = nir_ior(&b, c1, c2);
+   nir_def *coord1 = nir_vec3(&b, px, py, zero);
+   nir_def *coord2 = nir_vec3(&b, py, px, zero);
+
+   nir_if *outer = nir_push_if(&b, either);
+
+   nir_if *if1 = nir_push_if(&b, c1);
+   nir_def *t1 = emit_txf2d(&b, coord1, tex_off, nir_texop_txf);
+   nir_def *e1 = nir_extr_agx(&b, nir_channel(&b, t1, 0), nir_channel(&b, t1, 1),
+                              zero, nir_imm_int(&b, 8));
+   nir_def *a1 = nir_iadd(&b, init, e1);
+   nir_block *b4 = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if1);
+   nir_block *b5 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if1);
+
+   nir_phi_instr *mid = nir_phi_instr_create(b.shader);
+   nir_def_init(&mid->instr, &mid->def, 1, 32);
+   nir_phi_instr_add_src(mid, b4, a1);
+   nir_phi_instr_add_src(mid, b5, init);
+   nir_builder_instr_insert(&b, &mid->instr);
+
+   nir_if *if2 = nir_push_if(&b, c2);
+   nir_def *t2 = emit_txf2d(&b, coord2, tex_off, nir_texop_txf);
+   nir_def *e2 = nir_extr_agx(&b, nir_channel(&b, t2, 0), nir_channel(&b, t2, 1),
+                              zero, nir_imm_int(&b, 16));
+   nir_def *a2 = nir_iadd(&b, &mid->def, e2);
+   nir_block *b7 = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, if2);
+   nir_block *b8 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, if2);
+
+   nir_phi_instr *out9 = nir_phi_instr_create(b.shader);
+   nir_def_init(&out9->instr, &out9->def, 1, 32);
+   nir_phi_instr_add_src(out9, b7, a2);
+   nir_phi_instr_add_src(out9, b8, &mid->def);
+   nir_builder_instr_insert(&b, &out9->instr);
+   nir_block *b9 = nir_cursor_current_block(b.cursor);
+
+   nir_push_else(&b, outer);
+   nir_block *b10 = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, outer);
+
+   nir_phi_instr *out11 = nir_phi_instr_create(b.shader);
+   nir_def_init(&out11->instr, &out11->def, 1, 32);
+   nir_phi_instr_add_src(out11, b9, &out9->def);
+   nir_phi_instr_add_src(out11, b10, init);
+   nir_builder_instr_insert(&b, &out11->instr);
+
+   nir_store_agx(&b, &out11->def, base, zero, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before const_only_slot");
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+   nir_validate_shader(b.shader, "after const_only_slot");
+   ralloc_free(b.shader);
+}
+
+static void
+test_noop_nested_if_without_tex_skips_dominance(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "pair_cond_tex_noop_no_tex");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *in0 = nir_load_agx(&b, 1, 32, base, zero, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *in1 = nir_load_agx(&b, 1, 32, base, nir_imm_int(&b, 4),
+                               .format = PIPE_FORMAT_R32_UINT);
+   /* Top-level texture outside nested ifs must not trigger dominance either. */
+   nir_def *top_tex =
+      emit_txf2d(&b, nir_vec3(&b, in0, in1, zero), tex_off, nir_texop_txf);
+   nir_def *c1 = nir_ine_imm(&b, in0, 0);
+   nir_def *c2 = nir_ine_imm(&b, in1, 0);
+
+   nir_if *outer = nir_push_if(&b, nir_ior(&b, c1, c2));
+   nir_if *if1 = nir_push_if(&b, c1);
+   nir_def *v1 = nir_iadd_imm(&b, nir_channel(&b, top_tex, 0), 1);
+   nir_pop_if(&b, if1);
+   nir_def *p1 = nir_if_phi(&b, v1, in0);
+   nir_if *if2 = nir_push_if(&b, c2);
+   nir_def *v2 = nir_iadd_imm(&b, p1, 2);
+   nir_pop_if(&b, if2);
+   nir_def *p2 = nir_if_phi(&b, v2, p1);
+   nir_pop_if(&b, outer);
+   nir_def *res = nir_if_phi(&b, p2, in0);
+
+   nir_store_agx(&b, res, base, zero, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_metadata_invalidate(b.shader);
+   CHECK(!agx_nir_opt_pair_cond_tex(b.shader));
+   CHECK((b.impl->valid_metadata & nir_metadata_dominance) == 0);
+   nir_validate_shader(b.shader, "after noop nested if without tex");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -374,12 +671,20 @@ main(void)
    test_bilateral_pattern(1, false, false, nir_texop_txf, false, true);
    /* 4-channel non-loop bilateral with swizzled vec4 init vs scalar mov phi. */
    test_swizzled_vec4_init_accum();
+   /* Symmetric sunk constants + swapped commutative ffma + reordered tex srcs. */
+   test_symmetric_const_offsets_commutative_and_reordered_tex();
+   /* De Morgan outer guard + inverted else-arm inner ifs. */
+   test_demorgan_outer_and_else_arm_bodies();
+   /* Negative: differing sunk constants in constant-only ALU source slot. */
+   test_rejects_differing_const_only_alu_slot();
    /* Negative: different texture handles. */
    test_bilateral_pattern(4, true, true, nir_texop_txf, false, false);
    /* Negative: implicit derivative texture op. */
    test_bilateral_pattern(4, true, false, nir_texop_tex, false, false);
    /* Negative: side-effecting store in conditional arms. */
    test_bilateral_pattern(1, false, false, nir_texop_txf, true, false);
+   /* No-op: nested if with no tex inside skips dominance analysis. */
+   test_noop_nested_if_without_tex_skips_dominance();
 
    if (failures) {
       fprintf(stderr, "test-pair-cond-tex: %u failure(s)\n", failures);

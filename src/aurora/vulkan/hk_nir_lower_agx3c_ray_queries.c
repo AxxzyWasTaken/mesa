@@ -1500,8 +1500,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *kz = NULL;
       nir_def *ctrl = hk_m5_rt_control_with_kz(
          b, s10_flags, cull_mask, dir_hw,
-         site->flags_analyzed ? &eff_bits : NULL, hw->force_callback,
-         !hw->disable_first_hit, &kz);
+         site->flags_analyzed ? &eff_bits : NULL, false, true, &kz);
 
       /* Write s3 q0, q1, q3 before loading root bounds for q2 so bounds and
        * setup temporaries do not overlap with s10 init or packet packing. */
@@ -4334,7 +4333,7 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
    bool eager_launch =
       use_hw && !needs_sw && u.num_inits > 0 && u.all_inits_eager;
    bool cand_in_scs =
-      use_hw && !hw->disable_demand_cands && !needs_sw &&
+      use_hw && !needs_sw &&
       site.needs_candidates && !site.needs_aabb &&
       !glsl_type_is_array(var->type);
    const unsigned n =

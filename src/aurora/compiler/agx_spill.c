@@ -513,14 +513,15 @@ remat_load_elem_bytes(const agx_instr *L)
 static bool
 can_remat_load(const agx_context *ctx, const agx_instr *L)
 {
-   if (!ctx->key ||
-       (!agx_isa_is_agx3(ctx->key->dev.encoding) &&
-        (agx_channels(L->dest[0]) != 1 || L->memory_byte_offset != 0)) ||
-       L->op != AGX_OPCODE_DEVICE_LOAD || !L->memory_can_reorder ||
-       L->coherent || L->memory_is_packed || ctx->is_preamble ||
-       L->nr_dests != 1 || L->dest[0].type != AGX_INDEX_NORMAL ||
+   /* Check the opcode and destination count before reading dest[0]: this is
+    * called for every instruction, and most have no destination. */
+   if (!ctx->key || L->op != AGX_OPCODE_DEVICE_LOAD || L->nr_dests != 1 ||
+       !L->memory_can_reorder || L->coherent || L->memory_is_packed ||
+       ctx->is_preamble || L->dest[0].type != AGX_INDEX_NORMAL ||
        L->dest[0].memory ||
-       L->mask != BITFIELD_MASK(agx_channels(L->dest[0])))
+       L->mask != BITFIELD_MASK(agx_channels(L->dest[0])) ||
+       (!agx_isa_is_agx3(ctx->key->dev.encoding) &&
+        (agx_channels(L->dest[0]) != 1 || L->memory_byte_offset != 0)))
       return false;
 
    /* One memory element per register component */
@@ -1925,12 +1926,16 @@ static agx_cursor agx_before_instr_logical(const agx_context *ctx,
  * cannot move into the loop.
  */
 #define AGX_SPILL_FAR_CLEAN_FACTOR 3u
+#define AGX_SPILL_INLOOP_FAR_CLEAN_MIN_DIST 64u
 
 static void
 promote_far_clean_evictions(struct spill_ctx *ctx,
                             struct candidate *candidates, unsigned n)
 {
-   if (ctx->remat_only || spill_block(ctx, ctx->block)->in_loop)
+   const bool in_loop = spill_block(ctx, ctx->block)->in_loop;
+   if (ctx->remat_only ||
+       (in_loop &&
+        !(is_agx3b(ctx) && ctx->shader->stage == MESA_SHADER_FRAGMENT)))
       return;
 
    dist_t farthest_repeat = 0;
@@ -1945,12 +1950,14 @@ promote_far_clean_evictions(struct spill_ctx *ctx,
       return;
 
    const uint64_t far =
-      (uint64_t)farthest_repeat * AGX_SPILL_FAR_CLEAN_FACTOR;
+      MAX2((uint64_t)farthest_repeat * AGX_SPILL_FAR_CLEAN_FACTOR,
+           in_loop ? AGX_SPILL_INLOOP_FAR_CLEAN_MIN_DIST : 0u);
    for (unsigned i = 0; i < n; ++i) {
       struct candidate *c = &candidates[i];
       if (c->tier == 0 && c->dist > far && c->dist < DIST_INFINITY &&
           BITSET_TEST(ctx->S, c->node) &&
-          !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, c->node)))
+          (in_loop ||
+           !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, c->node))))
          c->tier = 1;
    }
 }
@@ -5705,7 +5712,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    const bool reject_loop_reload =
       !remat_only && has_loop && ctx->sampled_cap_applied &&
       ctx->sampled_cap_fast_reject &&
-      ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+      ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !ctx->key->dev.emit_agx3d;
 

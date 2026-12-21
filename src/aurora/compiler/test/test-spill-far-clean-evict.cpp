@@ -84,6 +84,22 @@ class SpillFarClean : public testing::Test {
       agx_unit_test(b, v);
    }
 
+   void build_in_loop(unsigned t_gap, unsigned v_gap)
+   {
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *loop = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      loop->loop_header = true;
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(loop);
+      build(t_gap, v_gap);
+      b->cursor = agx_after_block(exit);
+      agx_stop(b);
+   }
+
    /* Spill to 16 halves: k = 24 less the 8 kept for memory swaps */
    void spill()
    {
@@ -150,6 +166,51 @@ TEST_F(SpillFarClean, KeepsRepeatFirstWhenNotMuchFarther)
    spill();
 
    /* t is computed again after the peak, v stays in its register */
+   EXPECT_EQ(fills(), 1u);
+   EXPECT_FALSE(t_computed_early());
+}
+
+TEST_F(SpillFarClean, Agx3bFragmentLoopEvictsVeryFarSpilledValueFirst)
+{
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16S;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   build_in_loop(0, 120);
+   spill();
+
+   /* Inside a long AGX3B fragment loop, already-spilled v is past both the
+    * 3x repeat distance and the 64-IP in-loop floor, so it is cleanly evicted
+    * while near repeatable t stays in its register. */
+   EXPECT_EQ(stores(), 1u);
+   EXPECT_EQ(fills(), 2u);
+   EXPECT_TRUE(t_computed_early());
+}
+
+TEST_F(SpillFarClean, Agx3bFragmentLoopRespectsMinDistFloor)
+{
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16S;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   build_in_loop(0, 10);
+   spill();
+
+   /* v is below the 64-IP in-loop distance floor, so t is evicted first. */
+   EXPECT_EQ(fills(), 1u);
+   EXPECT_FALSE(t_computed_early());
+}
+
+TEST_F(SpillFarClean, Agx3bComputeLoopDoesNotPromoteInLoopCleanEviction)
+{
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16S;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   build_in_loop(0, 120);
+   spill();
+
+   /* Compute loops keep existing repeat-first eviction order. */
    EXPECT_EQ(fills(), 1u);
    EXPECT_FALSE(t_computed_early());
 }

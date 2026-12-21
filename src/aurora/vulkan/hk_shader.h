@@ -26,6 +26,7 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_identity_copy4.h"
+#include "hk_meta_gs_cache.h"
 #include "hk_nir_tensor_ops.h"
 #include "hk_pack_loop_bound.h"
 #include "hk_private.h"
@@ -116,10 +117,77 @@ enum hk_vs_cover_winding {
    HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
 };
 
+/* Register 0..3 is the vertex attribute. Constants and unique UBO words
+ * follow, then one register per instruction in topological order. Keep
+ * enough leaves for two complete transforms and their literal operands. */
+#define HK_POS_WORDS 40
+#define HK_POS_OPS 64
+#define HK_POS_FIRST_OP (4 + HK_POS_WORDS)
+#define HK_POS_UBOS 2
+
+enum hk_position_op {
+   HK_POS_NEG, HK_POS_ABS, HK_POS_SAT, HK_POS_ADD, HK_POS_SUB, HK_POS_MUL,
+   HK_POS_FMA, HK_POS_MIN, HK_POS_MAX, HK_POS_DIV, HK_POS_RCP,
+};
+
+struct hk_position_instr {
+   uint8_t op, a, b, c;
+};
+
+struct hk_position_program {
+   struct hk_position_instr ops[HK_POS_OPS];
+   uint32_t word[HK_POS_WORDS]; /* Float bits or relative byte offset. */
+   uint64_t loads[HK_POS_UBOS];
+   uint8_t words, count, output[4];
+};
+
+struct hk_position_ubo {
+   uint16_t set, binding;
+   /* Compiled layout offset + 1. Zero means no proven push binding. */
+   uint16_t push_ubo;
+   /* Byte step per firstInstance, UINT32_MAX for zero-only expressions. */
+   uint32_t instance_stride;
+   uint32_t offset;
+};
+
+struct hk_vs_position {
+   struct hk_position_program program;
+   struct hk_position_ubo ubos[HK_POS_UBOS];
+   uint8_t components; /* 0 if unknown, otherwise 2..4 consecutive floats */
+   uint8_t attrib;
+};
+
+enum hk_vs_position_miss {
+   HK_POS_UNKNOWN, HK_POS_OUTPUTS, HK_POS_SIDE_EFFECT, HK_POS_NO_INPUT,
+   HK_POS_CONTROL_FLOW, HK_POS_STORE, HK_POS_MISSING, HK_POS_INPUT,
+   HK_POS_TERMS, HK_POS_ATTRIBUTE, HK_POS_COEFFICIENT,
+};
+
+enum hk_position_term_miss {
+   HK_TERM_OK, HK_TERM_DEPTH, HK_TERM_WIDTH, HK_TERM_LIMIT,
+   HK_TERM_MIXED_ATTR, HK_TERM_BAD_COL, HK_TERM_NO_ATTR, HK_TERM_OP, HK_TERM_UBO,
+};
+
+/* Stored in shader binaries, so never retain pointers into the scratch NIR. */
+struct hk_vs_position_note {
+   uint8_t term_miss, term_row;
+   uint8_t vs_miss_reason;
+   uint16_t pos_ops[4];
+   uint16_t coeff_op, ubo_off_op, deref_idx_op, descriptor_op;
+};
+
 struct hk_vs_cover_info {
+   struct hk_vs_position position;
+   struct hk_vs_position_note note;
    uint8_t mask;    /* enum hk_vs_cover_mask */
    uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
 };
+
+struct hk_vs_position hk_vs_match_position(nir_shader *s);
+struct hk_vs_position hk_vs_match_position_ex(nir_shader *s,
+                                              struct hk_vs_position_note *note);
+bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
+                           enum hk_vs_cover_winding *winding);
 
 struct hk_shader_info {
    union {
@@ -145,11 +213,11 @@ struct hk_shader_info {
           * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
          bool instance_index_only;
          /* Detailed clip-space coverage shapes, independence flags and
-          * per-shape clip-space winding (struct hk_vs_cover_info). Packed into
-          * the trailing padding bytes to preserve hk_shader_info layout. */
+          * per-shape clip-space winding (struct hk_vs_cover_info). */
          uint8_t covers_clip_mask;
          uint8_t covers_clip_winding;
-         uint8_t _pad;
+         struct hk_vs_position position;
+         struct hk_vs_position_note note;
       } vs;
 
       struct {
@@ -417,6 +485,35 @@ struct hk_fast_link_key_fs {
  * comparing fast_key. Entries remain live until hk_shader_destroy(). */
 #define HK_SHADER_FAST_LINK_SLOTS 16
 
+/* A cached fast binary can outlive a cancelled background job. On AGX3C
+ * the full compute scheduler can shorten live ranges across independent
+ * texture issues and recover occupancy on each pass through the loop. */
+static inline bool
+hk_compute_has_texture_loop(const nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         const nir_cf_node *parent = block->cf_node.parent;
+         while (parent && parent->type == nir_cf_node_if)
+            parent = parent->parent;
+         if (!parent || parent->type != nir_cf_node_loop)
+            continue;
+
+         unsigned samples = 0;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                !nir_tex_instr_is_query(nir_instr_as_tex(instr)) &&
+                ++samples == 2)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 struct hk_shader {
    struct agx_shader_part b;
 
@@ -459,9 +556,11 @@ struct hk_shader {
 
    const void *code_ptr;
    uint32_t code_size;
+   uint32_t anatomy_hash;
    /* The import's recipe, link and record when info.agx_import. */
    struct hk_agx_import_data *agx_import;
    bool code_is_bo_mapped;
+   bool anatomy_hash_valid;
 
    const void *data_ptr;
    uint32_t data_size;
@@ -545,6 +644,23 @@ struct hk_shader {
    size_t fs2cs_nir_size;
    uint64_t fs2cs_id;
 };
+
+/* Hash the CPU copy before upload can replace it with a BO mapping. Keep
+ * this diagnostic alongside the immutable binary, never in the disk cache.
+ * A layout variant can inherit the API shader's state but replace its code.
+ */
+static inline void
+hk_shader_init_anatomy_hash(struct hk_shader *s, const void *code, bool enabled)
+{
+   /* The profiler is selected once at device creation. Disabled devices
+    * never populate these fields, including on copied layout variants. */
+   if (likely(!enabled))
+      return;
+
+   s->anatomy_hash_valid = code && s->code_size;
+   if (s->anatomy_hash_valid)
+      s->anatomy_hash = _mesa_hash_data(code, s->code_size);
+}
 
 static inline uint64_t
 hk_shader_code_va(const struct hk_shader *s)
@@ -801,6 +917,10 @@ struct hk_api_shader {
     * uses CPU-decoded combined samplers (agx3_combined_sampler_valid). */
    bool any_variant_combined_sampler;
 
+   /* Proven from original API NIR, before lowering descriptors to global
+    * addresses. Missing evidence (including native imports) is unsafe. */
+   bool cover_no_physical;
+
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late
     * sample-count variant is built. False on synthetic test structs so
@@ -808,6 +928,11 @@ struct hk_api_shader {
    bool variant_flags_valid;
    bool any_variant_writes_external_memory;
    bool any_variant_uses_storage_images;
+
+   /* True when hk_cmd_bind_graphics_shader() has no slow-bind hooks to check
+    * (no folded_passthrough_gs, tier0_origin, tier1_reopt, or lazy-emulation
+    * *_source pointers). Defaults to false on zero-initialized test structs. */
+   bool fast_bind_only;
 
    /* The one-sample binary compiles with the shader; the multisample ones
     * compile from this source on first use (hk_fs_build_sample_variant). */
@@ -832,6 +957,12 @@ struct hk_api_shader {
    /* Compiled with software sampler min/max lowering that a device without a
     * non-point MIN/MAX sampler would have left out (serialized; refused there). */
    bool minmax_emulating;
+
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a MIN/MAX candidate op (valid whenever minmax_source != NULL;
+    * serialized). Draws/dispatches only promote to hk_minmax_twin() when a
+    * bound descriptor set in this mask carries an emulated MIN/MAX sampler. */
+   uint16_t minmax_set_mask;
 
    /* Non-NULL for a shader that still has at least one un-emulated candidate
     * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
@@ -918,9 +1049,8 @@ struct hk_api_shader {
     * sparse_bda twin applies long-texel lowering too. */
    bool sparse_bda_deferred_long_texel;
 
-   /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
-    * sets it when its device enabled depthClipControl (serialized: a binary
-    * without it is refused by a device that enabled the feature). */
+   /* Serialized compatibility with depthClipControl for position exporters.
+    * True for a remapped shader or a pipeline fixed to zero-to-one. */
    bool clip_m1_1;
 
    /* G17P: non-NULL for a fragment shader compiled without its mesh shader
@@ -979,6 +1109,21 @@ struct hk_api_shader {
 
    struct hk_shader variants[];
 };
+
+static inline void
+hk_api_shader_update_fast_bind(struct hk_api_shader *obj)
+{
+   obj->fast_bind_only =
+      !obj->folded_passthrough_gs &&
+      !obj->tier0_origin &&
+      !obj->tier1_reopt &&
+      !obj->sparse_bda_source &&
+      !obj->lod_bias_source &&
+      !obj->long_texel_source &&
+      !obj->min_lod_source &&
+      !obj->minmax_source &&
+      !obj->border_source;
+}
 
 /* Return a heap-owned lazy-twin ref indirection for obj (or its tier0 owner),
  * creating one atomically on demand if obj was not itself a late-descriptor
@@ -1063,6 +1208,10 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 /* Resolve the currently required border / minLod / sparse-BDA twin for `obj`
  * (or the full border + all-candidate-minLod twin when `force_full` is true).
  * Returns `obj` if no promotion is needed, or NULL on OOM. */
+struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
+                                                   struct hk_api_shader *obj,
+                                                   bool force_full,
+                                                   bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,
                                                 bool force_full);
@@ -1898,7 +2047,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
                             bool gen5_shadow_gather_border,
-                            bool soft_fault, bool g17s_alt_border);
+                            bool soft_fault, bool gen10_alt_border);
 
 /* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
  * binding. Code that relies on a handle staying inside its binding checks
@@ -1937,6 +2086,11 @@ VkResult hk_compile_shader(struct hk_device *dev,
                            const VkAllocationCallbacks *pAllocator,
                            struct hk_api_shader **shader_out);
 
+VkResult hk_compile_meta_shader(struct hk_device *dev,
+                                const struct hk_internal_key *key,
+                                const struct poly_passthrough_gs_key *gs,
+                                struct hk_api_shader **out);
+
 void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
                                 nir_shader *nir);
 
@@ -1949,8 +2103,9 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs);
 
 struct hk_api_shader *hk_meta_shader(struct hk_device *dev,
-                                     hk_internal_builder_t builder, void *data,
-                                     size_t data_size, VkResult *result);
+                                     enum hk_meta_gs_kind kind,
+                                     const struct poly_passthrough_gs_key *gs,
+                                     VkResult *result);
 struct spirv_to_nir_options
 hk_get_spirv_options(struct vk_physical_device *vk_pdev,
                      mesa_shader_stage stage,
@@ -2039,7 +2194,12 @@ bool hk_shader_reads_texel_buffers(const nir_shader *nir);
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
+struct agx_gen1_ray_query_layout;
 bool hk_shader_writes_images(const nir_shader *nir);
+
+struct agx_gen1_ray_query_layout
+hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
+                         VkShaderStageFlags next_stage_mask);
 
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,

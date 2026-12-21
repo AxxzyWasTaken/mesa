@@ -3047,3 +3047,140 @@ TEST_F(HoistLoads, Agx2SpillingComputeRetriesWithPressureSchedule)
    free(opt.binary);
    ralloc_free(b.shader);
 }
+
+/* On M5 (AGX3C), texture/image coordinate vectors must land in the low
+ * 128-half texture_gpr bank (r0..r63). In a vertex copy block where live
+ * texture_gpr coordinates already occupy most of the 128-half bank, ILP
+ * copy-block scheduling overlaps several additional image_load coordinate
+ * vectors and overflows the 128-half bank while total register demand stays
+ * below the 256-half spill threshold, causing RA to fail even when scratch is
+ * available. Verify that agx_compile_shader_nir() retries pressure-first with
+ * load hoisting disabled and compiles cleanly with zero spills. */
+TEST_F(HoistLoads, M5VertexCopyBlockRetriesPressureFirstOnTextureGprRaFailure)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options,
+      "m5-vs-texture-gpr-ra-pressure-first-retry");
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *handle_rd = nir_bindless_image_agx(
+      &b, agx_test_load_preamble(&b, 1, 32, 0), .desc_set = 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 8);
+   nir_def *dyn_x = agx_test_load_preamble(&b, 1, 32, 12);
+   nir_def *dyn_y = agx_test_load_preamble(&b, 1, 32, 14);
+
+   nir_def *in_buf = agx_test_load_preamble(&b, 1, 64, 18);
+
+   /* Pin 13 non-rematerializable 3x32 texture_gpr coordinate vectors (104
+    * aligned halves in r0..r63) live across a guarded unrolled sequence of 40
+    * volatile 2d_ms_array image_loads interleaved with stores and image
+    * barriers. Under ILP copy-block scheduling, pure-ALU 3-component
+    * coordinate collects hoist ahead of the earlier barriers and overflow
+    * AGX3C's 128-half texture_gpr bank, forcing ra_budget_cut spilling (when
+    * has_scratch=true) or compilation refusal (when has_scratch=false). Under
+    * pressure-first with load hoisting disabled, each collect stays next to
+    * its image_load and compiles cleanly with zero spills. */
+   nir_def *acc = nir_imm_ivec4(&b, 0, 0, 0, 0);
+   nir_def *saved_coords[13];
+   for (unsigned i = 0; i < 13; ++i) {
+      saved_coords[i] = nir_load_agx(
+         &b, 3, 32, in_buf, nir_iadd_imm(&b, vid, i * 4), .base = 0,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->dest_type = nir_type_int32;
+      tex->coord_components = 3;
+      tex->texture_index = 0;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, saved_coords[i]);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_iadd(&b, acc, &tex->def);
+   }
+
+   nir_def *acc_before = acc;
+   nir_def *acc_if = acc_before;
+   nir_push_if(&b, nir_ine_imm(&b, vid, 0x7fffffff));
+   for (unsigned i = 0; i < 40; ++i) {
+      nir_def *x = nir_bcsel(&b, nir_ine_imm(&b, vid, i),
+                             nir_iadd_imm(&b, dyn_x, i * 3 + 1),
+                             nir_imm_int(&b, i + 7));
+      nir_def *y = nir_iadd_imm(&b, dyn_y, i * 5 + 2);
+      nir_def *z = nir_imm_int(&b, i & 7);
+      nir_def *coord = nir_vec4(&b, x, y, z, nir_imm_int(&b, 0));
+      nir_def *val = agx_test_bindless_image_load(
+         &b, 4, 32, handle_rd, coord, nir_imm_intN_t(&b, i & 3, 16),
+         nir_imm_intN_t(&b, 0, 16), GLSL_SAMPLER_DIM_MS, PIPE_FORMAT_R32_SINT,
+         ACCESS_VOLATILE, nir_type_int32);
+      nir_intrinsic_set_image_array(nir_def_as_intrinsic(val), true);
+      nir_store_agx(&b, val, out, nir_iadd_imm(&b, vid, i * 4),
+                    .base = 0, .format = PIPE_FORMAT_R32_UINT);
+      nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_DEVICE,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_image);
+      acc_if = nir_iadd(&b, acc_if, val);
+   }
+   nir_pop_if(&b, NULL);
+   acc = nir_if_phi(&b, acc_if, acc_before);
+
+   for (unsigned i = 0; i < 13; ++i) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->dest_type = nir_type_int32;
+      tex->coord_components = 3;
+      tex->texture_index = 1;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, saved_coords[i]);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_ixor(&b, acc, &tex->def);
+   }
+
+   nir_store_agx(&b, acc, out, nir_imm_int(&b, 0), .base = 0,
+                 .format = PIPE_FORMAT_R32_UINT);
+   agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17G);
+
+   for (bool has_scratch : {true, false}) {
+      nir_shader *clone = nir_shader_clone(NULL, b.shader);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17G;
+      key.no_preamble = true;
+      key.reserved_preamble = 24;
+      key.has_scratch = has_scratch;
+      key.max_scratch_B = has_scratch ? 16384 : 0;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(clone, &key, &part))
+         << "has_scratch=" << has_scratch << ": " << agx_last_compile_refusal();
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.scratch_size, 0u) << "has_scratch=" << has_scratch;
+      EXPECT_EQ(part.info.stats.spills + part.info.stats.fills, 0u)
+         << "has_scratch=" << has_scratch;
+
+      free(part.binary);
+      ralloc_free(clone);
+   }
+   ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx3BFragmentNonCliffUnhoistRecoversOccupancy)
+{
+   /* A non-spilling AGX3B fragment shader with many chained vec4 global loads
+    * whose hoisted schedule lands below the 832-thread occupancy tier
+    * (nr_gprs > 128, including non-cliff tier interiors where
+    * agx3b_in_register_cliff_band() is false) should trigger the unhoisted
+    * occupancy-recovery check and recover full occupancy cleanly. */
+   EXPECT_FALSE(agx3b_in_register_cliff_band(180));
+
+   agx_shader_info info = {};
+   compile_agx3b_chained_loads(MESA_SHADER_FRAGMENT, 24, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(128).max_threads);
+}

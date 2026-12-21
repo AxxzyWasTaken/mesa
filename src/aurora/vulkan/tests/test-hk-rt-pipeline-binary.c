@@ -45,6 +45,21 @@ static unsigned translations, backends, shader_destroys, live_nir;
 static nir_shader *tracked_nir[64];
 static VkResult backend_result = VK_SUCCESS;
 static unsigned fail_translation;
+static unsigned reject_expansions, expansion_checks;
+
+bool __real_hk_rt_inlining_fits(nir_shader *, uint32_t);
+bool __wrap_hk_rt_inlining_fits(nir_shader *, uint32_t);
+
+bool
+__wrap_hk_rt_inlining_fits(nir_shader *nir, uint32_t limit)
+{
+   expansion_checks++;
+   if (reject_expansions) {
+      reject_expansions--;
+      return false;
+   }
+   return __real_hk_rt_inlining_fits(nir, limit);
+}
 
 VkResult __real_vk_pipeline_shader_stage_to_nir(
    struct vk_device *, VkPipelineCreateFlags2KHR,
@@ -662,6 +677,27 @@ check_rt_library_overflow_and_nulls(void)
    destroy(real_lib);
 }
 
+/* Exercise the retry without materializing a million instructions. */
+static void
+check_rt_expansion_retry(void)
+{
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   VkPipeline pipe;
+   const unsigned before = backends;
+
+   expansion_checks = 0;
+   reject_expansions = 1;
+   CHECK(create(VK_NULL_HANDLE, &ci, &pipe) == VK_SUCCESS);
+   CHECK(expansion_checks == 2 && backends == before + 1);
+   destroy(pipe);
+
+   expansion_checks = 0;
+   reject_expansions = 2;
+   CHECK(create(VK_NULL_HANDLE, &ci, &pipe) == VK_ERROR_OUT_OF_HOST_MEMORY);
+   CHECK(expansion_checks == 2 && backends == before + 1);
+   CHECK(pipe == VK_NULL_HANDLE && live_nir == 0);
+}
+
 static void
 check_rt_binary_load_and_api_null_guards(void)
 {
@@ -693,6 +729,24 @@ check_rt_binary_load_and_api_null_guards(void)
    /* Positive control: createInfoCount == 0 with NULL arrays succeeds. */
    CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
                                          0, NULL, &alloc, NULL) == VK_SUCCESS);
+
+   /* All pipeline work completes on the calling thread. A deferral
+    * request changes the success code only, never a failure. */
+   VkDeferredOperationKHR op;
+   CHECK(vk_common_CreateDeferredOperationKHR(device, &alloc, &op) == VK_SUCCESS);
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &ci,
+                                         &alloc, &pipe) ==
+         VK_OPERATION_NOT_DEFERRED_KHR);
+   CHECK(pipe != VK_NULL_HANDLE);
+   CHECK(vk_common_GetDeferredOperationResultKHR(device, op) == VK_SUCCESS);
+   destroy(pipe);
+   VkRayTracingPipelineCreateInfoKHR broken = ci;
+   broken.pStages = NULL;
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &broken,
+                                         &alloc, &pipe) ==
+         VK_ERROR_INITIALIZATION_FAILED);
+   CHECK(pipe == VK_NULL_HANDLE);
+   vk_common_DestroyDeferredOperationKHR(device, op, &alloc);
 
    /* Capture a valid 1-raygen executable pipeline binary, then tamper with
     * kernel_count = 0 (truncating the serialized kernel) and verify
@@ -889,6 +943,7 @@ main(int argc, char **argv)
    check_rt_replay_handle_overread_and_zeropage();
    check_rt_group_handle_bounds_and_stack_size();
    check_rt_library_overflow_and_nulls();
+   check_rt_expansion_retry();
    check_rt_binary_load_and_api_null_guards();
    serialized = 0;
    restored = 0;

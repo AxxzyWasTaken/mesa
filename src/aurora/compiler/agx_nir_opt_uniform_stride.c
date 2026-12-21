@@ -157,6 +157,8 @@ opt_block(nir_builder *b, nir_block *block, struct util_dynarray *rows)
    }
 
    const unsigned n = util_dynarray_num_elements(rows, struct row);
+   if (n < 2)
+      return false;
    struct row *r = rows->data;
    bool progress = false;
    for (unsigned i = 0; i < n; ++i) {
@@ -284,14 +286,53 @@ opt_block(nir_builder *b, nir_block *block, struct util_dynarray *rows)
    return progress;
 }
 
+static bool
+scalar_is_i32_imul(nir_scalar s)
+{
+   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_imul &&
+          s.def->bit_size == 32 && s.def->num_components == 1;
+}
+
+static bool
+impl_has_uniform_stride_candidate(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
+             alu->def.num_components != 1)
+            continue;
+         nir_scalar def = nir_get_scalar(&alu->def, 0);
+         if (scalar_is_i32_imul(nir_scalar_chase_alu_src(def, 0)) ||
+             scalar_is_i32_imul(nir_scalar_chase_alu_src(def, 1))) {
+            if (++count >= 2)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 bool
 agx_nir_opt_uniform_stride(nir_shader *shader)
 {
-   nir_divergence_analysis(shader);
    bool any = false;
-   struct util_dynarray rows;
-   util_dynarray_init(&rows, NULL);
+   const nir_divergence_options div_opts =
+      shader->options ? shader->options->divergence_analysis_options : 0;
+   struct util_dynarray rows = UTIL_DYNARRAY_INIT;
+
    nir_foreach_function_impl(impl, shader) {
+      if (!impl_has_uniform_stride_candidate(impl)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      if (!(impl->valid_metadata & nir_metadata_divergence))
+         nir_divergence_analysis_impl(impl, div_opts);
+
       nir_builder b = nir_builder_create(impl);
       bool progress = false;
       nir_foreach_block(block, impl)
