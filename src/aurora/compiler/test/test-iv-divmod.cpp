@@ -670,3 +670,118 @@ TEST(IvDivmod, NoLoopSkipsDominanceMetadata)
    nir_validate_shader(b.shader, "no loop skips dominance");
    ralloc_free(b.shader);
 }
+
+TEST(IvDivMod, PreambleClassPreservedAndDistinguished)
+{
+   /* 1. Materializing a non-general load_preamble divisor into the loop
+    *    preheader must preserve its preamble_class. */
+   {
+      nir_builder b = make_compute_shader("iv-divmod-preamble-class-hoist");
+      nir_def *out = make_desc_base(&b, 8);
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+
+      nir_push_if(&b, nir_uge(&b, &iv_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *d_img = nir_load_preamble(
+         &b, 1, 32, .base = 12, .preamble_class = nir_preamble_class_image);
+      nir_def *r = nir_umod(&b, &iv_phi->def, d_img);
+      nir_def *sum = nir_iadd(&b, &acc_phi->def, r);
+      nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(iv_phi, latch, iv_next);
+      nir_phi_instr_add_src(acc_phi, latch, sum);
+      nir_instr_insert(nir_before_block(header), &iv_phi->instr);
+      nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, &acc_phi->def, out, .align_mul = 4);
+      EXPECT_TRUE(agx_nir_opt_iv_divmod(b.shader));
+      nir_validate_shader(b.shader, "preamble class hoist");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_umod), 0u);
+
+      bool found_img_in_pre = false;
+      bool found_wrong_gen_in_pre = false;
+      nir_foreach_instr(instr, pre) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_preamble &&
+             nir_intrinsic_base(intr) == 12) {
+            if (nir_intrinsic_preamble_class(intr) == nir_preamble_class_image)
+               found_img_in_pre = true;
+            else
+               found_wrong_gen_in_pre = true;
+         }
+      }
+      EXPECT_TRUE(found_img_in_pre);
+      EXPECT_FALSE(found_wrong_gen_in_pre);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Two load_preamble divisors at the same base offset in different
+    *    preamble classes must NOT share a single (q_phi, r_phi) pair. */
+   {
+      nir_builder b = make_compute_shader("iv-divmod-preamble-class-distinct");
+      nir_def *out = make_desc_base(&b, 8);
+      nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre, zero);
+
+      nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+
+      nir_push_if(&b, nir_uge(&b, &iv_phi->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *d_gen = nir_load_preamble(
+         &b, 1, 32, .base = 12, .preamble_class = nir_preamble_class_general);
+      nir_def *d_img = nir_load_preamble(
+         &b, 1, 32, .base = 12, .preamble_class = nir_preamble_class_image);
+      nir_def *q = nir_udiv(&b, &iv_phi->def, d_gen);
+      nir_def *r = nir_umod(&b, &iv_phi->def, d_img);
+      nir_def *sum = nir_iadd(&b, &acc_phi->def, nir_iadd(&b, q, r));
+      nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+
+      nir_block *latch = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(iv_phi, latch, iv_next);
+      nir_phi_instr_add_src(acc_phi, latch, sum);
+      nir_instr_insert(nir_before_block(header), &iv_phi->instr);
+      nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, &acc_phi->def, out, .align_mul = 4);
+      EXPECT_TRUE(agx_nir_opt_iv_divmod(b.shader));
+      nir_validate_shader(b.shader, "preamble class distinct");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_udiv), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_umod), 0u);
+      /* iv_phi + acc_phi + (q_phi, r_phi) for d_gen + r_phi for d_img = 5 phis
+       * (not 4 from erroneously merging d_gen and d_img). */
+      EXPECT_EQ(count_header_phis(loop), 5u);
+      ralloc_free(b.shader);
+   }
+}

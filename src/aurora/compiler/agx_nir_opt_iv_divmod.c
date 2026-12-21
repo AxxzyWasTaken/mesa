@@ -91,7 +91,8 @@ is_invariant_uniform_load(nir_scalar s, nir_intrinsic_op *op_out,
       if (op_out)
          *op_out = intr->intrinsic;
       if (key_out)
-         *key_out = (uint64_t)nir_intrinsic_base(intr) + (uint64_t)s.comp * 2;
+         *key_out = ((uint64_t)nir_intrinsic_preamble_class(intr) << 32) |
+                    ((uint64_t)nir_intrinsic_base(intr) + (uint64_t)s.comp * 2);
       return true;
    }
    if (intr->intrinsic == nir_intrinsic_load_global_constant) {
@@ -269,9 +270,10 @@ materialize_divisor_in_preheader(nir_builder *b_pre, nir_scalar div,
       return nir_channel(b_pre, ld, div.comp);
    }
    assert(orig->intrinsic == nir_intrinsic_load_preamble);
-   nir_def *ld = nir_load_preamble(b_pre, orig->def.num_components,
-                                   orig->def.bit_size,
-                                   .base = nir_intrinsic_base(orig));
+   nir_def *ld = nir_load_preamble(
+      b_pre, orig->def.num_components, orig->def.bit_size,
+      .base = nir_intrinsic_base(orig),
+      .preamble_class = nir_intrinsic_preamble_class(orig));
    return nir_channel(b_pre, ld, div.comp);
 }
 

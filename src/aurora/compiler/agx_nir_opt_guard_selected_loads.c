@@ -800,7 +800,10 @@ scalar_atom(nir_scalar s)
       if (intr->intrinsic == nir_intrinsic_load_preamble) {
          unsigned half_stride = DIV_ROUND_UP(intr->def.bit_size, 16);
          unsigned base = nir_intrinsic_base(intr) + s.comp * half_stride;
-         return (struct idx_atom){.kind = 1, .a = base, .b = intr->def.bit_size};
+         uint32_t cls_bits =
+            ((uint32_t)nir_intrinsic_preamble_class(intr) << 16) |
+            intr->def.bit_size;
+         return (struct idx_atom){.kind = 1, .a = base, .b = cls_bits};
       }
    }
    return (struct idx_atom){.kind = 2, .a = s.def->index, .b = s.comp};
@@ -982,7 +985,9 @@ same_base_ptr(nir_def *a, nir_def *b)
       nir_intrinsic_instr *inb = nir_instr_as_intrinsic(ib);
       if (ina->intrinsic == nir_intrinsic_load_preamble &&
           inb->intrinsic == nir_intrinsic_load_preamble &&
-          nir_intrinsic_base(ina) == nir_intrinsic_base(inb))
+          nir_intrinsic_base(ina) == nir_intrinsic_base(inb) &&
+          nir_intrinsic_preamble_class(ina) ==
+             nir_intrinsic_preamble_class(inb))
          return true;
    }
    if (ia->type == nir_instr_type_alu && ib->type == nir_instr_type_alu) {
