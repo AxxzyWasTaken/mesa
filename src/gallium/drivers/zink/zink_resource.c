@@ -3929,7 +3929,7 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width) {
-               *b = *box;
+               b[i] = *box;
                goto out;
             }
             break;
@@ -3967,7 +3967,7 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
                 box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height) {
-               *b = *box;
+               b[i] = *box;
                goto out;
             }
             break;
@@ -4051,8 +4051,10 @@ zink_resource_copy_box_add(struct zink_context *ctx, struct zink_resource *res, 
             /* try to merge into region */
             if (box->x <= b[i].x && box->x + box->width >= b[i].x + b[i].width &&
                 box->y <= b[i].y && box->y + box->height >= b[i].y + b[i].height &&
-                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth)
+                box->z <= b[i].z && box->z + box->depth >= b[i].z + b[i].depth) {
+               b[i] = *box;
                goto out;
+            }
 
             break;
          }
