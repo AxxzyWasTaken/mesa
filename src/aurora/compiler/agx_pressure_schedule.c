@@ -189,9 +189,6 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    memctx = dag;
    util_dynarray_init(all_nodes, dag);
 
-   struct util_dynarray nodes;
-   util_dynarray_init(&nodes, memctx);
-
    if (!state->last_write) {
       state->last_write = calloc(ctx->alloc, sizeof(*state->last_write));
       util_dynarray_init(&state->touched_writes, NULL);
@@ -243,18 +240,35 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    const bool order_vary_stores =
       agx_encoding_is_agx3(enc);
 
+   /* All nodes live until the DAG is discarded. Allocate them together
+    * before linking edges so their addresses stay stable.
+    */
+   unsigned count = 0;
    agx_foreach_instr_in_block(block, I) {
-      /* Don't touch control flow */
       if (instr_after_logical_end(I))
          break;
+      count++;
+   }
 
-      struct sched_node *node = rzalloc(memctx, struct sched_node);
+   if (!count)
+      return dag;
+
+   struct sched_node *nodes = rzalloc_array(memctx, struct sched_node, count);
+   struct sched_node **order =
+      util_dynarray_resize(all_nodes, struct sched_node *, count);
+   if (!nodes || !order)
+      return NULL;
+
+   unsigned index = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (index == count)
+         break;
+
+      struct sched_node *node = &nodes[index];
       node->instr = I;
       dag_init_node(dag, &node->dag);
-      if (native_uniforms)
-         util_dynarray_append(&nodes, node);
-      node->index = util_dynarray_num_elements(all_nodes, struct sched_node *);
-      util_dynarray_append(all_nodes, node);
+      node->index = index;
+      order[index++] = node;
 
       /* Reads depend on writes, no other hazards in SSA */
       agx_foreach_ssa_src(I, s) {
@@ -350,7 +364,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
          add_dep(node, preload);
    }
 
-   if (native_uniforms && !add_uniform_dependencies(&nodes, memctx))
+   if (native_uniforms && !add_uniform_dependencies(all_nodes, memctx))
       return NULL;
    return dag;
 }
