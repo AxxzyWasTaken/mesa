@@ -119,6 +119,11 @@ load_tilebuffer(nir_builder *b, struct ctx *ctx,
                           format == PIPE_FORMAT_R16_UINT &&
                           util_format_is_pure_integer(logical_format);
 
+   /* The hardware cannot narrow a 32-bit tile load into 16-bit registers.
+    * Load at 32 bits and narrow explicitly, matching store_tilebuffer(). */
+   const bool narrow_32 =
+      format == PIPE_FORMAT_R32_UINT && bit_size == 16;
+
    /* Don't load with F16, except where multisampled tile accesses move whole
     * samples (G18 at 2x/4x): those take U8NORM, I32 and F16 accesses and
     * refuse I16, so a blended RGBA16F epilog reads its target as F16. */
@@ -127,7 +132,8 @@ load_tilebuffer(nir_builder *b, struct ctx *ctx,
 
    uint8_t offset_B = agx_tilebuffer_offset_B(tib, rt);
    nir_def *res = nir_load_local_pixel_agx(
-      b, MIN2(load_comps, comps), (f16 || integer16) ? 16 : bit_size,
+      b, MIN2(load_comps, comps),
+      (f16 || integer16) ? 16 : narrow_32 ? 32 : bit_size,
       nir_imm_intN_t(b, ALL_SAMPLES, 16), .base = offset_B, .format = format,
       .target = rt);
 
@@ -154,6 +160,14 @@ load_tilebuffer(nir_builder *b, struct ctx *ctx,
       res = nir_fsat_to_format(b, res, logical_format);
 
    res = nir_sign_extend_if_sint(b, res, logical_format);
+   if (narrow_32) {
+      if (util_format_is_pure_sint(logical_format))
+         res = nir_i2i16(b, res);
+      else if (util_format_is_pure_uint(logical_format))
+         res = nir_u2u16(b, res);
+      else
+         res = nir_f2f16(b, res);
+   }
    return nir_pad_vector(b, res, load_comps);
 }
 
@@ -387,6 +401,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        logical_format == PIPE_FORMAT_R9G9B9E5_FLOAT);
    const bool native_r11g11b10 =
       ctx->lower_g17p_formats && logical_format == PIPE_FORMAT_R11G11B10_FLOAT;
+   const bool native_rgb9e5 =
+      ctx->lower_g17p_formats && logical_format == PIPE_FORMAT_R9G9B9E5_FLOAT;
    const bool raw_r11g11b10 = lower_r11g11b10 || native_r11g11b10;
    const bool lower_srgb =
       ctx->lower_srgb && util_format_is_srgb(logical_format);
@@ -450,17 +466,16 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          if (ctx->preserve_zero_mask && !tib->spilled[rt]) {
             /* Keep pure half-float tile preservation at 16-bit so the roundtrip
              * stays a raw W16 load/store without F16->F32->F16 NaN
-             * canonicalization. */
+             * canonicalization. Do not inherit intr->src[0]'s bit size here:
+             * the shader output is discarded, and reloading 32-bit, RGB10A2,
+             * RGB9E5, or 16-bit normalized tiles at 16-bit truncates the
+             * untouched destination or emits an unencodable AGX3 tile load. */
             const bool raw_f16 =
                lowered_format == PIPE_FORMAT_R16_FLOAT &&
                util_format_is_float(logical_format);
             nir_def *value = load_tilebuffer(
                b, ctx, raw_r11g11b10 ? 1 : comps,
-               raw_f16
-                  ? 16
-                  : (raw_r11g11b10 || raw_srgb)
-                       ? 32
-                       : intr->src[0].ssa->bit_size,
+               raw_f16 ? 16 : 32,
                rt, lowered_format,
                logical_format);
             store_tilebuffer(b, tib, lowered_format, logical_format, rt, value,
@@ -508,6 +523,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          ctx->any_memory_stores = true;
       } else {
          if (lower_r11g11b10) {
+            if (value->bit_size != 32)
+               value = nir_f2f32(b, value);
             value = nir_format_pack_rgba(b, logical_format, value);
             format = lowered_format;
             write_mask = 1;
@@ -522,7 +539,7 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             format = lowered_format;
          }
          /* Every native packed-float witness takes f32 lanes. */
-         if (native_r11g11b10 && value->bit_size != 32)
+         if ((native_r11g11b10 || native_rgb9e5) && value->bit_size != 32)
             value = nir_f2f32(b, value);
 
          store_tilebuffer(b, tib, format, logical_format, rt, value,
@@ -559,21 +576,21 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             def = nir_f2f16(b, def);
       } else {
          ctx->translucent_other = true;
-         /* G17P has no grounded half-width tile load of an RGB10A2 tile
-          * (ld_tile d16 fmt=RGB10A2 is refused, which drops every blended
-          * mediump draw into a 10-bit target). Load it at 32 bits and narrow
-          * explicitly. */
-         const bool widen_rgb10a2 =
-            ctx->lower_g17p_formats && bit_size != 32 &&
-            (enum ail_isa_format)format == AIL_ISA_FORMAT_RGB10A2;
+         /* AGX3 has no grounded half-width tile load for RGB10A2, RGB9E5, or
+          * R11G11B10 (ld_tile d16 is refused, which drops blended mediump
+          * draws). Load at 32 bits and narrow explicitly. */
+         const bool widen_agx3_packed =
+            native_r11g11b10 || native_rgb9e5 ||
+            ((ctx->lower_g17p_formats || ctx->lower_r11g11b10) &&
+             (enum ail_isa_format)format == AIL_ISA_FORMAT_RGB10A2);
 
          def = load_tilebuffer(b, ctx, intr->num_components,
-                               (native_r11g11b10 || widen_rgb10a2) ? 32
-                                                                  : bit_size,
+                               (widen_agx3_packed && bit_size != 32) ? 32
+                                                                     : bit_size,
                                rt, format, logical_format);
 
          /* The native unpack produces f32 lanes. */
-         if ((native_r11g11b10 || widen_rgb10a2) && bit_size != 32)
+         if (widen_agx3_packed && bit_size != 32)
             def = nir_f2f16(b, def);
       }
 
@@ -678,7 +695,10 @@ agx_nir_lower_tilebuffer_with_conversions_info(
                ? (enum pipe_format)AIL_ISA_FORMAT_U8NORM
                : agx_tilebuffer_physical_format(tib, i);
          unsigned comps = raw_r11g11b10 ? 1 : util_format_get_nr_components(logical);
-         nir_def *value = load_tilebuffer(&b, &ctx, comps, 32, i, format, logical);
+         const bool raw_f16 =
+            format == PIPE_FORMAT_R16_FLOAT && util_format_is_float(logical);
+         nir_def *value = load_tilebuffer(&b, &ctx, comps, raw_f16 ? 16 : 32, i,
+                                          format, logical);
          store_tilebuffer(&b, tib, format, logical, i, value, write_samples,
                           BITFIELD_MASK(comps));
          ctx.translucent_other = true;
