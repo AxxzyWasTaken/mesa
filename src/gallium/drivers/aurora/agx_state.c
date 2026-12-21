@@ -360,9 +360,10 @@ agx_set_blend_color(struct pipe_context *pctx,
 {
    struct agx_context *ctx = agx_context(pctx);
 
-   if (state)
-      memcpy(&ctx->blend_color, state, sizeof(*state));
+   if (!state || !memcmp(&ctx->blend_color, state, sizeof(*state)))
+      return;
 
+   memcpy(&ctx->blend_color, state, sizeof(*state));
    ctx->dirty |= AGX_DIRTY_BLEND_COLOR;
 }
 
@@ -438,6 +439,8 @@ static void
 agx_bind_blend_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (ctx->blend == cso)
+      return;
    ctx->blend = cso;
    ctx->dirty |= AGX_DIRTY_BLEND;
 }
@@ -550,6 +553,8 @@ static void
 agx_bind_zsa_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (ctx->zs == cso)
+      return;
    ctx->zs = cso;
    ctx->dirty |= AGX_DIRTY_ZS;
 }
@@ -612,6 +617,9 @@ agx_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_rasterizer *so = cso;
+
+   if (ctx->rast == so)
+      return;
 
    bool base_cso_changed = (cso == NULL) || (ctx->rast == NULL);
 
@@ -808,9 +816,35 @@ agx_create_sampler_state(struct pipe_context *pctx,
 }
 
 static void
-agx_delete_sampler_state(struct pipe_context *ctx, void *state)
+agx_delete_sampler_state(struct pipe_context *pctx, void *state)
 {
+   struct agx_context *ctx = agx_context(pctx);
    struct agx_sampler_state *so = state;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(ctx->stage); ++s) {
+      bool cleared = false;
+      u_foreach_bit(i, ctx->stage[s].valid_samplers) {
+         if (ctx->stage[s].samplers[i] == so) {
+            ctx->stage[s].samplers[i] = NULL;
+            ctx->stage[s].valid_samplers &= ~BITFIELD_BIT(i);
+            cleared = true;
+         }
+      }
+      if (cleared) {
+         ctx->stage[s].sampler_count =
+            util_last_bit(ctx->stage[s].valid_samplers);
+         ctx->stage[s].custom_borders = false;
+         u_foreach_bit(i, ctx->stage[s].valid_samplers) {
+            if (ctx->stage[s].samplers[i]->uses_custom_border)
+               ctx->stage[s].custom_borders = true;
+         }
+         ctx->stage[s].dirty |= AGX_STAGE_DIRTY_SAMPLER;
+         if (s == MESA_SHADER_VERTEX)
+            ctx->dirty |= AGX_DIRTY_VS_PROG;
+         else if (s == MESA_SHADER_FRAGMENT)
+            ctx->dirty |= AGX_DIRTY_FS_PROG;
+      }
+   }
    FREE(so);
 }
 
@@ -830,6 +864,17 @@ agx_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
       return;
 
    count = MIN2(count, max_samplers - start);
+
+   bool changed = false;
+   for (unsigned i = 0; i < count; i++) {
+      struct agx_sampler_state *next = states ? states[i] : NULL;
+      if (ctx->stage[shader].samplers[start + i] != next) {
+         changed = true;
+         break;
+      }
+   }
+   if (!changed)
+      return;
 
    ctx->stage[shader].dirty |= AGX_STAGE_DIRTY_SAMPLER;
    if (shader == MESA_SHADER_VERTEX)
@@ -1519,6 +1564,10 @@ agx_set_scissor_states(struct pipe_context *pctx, unsigned start_slot,
 
    STATIC_ASSERT(sizeof(ctx->scissor[0]) == sizeof(*scissor));
 
+   if (!memcmp(&ctx->scissor[start_slot], scissor,
+               sizeof(*scissor) * num_scissors))
+      return;
+
    memcpy(&ctx->scissor[start_slot], scissor, sizeof(*scissor) * num_scissors);
    ctx->dirty |= AGX_DIRTY_SCISSOR_ZBIAS;
 }
@@ -1528,6 +1577,8 @@ agx_set_stencil_ref(struct pipe_context *pctx,
                     const struct pipe_stencil_ref state)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (!memcmp(&ctx->stencil_ref, &state, sizeof(state)))
+      return;
    ctx->stencil_ref = state;
    ctx->dirty |= AGX_DIRTY_STENCIL_REF;
 }
@@ -1547,6 +1598,9 @@ agx_set_viewport_states(struct pipe_context *pctx, unsigned start_slot,
    struct agx_context *ctx = agx_context(pctx);
 
    STATIC_ASSERT(sizeof(ctx->viewport[0]) == sizeof(*vp));
+
+   if (!memcmp(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports))
+      return;
 
    memcpy(&ctx->viewport[start_slot], vp, sizeof(*vp) * num_viewports);
    ctx->dirty |= AGX_DIRTY_VIEWPORT;
@@ -2820,8 +2874,27 @@ agx_set_constant_buffer(struct pipe_context *pctx, mesa_shader_stage shader,
 }
 
 static void
-agx_delete_state(struct pipe_context *ctx, void *state)
+agx_delete_state(struct pipe_context *pctx, void *state)
 {
+   struct agx_context *ctx = agx_context(pctx);
+
+   if (ctx->blend == state) {
+      ctx->blend = NULL;
+      ctx->dirty |= AGX_DIRTY_BLEND;
+   }
+   if (ctx->zs == state) {
+      ctx->zs = NULL;
+      ctx->dirty |= AGX_DIRTY_ZS;
+   }
+   if (ctx->rast == state) {
+      ctx->rast = NULL;
+      ctx->dirty |= AGX_DIRTY_RS | AGX_DIRTY_SCISSOR_ZBIAS |
+                    AGX_DIRTY_SPRITE_COORD_MODE;
+   }
+   if (ctx->attributes == state) {
+      ctx->attributes = NULL;
+      ctx->dirty |= AGX_DIRTY_VERTEX;
+   }
    FREE(state);
 }
 
@@ -6087,6 +6160,7 @@ agx_create_shader_state(struct pipe_context *pctx,
    if (!so)
       return NULL;
 
+   so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
    so->base = *cso;
 
@@ -6219,6 +6293,7 @@ agx_create_compute_state(struct pipe_context *pctx,
    if (!so)
       return NULL;
 
+   so->id = p_atomic_inc_return(&screen->next_shader_id);
    util_queue_fence_init(&so->ready);
    so->type = MESA_SHADER_COMPUTE;
    so->variants = _mesa_hash_table_create(so, asahi_cs_shader_key_hash,
@@ -7747,6 +7822,12 @@ agx_bind_shader_state(struct pipe_context *pctx, void *cso,
                       mesa_shader_stage stage)
 {
    struct agx_context *ctx = agx_context(pctx);
+   struct agx_uncompiled_shader *old = ctx->stage[stage].shader;
+   struct agx_uncompiled_shader *next = cso;
+   const uint64_t next_id = next ? next->id : 0;
+
+   if (old == next && ctx->stage[stage].shader_id == next_id)
+      return;
 
    if (stage == MESA_SHADER_VERTEX)
       ctx->dirty |= AGX_DIRTY_VS_PROG;
@@ -7755,8 +7836,6 @@ agx_bind_shader_state(struct pipe_context *pctx, void *cso,
    else
       ctx->stage[stage].dirty = ~0;
 
-   struct agx_uncompiled_shader *old = ctx->stage[stage].shader;
-   struct agx_uncompiled_shader *next = cso;
    if (stage == MESA_SHADER_FRAGMENT) {
       const bool old_ready =
          !old || util_queue_fence_is_signalled(&old->ready);
@@ -7779,6 +7858,7 @@ agx_bind_shader_state(struct pipe_context *pctx, void *cso,
       ctx->stages_compiling |= BITFIELD_BIT(stage);
 
    ctx->stage[stage].shader = cso;
+   ctx->stage[stage].shader_id = next_id;
 }
 
 static void
@@ -7894,9 +7974,25 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
 static void
 agx_delete_shader_state(struct pipe_context *ctx, void *cso)
 {
+   struct agx_context *agx = agx_context(ctx);
    struct agx_device *dev = agx_device(ctx->screen);
-   agx_xfb_cpu_delete_vs(agx_context(ctx), cso);
-   agx_swtnl_delete_shader(agx_context(ctx), cso);
+
+   for (unsigned s = 0; s < ARRAY_SIZE(agx->stage); ++s) {
+      if (agx->stage[s].shader == cso) {
+         agx->stage[s].shader = NULL;
+         agx->stage[s].shader_id = 0;
+         if (s == MESA_SHADER_VERTEX)
+            agx->dirty |= AGX_DIRTY_VS_PROG;
+         else if (s == MESA_SHADER_FRAGMENT) {
+            agx->dirty |= AGX_DIRTY_FS_PROG;
+            agx->stage[s].dirty |= AGX_STAGE_DIRTY_SAMPLER;
+         } else {
+            agx->stage[s].dirty = ~0;
+         }
+      }
+   }
+   agx_xfb_cpu_delete_vs(agx, cso);
+   agx_swtnl_delete_shader(agx, cso);
    agx_delete_uncompiled_shader(dev, cso);
 }
 

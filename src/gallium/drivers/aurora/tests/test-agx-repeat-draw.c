@@ -235,6 +235,30 @@ check_repeat(void)
    CHECK(ubo);
    const uint64_t ubo_va = agx_resource(ubo)->bo->va->addr;
 
+   const struct pipe_scissor_state scissor = {
+      .minx = 0,
+      .miny = 0,
+      .maxx = 128,
+      .maxy = 64,
+   };
+   const struct pipe_stencil_ref sref = {.ref_value = {1, 2}};
+   const struct pipe_blend_color bcolor = {.color = {0.25f, 0.5f, 0.75f, 1.0f}};
+   struct pipe_sampler_state samp_desc = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   void *samp = pctx->create_sampler_state(pctx, &samp_desc);
+   CHECK(samp);
+
+   pctx->set_scissor_states(pctx, 0, 1, &scissor);
+   pctx->set_stencil_ref(pctx, sref);
+   pctx->set_blend_color(pctx, &bcolor);
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1, &samp);
+
    /* The first draws generate vertex program templates until one has a
     * patch plan that fits the moving ranges. The first draw patched from a
     * plan is recorded. */
@@ -251,6 +275,116 @@ check_repeat(void)
               ctx->linked.vs->uses_base_param, batch->g17p_bind_tail_latched,
               batch->g17p_have_latched_vs);
    }
+   CHECK(batch->repeat.valid == native);
+
+   /* Identical state re-binds must not dirty context or stage state on any
+    * chip generation; genuine changes must still set the matching dirty bits.
+    */
+   CHECK(ctx->dirty == 0);
+   CHECK(ctx->stage[MESA_SHADER_VERTEX].dirty == 0);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+   pctx->set_scissor_states(pctx, 0, 1, &scissor);
+   CHECK(ctx->dirty == 0);
+   pctx->set_viewport_states(pctx, 0, 1, &vp);
+   CHECK(ctx->dirty == 0);
+   pctx->set_stencil_ref(pctx, sref);
+   CHECK(ctx->dirty == 0);
+   pctx->set_blend_color(pctx, &bcolor);
+   CHECK(ctx->dirty == 0);
+   pctx->bind_blend_state(pctx, bl);
+   CHECK(ctx->dirty == 0);
+   pctx->bind_depth_stencil_alpha_state(pctx, zs);
+   CHECK(ctx->dirty == 0);
+   pctx->bind_rasterizer_state(pctx, rs);
+   CHECK(ctx->dirty == 0);
+   pctx->bind_vs_state(pctx, vs);
+   CHECK(ctx->dirty == 0);
+   pctx->bind_fs_state(pctx, fs);
+   CHECK(ctx->dirty == 0 && ctx->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1, &samp);
+   CHECK(ctx->dirty == 0 && ctx->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+   /* Contrasting case: genuine state changes must still set their dirty bits. */
+   struct pipe_scissor_state scissor2 = scissor;
+   scissor2.maxx = 64;
+   pctx->set_scissor_states(pctx, 0, 1, &scissor2);
+   CHECK(ctx->dirty & AGX_DIRTY_SCISSOR_ZBIAS);
+   pctx->set_scissor_states(pctx, 0, 1, &scissor);
+
+   struct pipe_viewport_state vp2 = vp;
+   vp2.scale[0] = 32.0f;
+   pctx->set_viewport_states(pctx, 0, 1, &vp2);
+   CHECK(ctx->dirty & AGX_DIRTY_VIEWPORT);
+   pctx->set_viewport_states(pctx, 0, 1, &vp);
+
+   struct pipe_stencil_ref sref2 = {.ref_value = {7, 2}};
+   pctx->set_stencil_ref(pctx, sref2);
+   CHECK(ctx->dirty & AGX_DIRTY_STENCIL_REF);
+   pctx->set_stencil_ref(pctx, sref);
+
+   struct pipe_blend_color bcolor2 = {.color = {0.5f, 0.5f, 0.75f, 1.0f}};
+   pctx->set_blend_color(pctx, &bcolor2);
+   CHECK(ctx->dirty & AGX_DIRTY_BLEND_COLOR);
+   pctx->set_blend_color(pctx, &bcolor);
+
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1, NULL);
+   CHECK((ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_SAMPLER) &&
+         (ctx->dirty & AGX_DIRTY_FS_PROG));
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1, &samp);
+
+   /* Deleting a bound sampler must recompute sampler_count and custom_borders,
+    * dirty the stage, and allow a newly created sampler (even at the reused
+    * address) to dirty on bind. */
+   struct pipe_sampler_state samp_border_desc = samp_desc;
+   samp_border_desc.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   samp_border_desc.border_color_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   samp_border_desc.border_color.f[0] = 0.25f;
+   void *samp_border = pctx->create_sampler_state(pctx, &samp_border_desc);
+   CHECK(samp_border);
+   void *two_samps[2] = {samp, samp_border};
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 2, two_samps);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].sampler_count == 2);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].custom_borders);
+
+   draw(pctx, NULL);
+   CHECK(ctx->dirty == 0 && ctx->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+   pctx->delete_sampler_state(pctx, samp_border);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].samplers[1] == NULL);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].sampler_count == 1);
+   CHECK(!ctx->stage[MESA_SHADER_FRAGMENT].custom_borders);
+   CHECK((ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_SAMPLER) &&
+         (ctx->dirty & AGX_DIRTY_FS_PROG));
+
+   ctx->dirty = 0;
+   ctx->stage[MESA_SHADER_FRAGMENT].dirty = 0;
+   void *samp_reused = pctx->create_sampler_state(pctx, &samp_border_desc);
+   CHECK(samp_reused);
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 1, 1, &samp_reused);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].samplers[1] == samp_reused);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].sampler_count == 2);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].custom_borders);
+   CHECK((ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_SAMPLER) &&
+         (ctx->dirty & AGX_DIRTY_FS_PROG));
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 1, 1, NULL);
+   pctx->delete_sampler_state(pctx, samp_reused);
+
+   /* Shader identity check: even if a context's cached shader pointer matches
+    * a newly created shader address (e.g. cross-context delete + reuse),
+    * distinct screen-wide shader_id must force dirtying on bind. */
+   draw(pctx, NULL);
+   CHECK(ctx->dirty == 0 && ctx->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+   const uint64_t fs_id = ctx->stage[MESA_SHADER_FRAGMENT].shader_id;
+   CHECK(fs_id != 0);
+   ctx->stage[MESA_SHADER_FRAGMENT].shader_id = fs_id + 1;
+   pctx->bind_fs_state(pctx, fs);
+   CHECK((ctx->dirty & AGX_DIRTY_FS_PROG) != 0);
+   CHECK(ctx->stage[MESA_SHADER_FRAGMENT].shader_id == fs_id);
+
+   /* Re-establish a clean recorded draw after the contrasting mutations. */
+   draw(pctx, NULL);
+   CHECK(ctx->dirty == 0);
    CHECK(batch->repeat.valid == native);
 
    if (!native) {
@@ -302,6 +436,27 @@ check_repeat(void)
    CHECK(batch->repeat.valid);
    CHECK(draw(pctx, NULL) == body_len);
 
+   /* Identical state re-binds keep the repeat-draw fast path alive. */
+   pctx->set_scissor_states(pctx, 0, 1, &scissor);
+   pctx->set_viewport_states(pctx, 0, 1, &vp);
+   pctx->set_stencil_ref(pctx, sref);
+   pctx->set_blend_color(pctx, &bcolor);
+   pctx->bind_blend_state(pctx, bl);
+   pctx->bind_depth_stencil_alpha_state(pctx, zs);
+   pctx->bind_rasterizer_state(pctx, rs);
+   pctx->bind_vs_state(pctx, vs);
+   pctx->bind_fs_state(pctx, fs);
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1, &samp);
+   CHECK(draw(pctx, NULL) == body_len);
+   CHECK(batch->repeat.valid);
+
+   /* A genuine scissor change must fall back to the full path. */
+   pctx->set_scissor_states(pctx, 0, 1, &scissor2);
+   CHECK(draw(pctx, NULL) > body_len);
+   pctx->set_scissor_states(pctx, 0, 1, &scissor);
+   draw(pctx, NULL);
+   CHECK(batch->repeat.valid);
+
    /* A fragment constant buffer change takes the full path, which also
     * emits the bind tail, and records the draw again. */
    bind_ubo(pctx, MESA_SHADER_FRAGMENT, ubo, 3);
@@ -347,6 +502,8 @@ out:
    pctx->bind_depth_stencil_alpha_state(pctx, NULL);
    pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, NULL);
    pctx->set_constant_buffer(pctx, MESA_SHADER_FRAGMENT, 0, NULL);
+   pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 1, NULL);
+   pctx->delete_sampler_state(pctx, samp);
    pctx->delete_vs_state(pctx, vs);
    pctx->delete_fs_state(pctx, fs);
    pctx->delete_vertex_elements_state(pctx, ve);
