@@ -4328,6 +4328,102 @@ test_multipass_hdr_retention_and_non_storage_general_barriers(void)
    mock_device_finish(&m);
 }
 
+/* Demoted storage+RT images whose backing memory is aliased (buffer binding,
+ * external/imported memory, or overlapping VA image alias) must NOT bypass
+ * GENERAL barrier decompression or choose uncompressed writes from stale
+ * uncomp_mips alone: record-time helpers must use image_range_meta_uncomp_safe. */
+static void
+test_demoted_alias_general_barrier_and_uncomp_write_safety(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+   dev_st->demote_threshold = 2;
+
+   struct hk_device_memory mem = {0};
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_h = VK_NULL_HANDLE, alias_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &alias_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   struct hk_image *alias_img = hk_image_from_handle(alias_h);
+   img->planes[0].addr = UINT64_C(0x9b00000000);
+   img->planes[0].mem = &mem;
+   alias_img->planes[0].addr = UINT64_C(0x9b00000000);
+   alias_img->planes[0].mem = &mem;
+
+   hk_g17p_storage_note_storage_view(m.dev, img);
+   hk_g17p_storage_note_decompress(m.dev, img, 0, 1, 0, 1);
+   hk_g17p_storage_note_decompress(m.dev, img, 0, 1, 0, 1);
+   assert(p_atomic_read(&img->g17p_storage_demoted) == 1);
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) == 1);
+   assert(p_atomic_read(&img->g17p_storage_dev_dirty) == 0);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   VkImageMemoryBarrier2 b_uav = make_img_barrier(
+      img_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+   VkImageMemoryBarrier2 b_undef = make_img_barrier(
+      img_h, VK_IMAGE_LAYOUT_UNDEFINED,
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+   bool acq = false;
+
+   /* Baseline: non-aliased demoted image skips GENERAL decompress and writes
+    * uncompressed. */
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img, &b_uav, 0,
+                                           &acq) == HK_G17P_STORAGE_BAR_NONE);
+   assert(hk_g17p_storage_should_write_uncompressed(&cmd, img, 0, 1, 0, 1));
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+
+   /* 1. Late VkBuffer bound to same VkDeviceMemory (uncomp_mips stays 1). */
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) == 1);
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img, &b_uav, 0,
+                                           &acq) ==
+          HK_G17P_STORAGE_BAR_DECOMPRESS);
+   assert(!hk_g17p_storage_should_write_uncompressed(&cmd, img, 0, 1, 0, 1));
+   /* Once cleaned within this CB, uncompressed writes and GENERAL skip remain
+    * allowed for subsequent commands in the same CB. */
+   hk_g17p_storage_cmd_mark_clean(&cmd, img, 0, 1, 0, 1);
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img, &b_uav, 0,
+                                           &acq) == HK_G17P_STORAGE_BAR_NONE);
+   assert(hk_g17p_storage_should_write_uncompressed(&cmd, img, 0, 1, 0, 1));
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   p_atomic_set(&mem.has_buffer_binding, 0);
+
+   /* 2. Imported / aliased memory handle (uncomp_mips stays 1). */
+   mem.alias_import = true;
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img, &b_uav, 0,
+                                           &acq) ==
+          HK_G17P_STORAGE_BAR_DECOMPRESS);
+   assert(!hk_g17p_storage_should_write_uncompressed(&cmd, img, 0, 1, 0, 1));
+   mem.alias_import = false;
+
+   /* 3. Overlapping VA image alias with uncomp_mips set after a decompress. */
+   hk_g17p_storage_note_image_bind(m.dev, &mem, img, 0, 4096);
+   hk_g17p_storage_note_image_bind(m.dev, &mem, alias_img, 0, 4096);
+   assert(p_atomic_read(&img->g17p_storage_has_va_alias) == 1);
+   hk_g17p_storage_note_decompress(m.dev, img, 0, 1, 0, 1);
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) == 1);
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img, &b_undef, 0,
+                                           &acq) == HK_G17P_STORAGE_BAR_RESET);
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img, &b_uav, 0,
+                                           &acq) ==
+          HK_G17P_STORAGE_BAR_DECOMPRESS);
+   assert(!hk_g17p_storage_should_write_uncompressed(&cmd, img, 0, 1, 0, 1));
+
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   hk_DestroyImage(device, img_h, NULL);
+   hk_DestroyImage(device, alias_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -4362,5 +4458,6 @@ main(void)
    test_dormant_undef_barrier_records_open_cs();
    test_failed_submit_drain_uncomp_mips_and_cb_intra_cleanup();
    test_multipass_hdr_retention_and_non_storage_general_barriers();
+   test_demoted_alias_general_barrier_and_uncomp_write_safety();
    return 0;
 }
