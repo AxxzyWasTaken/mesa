@@ -726,8 +726,116 @@ hk_ray_traversal_state_init(nir_function_impl *impl,
 static bool
 hk_rt_has_binding(const nir_variable *var)
 {
-   return var->data.mode & (nir_var_image | nir_var_uniform |
-                            nir_var_mem_ssbo | nir_var_mem_ubo);
+   return !var->data.bindless &&
+          (var->data.mode & (nir_var_image | nir_var_uniform |
+                             nir_var_mem_ssbo | nir_var_mem_ubo));
+}
+
+/* Permissive qualifiers hold on a merged descriptor binding only when every
+ * declaration asserts them (bitwise AND); restrictive qualifiers must hold if
+ * any declaration requests them (bitwise OR). ACCESS_CAN_REORDER is always
+ * cleared so nir_opt_access() re-infers it for the whole megakernel.
+ *
+ * nir_variable_data::access currently stores the low 9 bits of
+ * enum gl_access_qualifier, where the permissive flags are RESTRICT,
+ * NON_READABLE, NON_WRITEABLE, and NON_TEMPORAL; higher permissive flags are
+ * listed as well so the split remains sound if that bitfield widens. */
+static const uint32_t hk_rt_permissive_access =
+   ACCESS_RESTRICT |
+   ACCESS_NON_READABLE |
+   ACCESS_NON_WRITEABLE |
+   ACCESS_NON_TEMPORAL |
+   ACCESS_CAN_SPECULATE |
+   ACCESS_IN_BOUNDS |
+   ACCESS_SMEM_AMD |
+   ACCESS_ISTREAM_PAN |
+   ACCESS_ESTREAM_PAN |
+   ACCESS_BUFFER_DESCRIPTOR_AGX |
+   ACCESS_BUFFER_BINDING_AGX |
+   ACCESS_UBO_GRANULE_64_AGX |
+   ACCESS_ROBUST_PER_ELEMENT |
+   ACCESS_COMPOSITE_PART;
+
+static enum gl_access_qualifier
+hk_rt_sanitize_binding_access(enum gl_access_qualifier access)
+{
+   access &= ~ACCESS_CAN_REORDER;
+   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))
+      access &= ~ACCESS_CAN_SPECULATE;
+   if (access & ACCESS_ROBUST_PER_COMPONENT)
+      access &= ~ACCESS_ROBUST_PER_ELEMENT;
+   return access;
+}
+
+static void
+hk_rt_merge_binding_var(nir_variable *shared, const nir_variable *var)
+{
+   const uint32_t shared_access = shared->data.access;
+   const uint32_t var_access = var->data.access;
+   const uint32_t permissive =
+      (shared_access & var_access) & hk_rt_permissive_access;
+   const uint32_t restrictive =
+      (shared_access | var_access) &
+      ~(hk_rt_permissive_access | (uint32_t)ACCESS_CAN_REORDER);
+
+   shared->data.access =
+      hk_rt_sanitize_binding_access(
+         (enum gl_access_qualifier)(permissive | restrictive));
+   shared->data.read_only &= var->data.read_only;
+
+   if (!(shared->data.access & ACCESS_NON_WRITEABLE)) {
+      if (shared->data.resource_type == nir_resource_type_read_only_image)
+         shared->data.resource_type = nir_resource_type_read_write_image;
+      else if (shared->data.resource_type ==
+               nir_resource_type_read_only_storage_buffer)
+         shared->data.resource_type =
+            nir_resource_type_read_write_storage_buffer;
+   } else if (shared->data.resource_type == 0) {
+      shared->data.resource_type = var->data.resource_type;
+   }
+}
+
+/* Reconcile deref intrinsics after all RT stages are inlined so per-intrinsic
+ * access qualifiers never retain permissive bits lost during binding merging
+ * (or drop memory-model restrictive qualifiers added by another stage). */
+static void
+hk_rt_reconcile_binding_access(nir_shader *shader,
+                               const struct set *binding_vars)
+{
+   if (!binding_vars || binding_vars->entries == 0)
+      return;
+
+   const enum gl_access_qualifier binding_permissive_mask =
+      ACCESS_RESTRICT | ACCESS_NON_READABLE | ACCESS_NON_WRITEABLE;
+   const enum gl_access_qualifier binding_restrictive_mask =
+      ACCESS_COHERENT | ACCESS_VOLATILE;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_has_access(intr) ||
+                nir_intrinsic_infos[intr->intrinsic].num_srcs == 0)
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref)
+               continue;
+            nir_variable *var = nir_deref_instr_get_variable(deref);
+            if (!var || !_mesa_set_search(binding_vars, var))
+               continue;
+
+            enum gl_access_qualifier access = nir_intrinsic_access(intr);
+            access &= ~ACCESS_CAN_REORDER;
+            access &= ~(binding_permissive_mask & ~var->data.access);
+            access |= var->data.access & binding_restrictive_mask;
+            if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))
+               access &= ~ACCESS_CAN_SPECULATE;
+            nir_intrinsic_set_access(intr, access);
+         }
+      }
+   }
 }
 
 /* Every inlined function that names a descriptor binding shares one megakernel
@@ -747,9 +855,7 @@ hk_rt_binding_var(struct hk_rt_compiler *compiler, const nir_variable *var)
           shared->data.binding == var->data.binding &&
           shared->type == var->type &&
           shared->data.image.format == var->data.image.format) {
-         /* Only the qualifiers every declaration has; whether accesses can
-          * be reordered is decided for the whole megakernel. */
-         shared->data.access &= var->data.access & ~ACCESS_CAN_REORDER;
+         hk_rt_merge_binding_var(shared, var);
          return shared;
       }
    }
@@ -882,7 +988,8 @@ hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
                   new_var = nir_variable_clone(deref->var, b->shader);
                   nir_shader_add_variable(b->shader, new_var);
                   if (hk_rt_has_binding(new_var)) {
-                     new_var->data.access &= ~ACCESS_CAN_REORDER;
+                     new_var->data.access =
+                        hk_rt_sanitize_binding_access(new_var->data.access);
                      _mesa_set_add(compiler->binding_vars, new_var);
                   }
                }
@@ -4970,6 +5077,7 @@ hk_compile_rt_kernel_as(
 
    NIR_PASS(_, b->shader, nir_inline_functions);
    nir_remove_non_entrypoints(b->shader);
+   hk_rt_reconcile_binding_access(b->shader, compiler.binding_vars);
 
    const struct nir_lower_compute_system_values_options compute_system_values = {
       0

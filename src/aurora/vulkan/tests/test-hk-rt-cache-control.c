@@ -16,6 +16,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_forward_image_stores.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_core.h"
 #include "hk_ray_tracing_pipeline.h"
@@ -2197,6 +2198,422 @@ test_rt_small_readonly_array_bcsel(void)
    puts("PASS: RT stage small read-only-dynamic array bcsel lowering and pipeline cache");
 }
 
+struct rt_binding_img_cfg {
+   nir_variable_mode mode;
+   unsigned set;
+   unsigned binding;
+   enum gl_access_qualifier var_access;
+   enum gl_access_qualifier intr_access;
+   bool read_only;
+   nir_resource_type resource_type;
+   bool bindless;
+   bool do_store;
+   bool do_load;
+   bool store_before_load;
+};
+
+static nir_shader *
+build_rt_binding_access_stage(mesa_shader_stage stage, bool do_trace,
+                              const struct rt_binding_img_cfg *imgs,
+                              unsigned img_count, uint64_t out_addr)
+{
+   const nir_shader_compiler_options *nir_options =
+      hk_get_nir_options(&pdev.vk, stage, &dev.vk.robustness_state);
+   nir_builder b = nir_builder_init_simple_shader(stage, nir_options,
+                                                  "rt_binding_access");
+   const struct glsl_type *img_type =
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+
+   nir_def *lid = nir_load_ray_launch_id(&b);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *coord = nir_vec4(&b, nir_channel(&b, lid, 0),
+                             nir_channel(&b, lid, 1), zero, zero);
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+
+   for (unsigned i = 0; i < img_count; ++i) {
+      const struct rt_binding_img_cfg *cfg = &imgs[i];
+      const nir_variable_mode mode = cfg->mode ? cfg->mode : nir_var_image;
+      nir_variable *var =
+         nir_variable_create(b.shader, mode, img_type, "img");
+      var->data.descriptor_set = cfg->set;
+      var->data.binding = cfg->binding;
+      var->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      var->data.access = cfg->var_access;
+      var->data.read_only = cfg->read_only;
+      var->data.resource_type = cfg->resource_type;
+      var->data.bindless = cfg->bindless;
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *val = nir_imm_vec4(&b, 1.0f, 2.0f, 3.0f, 4.0f);
+
+      if (cfg->do_store && cfg->store_before_load) {
+         nir_image_deref_store(&b, &deref->def, coord, zero, val, zero,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               .access = cfg->intr_access,
+                               .src_type = nir_type_float32);
+      }
+      if (cfg->do_load) {
+         nir_def *loaded = nir_image_deref_load(
+            &b, 4, 32, &deref->def, coord, zero, zero,
+            .image_dim = GLSL_SAMPLER_DIM_2D,
+            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .access = cfg->intr_access,
+            .dest_type = nir_type_float32);
+         acc = nir_fadd(&b, acc, nir_channel(&b, loaded, 0));
+      }
+      if (cfg->do_store && !cfg->store_before_load) {
+         nir_image_deref_store(&b, &deref->def, coord, zero,
+                               nir_vec4(&b, acc, acc, acc, acc), zero,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               .access = cfg->intr_access,
+                               .src_type = nir_type_float32);
+      }
+   }
+
+   if (do_trace) {
+      nir_variable *payload = nir_variable_create(
+         b.shader, nir_var_shader_call_data_out, glsl_float_type(), "payload");
+      nir_deref_instr *p_deref = nir_build_deref_var(&b, payload);
+      nir_store_deref(&b, p_deref, acc, 0x1);
+      nir_trace_ray(&b, nir_imm_int64(&b, 0x100000000ull),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                    nir_imm_int(&b, 0), nir_imm_vec3(&b, 0.f, 0.f, 0.f),
+                    nir_imm_float(&b, 0.001f),
+                    nir_imm_vec3(&b, 0.f, 0.f, 1.f), nir_imm_float(&b, 100.f),
+                    &p_deref->def);
+      acc = nir_fadd(&b, acc, nir_load_deref(&b, p_deref));
+   } else {
+      nir_variable *in_p = nir_variable_create(
+         b.shader, nir_var_shader_call_data_in, glsl_float_type(), "in_payload");
+      nir_deref_instr *in_deref = nir_build_deref_var(&b, in_p);
+      nir_store_deref(&b, in_deref,
+                      nir_fadd(&b, acc, nir_load_deref(&b, in_deref)), 0x1);
+   }
+
+   nir_store_global(&b, acc, nir_imm_int64(&b, out_addr), .write_mask = 0x1,
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "build_rt_binding_access_stage");
+   return b.shader;
+}
+
+static void
+compile_rt_two_stage_nir(nir_shader *rgen_nir, nir_shader *chit_nir,
+                         nir_shader **out_nir)
+{
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .pName = "main",
+         .pNext = &(VkPipelineShaderStageNirCreateInfoMESA){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+            .nir = rgen_nir,
+         },
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+         .pName = "main",
+         .pNext = &(VkPipelineShaderStageNirCreateInfoMESA){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+            .nir = chit_nir,
+         },
+      },
+   };
+   VkRayTracingShaderGroupCreateInfoKHR groups[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = 0,
+         .closestHitShader = VK_SHADER_UNUSED_KHR,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+         .generalShader = VK_SHADER_UNUSED_KHR,
+         .closestHitShader = 1,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+   };
+
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.stageCount = ARRAY_SIZE(stages);
+   ci.pStages = stages;
+   ci.groupCount = ARRAY_SIZE(groups);
+   ci.pGroups = groups;
+   ci.maxPipelineRayRecursionDepth = 1;
+
+   VkPipeline p = VK_NULL_HANDLE;
+   capture_last_nir = true;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   *out_nir = captured_nir;
+   captured_nir = NULL;
+   destroy(p);
+}
+
+static void
+test_rt_binding_access_merge(void)
+{
+   /* 1. Qualified stage merged with differently-qualified stage:
+    *    - Restrictive variable bits (COHERENT, VOLATILE, NON_UNIFORM,
+    *      INCLUDE_HELPERS) must OR.
+    *    - Permissive variable bits (RESTRICT, NON_READABLE, NON_WRITEABLE,
+    *      NON_TEMPORAL) must AND, and CAN_REORDER must always clear.
+    *    - read_only and resource_type must downgrade from read_only_image to
+    *      read_write_image when merged with a writable declaration.
+    *    - Both-readonly binding (0, 1) must retain NON_WRITEABLE | RESTRICT |
+    *      NON_TEMPORAL, read_only = true, and read_only_image while dropping
+    *      CAN_REORDER. */
+   {
+      const struct rt_binding_img_cfg rgen_imgs[2] = {
+         {
+            .set = 0,
+            .binding = 0,
+            .var_access = ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_RESTRICT |
+                          ACCESS_NON_WRITEABLE | ACCESS_NON_TEMPORAL |
+                          ACCESS_CAN_REORDER,
+            .intr_access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                           ACCESS_CAN_SPECULATE,
+            .read_only = true,
+            .resource_type = nir_resource_type_read_only_image,
+            .do_load = true,
+         },
+         {
+            .set = 0,
+            .binding = 1,
+            .var_access = ACCESS_NON_WRITEABLE | ACCESS_RESTRICT |
+                          ACCESS_NON_TEMPORAL | ACCESS_CAN_REORDER,
+            .intr_access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER,
+            .read_only = true,
+            .resource_type = nir_resource_type_read_only_image,
+            .do_load = true,
+         },
+      };
+      const struct rt_binding_img_cfg chit_imgs[2] = {
+         {
+            .set = 0,
+            .binding = 0,
+            .var_access = ACCESS_NON_UNIFORM | ACCESS_INCLUDE_HELPERS |
+                          ACCESS_NON_READABLE,
+            .intr_access = ACCESS_ATOMIC | ACCESS_NON_UNIFORM |
+                           ACCESS_CAN_SPECULATE,
+            .read_only = false,
+            .resource_type = nir_resource_type_read_write_image,
+            .do_store = true,
+            .do_load = true,
+            .store_before_load = true,
+         },
+         {
+            .set = 0,
+            .binding = 1,
+            .var_access = ACCESS_NON_WRITEABLE | ACCESS_RESTRICT |
+                          ACCESS_NON_TEMPORAL,
+            .intr_access = ACCESS_NON_WRITEABLE,
+            .read_only = true,
+            .resource_type = nir_resource_type_read_only_image,
+            .do_load = true,
+         },
+      };
+
+      nir_shader *rgen_nir = build_rt_binding_access_stage(
+         MESA_SHADER_RAYGEN, true, rgen_imgs, ARRAY_SIZE(rgen_imgs),
+         0x320000000ull);
+      nir_shader *chit_nir = build_rt_binding_access_stage(
+         MESA_SHADER_CLOSEST_HIT, false, chit_imgs, ARRAY_SIZE(chit_imgs),
+         0x320000010ull);
+
+      nir_shader *mega = NULL;
+      compile_rt_two_stage_nir(rgen_nir, chit_nir, &mega);
+
+      nir_variable *img0 = NULL, *img1 = NULL;
+      unsigned img0_count = 0, img1_count = 0;
+      nir_foreach_image_variable(var, mega) {
+         if (var->data.descriptor_set == 0 && var->data.binding == 0) {
+            img0 = var;
+            img0_count++;
+         } else if (var->data.descriptor_set == 0 && var->data.binding == 1) {
+            img1 = var;
+            img1_count++;
+         }
+      }
+      CHECK(img0_count == 1 && img0 != NULL);
+      CHECK(img1_count == 1 && img1 != NULL);
+
+      const enum gl_access_qualifier want_restrictive =
+         ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_NON_UNIFORM |
+         ACCESS_INCLUDE_HELPERS;
+      CHECK((img0->data.access & want_restrictive) == want_restrictive);
+      CHECK((img0->data.access &
+             (ACCESS_RESTRICT | ACCESS_NON_READABLE | ACCESS_NON_WRITEABLE |
+              ACCESS_NON_TEMPORAL | ACCESS_CAN_REORDER)) == 0);
+      CHECK(!img0->data.read_only);
+      CHECK(img0->data.resource_type == nir_resource_type_read_write_image);
+
+      CHECK((img1->data.access &
+             (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT | ACCESS_NON_TEMPORAL)) ==
+            (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT | ACCESS_NON_TEMPORAL));
+      CHECK((img1->data.access & ACCESS_CAN_REORDER) == 0);
+      CHECK(img1->data.read_only);
+      CHECK(img1->data.resource_type == nir_resource_type_read_only_image);
+
+      /* Inlined deref intrinsics referencing img0 must have stale permissive
+       * bits cleared and memory-model restrictive bits propagated (without
+       * forcing NON_UNIFORM or ATOMIC onto the raygen stage's uniform load). */
+      unsigned img0_loads = 0, uniform_img0_loads = 0, atomic_img0_loads = 0;
+      nir_foreach_function_impl(impl, mega) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_image_deref_load)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (!deref || nir_deref_instr_get_variable(deref) != img0)
+                  continue;
+               img0_loads++;
+               enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+               CHECK((acc & (ACCESS_COHERENT | ACCESS_VOLATILE)) ==
+                     (ACCESS_COHERENT | ACCESS_VOLATILE));
+               CHECK((acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                             ACCESS_CAN_SPECULATE)) == 0);
+               if (!(acc & ACCESS_NON_UNIFORM))
+                  uniform_img0_loads++;
+               if (acc & ACCESS_ATOMIC)
+                  atomic_img0_loads++;
+            }
+         }
+      }
+      CHECK(img0_loads >= 2 && uniform_img0_loads >= 1 &&
+            atomic_img0_loads >= 1);
+
+      /* Downstream store-forwarding must respect the preserved COHERENT |
+       * VOLATILE qualifiers on img0. */
+      CHECK(!hk_nir_forward_image_stores(mega, false));
+
+      ralloc_free(mega);
+      ralloc_free(rgen_nir);
+      ralloc_free(chit_nir);
+   }
+
+   /* 2. Reverse order (plain writable raygen with store->load pair merged with
+    *    coherent|volatile closest-hit): restrictive bits must still survive on
+    *    the shared variable and block hk_nir_forward_image_stores(). */
+   {
+      const struct rt_binding_img_cfg rgen_img = {
+         .set = 0,
+         .binding = 0,
+         .var_access = 0,
+         .intr_access = 0,
+         .read_only = false,
+         .resource_type = nir_resource_type_read_write_image,
+         .do_store = true,
+         .do_load = true,
+         .store_before_load = true,
+      };
+      const struct rt_binding_img_cfg chit_img = {
+         .set = 0,
+         .binding = 0,
+         .var_access = ACCESS_COHERENT | ACCESS_VOLATILE,
+         .intr_access = 0,
+         .read_only = false,
+         .resource_type = nir_resource_type_read_write_image,
+         .do_load = true,
+      };
+
+      nir_shader *rgen_nir = build_rt_binding_access_stage(
+         MESA_SHADER_RAYGEN, true, &rgen_img, 1, 0x320000020ull);
+      nir_shader *chit_nir = build_rt_binding_access_stage(
+         MESA_SHADER_CLOSEST_HIT, false, &chit_img, 1, 0x320000030ull);
+
+      nir_shader *mega = NULL;
+      compile_rt_two_stage_nir(rgen_nir, chit_nir, &mega);
+
+      nir_variable *img0 = NULL;
+      unsigned img0_count = 0;
+      nir_foreach_image_variable(var, mega) {
+         if (var->data.descriptor_set == 0 && var->data.binding == 0) {
+            img0 = var;
+            img0_count++;
+         }
+      }
+      CHECK(img0_count == 1 && img0 != NULL);
+      CHECK((img0->data.access & (ACCESS_COHERENT | ACCESS_VOLATILE)) ==
+            (ACCESS_COHERENT | ACCESS_VOLATILE));
+      CHECK(!hk_nir_forward_image_stores(mega, false));
+
+      ralloc_free(mega);
+      ralloc_free(rgen_nir);
+      ralloc_free(chit_nir);
+   }
+
+   /* 3. Bindless uniform variable (set=0, binding=0, bindless=true) must never
+    *    coalesce with a bound descriptor variable at (set=0, binding=0). */
+   {
+      const struct rt_binding_img_cfg rgen_img = {
+         .mode = nir_var_uniform,
+         .set = 0,
+         .binding = 0,
+         .var_access = ACCESS_NON_WRITEABLE | ACCESS_RESTRICT,
+         .intr_access = ACCESS_NON_WRITEABLE,
+         .read_only = true,
+         .resource_type = nir_resource_type_read_only_image,
+         .bindless = false,
+         .do_load = true,
+      };
+      const struct rt_binding_img_cfg chit_img = {
+         .mode = nir_var_uniform,
+         .set = 0,
+         .binding = 0,
+         .var_access = ACCESS_COHERENT | ACCESS_VOLATILE,
+         .intr_access = ACCESS_COHERENT | ACCESS_VOLATILE,
+         .read_only = false,
+         .resource_type = nir_resource_type_read_write_image,
+         .bindless = true,
+         .do_store = true,
+         .do_load = true,
+      };
+
+      nir_shader *rgen_nir = build_rt_binding_access_stage(
+         MESA_SHADER_RAYGEN, true, &rgen_img, 1, 0x320000040ull);
+      nir_shader *chit_nir = build_rt_binding_access_stage(
+         MESA_SHADER_CLOSEST_HIT, false, &chit_img, 1, 0x320000050ull);
+
+      nir_shader *mega = NULL;
+      compile_rt_two_stage_nir(rgen_nir, chit_nir, &mega);
+
+      unsigned bound_count = 0, bindless_count = 0;
+      nir_foreach_uniform_variable(var, mega) {
+         if (var->data.bindless) {
+            bindless_count++;
+            CHECK((var->data.access & (ACCESS_COHERENT | ACCESS_VOLATILE)) ==
+                  (ACCESS_COHERENT | ACCESS_VOLATILE));
+         } else {
+            bound_count++;
+            CHECK((var->data.access & (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) ==
+                  (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT));
+            CHECK((var->data.access & (ACCESS_COHERENT | ACCESS_VOLATILE)) == 0);
+         }
+      }
+      CHECK(bound_count == 1 && bindless_count == 1);
+
+      ralloc_free(mega);
+      ralloc_free(rgen_nir);
+      ralloc_free(chit_nir);
+   }
+
+   puts("PASS: RT merged binding access qualifiers preserve restrictive flags "
+        "and keep bindless variables separate");
+}
+
 static void
 test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
                           unsigned rec_stage_count,
@@ -3032,6 +3449,7 @@ main(void)
       test_g18g_rt_stack_replay_materialize();
       test_rt_large_constants_megakernel();
       test_rt_small_readonly_array_bcsel();
+      test_rt_binding_access_merge();
       test_m5_rt_pipeline_cache(stages, ARRAY_SIZE(stages), groups,
                                 ARRAY_SIZE(groups));
       test_rt_pipeline_optimizations();
