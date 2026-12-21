@@ -656,7 +656,7 @@ TEST(GuardAlu, FastOutsSkipMetadataWhenInapplicable)
       EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
 
       b.impl->valid_metadata = nir_metadata_none;
-      EXPECT_FALSE(agx_nir_opt_sink_branch_alu(b.shader));
+      EXPECT_FALSE(agx_nir_opt_sink_branch_alu(b.shader, false));
       EXPECT_EQ(b.impl->valid_metadata, nir_metadata_none);
 
       b.impl->valid_metadata = nir_metadata_none;

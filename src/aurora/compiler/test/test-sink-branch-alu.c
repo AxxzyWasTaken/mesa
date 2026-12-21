@@ -30,7 +30,7 @@ static void
 run(nir_builder *b, bool expected)
 {
    nir_validate_shader(b->shader, "before sinking");
-   CHECK(agx_nir_opt_sink_branch_alu(b->shader) == expected);
+   CHECK(agx_nir_opt_sink_branch_alu(b->shader, false) == expected);
    nir_validate_shader(b->shader, "after sinking");
 }
 
@@ -507,6 +507,37 @@ reject_non_exclusive_multi_use(void)
    ralloc_free(b.shader);
 }
 
+/* The unprofiled pass can trade a phi for the equally wide tree root.
+ * Keep only the short lighting trees before the conditional.
+ */
+static void
+light_phi(bool protect, bool multiply, unsigned length)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "light phi");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_if *select = nir_push_if(&b, nir_fgt_imm(&b, x, 0.0f));
+   nir_def *left = nir_fneg(&b, x);
+   nir_push_else(&b, select);
+   nir_def *right = nir_fabs(&b, x);
+   nir_pop_if(&b, select);
+
+   nir_def *phi = nir_if_phi(&b, left, right);
+   nir_def *v = chain(&b, phi, length - 1);
+   v = multiply ? nir_fmul_imm(&b, v, 2.0) : nir_fadd_imm(&b, v, 2.0);
+   nir_if *use = nir_push_if(&b, nir_flt_imm(&b, x, 1.0f));
+   nir_store_global(&b, v, nir_imm_int64(&b, 0x2000));
+   nir_pop_if(&b, use);
+
+   bool keep = protect && length == (multiply ? 2 : 3);
+   nir_validate_shader(b.shader, "before light phi");
+   CHECK(agx_nir_opt_sink_branch_alu(b.shader, protect) == !keep);
+   CHECK(nir_def_block(v) ==
+         (keep ? nir_def_block(phi) : nir_if_first_then_block(use)));
+   nir_validate_shader(b.shader, "after light phi");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -520,6 +551,12 @@ main(void)
    single_arm_nested_uses();
    two_arm_nested_uses();
    dominating_load_extra_input();
+   for (unsigned i = 2; i <= 4; i++) {
+      light_phi(false, false, i);
+      light_phi(true, false, i);
+      light_phi(false, true, i);
+      light_phi(true, true, i);
+   }
    reject_non_exclusive_multi_use();
    reject_empty_else_arm(false);
    reject_empty_else_arm(true);

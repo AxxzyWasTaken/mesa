@@ -24049,8 +24049,11 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * generic nir_move_alu, because agx_nir_opt_sink_branch_alu() guards
        * implicit-derivative texture and quad/subgroup uses per consumer.
        */
-      if (!post_lower)
-         NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu);
+      if (!post_lower) {
+         bool keep_light_phi = m5 && nir->info.stage == MESA_SHADER_COMPUTE &&
+                               agx_shader_profile(nir)->keep_light_phi;
+         NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu, keep_light_phi);
+      }
    }
    /* Local-memory offsets are narrowed before the key-dependent optimizer so
     * conversion lowering and cleanup remain part of the normal pipeline.

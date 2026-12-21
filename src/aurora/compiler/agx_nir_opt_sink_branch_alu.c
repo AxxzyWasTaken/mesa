@@ -432,7 +432,7 @@ impl_has_cross_block_alu_root(nir_function_impl *impl)
 }
 
 bool
-agx_nir_opt_sink_branch_alu(nir_shader *shader)
+agx_nir_opt_sink_branch_alu(nir_shader *shader, bool keep_light_phi)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    if (!impl->structured || exec_list_is_singular(&impl->body) ||
@@ -482,6 +482,19 @@ agx_nir_opt_sink_branch_alu(nir_shader *shader)
          if (!fits(&c, c.to[0], peak, sizes) ||
              (c.to[1] && !fits(&c, c.to[1], peak, sizes)))
             continue;
+
+         /* In the lighting shaders, extending a scalar phi's
+          * lifetime to sink these short expressions prevents flattening
+          * the intervening branch. Keep the add and multiply trees together.
+          */
+         if (keep_light_phi && !c.to[1] && c.extra_count == 1 &&
+             c.extra[0]->bit_size == 32 && c.extra[0]->num_components == 1 &&
+             nir_def_instr(c.extra[0])->type == nir_instr_type_phi) {
+            nir_op op = nir_def_as_alu_or_null(*root)->op;
+            if ((op == nir_op_fadd && c.count == 3) ||
+                (op == nir_op_fmul && c.count == 2))
+               continue;
+         }
 
          sink(shader, &c);
          if (c.to[1])

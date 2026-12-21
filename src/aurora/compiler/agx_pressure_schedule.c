@@ -7181,6 +7181,11 @@ agx_hoist_loads(agx_context *ctx)
    const bool keep_other_base_order =
       agx3 && ctx->stage != MESA_SHADER_VERTEX;
    const bool hoist_tex = agx3 && !ctx->is_preamble;
+   const bool keep_tex_order =
+      hoist_tex && ctx->stage == MESA_SHADER_COMPUTE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && !ctx->key->fast_compile &&
+      agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG;
    const unsigned chain_limit = agx3 ? 8u : 4u;
    bool moved = false;
    const unsigned hoist_window =
@@ -7306,6 +7311,14 @@ agx_hoist_loads(agx_context *ctx)
          for (agx_instr *P = list_entry(I->link.prev, agx_instr, link);
               &P->link != &block->instructions && n < hoist_window;
               P = list_entry(P->link.prev, agx_instr, link), ++n) {
+
+            /* The fog reduction consumes its taps in issue order. Still
+             * hoist each tap over ALU, without reversing the stream and
+             * putting the first tap just before its comparison.
+             */
+            if (keep_tex_order && I->op == AGX_OPCODE_TEXTURE_LOAD &&
+                P->op == AGX_OPCODE_TEXTURE_LOAD)
+               break;
 
             bool dep = false;
             for (unsigned ci = 0; ci < chain_len && !dep; ++ci) {

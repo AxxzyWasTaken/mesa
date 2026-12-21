@@ -45,6 +45,7 @@ struct agx_shader_profile {
    bool pairs_only;
    bool volume_shadow, skin_shadow;
    bool keep_order, guard_descriptor;
+   bool keep_light_phi;
 };
 
 const struct agx_shader_profile *agx_shader_profile(const nir_shader *nir);
