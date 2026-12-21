@@ -335,27 +335,22 @@ test_fold_different_base_same_index(void)
 }
 
 static void
-test_ray_constant_bases(bool ray, bool nested)
+test_ray_constant_bases(const uint8_t *module, bool nested, bool same_base)
 {
-   static const uint8_t module[32] = {
-      0x13, 0x29, 0x52, 0x58, 0x8f, 0x1c, 0x57, 0x8c,
-      0x91, 0x8a, 0x55, 0xe6, 0x0e, 0xa6, 0xb1, 0x88,
-      0x8f, 0x84, 0xdc, 0xc5, 0x67, 0xb5, 0x5d, 0x7e,
-      0x73, 0x49, 0xd7, 0x14, 0xeb, 0xd7, 0x2e, 0x55,
-   };
    const nir_shader_compiler_options opts = {
       .max_unroll_iterations_nested = nested ? 4 : 0,
    };
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &opts, "select_load_ray");
    b.shader->info.internal = false;
-   if (ray)
-      memcpy(b.shader->info.source_blake3, module, sizeof(module));
+   if (module)
+      memcpy(b.shader->info.source_blake3, module,
+             sizeof(b.shader->info.source_blake3));
 
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
    nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 0), 0);
    nir_def *a = nir_load_preamble(&b, 1, 64, .base = 0);
-   nir_def *z = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *z = same_base ? a : nir_load_preamble(&b, 1, 64, .base = 4);
    nir_def *lt = nir_load_constant_agx(&b, 4, 32, a, nir_imm_int(&b, 0),
                                        .format = PIPE_FORMAT_R32_UINT);
    nir_def *lf = nir_load_constant_agx(&b, 4, 32, z, nir_imm_int(&b, 4),
@@ -364,13 +359,41 @@ test_ray_constant_bases(bool ray, bool nested)
                     .align_mul = 4);
 
    nir_validate_shader(b.shader, "before ray constant bases");
-   const bool fold = !(ray && nested);
+   const bool fold = !module || !nested || same_base;
    CHECK(agx_nir_opt_select_load(b.shader) == fold);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "after ray constant bases");
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_constant_agx) ==
          (fold ? 1 : 2));
    ralloc_free(b.shader);
+}
+
+static void
+test_ray_select_policy(void)
+{
+   static const uint8_t ray4[32] = {
+      0x13, 0x29, 0x52, 0x58, 0x8f, 0x1c, 0x57, 0x8c,
+      0x91, 0x8a, 0x55, 0xe6, 0x0e, 0xa6, 0xb1, 0x88,
+      0x8f, 0x84, 0xdc, 0xc5, 0x67, 0xb5, 0x5d, 0x7e,
+      0x73, 0x49, 0xd7, 0x14, 0xeb, 0xd7, 0x2e, 0x55,
+   };
+   static const uint8_t ray3[32] = {
+      0xce, 0xaf, 0x0f, 0xf8, 0x85, 0x4a, 0x19, 0x72,
+      0x18, 0xd7, 0x34, 0xdd, 0x47, 0x75, 0xef, 0x70,
+      0xe0, 0x91, 0xac, 0xfe, 0x0c, 0xee, 0x06, 0xb8,
+      0x46, 0x1a, 0xa4, 0xab, 0x49, 0x7c, 0x1c, 0x23,
+   };
+
+   /* Moving the base selection into the unrolled loop keeps two addresses
+    * live across the samples. Same-base index selection should still fold.
+    */
+   const uint8_t *modules[] = {ray3, ray4, NULL};
+   for (unsigned i = 0; i < ARRAY_SIZE(modules); ++i) {
+      for (unsigned nested = 0; nested < 2; ++nested) {
+         test_ray_constant_bases(modules[i], nested, false);
+         test_ray_constant_bases(modules[i], nested, true);
+      }
+   }
 }
 
 static void
@@ -746,9 +769,7 @@ main(void)
    test_fold_matching_scalar_and_vector_components();
    test_reject_both_loads_live_no_duplication();
    test_fold_different_base_same_index();
-   test_ray_constant_bases(true, true);
-   test_ray_constant_bases(false, true);
-   test_ray_constant_bases(true, false);
+   test_ray_select_policy();
    test_fold_reorderable_shared_load();
    test_fold_explicit_lod_tex_and_guards();
    test_fold_scalarized_vec4_tex_and_reject_mismatched_sibling();

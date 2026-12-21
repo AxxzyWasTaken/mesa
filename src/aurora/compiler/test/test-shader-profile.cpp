@@ -152,6 +152,71 @@ TEST(ShaderProfile, SkinnedShadowRequiresExactVertexModule)
    ralloc_free(nir);
 }
 
+TEST(ShaderProfile, FillRayStepRespectsSampleDependencies)
+{
+   for (unsigned rays : {3u, 4u}) {
+      SCOPED_TRACE(rays);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      agx_block *header = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *xy = agx_collect_to(b, coord, 2);
+      xy->src[0] = xy->src[1] = x;
+
+      agx_instr *sample[4], *consume[4], *early[4], *literal[4], *late[4];
+      agx_block *tail[4];
+      for (unsigned i = 0; i < rays; ++i) {
+         agx_block *mid = agx_test_block(ctx);
+         tail[i] = agx_test_block(ctx);
+         agx_block *next = agx_test_block(ctx);
+         agx_block *exit = agx_test_block(ctx);
+         agx_block_add_successor(header, exit);
+         agx_block_add_successor(header, mid);
+         agx_block_add_successor(mid, tail[i]);
+         agx_block_add_successor(tail[i], exit);
+         agx_block_add_successor(tail[i], next);
+
+         b->cursor = agx_after_block(header);
+         for (unsigned j = 0; j < 4; ++j) {
+            sample[i] = agx_texture_sample_to(
+               b, agx_temp(ctx, AGX_SIZE_32), coord, agx_immediate(0),
+               agx_immediate(j), agx_immediate(0), agx_immediate(0), agx_null(),
+               AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 1, false, false, false,
+               AGX_GATHER_NONE, false);
+         }
+         consume[i] = agx_ffma_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                  sample[i]->dest[0], x, x);
+         b->cursor = agx_after_block(tail[i]);
+         early[i] = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), x, x);
+         agx_mov_imm(b, 32, 1);
+         literal[i] = agx_last_instr(tail[i]);
+         late[i] = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32),
+                               consume[i]->dest[0], early[i]->dest[0]);
+         header = next;
+      }
+
+      EXPECT_TRUE(agx_fill_ray_step(ctx, rays));
+      for (unsigned i = 0; i < rays; ++i) {
+         /* Only the first and last steps can afford the longer live range.
+          * The dependent add must never move above its FFMA producer.
+          */
+         SCOPED_TRACE(i);
+         const bool end = i == 0 || i == rays - 1;
+         EXPECT_EQ(sample[i]->link.next, &early[i]->link);
+         EXPECT_EQ(early[i]->link.next,
+                   end ? &literal[i]->link : &consume[i]->link);
+         EXPECT_EQ(agx_first_instr(tail[i]), end ? late[i] : literal[i]);
+         EXPECT_EQ(agx_last_instr(tail[i]), late[i]);
+         if (end) {
+            EXPECT_EQ(literal[i]->link.next, &consume[i]->link);
+         }
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(ShaderProfile, RematerializeBeforeExportTail)
 {
    for (unsigned padding : {0u, 41u}) {
