@@ -28290,7 +28290,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * try per-block RA-demand-capped load hoisting before the all-or-nothing
     * unhoist fallback so peak blocks stop under the occupancy tier while
     * non-peak blocks keep full 64-instruction hoisting. */
-   if (hoist_window == AGX_HOIST_WINDOW && can_retry && (agx3b_main || (m5_compute && !g18g_main && key->optional_spills && !(out->sampled_cap_dense && !agx_nir_has_loop(nir) && out->nr_gprs > 112))) &&
+   if (hoist_window == AGX_HOIST_WINDOW && can_retry && (agx3b_main || (m5_compute && key->optional_spills && !(out->sampled_cap_dense && !agx_nir_has_loop(nir) && out->nr_gprs > 112))) &&
        hoist_max_dist > 0 &&
        (nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE) &&
@@ -28946,6 +28946,57 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             }
          }
 
+         bool unhoist_nir_win = false;
+         if (!take && g18g_main && !is_spilling &&
+             nir->info.stage == MESA_SHADER_COMPUTE && hoist_window != 0 &&
+             selected_hoist_ra_cap != 0) {
+            struct util_dynarray unhoist_trial = {0};
+            bool uok = true;
+            if (prefix) {
+               void *data = util_dynarray_grow_bytes(&unhoist_trial, prefix, 1);
+               uok = data != NULL;
+               if (uok)
+                  memcpy(data, binary->data, prefix);
+            }
+            struct agx_shader_info uinfo = initial_out;
+            struct agx_shader_key ukey = initial_key;
+            unsigned uoffset = 0;
+            bool ushifted = false;
+            uok = uok && agx_compile_function_nir(
+               cand_nir, cand_impl, &ukey, &unhoist_trial, &uinfo, &uoffset, 0,
+               selected_sampled_cap, selected_budget, opt_select_shifted_half,
+               &ushifted, 0, false, selected_sched_mode, 0, 0, 0, 0, 0, NULL,
+               NULL);
+            const bool uclean =
+               uok && !agx_spill_ops(&uinfo.stats) &&
+               !agx_effective_scratch_B(&uinfo);
+            const unsigned uthreads =
+               (uclean && uinfo.nr_gprs)
+                  ? agx_occupancy_for_register_count(uinfo.nr_gprs).max_threads
+                  : 0;
+            const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+            const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+            if (uclean && uthreads > cur_threads &&
+                uinfo.stats.texture_operations <=
+                   out->stats.texture_operations &&
+                uinfo.device_loads <= out->device_loads &&
+                uinfo.shared_loads <= out->shared_loads &&
+                uinfo.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                uinfo.stats.instrs <= out->stats.instrs + air_slack &&
+                uinfo.stats.native <= out->stats.native + native_slack) {
+               util_dynarray_fini(&trial);
+               trial = unhoist_trial;
+               info = uinfo;
+               trial_key = ukey;
+               offset = uoffset;
+               shifted = ushifted;
+               take = true;
+               unhoist_nir_win = true;
+            } else {
+               util_dynarray_fini(&unhoist_trial);
+            }
+         }
+
          if (take) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -28954,6 +29005,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            if (unhoist_nir_win) {
+               hoist_window = 0;
+               selected_hoist_ra_cap = 0;
+               hoist_max_dist = 0;
+            }
             *owned[pi] = cand_nir;
             nir = cand_nir;
             impl = cand_impl;
@@ -29331,12 +29387,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                     allow_occ_carrier_slack, target, spilling, out, &info,
                     threads, cand_threads)
                : 0u;
+         const bool g18g_unhoist_occ_fallback =
+            g18g_main && m5_compute && trials[i].unhoist &&
+            selected_hoist_ra_cap != 0 && target != 0 && !spilling && ok &&
+            cand_threads > threads && !agx_spill_ops(&info.stats) &&
+            !agx_effective_scratch_B(&info);
          const bool clean_big_occ_lift =
             allow_occ_carrier_slack && target != 0 && !spilling && ok &&
             cand_threads > threads && !agx_spill_ops(&info.stats) &&
             !agx_effective_scratch_B(&info) &&
-            info.stats.carriers <= out->stats.carriers + agx3b_occ_carrier_slack &&
-            info.stats.cf_drains <= out->stats.cf_drains &&
+            (g18g_unhoist_occ_fallback ||
+             info.stats.carriers <=
+                out->stats.carriers + agx3b_occ_carrier_slack) &&
+            (g18g_unhoist_occ_fallback ||
+             info.stats.cf_drains <= out->stats.cf_drains) &&
             info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
             info.device_loads <=
                out->device_loads + MAX2(2u, out->device_loads / 32u) &&
@@ -29398,8 +29462,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                  (!m5_fragment ||
                   info.stats.texture_operations ==
                      out->stats.texture_operations) &&
-                 info.stats.carriers <= out->stats.carriers + carrier_slack &&
-                 (!split_remat || info.stats.cf_drains <= out->stats.cf_drains);
+                 (g18g_unhoist_occ_fallback ||
+                  info.stats.carriers <= out->stats.carriers + carrier_slack) &&
+                 (!split_remat || g18g_unhoist_occ_fallback ||
+                  info.stats.cf_drains <= out->stats.cf_drains);
          const bool m5_strict_occ_remat = !agx3b_main && target != 0 && !spilling;
          const bool ssbo_loads_ok =
             (!agx3_ssbo_remat && !m5_strict_occ_remat) ||
@@ -29410,10 +29476,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                (!out->has_pure_load_block ||
                 info.pure_load_stream_overlaps >=
                    out->pure_load_stream_overlaps) &&
-               info.stats.carriers <=
-                  out->stats.carriers +
-                     (clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u) &&
-               info.stats.cf_drains <= out->stats.cf_drains &&
+               (g18g_unhoist_occ_fallback ||
+                info.stats.carriers <=
+                   out->stats.carriers +
+                      (clean_big_occ_lift ? agx3b_occ_carrier_slack : 0u)) &&
+               (g18g_unhoist_occ_fallback ||
+                info.stats.cf_drains <= out->stats.cf_drains) &&
                info.stats.loop_cf_drains <= out->stats.loop_cf_drains)) &&
              agx_occupancy_for_register_count(info.nr_gprs).max_threads >
                 threads);

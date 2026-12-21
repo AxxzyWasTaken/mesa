@@ -2314,3 +2314,186 @@ TEST_F(Agx3bComputeOccupancySchedule, FogOverlapsSingleTapAndBufferRead)
                 agx_occupancy_for_register_count(before).max_registers);
    }
 }
+
+/* On G18G (AGX3D), compute loops with > 4 device loads enable m5_load_loop so
+ * wide_flat tries 8- and 6-load windows (beyond the 4-load non-wide limit)
+ * while load_growth keeps register pressure inside the shader's occupancy step
+ * and static workgroup ceiling. */
+TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopUsesWideFlatWindowWithinStepCap)
+{
+   auto run_g18g_loop = [&](unsigned held_f32, unsigned num_loads,
+                            unsigned wg_x, int *before_out,
+                            int *after_out) -> unsigned {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, wg_x);
+      key.dev.emit_agx3d = true;
+      agx_context *ctx = b->shader;
+      agx_block *body = build_device_load_loop(b, held_f32, num_loads);
+
+      agx_validate(ctx, "before g18g load loop");
+      *before_out = block_peak_halves(ctx, body);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g load loop");
+      *after_out = block_peak_halves(ctx, body);
+
+      unsigned loads_before_first_fadd = 0;
+      agx_foreach_instr_in_block(body, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_first_fadd++;
+      }
+      return loads_before_first_fadd;
+   };
+
+   /* Positive case: 8 device loads in a loop with headroom inside the 104-half
+    * (1024-thread) tier hoists > 4 loads via wide_flat without dropping an
+    * occupancy step. */
+   int before_wide = 0, after_wide = 0;
+   const unsigned hoisted_wide =
+      run_g18g_loop(8, 8, 128, &before_wide, &after_wide);
+   ASSERT_LE(before_wide, 40);
+   EXPECT_GT(hoisted_wide, 4u);
+   EXPECT_LE(after_wide, 104);
+   EXPECT_EQ(agx_occupancy_for_register_count(after_wide).max_threads, 1024u);
+
+   /* Static workgroup cap: a 1024-thread workgroup near the 104-half ceiling
+    * stays strictly inside 104 halves. */
+   int before_1024 = 0, after_1024 = 0;
+   run_g18g_loop(42, 8, 1024, &before_1024, &after_1024);
+   ASSERT_GE(before_1024, 88);
+   ASSERT_LE(before_1024, 104);
+   EXPECT_LE(after_1024, 104);
+}
+
+/* On G18G (AGX3D), wide (> 4) load-loop windows must enforce modeled
+ * power-of-2 RA demand (ra_size16) against the current occupancy tier ceiling
+ * minus AGX_ILP_M5_OCCUPANCY_MARGIN, so vec3/vector rounding cannot push a
+ * high-pressure loop across a post-RA occupancy boundary (e.g. 184 -> 200). */
+TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTier)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+   key.dev.emit_agx3d = true;
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   /* Hold 74 live f32s (148 halves) across the loop, then issue 6 vec3 device
+    * loads (6 halves raw SSA each, 8 halves RA-aligned each) so raw SSA peak
+    * sits inside 184 with >= 16 halves headroom while wide-window vec3 RA
+    * demand would cross 184 if unchecked. */
+   b->cursor = agx_after_block(entry);
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 74; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   b->cursor = agx_after_block(body);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 3);
+      agx_device_load_to(b, v, base, agx_immediate(i * 12), AGX_FORMAT_I32, 0x7,
+                         0, false);
+      agx_instr *sp = agx_split(b, 3, v);
+      for (unsigned c = 0; c < 3; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 3; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = held[0];
+   for (unsigned i = 1; i < held.size(); ++i)
+      out = agx_fadd(b, out, held[i]);
+   agx_unit_test(b, out);
+
+   auto block_ra_peak = [](agx_context *c, agx_block *blk) {
+      agx_compute_liveness(c);
+      std::vector<uint8_t> ra_sz(MAX2(c->alloc, 1u), 0);
+      agx_foreach_instr_global(c, I) {
+         agx_foreach_ssa_dest(I, d)
+            ra_sz[I->dest[d].value] =
+               util_next_power_of_two(agx_index_size_16(I->dest[d]));
+      }
+      std::vector<bool> live(MAX2(c->alloc, 1u), false);
+      int out_h = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&blk->live_out, v) {
+         live[v] = true;
+         out_h += ra_sz[v];
+      }
+      int pressure = 0, peak = 0;
+      agx_foreach_instr_in_block_rev(blk, I) {
+         int delta = 0;
+         agx_foreach_ssa_dest(I, d) {
+            if (live[I->dest[d].value])
+               delta -= ra_sz[I->dest[d].value];
+         }
+         agx_foreach_ssa_src(I, s) {
+            bool dupe = false;
+            for (unsigned i = 0; i < s; ++i) {
+               if (agx_is_equiv(I->src[i], I->src[s])) {
+                  dupe = true;
+                  break;
+               }
+            }
+            if (!dupe && !live[I->src[s].value])
+               delta += ra_sz[I->src[s].value];
+         }
+         pressure += delta;
+         peak = MAX2(peak, pressure);
+         agx_foreach_ssa_dest(I, d)
+            live[I->dest[d].value] = false;
+         agx_foreach_ssa_src(I, s)
+            live[I->src[s].value] = true;
+      }
+      return out_h + peak;
+   };
+
+   agx_validate(ctx, "before g18g vec3 high-pressure loop");
+   const int raw_before = block_peak_halves(ctx, body);
+   const int ra_before = block_ra_peak(ctx, body);
+   ASSERT_LE(raw_before, 168);
+   ASSERT_LE(ra_before, 184);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after g18g vec3 high-pressure loop");
+
+   EXPECT_LE(block_ra_peak(ctx, body), 184);
+   EXPECT_EQ(agx_occupancy_for_register_count(block_ra_peak(ctx, body)).max_threads,
+             agx_occupancy_for_register_count(ra_before).max_threads);
+
+   /* Above the 184-half (576-thread) tier, wide (> 4) load-loop windows stay
+    * disabled on G18G so high-pressure 208-half loops cannot cross into the
+    * 232-half (448-thread) tier post-RA. */
+   agx_shader_key high_key;
+   agx_builder *hb =
+      make_compute_shader(&high_key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+   high_key.dev.emit_agx3d = true;
+   agx_context *hctx = hb->shader;
+   agx_block *hbody = build_device_load_loop(hb, 88, 8);
+   agx_validate(hctx, "before g18g 208-tier load loop");
+   const int high_before = block_peak_halves(hctx, hbody);
+   ASSERT_GT(high_before, 184);
+   ASSERT_LE(high_before, 192);
+   agx_ilp_schedule(hctx);
+   agx_validate(hctx, "after g18g 208-tier load loop");
+   unsigned high_hoisted = 0;
+   agx_foreach_instr_in_block(hbody, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         break;
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         high_hoisted++;
+   }
+   EXPECT_LE(high_hoisted, 4u);
+   EXPECT_LE(block_peak_halves(hctx, hbody), 208);
+}

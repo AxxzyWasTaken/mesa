@@ -3397,3 +3397,142 @@ TEST_F(HoistLoads, FogKeepsTextureLoadsInReductionOrder)
       ralloc_free(n.shader);
    }
 }
+
+/* On G18G (AGX3D) non-spilling compute shaders below max occupancy,
+ * per-block RA-demand-capped load hoisting (agx3b_ra_hoist_trials) caps the
+ * peak block at the occupancy tier while preserving load hoisting in non-peak
+ * blocks, instead of falling back directly to shader-wide unhoist. */
+TEST_F(HoistLoads, G18gComputePerBlockRaCapHoistPreservesNonPeakHoisting)
+{
+   /* Unit check of agx_hoist_loads() with m5_hoist_ra_cap on G18G compute. */
+   {
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.has_scratch = true;
+      key.optional_spills = true;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->m5_hoist_ra_cap = 8;
+
+      agx_block *peak_blk = agx_start_block(b->shader);
+      agx_block *nonpeak_blk = agx_test_block(b->shader);
+      agx_block_add_successor(peak_blk, nonpeak_blk);
+
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index x4 = agx_mov_imm(b, 32, 5);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index s3 = agx_fadd(b, s2, x4);
+      agx_index v0 = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s3);
+      agx_unit_test(b, v0);
+
+      agx_builder nb =
+         agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+      agx_index y0 = agx_mov_imm(&nb, 32, 7);
+      agx_index v1 = load(&nb, agx_immediate(4), false);
+      agx_unit_test(&nb, y0);
+      agx_unit_test(&nb, v1);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+      unsigned peak_pos = ~0u, nonpeak_pos = ~0u, idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            peak_pos = idx;
+         idx++;
+      }
+      idx = 0;
+      agx_foreach_instr_in_block(nonpeak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            nonpeak_pos = idx;
+         idx++;
+      }
+
+      EXPECT_GT(peak_pos, 0u);
+      EXPECT_EQ(nonpeak_pos, 0u);
+      agx_validate(b->shader, "g18g compute per-block hoist ra cap");
+   }
+
+   /* End-to-end G18G compute compile: a shader with a high-pressure peak block
+    * followed by a low-pressure non-peak block lifts occupancy via
+    * agx3b_ra_hoist_trials (optional_spills=true) without spilling, instead of
+    * unhoisting the entire shader (optional_spills=false). */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g18g_compute_ra_hoist_trials");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *in_base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *row = nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 512)));
+
+   /* Peak block: 11 vec4 global loads kept live across a short ALU chain, plus
+    * a late vec4 load whose uncapped hoist pushes demand past the 104-half
+    * (1024-thread) tier. */
+   constexpr unsigned N = 11;
+   nir_def *vals[N];
+   for (unsigned i = 0; i < N; ++i) {
+      vals[i] = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, row, i * 16));
+      nir_intrinsic_set_align(nir_def_as_intrinsic(vals[i]), 16, 0);
+   }
+   nir_def *peak_acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < N; ++i) {
+      nir_def *m = nir_fmul(&b, vals[i], nir_imm_float(&b, 1.0f + 0.05f * i));
+      peak_acc = nir_fadd(&b, peak_acc, m);
+   }
+   nir_def *late = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, row, N * 16));
+   nir_intrinsic_set_align(nir_def_as_intrinsic(late), 16, 0);
+   peak_acc = nir_fadd(&b, peak_acc, late);
+
+   /* Low-pressure non-peak block behind a dynamic branch: independent ALU
+    * followed by a global load that benefits from hoisting. */
+   nir_def *out_val = peak_acc;
+   nir_push_if(&b, nir_ine_imm(&b, gid, 0x7fffffff));
+   nir_def *alu = peak_acc;
+   for (unsigned i = 0; i < 6; ++i)
+      alu = nir_ffma(&b, alu, nir_imm_float(&b, 1.01f), nir_imm_float(&b, 0.1f * i));
+   nir_def *tail =
+      nir_load_global(&b, 4, 32, nir_iadd_imm(&b, row, (N + 1) * 16));
+   nir_intrinsic_set_align(nir_def_as_intrinsic(tail), 16, 0);
+   nir_def *if_val = nir_fadd(&b, alu, tail);
+   nir_pop_if(&b, NULL);
+   out_val = nir_if_phi(&b, if_val, peak_acc);
+
+   nir_intrinsic_instr *st = nir_store_global(
+      &b, out_val,
+      nir_iadd(&b, out_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 16))));
+   nir_intrinsic_set_align(st, 16, 0);
+
+   agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+   key.optional_spills = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_EQ(part.info.stats.spills + part.info.stats.fills, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   EXPECT_LE(part.info.nr_gprs, 104u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
