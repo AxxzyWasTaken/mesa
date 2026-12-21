@@ -2,8 +2,15 @@
 
 #include <tuple>
 #include <gtest/gtest.h>
+#include "agx3_local_tps_core.h"
+#include "agx3_pack.h"
 #include "agx_test.h"
 #include "agx_debug.h"
+
+extern "C" {
+#include "agx3_compose/agx3_decode.h"
+#include "aurora/isa/disasm.h"
+}
 
 class InternalScratch
     : public testing::TestWithParam<std::tuple<agx_chip, unsigned>> {
@@ -403,5 +410,131 @@ TEST(M5Scratch, DynamicTripleHalfLoad)
    free(part.binary);
    ralloc_free(optimized);
    ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+TEST(M5Scratch, DynamicHalfVectorLoadAlignment)
+{
+   glsl_type_singleton_init_or_ref();
+   struct case_spec {
+      unsigned align_mul;
+      unsigned align_offset;
+      bool expect_w8;
+   };
+   const case_spec cases[] = {
+      {2u, 0u, true},
+      {16u, 2u, true},
+      {4u, 0u, false},
+   };
+   for (auto chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      const bool g18g = chip == AGX_CHIP_G18G;
+      const agx3_table *table =
+         g18g ? &agx3d_table : &agx3c_table;
+      for (unsigned nr : {2u, 4u}) {
+         for (const auto &c : cases) {
+            SCOPED_TRACE(chip);
+            SCOPED_TRACE(nr);
+            SCOPED_TRACE(c.align_mul);
+            SCOPED_TRACE(c.align_offset);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options,
+               "indexed half vector load");
+            b.shader->info.internal = false;
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->scratch_size = 32;
+            nir_def *x =
+               nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *offset;
+            if (c.align_offset != 0)
+               offset = nir_iadd_imm(&b, nir_iand_imm(&b, x, 16), 2);
+            else if (c.align_mul < 4)
+               offset = nir_iand_imm(&b, x, 6);
+            else
+               offset = nir_iand_imm(&b, x, 4);
+
+            for (unsigned i = 0; i < 8; ++i) {
+               nir_def *v = nir_imm_int(&b, 0x00020001 + i * 0x00020002);
+               nir_store_scratch(&b, v, nir_imm_int(&b, 4 * i), .align_mul = 4);
+            }
+            nir_def *v = nir_load_scratch(&b, nr, 16, offset,
+                                          .align_mul = c.align_mul,
+                                          .align_offset = c.align_offset);
+            nir_def *sum = nir_u2u32(&b, nir_channel(&b, v, 0));
+            for (unsigned i = 1; i < nr; ++i) {
+               nir_def *ch = nir_u2u32(&b, nir_channel(&b, v, i));
+               sum = nir_iadd(&b, sum, nir_ishl_imm(&b, ch, i * 8));
+            }
+            nir_def *addr = nir_iadd(&b, agx_test_load_preamble(&b, 1, 64, 0),
+                                     nir_u2u64(&b, nir_ishl_imm(&b, x, 2)));
+            nir_store_global(&b, sum, addr, .align_mul = 4);
+
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            key.has_scratch = true;
+            key.no_preamble = true;
+            key.reserved_preamble = 4;
+            agx_preprocess_nir_m5_chip(b.shader, key.dev.chip);
+
+            agx_shader_part part = {};
+            nir_shader *optimized = nullptr;
+            const bool ok = agx_compile_shader_nir_capture_ex(
+               b.shader, &key, &part, nullptr, &optimized);
+            EXPECT_TRUE(ok) << agx_last_compile_refusal();
+            ASSERT_NE(optimized, nullptr);
+            ASSERT_NE(part.binary, nullptr);
+
+            if (c.align_offset != 0) {
+               check_result(optimized, 0, 0,
+                            nr == 2 ? 0x0302u : 0x05040302u);
+               check_result(optimized, 16, 0,
+                            nr == 2 ? 0x0b0au : 0x0d0c0b0au);
+            } else {
+               check_result(optimized, 0, 0,
+                            nr == 2 ? 0x0201u : 0x04030201u);
+               check_result(optimized, 4, 0,
+                            nr == 2 ? 0x0403u : 0x06050403u);
+               if (c.align_mul < 4)
+                  check_result(optimized, 2, 0,
+                               nr == 2 ? 0x0302u : 0x05040302u);
+            }
+
+            const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+            unsigned off = 0;
+            unsigned w8_loads = 0;
+            unsigned w32_loads = 0;
+            while (off < part.info.main_size) {
+               const int len =
+                  g18g ? agx3d_instr_length(code + off,
+                                            part.info.main_size - off, nullptr)
+                       : agx3c_instr_length(code + off,
+                                            part.info.main_size - off, nullptr);
+               ASSERT_GT(len, 0) << "failed to step instruction at " << off;
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(table, code + off, (unsigned)len,
+                               AGX3_MN_ldtps, f) >= 0) {
+                  if (f[10] == AGX3_MEM_W8) {
+                     EXPECT_EQ(f[54], 0xfu);
+                     ++w8_loads;
+                  } else if (f[10] == AGX3_MEM_W32) {
+                     EXPECT_EQ(f[54], (1u << (nr / 2)) - 1u);
+                     ++w32_loads;
+                  }
+               }
+               off += (unsigned)len;
+            }
+            if (c.expect_w8) {
+               EXPECT_EQ(w8_loads, nr / 2);
+               EXPECT_EQ(w32_loads, 0u);
+            } else {
+               EXPECT_EQ(w8_loads, 0u);
+               EXPECT_EQ(w32_loads, 1u);
+            }
+
+            free(part.binary);
+            ralloc_free(optimized);
+            ralloc_free(b.shader);
+         }
+      }
+   }
    glsl_type_singleton_decref();
 }

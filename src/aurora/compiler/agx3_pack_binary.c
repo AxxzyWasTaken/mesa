@@ -7229,10 +7229,11 @@ agx3_translate_dynamic_stack_load(const agx_instr *I, uint8_t slot,
    if (I->format == AGX_FORMAT_I8)
       return agx3_translate_byte_stack(I, false, slot, 0, d);
 
-   /* A half vector covers whole registers and the same bytes as the word
-    * load the private-array witness grounds: load the bits as words. Both
-    * halves of every word must be selected, so only an even, contiguous
-    * vector takes this form; an odd or sparse one stays refused. */
+   /* A word-aligned even half vector covers whole registers and the same
+    * bytes as a word load: load the bits as words. Both halves of every word
+    * must be selected and the caller must guarantee 4-byte address alignment
+    * (unaligned dynamic half vectors lower through packed bytes in
+    * agx_emit_load_scratch); an odd or sparse vector stays refused. */
    if (I->format == AGX_FORMAT_I16) {
       if (!agx3_dynamic_stack_load(I) || I->nr_dests != 1 || !I->mask ||
           (I->mask & ~15))

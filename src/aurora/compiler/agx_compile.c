@@ -3519,10 +3519,12 @@ agx_emit_load_scratch(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
    unsigned nr = instr->def.num_components;
    unsigned mask = BITFIELD_MASK(nr);
 
-   /* The indexed word form already handles even half vectors. A
-    * scalar or trailing half instead needs exactly two packed bytes. */
+   /* The indexed word form requires a 4-byte-aligned address and handles
+    * only word-aligned even half vectors. A scalar, trailing half, or
+    * unaligned half vector instead lowers through packed bytes. */
    if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       format == AGX_FORMAT_I16 && (nr & 1) &&
+       format == AGX_FORMAT_I16 &&
+       ((nr & 1) || nir_intrinsic_align(instr) < 4) &&
        !nir_src_is_const(instr->src[0])) {
       agx_index halves[NIR_MAX_VEC_COMPONENTS] = {agx_null()};
       for (unsigned i = 0; i < nr; i += 2) {
