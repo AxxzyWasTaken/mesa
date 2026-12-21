@@ -15744,6 +15744,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  unsigned m5_unroll_factor, unsigned *m5_unroll_widest,
                  bool shifted_index, bool *shifted_index_fired,
                  bool allow_coarse_ubo, bool fast_compile,
+                 bool clamp_unorm16_unit_z_sqrt,
                  unsigned *coarse_main_instrs_out)
 {
    if (coarse_main_instrs_out)
@@ -16691,6 +16692,9 @@ pre_preamble:
     * GLES.
     */
    bool late_progress = false;
+   if (clamp_unorm16_unit_z_sqrt &&
+       nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
+      NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
@@ -30221,7 +30225,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          epilog_has_alu, preamble_newly_enabled,
          m5_unroll_factor, m5_unroll_widest, shifted_index,
          shifted_index_fired, allow_coarse_ubo, key->fast_compile,
-         &coarse_main_instrs);
+         key->clamp_unorm16_unit_z_sqrt, &coarse_main_instrs);
       if (post_opt_nir_out && !form_preamble) {
          *post_opt_nir_out = nir_shader_clone(NULL, nir);
          /* nir->options may point at the stack-local agx3_options until it

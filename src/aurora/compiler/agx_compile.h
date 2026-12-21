@@ -854,6 +854,11 @@ struct agx_shader_key {
     * pipeline creation latency while a background worker compiles Tier 1. */
    bool fast_compile;
 
+   /* Clamp the radicand of fsqrt(1 - x*x - y*y) to >= 0 in compute shaders
+    * when x and y decode 16-bit unsigned normalized components via
+    * u * (2/65535) - 1 (enabled per-application via driconf). */
+   bool clamp_unorm16_unit_z_sqrt;
+
    /* G17P inline blending compiles a fragment program again with its colour
     * epilog inlined. The draw keeps loading the split main program's uniform
     * window, so promoted constants must sit where that program's rodata has

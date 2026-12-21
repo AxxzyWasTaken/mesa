@@ -1311,6 +1311,18 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
+  hk_clamp_unorm16_unit_z_env = environment()
+  hk_clamp_unorm16_unit_z_env.set('DRIRC_CONFIGDIR', meson.current_source_dir())
+  hk_clamp_unorm16_unit_z_env.unset('HOME')
+  hk_clamp_unorm16_unit_z_env.unset('hk_clamp_unorm16_unit_z_sqrt')
+  hk_clamp_unorm16_unit_z_env.unset('MESA_DRICONF_EXECUTABLE_OVERRIDE')
+  test('hk_clamp_unorm16_unit_z', executable('hk_clamp_unorm16_unit_z_test',
+    files('tests/test-hk-clamp-unorm16-unit-z.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
+    env : hk_clamp_unorm16_unit_z_env, suite : ['asahi'])
   test('hk_push_descriptor_size', executable('hk_push_descriptor_size_test',
     files('tests/test-hk-push-descriptor-size.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
