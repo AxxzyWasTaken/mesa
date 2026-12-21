@@ -21904,7 +21904,7 @@ after_pre_ilp:
        !ctx->key->fast_compile &&
        (ctx->is_preamble ||
         ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST ||
-        m5_pf_subpeak_chained || dense_sample_trial))
+        agx2_pressure_first || m5_pf_subpeak_chained || dense_sample_trial))
       AGX_PASS(ctx, agx_ilp_schedule);
 
    if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
@@ -27975,7 +27975,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL,
          agx2_cs_spill_retry ? &snap : NULL, NULL);
-      if (r && agx2_cs_spill_retry && agx_spill_ops(&out->stats) > 0 &&
+      const unsigned agx2_max_threads =
+         agx_occupancy_for_register_count(0).max_threads;
+      const unsigned agx2_cur_threads =
+         (r && out->nr_gprs)
+            ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
+            : agx2_max_threads;
+      /* Pressure-first scheduling (agx_pressure_schedule + agx_ilp_schedule,
+       * without agx_hoist_loads) for spilling AGX2 compute shaders or
+       * non-spilling shaders below max occupancy where occupancy improves
+       * without serializing load-bound loops (texture-heavy, high ALU-to-load
+       * ratio, or >= 256 extra threads per core). */
+      const bool agx2_need_pf_retry =
+         agx_spill_ops(&out->stats) > 0 || agx2_cur_threads < agx2_max_threads;
+      if (r && agx2_cs_spill_retry && agx2_need_pf_retry &&
           out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
          struct util_dynarray trial = {0};
          bool ok = true;
@@ -27996,11 +28009,31 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half, &shifted,
             0, false, AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 0, 0, 0, NULL,
             NULL, &snap, NULL);
-         if (ok &&
-             agx_spill_ops(&info.stats) < agx_spill_ops(&out->stats) &&
-             info.scratch_size <= out->scratch_size &&
-             agx_occupancy_for_register_count(info.nr_gprs).max_threads >=
-                agx_occupancy_for_register_count(out->nr_gprs).max_threads) {
+         const unsigned trial_threads =
+            (ok && info.nr_gprs)
+               ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+               : 0;
+         const bool spill_win =
+            agx_spill_ops(&out->stats) > 0 &&
+            agx_spill_ops(&info.stats) < agx_spill_ops(&out->stats) &&
+            info.scratch_size <= out->scratch_size &&
+            trial_threads >= agx2_cur_threads;
+         const bool big_occ_jump = trial_threads >= agx2_cur_threads + 256u;
+         const bool high_alu_ratio =
+            out->device_loads == 0 ||
+            out->stats.instrs >= out->device_loads * 16u;
+         const bool tex_dominant =
+            out->stats.texture_operations > 0 &&
+            out->stats.texture_operations * 8u >= out->device_loads;
+         const unsigned instr_slack = MAX2(16u, out->stats.instrs / 8u);
+         const bool occ_win =
+            agx_spill_ops(&out->stats) == 0 &&
+            agx_spill_ops(&info.stats) == 0 &&
+            info.scratch_size <= out->scratch_size &&
+            info.stats.instrs <= out->stats.instrs + instr_slack &&
+            trial_threads > agx2_cur_threads &&
+            (big_occ_jump || tex_dominant || high_alu_ratio);
+         if (ok && (spill_win || occ_win)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
