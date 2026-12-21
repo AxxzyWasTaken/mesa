@@ -124,6 +124,17 @@ struct hk_gpu_wait_timeline {
    uint64_t lru;
    /* Never lowered again until destroyed (or initialized anew). */
    bool foreign;
+   /* Completion-tracking provenance (independent of ordinal lowering, which
+    * can disqualify a single-queue timeline when a submission's ordinals do
+    * not cover it). done_queue is the only queue that has signalled the
+    * payload while completion provenance remained intact; done_last_value
+    * starts at initial_value and advances on every valid monotonic GPU
+    * signal. done_foreign is set on real completion-provenance loss (host
+    * signal, invalidation/forget, second queue, queue teardown, non-monotonic
+    * value, or decreasing queue point). */
+   const struct hk_queue *done_queue;
+   uint64_t done_last_value;
+   bool done_foreign;
    /* Device-internal GPU signal provenance (valid across multiple queues of
     * this device). gpu_only_perm_tainted is set permanently on shared/imported/
     * exported/moved/copied/reset/failed/evicted payloads. Transient external
