@@ -2,6 +2,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 #include <gtest/gtest.h>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
@@ -547,4 +548,559 @@ TEST(DenormPreserveFMA, Agx2FragmentExportsSurviveControlFlow)
 
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+namespace {
+
+static uint32_t
+ftz32_bits(uint32_t x)
+{
+   return (x & 0x7f800000u) == 0 ? (x & 0x80000000u) : x;
+}
+
+static float
+ftz32_val(uint32_t x)
+{
+   return as_float(ftz32_bits(x));
+}
+
+static uint32_t
+ftz32_res(float f)
+{
+   return ftz32_bits(as_bits(f));
+}
+
+struct Ftz32Eval {
+   std::unordered_map<const nir_def *, uint64_t> vals;
+   uint32_t input_bits = 0;
+   uint32_t output_bits = 0;
+   bool has_output = false;
+
+   uint64_t read_src(const nir_src &src) const
+   {
+      auto it = vals.find(src.ssa);
+      if (it == vals.end()) {
+         ADD_FAILURE() << "missing SSA value in FTZ32 evaluator";
+         return 0;
+      }
+      return it->second;
+   }
+
+   void eval_block(nir_block *block, const nir_block *prev_block)
+   {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_load_const: {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            vals[&lc->def] = lc->def.bit_size == 64 ? lc->value[0].u64
+                           : lc->def.bit_size == 32 ? lc->value[0].u32
+                           : lc->def.bit_size == 1  ? (uint64_t)lc->value[0].b
+                                                    : lc->value[0].u16;
+            break;
+         }
+         case nir_instr_type_phi: {
+            nir_phi_instr *phi = nir_instr_as_phi(instr);
+            bool matched = false;
+            nir_foreach_phi_src(psrc, phi) {
+               if (psrc->pred == prev_block) {
+                  vals[&phi->def] = read_src(psrc->src);
+                  matched = true;
+                  break;
+               }
+            }
+            EXPECT_TRUE(matched) << "unmatched phi predecessor";
+            break;
+         }
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_preamble) {
+               vals[&intr->def] = input_bits;
+            } else if (intr->intrinsic == nir_intrinsic_store_output) {
+               output_bits = (uint32_t)read_src(intr->src[0]);
+               has_output = true;
+            } else {
+               ADD_FAILURE() << "unexpected intrinsic " << intr->intrinsic;
+            }
+            break;
+         }
+         case nir_instr_type_alu: {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            const unsigned bs = alu->def.bit_size;
+            uint64_t s[3] = {0, 0, 0};
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+               s[i] = read_src(alu->src[i].src);
+            uint32_t a = (uint32_t)s[0];
+            uint32_t b = (uint32_t)s[1];
+            uint32_t c = (uint32_t)s[2];
+            uint64_t out = 0;
+            switch (alu->op) {
+            case nir_op_mov:
+               out = s[0];
+               break;
+            case nir_op_iadd:
+               out = bs == 64 ? (s[0] + s[1]) : (uint32_t)(a + b);
+               break;
+            case nir_op_isub:
+               out = bs == 64 ? (s[0] - s[1]) : (uint32_t)(a - b);
+               break;
+            case nir_op_ineg:
+               out = bs == 64 ? (0ull - s[0]) : (uint32_t)(0u - a);
+               break;
+            case nir_op_imul:
+               out = bs == 64 ? (s[0] * s[1]) : (uint32_t)(a * b);
+               break;
+            case nir_op_iand:
+               out = bs == 64 ? (s[0] & s[1])
+                   : bs == 1  ? ((s[0] & 1u) & (s[1] & 1u))
+                              : (a & b);
+               break;
+            case nir_op_ior:
+               out = bs == 64 ? (s[0] | s[1])
+                   : bs == 1  ? ((s[0] & 1u) | (s[1] & 1u))
+                              : (a | b);
+               break;
+            case nir_op_ixor:
+               out = bs == 64 ? (s[0] ^ s[1])
+                   : bs == 1  ? ((s[0] & 1u) ^ (s[1] & 1u))
+                              : (a ^ b);
+               break;
+            case nir_op_inot:
+               out = bs == 1 ? ((~s[0]) & 1u)
+                   : bs == 64 ? ~s[0]
+                              : (uint32_t)(~a);
+               break;
+            case nir_op_ishl:
+               out = bs == 64 ? (s[0] << (b & 63u))
+                              : (uint32_t)(a << (b & 31u));
+               break;
+            case nir_op_ushr:
+               out = bs == 64 ? (s[0] >> (b & 63u)) : (a >> (b & 31u));
+               break;
+            case nir_op_ieq:
+               out = nir_src_bit_size(alu->src[0].src) == 64 ? (s[0] == s[1])
+                                                             : (a == b);
+               break;
+            case nir_op_ine:
+               out = nir_src_bit_size(alu->src[0].src) == 64 ? (s[0] != s[1])
+                                                             : (a != b);
+               break;
+            case nir_op_ilt:
+               out = (int32_t)a < (int32_t)b;
+               break;
+            case nir_op_ige:
+               out = (int32_t)a >= (int32_t)b;
+               break;
+            case nir_op_ult:
+               out = nir_src_bit_size(alu->src[0].src) == 64 ? (s[0] < s[1])
+                                                             : (a < b);
+               break;
+            case nir_op_uge:
+               out = nir_src_bit_size(alu->src[0].src) == 64 ? (s[0] >= s[1])
+                                                             : (a >= b);
+               break;
+            case nir_op_umin:
+               out = a < b ? a : b;
+               break;
+            case nir_op_umax:
+               out = a > b ? a : b;
+               break;
+            case nir_op_bcsel:
+               out = (s[0] & 1u) ? s[1] : s[2];
+               break;
+            case nir_op_b2i32:
+            case nir_op_b2i64:
+               out = (s[0] & 1u) ? 1u : 0u;
+               break;
+            case nir_op_u2u32:
+               out = (uint32_t)s[0];
+               break;
+            case nir_op_u2u64:
+               out = (uint64_t)a;
+               break;
+            case nir_op_u2f32:
+               out = ftz32_res((float)a);
+               break;
+            case nir_op_ufind_msb:
+               out = a ? (uint32_t)(31 - __builtin_clz(a)) : 0xffffffffu;
+               break;
+            case nir_op_unpack_64_2x32_split_x:
+               out = (uint32_t)s[0];
+               break;
+            case nir_op_unpack_64_2x32_split_y:
+               out = (uint32_t)(s[0] >> 32);
+               break;
+            case nir_op_ffloor:
+               out = ftz32_res(std::floor(ftz32_val(a)));
+               break;
+            case nir_op_fceil:
+               out = ftz32_res(std::ceil(ftz32_val(a)));
+               break;
+            case nir_op_fsqrt: {
+               float fa = ftz32_val(a);
+               out = ftz32_res(std::sqrt(fa));
+               break;
+            }
+            case nir_op_frsq: {
+               float fa = ftz32_val(a);
+               out = ftz32_res(1.0f / std::sqrt(fa));
+               break;
+            }
+            case nir_op_frcp: {
+               float fa = ftz32_val(a);
+               out = ftz32_res(1.0f / fa);
+               break;
+            }
+            case nir_op_flog2: {
+               float fa = ftz32_val(a);
+               out = ftz32_res(std::log2(fa));
+               break;
+            }
+            case nir_op_fexp2: {
+               float fa = ftz32_val(a);
+               out = ftz32_res(std::exp2(fa));
+               break;
+            }
+            case nir_op_fadd:
+               out = ftz32_res(ftz32_val(a) + ftz32_val(b));
+               break;
+            case nir_op_fmul:
+               out = ftz32_res(ftz32_val(a) * ftz32_val(b));
+               break;
+            case nir_op_ffma:
+               out = ftz32_res(std::fma(ftz32_val(a), ftz32_val(b),
+                                        ftz32_val(c)));
+               break;
+            case nir_op_flt:
+               out = ftz32_val(a) < ftz32_val(b);
+               break;
+            case nir_op_fge:
+               out = ftz32_val(a) >= ftz32_val(b);
+               break;
+            case nir_op_feq:
+               out = ftz32_val(a) == ftz32_val(b);
+               break;
+            case nir_op_fneu:
+               out = ftz32_val(a) != ftz32_val(b);
+               break;
+            default:
+               ADD_FAILURE() << "unexpected alu op "
+                             << nir_op_infos[alu->op].name;
+               break;
+            }
+            vals[&alu->def] = out;
+            break;
+         }
+         default:
+            ADD_FAILURE() << "unexpected nir_instr_type " << instr->type;
+            break;
+         }
+      }
+   }
+
+   const nir_block *eval_cf_list(struct exec_list *cf_list,
+                                 const nir_block *prev)
+   {
+      foreach_list_typed(nir_cf_node, node, node, cf_list) {
+         if (node->type == nir_cf_node_block) {
+            nir_block *blk = nir_cf_node_as_block(node);
+            eval_block(blk, prev);
+            prev = blk;
+         } else if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            bool cond = (read_src(nif->condition) & 1u) != 0;
+            prev = eval_cf_list(cond ? &nif->then_list : &nif->else_list, prev);
+         } else {
+            ADD_FAILURE() << "unexpected cf node type " << node->type;
+         }
+      }
+      return prev;
+   }
+};
+
+static uint32_t
+eval_denorm_preserve_unop_ftz32(nir_op op, uint32_t input_bits, bool rtz)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "denorm preserve math");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_PRESERVE_FP32 |
+      (rtz ? FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32
+           : FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32);
+   nir_def *x = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *r = nir_build_alu1(&b, op, x);
+   agx_test_store_output(&b, r, nir_imm_int(&b, 0), nir_type_float32,
+                         FRAG_RESULT_DATA0);
+
+   EXPECT_TRUE(agx_nir_lower_denorm_preserve(b.shader))
+      << nir_op_infos[op].name;
+   nir_validate_shader(b.shader, "denorm preserve math");
+
+   Ftz32Eval ev;
+   ev.input_bits = input_bits;
+   ev.eval_cf_list(&nir_shader_get_entrypoint(b.shader)->body, nullptr);
+   EXPECT_TRUE(ev.has_output);
+   ralloc_free(b.shader);
+   return ev.output_bits;
+}
+
+static uint32_t
+ulp_dist(uint32_t a, uint32_t b)
+{
+   int32_t oa = (a & 0x80000000u) ? -(int32_t)(a & 0x7fffffffu) : (int32_t)a;
+   int32_t ob = (b & 0x80000000u) ? -(int32_t)(b & 0x7fffffffu) : (int32_t)b;
+   int64_t diff = (int64_t)oa - (int64_t)ob;
+   return (uint32_t)(diff < 0 ? -diff : diff);
+}
+
+/* Exact IEEE-754 binary64 -> binary32 rounding in pure integer arithmetic
+ * (RTE or RTZ). Avoids std::fesetround(), which is not honored under Mesa's
+ * default -fno-rounding-math and lets GCC/Clang with LTO hoist narrowing
+ * conversions across fesetround(). */
+static uint32_t
+round_double_to_fp32(double d, bool rtz)
+{
+   uint64_t bits;
+   memcpy(&bits, &d, sizeof(bits));
+   const uint32_t sign = (uint32_t)(bits >> 32) & 0x80000000u;
+   const int exp64 = (int)((bits >> 52) & 0x7ffu);
+   const uint64_t frac64 = bits & 0x000fffffffffffffull;
+
+   if (exp64 == 0x7ff)
+      return frac64 ? 0x7fc00000u : (sign | 0x7f800000u);
+   if (exp64 == 0)
+      return sign;
+
+   const uint64_t sig64 = (1ull << 52) | frac64;
+   const int e = exp64 - 1023;
+
+   if (e > 127)
+      return sign | (rtz ? 0x7f7fffffu : 0x7f800000u);
+
+   if (e >= -126) {
+      uint32_t q = (uint32_t)(sig64 >> 29);
+      const uint64_t rem = sig64 & ((1ull << 29) - 1);
+      const uint64_t half = 1ull << 28;
+      if (!rtz && (rem > half || (rem == half && (q & 1u))))
+         q++;
+      return sign | (((uint32_t)(e + 126) << 23) + q);
+   }
+
+   const int shift = -97 - e; /* 30 for e=-127 .. 53 for e=-150 */
+   if (shift > 53)
+      return sign;
+
+   uint32_t q = (uint32_t)(sig64 >> shift);
+   const uint64_t rem = sig64 & ((1ull << shift) - 1);
+   const uint64_t half = 1ull << (shift - 1);
+   if (!rtz && (rem > half || (rem == half && (q & 1u))))
+      q++;
+   return sign | q;
+}
+
+} /* namespace */
+
+/* Pre-G18G AGX FP32 ALUs flush denormal operands and results to zero. Verify
+ * that ffloor, fceil, fsqrt, frsq, frcp, flog2, and fexp2 lower to sequences
+ * that preserve FP32 denormal inputs and results under FTZ32 execution. */
+TEST(DenormPreserveMath, UnaryAndExp2UnderFtz32Hardware)
+{
+   static const uint32_t common_vals[] = {
+      0x00000000u, /* +0 */
+      0x80000000u, /* -0 */
+      0x00000001u, /* +2^-149 (min denorm) */
+      0x80000001u, /* -2^-149 */
+      0x00000002u, /* +2^-148 */
+      0x80000002u, /* -2^-148 */
+      0x00000200u, /* +2^-140 */
+      0x80000200u, /* -2^-140 */
+      0x000ffe00u, /* +mid denorm */
+      0x800ffe00u, /* -mid denorm */
+      0x00400000u, /* +2^-127 */
+      0x80400000u, /* -2^-127 */
+      0x007fffffu, /* +max denorm */
+      0x807fffffu, /* -max denorm */
+      0x00800000u, /* +min normal */
+      0x80800000u, /* -min normal */
+      0x3fc00000u, /* +1.5 */
+      0xbfc00000u, /* -1.5 */
+      0x7f800000u, /* +inf */
+      0xff800000u, /* -inf */
+      0x7fc00000u, /* qNaN */
+   };
+
+   for (uint32_t x : common_vals) {
+      float fx = as_float(x);
+
+      /* ffloor: -denorm must be -1.0, +denorm must be +0.0. */
+      uint32_t got_floor = eval_denorm_preserve_unop_ftz32(nir_op_ffloor, x, false);
+      uint32_t exp_floor = as_bits(std::floor(fx));
+      if (std::isnan(fx))
+         EXPECT_TRUE(std::isnan(as_float(got_floor))) << std::hex << x;
+      else
+         EXPECT_EQ(got_floor, exp_floor) << "ffloor " << std::hex << x;
+
+      /* fceil: +denorm must be +1.0, -denorm must be -0.0. */
+      uint32_t got_ceil = eval_denorm_preserve_unop_ftz32(nir_op_fceil, x, false);
+      uint32_t exp_ceil = as_bits(std::ceil(fx));
+      if (std::isnan(fx))
+         EXPECT_TRUE(std::isnan(as_float(got_ceil))) << std::hex << x;
+      else
+         EXPECT_EQ(got_ceil, exp_ceil) << "fceil " << std::hex << x;
+
+      /* fsqrt: +denorm returns normal sqrt, -denorm returns NaN. */
+      uint32_t got_sqrt = eval_denorm_preserve_unop_ftz32(nir_op_fsqrt, x, false);
+      float exp_sqrt_f = std::sqrt(fx);
+      if (std::isnan(exp_sqrt_f))
+         EXPECT_TRUE(std::isnan(as_float(got_sqrt))) << "fsqrt " << std::hex << x;
+      else
+         EXPECT_EQ(got_sqrt, as_bits(exp_sqrt_f)) << "fsqrt " << std::hex << x;
+
+      /* frsq: +denorm returns normal rsqrt, -denorm returns NaN. */
+      uint32_t got_rsq = eval_denorm_preserve_unop_ftz32(nir_op_frsq, x, false);
+      double exp_rsq_d = 1.0 / std::sqrt((double)fx);
+      if (std::isnan(exp_rsq_d)) {
+         EXPECT_TRUE(std::isnan(as_float(got_rsq))) << "frsq " << std::hex << x;
+      } else {
+         uint32_t exp_rsq = as_bits((float)exp_rsq_d);
+         EXPECT_LE(ulp_dist(got_rsq, exp_rsq), 1u)
+            << "frsq " << std::hex << x << " got=" << got_rsq
+            << " exp=" << exp_rsq;
+      }
+
+      /* flog2: +denorm returns finite [-149, -126), -denorm returns NaN. */
+      uint32_t got_log2 = eval_denorm_preserve_unop_ftz32(nir_op_flog2, x, false);
+      double exp_log2_d = std::log2((double)fx);
+      if (std::isnan(exp_log2_d)) {
+         EXPECT_TRUE(std::isnan(as_float(got_log2))) << "flog2 " << std::hex << x;
+      } else {
+         uint32_t exp_log2 = as_bits((float)exp_log2_d);
+         EXPECT_LE(ulp_dist(got_log2, exp_log2), 1u)
+            << "flog2 " << std::hex << x << " got=" << got_log2
+            << " exp=" << exp_log2;
+      }
+   }
+
+   /* frcp: denormal inputs (finite for |x| > 2^-128, overflow at |x| <= 2^-128)
+    * AND large normal inputs (|x| > 2^126) whose reciprocals are denormal. */
+   static const uint32_t rcp_vals[] = {
+      0x00000000u, 0x80000000u,
+      0x00000001u, 0x80000001u,
+      0x001fffffu, 0x801fffffu,
+      0x00200000u, 0x80200000u, /* +-2^-128: exact overflow boundary */
+      0x00200001u, 0x80200001u, /* smallest finite reciprocal */
+      0x00400000u, 0x80400000u, /* +-2^-127 -> +-2^127 */
+      0x007fffffu, 0x807fffffu, /* +-max denorm */
+      0x00800000u, 0x80800000u, /* +-2^-126 */
+      0x3f800000u, 0xbf800000u, /* +-1.0 */
+      0x7e800000u, 0xfe800000u, /* +-2^126 -> +-2^-126 */
+      0x7e800001u, 0xfe800001u, /* -> +-max denorm */
+      0x7f000000u, 0xff000000u, /* +-2^127 -> +-2^-127 (denorm!) */
+      0x7f7fffffu, 0xff7fffffu, /* +-FLT_MAX -> +-2^-128 (denorm!) */
+      0x7f800000u, 0xff800000u, /* +-inf */
+      0x7fc00000u,              /* qNaN */
+   };
+   for (bool rtz : {false, true}) {
+      for (uint32_t x : rcp_vals) {
+         uint32_t got = eval_denorm_preserve_unop_ftz32(nir_op_frcp, x, rtz);
+         uint32_t exp = round_double_to_fp32(1.0 / (double)as_float(x), rtz);
+         if (std::isnan(as_float(exp))) {
+            EXPECT_TRUE(std::isnan(as_float(got)))
+               << "frcp rtz=" << rtz << " " << std::hex << x;
+         } else {
+            EXPECT_EQ(std::isinf(as_float(got)), std::isinf(as_float(exp)))
+               << "frcp rtz=" << rtz << " " << std::hex << x
+               << " got=" << got << " exp=" << exp;
+            EXPECT_EQ(got & 0x80000000u, exp & 0x80000000u)
+               << "frcp sign rtz=" << rtz << " " << std::hex << x;
+            EXPECT_LE(ulp_dist(got, exp), 1u)
+               << "frcp rtz=" << rtz << " " << std::hex << x
+               << " got=" << got << " exp=" << exp;
+         }
+      }
+   }
+
+   /* fexp2: denormal output range (-150, -126) in both RTE and RTZ. */
+   static const uint32_t exp2_vals[] = {
+      0xff800000u,               /* -inf */
+      as_bits(-200.0f),
+      as_bits(-150.0f),          /* 2^-150 -> 0 in RTE and RTZ */
+      as_bits(-149.5f),          /* 2^-149.5 -> 0x00000001 RTE, 0 RTZ */
+      as_bits(-149.0f),          /* 2^-149 -> 0x00000001 */
+      as_bits(-140.0f),          /* 2^-140 -> 0x00000200 */
+      as_bits(-127.0f),          /* 2^-127 -> 0x00400000 */
+      as_bits(-126.5f),          /* denorm */
+      as_bits(-126.0f),          /* min normal 0x00800000 */
+      0x00000001u, 0x80000001u,  /* +-min denorm -> 1.0 */
+      0x00000000u, 0x80000000u,  /* +-0 -> 1.0 */
+      as_bits(1.0f),
+      0x7f800000u,               /* +inf */
+      0x7fc00000u,               /* qNaN */
+   };
+   for (bool rtz : {false, true}) {
+      for (uint32_t x : exp2_vals) {
+         uint32_t got = eval_denorm_preserve_unop_ftz32(nir_op_fexp2, x, rtz);
+         uint32_t exp =
+            round_double_to_fp32(std::exp2((double)as_float(x)), rtz);
+         if (std::isnan(as_float(exp))) {
+            EXPECT_TRUE(std::isnan(as_float(got)))
+               << "fexp2 rtz=" << rtz << " " << std::hex << x;
+         } else {
+            EXPECT_EQ(got, exp)
+               << "fexp2 rtz=" << rtz << " " << std::hex << x
+               << " got=" << got << " exp=" << exp;
+         }
+      }
+   }
+}
+
+/* Compile all lowered math opcodes through the full AGX backend across AGX2,
+ * AGX3B (G17P), and AGX3C (M5). */
+TEST(DenormPreserveMath, FullCompileAgx2Agx3bAgx3c)
+{
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool m5;
+   } targets[] = {
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &t : targets) {
+      SCOPED_TRACE(agx_chip_name(t.chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm preserve math compile");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_PRESERVE_FP32 |
+         FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32;
+      b.shader->info.workgroup_size[0] = 1;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *acc = nir_fadd(&b, nir_ffloor(&b, x), nir_fceil(&b, x));
+      acc = nir_fadd(&b, acc, nir_fsqrt(&b, x));
+      acc = nir_fadd(&b, acc, nir_frsq(&b, x));
+      acc = nir_fadd(&b, acc, nir_frcp(&b, x));
+      acc = nir_fadd(&b, acc, nir_flog2(&b, x));
+      acc = nir_fadd(&b, acc, nir_fexp2(&b, x));
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 8);
+      nir_store_global(&b, acc, addr, .write_mask = 1, .align_mul = 4);
+
+      if (t.m5)
+         agx_preprocess_nir_m5(b.shader);
+      else
+         agx_preprocess_nir_native(b.shader, t.chip);
+
+      agx_shader_key key = {};
+      key.dev.chip = t.chip;
+      key.dev.encoding = t.enc;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
