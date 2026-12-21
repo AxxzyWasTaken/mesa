@@ -9751,6 +9751,18 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
                case AGX_OPCODE_SRSQRT:
                   latency[n] = delay;
                   break;
+               case AGX_OPCODE_MOV:
+                  /* The transparency shader builds independent volume sample
+                   * coordinates. A scalar read from an immutable uniform can
+                   * travel with its consumers while the reciprocal runs.
+                   */
+                  keep = profile->kind == AGX_PROFILE_TRANSPARENT &&
+                         I->nr_srcs == 1 &&
+                         I->src[0].type == AGX_INDEX_UNIFORM &&
+                         I->src[0].size == AGX_SIZE_32 &&
+                         I->src[0].channels_m1 == 0;
+                  latency[n] = simple;
+                  break;
                case AGX_OPCODE_FMUL:
                case AGX_OPCODE_FADD:
                case AGX_OPCODE_FFMA:

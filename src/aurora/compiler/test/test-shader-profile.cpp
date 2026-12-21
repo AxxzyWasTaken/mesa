@@ -203,6 +203,64 @@ TEST(ShaderProfile, TransparentFillPreservesQuadDependencies)
    }
 }
 
+TEST(ShaderProfile, TransparentVolumeUniformDoesNotSplitArithmetic)
+{
+   for (bool uniform : {false, true}) {
+      SCOPED_TRACE(uniform);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+
+      /* Neither side of the move is long enough to schedule on its own. */
+      agx_index y = x;
+      for (unsigned i = 0; i < 6; ++i)
+         y = agx_fadd(b, y, x);
+      agx_instr *move = agx_mov_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                   uniform ? agx_uniform(2, AGX_SIZE_32) : x);
+      agx_instr *use = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                   move->dest[0], y);
+      agx_index z = agx_rcp(b, x);
+      agx_instr *first = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), z, x);
+      z = agx_log2(b, first->dest[0]);
+      agx_unit_test(b, agx_fmul(b, z, use->dest[0]));
+
+      struct agx_shader_profile profile = {};
+      profile.kind = AGX_PROFILE_TRANSPARENT;
+      profile.special = 8;
+      profile.simple = 2;
+      profile.priority = 12;
+      agx_schedule_profile(ctx, &profile);
+
+      unsigned pos = 0, moved = 0, used = 0, rcp = 0, consumed = 0;
+      agx_foreach_instr_global(ctx, I) {
+         ++pos;
+         if (I == move)
+            moved = pos;
+         if (I == use)
+            used = pos;
+         if (I->op == AGX_OPCODE_RCP)
+            rcp = pos;
+         if (I == first)
+            consumed = pos;
+      }
+      EXPECT_LT(moved, used);
+      if (uniform) {
+         EXPECT_LT(rcp, moved);
+         EXPECT_GT(consumed - rcp, 1u);
+      } else {
+         EXPECT_GT(rcp, used);
+         EXPECT_EQ(consumed, rcp + 1);
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(ShaderProfile, FillRayStepRespectsSampleDependencies)
 {
    for (unsigned rays : {3u, 4u}) {
