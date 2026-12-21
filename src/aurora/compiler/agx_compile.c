@@ -22327,7 +22327,7 @@ after_pre_ilp:
       agx3_order_fragment_device_loads_after_ra(ctx);
 
    if (!ctx->is_preamble && ctx->scratch_size_B &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX))
@@ -27903,7 +27903,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (m5_main || g18g_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool m5_vertex =
-      agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
+      agx3_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
       (m5_main || g18g_main || agx3b_main) &&
       (nir->info.stage == MESA_SHADER_VERTEX ||
@@ -29155,9 +29155,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_rt_fixed_frame && (step == 0 || !had_ra_spills);
       const bool compute_spill_remat =
          step == 0 && m5_compute && spilling;
-      const bool agx3b_gfx_spill_remat =
-         step == 0 && agx3b_main && (m5_fragment || m5_vertex) && spilling;
-      if (spilling && !compute_spill_remat && !agx3b_gfx_spill_remat &&
+      const bool agx3_gfx_spill_remat =
+         step == 0 && agx3_main && (m5_fragment || m5_vertex) && spilling;
+      if (spilling && !compute_spill_remat && !agx3_gfx_spill_remat &&
           !m5_rt_fixed_frame_remat)
          break;
 
@@ -29219,8 +29219,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * agx_ilp_schedule to overlap multi-tap texture fetches rather than
        * serializing them to chase an extra occupancy tier. */
       const bool has_loop = agx_nir_has_loop(nir);
-      const bool agx3b_gfx_cliff_split_remat =
-         agx3b_main && (m5_fragment || m5_vertex) && remat_cap != 0 &&
+      const bool agx3_gfx_cliff_split_remat =
+         agx3_main && (m5_fragment || m5_vertex) && remat_cap != 0 &&
          !spilling && agx3b_should_try_gfx_split_remat(out);
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
@@ -29245,11 +29245,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           remat_cap != 0 && (!spilling || (m5_rt_fixed_frame && !had_ra_spills)),
           false, false, false, false},
          {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false, false},
-         {remat_cap, true, agx3b_gfx_cliff_split_remat, false, false, false, true},
+         {remat_cap, true, agx3_gfx_cliff_split_remat, false, false, false, true},
          {remat_cap, true, try_compute_pf, true, false, false, false},
-         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && (agx3b_main || (m5_compute && !(m5_dense_tex_remat && !has_loop && gprs > 112))), false, true, false, false},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && (agx3b_main || (agx3_main && !(m5_dense_tex_remat && !has_loop && gprs > 112))), false, true, false, false},
          {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && (agx3b_main || !(m5_dense_tex_remat && !has_loop && gprs > 112)), false, true, false, false},
-         {remat_cap, true, agx3b_gfx_cliff_split_remat && hoist_window != 0, false, true, false, true},
+         {remat_cap, true, agx3_gfx_cliff_split_remat && hoist_window != 0, false, true, false, true},
          {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3_main, true, true, false, false},
          {0, true, compute_spill_remat, false, false, false, false},
          {0, true, compute_spill_remat && hoist_window != 0 && agx3_main, false, true, false, false},
@@ -29257,19 +29257,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, false, false, false},
-         {0, true, agx3b_gfx_spill_remat, false, false, false, false},
-         {0, true, agx3b_gfx_spill_remat && hoist_window != 0, false, true, false, true},
+         {0, true, agx3_gfx_spill_remat, false, false, false, false},
+         {0, true, agx3_gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
-          agx3b_gfx_spill_remat &&
+          agx3_gfx_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, true, false, false},
-         {remat_cap, agx3b_main,
+         {remat_cap, agx3_main,
           (m5_fragment || m5_vertex) && remat_cap != 0 &&
-             (agx3b_main ||
+             (agx3_main ||
               selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST),
           true, false, false, false},
-         {remat_cap, agx3b_main,
-          try_unhoisted && agx3b_main && !spilling &&
+         {remat_cap, agx3_main,
+          try_unhoisted && agx3_main && !spilling &&
              (m5_fragment || m5_vertex) && remat_cap != 0 &&
              hoist_window != 0 && has_loop &&
              (agx3b_in_register_cliff_band(gprs) ||
@@ -29318,8 +29318,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool shifted = false;
          const unsigned trial_hoist_window =
             (trials[i].unhoist ||
-             (agx3b_main && target != 0 && !spilling &&
-              !has_loop && trials[i].pressure_first))
+             ((agx3b_main || m5_fragment || m5_vertex) && target != 0 &&
+              !spilling && !has_loop && trials[i].pressure_first))
                ? 0
                : hoist_window;
          unsigned trial_hoist_dist = 0;
@@ -29375,13 +29375,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             ok && info.nr_gprs
                ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
                : 0;
-         /* A clean AGX3B tier lift may add a few scoreboard wait carriers:
+         /* A clean AGX3 tier lift may add a few scoreboard wait carriers:
           * the pressure-first schedule that frees registers interleaves
           * consumers closer to their loads. Allow up to one carrier per 512
           * native instructions (at least 2, at most 32) as long as nothing
           * spills, no control-flow drain is added and memory loads stay
           * within budget. */
-         const bool allow_occ_carrier_slack = agx3b_main || m5_compute;
+         const bool allow_occ_carrier_slack = agx3_main;
          const unsigned agx3b_occ_carrier_slack =
             ok ? agx3b_occupancy_lift_carrier_slack(
                     allow_occ_carrier_slack, target, spilling, out, &info,
@@ -29449,7 +29449,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             (m5_fragment && target != 0)
                ? (agx_m5_fragment_remat_better(out, &info) ||
                   clean_occ_better ||
-                  (agx3b_main && !agx_spill_ops(&out->stats) &&
+                  (agx3_main && !agx_spill_ops(&out->stats) &&
                    !agx_effective_scratch_B(out) &&
                    !agx_spill_ops(&info.stats) &&
                    !agx_effective_scratch_B(&info) &&

@@ -1433,3 +1433,155 @@ TEST_F(LowerSpill, DoNotSinkFillIntoLoop)
    EXPECT_TRUE(in_pre);
    EXPECT_FALSE(in_loop);
 }
+
+
+TEST_F(LowerSpill, Agx3cScheduleStaticFillsComputeFragmentVertexAndM5Hazards)
+{
+   /* Verify agx3_schedule_static_fills hoists independent static STACK_LOADs
+    * on AGX3C (M5) and AGX3D (G18G) for CS/FS/VS, packs cleanly, and strictly
+    * refuses to cross M5 SCS, M5 RT, tex-coord-stage, and overlapping cube
+    * transient-scratch hazards. */
+   const struct {
+      enum agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_CHIP_G17S, false},
+      {AGX_CHIP_G18G, true},
+   };
+
+   for (const auto &target : targets) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+         void *lmem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = target.chip;
+         key.dev.emit_agx3d = target.emit_agx3d;
+         key.has_scratch = true;
+
+         agx_builder *b = agx_test_builder(lmem);
+         agx_context *ctx = b->shader;
+         ctx->key = &key;
+         ctx->stage = stage;
+         ctx->scratch_size_B = 24;
+         ctx->max_reg = 49;
+
+         agx_index x = agx_register(6, AGX_SIZE_32);
+         agx_index y = agx_register(8, AGX_SIZE_32);
+         agx_index z = agx_register(16, AGX_SIZE_32);
+         agx_index wx_r = agx_register(0, AGX_SIZE_32);
+
+         auto *store = agx_stack_store(b, y, agx_immediate(4), i32, scalar);
+         auto *add = agx_fadd_to(b, y, y, wx_r);
+         auto *mul = agx_fmul_to(b, z, y, wx_r);
+         auto *load = agx_stack_load_to(b, x, agx_immediate(4), i32, scalar);
+         auto *use = agx_ffma_to(b, y, x, wx_r, y);
+
+         /* Tex-coord-staged ALU must block static fill motion. */
+         auto *tc = agx_fadd_to(b, z, z, wx_r);
+         tc->agx3_tex_coord_stage = true;
+         auto *load_after_tc =
+            agx_stack_load_to(b, x, agx_immediate(8), i32, scalar);
+         agx_fadd_to(b, y, x, y);
+
+         /* M5 SCS store/load and M5 RT intersect/continue ops must all block
+          * static fill motion. */
+         agx_index scs_val = agx_register(20, AGX_SIZE_32);
+         scs_val.channels_m1 = 1;
+         auto *scs_st = agx_scs_store_register_indexed_agx3(
+            b, scs_val, agx_register(32, AGX_SIZE_32),
+            agx_register(28, AGX_SIZE_32), 0, AGX_FORMAT_I32, 3, 3);
+         auto *load_after_scs_st =
+            agx_stack_load_to(b, x, agx_immediate(12), i32, scalar);
+         agx_fadd_to(b, y, x, y);
+
+         auto *scs_ld = agx_scs_load_register_indexed_agx3_to(
+            b, agx_register(2, AGX_SIZE_32), agx_register(32, AGX_SIZE_32),
+            agx_register(28, AGX_SIZE_32), 512, AGX_FORMAT_I32, 1, 3, true,
+            false);
+         auto *load_after_scs_ld =
+            agx_stack_load_to(b, x, agx_immediate(12), i32, scalar);
+         agx_fadd_to(b, y, x, y);
+
+         auto *rt_isect = agx_intersect_ray_m5(
+            b, agx_register(0, AGX_SIZE_64), agx_uniform(96, AGX_SIZE_64),
+            agx_register(10, AGX_SIZE_32), agx_register(12, AGX_SIZE_32),
+            agx_register(14, AGX_SIZE_32));
+         auto *load_after_rt_isect =
+            agx_stack_load_to(b, x, agx_immediate(16), i32, scalar);
+         agx_fadd_to(b, y, x, y);
+
+         auto *rt_cont = agx_continue_ray_m5(b, agx_register(14, AGX_SIZE_32));
+         auto *load_after_rt_cont =
+            agx_stack_load_to(b, x, agx_immediate(16), i32, scalar);
+         agx_fadd_to(b, y, x, y);
+
+         /* A cube sample carrying transient CEM scratch in src[6] overlapping
+          * the fill destination must also block hoisting. */
+         agx_index cube_dst = agx_register(24, AGX_SIZE_32);
+         cube_dst.channels_m1 = 3;
+         agx_index cube_coord = agx_register(34, AGX_SIZE_32);
+         cube_coord.channels_m1 = 2;
+         agx_index cube_scratch = agx_register(6, AGX_SIZE_32);
+         cube_scratch.channels_m1 = 3;
+         agx_instr *cube = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 7);
+         cube->dest[0] = cube_dst;
+         cube->src[0] = cube_coord;
+         cube->src[1] = agx_zero();
+         cube->src[2] = agx_zero();
+         cube->src[3] = agx_zero();
+         cube->src[4] = agx_zero();
+         cube->src[5] = agx_null();
+         cube->src[6] = cube_scratch;
+         cube->dim = AGX_DIM_CUBE;
+         cube->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         cube->mask = 0xf;
+         agx_builder_insert(&b->cursor, cube);
+         auto *load_after_cube =
+            agx_stack_load_to(b, x, agx_immediate(20), i32, scalar);
+         agx_fadd_to(b, y, x, y);
+         agx_stop(b);
+
+         agx3_schedule_static_fills(ctx);
+
+         /* First static fill hoists above add+mul right after store. */
+         EXPECT_EQ(store->link.next, &load->link);
+         EXPECT_EQ(load->link.next, &add->link);
+         EXPECT_EQ(add->link.next, &mul->link);
+         EXPECT_EQ(mul->link.next, &use->link);
+
+         /* Every M5 hazard boundary must stop fill hoisting. */
+         EXPECT_EQ(tc->link.next, &load_after_tc->link);
+         EXPECT_EQ(scs_st->link.next, &load_after_scs_st->link);
+         EXPECT_EQ(scs_ld->link.next, &load_after_scs_ld->link);
+         EXPECT_EQ(rt_isect->link.next, &load_after_rt_isect->link);
+         EXPECT_EQ(rt_cont->link.next, &load_after_rt_cont->link);
+         EXPECT_EQ(cube->link.next, &load_after_cube->link);
+
+         /* Verify AGX3C/AGX3D register-cache hints and native packing succeed
+          * on a clean scheduled block. */
+         void *pmem = ralloc_context(NULL);
+         agx_builder *pb = agx_test_builder(pmem);
+         agx_context *pctx = pb->shader;
+         pctx->key = &key;
+         pctx->stage = stage;
+         pctx->scratch_size_B = 16;
+         pctx->max_reg = 15;
+         agx_stack_store(pb, y, agx_immediate(4), i32, scalar);
+         agx_fadd_to(pb, y, y, wx_r);
+         agx_fmul_to(pb, z, y, wx_r);
+         agx_stack_load_to(pb, x, agx_immediate(4), i32, scalar);
+         agx_ffma_to(pb, y, x, wx_r, y);
+         agx_stop(pb);
+         agx3_schedule_static_fills(pctx);
+         agx_opt_register_cache(pctx);
+         util_dynarray binary;
+         util_dynarray_init(&binary, pmem);
+         EXPECT_TRUE(agx3_pack_binary(pctx, &binary));
+         EXPECT_GT(binary.size, 0u);
+
+         ralloc_free(pmem);
+         ralloc_free(lmem);
+      }
+   }
+}

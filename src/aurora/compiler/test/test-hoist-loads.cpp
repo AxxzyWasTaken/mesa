@@ -3398,6 +3398,117 @@ TEST_F(HoistLoads, FogKeepsTextureLoadsInReductionOrder)
    }
 }
 
+
+static void
+compile_agx3c_split_remat_gfx(mesa_shader_stage stage, unsigned live_vecs,
+                              agx_shader_info *info_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      stage, &agx_nir_options, "AGX3C gfx split_remat test");
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *cond_val = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *idx;
+   if (stage == MESA_SHADER_VERTEX) {
+      idx = nir_load_vertex_id(&b);
+   } else {
+      nir_def *fc = nir_load_frag_coord(&b);
+      idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+   }
+
+   nir_def *row_base =
+      nir_iadd(&b, base, nir_u2u64(&b, nir_imul_imm(&b, idx, live_vecs * 16)));
+   std::vector<nir_def *> vals;
+   vals.reserve(live_vecs);
+   for (unsigned i = 0; i < live_vecs; ++i) {
+      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)i * 16);
+      nir_def *v = nir_load_global(&b, 4, 32, addr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(v), 16, 0);
+      vals.push_back(v);
+   }
+
+   nir_variable *res_var =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "res");
+   nir_store_var(&b, res_var, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+
+   nir_def *branch_cond = nir_ine_imm(&b, nir_iand(&b, idx, cond_val), 0);
+   nir_push_if(&b, branch_cond);
+   {
+      nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned i = 0; i < live_vecs; ++i) {
+         nir_def *s = nir_fmul(&b, vals[i], nir_imm_float(&b, 1.0f + 0.03f * i));
+         acc = nir_fadd(&b, acc, s);
+      }
+      nir_store_var(&b, res_var, acc, 0xf);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *acc = nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f);
+      for (unsigned i = live_vecs; i > 0; --i) {
+         nir_def *s =
+            nir_fsub(&b, vals[i - 1], nir_imm_float(&b, 0.02f * (i - 1)));
+         acc = nir_fmax(&b, acc, s);
+      }
+      nir_store_var(&b, res_var, acc, 0xf);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *final_res = nir_load_var(&b, res_var);
+   nir_intrinsic_instr *store = nir_store_global(
+      &b, final_res, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
+   nir_intrinsic_set_align(store, 16, 0);
+
+   agx_preprocess_nir_m5(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.no_preamble = true;
+   key.reserved_preamble = 10;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+
+   *info_out = part.info;
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx3CGfxSplitRematAndSpillRematFragmentAndVertex)
+{
+   /* Verify AGX3C (M5) fragment and vertex shaders exercise the unified AGX3
+    * cliff split_remat, spill remat, and static fill scheduling paths cleanly
+    * across low-pressure, cliff-band, and high-pressure spilling regimes. */
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      agx_shader_info low = {};
+      compile_agx3c_split_remat_gfx(stage, 4, &low);
+      EXPECT_EQ(low.stats.spills, 0u) << "stage=" << stage;
+      EXPECT_EQ(low.stats.fills, 0u) << "stage=" << stage;
+      EXPECT_EQ(agx_occupancy_for_register_count(low.nr_gprs).max_threads,
+                1024u)
+         << "stage=" << stage;
+
+      bool saw_cliff_or_above_104 = false;
+      bool saw_spill = false;
+      for (unsigned n : {16u, 20u, 26u, 36u}) {
+         agx_shader_info info = {};
+         compile_agx3c_split_remat_gfx(stage, n, &info);
+         EXPECT_GT(info.stats.instrs, 0u) << "stage=" << stage << " n=" << n;
+         EXPECT_LE(info.nr_gprs, AGX3C_NUM_REGS)
+            << "stage=" << stage << " n=" << n;
+         if (agx3b_should_try_gfx_split_remat(&info) || info.nr_gprs > 104u)
+            saw_cliff_or_above_104 = true;
+         if (info.stats.spills > 0u || info.stats.fills > 0u)
+            saw_spill = true;
+      }
+      EXPECT_TRUE(saw_cliff_or_above_104) << "stage=" << stage;
+      EXPECT_TRUE(saw_spill) << "stage=" << stage;
+   }
+}
 /* On G18G (AGX3D) non-spilling compute shaders below max occupancy,
  * per-block RA-demand-capped load hoisting (agx3b_ra_hoist_trials) caps the
  * peak block at the occupancy tier while preserving load hoisting in non-peak
