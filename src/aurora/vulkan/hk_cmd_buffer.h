@@ -6330,6 +6330,25 @@ hk_pool_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
                              HK_CMD_BO_MAIN);
 }
 
+/* Barrier, selected launch, trailing barrier and Stream Return. */
+#define HK_RT_LAUNCH_SLOT_B (13u * sizeof(uint32_t))
+
+static inline struct agx_ptr
+hk_pool_alloc_rt_launch(struct hk_cmd_buffer *cmd)
+{
+   /* The CDM fetches ahead of Stream Return. Keep the same mapped tail as
+    * a regular control stream, even if the slot fits in the last cache line
+    * of the upload BO. Later uploads can still use those bytes.
+    */
+   const uint32_t reserve = HK_RT_LAUNCH_SLOT_B + HK_CS_SPACE_PADDING;
+   struct agx_ptr slot = hk_pool_alloc(cmd, reserve, 64);
+   struct hk_uploader *u = &cmd->uploader.main;
+   if (slot.cpu && (uint8_t *)slot.cpu + reserve == u->map + u->offset)
+      u->offset -= HK_CS_SPACE_PADDING;
+
+   return slot;
+}
+
 static inline struct agx_ptr
 hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 {
