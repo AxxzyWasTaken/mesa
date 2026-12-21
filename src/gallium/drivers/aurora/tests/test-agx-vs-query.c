@@ -24,12 +24,16 @@
 #include "util/u_inlines.h"
 #include "util/xmlconfig.h"
 #include "agx_device.h"
+#include "agx_fence.h"
 #include "agx_public.h"
 #include "agx_state.h"
 
 static bool busy;
 static bool busy_libdrm_errno;
 static unsigned polls, waits, ready_polls;
+static unsigned last_wait_count;
+static unsigned last_wait_flags;
+static unsigned syncobj_creates, syncobj_destroys;
 static int wait_err_once;
 static int wait_err_always;
 static int wait_errno_once;
@@ -37,6 +41,29 @@ static int wait_errno_always;
 static int wait_blocking_err_once;
 static int wait_blocking_errno_once;
 static bool wait_saw_zero_handle;
+
+int
+drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   syncobj_creates++;
+   struct drm_syncobj_create args = {
+      .flags = flags,
+   };
+   int ret = drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &args);
+   if (ret == 0 && handle)
+      *handle = args.handle;
+   return ret;
+}
+
+int
+drmSyncobjDestroy(int fd, uint32_t handle)
+{
+   syncobj_destroys++;
+   struct drm_syncobj_destroy args = {
+      .handle = handle,
+   };
+   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &args);
+}
 
 /* Interpose the libdrm entry point for this executable only. */
 int
@@ -83,6 +110,8 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
          ready_polls--;
    } else {
       waits++;
+      last_wait_count = count;
+      last_wait_flags = flags;
       busy = false;
    }
    if (first_signaled)
@@ -2108,6 +2137,147 @@ check_query_timestamp_after_flush(struct pipe_context *pctx)
    return true;
 }
 
+static bool
+check_query_flushed_pooled_batch_wait(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_screen *screen = agx_screen(pctx->screen);
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(pq && pctx->begin_query(pctx, pq) && pctx->end_query(pctx, pq));
+   struct agx_query *q = (void *)pq;
+   *(uint64_t *)q->ptr.cpu = 321;
+
+   /* Pre-warm screen->submit_syncobjs with enough handles so a 3-writer wait
+    * needs zero kernel create/destroy ioctls. */
+   const unsigned cap = ARRAY_SIZE(screen->submit_syncobjs.handles);
+   uint32_t warm[16];
+   const unsigned warm_count = MIN2(cap, (unsigned)ARRAY_SIZE(warm));
+   for (unsigned i = 0; i < warm_count; ++i)
+      CHECK(agx_acquire_submit_syncobj(screen, &warm[i]) == 0);
+   for (unsigned i = 0; i < warm_count; ++i)
+      agx_recycle_submit_syncobj(screen, warm[i]);
+
+   struct threaded_context fake_tc = {0};
+   struct threaded_context *saved_tc = ctx->tc;
+   uint64_t saved_gen[3];
+   bool saved_sub[3], saved_quar[3];
+   uint32_t saved_sync[3];
+
+   ctx->tc = &fake_tc;
+   q->base.flushed = true;
+   for (unsigned i = 0; i < 3; ++i) {
+      saved_gen[i] = ctx->batches.query_state[i].generation;
+      saved_sub[i] = ctx->batches.query_state[i].submitted;
+      saved_quar[i] = ctx->batches.query_state[i].quarantined;
+      saved_sync[i] = ctx->batches.query_state[i].syncobj;
+
+      q->writer_generation[i] = 900 + i;
+      ctx->batches.query_state[i].generation = 900 + i;
+      ctx->batches.query_state[i].submitted = true;
+      ctx->batches.query_state[i].quarantined = false;
+      ctx->batches.query_state[i].syncobj = 10 + i;
+   }
+
+   /* 1. Multi-writer blocking wait must snapshot from the syncobj pool and
+    * wait on all 3 pending writers in a single WAIT_ALL ioctl. */
+   union pipe_query_result res = {0};
+   const unsigned pool_before =
+      screen->submit_syncobjs.ready + screen->submit_syncobjs.returned;
+   syncobj_creates = 0;
+   syncobj_destroys = 0;
+   waits = 0;
+   last_wait_count = 0;
+   last_wait_flags = 0;
+   busy = true;
+   busy_libdrm_errno = true;
+   bool ok = pctx->get_query_result(pctx, pq, true, &res);
+   const unsigned pool_after =
+      screen->submit_syncobjs.ready + screen->submit_syncobjs.returned;
+   busy = false;
+   busy_libdrm_errno = false;
+
+   CHECK(ok && res.u64 == 321);
+   CHECK(waits == 1);
+   CHECK(last_wait_count == 3);
+   CHECK((last_wait_flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0);
+   CHECK(syncobj_creates == 0 && syncobj_destroys == 0);
+   CHECK(pool_after == pool_before);
+
+   /* 2. Contrasting error path: blocking wait failure still recycles all
+    * acquired pooled syncobjs cleanly without leaking handles. */
+   syncobj_creates = 0;
+   syncobj_destroys = 0;
+   waits = 0;
+   busy = true;
+   busy_libdrm_errno = true;
+   wait_blocking_err_once = -1;
+   wait_blocking_errno_once = EIO;
+   bool ok_err = pctx->get_query_result(pctx, pq, true, &res);
+   const unsigned pool_after_err =
+      screen->submit_syncobjs.ready + screen->submit_syncobjs.returned;
+   busy = false;
+   busy_libdrm_errno = false;
+
+   CHECK(!ok_err);
+   CHECK(syncobj_creates == 0 && syncobj_destroys == 0);
+   CHECK(pool_after_err == pool_before);
+
+   ctx->tc = saved_tc;
+   for (unsigned i = 0; i < 3; ++i) {
+      ctx->batches.query_state[i].generation = saved_gen[i];
+      ctx->batches.query_state[i].submitted = saved_sub[i];
+      ctx->batches.query_state[i].quarantined = saved_quar[i];
+      ctx->batches.query_state[i].syncobj = saved_sync[i];
+      q->writer_generation[i] = UINT64_MAX;
+   }
+   q->base.flushed = false;
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
+static bool
+check_set_active_query_state_dirty(struct pipe_context *pctx)
+{
+   struct agx_context *ctx = agx_context(pctx);
+
+   /* 1. With no active queries or streamout targets, toggling active_queries
+    * (e.g. around u_blitter/meta draws) must update ctx->active_queries
+    * without dirtying AGX_DIRTY_QUERY. */
+   pctx->set_active_query_state(pctx, true);
+   ctx->dirty = 0;
+   pctx->set_active_query_state(pctx, false);
+   CHECK(!ctx->active_queries);
+   CHECK((ctx->dirty & AGX_DIRTY_QUERY) == 0);
+
+   pctx->set_active_query_state(pctx, true);
+   CHECK(ctx->active_queries);
+   CHECK((ctx->dirty & AGX_DIRTY_QUERY) == 0);
+
+   /* 2. Contrasting case: when a query is active, a real toggle MUST dirty
+    * AGX_DIRTY_QUERY, while a redundant same-value call does not. */
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   CHECK(pq && pctx->begin_query(pctx, pq));
+
+   ctx->dirty = 0;
+   pctx->set_active_query_state(pctx, true);
+   CHECK((ctx->dirty & AGX_DIRTY_QUERY) == 0);
+
+   pctx->set_active_query_state(pctx, false);
+   CHECK(!ctx->active_queries);
+   CHECK((ctx->dirty & AGX_DIRTY_QUERY) != 0);
+
+   ctx->dirty = 0;
+   pctx->set_active_query_state(pctx, true);
+   CHECK(ctx->active_queries);
+   CHECK((ctx->dirty & AGX_DIRTY_QUERY) != 0);
+
+   CHECK(pctx->end_query(pctx, pq));
+   pctx->destroy_query(pctx, pq);
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2149,7 +2319,9 @@ main(int argc, char **argv)
               check_query_qbo_batch_fallback(pctx) &&
               check_query_flushed_null_ts(pctx) &&
               check_query_free_oq_no_heap(pctx) &&
-              check_query_timestamp_after_flush(pctx);
+              check_query_timestamp_after_flush(pctx) &&
+              check_query_flushed_pooled_batch_wait(pctx) &&
+              check_set_active_query_state_dirty(pctx);
       } else if (strcmp(argv[1], "query-qbo-clamp") == 0) {
          ok = check_query_qbo_clamp(pctx);
       } else if (strcmp(argv[1], "query-oob-index") == 0) {
@@ -2186,6 +2358,10 @@ main(int argc, char **argv)
          ok = check_query_free_oq_no_heap(pctx);
       } else if (strcmp(argv[1], "query-timestamp-after-flush") == 0) {
          ok = check_query_timestamp_after_flush(pctx);
+      } else if (strcmp(argv[1], "query-flushed-pooled-batch-wait") == 0) {
+         ok = check_query_flushed_pooled_batch_wait(pctx);
+      } else if (strcmp(argv[1], "query-active-state-dirty") == 0) {
+         ok = check_set_active_query_state_dirty(pctx);
       }
    }
    busy = false;

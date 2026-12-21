@@ -16,6 +16,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_fence.h"
 #include "agx_state.h"
 #include "libagx.h"
 #include "libagx_dgc.h"
@@ -700,11 +701,12 @@ static bool
 agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
                              bool wait, union pipe_query_result *vresult)
 {
-   struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
 
    for (;;) {
-      uint32_t wait_syncobj = 0;
-      bool need_wait = false;
+      uint32_t pending_syncobjs[AGX_MAX_BATCHES];
+      unsigned pending_count = 0;
       uint64_t extra_end_ts = 0;
       uint64_t extra_begin_ts = UINT64_MAX;
 
@@ -751,18 +753,16 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
                simple_mtx_unlock(&ctx->query_lock);
                return false;
             }
-            if (unlikely(dev->debug & AGX_DBG_PERF))
-               p_atomic_inc(&ctx->perf.query_waits);
-            wait_syncobj = syncobj;
-            need_wait = true;
-            break;
+            pending_syncobjs[pending_count++] = syncobj;
+            continue;
          }
 
          /* Batch i finished on the GPU before the driver thread retired it.
           * Fold its timestamps locally while holding query_lock so the slot
-          * cannot be retired and reused underneath us.
+          * cannot be retired and reused underneath us. Skip folding when we
+          * already know another writer is busy and will force a re-scan.
           */
-         if (is_timer(query)) {
+         if (is_timer(query) && !pending_count) {
             struct agx_timestamps *ts_map =
                ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
             struct agx_timestamps *ts = ts_map ? ts_map + i : NULL;
@@ -797,7 +797,7 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
          }
       }
 
-      if (!need_wait) {
+      if (!pending_count) {
          uint64_t *ptr = query->ptr.cpu;
          uint64_t value = ptr[0];
          uint64_t begin_val = is_timer(query) ? ptr[1] : 0;
@@ -812,25 +812,39 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
          return true;
       }
 
-      /* Snapshot the pending syncobj before dropping query_lock so a concurrent
-       * driver-thread retirement and reuse of slot i cannot replace the fence.
+      if (unlikely(dev->debug & AGX_DBG_PERF))
+         p_atomic_inc(&ctx->perf.query_waits);
+
+      /* Snapshot every pending writer's syncobj from the screen's private pool
+       * before dropping query_lock so a concurrent driver-thread retirement
+       * and reuse of a batch slot cannot replace its fence, then wait for all
+       * pending writers in a single WAIT_ALL ioctl.
        */
-      uint32_t tmp_syncobj = 0;
-      if (drmSyncobjCreate(dev->fd, 0, &tmp_syncobj) == 0) {
-         if (drmSyncobjTransfer(dev->fd, tmp_syncobj, 0, wait_syncobj, 0, 0) !=
-             0) {
-            drmSyncobjDestroy(dev->fd, tmp_syncobj);
-            tmp_syncobj = 0;
+      uint32_t wait_targets[AGX_MAX_BATCHES];
+      uint32_t pooled_syncobjs[AGX_MAX_BATCHES];
+      unsigned pooled_count = 0;
+
+      for (unsigned k = 0; k < pending_count; ++k) {
+         uint32_t tmp = 0;
+         if (agx_acquire_submit_syncobj(screen, &tmp) == 0) {
+            if (drmSyncobjTransfer(dev->fd, tmp, 0, pending_syncobjs[k], 0,
+                                   0) == 0) {
+               pooled_syncobjs[pooled_count++] = tmp;
+               wait_targets[k] = tmp;
+               continue;
+            }
+            agx_recycle_submit_syncobj(screen, tmp);
          }
+         wait_targets[k] = pending_syncobjs[k];
       }
       simple_mtx_unlock(&ctx->query_lock);
 
-      uint32_t target = tmp_syncobj ? tmp_syncobj : wait_syncobj;
-      int ret =
-         agx_query_syncobj_wait_eintr(dev->fd, &target, 1, INT64_MAX, 0, NULL);
+      int ret = agx_query_syncobj_wait_eintr(
+         dev->fd, wait_targets, pending_count, INT64_MAX,
+         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
-      if (tmp_syncobj)
-         drmSyncobjDestroy(dev->fd, tmp_syncobj);
+      for (unsigned k = 0; k < pooled_count; ++k)
+         agx_recycle_submit_syncobj(screen, pooled_syncobjs[k]);
       if (ret)
          return false;
    }
@@ -995,13 +1009,44 @@ agx_get_query_result_resource(struct pipe_context *pipe, struct pipe_query *q,
    }
 }
 
+static bool
+agx_has_active_query_or_streamout(const struct agx_context *ctx)
+{
+   if (ctx->occlusion_query || ctx->time_elapsed || ctx->tf_any_overflow ||
+       ctx->streamout.num_targets > 0)
+      return true;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->prims_generated); ++i) {
+      if (ctx->prims_generated[i])
+         return true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tf_prims_generated); ++i) {
+      if (ctx->tf_prims_generated[i])
+         return true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->tf_overflow); ++i) {
+      if (ctx->tf_overflow[i])
+         return true;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i) {
+      if (ctx->pipeline_statistics[i])
+         return true;
+   }
+
+   return false;
+}
+
 static void
 agx_set_active_query_state(struct pipe_context *pipe, bool enable)
 {
    struct agx_context *ctx = agx_context(pipe);
 
+   if (ctx->active_queries == enable)
+      return;
+
    ctx->active_queries = enable;
-   ctx->dirty |= AGX_DIRTY_QUERY;
+   if (agx_has_active_query_or_streamout(ctx))
+      ctx->dirty |= AGX_DIRTY_QUERY;
 }
 
 static void
