@@ -1166,14 +1166,27 @@ check_no_speculate_unbounded_loads(void)
 
       /* 1. Guarded load_push_constant: on hard-fault devices (soft_fault=false),
        *    dynamic offset must NOT get ACCESS_CAN_SPECULATE and must NOT be
-       *    hoisted by peephole_select, while constant offset and soft-fault
-       *    devices (soft_fault=true) still speculate and hoist cleanly. */
-      for (unsigned dyn = 0; dyn < 2; ++dyn) {
+       *    hoisted by peephole_select, while constant offset (including
+       *    unfolded iadd(0, imm) emitted by nir_lower_explicit_io for struct
+       *    members before constant folding) and soft-fault devices
+       *    (soft_fault=true) still speculate and hoist cleanly. */
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         const bool dyn = mode == 1;
          nir_builder b = nir_builder_init_simple_shader(
             MESA_SHADER_COMPUTE, &agx_nir_options,
-            dyn ? "pc-dyn-guard" : "pc-const-guard");
+            mode == 0 ? "pc-const-guard"
+                      : (mode == 1 ? "pc-dyn-guard" : "pc-const-expr-guard"));
          nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
-         nir_def *off = dyn ? nir_ishl_imm(&b, lid, 2) : nir_imm_int(&b, 0);
+         nir_def *off;
+         if (mode == 0)
+            off = nir_imm_int(&b, 0);
+         else if (mode == 1)
+            off = nir_ishl_imm(&b, lid, 2);
+         else {
+            off = nir_build_alu2(&b, nir_op_iadd, nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, 16));
+            CHECK(!nir_def_is_const(off));
+         }
          nir_def *zero = nir_imm_int(&b, 0);
 
          nir_push_if(&b, nir_ult_imm(&b, lid, 4));

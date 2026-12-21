@@ -261,6 +261,54 @@ hk_nir_layout_has_descriptors(const nir_shader *nir, uint32_t set_layout_count,
    return true;
 }
 
+static bool
+def_is_const_expr_rec(nir_scalar s, unsigned depth)
+{
+   if (depth == 0 || !s.def)
+      return false;
+
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (nir_scalar_is_const(s))
+      return true;
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_ishr:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+   case nir_op_i2i32:
+   case nir_op_i2i64:
+   case nir_op_bcsel: {
+      const unsigned num_srcs = nir_op_infos[op].num_inputs;
+      for (unsigned i = 0; i < num_srcs; i++) {
+         if (!def_is_const_expr_rec(nir_scalar_chase_alu_src(s, i), depth - 1))
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+def_is_const_expr(nir_def *def)
+{
+   return def_is_const_expr_rec(nir_get_scalar(def, 0), 8);
+}
+
 static nir_def *
 clamp_desc_array_index(nir_builder *b, nir_def *index, uint32_t array_size)
 {
@@ -326,7 +374,8 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
 
    b->cursor = nir_before_instr(&load->instr);
 
-   const bool can_speculate = ctx->soft_fault || nir_src_is_const(load->src[0]);
+   const bool can_speculate =
+      ctx->soft_fault || def_is_const_expr(load->src[0].ssa);
    nir_def *constant_data =
       load_root(b, 1, 64, nir_imm_int(b, root_offset), 8);
    nir_def *offset = nir_iadd_imm(b, load->src[0].ssa, base);
@@ -470,7 +519,7 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
 
    const bool can_speculate =
       ctx->soft_fault || ctx->clamp_desc_array_bounds ||
-      nir_def_is_const(index);
+      def_is_const_expr(index);
 
    if (ctx->clamp_desc_array_bounds)
       index = clamp_desc_array_index(b, index, binding_layout->array_size);
@@ -810,7 +859,8 @@ lower_load_push_constant(nir_builder *b, nir_intrinsic_instr *load,
 
    b->cursor = nir_before_instr(&load->instr);
 
-   const bool can_speculate = ctx->soft_fault || nir_src_is_const(load->src[0]);
+   const bool can_speculate =
+      ctx->soft_fault || def_is_const_expr(load->src[0].ssa);
    nir_def *offset =
       nir_iadd_imm(b, load->src[0].ssa, push_region_offset + base);
 
@@ -2600,7 +2650,7 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
       nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
       nir_def *offset = nir_channel(b, addr, 3);
       const bool can_speculate =
-         ctx->soft_fault || nir_scalar_is_const(nir_scalar_resolved(offset, 0));
+         ctx->soft_fault || def_is_const_expr(offset);
       /* Mask off the binding stride */
       base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
       desc = nir_load_global_constant_offset(
@@ -2615,7 +2665,7 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
       nir_def *base = nir_channel(b, addr, 0);
       nir_def *offset = nir_channel(b, addr, 2);
       const bool can_speculate =
-         ctx->soft_fault || nir_scalar_is_const(nir_scalar_resolved(offset, 0));
+         ctx->soft_fault || def_is_const_expr(offset);
       const enum gl_access_qualifier acc =
          (can_speculate ? ACCESS_CAN_SPECULATE : 0) | ACCESS_BUFFER_BINDING_AGX;
       nir_def *dyn_size_base = nir_channel(b, addr, 3);
@@ -2690,7 +2740,7 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
       nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
       nir_def *offset = nir_channel(b, addr, 3);
       const bool can_speculate =
-         ctx->soft_fault || nir_scalar_is_const(nir_scalar_resolved(offset, 0));
+         ctx->soft_fault || def_is_const_expr(offset);
       /* Mask off the binding stride */
       base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
       desc = nir_load_global_constant_offset(
