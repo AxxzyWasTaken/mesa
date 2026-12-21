@@ -16436,11 +16436,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * atomics correct, at one atomic per lane instead of one per subgroup.
     */
    const unsigned fmode = nir->info.float_controls_execution_mode;
-   const bool m5_native_fadd = m5 && !g18_scans &&
-                               !nir_is_denorm_preserve(fmode, 32) &&
-                               !nir_is_rounding_mode_rtz(fmode, 32);
-   NIR_PASS(addr_progress, nir, agx_nir_lower_atomics,
-            byte_indices || m5_native_fadd);
+   const bool native_fadd = (byte_indices || (m5 && !g18_scans)) &&
+                            !nir_is_denorm_preserve(fmode, 32) &&
+                            !nir_is_rounding_mode_rtz(fmode, 32);
+   NIR_PASS(addr_progress, nir, agx_nir_lower_atomics_ex, native_fadd,
+            !(m5 && g18_scans));
 
    if (uniform_atomics) {
       bool uatom = false;
