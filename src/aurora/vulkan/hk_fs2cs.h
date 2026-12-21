@@ -163,7 +163,7 @@ struct hk_fs2cs_key {
    uint8_t raw_tex_desc : 1;    /* 0 = AGX3 heap index, 1 = AGX2 raw tex desc */
    uint8_t legacy_vbo : 1;      /* 0 = agx_nir_lower_vbo_raw (AGX3), 1 = agx_nir_lower_vbo (AGX2) */
    uint8_t no_tex_extent_spare : 1; /* 1 when !agx_chip_texture_descriptor_spare_word() */
-   uint8_t _flags_pad : 2;
+   uint8_t vbo_robustness : 2;  /* enum agx_robustness_level */
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */

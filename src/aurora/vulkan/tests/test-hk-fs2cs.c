@@ -3243,6 +3243,107 @@ check_agx2_precomp_direct_cs_preserves_open_fs2cs(void)
    free(dev);
 }
 
+static void
+check_fs2cs_audit_regressions(void)
+{
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1. 6-vertex TRIANGLE_LIST forces full_cover=false, so else_list is the
+    *    only live branch. With dynamic VS positions and implicit-LOD textures,
+    *    uses_txd must inspect else_list and report true (never dead then_list). */
+   {
+      nir_builder vb = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs_dyn_6vert_list");
+      nir_def *vid = nir_load_vertex_id(&vb);
+      nir_def *root = nir_load_root_agx(&vb);
+      nir_def *off = nir_u2u64(&vb, nir_ishl_imm(&vb, vid, 4));
+      nir_def *pos = nir_load_global_constant(&vb, 4, 32, nir_iadd(&vb, root, off),
+                                              .align_mul = 16);
+      nir_def *uv = nir_vec4(&vb, nir_channel(&vb, pos, 0),
+                             nir_channel(&vb, pos, 1), nir_imm_float(&vb, 0.0f),
+                             nir_imm_float(&vb, 1.0f));
+      nir_store_output(&vb, pos, nir_imm_int(&vb, 0),
+                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_store_output(&vb, uv, nir_imm_int(&vb, 0),
+                       .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+                       .write_mask = 0x3, .src_type = nir_type_float32);
+      nir_shader_gather_info(vb.shader, vb.impl);
+
+      nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+      struct hk_fs2cs_key key = {
+         .vs_id = 910,
+         .fs_id = 911,
+         .num_verts = 6,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 2,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      bool uses_txd = false;
+      nir_shader *cs = hk_nir_build_fs2cs(vb.shader, fs, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(uses_txd);
+      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
+      CHECK(c.tex_txd >= 1);
+      CHECK(c.shuffle_xor >= 2);
+
+      ralloc_free(cs);
+      ralloc_free(fs);
+      ralloc_free(vb.shader);
+   }
+
+   /* 2. VK_EXT_sample_locations active must be refused by hk_fs2cs_try_defer_draw(). */
+   {
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+      CHECK(dev && cmd && vdm_cs);
+
+      dev->dev.chip = AGX_CHIP_G17P;
+      cmd->vk.base.device = &dev->vk;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cmd->sync.in_pass = true;
+      cmd->sync.pass_vdm = vdm_cs;
+      cmd->current_cs.gfx = vdm_cs;
+      vdm_cs->g17p_pass_begins = true;
+
+      cmd->state.gfx.render.layer_count = 1;
+      cmd->state.gfx.render.tilebuffer.nr_samples = 1;
+      cmd->state.gfx.render.color_att_count = 1;
+
+      struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+      dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+      dyn->rs.conservative_mode =
+         VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      dyn->vp.viewport_count = 1;
+      dyn->vp.scissor_count = 1;
+      dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+      dyn->ms.sample_mask = 1;
+      dyn->ms.sample_locations_enable = true;
+
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+      CHECK(!cmd->state.fs2cs.pending);
+
+      free(vdm_cs);
+      free(cmd);
+      free(dev);
+   }
+
+   /* 3. key.vbo_robustness must fit in 2 bits and distinguish D3D vs disabled
+    *    vertex robustness levels in the FS2CS cache key. */
+   {
+      struct hk_fs2cs_key k_off = {.vbo_robustness = AGX_ROBUSTNESS_DISABLED};
+      struct hk_fs2cs_key k_gl = {.vbo_robustness = AGX_ROBUSTNESS_GL};
+      struct hk_fs2cs_key k_d3d = {.vbo_robustness = AGX_ROBUSTNESS_D3D};
+      CHECK(k_off.vbo_robustness == AGX_ROBUSTNESS_DISABLED);
+      CHECK(k_gl.vbo_robustness == AGX_ROBUSTNESS_GL);
+      CHECK(k_d3d.vbo_robustness == AGX_ROBUSTNESS_D3D);
+      CHECK(memcmp(&k_off, &k_d3d, sizeof(k_off)) != 0);
+      CHECK(memcmp(&k_gl, &k_d3d, sizeof(k_gl)) != 0);
+   }
+}
+
 int
 main(void)
 {
@@ -3274,6 +3375,7 @@ main(void)
    check_d3d_float_rt_rtz();
    check_agx2_tex_extent_unpack();
    check_agx2_precomp_direct_cs_preserves_open_fs2cs();
+   check_fs2cs_audit_regressions();
 
    glsl_type_singleton_decref();
    return 0;
