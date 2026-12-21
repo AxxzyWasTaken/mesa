@@ -748,11 +748,6 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       if (eff_mask != 0 && (cb->blend_enable || partial_mask))
          any_rmw = true;
    }
-   if (any_rmw && (indexed || count != 3)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
-      return false;
-   }
-
    /* Early pixel-budget check before copying saved_dyn so oversized passes
     * fall straight through to the normal VDM path without mid-pass flush cost. */
    const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)rt_w);
@@ -763,6 +758,25 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    const int32_t ra_y1 =
       CLAMP((int64_t)render->area.offset.y + render->area.extent.height,
             ra_y0, (int64_t)rt_h);
+
+   /* AGX3B compressed block-store writes full 32x32 tiles via IMGWBLK and
+    * preserves untouched pixels through dst texture reads whenever
+    * loadOp == LOAD or renderArea is not 32x32-tile-aligned. Treat that
+    * dst-reading pass identically to blended/partial-mask RMW passes so
+    * multi-primitive/indexed draws fall back to HW 3D alongside compressed
+    * multi-RT passes. */
+   if (any_block_store) {
+      const bool ra_aligned = hk_g17p_block_upload_region_aligned(
+         rt_w, rt_h, ra_x0, ra_y0, (uint32_t)(ra_x1 - ra_x0),
+         (uint32_t)(ra_y1 - ra_y0));
+      if (render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          !ra_aligned)
+         any_rmw = true;
+   }
+   if (any_rmw && (indexed || count != 3)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+      return false;
+   }
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    if (any_load_clear) {
       disp_x0 = ra_x0;
@@ -1275,6 +1289,10 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          (uint32_t)(ra_y1 - ra_y0));
       if (render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
           !ra_aligned) {
+         if (cmd->state.fs2cs.indexed || cmd->state.fs2cs.count != 3) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+            return false;
+         }
          rt_needs_dst[0] = true;
          any_dst_read = true;
       }

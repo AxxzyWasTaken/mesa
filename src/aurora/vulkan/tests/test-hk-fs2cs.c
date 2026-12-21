@@ -17,6 +17,7 @@
 #include "hk_device.h"
 #include "hk_fs2cs.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "util/u_math.h"
@@ -3712,6 +3713,227 @@ check_fs2cs_buffer_active_cdm_ro_paired(void)
    free(dev);
 }
 
+static void
+check_agx3b_block_store_rmw_draw_shape(void)
+{
+   /* Regression for AGX3B compressed block-store RMW draw-shape gating:
+    * When AGX3B compressed block-store requires dst-tile preservation
+    * (LOAD_OP_LOAD or a non-32x32-tile-aligned renderArea), it becomes a
+    * dst-reading RMW pass just like blended/partial-mask passes and must be
+    * restricted to non-indexed 3-vertex fullscreen triangles. Otherwise 1-RT
+    * compressed 4-vertex LOAD_OP_LOAD draws (e.g. output_location.array
+    * reference passes) diverge onto software FS2CS interpolation while their
+    * 3-RT compressed siblings fall back to HW 3D, breaking bit-exact highp
+    * comparison. */
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "agx3b_rmw_vs");
+   nir_store_output(&vb, nir_imm_vec4(&vb, 0.0f, 0.0f, 0.0f, 1.0f),
+                    nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_rmw_fs");
+   nir_store_output(&fb, nir_imm_vec4(&fb, 0.0f, 1.0f, 0.0f, 1.0f),
+                    nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   struct hk_image *imgs[3] = {0};
+   struct hk_image_view *iviews[3] = {0};
+   CHECK(pdev && dev && cmd && vdm_cs && vs_api && fs_api);
+   for (unsigned i = 0; i < 3; ++i) {
+      imgs[i] = calloc(1, sizeof(*imgs[i]));
+      iviews[i] = calloc(1, sizeof(*iviews[i]));
+      CHECK(imgs[i] && iviews[i]);
+      imgs[i]->vk.image_type = VK_IMAGE_TYPE_2D;
+      imgs[i]->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      imgs[i]->vk.extent = (VkExtent3D){60, 60, 1};
+      imgs[i]->vk.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      imgs[i]->plane_count = 1;
+      imgs[i]->planes[0].layout.compressed = true;
+      imgs[i]->planes[0].layout.tiling = AIL_TILING_GPU;
+      imgs[i]->planes[0].layout.policy = AIL_LAYOUT_POLICY_LEGACY;
+      iviews[i]->vk.image = &imgs[i]->vk;
+      iviews[i]->vk.format = VK_FORMAT_R32_SFLOAT;
+      iviews[i]->plane_count = 1;
+      iviews[i]->planes[0].eot_pbe_valid = true;
+   }
+
+   dev->vk.physical = &pdev->vk;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->sync.in_pass = true;
+   cmd->sync.pass_vdm = vdm_cs;
+   cmd->current_cs.gfx = vdm_cs;
+   vdm_cs->g17p_pass_begins = true;
+
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+   vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir = vb.shader;
+   fs_api->variants[0].fs2cs_nir = fb.shader;
+   fs_api->variants[0].b.info.nr_gprs = 16;
+   fs_api->variants[0].info.fs.epilog_key.loc_written = 0x7;
+   cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   render->layer_count = 1;
+   render->tilebuffer.nr_samples = 1;
+   render->area = (VkRect2D){{0, 0}, {60, 60}};
+   for (unsigned i = 0; i < 3; ++i) {
+      render->color_att[i].iview = iviews[i];
+      render->color_att[i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      render->color_att[i].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      render->color_att[i].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   }
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 60.0f, 60.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {60, 60}};
+   dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   dyn->ms.sample_mask = 1;
+   dyn->cb.color_write_enables = 0x7;
+   for (unsigned i = 0; i < 3; ++i) {
+      dyn->cal.color_map[i] = i;
+      dyn->cb.attachments[i].write_mask = 0xf;
+   }
+
+   const VkFormat fmts[] = {
+      VK_FORMAT_R32_SFLOAT,
+      VK_FORMAT_B8G8R8A8_UNORM,
+      VK_FORMAT_R16G16_SFLOAT,
+      VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+      VK_FORMAT_R32G32B32A32_SFLOAT,
+   };
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G15G,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
+      dev->dev.chip = agx3b_chips[c];
+      for (unsigned f = 0; f < ARRAY_SIZE(fmts); ++f) {
+         for (unsigned i = 0; i < 3; ++i)
+            iviews[i]->vk.format = fmts[f];
+
+         /* 3-RT compressed draw on AGX3B is refused (HW 3D). */
+         render->color_att_count = 3;
+         render->area = (VkRect2D){{0, 0}, {60, 60}};
+         render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+         cmd->state.fs2cs.pending = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+
+         /* 1-RT compressed LOAD_OP_LOAD 4-vertex quad must also be refused so
+          * it stays on HW 3D alongside its 3-RT sibling (issue #3426). */
+         render->color_att_count = 1;
+         cmd->state.fs2cs.pending = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+         CHECK(!cmd->state.fs2cs.pending);
+
+         /* 1-RT compressed LOAD_OP_LOAD indexed 3-vertex draw is refused. */
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         cmd->state.fs2cs.pending = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, true, 3, 1, 0, 0, 0));
+         CHECK(!cmd->state.fs2cs.pending);
+
+         /* 1-RT compressed LOAD_OP_LOAD non-indexed 3-vertex fullscreen
+          * triangle stays admitted (bloom upsample / single-tri RMW). */
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending);
+
+         /* 1-RT compressed tile-aligned CLEAR / DONT_CARE 4-vertex quad
+          * requires no dst read and stays admitted. */
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+         render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending);
+
+         render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending);
+
+         /* Non-32x32-tile-aligned renderArea on CLEAR/DONT_CARE needs dst
+          * preservation across the 32x32 tile -> refuse 4-vertex quad, admit
+          * non-indexed 3-vertex fullscreen triangle. */
+         render->area = (VkRect2D){{8, 8}, {44, 44}};
+         cmd->state.fs2cs.pending = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+         CHECK(!cmd->state.fs2cs.pending);
+
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending);
+      }
+
+      /* Uncompressed LOAD_OP_LOAD 4-vertex quad on AGX3B does not use
+       * block-store RMW and stays admitted (symmetric with uncompressed MRT). */
+      imgs[0]->planes[0].layout.compressed = false;
+      iviews[0]->vk.format = VK_FORMAT_R32_SFLOAT;
+      render->color_att_count = 1;
+      render->area = (VkRect2D){{0, 0}, {60, 60}};
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+      cmd->state.fs2cs.pending = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+      CHECK(cmd->state.fs2cs.pending);
+      imgs[0]->planes[0].layout.compressed = true;
+   }
+
+   /* M5 (AGX3C / native compressed storage PBE) admits both 1-RT and 3-RT
+    * compressed LOAD_OP_LOAD 4-vertex quads symmetrically. */
+   dev->dev.chip = AGX_CHIP_G17G;
+   iviews[0]->vk.format = VK_FORMAT_R32_SFLOAT;
+   iviews[1]->vk.format = VK_FORMAT_R32_SFLOAT;
+   iviews[2]->vk.format = VK_FORMAT_R32_SFLOAT;
+   render->area = (VkRect2D){{0, 0}, {60, 60}};
+   render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   render->color_att_count = 1;
+   cmd->state.fs2cs.pending = false;
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+   render->color_att_count = 3;
+   cmd->state.fs2cs.pending = false;
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+
+   for (unsigned i = 0; i < 3; ++i) {
+      free(iviews[i]);
+      free(imgs[i]);
+   }
+   free(fs_api);
+   free(vs_api);
+   free(vdm_cs);
+   free(cmd);
+   free(dev);
+   free(pdev);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
 int
 main(void)
 {
@@ -3746,6 +3968,7 @@ main(void)
    check_fs2cs_audit_regressions();
    check_fs2cs_read_img_scope();
    check_fs2cs_buffer_active_cdm_ro_paired();
+   check_agx3b_block_store_rmw_draw_shape();
 
    glsl_type_singleton_decref();
    return 0;
