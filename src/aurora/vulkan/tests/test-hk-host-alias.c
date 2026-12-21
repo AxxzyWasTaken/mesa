@@ -156,14 +156,30 @@ test_self(void)
       close(tfd);
    }
 
-   /* /dev/zero private mapping must classify as OTHER. */
+   /* /dev/zero private mapping: pre-7.4 kernels keep /dev/zero as vm_file
+    * (OTHER), while Linux 7.4+ mmap_zero_prepare() marks MAP_PRIVATE
+    * mappings anonymous via vma_desc_set_anonymous() (00:00 0, PRIVATE_ANON).
+    * Verify fd/text/PROCMAP_QUERY parity and that the classification matches
+    * whichever representation the running kernel produces, plus shared
+    * /dev/zero which always classifies as OTHER. */
    int zfd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
    if (zfd >= 0) {
       uint8_t *zmap = mmap(NULL, size, PROT_READ, MAP_PRIVATE, zfd, 0);
       if (zmap != MAP_FAILED) {
-         assert_fd_parity((uintptr_t)zmap, (uintptr_t)zmap + size,
-                          HK_HOST_MAP_OTHER);
+         int mfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+         assert(mfd >= 0);
+         const enum hk_host_map_class zcls = hk_host_maps_classify_fd_text(
+            mfd, (uintptr_t)zmap, (uintptr_t)zmap + size);
+         close(mfd);
+         assert(zcls == HK_HOST_MAP_OTHER || zcls == HK_HOST_MAP_PRIVATE_ANON);
+         assert_fd_parity((uintptr_t)zmap, (uintptr_t)zmap + size, zcls);
          munmap(zmap, size);
+      }
+      uint8_t *zmap_shr = mmap(NULL, size, PROT_READ, MAP_SHARED, zfd, 0);
+      if (zmap_shr != MAP_FAILED) {
+         assert_fd_parity((uintptr_t)zmap_shr, (uintptr_t)zmap_shr + size,
+                          HK_HOST_MAP_OTHER);
+         munmap(zmap_shr, size);
       }
       close(zfd);
    }
