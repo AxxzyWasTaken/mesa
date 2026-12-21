@@ -28431,3 +28431,209 @@ TEST_F(AGX3PackBinary, G18GSplitCoordsPackAndTranscodeAboveLow64Bank)
          << (why ? why : "?");
    }
 }
+
+TEST_F(AGX3PackBinary, EmptyLoopBodyBackedge)
+{
+   /* An exitless loop whose body was removed by DCE places JMP_EXEC_ANY
+    * directly at its target offset. The packer emits an identity carrier so
+    * the backward loop branch keeps a strictly negative displacement and
+    * reserves both halves of r0 when the shader otherwise used fewer. */
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+      const char *name;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, "G17P"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, "G17C"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, "G18G"},
+   };
+
+   for (const auto &t : targets) {
+      for (bool multi_block : {false, true}) {
+         SCOPED_TRACE(testing::Message()
+                      << t.name << " multi_block=" << multi_block);
+         agx_builder *b = builder(t.enc);
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         b->shader->max_reg = 0;
+
+         agx_push_exec(b, 1);
+         agx_block *header = agx_test_block(b->shader);
+         agx_block *footer =
+            multi_block ? agx_test_block(b->shader) : header;
+         agx_builder lb =
+            agx_init_builder(b->shader, agx_after_block(footer));
+         agx_jmp_exec_any(&lb, header);
+         agx_pop_exec(&lb, 1);
+         agx_stop(&lb);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_GE(b->shader->max_reg, 1u);
+
+         if (t.emit_agx3d) {
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+               << "AGX3D transcode failed at +0x" << std::hex << fail_off
+               << ": " << (why ? why : "?");
+         } else {
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+            uint8_t len = 0;
+            std::vector<uint8_t> want;
+            ASSERT_TRUE(agx3_cf_cndst(t.enc, 6, false, 2, bytes, &len));
+            append(want, bytes, len);
+            uint8_t pad_len = 0;
+            ASSERT_TRUE(
+               agx3_alu_band_identity_wait(t.enc, 0, 0, bytes, &pad_len));
+            append(want, bytes, pad_len);
+            ASSERT_TRUE(agx3_cf_branch(t.enc, false, bytes, &len));
+            ASSERT_EQ(len, AGX3_CF_BRANCH_LENGTH);
+            ASSERT_TRUE(agx3_cf_patch_branch(t.enc, false, bytes,
+                                             -(int64_t)pad_len));
+            append(want, bytes, len);
+            ASSERT_TRUE(agx3_cf_cndend(t.enc, 2, bytes, &len));
+            append(want, bytes, len);
+            struct agx3_encoded_end end;
+            ASSERT_TRUE(agx3_pack_end(t.enc, &end));
+            append(want, end.bytes, end.length);
+
+            std::vector<uint8_t> got((const uint8_t *)bin.data,
+                                     (const uint8_t *)bin.data + bin.size);
+            EXPECT_EQ(got, want);
+         }
+
+         const uint8_t *code = (const uint8_t *)bin.data;
+         const auto instr_len =
+            t.emit_agx3d                     ? agx3d_instr_length
+            : t.enc == AGX_ISA_ENCODING_AGX3C ? agx3c_instr_length
+                                              : agx3b_instr_length;
+         size_t pos = 0;
+         while (pos < bin.size) {
+            const signed ilen = instr_len(code + pos, bin.size - pos, nullptr);
+            ASSERT_GT(ilen, 0) << "offset=" << pos;
+            pos += (size_t)ilen;
+         }
+         EXPECT_EQ(pos, bin.size);
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, NestedLoopAlwaysFalseWhileCompiles)
+{
+   /* Regression for nested loops where an inner while condition
+    * (i <= min(i - 1, 10)) cannot be folded statically due to signed wrap,
+    * causing loop rotation + dead CF + DCE to produce an empty inner loop. */
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+      const char *name;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, "G17P"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, "G17C"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, "G18G"},
+   };
+
+   for (const auto &t : targets) {
+      for (bool no_preamble : {false, true}) {
+         SCOPED_TRACE(testing::Message()
+                      << t.name << " no_preamble=" << no_preamble);
+         nir_builder nb = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options,
+            "nested_always_false_while");
+
+         /* Match Vulkan descriptor table indirection (preamble pointer ->
+          * constant buffer pointer -> uniform words). */
+         nir_def *desc_tbl = agx_test_load_preamble(&nb, 1, 64, 0);
+         nir_def *ubo_ptr =
+            nir_load_global_constant(&nb, 1, 64, desc_tbl, .align_mul = 8);
+         nir_def *u =
+            nir_load_global_constant(&nb, 2, 32, ubo_ptr, .align_mul = 4);
+         nir_def *step = nir_ishl_imm(&nb, nir_channel(&nb, u, 0), 1);
+         nir_def *limit = nir_channel(&nb, u, 1);
+
+         nir_variable *var_i = nir_local_variable_create(
+            nb.impl, glsl_int_type(), "i");
+         nir_variable *var_acc = nir_local_variable_create(
+            nb.impl, glsl_float_type(), "acc");
+         nir_store_var(&nb, var_i, nir_imm_int(&nb, 1), 1);
+         nir_store_var(&nb, var_acc, nir_imm_float(&nb, 1.0f), 1);
+
+         nir_push_loop(&nb);
+         {
+            nir_def *i = nir_load_var(&nb, var_i);
+            nir_push_if(&nb, nir_ige(&nb, i, limit));
+            nir_jump(&nb, nir_jump_break);
+            nir_pop_if(&nb, NULL);
+
+            nir_push_loop(&nb);
+            {
+               nir_def *i_inner = nir_load_var(&nb, var_i);
+               nir_def *rhs =
+                  nir_imin(&nb, nir_iadd_imm(&nb, i_inner, -1),
+                           nir_imm_int(&nb, 10));
+               nir_push_if(&nb, nir_ilt(&nb, rhs, i_inner));
+               nir_jump(&nb, nir_jump_break);
+               nir_pop_if(&nb, NULL);
+
+               nir_def *acc = nir_load_var(&nb, var_acc);
+               nir_store_var(&nb, var_acc,
+                             nir_fmul_imm(&nb, acc, 0.5f), 1);
+            }
+            nir_pop_loop(&nb, NULL);
+
+            nir_store_var(&nb, var_i, nir_iadd(&nb, i, step), 1);
+         }
+         nir_pop_loop(&nb, NULL);
+
+         nir_def *res = nir_load_var(&nb, var_acc);
+         nir_def *color =
+            nir_vec4(&nb, res, nir_imm_float(&nb, 0.0f),
+                     nir_imm_float(&nb, 0.0f), nir_imm_float(&nb, 1.0f));
+         nir_store_local_pixel_agx(&nb, color,
+                                   nir_imm_intN_t(&nb, 0xffff, 16),
+                                   nir_imm_intN_t(&nb, 0, 16),
+                                   .base = 0, .write_mask = 0xf,
+                                   .format = PIPE_FORMAT_R8_UNORM);
+
+         agx_preprocess_nir(nb.shader);
+
+         agx_shader_key k = {};
+         k.dev.encoding = t.enc;
+         k.dev.chip = t.chip;
+         k.dev.emit_agx3d = t.emit_agx3d;
+         k.no_preamble = no_preamble;
+         k.reserved_preamble = 8;
+         k.fs.nr_samples = 1;
+
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(nb.shader, &k, &part))
+            << agx_last_compile_refusal();
+         ASSERT_NE(part.binary, nullptr);
+         ASSERT_GT(part.info.main_size, 0u);
+         EXPECT_GE(part.info.nr_gprs, 2u);
+
+         const uint8_t *code =
+            (const uint8_t *)part.binary + part.info.main_offset;
+         const auto instr_len =
+            t.emit_agx3d                     ? agx3d_instr_length
+            : t.enc == AGX_ISA_ENCODING_AGX3C ? agx3c_instr_length
+                                              : agx3b_instr_length;
+         size_t pos = 0;
+         while (pos < part.info.main_size) {
+            const signed ilen =
+               instr_len(code + pos, part.info.main_size - pos, nullptr);
+            ASSERT_GT(ilen, 0) << "offset=" << pos;
+            pos += (size_t)ilen;
+         }
+         EXPECT_EQ(pos, part.info.main_size);
+
+         free(part.binary);
+         ralloc_free(nb.shader);
+      }
+   }
+}

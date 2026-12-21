@@ -16385,6 +16385,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       !ctx->is_preamble && !has_ray_traversal && !resource_count &&
       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE);
 
+   agx_foreach_block(ctx, block)
+      block->offset = -1;
+
    agx_foreach_block(ctx, block) {
       block->offset = emission->size;
       block->loop_exit_offset = -1;
@@ -16803,6 +16806,31 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             ray_query_acquired = true;
             ctx->agx3_colour_link.rt_query_write_acquired = !g17p_colourless_fragment;
          }
+         /* An empty loop body (e.g. an exitless loop whose body was removed by
+          * DCE) places JMP_EXEC_ANY directly at its target offset. AGX3
+          * backward loop branches require a strictly negative displacement;
+          * emit a witnessed identity carrier so the loop body occupies a
+          * non-zero span. */
+         if (I->op == AGX_OPCODE_JMP_EXEC_ANY && I->target != NULL &&
+             I->target->offset == (off_t)emission->size) {
+            const uint16_t r0_mask = agx3_r0_inflight;
+            uint8_t pad[AGX3_ALU_MAX_LENGTH], pad_len = 0;
+            if (!agx3_band_carrier(enc, 0, r0_mask, pad, &pad_len) ||
+                !agx3_append(emission, pad, pad_len))
+               AGX3_REFUSE(I);
+            agx3_r0_inflight = 0;
+            if (r0_mask != 0) {
+               outstanding &= (uint16_t)~r0_mask;
+               cf_wait &= (uint16_t)~r0_mask;
+               cf_outstanding &= (uint16_t)~r0_mask;
+               image_write_slots &= (uint16_t)~r0_mask;
+               local_read_load_only_slots &= (uint16_t)~r0_mask;
+               agx3_staging_release(&staging_banks, outstanding);
+            }
+            ctx->max_reg = MAX2(ctx->max_reg, 1);
+            block->last_offset = emission->size;
+         }
+
          const off_t cf_start = emission->size;
          off_t cf_compare_end = -1;
          const int cf = agx3_try_control_flow(
