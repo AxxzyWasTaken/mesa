@@ -7105,21 +7105,29 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
 
    bool *live = rzalloc_array(mem_ctx, bool, count ? count : 1);
    bool *in_loop = rzalloc_array(mem_ctx, bool, blocks);
-   if (!live || !in_loop)
+   unsigned *loop_end = rzalloc_array(mem_ctx, unsigned, blocks);
+   if (!live || !in_loop || !loop_end)
       return NULL;
 
    /* Structured loops are contiguous: a header and every block up to its
-    * last backedge predecessor. */
+    * last backedge predecessor. Record each loop header's exclusive end and
+    * sweep once in block-index order instead of rescanning every block per
+    * loop. */
    agx_foreach_block(ctx, header) {
       if (!header->loop_header)
          continue;
       unsigned last = header->index;
       agx_foreach_predecessor(header, pred)
          last = MAX2(last, (*pred)->index);
-      agx_foreach_block(ctx, block) {
-         if (block->index >= header->index && block->index <= last)
-            in_loop[block->index] = true;
-      }
+      if (last + 1 > loop_end[header->index])
+         loop_end[header->index] = last + 1;
+   }
+   unsigned active_end = 0;
+   for (unsigned idx = 0; idx < blocks; ++idx) {
+      if (loop_end[idx] > active_end)
+         active_end = loop_end[idx];
+      if (idx < active_end)
+         in_loop[idx] = true;
    }
 
    uint32_t halves = 0;
@@ -7145,11 +7153,13 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
          if (I->op == AGX_OPCODE_LOAD_CPROG_AGX3) {
             if (I->nr_dests != 1 || I->imm >= 512 ||
                 (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32) ||
-                agx_channels(I->dest[0]) != 1)
+                agx_channels(I->dest[0]) != 1) {
                return NULL;
+            }
             unsigned n = agx_size_align_16(I->dest[0].size);
-            if (n > 512 - I->imm)
+            if (n > 512 - I->imm) {
                return NULL;
+            }
             live[k] = in_loop[block->index];
             for (unsigned h = I->imm; h < I->imm + n; ++h) {
                live[k] |= input_read_later[h];

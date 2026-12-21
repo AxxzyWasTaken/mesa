@@ -14558,6 +14558,50 @@ agx_memory_loads_match(const nir_intrinsic_instr *a,
    return true;
 }
 
+static uint32_t
+agx_memory_load_hash(const void *key)
+{
+   const nir_intrinsic_instr *a = key;
+   uint32_t h = 2166136261u;
+   h = (h ^ (uint32_t)a->intrinsic) * 16777619u;
+   h = (h ^ (uint32_t)a->def.bit_size) * 16777619u;
+
+   unsigned num_srcs = nir_intrinsic_infos[a->intrinsic].num_srcs;
+   for (unsigned i = 0; i < num_srcs; ++i) {
+      if (nir_src_is_const(a->src[i]) && nir_src_num_components(a->src[i]) == 1) {
+         uint64_t val = nir_src_as_uint(a->src[i]);
+         h = (h ^ 1u) * 16777619u;
+         h = (h ^ (uint32_t)nir_src_bit_size(a->src[i])) * 16777619u;
+         h = (h ^ (uint32_t)val) * 16777619u;
+         h = (h ^ (uint32_t)(val >> 32)) * 16777619u;
+      } else {
+         uintptr_t p = (uintptr_t)a->src[i].ssa;
+         h = (h ^ 2u) * 16777619u;
+         h = (h ^ (uint32_t)p) * 16777619u;
+         h = (h ^ (uint32_t)((uint64_t)p >> 32)) * 16777619u;
+      }
+   }
+
+   if (nir_intrinsic_has_base(a))
+      h = (h ^ (uint32_t)nir_intrinsic_base(a)) * 16777619u;
+   if (nir_intrinsic_has_format(a))
+      h = (h ^ (uint32_t)nir_intrinsic_format(a)) * 16777619u;
+   if (nir_intrinsic_has_sign_extend(a))
+      h = (h ^ (uint32_t)nir_intrinsic_sign_extend(a)) * 16777619u;
+   if (nir_intrinsic_has_range_base(a))
+      h = (h ^ (uint32_t)nir_intrinsic_range_base(a)) * 16777619u;
+   if (nir_intrinsic_has_range(a))
+      h = (h ^ (uint32_t)nir_intrinsic_range(a)) * 16777619u;
+
+   return h;
+}
+
+static bool
+agx_memory_loads_match_key(const void *a, const void *b)
+{
+   return agx_memory_loads_match(a, b);
+}
+
 static unsigned
 agx_shrink_memory_load_target_comps(nir_intrinsic_instr *intr)
 {
@@ -14633,22 +14677,48 @@ agx_nir_shrink_memory_loads_impl(nir_function_impl *impl)
    struct agx_shrink_load_cand *items =
       (struct agx_shrink_load_cand *)cands.data;
 
+   /* Keep matching sibling loads at the same component count so post-LICM
+    * CSE and select_load continue to merge identical loads across blocks. */
+   struct hash_table *max_by_load =
+      count > 1 ? _mesa_hash_table_create(NULL, agx_memory_load_hash,
+                                          agx_memory_loads_match_key)
+                : NULL;
+   if (max_by_load) {
+      for (unsigned i = 0; i < count; ++i) {
+         struct hash_entry *e =
+            _mesa_hash_table_search(max_by_load, items[i].intr);
+         if (e) {
+            uintptr_t cur = (uintptr_t)e->data;
+            if (items[i].candidate_comps > cur)
+               e->data = (void *)(uintptr_t)items[i].candidate_comps;
+         } else {
+            _mesa_hash_table_insert(
+               max_by_load, items[i].intr,
+               (void *)(uintptr_t)items[i].candidate_comps);
+         }
+      }
+   }
+
    for (unsigned i = 0; i < count; ++i) {
       unsigned target = items[i].candidate_comps;
       nir_intrinsic_instr *intr = items[i].intr;
       if (target >= intr->def.num_components)
          continue;
 
-      /* Keep matching sibling loads at the same component count so post-LICM
-       * CSE and select_load continue to merge identical loads across blocks. */
-      for (unsigned j = 0; j < count; ++j) {
-         if (i == j)
-            continue;
-         if (items[j].candidate_comps > target &&
-             agx_memory_loads_match(intr, items[j].intr)) {
-            target = items[j].candidate_comps;
-            if (target >= intr->def.num_components)
-               break;
+      if (max_by_load) {
+         struct hash_entry *e = _mesa_hash_table_search(max_by_load, intr);
+         if (e)
+            target = MAX2(target, (unsigned)(uintptr_t)e->data);
+      } else {
+         for (unsigned j = 0; j < count; ++j) {
+            if (i == j)
+               continue;
+            if (items[j].candidate_comps > target &&
+                agx_memory_loads_match(intr, items[j].intr)) {
+               target = items[j].candidate_comps;
+               if (target >= intr->def.num_components)
+                  break;
+            }
          }
       }
 
@@ -14658,6 +14728,9 @@ agx_nir_shrink_memory_loads_impl(nir_function_impl *impl)
          progress = true;
       }
    }
+
+   if (max_by_load)
+      _mesa_hash_table_destroy(max_by_load, NULL);
 
    util_dynarray_fini(&cands);
 
@@ -14750,15 +14823,44 @@ agx_nir_shrink_memory_load_starts_impl(nir_function_impl *impl)
    unsigned count = util_dynarray_num_elements(&loads, nir_intrinsic_instr *);
    nir_intrinsic_instr **items = (nir_intrinsic_instr **)loads.data;
 
-   for (unsigned i = 0; i < count; ++i) {
-      /* Like the trailing trim, keep loads of a shared address at one shape
-       * so later CSE and select_load can still merge them. */
-      bool shared = false;
-      for (unsigned j = 0; j < count && !shared; ++j)
-         shared = i != j && agx_memory_loads_match(items[i], items[j]);
+   /* Like the trailing trim, keep loads of a shared address at one shape
+    * so later CSE and select_load can still merge them. Resolve sharing
+    * before shrinking removes any non-shared load instruction. */
+   struct hash_table *count_by_load =
+      count > 1 ? _mesa_hash_table_create(NULL, agx_memory_load_hash,
+                                          agx_memory_loads_match_key)
+                : NULL;
+   if (count_by_load) {
+      for (unsigned i = 0; i < count; ++i) {
+         struct hash_entry *e =
+            _mesa_hash_table_search(count_by_load, items[i]);
+         if (e) {
+            e->data = (void *)((uintptr_t)e->data + 1);
+         } else {
+            _mesa_hash_table_insert(count_by_load, items[i], (void *)1);
+         }
+      }
+      for (unsigned i = 0; i < count; ++i) {
+         struct hash_entry *e =
+            _mesa_hash_table_search(count_by_load, items[i]);
+         if (e && (uintptr_t)e->data > 1)
+            items[i] = NULL;
+      }
+      _mesa_hash_table_destroy(count_by_load, NULL);
 
-      if (!shared)
-         progress |= agx_shrink_memory_load_start(&b, items[i]);
+      for (unsigned i = 0; i < count; ++i) {
+         if (items[i])
+            progress |= agx_shrink_memory_load_start(&b, items[i]);
+      }
+   } else {
+      for (unsigned i = 0; i < count; ++i) {
+         bool shared = false;
+         for (unsigned j = 0; j < count && !shared; ++j)
+            shared = i != j && agx_memory_loads_match(items[i], items[j]);
+
+         if (!shared)
+            progress |= agx_shrink_memory_load_start(&b, items[i]);
+      }
    }
 
    util_dynarray_fini(&loads);
