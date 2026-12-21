@@ -6,6 +6,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_chip.h"
 #include "drm-uapi/drm_fourcc.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_descriptor_set.h"
@@ -35,11 +37,30 @@ int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int __wrap_drmSyncobjDestroy(int fd, uint32_t handle);
 void __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 void __real_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
 
 static bool wrap_fs2cs_flush_intercept;
 static unsigned wrap_fs2cs_flush_calls;
-static bool wrap_fs2cs_flush_saw_vs[4];
-static bool wrap_fs2cs_flush_saw_cond_active[4];
+static bool wrap_fs2cs_flush_saw_vs[8];
+static bool wrap_fs2cs_flush_saw_cond_active[8];
+static bool wrap_fs2cs_flush_saw_pass_merge_valid[8];
+static uint32_t wrap_fs2cs_flush_saw_push0[8];
+
+static bool wrap_precomp_intercept;
+static bool wrap_precomp_jmp_active;
+static jmp_buf wrap_precomp_jmp;
+static unsigned wrap_precomp_calls;
+static enum libagx_program wrap_precomp_last_prog;
+static bool wrap_precomp_saw_pending;
+static bool wrap_precomp_saw_cs_open;
+static unsigned wrap_precomp_saw_flush_calls;
 
 void
 __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
@@ -51,11 +72,35 @@ __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
          cmd->state.gfx.shaders[MESA_SHADER_VERTEX] != NULL;
       wrap_fs2cs_flush_saw_cond_active[wrap_fs2cs_flush_calls] =
          cmd->state.conditional.active;
+      wrap_fs2cs_flush_saw_pass_merge_valid[wrap_fs2cs_flush_calls] =
+         cmd->pass_merge.valid;
+      memcpy(&wrap_fs2cs_flush_saw_push0[wrap_fs2cs_flush_calls],
+             cmd->state.gfx.descriptors.root.push, sizeof(uint32_t));
       wrap_fs2cs_flush_calls++;
       cmd->state.fs2cs.pending = false;
       return;
    }
    __real_hk_fs2cs_flush_pending_slow(cmd);
+}
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   if (wrap_precomp_intercept) {
+      wrap_precomp_calls++;
+      wrap_precomp_last_prog = idx;
+      wrap_precomp_saw_pending = cmd->state.fs2cs.pending;
+      wrap_precomp_saw_cs_open = cmd->current_cs.cs != NULL;
+      wrap_precomp_saw_flush_calls = wrap_fs2cs_flush_calls;
+      if (wrap_precomp_jmp_active) {
+         wrap_precomp_jmp_active = false;
+         longjmp(wrap_precomp_jmp, 1);
+      }
+      return;
+   }
+   __real_hk_dispatch_precomp(cmd, grid, barrier, idx, data, data_size);
 }
 
 int
@@ -127,6 +172,9 @@ init_mock_device(struct hk_instance *inst, struct hk_physical_device *pdev,
 
    vk_object_base_init(NULL, &inst->vk.base, VK_OBJECT_TYPE_INSTANCE);
    inst->vk.alloc = test_allocator;
+   list_inithead(&inst->vk.debug_utils.callbacks);
+   list_inithead(&inst->vk.debug_utils.instance_callbacks);
+   mtx_init(&inst->vk.debug_utils.callbacks_mutex, mtx_plain);
    vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    pdev->vk.instance = &inst->vk;
    pdev->dev.chip = chip;
@@ -2036,6 +2084,419 @@ test_dirty_cmds_pool_reset_and_destroy(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_fs2cs_entry_point_flushes(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   unsigned failures = 0;
+#define CHECK_FS2CS(cond, msg)                                                 \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL test_fs2cs_entry_point_flushes: %s (line %d)\n",\
+                 msg, __LINE__);                                               \
+         failures++;                                                           \
+      }                                                                        \
+   } while (0)
+
+   struct vk_command_buffer *vk_cb = NULL;
+   VkResult create_res =
+      hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                               &vk_cb);
+   CHECK_FS2CS(create_res == VK_SUCCESS && vk_cb != NULL,
+               "create command buffer");
+   struct hk_cmd_buffer *cmd = container_of(vk_cb, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   VkResult begin_res = hk_BeginCommandBuffer(cb, &begin_info);
+   CHECK_FS2CS(begin_res == VK_SUCCESS, "begin command buffer");
+
+   uint8_t cdm_buf[256] = {0};
+   uint8_t scratch_buf[256] = {0};
+   struct hk_cs open_cs = {0};
+   open_cs.type = HK_CS_CDM;
+   open_cs.stats.cmds = 1;
+   open_cs.current = cdm_buf;
+   open_cs.strong_flush_end = cdm_buf;
+   open_cs.end = cdm_buf + sizeof(cdm_buf);
+   open_cs.sync.seq = 1;
+
+   struct hk_cs vdm_cs = {0};
+   vdm_cs.type = HK_CS_VDM;
+   vdm_cs.sync.seq = 3;
+   vdm_cs.sync.dep[HK_SYNC_CDM].cut = &open_cs;
+
+   /* Dummy bound FS lets hk_flush_gfx_state() reach its clean NULL-VS drop
+    * without touching dev->null_fs when real drawCount >= 1 calls run. */
+   struct hk_api_shader dummy_fs = {0};
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = &dummy_fs;
+   cmd->state.gfx.index.size = AGX_INDEX_SIZE_U16;
+   cmd->sync.in_pass = true;
+   cmd->current_cs.gfx = &vdm_cs;
+   cmd->uploader.main.map = scratch_buf;
+   cmd->uploader.main.base = 0x100000ull;
+   cmd->uploader.main.capacity = sizeof(scratch_buf);
+   cmd->uploader.main.offset = 0;
+
+   struct hk_buffer dummy_ind_buf = {0};
+   vk_object_base_init(&dev.vk, &dummy_ind_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   dummy_ind_buf.vk.size = 256;
+   dummy_ind_buf.vk.device_address = 0x300000ull;
+
+   wrap_fs2cs_flush_intercept = true;
+
+#define RESET_FS2CS_STATE(pending_val)                                         \
+   do {                                                                        \
+      wrap_fs2cs_flush_calls = 0;                                              \
+      cmd->vk.record_result = VK_SUCCESS;                                      \
+      cmd->state.fs2cs.pending = (pending_val);                                \
+      open_cs.current = cdm_buf;                                               \
+      open_cs.strong_flush_end = cdm_buf;                                      \
+      cmd->current_cs.cs = &open_cs;                                           \
+      cmd->uploader.main.offset = 0;                                           \
+   } while (0)
+
+   /* 1. Proven no-op multi-draw and zero-grid/zero-count mesh calls MUST NOT
+    *    flush pending FS2CS work or close an open deferred CDM stream. */
+   const VkMultiDrawInfoEXT zero_vtx[2] = {
+      {.firstVertex = 0, .vertexCount = 0},
+      {.firstVertex = 0, .vertexCount = 0},
+   };
+   const VkMultiDrawIndexedInfoEXT zero_idx[2] = {
+      {.firstIndex = 0, .indexCount = 0, .vertexOffset = 0},
+      {.firstIndex = 0, .indexCount = 0, .vertexOffset = 0},
+   };
+   const VkMultiDrawInfoEXT real_vtx[2] = {
+      {.firstVertex = 0, .vertexCount = 3},
+      {.firstVertex = 3, .vertexCount = 3},
+   };
+   const VkMultiDrawIndexedInfoEXT real_idx[2] = {
+      {.firstIndex = 0, .indexCount = 3, .vertexOffset = 0},
+      {.firstIndex = 3, .indexCount = 3, .vertexOffset = 0},
+   };
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMultiEXT(cb, 0, NULL, 1, 0, 0);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMultiEXT(drawCount=0) preserves pending FS2CS and open CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMultiEXT(cb, 2, real_vtx, 0, 0, sizeof(real_vtx[0]));
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMultiEXT(instanceCount=0) preserves pending FS2CS and open CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMultiEXT(cb, 2, zero_vtx, 1, 0, sizeof(zero_vtx[0]));
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMultiEXT(all vertexCount=0) preserves pending FS2CS and open CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMultiIndexedEXT(cb, 0, NULL, 1, 0, 0, NULL);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMultiIndexedEXT(drawCount=0) preserves pending FS2CS and open CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMultiIndexedEXT(cb, 2, real_idx, 0, 0, sizeof(real_idx[0]), NULL);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMultiIndexedEXT(instanceCount=0) preserves pending FS2CS and open CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMultiIndexedEXT(cb, 2, zero_idx, 1, 0, sizeof(zero_idx[0]), NULL);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMultiIndexedEXT(all indexCount=0) preserves pending FS2CS and open CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksEXT(cb, 0, 1, 1);
+   hk_CmdDrawMeshTasksEXT(cb, 1, 0, 1);
+   hk_CmdDrawMeshTasksEXT(cb, 1, 1, 0);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "hk_CmdDrawMeshTasksEXT(zero grid) preserves pending FS2CS and open CDM");
+
+   const VkDrawIndirect2InfoKHR zero_mesh_ind = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+      .drawCount = 0,
+   };
+   const VkDrawIndirectCount2InfoKHR zero_mesh_cnt = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+      .maxDrawCount = 0,
+   };
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksIndirectEXT(cb, hk_buffer_to_handle(&dummy_ind_buf), 0, 0, 16);
+   hk_CmdDrawMeshTasksIndirect2EXT(cb, &zero_mesh_ind);
+   hk_CmdDrawMeshTasksIndirectCountEXT(cb, hk_buffer_to_handle(&dummy_ind_buf), 0,
+                                       hk_buffer_to_handle(&dummy_ind_buf), 64, 0, 16);
+   hk_CmdDrawMeshTasksIndirectCount2EXT(cb, &zero_mesh_cnt);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == &open_cs,
+               "zero-count mesh indirect entry points preserve pending FS2CS and open CDM");
+
+   /* 2. Empty multi-draw / zero-grid mesh call between two fusible FS2CS draws:
+    *    open_cs stays open across the empty call (0 premature stream closes,
+    *    1 coalesced CDM GPU kick total instead of 2). */
+   {
+      RESET_FS2CS_STATE(true);
+      hk_CmdDrawMultiEXT(cb, 0, NULL, 1, 0, 0);
+      const unsigned closes_multi = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      const unsigned kicks_multi = 1u + closes_multi;
+      CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && closes_multi == 0 &&
+                     kicks_multi == 1 && cmd->state.fs2cs.pending &&
+                     cmd->current_cs.cs == &open_cs,
+                  "empty DrawMulti between two fusible passes keeps 1 coalesced CDM kick");
+
+      RESET_FS2CS_STATE(true);
+      hk_CmdDrawMultiIndexedEXT(cb, 0, NULL, 1, 0, 0, NULL);
+      const unsigned closes_multi_idx = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      const unsigned kicks_multi_idx = 1u + closes_multi_idx;
+      CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && closes_multi_idx == 0 &&
+                     kicks_multi_idx == 1 && cmd->state.fs2cs.pending &&
+                     cmd->current_cs.cs == &open_cs,
+                  "empty DrawMultiIndexed between two fusible passes keeps 1 coalesced CDM kick");
+
+      RESET_FS2CS_STATE(true);
+      hk_CmdDrawMeshTasksEXT(cb, 0, 0, 0);
+      const unsigned closes_mesh0 = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      const unsigned kicks_mesh0 = 1u + closes_mesh0;
+      CHECK_FS2CS(wrap_fs2cs_flush_calls == 0 && closes_mesh0 == 0 &&
+                     kicks_mesh0 == 1 && cmd->state.fs2cs.pending &&
+                     cmd->current_cs.cs == &open_cs,
+                  "zero-grid DrawMeshTasks between two fusible passes keeps 1 coalesced CDM kick");
+   }
+
+   /* 3. Paired 0/1/multi draw comparison with and without pending FS2CS work
+    *    against equivalent direct hk_CmdDraw / hk_CmdDrawIndexed calls. */
+   for (unsigned pend = 0; pend < 2; ++pend) {
+      const bool has_pending = pend != 0;
+      const unsigned expect_flush = has_pending ? 1u : 0u;
+
+      /* drawCount=1: Multi vs 1x direct Draw */
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDrawMultiEXT(cb, 1, real_vtx, 1, 0, sizeof(real_vtx[0]));
+      const unsigned m1_flushes = wrap_fs2cs_flush_calls;
+      const unsigned m1_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDraw(cb, 9, 1, 0, 0);
+      const unsigned d1_flushes = wrap_fs2cs_flush_calls;
+      const unsigned d1_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      CHECK_FS2CS(m1_flushes == expect_flush && m1_closes == 1 &&
+                     m1_flushes == d1_flushes && m1_closes == d1_closes,
+                  "DrawMulti(1) matches 1x direct Draw flushes and CDM closes");
+
+      /* drawCount=2: Multi vs 2x direct Draw */
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDrawMultiEXT(cb, 2, real_vtx, 1, 0, sizeof(real_vtx[0]));
+      const unsigned m2_flushes = wrap_fs2cs_flush_calls;
+      const unsigned m2_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDraw(cb, 9, 1, 0, 0);
+      hk_CmdDraw(cb, 9, 1, 3, 0);
+      const unsigned d2_flushes = wrap_fs2cs_flush_calls;
+      const unsigned d2_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      CHECK_FS2CS(m2_flushes == expect_flush && m2_closes == 1 &&
+                     m2_flushes == d2_flushes && m2_closes == d2_closes,
+                  "DrawMulti(2) matches 2x direct Draw flushes and CDM closes");
+
+      /* drawCount=1: MultiIndexed vs 1x direct DrawIndexed */
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDrawMultiIndexedEXT(cb, 1, real_idx, 1, 0, sizeof(real_idx[0]), NULL);
+      const unsigned mi1_flushes = wrap_fs2cs_flush_calls;
+      const unsigned mi1_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDrawIndexed(cb, 9, 1, 0, 0, 0);
+      const unsigned di1_flushes = wrap_fs2cs_flush_calls;
+      const unsigned di1_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      CHECK_FS2CS(mi1_flushes == expect_flush && mi1_closes == 1 &&
+                     mi1_flushes == di1_flushes && mi1_closes == di1_closes,
+                  "DrawMultiIndexed(1) matches 1x direct DrawIndexed flushes and CDM closes");
+
+      /* drawCount=2: MultiIndexed vs 2x direct DrawIndexed */
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDrawMultiIndexedEXT(cb, 2, real_idx, 1, 0, sizeof(real_idx[0]), NULL);
+      const unsigned mi2_flushes = wrap_fs2cs_flush_calls;
+      const unsigned mi2_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+
+      RESET_FS2CS_STATE(has_pending);
+      hk_CmdDrawIndexed(cb, 9, 1, 0, 0, 0);
+      hk_CmdDrawIndexed(cb, 9, 1, 3, 0, 0);
+      const unsigned di2_flushes = wrap_fs2cs_flush_calls;
+      const unsigned di2_closes = (cmd->current_cs.cs == NULL) ? 1u : 0u;
+      CHECK_FS2CS(mi2_flushes == expect_flush && mi2_closes == 1 &&
+                     mi2_flushes == di2_flushes && mi2_closes == di2_closes,
+                  "DrawMultiIndexed(2) matches 2x direct DrawIndexed flushes and CDM closes");
+   }
+
+   /* 4. hk_CmdDrawIndirectByteCount2EXT must flush deferred FS2CS and close
+    *    deferred CDM BEFORE hk_m5_pass_merge_end_ordered() and BEFORE
+    *    libagx_draw_indirect_byte_count() pre-graphics dispatch runs. */
+   RESET_FS2CS_STATE(true);
+   wrap_precomp_calls = 0;
+   wrap_precomp_saw_pending = true;
+   wrap_precomp_saw_cs_open = true;
+   wrap_precomp_saw_flush_calls = 0;
+   cmd->pass_merge.valid = true;
+   wrap_precomp_intercept = true;
+   wrap_precomp_jmp_active = true;
+   const VkBindTransformFeedbackBuffer2InfoEXT counter_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT,
+      .addressRange = {.address = 0x200000ull, .size = 64},
+   };
+   bool hit_precomp_jmp = false;
+   if (setjmp(wrap_precomp_jmp) == 0) {
+      hk_CmdDrawIndirectByteCount2EXT(cb, 1, 0, &counter_info, 0, 16);
+   } else {
+      hit_precomp_jmp = true;
+   }
+   wrap_precomp_intercept = false;
+   CHECK_FS2CS(hit_precomp_jmp && wrap_precomp_calls == 1 &&
+                  wrap_precomp_last_prog == LIBAGX_DRAW_INDIRECT_BYTE_COUNT &&
+                  wrap_fs2cs_flush_calls == 1 &&
+                  wrap_fs2cs_flush_saw_pass_merge_valid[0] &&
+                  !wrap_precomp_saw_pending && !wrap_precomp_saw_cs_open &&
+                  wrap_precomp_saw_flush_calls == 1 &&
+                  !cmd->state.fs2cs.pending && cmd->current_cs.cs == NULL,
+               "hk_CmdDrawIndirectByteCount2EXT flushes FS2CS and closes CDM before pre-gfx");
+
+   /* 5. Real (non-zero) mesh draw entry points must flush deferred FS2CS AND
+    *    close any deferred open FS2CS CDM stream waited on by the render. */
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksEXT(cb, 1, 1, 1);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == NULL,
+               "hk_CmdDrawMeshTasksEXT(1,1,1) flushes FS2CS and closes deferred CDM");
+
+   const VkDrawIndirect2InfoKHR one_mesh_ind = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_2_INFO_KHR,
+      .addressRange = {.address = 0x300000ull, .size = 64, .stride = 16},
+      .drawCount = 1,
+   };
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksIndirect2EXT(cb, &one_mesh_ind);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == NULL,
+               "hk_CmdDrawMeshTasksIndirect2EXT(drawCount=1) flushes FS2CS and closes deferred CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksIndirectEXT(cb, hk_buffer_to_handle(&dummy_ind_buf), 0, 1, 16);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == NULL,
+               "hk_CmdDrawMeshTasksIndirectEXT(drawCount=1) flushes FS2CS and closes deferred CDM");
+
+   const VkDrawIndirectCount2InfoKHR one_mesh_cnt = {
+      .sType = VK_STRUCTURE_TYPE_DRAW_INDIRECT_COUNT_2_INFO_KHR,
+      .addressRange = {.address = 0x300000ull, .size = 64, .stride = 16},
+      .countAddressRange = {.address = 0x300040ull, .size = 4},
+      .maxDrawCount = 1,
+   };
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksIndirectCount2EXT(cb, &one_mesh_cnt);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == NULL,
+               "hk_CmdDrawMeshTasksIndirectCount2EXT(maxDrawCount=1) flushes FS2CS and closes deferred CDM");
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdDrawMeshTasksIndirectCountEXT(cb, hk_buffer_to_handle(&dummy_ind_buf), 0,
+                                       hk_buffer_to_handle(&dummy_ind_buf), 64, 1, 16);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  cmd->current_cs.cs == NULL,
+               "hk_CmdDrawMeshTasksIndirectCountEXT(maxDrawCount=1) flushes FS2CS and closes deferred CDM");
+
+   /* 6. hk_CmdWriteBufferMarker2AMD inside a render pass must flush deferred
+    *    FS2CS before appending to post_gfx. */
+   struct hk_cs post_cs = {0};
+   post_cs.type = HK_CS_CDM;
+   post_cs.stats.cmds = 1;
+   post_cs.sync.seq = 10;
+   util_dynarray_init(&post_cs.imm_writes, NULL);
+   list_addtail(&post_cs.node, &cmd->control_streams);
+   cmd->current_cs.post_gfx = &post_cs;
+
+   struct hk_buffer marker_buf = {0};
+   vk_object_base_init(&dev.vk, &marker_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   marker_buf.vk.size = 256;
+   marker_buf.vk.device_address = 0x400000ull;
+
+   RESET_FS2CS_STATE(true);
+   hk_CmdWriteBufferMarker2AMD(cb, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               hk_buffer_to_handle(&marker_buf), 0, 0x12345678u);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  post_cs.imm_writes.size > 0,
+               "hk_CmdWriteBufferMarker2AMD flushes pending FS2CS before post_gfx marker");
+   list_del(&post_cs.node);
+   util_dynarray_fini(&post_cs.imm_writes);
+   cmd->current_cs.post_gfx = NULL;
+
+   /* 7. Task/mesh-only graphics push-constant updates must flush deferred
+    *    FS2CS BEFORE overwriting cmd->state.gfx.descriptors.root.push. */
+   const uint32_t old_val = 0xaaaa1111u;
+   const uint32_t new_val = 0xbbbb2222u;
+   const uint32_t new_val2 = 0xcccc3333u;
+   memcpy(cmd->state.gfx.descriptors.root.push, &old_val, sizeof(old_val));
+   RESET_FS2CS_STATE(true);
+   hk_CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_MESH_BIT_EXT, 0,
+                       sizeof(new_val), &new_val);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  wrap_fs2cs_flush_saw_push0[0] == old_val &&
+                  memcmp(cmd->state.gfx.descriptors.root.push, &new_val,
+                         sizeof(new_val)) == 0,
+               "hk_CmdPushConstants(MESH_BIT_EXT) flushes pending FS2CS before overwrite");
+
+   const VkPushConstantsInfoKHR pc2 = {
+      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+      .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT,
+      .offset = 0,
+      .size = sizeof(new_val2),
+      .pValues = &new_val2,
+   };
+   RESET_FS2CS_STATE(true);
+   hk_CmdPushConstants2KHR(cb, &pc2);
+   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+                  wrap_fs2cs_flush_saw_push0[0] == new_val &&
+                  memcmp(cmd->state.gfx.descriptors.root.push, &new_val2,
+                         sizeof(new_val2)) == 0,
+               "hk_CmdPushConstants2KHR(TASK_BIT_EXT) flushes pending FS2CS before overwrite");
+
+#undef RESET_FS2CS_STATE
+#undef CHECK_FS2CS
+   wrap_fs2cs_flush_intercept = false;
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+   cmd->vk.record_result = VK_SUCCESS;
+   cmd->current_cs.cs = NULL;
+   cmd->current_cs.gfx = NULL;
+   cmd->sync.in_pass = false;
+   cmd->uploader.main.map = NULL;
+   cmd->uploader.main.base = 0;
+   cmd->uploader.main.capacity = 0;
+   cmd->uploader.main.offset = 0;
+
+   hk_cmd_buffer_ops.destroy(vk_cb);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+   if (failures != 0)
+      abort();
+}
+
 int
 main(void)
 {
@@ -2046,6 +2507,7 @@ main(void)
    test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
    test_secondary_cmd_buffer_lifecycle();
+   test_fs2cs_entry_point_flushes();
    test_dirty_cmds_pool_reset_and_destroy();
    test_cmd_pending_pooling();
    test_compression_admission();
