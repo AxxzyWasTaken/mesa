@@ -966,7 +966,7 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
    const bool cmd_clean =
       cmd && hk_g17p_storage_cmd_is_clean(&cmd->g17p_storage, image, base_mip,
                                           mip_count, base_layer, layer_count);
-   if (!cmd_clean && !image_range_meta_uncomp(image, base_mip, mip_count))
+   if (!cmd_clean && !image_range_meta_uncomp_safe(image, base_mip, mip_count))
       return false;
 
    /* If this CB did not itself decompress/reset this range earlier, record an
@@ -1583,14 +1583,10 @@ hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
          return HK_G17P_STORAGE_BAR_NONE;
       /* Prong 2: a demoted non-aliased image whose metadata for this range is
        * already guaranteed tile_uncompressed (and not dirty) needs zero resets. */
-      if (demoted &&
-          !__atomic_load_n(&image->g17p_storage_has_va_alias,
-                           __ATOMIC_ACQUIRE) &&
-          !hk_g17p_storage_image_may_alias_buffer(image) &&
-          !p_atomic_read(&image->g17p_storage_dev_dirty) &&
+      if (demoted && !p_atomic_read(&image->g17p_storage_dev_dirty) &&
           !cmd_dirty_overlaps(st, image, base_mip, mip_count, base_layer,
                               layer_count) &&
-          image_range_meta_uncomp(image, base_mip, mip_count))
+          image_range_meta_uncomp_safe(image, base_mip, mip_count))
          return HK_G17P_STORAGE_BAR_NONE;
       return HK_G17P_STORAGE_BAR_RESET;
    }
@@ -1608,12 +1604,12 @@ hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
       return HK_G17P_STORAGE_BAR_NONE;
 
    /* Prong 2: once demoted and all prior compressed writes have been drained,
-    * future renders write uncompressed over tile_uncompressed metadata -> 0
-    * decompresses on GENERAL transitions. */
+    * future renders on a non-aliased image write uncompressed over
+    * tile_uncompressed metadata -> 0 decompresses on GENERAL transitions. */
    if (demoted && !p_atomic_read(&image->g17p_storage_dev_dirty) &&
        !cmd_dirty_overlaps(st, image, base_mip, mip_count, base_layer,
                            layer_count) &&
-       image_range_meta_uncomp(image, base_mip, mip_count))
+       image_range_meta_uncomp_safe(image, base_mip, mip_count))
       return HK_G17P_STORAGE_BAR_NONE;
 
    const VkAccessFlags2 storage_access =
