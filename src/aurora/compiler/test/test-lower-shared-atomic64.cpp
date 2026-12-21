@@ -478,4 +478,188 @@ TEST(SharedAtomic64, M5TaskPayloadAtomic64Compiles)
    }
 }
 
+/* Overflow device spinlocks are shared across concurrent workgroups in global
+ * device memory, so lock acquire and release fences must have device scope and
+ * cover global memory in addition to shared/task-payload memory, and the pass
+ * must record shader->info.writes_memory = true. */
+TEST(SharedAtomic64, OverflowLockUsesDeviceGlobalFenceAndMarksWritesMemory)
+{
+   /* In-shared path does not write device memory and keeps workgroup fences. */
+   {
+      nir_builder b = make_cs(64, 64);
+      nir_def *r = nir_shared_atomic(&b, 64, nir_imm_int(&b, 0),
+                                     nir_imm_int64(&b, 1), .base = 0,
+                                     .atomic_op = nir_atomic_op_iadd);
+      nir_store_shared(&b, r, nir_imm_int(&b, 8), .base = 0, .write_mask = 1,
+                       .align_mul = 8);
+
+      ASSERT_TRUE(agx_nir_lower_shared_atomic64_ex(b.shader, 0x400u));
+      EXPECT_FALSE(b.shader->info.writes_memory);
+
+      unsigned acq_wg = 0;
+      unsigned rel_wg = 0;
+      unsigned dev_barriers = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_barrier ||
+                   nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
+                  continue;
+               if (nir_intrinsic_memory_scope(intr) == SCOPE_DEVICE ||
+                   (nir_intrinsic_memory_modes(intr) & nir_var_mem_global))
+                  ++dev_barriers;
+               if (nir_intrinsic_memory_scope(intr) == SCOPE_WORKGROUP &&
+                   nir_intrinsic_memory_modes(intr) == nir_var_mem_shared) {
+                  if (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_ACQUIRE)
+                     ++acq_wg;
+                  if (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_RELEASE)
+                     ++rel_wg;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(dev_barriers, 0u);
+      EXPECT_EQ(acq_wg, 1u);
+      EXPECT_EQ(rel_wg, 1u);
+      nir_validate_shader(b.shader, "in_shared_fences");
+      ralloc_free(b.shader);
+   }
+
+   /* Overflow compute xchg: acquire & release fences must be device-scope
+    * global|shared, while the intra-critical-section WAR fence stays
+    * workgroup-scope shared-only. */
+   {
+      nir_builder b = make_cs(32768, 64);
+      nir_def *r = nir_shared_atomic(&b, 64, nir_imm_int(&b, 0),
+                                     nir_imm_int64(&b, 7), .base = 0,
+                                     .atomic_op = nir_atomic_op_xchg);
+      nir_store_shared(&b, r, nir_imm_int(&b, 8), .base = 0, .write_mask = 1,
+                       .align_mul = 8);
+
+      ASSERT_TRUE(agx_nir_lower_shared_atomic64_ex(b.shader, 0x400u));
+      EXPECT_TRUE(b.shader->info.writes_memory);
+
+      unsigned dev_acq = 0;
+      unsigned dev_rel = 0;
+      unsigned wg_war = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_barrier ||
+                   nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
+                  continue;
+               const mesa_scope scope = nir_intrinsic_memory_scope(intr);
+               const nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+               const nir_memory_semantics sem =
+                  nir_intrinsic_memory_semantics(intr);
+               if (scope == SCOPE_DEVICE &&
+                   modes == (nir_var_mem_shared | nir_var_mem_global)) {
+                  if (sem & NIR_MEMORY_ACQUIRE)
+                     ++dev_acq;
+                  if (sem & NIR_MEMORY_RELEASE)
+                     ++dev_rel;
+               } else if (scope == SCOPE_WORKGROUP &&
+                          modes == nir_var_mem_shared &&
+                          (sem & NIR_MEMORY_ACQUIRE)) {
+                  ++wg_war;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(dev_acq, 1u);
+      EXPECT_EQ(dev_rel, 1u);
+      EXPECT_EQ(wg_war, 1u);
+      nir_validate_shader(b.shader, "overflow_xchg_fences");
+      ralloc_free(b.shader);
+   }
+
+   /* Overflow task payload atomic: acquire & release fences must include
+    * shared, task_payload, and global modes at SCOPE_DEVICE. */
+   {
+      nir_builder b = make_task(256, 32768, 32);
+      nir_def *r = nir_task_payload_atomic(&b, 64, nir_imm_int(&b, 0),
+                                           nir_imm_int64(&b, 1), .base = 0,
+                                           .atomic_op = nir_atomic_op_iadd);
+      nir_store_task_payload(&b, r, nir_imm_int(&b, 8), .base = 0,
+                             .write_mask = 1, .align_mul = 8);
+      nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+
+      ASSERT_TRUE(agx_nir_lower_shared_atomic64_ex(b.shader, 0x400u));
+      EXPECT_TRUE(b.shader->info.writes_memory);
+
+      const nir_variable_mode expected_modes =
+         nir_var_mem_shared | nir_var_mem_task_payload | nir_var_mem_global;
+      unsigned dev_acq = 0;
+      unsigned dev_rel = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_barrier ||
+                   nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
+                  continue;
+               EXPECT_EQ(nir_intrinsic_memory_scope(intr), SCOPE_DEVICE);
+               EXPECT_EQ(nir_intrinsic_memory_modes(intr), expected_modes);
+               if (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_ACQUIRE)
+                  ++dev_acq;
+               if (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_RELEASE)
+                  ++dev_rel;
+            }
+         }
+      }
+      EXPECT_EQ(dev_acq, 1u);
+      EXPECT_EQ(dev_rel, 1u);
+      nir_validate_shader(b.shader, "overflow_task_payload_fences");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Vector 64-bit shared/task-payload accesses carrying ACCESS_ATOMIC must not
+ * be lowered as scalar 64-bit atomics (which would replace a vector def with a
+ * scalar 64-bit value and fail NIR validation). */
+TEST(SharedAtomic64, VectorAtomicSharedLoadStoreIgnored)
+{
+   {
+      nir_builder b = make_cs(64, 32);
+      nir_def *v = nir_load_shared(&b, 2, 64, nir_imm_int(&b, 0), .base = 0,
+                                   .access = ACCESS_ATOMIC, .align_mul = 16);
+      nir_store_shared(&b, v, nir_imm_int(&b, 16), .base = 0,
+                       .access = ACCESS_ATOMIC, .write_mask = 3,
+                       .align_mul = 16);
+
+      EXPECT_FALSE(agx_nir_lower_shared_atomic64(b.shader));
+      EXPECT_EQ(b.shader->info.shared_size, 64u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_shared, 64), 1u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_shared, 64), 1u);
+      nir_validate_shader(b.shader, "vec_atomic_shared");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = make_task(256, 0, 32);
+      nir_def *v = nir_load_task_payload(&b, 2, 64, nir_imm_int(&b, 0),
+                                         .base = 0, .access = ACCESS_ATOMIC,
+                                         .align_mul = 16);
+      nir_store_task_payload(&b, v, nir_imm_int(&b, 16), .base = 0,
+                             .access = ACCESS_ATOMIC, .write_mask = 3,
+                             .align_mul = 16);
+      nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+
+      EXPECT_FALSE(agx_nir_lower_shared_atomic64(b.shader));
+      EXPECT_EQ(b.shader->info.shared_size, 0u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_task_payload, 64), 1u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_task_payload, 64), 1u);
+      nir_validate_shader(b.shader, "vec_atomic_task_payload");
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

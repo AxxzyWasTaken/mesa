@@ -89,11 +89,12 @@ is_shared_atomic64(const nir_intrinsic_instr *intr)
              is_int_atomic_op(nir_intrinsic_atomic_op(intr));
    case nir_intrinsic_load_shared:
    case nir_intrinsic_load_task_payload:
-      return intr->def.bit_size == 64 &&
+      return intr->def.bit_size == 64 && intr->def.num_components == 1 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
    case nir_intrinsic_store_shared:
    case nir_intrinsic_store_task_payload:
       return nir_src_bit_size(intr->src[0]) == 64 &&
+             nir_src_num_components(intr->src[0]) == 1 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
    default:
       return false;
@@ -135,16 +136,21 @@ choose_lock_count(const nir_shader *shader, uint32_t lock_base)
 }
 
 /* Orders the protected accesses, task payload ones included, against the
- * lock. */
+ * lock. When locks live in device overflow memory shared across workgroups,
+ * the lock acquire and release fences must also use device scope and cover
+ * global memory. */
 static void
 emit_shared_fence(nir_builder *b, nir_memory_semantics semantics,
-                  bool payload)
+                  bool payload, bool device_lock)
 {
+   nir_variable_mode modes =
+      nir_var_mem_shared | (payload ? nir_var_mem_task_payload : 0);
+   if (device_lock)
+      modes |= nir_var_mem_global;
    nir_barrier(b, .execution_scope = SCOPE_NONE,
-               .memory_scope = SCOPE_WORKGROUP,
+               .memory_scope = device_lock ? SCOPE_DEVICE : SCOPE_WORKGROUP,
                .memory_semantics = semantics,
-               .memory_modes = nir_var_mem_shared |
-                               (payload ? nir_var_mem_task_payload : 0));
+               .memory_modes = modes);
 }
 
 /* One 32-bit word of the protected 64-bit value. */
@@ -324,7 +330,7 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
       {
          emit_shared_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE,
-                           payload);
+                           payload, use_overflow_locks);
 
          nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
 
@@ -349,7 +355,8 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
                nir_def *next;
                if (aop == nir_atomic_op_xchg) {
                   emit_shared_fence(
-                     b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE, payload);
+                     b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE, payload,
+                     false);
                   next = rhs;
                } else {
                   next = nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
@@ -360,7 +367,7 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
          }
 
          emit_shared_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE,
-                           payload);
+                           payload, use_overflow_locks);
 
          if (use_overflow_locks) {
             nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
@@ -419,7 +426,9 @@ agx_nir_lower_shared_atomic64_ex(nir_shader *shader,
       overflow_root_offset != 0;
    const uint32_t num_locks =
       use_overflow_locks ? 0u : choose_lock_count(shader, lock_base);
-   if (!use_overflow_locks)
+   if (use_overflow_locks)
+      shader->info.writes_memory = true;
+   else
       shader->info.shared_size = lock_base + num_locks * 4u;
 
    util_dynarray_foreach(&targets, nir_intrinsic_instr *, intr_ptr) {
