@@ -14,8 +14,8 @@ namespace {
 
 TEST(ShaderProfile, LightingRequiresPrivateElectionAndIdleAccumulator)
 {
-   enum variant { valid, shared_ballot, shared_index, changed_skip };
-   for (variant test : {valid, shared_ballot, shared_index, changed_skip}) {
+   enum variant { valid, const_lod, shared_ballot, shared_index, changed_skip };
+   for (variant test : {valid, const_lod, shared_ballot, shared_index, changed_skip}) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "light list");
       static const uint8_t module[32] = {
@@ -29,7 +29,9 @@ TEST(ShaderProfile, LightingRequiresPrivateElectionAndIdleAccumulator)
       nir_def *zero = nir_imm_int(&b, 0);
       nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
       nir_def *uv = nir_load_preamble(&b, 2, 32, .base = 4);
-      nir_def *lod = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *lod = test == const_lod
+                        ? nir_imm_float(&b, 0.0f)
+                        : nir_load_preamble(&b, 1, 32, .base = 8);
       nir_loop *loop = nir_push_loop(&b);
       nir_phi_instr *acc = nir_phi_instr_create(b.shader);
       nir_def_init(&acc->instr, &acc->def, 1, 32);
@@ -81,7 +83,7 @@ TEST(ShaderProfile, LightingRequiresPrivateElectionAndIdleAccumulator)
                         nir_intrinsic_read_invocation;
          }
       }
-      EXPECT_EQ(found, test != valid);
+      EXPECT_EQ(found, test != valid && test != const_lod);
       ralloc_free(b.shader);
    }
 }

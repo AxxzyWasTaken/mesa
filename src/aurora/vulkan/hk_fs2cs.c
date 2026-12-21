@@ -1614,6 +1614,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          (fs_api->late_desc_lazy_twin && fs_api->min_lod_source)
             ? (fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask)
             : 0;
+      const uint8_t vs_lod_bias =
+         (vs_api->late_desc_lazy_twin && vs_api->lod_bias_source)
+            ? vs_api->lod_bias_trigger_mask
+            : 0;
+      const uint8_t fs_lod_bias =
+         (fs_api->late_desc_lazy_twin && fs_api->lod_bias_source)
+            ? fs_api->lod_bias_trigger_mask
+            : 0;
       struct hk_lazy_twin_site site = {
          .kind = HK_LAZY_TWIN_SITE_FS2CS,
          .cs = target_cs,
@@ -1624,11 +1632,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          .needs_minmax =
             (vs_api->late_desc_lazy_twin && vs_api->minmax_source != NULL) ||
             (fs_api->late_desc_lazy_twin && fs_api->minmax_source != NULL),
-         .lod_bias_trigger_mask =
-            ((vs_api->late_desc_lazy_twin && vs_api->lod_bias_source)
-                ? vs_api->lod_bias_trigger_mask : 0) |
-            ((fs_api->late_desc_lazy_twin && fs_api->lod_bias_source)
-                ? fs_api->lod_bias_trigger_mask : 0),
+         .lod_bias_trigger_mask = vs_lod_bias | fs_lod_bias,
          .needs_long_texel =
             (vs_api->late_desc_lazy_twin && vs_api->long_texel_source != NULL) ||
             (fs_api->late_desc_lazy_twin && fs_api->long_texel_source != NULL),
@@ -1642,6 +1646,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
             .key = key,
             .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
             .local_size = {(uint16_t)wg_sz, (uint16_t)wg_sz, 1u},
+            .vs_lod_bias_trigger_mask = vs_lod_bias,
+            .fs_lod_bias_trigger_mask = fs_lod_bias,
          },
       };
       const uint16_t fs2cs_minmax_mask =

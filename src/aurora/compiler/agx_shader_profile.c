@@ -922,9 +922,10 @@ can_advance_light_list(nir_intrinsic_instr *pick)
                if (t->src[i].src_type == nir_tex_src_backend1)
                   continue;
                nir_instr *v = nir_def_instr(t->src[i].src.ssa);
-               if (v->type != nir_instr_type_intrinsic ||
-                   nir_instr_as_intrinsic(v)->intrinsic !=
-                      nir_intrinsic_load_preamble)
+               if (v->type != nir_instr_type_load_const &&
+                   (v->type != nir_instr_type_intrinsic ||
+                    nir_instr_as_intrinsic(v)->intrinsic !=
+                       nir_intrinsic_load_preamble))
                   return false;
             }
             ++tex;

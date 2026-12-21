@@ -15,6 +15,7 @@
 #include "aurora/genxml/agx_pack.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
+#include "util/log.h"
 #include "util/u_dynarray.h"
 
 static bool
@@ -471,8 +472,11 @@ load_lod_bias_from_handle(nir_builder *b, nir_def *sampler_def,
                           nir_def **addr_out)
 {
    nir_scalar s = nir_get_scalar(sampler_def, 0);
-   if (!can_resolve_lod_bias_addr(s, 0))
+   if (!can_resolve_lod_bias_addr(s, 0)) {
+      mesa_logw_once("hk: unrecognized post-desc sampler handle shape in "
+                     "load_lod_bias_from_handle");
       return NULL;
+   }
 
    nir_def *addr = resolve_lod_bias_addr(b, s, delta_B, clamp0_delta_B);
    if (addr_out)
@@ -812,8 +816,11 @@ lower_g17p_sampler_bias_post_desc_tex(
 
    nir_def *key = tex->src[handle_idx].src.ssa;
    nir_scalar s = nir_get_scalar(key, 0);
-   if (!can_resolve_lod_bias_addr(s, 0))
+   if (!can_resolve_lod_bias_addr(s, 0)) {
+      mesa_logw_once("hk: unrecognized post-desc sampler handle shape in "
+                     "lower_g17p_sampler_bias_post_desc_tex");
       return false;
+   }
 
    nir_def *sw_addr = NULL;
    nir_def *bias = NULL;

@@ -5665,6 +5665,8 @@ struct hk_lazy_twin_site {
          struct hk_fs2cs_key key;
          uint32_t global_size[3];
          uint16_t local_size[3];
+         uint8_t vs_lod_bias_trigger_mask;
+         uint8_t fs_lod_bias_trigger_mask;
       } fs2cs;
    };
 };

@@ -2589,6 +2589,8 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
          .key = key,
          .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
          .local_size = {wg_sz, wg_sz, 1u},
+         .fs_lod_bias_trigger_mask =
+            fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
       },
    };
    hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
@@ -2890,6 +2892,500 @@ test_g18g_preamble_hoist_dispatch(void)
    free(f);
 }
 
+
+static nir_shader *
+build_sampled_2d_compute_shader_lod(bool dynamic_lod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      dynamic_lod ? "lod bias dyn cs" : "lod bias zero cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *uv = nir_fmul_imm(&b, nir_u2f32(&b, nir_vec2(&b, tid, tid)), 0.0625f);
+   nir_def *lod = dynamic_lod ? nir_fmul_imm(&b, nir_u2f32(&b, tid), 0.125f)
+                              : nir_imm_float(&b, 0.0f);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *out_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                             .base = 0, .range = 8);
+   nir_def *addr = nir_iadd(&b, out_ptr, nir_ishl_imm(&b, nir_u2u64(&b, tid), 2));
+   nir_deref_instr *dst = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+   nir_store_deref(&b, dst, nir_f2u32(&b, nir_channel(&b, &txl->def, 0)), 1);
+   return b.shader;
+}
+
+static nir_shader *
+build_fs2cs_sampled_vs_lod(bool dynamic_lod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options,
+      dynamic_lod ? "fs2cs dyn lod vs" : "fs2cs zero lod vs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "vs_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *pos =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *uv_out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec2_type(), "uv");
+   uv_out->data.location = VARYING_SLOT_VAR0;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_ishl_imm(&b, nir_iand_imm(&b, vid, 1), 1));
+   nir_def *y = nir_u2f32(&b, nir_iand_imm(&b, vid, 2));
+   nir_def *uv = nir_vec2(&b, x, y);
+   nir_def *lod = dynamic_lod ? nir_fmul_imm(&b, nir_u2f32(&b, vid), 0.125f)
+                              : nir_imm_float(&b, 0.0f);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *p = nir_vec4(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, x, 2.0f), -1.0f),
+                         nir_fadd_imm(&b, nir_fmul_imm(&b, y, 2.0f), -1.0f),
+                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
+   nir_store_var(&b, pos, p, 0xf);
+   nir_store_var(&b, uv_out,
+                 nir_fadd(&b, uv, nir_channels(&b, &txl->def, 0x3)), 0x3);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static nir_shader *
+build_fs2cs_sampled_fs_lod(bool dynamic_lod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options,
+      dynamic_lod ? "fs2cs dyn lod fs" : "fs2cs zero lod fs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "fs_sampler");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *uv_in =
+      nir_variable_create(b.shader, nir_var_shader_in, glsl_vec2_type(), "uv");
+   uv_in->data.location = VARYING_SLOT_VAR0;
+   uv_in->data.interpolation = INTERP_MODE_SMOOTH;
+
+   nir_variable *out =
+      nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *uv = nir_load_var(&b, uv_in);
+   nir_def *lod = dynamic_lod ? nir_channel(&b, uv, 0) : nir_imm_float(&b, 0.0f);
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_store_var(&b, out, &txl->def, 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+/* Verify reusable command-buffer LOD-bias mask transitions across:
+ *   0 -> NONZERO_ONLY -> unchanged -> ALL|NONZERO_ONLY -> unchanged
+ * for:
+ *  1. Mixed compute CB (txl(0) + txl(dyn)): NONZERO_ONLY patches only txl(dyn),
+ *     ALL|NONZERO_ONLY patches only txl(0) and skips already-promoted txl(dyn).
+ *  2. txl(dyn)-only compute CB: NONZERO_ONLY -> ALL|NONZERO_ONLY allocates zero
+ *     new BOs, leaves pack_gen & record bytes untouched, and advances
+ *     lazy_twin_patched_lod_bias_mask so later submits stay on the fast path.
+ *  3. Mixed-trigger FS2CS site (VS txl(dyn), FS txl(0)): NONZERO_ONLY promotes
+ *     VS, ALL|NONZERO_ONLY still promotes FS (does not falsely skip).
+ *  4. FS-only txl(dyn) FS2CS site: NONZERO_ONLY -> ALL|NONZERO_ONLY skips
+ *     redundant re-patching cleanly. */
+static void
+test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
+{
+   /* --- 1. Mixed compute CB: txl(0) + txl(dyn) --- */
+   {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_sampler_layout(&f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+      struct hk_api_shader *cs_zero =
+         compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                       build_sampled_2d_compute_shader_lod(false), 1, layouts);
+      struct hk_api_shader *cs_dyn =
+         compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                       build_sampled_2d_compute_shader_lod(true), 1, layouts);
+      CHECK(cs_zero->lod_bias_source != NULL && !cs_zero->lod_bias_emulating);
+      CHECK(cs_dyn->lod_bias_source != NULL && !cs_dyn->lod_bias_emulating);
+      CHECK(cs_zero->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+      CHECK(cs_dyn->lod_bias_trigger_mask ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+      f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+      hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+      f->cmd.state.cs.shader = cs_zero;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+      f->cmd.state.cs.shader = cs_dyn;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+
+      CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                       struct hk_lazy_twin_site) == 2);
+      struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+      CHECK(sites[0].lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+      CHECK(sites[1].lod_bias_trigger_mask ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      uint8_t before[2][40];
+      memcpy(before[0], sites[0].record, 40);
+      memcpy(before[1], sites[1].record, 40);
+
+      struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+      const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+
+      /* State 0: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      CHECK(f->cmd.lazy_twin_bos.size == 0);
+      CHECK(memcmp(before[0], sites[0].record, 40) == 0);
+      CHECK(memcmp(before[1], sites[1].record, 40) == 0);
+
+      /* State 0 -> NONZERO_ONLY: only txl(dyn) patched; txl(0) untouched. */
+      p_atomic_set(&f->pdev.lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_lod_bias_mask) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(memcmp(before[0], sites[0].record, 40) == 0);
+      CHECK(decode_agx3_cdm_program_va(sites[1].record) !=
+            decode_agx3_cdm_program_va(before[1]));
+
+      struct hk_api_shader *dyn_twin_nz =
+         hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false);
+      CHECK(dyn_twin_nz && dyn_twin_nz != cs_dyn &&
+            dyn_twin_nz->lod_bias_emulating);
+
+      uint8_t after_nz[2][40];
+      memcpy(after_nz[0], sites[0].record, 40);
+      memcpy(after_nz[1], sites[1].record, 40);
+
+      /* Unchanged repeat submit at NONZERO_ONLY: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(memcmp(after_nz[0], sites[0].record, 40) == 0);
+      CHECK(memcmp(after_nz[1], sites[1].record, 40) == 0);
+
+      /* NONZERO_ONLY -> ALL|NONZERO_ONLY: only txl(0) patched; txl(dyn) bytes
+       * remain bit-for-bit identical and cached twin pointer is unchanged. */
+      p_atomic_set(&f->pdev.lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_lod_bias_mask) ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+      CHECK(decode_agx3_cdm_program_va(sites[0].record) !=
+            decode_agx3_cdm_program_va(before[0]));
+      CHECK(memcmp(after_nz[1], sites[1].record, 40) == 0);
+      CHECK(hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false) ==
+            dyn_twin_nz);
+
+      uint8_t after_all[2][40];
+      memcpy(after_all[0], sites[0].record, 40);
+      memcpy(after_all[1], sites[1].record, 40);
+
+      /* Unchanged repeat submit at ALL|NONZERO_ONLY: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+      CHECK(memcmp(after_all[0], sites[0].record, 40) == 0);
+      CHECK(memcmp(after_all[1], sites[1].record, 40) == 0);
+
+      hk_api_shader_destroy(&f->dev.vk, &cs_zero->vk, NULL);
+      hk_api_shader_destroy(&f->dev.vk, &cs_dyn->vk, NULL);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* --- 2. txl(dyn)-only compute CB: NONZERO_ONLY -> ALL is zero-work --- */
+   {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_sampler_layout(&f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+      struct hk_api_shader *cs_dyn =
+         compile_stage(&f->dev, MESA_SHADER_COMPUTE,
+                       build_sampled_2d_compute_shader_lod(true), 1, layouts);
+      CHECK(cs_dyn->lod_bias_trigger_mask ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+      f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+      hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+      f->cmd.state.cs.shader = cs_dyn;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+
+      struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+      struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+      const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+
+      p_atomic_set(&f->pdev.lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      const size_t bos_after_nz = f->cmd.lazy_twin_bos.size;
+      CHECK(bos_after_nz > 0);
+      uint8_t after_nz[40];
+      memcpy(after_nz, site->record, 40);
+
+      p_atomic_set(&f->pdev.lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(f->cmd.lazy_twin_bos.size == bos_after_nz);
+      CHECK(memcmp(after_nz, site->record, 40) == 0);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_lod_bias_mask) ==
+            (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+
+      /* Subsequent submit takes the fast path with zero work. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(f->cmd.lazy_twin_bos.size == bos_after_nz);
+      CHECK(memcmp(after_nz, site->record, 40) == 0);
+
+      hk_api_shader_destroy(&f->dev.vk, &cs_dyn->vk, NULL);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* --- 3 & 4. FS2CS reusable CB: mixed-trigger (VS dyn + FS zero) vs
+    *            FS-only dyn trigger --- */
+   for (unsigned mixed = 0; mixed < 2; ++mixed) {
+      struct patch_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, chip);
+      hk_fs2cs_cache_init(&f->dev);
+
+      struct hk_descriptor_set_layout *late_layout =
+         create_late_sampler_layout(&f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+      struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+      p_atomic_set(&f->pdev.border_emulation, 0);
+      p_atomic_set(&f->pdev.minmax_emulation, 0);
+      p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+      p_atomic_set(&f->pdev.long_texel_buffer, 0);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+      struct hk_api_shader *vs_api = compile_stage(
+         &f->dev, MESA_SHADER_VERTEX,
+         mixed ? build_fs2cs_sampled_vs_lod(true) : build_plain_fullscreen_vs(),
+         1, layouts);
+      struct hk_api_shader *fs_api = compile_stage(
+         &f->dev, MESA_SHADER_FRAGMENT,
+         build_fs2cs_sampled_fs_lod(!mixed), 1, layouts);
+      CHECK(vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
+      CHECK(fs_api->variants[0].fs2cs_nir != NULL);
+      if (mixed) {
+         CHECK(vs_api->lod_bias_trigger_mask ==
+               (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+         CHECK(fs_api->lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
+      } else {
+         CHECK(vs_api->lod_bias_source == NULL);
+         CHECK(fs_api->lod_bias_trigger_mask ==
+               (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
+      }
+
+      struct hk_shader *vs_s = &vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs_s = &fs_api->variants[0];
+      struct hk_fs2cs_key key = {0};
+      key.vs_id = vs_s->fs2cs_id;
+      key.fs_id = fs_s->fs2cs_id;
+      key.num_verts = 3;
+      key.topology = HK_FS2CS_TOPO_TRI_LIST;
+      key.rt_count = 1;
+      key.pbe_set = 1;
+      key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
+      key.rts[0].clamp_mode = HK_FS2CS_CLAMP_UNORM;
+      key.rts[0].write_mask = 0xf;
+      key.rts[0].fs_loc = 0;
+
+      struct hk_shader *fs2cs_cs =
+         hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
+      CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+
+      struct agx_ptr root_alloc =
+         hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+      CHECK(root_alloc.cpu && root_alloc.gpu);
+      struct hk_root_descriptor_table root_copy = {0};
+      root_copy.root_desc_addr = root_alloc.gpu;
+      root_copy.sets[0] = UINT64_C(0x75000000);
+      root_copy.sets[1] = UINT64_C(0x76000000);
+      memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+      void *record = NULL;
+      if (agx_chip_hal300_path(chip)) {
+         CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                    root_alloc.gpu, 8, 8, 8, &record));
+      } else {
+         CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                      root_alloc.gpu, 8, 8, 8, &record));
+      }
+      CHECK(record != NULL);
+
+      const uint8_t vs_lb =
+         vs_api->lod_bias_source ? vs_api->lod_bias_trigger_mask : 0;
+      const uint8_t fs_lb =
+         fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0;
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_FS2CS,
+         .cs = &f->cs,
+         .record = record,
+         .lod_bias_trigger_mask = vs_lb | fs_lb,
+         .root_gpu = root_alloc.gpu,
+         .root_cpu = root_alloc.cpu,
+         .root_size = sizeof(root_copy),
+         .fs2cs = {
+            .vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api),
+            .fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api),
+            .key = key,
+            .global_size = {64u, 64u, 1u},
+            .local_size = {8u, 8u, 1u},
+            .vs_lod_bias_trigger_mask = vs_lb,
+            .fs_lod_bias_trigger_mask = fs_lb,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+
+      struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+      const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
+      const uint64_t va0 = decode_agx3_cdm_program_va(record);
+      CHECK(va0 != 0);
+
+      /* State 0: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      CHECK(decode_agx3_cdm_program_va(record) == va0);
+
+      /* State 0 -> NONZERO_ONLY: patches (VS in mixed, FS in fs-only). */
+      p_atomic_set(&f->pdev.lod_bias_emulation, HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      const uint64_t va_nz = decode_agx3_cdm_program_va(record);
+      CHECK(va_nz != 0 && va_nz != va0);
+      const size_t bos_nz = f->cmd.lazy_twin_bos.size;
+
+      /* Unchanged repeat at NONZERO_ONLY: no-op. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+      CHECK(decode_agx3_cdm_program_va(record) == va_nz);
+
+      /* NONZERO_ONLY -> ALL|NONZERO_ONLY:
+       *  - mixed: MUST still patch FS (pack_gen == gen0 + 2, VA changes again).
+       *  - fs-only: MUST skip (pack_gen == gen0 + 1, VA & BOs unchanged). */
+      p_atomic_set(&f->pdev.lod_bias_emulation,
+                   HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      if (mixed) {
+         CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
+         const uint64_t va_all = decode_agx3_cdm_program_va(record);
+         CHECK(va_all != 0 && va_all != va_nz);
+      } else {
+         CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
+         CHECK(f->cmd.lazy_twin_bos.size == bos_nz);
+         CHECK(decode_agx3_cdm_program_va(record) == va_nz);
+      }
+
+      /* Repeat at ALL|NONZERO_ONLY: fast path no-op. */
+      const uint32_t gen_final = p_atomic_read(&f->cmd.pack_gen);
+      const size_t bos_final = f->cmd.lazy_twin_bos.size;
+      const uint64_t va_final = decode_agx3_cdm_program_va(record);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen_final);
+      CHECK(f->cmd.lazy_twin_bos.size == bos_final);
+      CHECK(decode_agx3_cdm_program_va(record) == va_final);
+
+      hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, NULL);
+      hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, NULL);
+      hk_fs2cs_cache_finish(&f->dev);
+      free(late_layout);
+      fixture_finish(f);
+      free(f);
+   }
+}
+
 int
 main(void)
 {
@@ -2936,6 +3432,9 @@ main(void)
    test_g18g_fs2cs_uniform_dma_no_duplicate();
    test_g18g_fs2cs_barrier_elision();
    test_g18g_preamble_hoist_dispatch();
+   test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17P);
+   test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17S);
+   test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;
