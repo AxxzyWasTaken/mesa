@@ -396,6 +396,7 @@ struct agx_fast_link_key {
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
+   uint64_t id;
    /* An application shader: API NIR that is not marked internal. Only these
     * report compiler statistics through the GL debug callback (see
     * agx_compile_variant). */
@@ -580,6 +581,7 @@ enum agx_stage_dirty {
 
 struct agx_stage {
    struct agx_uncompiled_shader *shader;
+   uint64_t shader_id;
    uint32_t dirty;
 
    struct pipe_constant_buffer cb[PIPE_MAX_CONSTANT_BUFFERS];
@@ -1740,6 +1742,9 @@ struct agx_screen {
 
    /* Atomic: a context with unknown completion keeps the device alive. */
    bool submit_quarantined;
+
+   /* Atomic: monotonic screen-wide identifier for uncompiled shader CSOs. */
+   uint64_t next_shader_id;
    struct agx_bo *rodata;
 
    /* Empty handles occupy the front and returned handles the back. */
