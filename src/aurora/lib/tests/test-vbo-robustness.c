@@ -1235,6 +1235,159 @@ check_interleaved_vbo_coalescing(void)
    }
 }
 
+static void
+count_alu_ops(nir_shader *nir, unsigned *udivs, unsigned *ushrs, unsigned *uges)
+{
+   *udivs = 0;
+   *ushrs = 0;
+   *uges = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_udiv)
+            (*udivs)++;
+         else if (op == nir_op_ushr)
+            (*ushrs)++;
+         else if (op == nir_op_uge)
+            (*uges)++;
+      }
+   }
+}
+
+static void
+eval_instanced_divisor(uint32_t divisor, uint32_t instance_id,
+                       uint32_t base_instance, bool coalesced)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+      &agx_nir_options, "instanced divisor");
+   nir_def *a0 = nir_load_input(&b, coalesced ? 2 : 4, 32, nir_imm_int(&b, 0),
+      .base = 0, .dest_type = nir_type_uint32);
+   nir_def *out = a0;
+   struct agx_velem_key attribs[2] = {
+      {
+         .format = coalesced ? PIPE_FORMAT_R32G32_UINT : PIPE_FORMAT_R32G32B32A32_UINT,
+         .stride = 16,
+         .instanced = true,
+         .divisor = divisor,
+      },
+   };
+   if (coalesced) {
+      nir_def *a1 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+         .base = 1, .dest_type = nir_type_uint32);
+      out = nir_iadd(&b, a0, a1);
+      attribs[0].has_binding = true;
+      attribs[0].binding = 0;
+      attribs[0].has_offset = true;
+      attribs[0].offset = 0;
+      attribs[1] = (struct agx_velem_key){
+         .format = PIPE_FORMAT_R32G32_UINT,
+         .stride = 16,
+         .instanced = true,
+         .divisor = divisor,
+         .has_binding = true,
+         .binding = 0,
+         .has_offset = true,
+         .offset = 8,
+      };
+   }
+   nir_store_global(&b, out, nir_imm_int64(&b, 0x10004000000ull),
+      .align_mul = 4, .write_mask = coalesced ? 0x3 : 0xf);
+   struct agx_robustness rs = {.level = AGX_ROBUSTNESS_GL};
+   CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+
+   unsigned udivs = 0, ushrs = 0, uges = 0;
+   count_alu_ops(b.shader, &udivs, &ushrs, &uges);
+   if (divisor == 0 || divisor == 1) {
+      CHECK(udivs == 0 && ushrs == 0 && uges == 0);
+   } else if (util_is_power_of_two_nonzero(divisor)) {
+      CHECK(udivs == 0 && ushrs == 1 && uges == 0);
+   } else {
+      CHECK(udivs == 1 && uges == 0);
+   }
+
+   /* Lower constant udiv exactly as agx_compile_shader_nir() does and verify
+    * exact quotient reaches the VBO load element index. */
+   NIR_PASS(_, b.shader, nir_opt_idiv_const, 16);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_builder c = nir_builder_at(nir_before_instr(instr));
+         nir_def *rep = NULL;
+         if (intr->intrinsic == nir_intrinsic_load_instance_id)
+            rep = nir_imm_int(&c, instance_id);
+         else if (intr->intrinsic == nir_intrinsic_load_base_instance)
+            rep = nir_imm_int(&c, base_instance);
+         else if (intr->intrinsic == nir_intrinsic_load_vbo_base_agx)
+            rep = nir_imm_int64(&c, 0x10005000000ull +
+                                    (uint64_t)nir_src_as_uint(intr->src[0]) * 8u);
+         else if (intr->intrinsic == nir_intrinsic_load_attrib_clamp_agx)
+            rep = nir_imm_int(&c, UINT32_MAX);
+         if (rep) {
+            nir_def_rewrite_uses(&intr->def, rep);
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   fold(b.shader);
+
+   const uint32_t expected_el =
+      (divisor > 0 ? instance_id / divisor : 0u) + base_instance;
+   unsigned loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+            continue;
+         CHECK(nir_src_is_const(intr->src[1]));
+         uint64_t byte_off = (uint64_t)nir_src_as_uint(intr->src[1]) <<
+                             (2u + nir_intrinsic_base(intr));
+         CHECK(byte_off == (uint64_t)expected_el * 16u);
+         loads++;
+      }
+   }
+   CHECK(loads == 1);
+   nir_validate_shader(b.shader, "instanced divisor");
+   ralloc_free(b.shader);
+}
+
+static void
+check_instanced_divisor_lowering(void)
+{
+   const uint32_t divisors[] = {0, 1, 2, 3, 4, 5, 7, 13, 16};
+   const uint32_t instances[] = {0, 1, 2, 3, 5, 6, 7, 13, 99, 1000, 65535};
+   for (unsigned d = 0; d < ARRAY_SIZE(divisors); ++d) {
+      for (unsigned i = 0; i < ARRAY_SIZE(instances); ++i) {
+         eval_instanced_divisor(divisors[d], instances[i], 11, false);
+         eval_instanced_divisor(divisors[d], instances[i], 11, true);
+      }
+   }
+
+   /* Contrasting check: non-instanced vertex fetch emits no udiv/ushr/uge. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+      &agx_nir_options, "non-instanced contrast");
+   nir_def *v = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+      .base = 0, .dest_type = nir_type_uint32);
+   nir_store_global(&b, v, nir_imm_int64(&b, 0x10004000000ull),
+      .align_mul = 4, .write_mask = 0xf);
+   struct agx_velem_key attrib = {
+      .format = PIPE_FORMAT_R32G32B32A32_UINT,
+      .stride = 16,
+      .instanced = false,
+   };
+   struct agx_robustness rs = {.level = AGX_ROBUSTNESS_DISABLED};
+   CHECK(agx_nir_lower_vbo_raw(b.shader, &attrib, rs, false));
+   unsigned udivs = 0, ushrs = 0, uges = 0;
+   count_alu_ops(b.shader, &udivs, &ushrs, &uges);
+   CHECK(udivs == 0 && ushrs == 0 && uges == 0);
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
@@ -1309,6 +1462,7 @@ int main(void)
                   }
    check_oob_alpha_and_binding_sharing();
    check_interleaved_vbo_coalescing();
+   check_instanced_divisor_lowering();
    glsl_type_singleton_decref();
    printf("Robust vertex fetch controls: %u passed\n", count);
    return 0;
