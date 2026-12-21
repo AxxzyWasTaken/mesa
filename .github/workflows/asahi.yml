@@ -9,6 +9,8 @@ on:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/flatpak-gl/**'
+      - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
       - '.github/CODEOWNERS'
@@ -17,6 +19,8 @@ on:
     paths-ignore:
       - '.github/ci/Containerfile.mesa'
       - '.github/workflows/ci-image.yml'
+      - '.github/flatpak-gl/**'
+      - '.github/workflows/flatpak-gl.yml'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
       - '.github/CODEOWNERS'
