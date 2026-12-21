@@ -359,8 +359,12 @@ lower_impl(nir_function_impl *impl)
          if (coord->bit_size != 16 && coord->bit_size != 32)
             continue;
 
+         /* nir_texop_lod (OpImageQueryLod) never carries an array layer
+          * component in nir_tex_src_coord; every coord component is spatial. */
+         const bool has_array_coord =
+            tex->is_array && tex->op != nir_texop_lod;
          unsigned spatial_comps =
-            tex->coord_components - (tex->is_array ? 1 : 0);
+            tex->coord_components - (has_array_coord ? 1 : 0);
          if (!spatial_comps || spatial_comps > coord->num_components)
             continue;
 

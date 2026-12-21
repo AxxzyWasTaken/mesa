@@ -224,6 +224,49 @@ test_fp16_coord(void)
 }
 
 static void
+test_lod_array_coords(void)
+{
+   const struct {
+      enum glsl_sampler_dim dim;
+      unsigned comps;
+      const char *name;
+   } cases[] = {
+      {GLSL_SAMPLER_DIM_1D, 1, "lod_1d_array"},
+      {GLSL_SAMPLER_DIM_2D, 2, "lod_2d_array"},
+      {GLSL_SAMPLER_DIM_CUBE, 3, "lod_cube_array"},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "%s", cases[i].name);
+      nir_def *bary =
+         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in =
+         nir_load_interpolated_input(&b, cases[i].comps, 32, bary,
+                                     nir_imm_int(&b, 0));
+      nir_def *coord = nir_flog2(&b, in);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_lod;
+      tex->sampler_dim = cases[i].dim;
+      tex->is_array = true;
+      tex->coord_components = cases[i].comps;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      nir_def_init(&tex->instr, &tex->def, 2, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, cases[i].name);
+      CHECK(count_nan_sanitizers(b.shader) == cases[i].comps);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
    struct hk_instance instance = {0};
@@ -246,6 +289,7 @@ main(void)
    test_partial_component_and_array_slice();
    test_fsat_and_non_sampled_untouched();
    test_fp16_coord();
+   test_lod_array_coords();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);
