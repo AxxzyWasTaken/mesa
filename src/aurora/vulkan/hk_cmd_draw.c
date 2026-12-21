@@ -28588,10 +28588,11 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer, uint32_t groupCountX,
                       uint32_t groupCountY, uint32_t groupCountZ)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
    if (!groupCountX || !groupCountY || !groupCountZ)
       return;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
    const uint32_t grid[4] = {groupCountX, groupCountY, groupCountZ, 0};
    const uint64_t grid_addr = hk_cmd_upload_group_count(
       cmd, (VkDispatchIndirectCommand){groupCountX, groupCountY, groupCountZ});
@@ -28606,6 +28607,8 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
                               VkDeviceSize offset, uint32_t drawCount,
                               uint32_t stride)
 {
+   if (!drawCount)
+      return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
@@ -28628,6 +28631,8 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
                                    VkDeviceSize countBufferOffset,
                                    uint32_t maxDrawCount, uint32_t stride)
 {
+   if (!maxDrawCount)
+      return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
    VK_FROM_HANDLE(hk_buffer, src, buffer);
@@ -28703,16 +28708,20 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                    uint32_t instanceCount, uint32_t firstInstance,
                    uint32_t stride)
 {
+   if (!drawCount || !instanceCount)
+      return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
    for (unsigned i = 0; i < drawCount; ++i) {
-      struct agx_draw draw = {
-         .b = agx_3d(pVertexInfo->vertexCount, instanceCount, 1),
-         .start = pVertexInfo->firstVertex,
-         .start_instance = firstInstance,
-      };
+      if (pVertexInfo->vertexCount) {
+         struct agx_draw draw = {
+            .b = agx_3d(pVertexInfo->vertexCount, instanceCount, 1),
+            .start = pVertexInfo->firstVertex,
+            .start_instance = firstInstance,
+         };
 
-      hk_draw(cmd, i, draw);
+         hk_draw(cmd, i, draw);
+      }
       pVertexInfo = ((void *)pVertexInfo) + stride;
    }
 }
@@ -28803,12 +28812,20 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                           uint32_t instanceCount, uint32_t firstInstance,
                           uint32_t stride, const int32_t *pVertexOffset)
 {
-   for (unsigned i = 0; i < drawCount; ++i) {
-      const int32_t vertex_offset =
-         pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
+   if (!drawCount || !instanceCount)
+      return;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-      hk_draw_indexed(commandBuffer, i, pIndexInfo->indexCount, instanceCount,
-                      pIndexInfo->firstIndex, vertex_offset, firstInstance);
+   for (unsigned i = 0; i < drawCount; ++i) {
+      if (pIndexInfo->indexCount || (HK_TEST_INDIRECTS && i == 0)) {
+         hk_fs2cs_flush_pending(cmd);
+         hk_fs2cs_end_deferred_cdm(cmd);
+         const int32_t vertex_offset =
+            pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
+
+         hk_draw_indexed(commandBuffer, i, pIndexInfo->indexCount, instanceCount,
+                         pIndexInfo->firstIndex, vertex_offset, firstInstance);
+      }
 
       pIndexInfo = ((void *)pIndexInfo) + stride;
    }
@@ -31968,8 +31985,11 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
                                 const VkDrawIndirect2InfoKHR *pInfo)
 {
+   if (!pInfo->drawCount)
+      return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
    const uint64_t base = pInfo->addressRange.address;
    const uint64_t stride = pInfo->addressRange.stride;
 
@@ -31983,8 +32003,11 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
                                      const VkDrawIndirectCount2InfoKHR *pInfo)
 {
+   if (!pInfo->maxDrawCount)
+      return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
    const uint64_t base = pInfo->addressRange.address;
    const uint64_t stride = pInfo->addressRange.stride;
    const uint64_t count_address = pInfo->countAddressRange.address;
@@ -32003,6 +32026,8 @@ hk_CmdDrawIndirectByteCount2EXT(
    uint32_t counterOffset, uint32_t vertexStride)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_end_deferred_cdm(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    perf_debug(cmd, "Draw indirect byte count");
