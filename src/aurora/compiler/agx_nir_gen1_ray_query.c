@@ -6,7 +6,6 @@
 #include "util/hash_table.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
-#include "util/bitscan.h"
 #include "util/u_debug.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +20,7 @@ struct gen1_rq_state {
    uint32_t common_flags; /* Bits set by every initializer of this variable. */
    bool uses_candidates;
    bool proceed_observable;
-   bool no_candidates;
+   bool all_hw_commits;
    bool needs_candidates;
 };
 
@@ -302,194 +301,67 @@ gen1_candidate_packet(nir_builder *b, nir_def *query, nir_def *lane,
                         nir_channel(b, c->barycentrics, 1), zero, zero);
 }
 
-/* Ray flags under which hardware never commits a triangle: NoOpaque queues
- * every triangle, CullOpaque culls opaque triangles in hardware, and
- * SkipTriangles skips all triangles in hardware. Facing culls, CullNoOpaque,
- * and TerminateOnFirstHit are handled directly in hardware alongside opaque
- * commits. */
-#define GEN1_RQ_NO_HW_COMMIT_FLAGS                                               (SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsCullOpaqueKHRMask |                   SpvRayFlagsSkipTrianglesKHRMask)
+/* Ray flags under which software must see every triangle hit: NoOpaque, the
+ * facing and opacity culls, and SkipTriangles. The hardware is not given the
+ * ray flags, so it may commit only when none of them is set. */
+#define GEN1_RQ_SOFTWARE_TRIANGLE_FLAGS 0x1f2
 
-/* Query control words written to query+0:
- *  - bits [6:1]:   0x21 (0x0142) candidate 304 B/thread, 0x11 (0x0122) compact
- *                  88 B/thread Profile 1.
- *  - bits [15:14], [12:11]: opacity override: 0 = geometry/instance decides,
- *                  0x4800 = Opaque (force opaque), 0x9000 = NoOpaque (queue).
- *  - bits [18:17]: opacity cull: 0x20000 = CullOpaque, 0x40000 = CullNoOpaque.
- *  - bit 30:       0x40000000 = SkipTriangles.
+/* Candidate control words: what a triangle hit does. QUEUE hands every hit
+ * to the software candidate loop, whatever the geometry says. COMMIT_ALL has
+ * the hardware commit every hit itself, which is all an Opaque ray needs.
+ * COMMIT_OPAQUE leaves it to the geometry and the instance: the hardware
+ * commits hits on opaque triangles and queues the others, and an instance's
+ * force-opaque or force-no-opaque flag decides for the whole instance.
  *
- * When both CullOpaque and CullNoOpaque are set simultaneously, bits [18:17]
- * cannot encode both; candidate mode falls back to GEN1_RQ_CONTROL_QUEUE
- * (0x9142) and software culls all candidates, while compact mode forces
- * NoOpaque + SkipTriangles so nothing commits. */
-#define GEN1_RQ_CONTROL_QUEUE                 0x9142u
-#define GEN1_RQ_CONTROL_COMMIT_OPAQUE         0x0142u
-#define GEN1_RQ_CONTROL_COMMIT_ALL            0x4942u
+ * A hardware commit lowers the tmax in payload word +24 to the hit distance,
+ * keeps the hit words in query words 256/512, and keeps the hit's instance
+ * pointer in the halfwords just before the current instance's (8960 rather
+ * than 9152). The current instance is wherever traversal stopped, which can
+ * be past the hit. A queued hit sends traversal back to the calling shader
+ * once per leaf, so a query whose hits are committed takes about half the
+ * GPU time. */
+#define GEN1_RQ_CONTROL_QUEUE          0x9142
+#define GEN1_RQ_CONTROL_COMMIT_OPAQUE  0x0142
+#define GEN1_RQ_CONTROL_COMMIT_ALL     0x4942
+/* Compact Profile 1 (88 B/thread, launch_header 0x110000) control words:
+ * bits 6:1 encode 0x11 (shifted << 15 by instance_push to 0x110000), while
+ * bits 15:8 match COMMIT_OPAQUE / COMMIT_ALL. */
 #define GEN1_RQ_COMPACT_CONTROL_COMMIT_OPAQUE 0x0122u
 #define GEN1_RQ_COMPACT_CONTROL_COMMIT_ALL    0x4922u
-#define GEN1_RQ_CONTROL_FORCE_OPAQUE          0x4800u
-#define GEN1_RQ_CONTROL_FORCE_NO_OPAQUE       0x9000u
-#define GEN1_RQ_CONTROL_CULL_OPAQUE           (1u << 17)
-#define GEN1_RQ_CONTROL_CULL_NO_OPAQUE        (2u << 17)
-#define GEN1_RQ_CONTROL_SKIP_TRIANGLES        (1u << 30)
+/* Ray flags provably safe in compact Profile 1 (no software candidate loop):
+ * Opaque (0x1), TerminateOnFirstHit (0x4), SkipClosestHitShader (0x8),
+ * SkipAABB (0x200). Any other flag falls back to the 304 B/thread profile. */
+#define AGX3B_GEN1_COMPACT_SAFE_RAY_FLAGS (0x1u | 0x4u | 0x8u | 0x200u)
 
-struct gen1_rq_flag_bits {
-   uint32_t ones;
-   uint32_t zeros;
-};
-
-static struct gen1_rq_flag_bits
-gen1_analyze_flags_rec(nir_scalar flags, unsigned *budget)
-{
-   if (!flags.def || !*budget)
-      return (struct gen1_rq_flag_bits){0};
-   --(*budget);
-
-   if (nir_scalar_is_const(flags)) {
-      uint32_t v = nir_scalar_as_uint(flags);
-      return (struct gen1_rq_flag_bits){v, ~v};
-   }
-   if (!nir_scalar_is_alu(flags))
-      return (struct gen1_rq_flag_bits){0};
-
-   switch (nir_scalar_alu_op(flags)) {
-   case nir_op_iand: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct gen1_rq_flag_bits b =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
-      return (struct gen1_rq_flag_bits){a.ones & b.ones, a.zeros | b.zeros};
-   }
-   case nir_op_ior: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct gen1_rq_flag_bits b =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
-      return (struct gen1_rq_flag_bits){a.ones | b.ones, a.zeros & b.zeros};
-   }
-   case nir_op_bcsel: {
-      struct gen1_rq_flag_bits t =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
-      struct gen1_rq_flag_bits f =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 2), budget);
-      return (struct gen1_rq_flag_bits){t.ones & f.ones, t.zeros & f.zeros};
-   }
-   case nir_op_ixor: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct gen1_rq_flag_bits b =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
-      return (struct gen1_rq_flag_bits){
-         (a.ones & b.zeros) | (a.zeros & b.ones),
-         (a.ones & b.ones) | (a.zeros & b.zeros),
-      };
-   }
-   case nir_op_inot: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      return (struct gen1_rq_flag_bits){a.zeros, a.ones};
-   }
-   case nir_op_ishl:
-   case nir_op_ushr: {
-      nir_scalar shift = nir_scalar_chase_alu_src(flags, 1);
-      if (!nir_scalar_is_const(shift))
-         return (struct gen1_rq_flag_bits){0};
-      const unsigned n = nir_scalar_as_uint(shift) & 31;
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      if (nir_scalar_alu_op(flags) == nir_op_ishl)
-         return (struct gen1_rq_flag_bits){a.ones << n,
-                                           (a.zeros << n) | BITFIELD_MASK(n)};
-      return (struct gen1_rq_flag_bits){a.ones >> n,
-                                        (a.zeros >> n) | ~(UINT32_MAX >> n)};
-   }
-   case nir_op_iadd: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 0), budget);
-      struct gen1_rq_flag_bits b =
-         gen1_analyze_flags_rec(nir_scalar_chase_alu_src(flags, 1), budget);
-      const uint32_t maybe = ~a.zeros | ~b.zeros;
-      if (!maybe)
-         return (struct gen1_rq_flag_bits){0, UINT32_MAX};
-      const unsigned top = util_last_bit(maybe);
-      const unsigned low = ffs(maybe) - 1;
-      const uint32_t zeros = BITFIELD_MASK(low) |
-                             (top < 32 ? ~BITFIELD_MASK(top + 1) : 0);
-      return (struct gen1_rq_flag_bits){0, zeros};
-   }
-   default:
-      return (struct gen1_rq_flag_bits){0};
-   }
-}
-
-static struct gen1_rq_flag_bits
-gen1_analyze_flags(nir_scalar flags)
-{
-   unsigned budget = 64;
-   return gen1_analyze_flags_rec(flags, &budget);
-}
-
+/* With hardware commits enabled, Opaque commits every triangle and
+ * SkipAABBs rules out a procedural candidate suspending Proceed. */
 static bool
-gen1_no_nonopaque_triangles_rec(nir_scalar flags, unsigned *budget)
+gen1_only_opaque_triangles(uint32_t flags)
 {
-   if (!flags.def || !*budget)
-      return false;
-   --(*budget);
-
-   const uint32_t elim = SpvRayFlagsOpaqueKHRMask |
-                         SpvRayFlagsCullNoOpaqueKHRMask |
-                         SpvRayFlagsSkipTrianglesKHRMask;
-   struct gen1_rq_flag_bits bits = gen1_analyze_flags(flags);
-   if ((bits.zeros & SpvRayFlagsNoOpaqueKHRMask) && (bits.ones & elim))
-      return true;
-   if (!nir_scalar_is_alu(flags))
-      return false;
-
-   switch (nir_scalar_alu_op(flags)) {
-   case nir_op_bcsel:
-      return gen1_no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 1),
-                                             budget) &&
-             gen1_no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 2),
-                                             budget);
-   case nir_op_ior: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags(nir_scalar_chase_alu_src(flags, 0));
-      struct gen1_rq_flag_bits b =
-         gen1_analyze_flags(nir_scalar_chase_alu_src(flags, 1));
-      if (!((a.zeros & b.zeros) & SpvRayFlagsNoOpaqueKHRMask))
-         return false;
-      return gen1_no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 0),
-                                             budget) ||
-             gen1_no_nonopaque_triangles_rec(nir_scalar_chase_alu_src(flags, 1),
-                                             budget);
-   }
-   case nir_op_iand: {
-      struct gen1_rq_flag_bits a =
-         gen1_analyze_flags(nir_scalar_chase_alu_src(flags, 0));
-      struct gen1_rq_flag_bits b =
-         gen1_analyze_flags(nir_scalar_chase_alu_src(flags, 1));
-      return ((a.zeros | b.zeros) & SpvRayFlagsNoOpaqueKHRMask) &&
-             ((a.ones & b.ones) & elim);
-   }
-   default:
-      return false;
-   }
+   const uint32_t required =
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask;
+   return (flags & required) == required;
 }
 
-/* Return true when hardware traversal with these ray flags can never produce a
- * candidate (neither an AABB nor a non-opaque triangle) and never takes the
- * dual-opacity-cull software fallback. */
-static bool
-gen1_no_candidates_possible(nir_src src)
+/* TraceRay lowering ORs in SkipAABBs when the pipeline has no
+ * intersection shaders, even when the other ray flags vary by lane. */
+static uint32_t
+gen1_required_ray_flags(nir_src src)
 {
-   nir_scalar s = nir_get_scalar(src.ssa, 0);
-   struct gen1_rq_flag_bits bits = gen1_analyze_flags(s);
-   const uint32_t op_cull =
-      SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask;
-   if (!(bits.ones & SpvRayFlagsSkipAABBsKHRMask) ||
-       !(bits.zeros & op_cull))
-      return false;
-   unsigned budget = 32;
-   return gen1_no_nonopaque_triangles_rec(s, &budget);
+   if (nir_src_is_const(src))
+      return nir_src_as_uint(src);
+
+   nir_scalar flags = nir_get_scalar(src.ssa, 0);
+   if (!nir_scalar_is_alu(flags) || nir_scalar_alu_op(flags) != nir_op_ior)
+      return 0;
+
+   uint32_t required = 0;
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar arg = nir_scalar_chase_alu_src(flags, i);
+      if (nir_scalar_is_const(arg))
+         required |= nir_scalar_as_uint(arg);
+   }
+   return required;
 }
 
 static nir_def *
@@ -507,41 +379,18 @@ static nir_def *
 gen1_rq_hw_commits(nir_builder *b, nir_deref_instr *flags)
 {
    return nir_inot(b, nir_test_mask(b, nir_load_deref(b, flags),
-                                    GEN1_RQ_NO_HW_COMMIT_FLAGS));
+                                    GEN1_RQ_SOFTWARE_TRIANGLE_FLAGS));
 }
 
 static nir_def *
-gen1_rq_control(nir_builder *b, nir_def *ray_flags, bool compact)
+gen1_rq_control(nir_builder *b, nir_deref_instr *flags)
 {
-   const uint32_t base = compact ? GEN1_RQ_COMPACT_CONTROL_COMMIT_OPAQUE
-                                 : GEN1_RQ_CONTROL_COMMIT_OPAQUE;
-   nir_def *no_opaque = nir_test_mask(b, ray_flags, SpvRayFlagsNoOpaqueKHRMask);
-   nir_def *opaque = nir_test_mask(b, ray_flags, SpvRayFlagsOpaqueKHRMask);
-   nir_def *cull_opaque =
-      nir_test_mask(b, ray_flags, SpvRayFlagsCullOpaqueKHRMask);
-   nir_def *cull_no_opaque =
-      nir_test_mask(b, ray_flags, SpvRayFlagsCullNoOpaqueKHRMask);
-   nir_def *dual_op_cull = nir_iand(b, cull_opaque, cull_no_opaque);
-   nir_def *skip_tri =
-      nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask);
-
-   nir_def *ctrl = nir_bcsel(b, no_opaque,
-      nir_imm_int(b, base | GEN1_RQ_CONTROL_FORCE_NO_OPAQUE),
-      nir_bcsel(b, opaque,
-         nir_imm_int(b, base | GEN1_RQ_CONTROL_FORCE_OPAQUE),
-         nir_imm_int(b, base)));
-   nir_def *op_cull_bits = nir_bcsel(b, cull_no_opaque,
-      nir_imm_int(b, GEN1_RQ_CONTROL_CULL_NO_OPAQUE),
-      nir_bcsel(b, cull_opaque,
-         nir_imm_int(b, GEN1_RQ_CONTROL_CULL_OPAQUE),
-         nir_imm_int(b, 0)));
-   ctrl = nir_ior(b, ctrl, op_cull_bits);
-   ctrl = nir_bcsel(b, skip_tri,
-      nir_ior_imm(b, ctrl, GEN1_RQ_CONTROL_SKIP_TRIANGLES), ctrl);
-   const uint32_t dual_fallback = compact
-      ? (base | GEN1_RQ_CONTROL_FORCE_NO_OPAQUE | GEN1_RQ_CONTROL_SKIP_TRIANGLES)
-      : GEN1_RQ_CONTROL_QUEUE;
-   return nir_bcsel(b, dual_op_cull, nir_imm_int(b, dual_fallback), ctrl);
+   nir_def *opaque = nir_test_mask(b, nir_load_deref(b, flags), 1);
+   nir_def *commit = nir_bcsel(b, opaque,
+                               nir_imm_int(b, GEN1_RQ_CONTROL_COMMIT_ALL),
+                               nir_imm_int(b, GEN1_RQ_CONTROL_COMMIT_OPAQUE));
+   return nir_bcsel(b, gen1_rq_hw_commits(b, flags), commit,
+                    nir_imm_int(b, GEN1_RQ_CONTROL_QUEUE));
 }
 
 /* Committed values beyond the hit words and distance that a merged hardware
@@ -640,18 +489,15 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
    nir_def *paired=nir_ieq_imm(b,leaf_type,1);
    nir_def *is_box = nir_ieq_imm(b, leaf_type, 5);
    nir_def *ray_flags = nir_load_deref(b, flags);
-   nir_def *dual_op_cull = nir_ieq_imm(b,
-      nir_iand_imm(b, ray_flags,
-                   SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask),
-      SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask);
-   nir_def *skip = nir_ior(b, dual_op_cull, nir_bcsel(b, is_box,
+   nir_def *skip = nir_bcsel(b, is_box,
       nir_test_mask(b, ray_flags, SpvRayFlagsSkipAABBsKHRMask),
-      nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask)));
+      nir_test_mask(b, ray_flags, SpvRayFlagsSkipTrianglesKHRMask));
 
    /* Always reject skipped leaves using the actual type. If all boxes are
     * skipped, only triangles can pass and we need no box entry distance. */
    const bool triangles_only = state->common_flags & SpvRayFlagsSkipAABBsKHRMask;
    nir_def *aabb = triangles_only ? nir_imm_false(b) : is_box;
+   nir_def *triangle = nir_inot(b, aabb);
    nir_def *distance = triangles_only
       ? c.distance
       : nir_bcsel(b, aabb, nir_channel(b, c.barycentrics, 0), c.distance);
@@ -661,15 +507,25 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
    nir_def *interval=nir_iand(b,nir_ior(b,aabb,
       nir_fge(b,distance,nir_load_deref(b,minimum))),nir_fge(b,best,distance));
    nir_push_if(b,nir_iand(b,interval,nir_inot(b,skip)));
-   /* Hardware handles opaque triangle commits, facing culls, single opacity
-    * culls, and SkipTriangles directly. Any surviving candidate here is
-    * guaranteed to be an unculled non-opaque triangle or procedural AABB. */
    nir_def *packet[4],*opaque,*instance_flags;
    gen1_candidate_packet(b,query,lane,&c,paired,aabb,distance,ray_flags,
                          state->cand_fields,packet,&opaque,&instance_flags);
+   nir_def *culled=nir_bcsel(b,opaque,nir_test_mask(b,ray_flags,0x40),nir_test_mask(b,ray_flags,0x80));
+   nir_def *front = nir_ilt_imm(b, nir_channel(b, packet[2], 1), 0);
+   nir_def *facing_culled = nir_bcsel(b, front,
+      nir_test_mask(b, ray_flags, 0x20), nir_test_mask(b, ray_flags, 0x10));
+   culled = nir_ior(b, culled, nir_iand(b, triangle,
+      nir_iand(b, facing_culled, nir_inot(b, nir_test_mask(b, instance_flags, 1)))));
+   nir_push_if(b,nir_inot(b,culled));
+   nir_push_if(b,nir_iand(b,opaque,triangle));
+   for(unsigned i=0;i<4;i++)nir_store_deref(b,result[i],packet[i],15);
+   nir_push_if(b,nir_test_mask(b,ray_flags,4));
+   nir_store_deref(b,active,nir_imm_false(b),1);nir_jump(b,nir_jump_break);
+   nir_pop_if(b,NULL);
+   nir_push_else(b,NULL);
    for(unsigned i=0;i<4;i++)nir_store_deref(b,candidate[i],packet[i],15);
    nir_store_var(b,more,nir_imm_true(b),1);nir_jump(b,nir_jump_break);
-   nir_pop_if(b,NULL);
+   nir_pop_if(b,NULL);nir_pop_if(b,NULL);nir_pop_if(b,NULL);
    nir_push_else(b,NULL);
    nir_def *refill=nir_iadd_imm(b,nir_load_deref(b,refills),1);
    nir_store_deref(b,refills,refill,1);
@@ -1176,7 +1032,7 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
       return false;
 
    bool initialized = false, proceed_observable = false;
-   bool all_no_candidates = true;
+   uint32_t common_flags = UINT32_MAX;
    nir_foreach_function(f, shader) {
       if (!f->impl)
          continue;
@@ -1198,11 +1054,13 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
                return false;
             switch (intr->intrinsic) {
             case nir_intrinsic_rq_initialize:
-               if (intr->src[1].ssa->bit_size != 64)
+               if (intr->src[1].ssa->bit_size != 64 ||
+                   !nir_src_is_const(intr->src[2]) ||
+                   (nir_src_as_uint(intr->src[2]) &
+                    ~AGX3B_GEN1_COMPACT_SAFE_RAY_FLAGS) != 0)
                   return false;
                initialized = true;
-               if (!gen1_no_candidates_possible(intr->src[2]))
-                  all_no_candidates = false;
+               common_flags &= nir_src_as_uint(intr->src[2]);
                break;
             case nir_intrinsic_rq_proceed:
                if (!gen1_is_empty_proceed_loop(intr))
@@ -1223,7 +1081,8 @@ agx3b_nir_ray_query_can_use_compact_scs(const nir_shader *shader,
          }
       }
    }
-   return initialized && (!proceed_observable || all_no_candidates);
+   return initialized &&
+          (!proceed_observable || gen1_only_opaque_triangles(common_flags));
 }
 
 struct gen1_rq_op {
@@ -1261,7 +1120,7 @@ gen1_rq_find_or_add_query(struct util_dynarray *queries,
    unsigned idx = num_queries;
    struct gen1_rq_state state = {
       .query = var,
-      .no_candidates = true,
+      .all_hw_commits = true,
       .common_flags = UINT32_MAX,
    };
    util_dynarray_append(queries, state);
@@ -1328,10 +1187,13 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                gen1_rq_find_or_add_query(&queries, &query_map, root->var);
             switch (intr->intrinsic) {
             case nir_intrinsic_rq_initialize: {
+               const bool compact_inst = !layout->candidates && layout->instance_traversal;
                const bool flags_ok = layout->candidates ||
-                  layout->instance_traversal ||
                   (nir_src_is_const(intr->src[2]) &&
-                   nir_src_as_uint(intr->src[2]) == 1);
+                   (compact_inst
+                       ? ((nir_src_as_uint(intr->src[2]) &
+                           ~AGX3B_GEN1_COMPACT_SAFE_RAY_FLAGS) == 0)
+                       : (nir_src_as_uint(intr->src[2]) == 1)));
                if (!flags_ok ||
                    intr->src[1].ssa->bit_size != 64 ||
                    (!layout->instance_traversal &&
@@ -1376,11 +1238,11 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->cand_fields |= gen1_rq_cand_fields(intr);
       switch (intr->intrinsic) {
       case nir_intrinsic_rq_initialize: {
-         struct gen1_rq_flag_bits bits =
-            gen1_analyze_flags(nir_get_scalar(intr->src[2].ssa, 0));
-         state->common_flags &= bits.ones;
-         if (!gen1_no_candidates_possible(intr->src[2]))
-            state->no_candidates = false;
+         const uint32_t flags = gen1_required_ray_flags(intr->src[2]);
+         state->common_flags &= flags;
+         if (!nir_src_is_const(intr->src[2]) ||
+             (flags & GEN1_RQ_SOFTWARE_TRIANGLE_FLAGS))
+            state->all_hw_commits = false;
          break;
       }
       case nir_intrinsic_rq_confirm_intersection:
@@ -1401,9 +1263,13 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    }
 
    util_dynarray_foreach(&queries, struct gen1_rq_state, state) {
+      if (!state->all_hw_commits)
+         state->cand_fields |= GEN1_RQ_CAND_GEO | GEN1_RQ_CAND_NODE |
+                               GEN1_RQ_CAND_OPAQUE;
       state->needs_candidates = layout->candidates &&
-         (state->uses_candidates ||
-          (state->proceed_observable && !state->no_candidates));
+         (state->uses_candidates || !state->all_hw_commits ||
+          (state->proceed_observable &&
+           !gen1_only_opaque_triangles(state->common_flags)));
       state->flags = nir_local_variable_create(impl,
          gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_flags");
       state->as =
@@ -1628,28 +1494,19 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             savebase,saveindex,.base=288,.format=PIPE_FORMAT_R32_UINT,.component=2);
          if (first_launch)
             nir_pop_if(&b, NULL);
-         nir_def *ray_flags = nir_load_deref(&b, flags);
-         nir_def *cull_mode = nir_iand_imm(&b, nir_ushr_imm(&b, ray_flags, 4), 3);
-         nir_def *no_opaque_flag =
-            nir_test_mask(&b, ray_flags, SpvRayFlagsNoOpaqueKHRMask);
-         nir_def *dual_op_cull = nir_ieq_imm(&b,
-            nir_iand_imm(&b, ray_flags,
-                         SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask),
-            SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask);
-         nir_def *flag16 = nir_iand(&b,
-            nir_test_mask(&b, ray_flags, SpvRayFlagsTerminateOnFirstHitKHRMask),
-            nir_inot(&b, nir_ior(&b, no_opaque_flag, dual_op_cull)));
          nir_def *words[2];
          agx_nir_gen1_ray_core_words(&b,nir_load_deref(&b,origin),
             nir_load_deref(&b,direction),nir_load_deref(&b,tmax),lo,hi,
-            cull_mode,flag16,words);
+            nir_imm_int(&b,0),nir_imm_false(&b),words);
          for(unsigned i=0;i<2;i++)
             nir_store_scs_uniform_agx(&b,words[i],base,index,
                .base=16*i,.format=PIPE_FORMAT_R32_UINT,.component=0);
          nir_def *query_control = layout->candidates
-            ? gen1_rq_control(&b, ray_flags, false)
+            ? gen1_rq_control(&b, flags)
             : (layout->instance_traversal
-                  ? gen1_rq_control(&b, ray_flags, true)
+                  ? nir_bcsel(&b, nir_test_mask(&b, nir_load_deref(&b, flags), 1),
+                              nir_imm_int(&b, GEN1_RQ_COMPACT_CONTROL_COMMIT_ALL),
+                              nir_imm_int(&b, GEN1_RQ_COMPACT_CONTROL_COMMIT_OPAQUE))
                   : nir_imm_int(&b, GEN1_RQ_COMPACT_CONTROL_COMMIT_ALL));
          nir_store_scs_indexed_agx(&b,nir_vec2(&b,query_control,
             nir_load_deref(&b,tmin)),query,lane,.base=0,.component=3);
@@ -1673,7 +1530,6 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             nir_store_deref(&b,active,completed,1);
             gen1_rq_merge_hw_commit(&b,id,query,lane,flags,active,result,state->hw_fields);
             if (!state->needs_candidates) {
-               if (!state->no_candidates) {
                /* No candidate is ever exposed to the shader. If hardware
                 * suspended traversal (e.g. on an ignored AABB or unconfirmed
                 * non-opaque triangle), refill until traversal completes or
@@ -1696,7 +1552,6 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                nir_break_if(&b, nir_inot(&b, nir_load_deref(&b, active)));
                nir_pop_loop(&b, NULL);
                nir_pop_if(&b, NULL);
-               }
                nir_store_deref(&b, active, nir_imm_false(&b), 1);
             }
          } else if (layout->instance_traversal) {

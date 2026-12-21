@@ -329,17 +329,12 @@ main(void)
    check_compact_lowering(RQ_EMPTY_LOOP, 0x0u, 0x0122u, false, false);
    check_compact_lowering(RQ_EMPTY_LOOP, 0x4u | 0x200u, 0x0122u, true, false);
 
-   /* A single Proceed can finish immediately whenever hardware can never
-    * suspend for a candidate: SkipAABB plus Opaque / CullNoOpaque / SkipTriangles
-    * (with NoOpaque clear and not both opacity culls set). */
+   /* A single Proceed can finish immediately only when hardware commits
+    * every triangle and the query skips procedural boxes. */
    check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x201u, 0x4922u, true, false);
    check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x205u, 0x4922u, false, false);
-   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x211u, 0x4922u, false, false);
-   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x280u, 0x00040122u, false, false);
-   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x300u, 0x40000122u, false, false);
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, false);
-   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x203u, false);
-   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x2c1u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x211u, false);
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x0u, true);
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, true);
    check_candidate_fallback(RQ_REINITIALIZED, 0x201u, false);
@@ -352,16 +347,11 @@ main(void)
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x1u, false);
    check_candidate_fallback(RQ_MIXED_TWO_QUERIES, 0x1u, false);
 
-   /* Empty-loop queries never observe Proceed or candidates, so hardware
-    * flags (facing cull, opacity cull, SkipTriangles, NoOpaque, dynamic flags)
-    * all qualify for compact Profile 1. */
-   check_compact_lowering(RQ_EMPTY_LOOP, 0x10u, 0x0122u, false, false);
-   check_compact_lowering(RQ_EMPTY_LOOP, 0x20u, 0x0122u, false, false);
-   check_compact_lowering(RQ_EMPTY_LOOP, 0x40u, 0x00020122u, false, false);
-   check_compact_lowering(RQ_EMPTY_LOOP, 0x80u, 0x00040122u, false, false);
-   check_compact_lowering(RQ_EMPTY_LOOP, 0x100u, 0x40000122u, false, false);
-   check_compact_lowering(RQ_EMPTY_LOOP, 0x2u, 0x9122u, false, false);
-   check_compact_lowering(RQ_EMPTY_LOOP, 0xc0u, 0x40009122u, false, false);
+   /* Dynamic or software-filtered ray flags stay on the 304 B/thread ABI. */
+   check_candidate_fallback(RQ_EMPTY_LOOP, 0x0u, true);
+   const uint32_t software_flags[] = {0x2u, 0x10u, 0x20u, 0x40u, 0x80u, 0x100u};
+   for (unsigned i = 0; i < sizeof(software_flags) / sizeof(software_flags[0]); ++i)
+      check_candidate_fallback(RQ_EMPTY_LOOP, software_flags[i], false);
 
    check_compact_runtime_bodies();
    puts("agx3b_compact_rq: PASS");

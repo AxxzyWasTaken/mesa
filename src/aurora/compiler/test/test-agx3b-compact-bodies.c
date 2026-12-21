@@ -393,13 +393,14 @@ check_program(const struct compact_spec *spec,
                              compact_length);
 }
 
-/* The triangle leaf leaves out its candidate-queue code: the
+/* The triangle leaf leaves out its candidate-queue code: op 335, the
  * enqueue block 450..588 (op 449 branches over it), and the queue-full
  * check 609..617 with the end 626 that closes it. Ops 618..625 between
  * them stay: they pick the leaf action and update the hit word at query
  * offset 260 (mesa#2924). The instance pointers move from 8960/9152 to
  * 2432/2624. */
 static const struct op_range triangle_omit[] = {
+   {335, 335},
    {450, 588},
    {609, 617},
    {626, 626},
