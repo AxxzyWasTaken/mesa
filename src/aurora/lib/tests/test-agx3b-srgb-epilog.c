@@ -161,9 +161,132 @@ same_shape_as_linear(struct agx_fs_epilog_key *key, enum pipe_format srgb,
    return ok;
 }
 
+static bool
+test_scaled_16bit_output_epilog(void)
+{
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
+   };
+   static const struct {
+      const char *name;
+      enum pipe_format rt_format;
+      enum pipe_format scaled_format;
+      bool is_signed;
+   } formats[] = {
+      {"RGBA8_USCALED", PIPE_FORMAT_R8G8B8A8_UINT, PIPE_FORMAT_R8G8B8A8_USCALED,
+       false},
+      {"RGBA8_SSCALED", PIPE_FORMAT_R8G8B8A8_SINT, PIPE_FORMAT_R8G8B8A8_SSCALED,
+       true},
+      {"RGB8_USCALED_padded", PIPE_FORMAT_R8G8B8A8_UINT,
+       PIPE_FORMAT_R8G8B8_USCALED, false},
+      {"RGBA16_USCALED", PIPE_FORMAT_R16G16B16A16_UINT,
+       PIPE_FORMAT_R16G16B16A16_USCALED, false},
+      {"RGBA16_SSCALED", PIPE_FORMAT_R16G16B16A16_SINT,
+       PIPE_FORMAT_R16G16B16A16_SSCALED, true},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool g18g = agx_chip_is_agx3d(chip);
+
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+         for (unsigned half = 0; half < 2; ++half) {
+            struct agx_fs_epilog_key key = {
+               .link.loc_written = BITFIELD_BIT(0),
+               .link.size_32 = half ? 0 : BITFIELD_BIT(0),
+               .link.colour_comps = 0x4,
+               .nr_samples = 1,
+            };
+            agx_fs_epilog_apply_device_policy(chip, &key);
+            memset(key.remap, -1, sizeof(key.remap));
+            key.remap[0] = 0;
+            key.rt_formats[0] = formats[f].rt_format;
+            key.scaled_formats[0] = formats[f].scaled_format;
+            key.blend.rt[0].colormask = 0xf;
+            key.blend.rt[0].mode = agx_pack_blend_standard(
+               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+
+            char name[96];
+            snprintf(name, sizeof(name), "%s %s %ubit scaled epilog",
+                     agx_chip_name(chip), formats[f].name, half ? 16u : 32u);
+
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", name);
+            agx_nir_fs_epilog(&b, &key);
+
+            /* Explicit bit-size check works even in -Db_ndebug=true builds
+             * where nir_validate_shader() is a no-op. */
+            unsigned f2f32_count = 0, f2i_count = 0;
+            nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->op == nir_op_f2f32)
+                     f2f32_count++;
+                  if (alu->op == (formats[f].is_signed ? nir_op_f2i32
+                                                       : nir_op_f2u32))
+                     f2i_count++;
+                  if (alu->op == nir_op_fmin || alu->op == nir_op_fmax) {
+                     const unsigned b0 = alu->src[0].src.ssa->bit_size;
+                     const unsigned b1 = alu->src[1].src.ssa->bit_size;
+                     if (b0 != b1 || b0 != 32 || alu->def.bit_size != 32) {
+                        fprintf(stderr,
+                                "%s: mismatched clamp widths (%u, %u -> %u)\n",
+                                name, b0, b1, alu->def.bit_size);
+                        ralloc_free(b.shader);
+                        return false;
+                     }
+                  }
+               }
+            }
+            if ((half && f2f32_count == 0) || f2i_count == 0) {
+               fprintf(stderr, "%s: missing scaled conversion (f2f32=%u f2i=%u)\n",
+                       name, f2f32_count, f2i_count);
+               ralloc_free(b.shader);
+               return false;
+            }
+
+            nir_validate_shader(b.shader, name);
+
+            if (g18g)
+               agx_preprocess_nir_g18g(b.shader);
+            else
+               agx_preprocess_nir(b.shader);
+
+            struct agx_shader_key backend = {
+               .dev.chip = g18g ? AGX_CHIP_G17G : chip,
+               .dev.encoding = g18g ? AGX_ISA_ENCODING_AGX3C
+                                    : agx_chip_isa_encoding(chip),
+               .dev.emit_agx3d = g18g,
+               .secondary = true,
+               .no_preamble = true,
+            };
+            struct agx_shader_part part = {0};
+            const bool compiled =
+               agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+            free(part.binary);
+            ralloc_free(b.shader);
+            if (!compiled) {
+               fprintf(stderr, "%s: failed to compile\n", name);
+               return false;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
+   if (!test_scaled_16bit_output_epilog())
+      return 1;
+
    struct agx_fs_epilog_key policy = {
       .g17p_tile_formats = true,
       .lower_srgb = true,
