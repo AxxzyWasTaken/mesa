@@ -167,7 +167,7 @@ static void finish_second(struct stream *s){
 static bool
 agx3b_triangle_compact_skip(unsigned j)
 {
-   return j == 335u || (j >= 450u && j <= 588u) || (j >= 609u && j <= 617u) ||
+   return (j >= 450u && j <= 588u) || (j >= 609u && j <= 617u) ||
           j == 626u;
 }
 

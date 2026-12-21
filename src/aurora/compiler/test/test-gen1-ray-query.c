@@ -627,11 +627,12 @@ candidate_field_pruning(void)
    unsigned ld_hw = run_cand_prune_case(0, false, &node_hw);
    unsigned ld_noopaque = run_cand_prune_case(2, false, &node_noopaque);
    unsigned ld_aabb = run_cand_prune_case(0, true, &node_aabb);
-   /* all_hw_commits query reading only primitive_index prunes node SCS (9152)
-    * plus geo/marker/iflags/ids global loads; NoOpaque and candidate_aabb_opaque
-    * must retain them. */
-   CHECK(node_hw == 0 && node_noopaque >= 1 && node_aabb >= 1);
-   CHECK(ld_hw + 3 <= ld_noopaque && ld_hw + 3 <= ld_aabb);
+   /* Queries reading only primitive_index prune node SCS (9152) plus
+    * geo/marker/iflags/ids global loads for both default and NoOpaque rays
+    * because hardware handles opacity/cull filtering; candidate_aabb_opaque
+    * still retains them. */
+   CHECK(node_hw == 0 && node_noopaque == 0 && node_aabb >= 1);
+   CHECK(ld_hw == ld_noopaque && ld_hw + 3 <= ld_aabb);
    printf("Gen1_CAND_PRUNE_PASS hw=(%u,%u) noopaque=(%u,%u) aabb=(%u,%u)\n",
           ld_hw, node_hw, ld_noopaque, node_noopaque, ld_aabb, node_aabb);
 }
@@ -761,7 +762,11 @@ int main(void) {
  single_step_proceed(SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
                      false, false);
  single_step_proceed(SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask |
-                     SpvRayFlagsCullBackFacingTrianglesKHRMask, true, false);
+                     SpvRayFlagsCullBackFacingTrianglesKHRMask, false, false);
+ single_step_proceed(SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
+                     false, false);
+ single_step_proceed(SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask,
+                     true, false);
  candidate_field_pruning();
  hw_commit_merge_accepts_exact_tmax();
  glsl_type_singleton_decref();
