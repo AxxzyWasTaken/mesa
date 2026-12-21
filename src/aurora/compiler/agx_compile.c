@@ -23875,6 +23875,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        agx_graphics_stage(nir->info.stage))
       agx_set_graphics_costs(&preprocess_options);
    preprocess_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
+   if (signed_zero_select)
+      preprocess_options.lower_fminmax_signed_zero = false;
    nir->options = &preprocess_options;
 
    if (shader_quad_control)
@@ -23934,16 +23936,13 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                                       16))
          NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
-      /* Before nir_lower_alu's generic lower_fminmax_signed_zero, on chips with
-       * AGX_CAP_SIGNED_ZERO_MINMAX_SELECT; other chips keep the generic
-       * lowering. The flush policy is agx_nir_lower_fminmax's. */
-      if (signed_zero_select) {
-         /* DXVK and vkd3d-proton mark every float op signed-zero preserving.
-          * Drop the flag where no use can tell -0 from +0, before the min/max
-          * lowering pays for it. */
+      /* On chips with AGX_CAP_SIGNED_ZERO_MINMAX_SELECT, defer
+       * agx_nir_lower_fminmax_signed_zero to agx_run_nir_prelude() (after I/O
+       * lowering, pipeline output no_signed_zero marking, and inter-stage
+       * varying linking) so shaders whose outputs cannot distinguish -0 from +0
+       * fold fmin/fmax into native fsat / fmin/fmax instead of fcmpsel. */
+      if (signed_zero_select)
          NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
-         NIR_PASS(_, nir, agx_nir_lower_fminmax_signed_zero, g17p || m5);
-      }
    }
    NIR_PASS(_, nir, nir_lower_alu);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
@@ -30053,6 +30052,11 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
    nir->options = agx3_options;
 
    if (!pre_preamble_optimized) {
+      if (is_agx3) {
+         NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
+         NIR_PASS(_, nir, agx_nir_lower_fminmax_signed_zero, true);
+         NIR_PASS(_, nir, nir_lower_alu);
+      }
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_printf_buffer,
                nir_metadata_control_flow, (void *)&key->dev);
 

@@ -685,7 +685,7 @@ struct vk_pipeline_precomp_shader {
    blake3_hash cache_key;
 
    mesa_shader_stage stage;
-   bool fs_may_discard;
+   uint32_t fs_hash_hints;
 
    VkShaderCreateFlagsMESA internal_flags;
 
@@ -723,6 +723,68 @@ vk_pipeline_precomp_shader_from_cache_obj(struct vk_pipeline_cache_object *obj)
    return container_of(obj, struct vk_pipeline_precomp_shader, cache_obj);
 }
 
+static uint32_t
+vk_nir_fs_hash_hints(const nir_shader *nir)
+{
+   if (nir == NULL || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return 0;
+
+   uint32_t hints = 0;
+   if (!nir->info.fs.uses_discard &&
+       !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
+      hints |= VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT;
+
+   if (!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
+      hints |= VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT;
+
+   bool may_preserve_sz = false;
+   nir_foreach_function_impl(impl, (nir_shader *)nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                (nir_instr_as_alu(instr)->fp_math_ctrl &
+                 nir_fp_preserve_signed_zero)) {
+               may_preserve_sz = true;
+               break;
+            }
+         }
+         if (may_preserve_sz)
+            break;
+      }
+      if (may_preserve_sz)
+         break;
+   }
+   if (!may_preserve_sz)
+      hints |= VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT;
+
+   uint8_t color_locs = 0;
+   if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR)) {
+      color_locs = 0xff;
+   } else if (!nir->info.io_lowered) {
+      nir_foreach_shader_out_variable(var, (nir_shader *)nir) {
+         if (var->data.location == FRAG_RESULT_COLOR) {
+            color_locs = 0xff;
+            break;
+         }
+         if (var->data.location < FRAG_RESULT_DATA0 ||
+             var->data.location > FRAG_RESULT_DATA7)
+            continue;
+         const struct glsl_type *elem = glsl_without_array(var->type);
+         if (!glsl_type_is_struct_or_ifc(elem) &&
+             !glsl_type_is_float(elem))
+            continue;
+         unsigned slots = glsl_count_attribute_slots(var->type, false);
+         unsigned base = var->data.location - FRAG_RESULT_DATA0;
+         for (unsigned s = 0; s < slots && base + s < 8; s++)
+            color_locs |= BITFIELD_BIT(base + s);
+      }
+   } else {
+      color_locs = (uint8_t)((nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu);
+   }
+   hints |= ((uint32_t)(uint8_t)~color_locs) << VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT;
+   return hints;
+}
+
 static struct vk_pipeline_precomp_shader *
 vk_pipeline_precomp_shader_create(struct vk_device *device,
                                   const void *key_data, size_t key_size,
@@ -758,10 +820,7 @@ vk_pipeline_precomp_shader_create(struct vk_device *device,
 
    shader->stage = nir->info.stage;
    shader->internal_flags = internal_flags;
-   shader->fs_may_discard =
-      nir->info.stage == MESA_SHADER_FRAGMENT &&
-      (nir->info.fs.uses_discard ||
-       (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0);
+   shader->fs_hash_hints = vk_nir_fs_hash_hints(nir);
    shader->rs = *rs;
 
    vk_pipeline_gather_nir_tess_info(nir, &shader->tess);
@@ -790,7 +849,7 @@ vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
 
    blob_write_uint32(blob, shader->stage);
    blob_write_uint64(blob, shader->internal_flags);
-   blob_write_uint8(blob, shader->fs_may_discard);
+   blob_write_uint32(blob, shader->fs_hash_hints);
    blob_write_bytes(blob, &shader->rs, sizeof(shader->rs));
    blob_write_bytes(blob, &shader->tess, sizeof(shader->tess));
    blob_write_uint32(blob, shader->embedded_sampler_count);
@@ -810,7 +869,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
 {
    const mesa_shader_stage stage = blob_read_uint32(blob);
    const VkShaderCreateFlagsMESA internal_flags = blob_read_uint64(blob);
-   const bool fs_may_discard = blob_read_uint8(blob) != 0;
+   const uint32_t fs_hash_hints = blob_read_uint32(blob);
 
    struct vk_pipeline_robustness_state rs;
    blob_copy_bytes(blob, &rs, sizeof(rs));
@@ -848,7 +907,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
 
    shader->stage = stage;
    shader->internal_flags = internal_flags;
-   shader->fs_may_discard = fs_may_discard;
+   shader->fs_hash_hints = fs_hash_hints;
    shader->rs = rs;
    shader->tess = tess;
 
@@ -1693,11 +1752,51 @@ struct vk_graphics_pipeline_compile_info {
 };
 
 static bool
-vk_spirv_fs_may_discard(const uint32_t *code, size_t size)
+vk_spirv_id_in_list(const uint32_t *ids, unsigned count, uint32_t id)
+{
+   for (unsigned i = 0; i < count; i++) {
+      if (ids[i] == id)
+         return true;
+   }
+   return false;
+}
+
+/* Single-pass fail-closed SPIR-V scanner for fragment pipeline-hash hints
+ * (discard/SampleMask, FragDepth, signed-zero preserve, and float color output
+ * locations). Returns 0 on malformed/missing SPIR-V (meaning all features may
+ * be used). */
+uint32_t
+vk_spirv_fs_hash_hints(const uint32_t *code, size_t size)
 {
    if (code == NULL || size < 20 || (size & 3) != 0 ||
        code[0] != SpvMagicNumber)
-      return true;
+      return 0;
+
+   bool may_discard = false;
+   bool writes_depth = false;
+   bool may_preserve_sz = false;
+   bool unknown_color_locs = false;
+
+   uint32_t float_types[32];
+   unsigned n_float_types = 0;
+   uint32_t nonfloat_types[32];
+   unsigned n_nonfloat_types = 0;
+   uint32_t float_out_ptrs[32];
+   unsigned n_float_out_ptrs = 0;
+   uint32_t nonfloat_out_ptrs[32];
+   unsigned n_nonfloat_out_ptrs = 0;
+   uint32_t builtin_ids[32];
+   unsigned n_builtin_ids = 0;
+   struct {
+      uint32_t id;
+      uint32_t loc;
+   } loc_decs[64];
+   unsigned n_loc_decs = 0;
+   struct {
+      uint32_t id;
+      uint32_t ptr_type;
+   } out_vars[32];
+   unsigned n_out_vars = 0;
 
    const size_t nwords = size / 4;
    size_t i = 5;
@@ -1706,66 +1805,213 @@ vk_spirv_fs_may_discard(const uint32_t *code, size_t size)
       const uint32_t word_count = word >> SpvWordCountShift;
       const uint32_t op = word & SpvOpCodeMask;
       if (word_count == 0 || i + word_count > nwords)
-         return true;
+         return 0;
 
-      if (op == SpvOpKill ||
-          op == SpvOpDemoteToHelperInvocation ||
-          op == SpvOpTerminateInvocation)
-         return true;
+      switch (op) {
+      case SpvOpKill:
+      case SpvOpDemoteToHelperInvocation:
+      case SpvOpTerminateInvocation:
+         may_discard = true;
+         break;
 
-      if (op == SpvOpDecorate && word_count >= 4 &&
-          code[i + 2] == SpvDecorationBuiltIn &&
-          code[i + 3] == SpvBuiltInSampleMask)
-         return true;
+      case SpvOpExecutionMode:
+         if (word_count >= 3 &&
+             (code[i + 2] == SpvExecutionModeSignedZeroInfNanPreserve ||
+              code[i + 2] == SpvExecutionModeFPFastMathDefault))
+            may_preserve_sz = true;
+         break;
 
-      if (op == SpvOpMemberDecorate && word_count >= 5 &&
-          code[i + 3] == SpvDecorationBuiltIn &&
-          code[i + 4] == SpvBuiltInSampleMask)
-         return true;
+      case SpvOpExecutionModeId:
+         if (word_count >= 3 &&
+             code[i + 2] == SpvExecutionModeFPFastMathDefault)
+            may_preserve_sz = true;
+         break;
+
+      case SpvOpDecorate:
+         if (word_count >= 3) {
+            const uint32_t target = code[i + 1];
+            const uint32_t dec = code[i + 2];
+            if (dec == SpvDecorationBuiltIn && word_count >= 4) {
+               if (code[i + 3] == SpvBuiltInSampleMask)
+                  may_discard = true;
+               else if (code[i + 3] == SpvBuiltInFragDepth)
+                  writes_depth = true;
+               if (n_builtin_ids < ARRAY_SIZE(builtin_ids))
+                  builtin_ids[n_builtin_ids++] = target;
+               else
+                  unknown_color_locs = true;
+            } else if (dec == SpvDecorationFPFastMathMode) {
+               may_preserve_sz = true;
+            } else if (dec == SpvDecorationLocation && word_count >= 4) {
+               if (n_loc_decs < ARRAY_SIZE(loc_decs)) {
+                  loc_decs[n_loc_decs].id = target;
+                  loc_decs[n_loc_decs].loc = code[i + 3];
+                  n_loc_decs++;
+               } else {
+                  unknown_color_locs = true;
+               }
+            }
+         }
+         break;
+
+      case SpvOpMemberDecorate:
+         if (word_count >= 4) {
+            const uint32_t dec = code[i + 3];
+            if (dec == SpvDecorationBuiltIn && word_count >= 5) {
+               if (code[i + 4] == SpvBuiltInSampleMask)
+                  may_discard = true;
+               else if (code[i + 4] == SpvBuiltInFragDepth)
+                  writes_depth = true;
+            } else if (dec == SpvDecorationLocation) {
+               unknown_color_locs = true;
+            }
+         }
+         break;
+
+      case SpvOpTypeFloat:
+         if (word_count >= 3) {
+            if (n_float_types < ARRAY_SIZE(float_types))
+               float_types[n_float_types++] = code[i + 1];
+            else
+               unknown_color_locs = true;
+         }
+         break;
+
+      case SpvOpTypeInt:
+      case SpvOpTypeBool:
+         if (word_count >= 2 && n_nonfloat_types < ARRAY_SIZE(nonfloat_types))
+            nonfloat_types[n_nonfloat_types++] = code[i + 1];
+         break;
+
+      case SpvOpTypeVector:
+         if (word_count >= 4) {
+            if (vk_spirv_id_in_list(float_types, n_float_types, code[i + 2])) {
+               if (n_float_types < ARRAY_SIZE(float_types))
+                  float_types[n_float_types++] = code[i + 1];
+               else
+                  unknown_color_locs = true;
+            } else if (vk_spirv_id_in_list(nonfloat_types, n_nonfloat_types,
+                                           code[i + 2])) {
+               if (n_nonfloat_types < ARRAY_SIZE(nonfloat_types))
+                  nonfloat_types[n_nonfloat_types++] = code[i + 1];
+            }
+         }
+         break;
+
+      case SpvOpTypePointer:
+         if (word_count >= 4 && code[i + 2] == SpvStorageClassOutput) {
+            if (vk_spirv_id_in_list(float_types, n_float_types, code[i + 3])) {
+               if (n_float_out_ptrs < ARRAY_SIZE(float_out_ptrs))
+                  float_out_ptrs[n_float_out_ptrs++] = code[i + 1];
+               else
+                  unknown_color_locs = true;
+            } else if (vk_spirv_id_in_list(nonfloat_types, n_nonfloat_types,
+                                           code[i + 3])) {
+               if (n_nonfloat_out_ptrs < ARRAY_SIZE(nonfloat_out_ptrs))
+                  nonfloat_out_ptrs[n_nonfloat_out_ptrs++] = code[i + 1];
+            } else {
+               unknown_color_locs = true;
+            }
+         }
+         break;
+
+      case SpvOpVariable:
+         if (word_count >= 4 && code[i + 3] == SpvStorageClassOutput) {
+            if (n_out_vars < ARRAY_SIZE(out_vars)) {
+               out_vars[n_out_vars].ptr_type = code[i + 1];
+               out_vars[n_out_vars].id = code[i + 2];
+               n_out_vars++;
+            } else {
+               unknown_color_locs = true;
+            }
+         }
+         break;
+
+      default:
+         break;
+      }
 
       i += word_count;
    }
 
-   return false;
+   uint8_t color_locs = 0;
+   if (!unknown_color_locs) {
+      for (unsigned v = 0; v < n_out_vars; v++) {
+         const uint32_t id = out_vars[v].id;
+         const uint32_t ptr_type = out_vars[v].ptr_type;
+         if (vk_spirv_id_in_list(builtin_ids, n_builtin_ids, id))
+            continue;
+         if (vk_spirv_id_in_list(nonfloat_out_ptrs, n_nonfloat_out_ptrs,
+                                 ptr_type))
+            continue;
+         if (!vk_spirv_id_in_list(float_out_ptrs, n_float_out_ptrs, ptr_type)) {
+            unknown_color_locs = true;
+            break;
+         }
+         bool found_loc = false;
+         for (unsigned d = 0; d < n_loc_decs; d++) {
+            if (loc_decs[d].id == id) {
+               if (loc_decs[d].loc < 8)
+                  color_locs |= BITFIELD_BIT(loc_decs[d].loc);
+               found_loc = true;
+               break;
+            }
+         }
+         if (!found_loc) {
+            unknown_color_locs = true;
+            break;
+         }
+      }
+   }
+
+   uint32_t hints = 0;
+   if (!may_discard)
+      hints |= VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT;
+   if (!writes_depth)
+      hints |= VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT;
+   if (!may_preserve_sz)
+      hints |= VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT;
+   const uint8_t no_color_locs = unknown_color_locs ? 0u : (uint8_t)~color_locs;
+   hints |= ((uint32_t)no_color_locs) << VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT;
+   return hints;
 }
 
-static bool
-vk_pipeline_stage_fs_may_discard(const struct vk_pipeline_stage *stage)
+static uint32_t
+vk_pipeline_stage_fs_hash_hints(const struct vk_pipeline_stage *stage)
 {
    if (stage->stage != MESA_SHADER_FRAGMENT)
-      return true;
+      return 0;
 
    if (stage->precomp != NULL)
-      return stage->precomp->fs_may_discard;
+      return stage->precomp->fs_hash_hints;
 
    if (stage->create_info == NULL)
-      return true;
+      return 0;
 
    nir_shader *builtin_nir = get_builtin_nir(stage->create_info);
-   if (builtin_nir != NULL) {
-      return builtin_nir->info.fs.uses_discard ||
-             (builtin_nir->info.outputs_written &
-              BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
-   }
+   if (builtin_nir != NULL)
+      return vk_nir_fs_hash_hints(builtin_nir);
 
    VK_FROM_HANDLE(vk_shader_module, module, stage->create_info->module);
    if (module != NULL) {
-      uint32_t cached = p_atomic_read_relaxed(&module->spirv_fs_discard);
+      const uint32_t initialized = BITFIELD_BIT(31);
+      uint32_t cached = p_atomic_read_relaxed(&module->spirv_fs_hints);
       if (cached == 0) {
-         cached = vk_spirv_fs_may_discard((const uint32_t *)module->data,
-                                          module->size) ? 2u : 1u;
-         p_atomic_set(&module->spirv_fs_discard, cached);
+         cached = initialized |
+                  vk_spirv_fs_hash_hints((const uint32_t *)module->data,
+                                         module->size);
+         p_atomic_set(&module->spirv_fs_hints, cached);
       }
-      return cached != 1u;
+      return cached & ~initialized;
    }
 
    const VkShaderModuleCreateInfo *minfo =
       vk_find_struct_const(stage->create_info->pNext,
                            SHADER_MODULE_CREATE_INFO);
    if (minfo != NULL)
-      return vk_spirv_fs_may_discard(minfo->pCode, minfo->codeSize);
+      return vk_spirv_fs_hash_hints(minfo->pCode, minfo->codeSize);
 
-   return true;
+   return 0;
 }
 
 /* Compute all the state necessary for compilation, this includes precomp
@@ -2048,11 +2294,10 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
           (info->part_stages[p] & VK_SHADER_STAGE_FRAGMENT_BIT)) {
          const struct vk_pipeline_stage *fs_stage =
             &info->stages[info->stage_to_index[MESA_SHADER_FRAGMENT]];
-         /* A no-discard hint must still hold when the driver builds its
-          * fragment key from NIR, including writes to SampleMask.
+         /* Fragment hints must still hold when the driver builds its
+          * fragment key from NIR.
           */
-         if (!vk_pipeline_stage_fs_may_discard(fs_stage))
-            hash_hints |= VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT;
+         hash_hints |= vk_pipeline_stage_fs_hash_hints(fs_stage);
       }
 
       blake3_hash state_blake3;

@@ -173,12 +173,43 @@ zero_constant(nir_scalar s)
 static bool
 lower_signed_zero(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   if ((alu->op != nir_op_fmin && alu->op != nir_op_fmax) ||
-       alu->def.bit_size != 32 || alu->def.num_components != 1 ||
-       !nir_alu_instr_is_signed_zero_preserve(alu))
+   if (!nir_alu_instr_is_signed_zero_preserve(alu) ||
+       alu->def.num_components != 1)
       return false;
 
    const bool *ftz_only = data;
+
+   /* Deferring signed-zero fmin/fmax lowering past preprocess lets
+    * nir_opt_algebraic fold fmin(fmax(x, 0.0), 1.0) into fsat(x) while
+    * preserving nir_fp_preserve_signed_zero. When the flag survives to
+    * backend lowering, native fsat (fadd.sat(x, -0.0)) would return -0.0 for
+    * x == -0.0 instead of +0.0, so lower it back to exact signed-zero clamping. */
+   if (alu->op == nir_op_fsat) {
+      b->cursor = nir_before_instr(&alu->instr);
+      b->fp_math_ctrl = alu->fp_math_ctrl;
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *res;
+      if (alu->def.bit_size == 32) {
+         nir_scalar src0 =
+            nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+         nir_def *z = nir_imm_float(b, 0.0f);
+         nir_def *c0 = nir_bcsel(b, nir_flt(b, z, x), x, z);
+         res = nir_fmin_agx(b, c0, nir_imm_float(b, 1.0f));
+         if (needs_flush(b->shader, src0, nir_get_scalar(z, 0), true,
+                         *ftz_only))
+            res = flush(b, res);
+      } else {
+         nir_def *z = nir_imm_floatN_t(b, 0.0, alu->def.bit_size);
+         nir_def *one = nir_imm_floatN_t(b, 1.0, alu->def.bit_size);
+         res = nir_fmin(b, nir_fmax(b, x, z), one);
+      }
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   if ((alu->op != nir_op_fmin && alu->op != nir_op_fmax) ||
+       alu->def.bit_size != 32)
+      return false;
    const bool is_max = alu->op == nir_op_fmax;
    nir_scalar src0 = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
    nir_scalar src1 = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);

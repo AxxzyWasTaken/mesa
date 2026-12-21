@@ -379,3 +379,177 @@ TEST(FminmaxSignedZero, PushOutNegBitExactAndSquaring)
       ralloc_free(b.shader);
    }
 }
+
+TEST(FminmaxSignedZero, DeferredLoweringUsesOutputNoSignedZero)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+
+   for (enum agx_chip chip : chips) {
+      for (bool nsz_out : {false, true}) {
+         /* Vertex stage: store_output reaches agx_run_nir_prelude() directly. */
+         {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_VERTEX, &agx_nir_options, "deferred nsz vs");
+            b.shader->info.io_lowered = true;
+            nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+            nir_def *c0 = nir_fmax(&b, x, nir_imm_float(&b, 0.0f));
+            nir_def_as_alu(c0)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+            nir_def *c1 = nir_fmin(&b, c0, nir_imm_float(&b, 1.0f));
+            nir_def_as_alu(c1)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+
+            nir_intrinsic_instr *st = agx_test_store_output(
+               &b, nir_vec4(&b, c1, c1, c1, c1), nir_imm_int(&b, 0),
+               nir_type_float32, VARYING_SLOT_POS);
+            nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+            sem.no_signed_zero = nsz_out;
+            nir_intrinsic_set_io_semantics(st, sem);
+
+            if (chip == AGX_CHIP_G17S)
+               agx_preprocess_nir_m5_chip(b.shader, chip);
+            else
+               agx_preprocess_nir_native(b.shader, chip);
+            EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+
+            /* Match Borealis VS lowering: run nir_opt_fp_math_ctrl while
+             * store_output carries no_signed_zero, then lower store_output. */
+            nir_opt_fp_math_ctrl(b.shader);
+            nir_function_impl *vimpl = nir_shader_get_entrypoint(b.shader);
+            nir_builder vb = nir_builder_create(vimpl);
+            nir_foreach_block(block, vimpl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_store_output) {
+                     vb.cursor = nir_before_instr(instr);
+                     nir_store_global(&vb, intr->src[0].ssa,
+                                      agx_test_load_preamble(&vb, 1, 64, 2));
+                     nir_instr_remove(instr);
+                  }
+               }
+            }
+
+            struct agx_shader_key key = {};
+            key.dev.encoding = chip == AGX_CHIP_G17S
+                                  ? AGX_ISA_ENCODING_AGX3C
+                                  : AGX_ISA_ENCODING_AGX3B;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.reserved_preamble = 8;
+            struct agx_shader_part out = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+            free(out.binary);
+
+            if (nsz_out) {
+               EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
+               EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
+            } else {
+               EXPECT_EQ(count(b.shader, nir_op_fsat), 0u);
+               EXPECT_GT(count(b.shader, nir_op_flt), 0u);
+            }
+            ralloc_free(b.shader);
+         }
+
+         /* Fragment stage: mark store_output no_signed_zero, run
+          * nir_opt_fp_math_ctrl, then lower store_output -> export_agx as
+          * Borealis does before agx_compile_shader_nir(). */
+         {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "deferred nsz fs");
+            b.shader->info.io_lowered = true;
+            nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+            nir_def *c0 = nir_fmax(&b, x, nir_imm_float(&b, 0.0f));
+            nir_def_as_alu(c0)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+            nir_def *c1 = nir_fmin(&b, c0, nir_imm_float(&b, 1.0f));
+            nir_def_as_alu(c1)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+
+            nir_intrinsic_instr *st = agx_test_store_output(
+               &b, c1, nir_imm_int(&b, 0), nir_type_float32, FRAG_RESULT_DATA0);
+            nir_io_semantics sem = nir_intrinsic_io_semantics(st);
+            sem.no_signed_zero = nsz_out;
+            nir_intrinsic_set_io_semantics(st, sem);
+
+            if (chip == AGX_CHIP_G17S)
+               agx_preprocess_nir_m5_chip(b.shader, chip);
+            else
+               agx_preprocess_nir_native(b.shader, chip);
+            EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+
+            nir_opt_fp_math_ctrl(b.shader);
+            nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+            nir_builder eb = nir_builder_create(impl);
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_store_output) {
+                     eb.cursor = nir_before_instr(instr);
+                     nir_export_agx(&eb, intr->src[0].ssa, .base = 0);
+                     nir_instr_remove(instr);
+                  }
+               }
+            }
+
+            struct agx_shader_key key = {};
+            key.dev.encoding = chip == AGX_CHIP_G17S
+                                  ? AGX_ISA_ENCODING_AGX3C
+                                  : AGX_ISA_ENCODING_AGX3B;
+            key.dev.chip = chip;
+            key.no_preamble = true;
+            key.reserved_preamble = 8;
+            struct agx_shader_part out = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+            free(out.binary);
+
+            if (nsz_out) {
+               EXPECT_GT(count(b.shader, nir_op_fsat), 0u);
+               EXPECT_EQ(count(b.shader, nir_op_flt), 0u);
+            } else {
+               EXPECT_EQ(count(b.shader, nir_op_fsat), 0u);
+               EXPECT_GT(count(b.shader, nir_op_flt), 0u);
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
+/* Compute shaders also defer preserve_signed_zero minmax lowering to
+ * agx_run_nir_prelude() and lower surviving preserve_signed_zero fsat cleanly. */
+TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "deferred compute sz");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *c0 = nir_fmax(&b, x, nir_imm_float(&b, 0.0f));
+      nir_def_as_alu(c0)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *c1 = nir_fmin(&b, c0, nir_imm_float(&b, 1.0f));
+      nir_def_as_alu(c1)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_store_global(&b, c1, agx_test_load_preamble(&b, 1, 64, 2));
+
+      if (chip == AGX_CHIP_G17S)
+         agx_preprocess_nir_m5_chip(b.shader, chip);
+      else
+         agx_preprocess_nir_native(b.shader, chip);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = chip == AGX_CHIP_G17S
+                            ? AGX_ISA_ENCODING_AGX3C
+                            : AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = chip;
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      struct agx_shader_part out = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+      free(out.binary);
+
+      EXPECT_EQ(count(b.shader, nir_op_fsat), 0u);
+      EXPECT_GT(count(b.shader, nir_op_flt), 0u);
+      ralloc_free(b.shader);
+   }
+}

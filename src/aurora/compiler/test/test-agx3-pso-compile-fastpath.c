@@ -72,6 +72,10 @@ test_post_lower_equivalence(void)
    nir_opt_copy_prop(b.shader);
    nir_opt_constant_folding(b.shader);
    nir_opt_dce(b.shader);
+   /* Deduplicate nir_lower_io's fresh 0 constant before splitting ref/fast:
+    * with signed-zero fmax deferred to agx_run_nir_prelude(), nir_opt_move()
+    * otherwise sees CSE'd 0.0 only on the full ref path and reorders channel w. */
+   nir_opt_cse(b.shader);
 
    nir_shader *ref = nir_shader_clone(NULL, b.shader);
    agx_preprocess_nir_native(ref, AGX_CHIP_G17P);

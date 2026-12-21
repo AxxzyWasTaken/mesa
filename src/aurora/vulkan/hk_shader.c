@@ -193,7 +193,16 @@ struct hk_fs_key {
     */
    bool output_interface_later : 1;
 
-   uint8_t pad[3];
+   /** Depth attachment format cannot represent -0.0 (non-float depth). */
+   bool depth_no_signed_zero : 1;
+
+   /** Bitmask of FRAG_RESULT_DATA0..7 locations whose static render-pass
+    * color attachment format cannot distinguish -0.0 from +0.0 (non-float
+    * formats, plus unsigned float R11G11B10_FLOAT and R9G9B9E5_FLOAT).
+    */
+   uint8_t color_no_signed_zero;
+
+   uint8_t pad[1];
 };
 
 struct hk_shader_binary_cache_entry {
@@ -1050,6 +1059,112 @@ hk_populate_fs_key(struct hk_fs_key *key,
    key->output_interface_later =
       !state->cal &&
       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
+
+   if (state->rp && !key->output_interface_later &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) &&
+       vk_render_pass_state_has_attachment_info(state->rp)) {
+      if (!key->discard_color_outputs) {
+         uint8_t nsz_locs = 0;
+         uint8_t sz_locs = 0;
+         for (unsigned rt = 0; rt < state->rp->color_attachment_count; ++rt) {
+            const uint32_t loc = state->cal ? state->cal->color_map[rt] : rt;
+            if (loc >= 8)
+               continue;
+            const VkFormat vk_fmt = state->rp->color_attachment_formats[rt];
+            bool fmt_nsz = false;
+            if (vk_fmt != VK_FORMAT_UNDEFINED) {
+               const enum pipe_format pfmt = vk_format_to_pipe_format(vk_fmt);
+               fmt_nsz = !util_format_is_float(pfmt) ||
+                         pfmt == PIPE_FORMAT_R11G11B10_FLOAT ||
+                         pfmt == PIPE_FORMAT_R9G9B9E5_FLOAT;
+            }
+            if (fmt_nsz)
+               nsz_locs |= BITFIELD_BIT(loc);
+            else
+               sz_locs |= BITFIELD_BIT(loc);
+         }
+         key->color_no_signed_zero = nsz_locs & ~sz_locs;
+      }
+
+      if (state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED) {
+         const enum pipe_format dpfmt =
+            vk_format_to_pipe_format(state->rp->depth_attachment_format);
+         key->depth_no_signed_zero = !util_format_is_float(dpfmt);
+      }
+   }
+}
+
+struct hk_output_nsz_state {
+   uint64_t fs_inputs_read;
+   uint8_t color_nsz;
+   bool depth_nsz;
+   bool last_pre_rast;
+};
+
+static bool
+hk_mark_output_no_signed_zero_instr(nir_builder *b,
+                                    nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const struct hk_output_nsz_state *st = data;
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.no_signed_zero)
+      return false;
+
+   bool nsz = false;
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      if (sem.location == FRAG_RESULT_DEPTH) {
+         nsz = st->depth_nsz;
+      } else if (sem.location == FRAG_RESULT_COLOR) {
+         nsz = st->color_nsz == 0xff &&
+               !(b->shader->info.outputs_read &
+                 BITFIELD64_BIT(FRAG_RESULT_COLOR));
+      } else if (sem.location >= FRAG_RESULT_DATA0 &&
+                 sem.location <= FRAG_RESULT_DATA7) {
+         const unsigned rt = sem.location - FRAG_RESULT_DATA0;
+         if ((st->color_nsz & BITFIELD_BIT(rt)) &&
+             !(b->shader->info.outputs_read & BITFIELD64_BIT(sem.location)))
+            nsz = true;
+      }
+   } else if (st->last_pre_rast &&
+              !b->shader->info.has_transform_feedback_varyings) {
+      if (sem.location == VARYING_SLOT_POS ||
+          sem.location == VARYING_SLOT_PSIZ) {
+         nsz = true;
+      } else if (sem.location == VARYING_SLOT_CLIP_DIST0 ||
+                 sem.location == VARYING_SLOT_CLIP_DIST1 ||
+                 sem.location == VARYING_SLOT_CULL_DIST0 ||
+                 sem.location == VARYING_SLOT_CULL_DIST1) {
+         nsz = !(st->fs_inputs_read & BITFIELD64_BIT(sem.location));
+      }
+   }
+
+   if (!nsz)
+      return false;
+
+   sem.no_signed_zero = 1;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
+static void
+hk_mark_outputs_no_signed_zero(nir_shader *nir, uint8_t color_nsz,
+                               bool depth_nsz, bool last_pre_rast,
+                               uint64_t fs_inputs_read)
+{
+   if (!nir || !nir->info.io_lowered)
+      return;
+   struct hk_output_nsz_state st = {
+      .fs_inputs_read = fs_inputs_read,
+      .color_nsz = color_nsz,
+      .depth_nsz = depth_nsz,
+      .last_pre_rast = last_pre_rast,
+   };
+   if (nir_shader_intrinsics_pass(nir, hk_mark_output_no_signed_zero_instr,
+                                  nir_metadata_all, &st))
+      NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
 }
 
 static bool
@@ -1596,6 +1711,20 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
          key.dynamic_tests = false;
          if (!key.zs_self_dep && !key.dynamic_zs_self_dep)
             key.static_a2c = false;
+      }
+      /* Attachment signed-zero format bits only affect fragment stages that
+       * actually preserve signed zero and write the corresponding depth or
+       * float color outputs. Drop unused bits so render-pass format changes
+       * do not split cached VS/MS and FS compilations. */
+      if (hints & VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT) {
+         key.color_no_signed_zero = 0;
+         key.depth_no_signed_zero = false;
+      } else {
+         if (hints & VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT)
+            key.depth_no_signed_zero = false;
+         key.color_no_signed_zero &=
+            ~(uint8_t)((hints & VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_MASK) >>
+                       VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT);
       }
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
@@ -23693,6 +23822,36 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (!key_tmp.fs.zs_self_dep && !key_tmp.fs.dynamic_zs_self_dep)
             key_tmp.fs.static_a2c = false;
       }
+      if (key_tmp.fs.depth_no_signed_zero || key_tmp.fs.color_no_signed_zero) {
+         bool may_preserve_sz = false;
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_alu &&
+                      (nir_instr_as_alu(instr)->fp_math_ctrl &
+                       nir_fp_preserve_signed_zero)) {
+                     may_preserve_sz = true;
+                     break;
+                  }
+               }
+               if (may_preserve_sz)
+                  break;
+            }
+            if (may_preserve_sz)
+               break;
+         }
+         if (!may_preserve_sz) {
+            key_tmp.fs.depth_no_signed_zero = false;
+            key_tmp.fs.color_no_signed_zero = 0;
+         } else {
+            if (!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
+               key_tmp.fs.depth_no_signed_zero = false;
+            if (!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))) {
+               key_tmp.fs.color_no_signed_zero &=
+                  (uint8_t)((nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu);
+            }
+         }
+      }
       has_key = true;
    } else if (info->stage == MESA_SHADER_VERTEX) {
       hk_populate_vs_key(&key_tmp.vs, state);
@@ -23854,8 +24013,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    if (info->stage == MESA_SHADER_FRAGMENT) {
       hk_prune_unused_fragment_colors(nir, &key_tmp.fs);
-      if (lr_nir)
+      hk_mark_outputs_no_signed_zero(nir, key_tmp.fs.color_no_signed_zero,
+                                     key_tmp.fs.depth_no_signed_zero, false, 0);
+      if (lr_nir) {
          hk_prune_unused_fragment_colors(lr_nir, &key_tmp.fs);
+         hk_mark_outputs_no_signed_zero(lr_nir, key_tmp.fs.color_no_signed_zero,
+                                        key_tmp.fs.depth_no_signed_zero, false,
+                                        0);
+      }
 
       /* After interstage linking, which would drop an input that no
        * previous stage writes, and before the sample lowering. */
@@ -23869,6 +24034,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
                   NULL);
       }
+   } else if (mesa_shader_stage_is_graphics(info->stage) &&
+              (info->next_stage_mask & ~VK_SHADER_STAGE_FRAGMENT_BIT) == 0) {
+      const uint64_t fs_inputs_read =
+         (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) ? ~UINT64_C(0) : 0;
+      hk_mark_outputs_no_signed_zero(nir, 0, false, true, fs_inputs_read);
+      if (lr_nir)
+         hk_mark_outputs_no_signed_zero(lr_nir, 0, false, true, fs_inputs_read);
    }
 
    bool sample_variants = false;
@@ -27827,11 +27999,42 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    struct hk_fs_key color_key;
    hk_populate_fs_key(&color_key, state, dev->dev.chip);
+   const nir_shader *linked_fs = NULL;
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
+         linked_fs = shaders[i];
+         break;
+      }
+   }
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT) {
          hk_prune_unused_fragment_colors(shaders[i], &color_key);
-         if (lr_nirs[i])
+         hk_mark_outputs_no_signed_zero(shaders[i],
+                                        color_key.color_no_signed_zero,
+                                        color_key.depth_no_signed_zero, false,
+                                        0);
+         if (lr_nirs[i]) {
             hk_prune_unused_fragment_colors(lr_nirs[i], &color_key);
+            hk_mark_outputs_no_signed_zero(lr_nirs[i],
+                                           color_key.color_no_signed_zero,
+                                           color_key.depth_no_signed_zero,
+                                           false, 0);
+         }
+      } else if (mesa_shader_stage_is_graphics(shaders[i]->info.stage) &&
+                 (infos[i].next_stage_mask &
+                  ~VK_SHADER_STAGE_FRAGMENT_BIT) == 0) {
+         const uint64_t fs_inputs_read =
+            linked_fs ? linked_fs->info.inputs_read :
+            ((infos[i].next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT)
+                ? ~UINT64_C(0) : 0);
+         hk_mark_outputs_no_signed_zero(shaders[i], 0, false, true,
+                                        fs_inputs_read);
+         if (lr_nirs[i])
+            hk_mark_outputs_no_signed_zero(lr_nirs[i], 0, false, true,
+                                           fs_inputs_read);
+         if (mesh_sw_nirs[i])
+            hk_mark_outputs_no_signed_zero(mesh_sw_nirs[i], 0, false, true,
+                                           fs_inputs_read);
       }
    }
 

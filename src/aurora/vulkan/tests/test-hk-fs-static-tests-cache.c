@@ -9,6 +9,8 @@
 #include "hk_shader.h"
 #include "vk_graphics_state.h"
 #include "vk_shader.h"
+#include "vk_shader_module.h"
+#include "compiler/spirv/spirv.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -236,6 +238,152 @@ main(void)
          CHECK(!hash_eq(d_wr, d_dyn));
          CHECK(!hash_eq(d_ro, d_dyn));
       }
+   }
+
+   /* Verify signed-zero attachment format bits are dropped whenever the FS
+    * does not preserve signed zero or does not write the corresponding depth
+    * or float color outputs, and that VS-only stages never hash FS formats. */
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      pdev.dev.chip = chips[c];
+
+      struct vk_graphics_pipeline_state st_unorm, st_fp16, st_2rt_fp16,
+         st_d24, st_d32;
+      struct vk_vertex_input_state vi2[5];
+      struct vk_input_assembly_state ia2[5];
+      struct vk_rasterization_state rs2[5];
+      struct vk_multisample_state ms2[5];
+      struct vk_depth_stencil_state ds2[5];
+      struct vk_render_pass_state rp2[5];
+      struct vk_color_attachment_location_state cal2[5];
+      struct vk_multiview_state mv2[5];
+
+      init_base_state(&st_unorm, &vi2[0], &ia2[0], &rs2[0], &ms2[0], &ds2[0],
+                      &rp2[0], &cal2[0], &mv2[0]);
+      init_base_state(&st_fp16, &vi2[1], &ia2[1], &rs2[1], &ms2[1], &ds2[1],
+                      &rp2[1], &cal2[1], &mv2[1]);
+      rp2[1].color_attachment_formats[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+      init_base_state(&st_2rt_fp16, &vi2[2], &ia2[2], &rs2[2], &ms2[2],
+                      &ds2[2], &rp2[2], &cal2[2], &mv2[2]);
+      rp2[2].attachments |= MESA_VK_RP_ATTACHMENT_COLOR_BIT(1);
+      rp2[2].color_attachment_count = 2;
+      rp2[2].color_attachment_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
+      rp2[2].color_attachment_formats[1] = VK_FORMAT_R16G16B16A16_SFLOAT;
+      cal2[2].color_map[0] = 0;
+      cal2[2].color_map[1] = 1;
+
+      init_base_state(&st_d24, &vi2[3], &ia2[3], &rs2[3], &ms2[3], &ds2[3],
+                      &rp2[3], &cal2[3], &mv2[3]);
+      rp2[3].depth_attachment_format = VK_FORMAT_X8_D24_UNORM_PACK32;
+
+      init_base_state(&st_d32, &vi2[4], &ia2[4], &rs2[4], &ms2[4], &ds2[4],
+                      &rp2[4], &cal2[4], &mv2[4]);
+      rp2[4].depth_attachment_format = VK_FORMAT_D32_SFLOAT;
+
+      const VkShaderStageFlags vs_fs =
+         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+      /* Without signed-zero preservation, all color & depth formats share key. */
+      const uint32_t no_sz = VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT;
+      blake3_hash a, b, d;
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_unorm, &features,
+                                                 vs_fs, no_sz, a);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_fp16, &features,
+                                                 vs_fs, no_sz, b);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_d24, &features,
+                                                 vs_fs, no_sz, d);
+      CHECK(hash_eq(a, b));
+      CHECK(hash_eq(a, d));
+
+      /* With signed-zero preservation but NO FragDepth write, D24 and D32 share key. */
+      const uint32_t loc0_only =
+         VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT |
+         ((uint32_t)(uint8_t)~BITFIELD_BIT(0) << VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_d24, &features,
+                                                 vs_fs, loc0_only, a);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_d32, &features,
+                                                 vs_fs, loc0_only, b);
+      CHECK(hash_eq(a, b));
+
+      /* 1-RT(UNORM) vs 2-RT(UNORM, FP16) share key when FS writes only loc 0. */
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_unorm, &features,
+                                                 vs_fs, loc0_only, a);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_2rt_fp16, &features,
+                                                 vs_fs, loc0_only, b);
+      CHECK(hash_eq(a, b));
+
+      /* When FS writes loc 0 with signed-zero preservation, UNORM vs FP16 stay distinct. */
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_fp16, &features,
+                                                 vs_fs, loc0_only, b);
+      CHECK(!hash_eq(a, b));
+
+      /* When FS writes FragDepth with signed-zero preservation, D24 vs D32 stay distinct. */
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_d24, &features,
+                                                 vs_fs, 0, a);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_d32, &features,
+                                                 vs_fs, 0, b);
+      CHECK(!hash_eq(a, b));
+
+      /* VS-only partition never hashes FS color or depth formats. */
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_unorm, &features,
+                                                 VK_SHADER_STAGE_VERTEX_BIT, 0, a);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_fp16, &features,
+                                                 VK_SHADER_STAGE_VERTEX_BIT, 0, b);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_d24, &features,
+                                                 VK_SHADER_STAGE_VERTEX_BIT, 0, d);
+      CHECK(hash_eq(a, b));
+      CHECK(hash_eq(a, d));
+   }
+
+   /* Verify vk_spirv_fs_hash_hints() SPIR-V scanner directly. */
+   {
+      const uint32_t spv_simple[] = {
+         SpvMagicNumber, 0x00010500u, 0, 16, 0,
+         (4u << SpvWordCountShift) | SpvOpDecorate, 5, SpvDecorationLocation, 0,
+         (3u << SpvWordCountShift) | SpvOpTypeFloat, 2, 32,
+         (4u << SpvWordCountShift) | SpvOpTypeVector, 3, 2, 4,
+         (4u << SpvWordCountShift) | SpvOpTypePointer, 4, SpvStorageClassOutput, 3,
+         (4u << SpvWordCountShift) | SpvOpVariable, 4, 5, SpvStorageClassOutput,
+      };
+      const uint32_t h_simple = vk_spirv_fs_hash_hints(spv_simple, sizeof(spv_simple));
+      CHECK(h_simple & VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT);
+      CHECK(h_simple & VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT);
+      CHECK(h_simple & VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT);
+      const uint8_t no_locs =
+         (h_simple & VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_MASK) >>
+         VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT;
+      CHECK(no_locs == (uint8_t)~BITFIELD_BIT(0));
+
+      const uint32_t spv_sz_depth[] = {
+         SpvMagicNumber, 0x00010500u, 0, 32, 0,
+         (4u << SpvWordCountShift) | SpvOpExecutionMode, 1,
+            SpvExecutionModeSignedZeroInfNanPreserve, 32,
+         (4u << SpvWordCountShift) | SpvOpDecorate, 5, SpvDecorationLocation, 0,
+         (4u << SpvWordCountShift) | SpvOpDecorate, 9, SpvDecorationLocation, 1,
+         (4u << SpvWordCountShift) | SpvOpDecorate, 10, SpvDecorationBuiltIn,
+            SpvBuiltInFragDepth,
+         (3u << SpvWordCountShift) | SpvOpTypeFloat, 2, 32,
+         (4u << SpvWordCountShift) | SpvOpTypeVector, 3, 2, 4,
+         (4u << SpvWordCountShift) | SpvOpTypePointer, 4, SpvStorageClassOutput, 3,
+         (4u << SpvWordCountShift) | SpvOpVariable, 4, 5, SpvStorageClassOutput,
+         (4u << SpvWordCountShift) | SpvOpTypeInt, 6, 32, 0,
+         (4u << SpvWordCountShift) | SpvOpTypeVector, 7, 6, 4,
+         (4u << SpvWordCountShift) | SpvOpTypePointer, 8, SpvStorageClassOutput, 7,
+         (4u << SpvWordCountShift) | SpvOpVariable, 8, 9, SpvStorageClassOutput,
+         (4u << SpvWordCountShift) | SpvOpTypePointer, 11, SpvStorageClassOutput, 2,
+         (4u << SpvWordCountShift) | SpvOpVariable, 11, 10, SpvStorageClassOutput,
+      };
+      const uint32_t h_sz = vk_spirv_fs_hash_hints(spv_sz_depth, sizeof(spv_sz_depth));
+      CHECK(h_sz & VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT);
+      CHECK(!(h_sz & VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT));
+      CHECK(!(h_sz & VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT));
+      const uint8_t no_locs_sz =
+         (h_sz & VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_MASK) >>
+         VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT;
+      CHECK(no_locs_sz == (uint8_t)~BITFIELD_BIT(0));
+
+      CHECK(vk_spirv_fs_hash_hints(NULL, 0) == 0);
+      CHECK(vk_spirv_fs_hash_hints(spv_simple, 12) == 0);
    }
 
    return 0;
