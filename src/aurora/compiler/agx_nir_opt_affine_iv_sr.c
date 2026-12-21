@@ -72,6 +72,7 @@ struct iv_sr_scratch {
    struct inv_gen_cache inv_cache;
    struct util_dynarray phis;
    struct util_dynarray cands;
+   unsigned max_regs;
 };
 
 static bool
@@ -593,7 +594,8 @@ estimate_loop_peak_halves(nir_function_impl *impl, nir_loop *loop)
 }
 
 static bool
-derived_iv_fits_occupancy(unsigned loop_peak, unsigned derived_added_halves)
+derived_iv_fits_occupancy(unsigned loop_peak, unsigned derived_added_halves,
+                          unsigned max_regs)
 {
    /* Each derived IV keeps original iv/dz live and adds u_phi + du + u_next
     * (+6 halves peak). Never cross an occupancy cliff or enter spilling. */
@@ -602,7 +604,7 @@ derived_iv_fits_occupancy(unsigned loop_peak, unsigned derived_added_halves)
    const unsigned added = derived_added_halves + 6;
    const unsigned base_demand = ALIGN_POT(loop_peak + reserve, align);
    const unsigned post_demand = ALIGN_POT(loop_peak + added + reserve, align);
-   if (base_demand > 248 || post_demand > 248)
+   if (base_demand > max_regs || post_demand > max_regs)
       return false;
 
    const unsigned occ_max =
@@ -2347,7 +2349,8 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
                   loop_peak = estimate_loop_peak_halves(impl, loop);
                   computed_peak = true;
                }
-               if (!derived_iv_fits_occupancy(loop_peak, derived_added_halves))
+               if (!derived_iv_fits_occupancy(loop_peak, derived_added_halves,
+                                              scratch->max_regs))
                   continue;
 
                apply_iv_transform(b, c, loop, pre, header, succ, false, NULL,
@@ -2926,7 +2929,7 @@ cf_list_scan_iv_sr_candidates(struct exec_list *list, struct iv_sr_scan *scan)
 }
 
 bool
-agx_nir_opt_affine_iv_sr(nir_shader *shader)
+agx_nir_opt_affine_iv_sr_for_budget(nir_shader *shader, unsigned max_regs)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, shader) {
@@ -2961,6 +2964,7 @@ agx_nir_opt_affine_iv_sr(nir_shader *shader)
          struct iv_sr_scratch scratch;
          scratch.phis = UTIL_DYNARRAY_INIT;
          scratch.cands = UTIL_DYNARRAY_INIT;
+         scratch.max_regs = max_regs;
          if (inv_gen_init(&scratch.inv_cache, impl->ssa_alloc)) {
             impl_progress =
                process_cf_list(&b, impl, &impl->body, &cf_modified, &scratch);
@@ -2993,4 +2997,10 @@ agx_nir_opt_affine_iv_sr(nir_shader *shader)
       }
    }
    return progress;
+}
+
+bool
+agx_nir_opt_affine_iv_sr(nir_shader *shader)
+{
+   return agx_nir_opt_affine_iv_sr_for_budget(shader, 248u);
 }

@@ -2933,8 +2933,9 @@ agx_emit_store_preamble(agx_builder *b, nir_intrinsic_instr *instr)
     * each word straight from its own register instead, into the same
     * uniform halves, in the same order and at the same program point. */
    nir_alu_instr *pack = nir_def_as_alu_or_null(instr->src[0].ssa);
-   if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && nr == 1 &&
-       vec.size == AGX_SIZE_64 && pack &&
+   if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
+       nr == 1 && vec.size == AGX_SIZE_64 && pack &&
        pack->op == nir_op_pack_64_2x32_split) {
       for (unsigned w = 0; w < 2; ++w) {
          agx_index word = agx_extract_nir_src(b, pack->src[w].src,
@@ -16473,7 +16474,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
-   if (m5 && !g18_scans) {
+   if ((agx3b || m5) && !g18_scans) {
       bool affine_sel = false;
       NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
       if (affine_sel) {
@@ -16487,7 +16488,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
 
       if (has_loops) {
          bool iv_sr = false;
-         NIR_PASS(iv_sr, nir, agx_nir_opt_affine_iv_sr);
+         const unsigned iv_sr_max_regs = agx3b ? 184u : 248u;
+         NIR_PASS(iv_sr, nir, agx_nir_opt_affine_iv_sr_for_budget,
+                  iv_sr_max_regs);
          if (iv_sr) {
             pre_fuse_dirty = true;
             NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -16940,11 +16943,11 @@ pre_preamble:
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
-    * for what it was measured on. On AGX3C (including G18G/AGX3D), keep
-    * byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
+    * for what it was measured on. On AGX3B and AGX3C (including G18G/AGX3D),
+    * keep byte-aligned 8-bit fields for agx_emit_alu()'s direct half-register
     * U8_TO_F path and agx_opt_agx3_normflt_byte_pairs().
     */
-   const bool keep_u8_bytes = m5;
+   const bool keep_u8_bytes = agx3b || m5;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
 
    /* Before optimizing bounds checks, we need to clean up and index defs so
@@ -29009,7 +29012,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const bool had_ra_spills =
          out->ra_spill_ops != 0 || out->ra_spill_bytes != 0;
       const bool m5_rt_fixed_frame =
-         m5_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+         (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE &&
          out->uses_ray_traversal && out->spill_base_B > 0;
       const bool m5_rt_fixed_frame_remat =
          m5_rt_fixed_frame && (step == 0 || !had_ra_spills);
@@ -29502,17 +29505,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* Trial-selected live-width load scheduling for non-spilling AGX3B compute
-    * shaders below max occupancy with pure, non-coherent load blocks: compare
-    * the final post-hoist, post-RA, post-pack schedule at 32, 24, and 16 halves
-    * in flight, keeping a candidate strictly when occupancy improves with zero
-    * spills/scratch, zero extra waits/drains, zero extra loads, and zero lost
-    * independent load-stream overlaps. */
+   /* Trial-selected live-width load scheduling for AGX3B compute shaders with
+    * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
+    * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
+    * strictly when occupancy improves (or spills drop) with zero new spills,
+    * zero extra waits/drains, zero extra loads, and zero lost independent
+    * load-stream overlaps. */
    if (m5_compute && agx3b_main && out->has_pure_load_block &&
        out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
-       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
-       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
-          max_threads) {
+       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
+           max_threads ||
+        agx_spill_ops(&out->stats) > 0)) {
       static const unsigned width_budgets[] = {32u, 24u, 16u};
       for (unsigned step = 0; step < 2; ++step) {
          const unsigned cur_gprs = out->nr_gprs;
@@ -29520,23 +29523,25 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             agx_occupancy_for_register_count(cur_gprs).max_threads;
          const unsigned cur_spills = agx_spill_ops(&out->stats);
          const unsigned cur_scratch = agx_effective_scratch_B(out);
-         if (cur_threads >= max_threads || cur_spills > 0 || cur_scratch > 0)
+         if (cur_threads >= max_threads && cur_spills == 0)
             break;
 
          unsigned next_target = 0;
          unsigned remat_target = 0;
-         const unsigned next =
-            agx_max_registers_for_occupancy(cur_threads + 1);
-         if (next && cur_gprs > next) {
-            if (cur_gprs - next <= 24u)
-               next_target = next;
-            const unsigned max_remat_delta =
-               (!out->uses_ray_traversal &&
-                out->stats.texture_operations == 0)
-                  ? 16u
-                  : 24u;
-            if (cur_gprs - next <= max_remat_delta)
-               remat_target = next;
+         if (cur_threads < max_threads && cur_spills == 0 && cur_scratch == 0) {
+            const unsigned next =
+               agx_max_registers_for_occupancy(cur_threads + 1);
+            if (next && cur_gprs > next) {
+               if (cur_gprs - next <= 24u)
+                  next_target = next;
+               const unsigned max_remat_delta =
+                  (!out->uses_ray_traversal &&
+                   out->stats.texture_operations == 0)
+                     ? 16u
+                     : 24u;
+               if (cur_gprs - next <= max_remat_delta)
+                  remat_target = next;
+            }
          }
 
          const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
@@ -29590,10 +29595,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      agx_occupancy_for_register_count(info.nr_gprs).max_threads;
                   const unsigned cand_spills = agx_spill_ops(&info.stats);
                   const unsigned cand_scratch = agx_effective_scratch_B(&info);
-                  const bool tier_win = cand_threads > cur_threads;
+                  const bool tier_or_spill_win =
+                     cand_threads > cur_threads ||
+                     (cand_threads == cur_threads && cand_spills < cur_spills);
                   const bool no_new_spills =
-                     cand_spills == 0 && info.stats.spills == 0 &&
-                     info.stats.fills == 0 && cand_scratch == 0;
+                     cand_spills <= cur_spills &&
+                     info.stats.spills <= out->stats.spills &&
+                     info.stats.fills <= out->stats.fills &&
+                     cand_scratch <= cur_scratch &&
+                     (cur_spills > 0 || (cand_spills == 0 && cand_scratch == 0));
                   const bool no_extra_waits =
                      info.stats.carriers <= out->stats.carriers &&
                      info.stats.cf_drains <= out->stats.cf_drains &&
@@ -29607,7 +29617,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                   const bool size_ok =
                      info.stats.instrs <= out->stats.instrs + air_slack &&
                      info.stats.native <= out->stats.native + native_slack;
-                  take = tier_win && no_new_spills && no_extra_waits &&
+                  take = tier_or_spill_win && no_new_spills && no_extra_waits &&
                          no_extra_loads && streams_ok && size_ok;
                }
 

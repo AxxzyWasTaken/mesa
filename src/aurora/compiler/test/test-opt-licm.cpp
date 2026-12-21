@@ -1887,7 +1887,8 @@ TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
    };
    const Case cases[] = {
       {AGX_ISA_ENCODING_AGX3C, false, true},
-      {AGX_ISA_ENCODING_AGX3B, false, false},
+      {AGX_ISA_ENCODING_AGX3B, false, true},
+      {AGX_ISA_ENCODING_AGX2, false, false},
       {AGX_ISA_ENCODING_AGX3C, true, false},
    };
 

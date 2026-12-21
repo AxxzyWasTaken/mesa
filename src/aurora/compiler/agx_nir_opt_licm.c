@@ -2071,7 +2071,10 @@ simulate_shader_licm(nir_shader *shader, enum agx_isa_encoding encoding,
          eff_encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
       unsigned impl_limit = MIN2(budget, max_file);
       if (cap_rt_compute && !impl->function->is_preamble)
-         impl_limit = MIN2(impl_limit, AGX_M5_RT_REGISTER_BUDGET);
+         impl_limit = MIN2(impl_limit,
+                           eff_encoding == AGX_ISA_ENCODING_AGX3B
+                              ? AGX_AGX3B_RT_REGISTER_BUDGET
+                              : AGX_M5_RT_REGISTER_BUDGET);
       scan_shader_ra_props(&est, impl, &impl_limit);
 
       /* Speculative direct-body hoisting leaves explicit backend RA headroom
@@ -3077,7 +3080,10 @@ cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
       encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
    unsigned impl_limit = MIN2(budget, max_file);
    if (cap_rt_compute && !impl->function->is_preamble)
-      impl_limit = MIN2(impl_limit, AGX_M5_RT_REGISTER_BUDGET);
+      impl_limit = MIN2(impl_limit,
+                        encoding == AGX_ISA_ENCODING_AGX3B
+                           ? AGX_AGX3B_RT_REGISTER_BUDGET
+                           : AGX_M5_RT_REGISTER_BUDGET);
    scan_shader_ra_props(&est, impl, &impl_limit);
 
    const unsigned limit = ROUND_DOWN_TO(MIN2(impl_limit, max_file), est.align);
@@ -3612,7 +3618,10 @@ agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
          encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
       unsigned impl_limit = MIN2(budget, max_file);
       if (cap_rt_compute && !impl->function->is_preamble)
-         impl_limit = MIN2(impl_limit, AGX_M5_RT_REGISTER_BUDGET);
+         impl_limit = MIN2(impl_limit,
+                           encoding == AGX_ISA_ENCODING_AGX3B
+                              ? AGX_AGX3B_RT_REGISTER_BUDGET
+                              : AGX_M5_RT_REGISTER_BUDGET);
       scan_shader_ra_props(&est, impl, &impl_limit);
 
       unsigned func_base = 0;

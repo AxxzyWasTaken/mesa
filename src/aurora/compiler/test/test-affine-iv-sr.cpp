@@ -1521,3 +1521,73 @@ TEST(AffineIvSr, MultiLoopGenCacheReuseAndHeapGrowth)
    EXPECT_EQ(total_ffma, 0u);
    ralloc_free(b.shader);
 }
+
+/* Derived IVs must obey the caller-supplied register-file budget (e.g. 184
+ * halves on AGX3B's 192-half file vs 248 halves on AGX3C's 256-half file). */
+TEST(AffineIvSr, DerivedIvRespectsCustomRegisterBudget)
+{
+   for (unsigned budget : {248u, 184u}) {
+      SCOPED_TRACE(testing::Message() << "budget=" << budget);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "derived_iv_budget");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *x0 = nir_u2f32(&b, nir_channel(&b, lid, 0));
+      nir_def *dx = nir_fmul_imm(&b, x0, 0.01f);
+      /* Divergent runtime scale -> cannot uniform-version, must test do_derived. */
+      nir_def *div_scale = nir_u2f32(&b, nir_channel(&b, lid, 1));
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      /* Keep 90 scalar f32 values (180 halves + ~6 loop state + 8 reserve =
+       * ~194 -> base_demand 200, post_demand 200..208 <= 208 occ tier) live
+       * across the loop: fits AGX3C's 248-half budget, exceeds AGX3B's 184-half
+       * budget. */
+      const unsigned n_live = 90u;
+      nir_def *live[90];
+      nir_def *cur = x0;
+      for (unsigned i = 0; i < n_live; ++i) {
+         cur = nir_fadd_imm(&b, nir_fmul(&b, cur, div_scale), (float)(i + 1));
+         live[i] = cur;
+      }
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *x_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&x_phi->instr, &x_phi->def, 1, 32);
+      nir_phi_instr_add_src(x_phi, pre, x0);
+      nir_def *x = &x_phi->def;
+
+      nir_def *u0 = nir_fmul(&b, div_scale, x);
+      nir_def *u1 = nir_fmul(&b, div_scale, nir_fadd(&b, x, dx));
+      nir_def *u2 =
+         nir_fmul(&b, div_scale, nir_ffma(&b, dx, nir_imm_float(&b, 2.0f), x));
+      nir_def *u3 =
+         nir_fmul(&b, div_scale, nir_ffma(&b, dx, nir_imm_float(&b, 3.0f), x));
+      nir_store_global(&b, nir_vec4(&b, u0, u1, u2, u3), ptr, .align_mul = 16);
+
+      nir_def *x_next = nir_ffma(&b, dx, nir_imm_float(&b, 4.0f), x);
+      nir_def *x_ok = nir_flt(
+         &b, nir_fabs(&b, nir_fadd(&b, x_next, nir_imm_float(&b, -0.5f))),
+         nir_imm_float(&b, 0.5f));
+      nir_push_if(&b, nir_inot(&b, x_ok));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_phi_instr_add_src(x_phi, nir_cursor_current_block(b.cursor), x_next);
+      nir_instr_insert(nir_before_block(header), &x_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *sum = x;
+      for (unsigned i = 0; i < n_live; ++i)
+         sum = nir_fadd(&b, sum, live[i]);
+      nir_store_global(&b, sum, ptr, .align_mul = 4);
+
+      clean_nir(b.shader);
+      bool changed = agx_nir_opt_affine_iv_sr_for_budget(b.shader, budget);
+      clean_nir(b.shader);
+      EXPECT_EQ(changed, budget == 248u);
+      nir_validate_shader(b.shader, "derived iv budget");
+      ralloc_free(b.shader);
+   }
+}
