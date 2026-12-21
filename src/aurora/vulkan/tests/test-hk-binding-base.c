@@ -1187,7 +1187,7 @@ check_no_speculate_unbounded_loads(void)
          CHECK(hk_nir_lower_descriptors_ex(
             b.shader, &vk_robustness_disabled, 0, NULL, false, false, false,
             false, 0, false, false, false, false, false, false, false,
-            soft_fault, false));
+            soft_fault, false, false));
          NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_offset_loads,
                   nir_metadata_control_flow, NULL);
          NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_root_and_sets,
@@ -1243,7 +1243,7 @@ check_no_speculate_unbounded_loads(void)
          CHECK(hk_nir_lower_descriptors_ex(
             b.shader, &vk_robustness_disabled, 0, NULL, false, false, false,
             false, 0, false, false, false, false, false, false, false,
-            soft_fault, false));
+            soft_fault, false, false));
          NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_offset_loads,
                   nir_metadata_control_flow, NULL);
          NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_root_and_sets,
@@ -1325,7 +1325,7 @@ check_no_speculate_unbounded_loads(void)
             struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
             CHECK(hk_nir_lower_descriptors_ex(
                b.shader, &rs, 1, layouts, false, false, false, false, 0, false,
-               false, false, false, false, false, false, soft_fault, false));
+               false, false, false, false, false, false, soft_fault, false, false));
             NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
                      lower_offset_loads, nir_metadata_control_flow, NULL);
             NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
@@ -1401,7 +1401,7 @@ check_no_speculate_unbounded_loads(void)
          struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
          CHECK(hk_nir_lower_descriptors_ex(
             b.shader, &rs, 1, layouts, false, false, false, false, 0, false,
-            false, false, false, false, false, false, soft_fault, false));
+            false, false, false, false, false, false, soft_fault, false, false));
          NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_offset_loads,
                   nir_metadata_control_flow, NULL);
          NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_root_and_sets,
