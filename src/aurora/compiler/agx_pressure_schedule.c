@@ -10206,6 +10206,75 @@ schedule_ray_depths(agx_block *block, agx_instr *first,
    list_addtail(&ops[5]->link, &first->link);
 }
 
+/* Once the two exits are joined, the hit reduction and bounds checks
+ * are independent scalar work in the same block. Interleave them on the
+ * short interior steps. Start reducing earlier hits before consuming the
+ * last sample, then fill the compare chain with bounds arithmetic.
+ */
+bool
+agx_interleave_ray_checks(agx_block *block, agx_instr *first)
+{
+   static const enum agx_opcode shape[] = {
+      /* Four hits, their absolute values and the minimum distance. */
+      AGX_OPCODE_FFMA, AGX_OPCODE_FFMA, AGX_OPCODE_FFMA, AGX_OPCODE_FADD,
+      AGX_OPCODE_FFMA, AGX_OPCODE_FADD, AGX_OPCODE_FADD, AGX_OPCODE_FFMA,
+      AGX_OPCODE_FCMPSEL, AGX_OPCODE_FADD, AGX_OPCODE_FCMPSEL,
+      AGX_OPCODE_FADD, AGX_OPCODE_FCMPSEL, AGX_OPCODE_FCMP,
+      /* Bounds on the next point. */
+      AGX_OPCODE_MOV_IMM, AGX_OPCODE_IADD, AGX_OPCODE_ICMP,
+      AGX_OPCODE_ICMPSEL, AGX_OPCODE_FFMA,
+   };
+   static const uint8_t order[] = {
+      0, 1, 5, 2, 3, 4, 6, 11, 8, 7, /* First minimum, then last hit */
+      15, 9, 14, 16, 10, 17, 12, 18, 13, /* Alternate bounds and hits */
+   };
+   static_assert(ARRAY_SIZE(order) == ARRAY_SIZE(shape), "Incomplete step");
+
+   agx_instr *ops[ARRAY_SIZE(shape)];
+   struct list_head *pos = &first->link;
+   for (unsigned i = 0; i < ARRAY_SIZE(shape); ++i, pos = pos->next) {
+      if (pos == &block->instructions)
+         return false;
+
+      agx_instr *I = list_entry(pos, agx_instr, link);
+      if (I->op != shape[i])
+         return false;
+
+      if (I->op == AGX_OPCODE_MOV_IMM) {
+         if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].memory || agx_channels(I->dest[0]) != 1 ||
+             I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+             I->agx3_tex_coord_start)
+            return false;
+      } else if (!remat_chain_is_pure_alu(I, false)) {
+         return false;
+      }
+      ops[i] = I;
+   }
+
+   /* An opcode match alone does not guarantee independence. Check every
+    * reversed pair against SSA before touching the list.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      agx_instr *I = ops[order[i]];
+      for (unsigned j = i + 1; j < ARRAY_SIZE(order); ++j) {
+         if (order[j] > order[i])
+            continue;
+         agx_foreach_ssa_src(I, s) {
+            if (I->src[s].value == ops[order[j]]->dest[0].value)
+               return false;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      agx_instr *I = ops[order[i]];
+      list_del(&I->link);
+      list_addtail(&I->link, pos);
+   }
+   return true;
+}
+
 /* The first sample of a ray step is immediately consumed even though the
  * next point and bounds depend only on loop inputs. Move pure scalar work
  * into that gap. Keep both exits and all texture operations in place. */
@@ -10308,6 +10377,8 @@ agx_fill_ray_step(agx_context *ctx, unsigned rays)
          schedule_ray_depths(block, first, result);
 
       if (join_ray_checks(ctx, block, mid, tail)) {
+         if (amount == 1 && count == ARRAY_SIZE(prefix))
+            agx_interleave_ray_checks(block, first);
          progress = true;
       }
    }
