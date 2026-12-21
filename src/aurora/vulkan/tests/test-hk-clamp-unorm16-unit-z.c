@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-#undef NDEBUG
-#include <assert.h>
+/* Match the NIR library's build mode when including nir_builder.h.
+ * CHECK below still evaluates every test assertion in release builds. */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -12,6 +12,14 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "hk_instance.h"
+
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
 
 static nir_def *
 decode_unorm16_fma(nir_builder *b, nir_def *u, uint32_t scale_bits)
@@ -82,11 +90,11 @@ test_fma_form(void)
    nir_def *z = nir_fsqrt(&b, rad);
    nir_store_global(&b, z, nir_imm_int64(&b, 0x1000), .write_mask = 1);
 
-   assert(agx_nir_clamp_unorm16_unit_z(b.shader));
+   CHECK(agx_nir_clamp_unorm16_unit_z(b.shader));
    nir_validate_shader(b.shader, "fma_form");
-   assert(count_clamped_fsqrt(b.shader) == 1);
+   CHECK(count_clamped_fsqrt(b.shader) == 1);
    /* Re-running must be idempotent. */
-   assert(!agx_nir_clamp_unorm16_unit_z(b.shader));
+   CHECK(!agx_nir_clamp_unorm16_unit_z(b.shader));
    ralloc_free(b.shader);
 }
 
@@ -116,9 +124,9 @@ test_unfused_and_sum_forms(void)
    nir_store_global(&b, nir_fadd(&b, z1, z2), nir_imm_int64(&b, 0x1000),
                     .write_mask = 1);
 
-   assert(agx_nir_clamp_unorm16_unit_z(b.shader));
+   CHECK(agx_nir_clamp_unorm16_unit_z(b.shader));
    nir_validate_shader(b.shader, "unfused_forms");
-   assert(count_clamped_fsqrt(b.shader) == 2);
+   CHECK(count_clamped_fsqrt(b.shader) == 2);
    ralloc_free(b.shader);
 }
 
@@ -155,9 +163,9 @@ test_non_matching(void)
    nir_store_global(&b, nir_fadd(&b, nir_fadd(&b, z_bad, z_sat), z_half),
                     nir_imm_int64(&b, 0x1000), .write_mask = 1);
 
-   assert(!agx_nir_clamp_unorm16_unit_z(b.shader));
+   CHECK(!agx_nir_clamp_unorm16_unit_z(b.shader));
    nir_validate_shader(b.shader, "non_matching");
-   assert(count_clamped_fsqrt(b.shader) == 0);
+   CHECK(count_clamped_fsqrt(b.shader) == 0);
    ralloc_free(b.shader);
 }
 
@@ -182,7 +190,7 @@ test_vec2_partial_and_late_form(void)
    nir_def *z = nir_fsqrt(&b, swz);
    nir_store_global(&b, z, nir_imm_int64(&b, 0x1000), .write_mask = 3);
 
-   assert(agx_nir_clamp_unorm16_unit_z(b.shader));
+   CHECK(agx_nir_clamp_unorm16_unit_z(b.shader));
    nir_validate_shader(b.shader, "vec2_and_late");
 
    /* Verify channel 0 was left unclamped and channel 1 got fmax(..., 0.0). */
@@ -199,13 +207,13 @@ test_vec2_partial_and_late_form(void)
                nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
             nir_scalar c1 = nir_scalar_chase_movs(
                nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[1]));
-            assert(!nir_scalar_is_alu(c0) || nir_scalar_alu_op(c0) != nir_op_fmax);
-            assert(nir_scalar_is_alu(c1) && nir_scalar_alu_op(c1) == nir_op_fmax);
+            CHECK(!nir_scalar_is_alu(c0) || nir_scalar_alu_op(c0) != nir_op_fmax);
+            CHECK(nir_scalar_is_alu(c1) && nir_scalar_alu_op(c1) == nir_op_fmax);
             checked = true;
          }
       }
    }
-   assert(checked);
+   CHECK(checked);
    ralloc_free(b.shader);
 }
 
@@ -226,9 +234,9 @@ test_after_agx_preprocess(void)
    nir_store_global(&b, z, nir_imm_int64(&b, 0x1000), .write_mask = 1);
 
    agx_preprocess_nir_m5_defer_idiv_chip(b.shader, AGX_CHIP_G17C);
-   assert(agx_nir_clamp_unorm16_unit_z(b.shader));
+   CHECK(agx_nir_clamp_unorm16_unit_z(b.shader));
    nir_validate_shader(b.shader, "after_preprocess");
-   assert(count_clamped_fsqrt(b.shader) == 1);
+   CHECK(count_clamped_fsqrt(b.shader) == 1);
    ralloc_free(b.shader);
 }
 
@@ -278,10 +286,10 @@ test_fdiv_end_to_end_compile(bool enable_clamp)
 
    struct agx_shader_part part = {0};
    nir_shader *optimized = NULL;
-   assert(agx_compile_shader_nir_capture_ex(b.shader, &key, &part, NULL,
-                                            &optimized));
-   assert(optimized != NULL);
-   assert(count_clamped_fsqrt_ex(optimized, true) == (enable_clamp ? 1u : 0u));
+   CHECK(agx_compile_shader_nir_capture_ex(b.shader, &key, &part, NULL,
+                                           &optimized));
+   CHECK(optimized != NULL);
+   CHECK(count_clamped_fsqrt_ex(optimized, true) == (enable_clamp ? 1u : 0u));
 
    free(part.binary);
    ralloc_free(optimized);
@@ -297,7 +305,7 @@ check_drirc_option(const char *app_name, bool expect_clamp)
       .applicationName = app_name,
    };
    hk_parse_dri_options(&instance.drirc, &params);
-   assert(instance.drirc.misc.clamp_unorm16_unit_z_sqrt == expect_clamp);
+   CHECK(instance.drirc.misc.clamp_unorm16_unit_z_sqrt == expect_clamp);
    driDestroyOptionCache(&instance.drirc.options);
    driDestroyOptionInfo(&instance.drirc.available_options);
 }
