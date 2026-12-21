@@ -985,6 +985,40 @@ check_m5_plan_schedule(void)
                                   HK_AGX3_PLAN_FUSED_MAX_NODES, true));
    }
 
+   /* A TLAS with 4096 leaves still needs only one greedy wave. From
+    * 4097 leaves on, the encoder uses five direct phases instead. */
+   const uint32_t tlas_leaves[] = {384, 385, 4096, 4097, 32769, 65536};
+   const VkBuildAccelerationStructureFlagsKHR compact =
+      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
+      const uint32_t n = tlas_leaves[i];
+      const bool large = n > 4096;
+      for (unsigned f = 0; f < ARRAY_SIZE(static_flags); ++f) {
+         const VkBuildAccelerationStructureFlagsKHR flags = static_flags[f] | compact;
+         const VkBuildAccelerationStructureFlagsKHR plan = hk_m5_plan_encode_flags(
+            VK_GEOMETRY_TYPE_INSTANCES_KHR, n, flags);
+         assert(plan == (large ? (fast_build | compact) : flags));
+         const struct hk_m5_plan_schedule s =
+            hk_m5_schedule_plan(n, n <= 384, hk_m5_plan_use_binary_collapse(plan));
+         if (large) {
+            assert(s.count == 5 && s.phase[2] == HK_M5_PLAN_CLASSIFY &&
+                   s.phase[3] == HK_M5_PLAN_EMIT && s.phase[4] == HK_M5_PLAN_FINISH);
+         } else if (n == 4096) {
+            assert(s.count == 5 && s.phase[2] == HK_M5_PLAN_PREFIX &&
+                   s.phase[3] == HK_M5_PLAN_EXPAND && s.phase[4] == HK_M5_PLAN_DRAIN);
+         }
+         assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_TRIANGLES_KHR, n,
+                                        flags) == flags);
+         assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_AABBS_KHR, n, flags) ==
+                flags);
+      }
+      assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_INSTANCES_KHR, n,
+                                     fast_build) == fast_build);
+      for (unsigned f = 0; f < ARRAY_SIZE(upd_flags); ++f)
+         assert(hk_m5_plan_encode_flags(VK_GEOMETRY_TYPE_INSTANCES_KHR, n,
+                                        upd_flags[f]) == upd_flags[f]);
+   }
+
    const uint32_t leaves[] = {513, 4096, 4097, 32769, 262145, 2097153, UINT32_MAX};
    const unsigned waves[] = {1, 1, 2, 3, 4, 5, 5};
    for (unsigned i = 0; i < ARRAY_SIZE(leaves); i++) {

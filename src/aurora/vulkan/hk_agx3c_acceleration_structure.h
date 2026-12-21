@@ -108,6 +108,7 @@ enum hk_m5_plan_phase {
 };
 
 #define HK_M5_MAX_PARALLEL_WAVES 5
+#define HK_M5_PLAN_PREFIX_CAPACITY (8u * 8u * 8u)
 
 struct hk_m5_plan_schedule {
    uint8_t count;
@@ -123,6 +124,27 @@ hk_m5_plan_use_binary_collapse(VkBuildAccelerationStructureFlagsKHR build_flags)
    return (build_flags &
            (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
             VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)) != 0;
+}
+
+/* Above one parallel expansion (512 * 8 leaves), the greedy planner
+ * needs at least seven phases, including an indirect expansion for each
+ * wave and a single-workgroup drain. Bound large TLAS builds to the five
+ * direct phases of binary collapse. Leave BLAS topology and pairing alone.
+ *
+ * Only the private encoding push and its host schedule see this hint. The
+ * common IR builder, Morton sort and retained metadata use the API flags.
+ */
+static inline VkBuildAccelerationStructureFlagsKHR
+hk_m5_plan_encode_flags(VkGeometryTypeKHR geometry_type, uint32_t leaves,
+                        VkBuildAccelerationStructureFlagsKHR flags)
+{
+   if (geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+       leaves <= HK_M5_PLAN_PREFIX_CAPACITY * 8u ||
+       hk_m5_plan_use_binary_collapse(flags))
+      return flags;
+
+   return (flags & ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) |
+          VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
 }
 
 /* Pair adjacent triangles only on multi-dispatch static trace-oriented BLASes.
@@ -147,8 +169,8 @@ hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes, bool pairs)
 
 /* Schedule each build independently. Round i of all schedules shares one
  * barrier. Updatable and PREFER_FAST_BUILD plans use the fixed parallel
- * binary-collapse schedule; larger static trace-oriented plans run greedy
- * BVH8 expansion in parallel waves and drain any remaining skewed subtrees.
+ * binary-collapse schedule, as do large TLASes. Other static builds run
+ * greedy BVH8 expansion and drain any remaining skewed subtrees.
  */
 static inline struct hk_m5_plan_schedule
 hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
@@ -167,7 +189,7 @@ hk_m5_schedule_plan(uint32_t leaves, bool fused, bool use_binary_collapse)
    }
 
    /* One workgroup can process the first three frontiers (1, 8, 64). */
-   uint32_t capacity = 8 * 8 * 8;
+   uint32_t capacity = HK_M5_PLAN_PREFIX_CAPACITY;
    if (leaves <= capacity) {
       s.phase[s.count++] = HK_M5_PLAN_DRAIN;
       return s;
