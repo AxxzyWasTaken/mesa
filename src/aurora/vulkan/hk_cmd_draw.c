@@ -4423,15 +4423,23 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
           att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
           !(render->color_written & BITFIELD_BIT(i))) {
          atts[i].imageView = VK_NULL_HANDLE;
-         bg_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         bg_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
          elide |= BITFIELD_BIT(i);
-      } else if (att->iview && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+      } else if (att->iview &&
+                 (att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                  (!hal300 && att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)) &&
                  ((render->color_covered | candidate) & BITFIELD_BIT(i))) {
          /* The first draw overwrites every sample before anything reads
-          * it (hk_g17p_note_first_draw()): start the tile cleared instead of
-          * loading it. The stores, and the partial render's reload of what
-          * an earlier tile pass stored, are unchanged. */
-         bg_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+          * it (hk_g17p_note_first_draw()): drop the tile load or clear.
+          * On HAL300 the background builder lowers DONT_CARE to a clear, so
+          * only LOAD attachments need rebuilding there. Avoid STORE_OP_NONE
+          * on the background-only copy so hk_build_bg_eot_program() does not
+          * re-enable AGX_BG_LOAD via its STORE_OP_NONE workaround. The
+          * stores, and the partial render's reload of what an earlier tile
+          * pass stored, are unchanged. */
+         bg_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         if (bg_atts[i].storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+            bg_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
          covered |= BITFIELD_BIT(i);
       }
    }

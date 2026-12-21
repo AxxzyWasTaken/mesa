@@ -242,7 +242,9 @@ check_draw(struct hk_cmd_buffer *cmd, enum kill_mode mode)
    hk_g17p_elide_untouched_color(cmd, &stream);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
    CHECK(stream.cr.bg.main.usc);
-   CHECK(background_op == (mode == OPAQUE ? AGX_BG_CLEAR : AGX_BG_LOAD));
+   const enum agx_bg_eot_op elided_bg =
+      agx_chip_hal300_path(dev->dev.chip) ? AGX_BG_CLEAR : AGX_BG_EOT_NONE;
+   CHECK(background_op == (mode == OPAQUE ? elided_bg : AGX_BG_LOAD));
    CHECK((stream.cr.bg.main.usc != load_program) == (mode == OPAQUE));
    hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
 }
@@ -874,7 +876,7 @@ check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
    const char *miss = NULL;
    const struct hk_bg_eot *selected = hk_cover_background(&pass, true, &miss);
    CHECK(selected == &pass.cover_draw.bg && selected->usc > UINT32_MAX);
-   CHECK(HK_FA_OP_HW(selected->anatomy_ops[0]) == AGX_BG_CLEAR);
+   CHECK(HK_FA_OP_HW(selected->anatomy_ops[0]) == AGX_BG_EOT_NONE);
    CHECK(pass.cr.bg.main.usc == UINT64_C(0x100001000));
    CHECK(pass.cr.bg.partial.usc == UINT64_C(0x100002000));
    CHECK(pass.cr.eot.main.usc == UINT64_C(0x100003000));
@@ -1544,7 +1546,9 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    hk_g17p_note_first_draw(cmd, &cs, strip);
    CHECK(!gfx->render.color_covered && cs.cover_draw.mask == 1);
    hk_g17p_elide_untouched_color(cmd, &cs);
-   CHECK(cs.cover_draw.bg.usc && background_op == AGX_BG_CLEAR);
+   const enum agx_bg_eot_op expected_bg =
+      agx_chip_hal300_path(dev->dev.chip) ? AGX_BG_CLEAR : AGX_BG_EOT_NONE;
+   CHECK(cs.cover_draw.bg.usc && background_op == expected_bg);
    CHECK(hk_cover_background(&cs, false, &miss) == &cs.cr.bg.main);
    cs.m5_continued_pass = true;
    CHECK(hk_cover_background(&cs, true, &miss) == &cs.cr.bg.main);
@@ -1902,7 +1906,9 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
       hk_g17p_note_first_draw(cmd, &pass, strip);
       CHECK(pass.cover_draw.mask == 1);
       hk_g17p_elide_untouched_color(cmd, &pass);
-      CHECK(pass.cover_draw.bg.usc && background_op == AGX_BG_CLEAR);
+      const enum agx_bg_eot_op expected_bg =
+         agx_chip_hal300_path(dev->dev.chip) ? AGX_BG_CLEAR : AGX_BG_EOT_NONE;
+      CHECK(pass.cover_draw.bg.usc && background_op == expected_bg);
       CHECK(hk_cover_background(&pass, true, &miss) == &pass.cover_draw.bg);
       float *translate_z = &mat[rows ? 11 : 14];
       *translate_z = -0.5f;
@@ -2536,8 +2542,82 @@ check_chip(enum agx_chip chip, unsigned clusters)
       hk_g17p_elide_untouched_color(cmd, &mrt_stream);
       CHECK(!vk_command_buffer_has_error(&cmd->vk));
       CHECK(mrt_stream.cr.bg.main.usc != mrt_load_usc);
+      const enum agx_bg_eot_op mrt_elided_bg =
+         agx_chip_hal300_path(dev->dev.chip) ? AGX_BG_CLEAR : AGX_BG_EOT_NONE;
+      CHECK(background_ops[0] == mrt_elided_bg);
+      CHECK(background_ops[1] == mrt_elided_bg);
+
+      /* Partial-coverage MRT: RT0 CLEAR uncovered + RT1 LOAD covered must keep
+       * RT0 as AGX_BG_CLEAR while eliding RT1 to DONT_CARE (NONE / CLEAR). */
+      mrt_stream = (struct hk_cs){.type = HK_CS_VDM};
+      gfx->render.zls_first_cs = &mrt_stream;
+      mrt_stream.cr.bg.main =
+         hk_build_bg_eot(cmd, &mrt_info, false, false, false, NULL);
+      CHECK(mrt_stream.cr.bg.main.usc);
+      const uint64_t mrt_partial_usc = mrt_stream.cr.bg.main.usc;
+      dyn->cb.color_write_enables = 0x2;
+      dyn->cb.attachments[0].write_mask = 0x0;
+      dyn->cb.attachments[1].write_mask = 0xf;
+      gfx->fast_link_fs.app_color_written = 0x2;
+      gfx->render.color_covered = 0;
+      gfx->render.first_draw_seen = false;
+      hk_g17p_note_first_draw(cmd, &mrt_stream,
+                              (struct agx_draw){.b = agx_3d(3, 1, 1)});
+      CHECK(gfx->render.color_covered == 0x2);
+      gfx->render.color_written = 0x3;
+      hk_g17p_elide_untouched_color(cmd, &mrt_stream);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(mrt_stream.cr.bg.main.usc != mrt_partial_usc);
       CHECK(background_ops[0] == AGX_BG_CLEAR);
-      CHECK(background_ops[1] == AGX_BG_CLEAR);
+      CHECK(background_ops[1] == mrt_elided_bg);
+
+      /* Covered CLEAR + STORE_OP_NONE: non-HAL300 drops the clear to
+       * AGX_BG_EOT_NONE without re-enabling AGX_BG_LOAD via the STORE_OP_NONE
+       * workaround; HAL300 keeps its existing clear program untouched. */
+      const VkRenderingAttachmentInfo clear_none_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view),
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+         .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
+      };
+      const VkRenderingInfo clear_none_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = saved_render.area,
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &clear_none_att,
+      };
+      gfx->render.color_att_count = 1;
+      hk_attachment_init(&gfx->render.color_att[0], &clear_none_att);
+      memcpy(gfx->render.color_att[0].clear_colour, &clear_none_att.clearValue,
+             sizeof(gfx->render.color_att[0].clear_colour));
+      gfx->render.tilebuffer = saved_render.tilebuffer;
+      struct hk_cs clear_none_stream = {.type = HK_CS_VDM};
+      gfx->render.zls_first_cs = &clear_none_stream;
+      clear_none_stream.cr.bg.main =
+         hk_build_bg_eot(cmd, &clear_none_info, false, false, false, NULL);
+      CHECK(clear_none_stream.cr.bg.main.usc);
+      const uint64_t clear_none_usc = clear_none_stream.cr.bg.main.usc;
+      CHECK(background_op == AGX_BG_CLEAR);
+      dyn->cb.color_write_enables = 0x1;
+      dyn->cb.attachments[0].write_mask = 0xf;
+      gfx->fast_link_fs.app_color_written = 0x1;
+      gfx->render.color_covered = 0;
+      gfx->render.first_draw_seen = false;
+      hk_g17p_note_first_draw(cmd, &clear_none_stream,
+                              (struct agx_draw){.b = agx_3d(3, 1, 1)});
+      CHECK(gfx->render.color_covered == 0x1);
+      gfx->render.color_written = 0x1;
+      hk_g17p_elide_untouched_color(cmd, &clear_none_stream);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      if (agx_chip_hal300_path(dev->dev.chip)) {
+         CHECK(clear_none_stream.cr.bg.main.usc == clear_none_usc);
+         CHECK(background_op == AGX_BG_CLEAR);
+      } else {
+         CHECK(clear_none_stream.cr.bg.main.usc != clear_none_usc);
+         CHECK(background_op == AGX_BG_EOT_NONE);
+      }
       gfx->render = saved_render;
    }
 
