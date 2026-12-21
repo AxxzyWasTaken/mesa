@@ -11944,6 +11944,7 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    }
 
    hk_tiled_upload_pending_drain(cmd);
+   hk_as_build_pending_drain(cmd);
    if (hk_copy_buffer_queue(cmd, info))
       return;
    hk_copy_pending_drain(cmd);
@@ -12021,6 +12022,7 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_copy_pending_drain_buffers(cmd);
+   hk_as_build_pending_drain(cmd);
 
    VK_FROM_HANDLE(hk_buffer, src_buf, pCopyBufferToImageInfo->srcBuffer);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);

@@ -126,6 +126,9 @@ hk_m5_agx3_refit_spirv(size_t *size_B)
 static void hk_flush_buffer_write_cp(VkCommandBuffer);
 static void hk_m5_refit(VkCommandBuffer,
    const struct vk_acceleration_structure_build_state *, unsigned);
+static void hk_m5_refit_ptrs(VkCommandBuffer,
+   const struct vk_acceleration_structure_build_state *const *, uint32_t,
+   unsigned);
 static VkResult hk_build_leaves_batched(VkCommandBuffer, struct vk_device *,
    struct vk_meta_device *, const struct vk_acceleration_structure_build_args *,
    struct vk_acceleration_structure_build_state *, uint32_t, uint32_t);
@@ -729,6 +732,15 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
 
    uint32_t needed_mask = 0;
    unsigned rounds = 0;
+   const struct vk_acceleration_structure_build_state *stack_saves[32];
+   const struct vk_acceleration_structure_build_state **save_states =
+      count <= ARRAY_SIZE(stack_saves)
+         ? stack_saves
+         : malloc(count * sizeof(*save_states));
+   if (!save_states)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   uint32_t save_count = 0;
+
    for (uint32_t i = 0; i < count; ++i) {
       assert(!static_batch || (!items[i].save && !items[i].retained_offset &&
                                !items[i].retained_bytes));
@@ -748,6 +760,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                               use_binary_collapse);
       rounds = MAX2(rounds, items[i].schedule.count);
       needed_mask |= (1u << plan_stage) | (1u << node_stage);
+      if (items[i].save)
+         save_states[save_count++] = items[i].save;
    }
 
    const unsigned envelope_stage =
@@ -759,78 +773,83 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       VkResult result = get_pipeline_spv(
          dev, stages[st].name, stages[st].code, stages[st].size,
          stages[st].push_size, &pipeline[st], &layout[st]);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         if (save_states != stack_saves)
+            free(save_states);
          return result;
+      }
    }
 
-   /* Fused plans, initialization and retained IR saves run together. */
+   /* Fused plans, initialization and retained IR saves run together.
+    * Within each round, dispatch indirect HK_M5_PLAN_EXPAND work before
+    * direct phases so any deferred pure-SSBO visibility flush materializes
+    * once at the round boundary instead of mid-round between independent
+    * builds. */
    unsigned bound_stage = STAGE_COUNT;
    for (unsigned p = 0; p < rounds; p++) {
       bool indirect = p + 1 == rounds;
-      for (uint32_t i = 0; i < count; ++i) {
-         const struct hk_m5_plan_schedule *schedule = &items[i].schedule;
-         if (p >= schedule->count)
-            continue;
-
-         const unsigned phase = schedule->phase[p];
-         const struct hk_agx3_plan_args *args = &items[i].plan;
-         const bool fused = schedule->count == 1;
-         indirect |= p + 1 < schedule->count &&
-                     schedule->phase[p + 1] == HK_M5_PLAN_EXPAND;
-         const unsigned stage = items[i].pairs ? STAGE_PLAN_PAIRS :
-                                (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
-         if (bound_stage != stage) {
-            vk_common_CmdBindPipeline(command_buffer,
-                                      VK_PIPELINE_BIND_POINT_COMPUTE,
-                                      pipeline[stage]);
-            bound_stage = stage;
-         }
-         struct hk_agx3_plan_args push = *args;
-         push.phase = phase;
-         vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                    sizeof(push), &push);
-         if (phase == HK_M5_PLAN_EXPAND) {
-            hk_cmd_dispatch_indirect_addr(
-               command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
-         } else {
-            unsigned threads = args->node_bound;
-            if (fused)
-               threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
-            else if (phase == HK_M5_PLAN_LINK)
-               threads = args->node_bound > args->leaf_bound
-                            ? args->node_bound - args->leaf_bound : 1;
-            else if (phase == HK_M5_PLAN_DRAIN || phase == HK_M5_PLAN_PREFIX)
-               threads = 64;
-            else if (phase == HK_M5_PLAN_FINISH || phase == HK_M5_PLAN_ADVANCE)
-               threads = 1;
-            hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
-         }
-      }
-      if (p == 0) {
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         const bool want_expand = pass == 0;
          for (uint32_t i = 0; i < count; ++i) {
-            if (items[i].save) {
-               hk_m5_refit(command_buffer, items[i].save, HK_M5_REFIT_SAVE_IR);
-               bound_stage = STAGE_COUNT;
+            const struct hk_m5_plan_schedule *schedule = &items[i].schedule;
+            if (p >= schedule->count)
+               continue;
+
+            const unsigned phase = schedule->phase[p];
+            if ((phase == HK_M5_PLAN_EXPAND) != want_expand)
+               continue;
+
+            const struct hk_agx3_plan_args *args = &items[i].plan;
+            const bool fused = schedule->count == 1;
+            indirect |= p + 1 < schedule->count &&
+                        schedule->phase[p + 1] == HK_M5_PLAN_EXPAND;
+            const unsigned stage = items[i].pairs ? STAGE_PLAN_PAIRS :
+                                   (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
+            if (bound_stage != stage) {
+               vk_common_CmdBindPipeline(command_buffer,
+                                         VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         pipeline[stage]);
+               bound_stage = stage;
+            }
+            struct hk_agx3_plan_args push = *args;
+            push.phase = phase;
+            vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(push), &push);
+            if (phase == HK_M5_PLAN_EXPAND) {
+               hk_cmd_dispatch_indirect_addr(
+                  command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+            } else {
+               unsigned threads = args->node_bound;
+               if (fused)
+                  threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
+               else if (phase == HK_M5_PLAN_LINK)
+                  threads = args->node_bound > args->leaf_bound
+                               ? args->node_bound - args->leaf_bound : 1;
+               else if (phase == HK_M5_PLAN_DRAIN || phase == HK_M5_PLAN_PREFIX)
+                  threads = 64;
+               else if (phase == HK_M5_PLAN_FINISH || phase == HK_M5_PLAN_ADVANCE)
+                  threads = 1;
+               hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
             }
          }
+      }
+      if (p == 0 && save_count) {
+         hk_m5_refit_ptrs(command_buffer, save_states, save_count,
+                          HK_M5_REFIT_SAVE_IR);
+         bound_stage = STAGE_COUNT;
       }
       /* Both expansion and final encoding consume indirect arguments. */
       vk_bvh_build_barrier_compute_to_compute(command_buffer, indirect);
    }
 
-   /* Save retained plans for updatable builds; reads finished plan scratch and
-    * writes dst plan storage, disjoint from node encoding and envelopes. */
-   for (uint32_t i = 0; i < count; ++i) {
-      if (items[i].save) {
-         hk_m5_refit(command_buffer, items[i].save, HK_M5_REFIT_SAVE_PLAN);
-         bound_stage = STAGE_COUNT;
-      }
-   }
-
-   /* Encode nodes and envelopes for every build in the batch with no barrier
-    * between them: TLAS instance encoding computes transform/pointer table
-    * offsets from counts->next_slot and leaf_bound directly. */
+   /* Encode nodes, save retained plans, and emit envelopes for every build in
+    * the batch with no barrier between them: TLAS instance encoding computes
+    * transform/pointer table offsets from counts->next_slot and leaf_bound
+    * directly, and SAVE_PLAN writes dst plan storage disjoint from encoded
+    * nodes and envelopes. Dispatch indirect STAGE_NODE first so the deferred
+    * pure-SSBO visibility flush lands once right after planning instead of
+    * serializing STAGE_NODE behind SAVE_PLAN. */
    for (uint32_t i = 0; i < count; ++i) {
       const unsigned stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       if (bound_stage != stage) {
@@ -852,6 +871,14 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       hk_cmd_dispatch_indirect_addr(
          command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
    }
+
+   if (save_count) {
+      hk_m5_refit_ptrs(command_buffer, save_states, save_count,
+                       HK_M5_REFIT_SAVE_PLAN);
+      bound_stage = STAGE_COUNT;
+   }
+   if (save_states != stack_saves)
+      free(save_states);
 
    vk_common_CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                              pipeline[envelope_stage]);
@@ -1397,14 +1424,14 @@ hk_m5_refit_batched_pipeline(struct hk_device *dev, VkPipeline *pipeline,
                            layout);
 }
 
-/* Runs one refit phase of several updates in one dispatch
+/* Runs one refit phase of several structures in one dispatch
  * (hk_m5_refit_batch_args). With envelopes, REFIT restores the envelope job
  * of the u-th update at envelopes[u]. Returns the uploaded arguments. */
 static uint64_t
-hk_m5_refit_batched(VkCommandBuffer commandBuffer,
-                    const struct vk_acceleration_structure_build_state *states,
-                    const uint32_t *order, uint32_t count, unsigned phase,
-                    uint64_t envelopes)
+hk_m5_refit_batched_ptrs(
+   VkCommandBuffer commandBuffer,
+   const struct vk_acceleration_structure_build_state *const *state_ptrs,
+   uint32_t count, unsigned phase, uint64_t envelopes)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -1420,7 +1447,7 @@ hk_m5_refit_batched(VkCommandBuffer commandBuffer,
    groups[0] = 0;
    for (uint32_t u = 0; u < count; ++u) {
       uint32_t threads;
-      if (!hk_m5_refit_args_init(cmd, &states[order[u]], phase, &tasks[u],
+      if (!hk_m5_refit_args_init(cmd, state_ptrs[u], phase, &tasks[u],
                                  &threads)) {
          free(tasks);
          free(groups);
@@ -1460,6 +1487,46 @@ hk_m5_refit_batched(VkCommandBuffer commandBuffer,
                               &args);
    hk_cmd_dispatch_unaligned(commandBuffer, total * 64, 1, 1);
    return task_addr;
+}
+
+static uint64_t
+hk_m5_refit_batched(VkCommandBuffer commandBuffer,
+                    const struct vk_acceleration_structure_build_state *states,
+                    const uint32_t *order, uint32_t count, unsigned phase,
+                    uint64_t envelopes)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const struct vk_acceleration_structure_build_state *stack_ptrs[32];
+   const struct vk_acceleration_structure_build_state **ptrs =
+      count <= ARRAY_SIZE(stack_ptrs)
+         ? stack_ptrs
+         : malloc(count * sizeof(*ptrs));
+   if (!ptrs) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return 0;
+   }
+   for (uint32_t u = 0; u < count; ++u)
+      ptrs[u] = &states[order[u]];
+   const uint64_t task_addr =
+      hk_m5_refit_batched_ptrs(commandBuffer, ptrs, count, phase, envelopes);
+   if (ptrs != stack_ptrs)
+      free(ptrs);
+   return task_addr;
+}
+
+static void
+hk_m5_refit_ptrs(
+   VkCommandBuffer commandBuffer,
+   const struct vk_acceleration_structure_build_state *const *state_ptrs,
+   uint32_t count, unsigned phase)
+{
+   if (!count)
+      return;
+   if (count == 1) {
+      hk_m5_refit(commandBuffer, state_ptrs[0], phase);
+      return;
+   }
+   hk_m5_refit_batched_ptrs(commandBuffer, state_ptrs, count, phase, 0);
 }
 
 static bool
@@ -1890,8 +1957,21 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    hk_m5_envelopes(commandBuffer, envelopes.gpu, envelope_status, refit, count);
    hk_m5_barrier(commandBuffer);
 
-   /* Every update's node jobs, in one dispatch. An update into another
-    * structure also gives that one the topology and the plan. */
+   /* Every update's node jobs, in one dispatch. Dispatch indirect node
+    * encoding first so the deferred pure-SSBO visibility flush lands once
+    * right after PREFIX/envelopes instead of serializing node encoding behind
+    * out-of-place SAVE_IR / COPY_PLAN dispatches (which write disjoint dst
+    * retained IR and plan storage). */
+   uint32_t stack_copy_order[32];
+   uint32_t *copy_order = count <= ARRAY_SIZE(stack_copy_order)
+      ? stack_copy_order : malloc(count * sizeof(*copy_order));
+   if (!copy_order) {
+      free(order);
+      free(tasks);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   uint32_t copy_count = 0;
    for (uint32_t u = 0; u < count; ++u) {
       const struct vk_acceleration_structure_build_state *state = &states[order[u]];
       struct hk_agx3_as_layout as_layout = {0};
@@ -1903,10 +1983,8 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
          .jobs = encode + as_layout.jobs, .status = encode + as_layout.node_status,
       };
       if (state->build_info->srcAccelerationStructure !=
-          state->build_info->dstAccelerationStructure) {
-         hk_m5_refit(commandBuffer, state, HK_M5_REFIT_SAVE_IR);
-         hk_m5_refit(commandBuffer, state, HK_M5_REFIT_COPY_PLAN);
-      }
+          state->build_info->dstAccelerationStructure)
+         copy_order[copy_count++] = order[u];
    }
    free(order);
    const struct hk_m5_leaf_batch_args nodes = {
@@ -1918,6 +1996,8 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
       agx3_node_batched_spv, sizeof(agx3_node_batched_spv), sizeof(nodes),
       &pipeline, &layout) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
    if (result != VK_SUCCESS) {
+      if (copy_order != stack_copy_order)
+         free(copy_order);
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
@@ -1927,6 +2007,18 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nodes),
                               &nodes);
    hk_cmd_dispatch_indirect_addr(commandBuffer, dispatch.gpu);
+
+   if (copy_count == 1) {
+      hk_m5_refit(commandBuffer, &states[copy_order[0]], HK_M5_REFIT_SAVE_IR);
+      hk_m5_refit(commandBuffer, &states[copy_order[0]], HK_M5_REFIT_COPY_PLAN);
+   } else if (copy_count >= 2) {
+      hk_m5_refit_batched(commandBuffer, states, copy_order, copy_count,
+                          HK_M5_REFIT_SAVE_IR, 0);
+      hk_m5_refit_batched(commandBuffer, states, copy_order, copy_count,
+                          HK_M5_REFIT_COPY_PLAN, 0);
+   }
+   if (copy_order != stack_copy_order)
+      free(copy_order);
 }
 
 /* The upstream runtime hands encoding every state of a batch at once, after
@@ -1947,21 +2039,52 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
     * flush when they needed preparation. */
    if (flushed_compute_after_init_update_scratch)
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   const uint8_t saved_anatomy_as_mode = cmd->state.anatomy_as_mode;
+   if (unlikely(dev->frame_anatomy) &&
+       (saved_anatomy_as_mode & HK_FA_AS_MODE_UPDATE))
+      cmd->state.anatomy_as_mode = HK_FA_AS_MODE_UPDATE;
    hk_update_batched(commandBuffer, device, meta, build_args, states,
                      build_count);
+   cmd->state.anatomy_as_mode = saved_anatomy_as_mode;
 
    if (dev->m5_native_as) {
+      uint32_t non_update_count = 0;
+      for (uint32_t i = 0; i < build_count; ++i)
+         non_update_count +=
+            states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE;
+      if (!non_update_count)
+         return;
+
       struct hk_m5_build_item stack_items[32];
       struct hk_m5_build_item *items =
-         build_count <= ARRAY_SIZE(stack_items)
+         non_update_count <= ARRAY_SIZE(stack_items)
             ? stack_items
-            : malloc(build_count * sizeof(*items));
+            : malloc(non_update_count * sizeof(*items));
       if (!items) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
-      const bool static_batch =
-         hk_m5_can_batch_static_envelopes(states, build_count);
+      bool static_batch = false;
+      if (non_update_count == build_count) {
+         static_batch = hk_m5_can_batch_static_envelopes(states, build_count);
+      } else if (non_update_count >= 2) {
+         struct vk_acceleration_structure_build_state stack_build_states[32];
+         struct vk_acceleration_structure_build_state *build_states =
+            non_update_count <= ARRAY_SIZE(stack_build_states)
+               ? stack_build_states
+               : malloc(non_update_count * sizeof(*build_states));
+         if (build_states) {
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < build_count; ++i) {
+               if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+                  build_states[n++] = states[i];
+            }
+            static_batch = hk_m5_can_batch_static_envelopes(build_states, n);
+            if (build_states != stack_build_states)
+               free(build_states);
+         }
+      }
       uint32_t item_count = 0;
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
@@ -2029,8 +2152,12 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          }
       }
       if (item_count) {
+         if (unlikely(dev->frame_anatomy) &&
+             (saved_anatomy_as_mode & HK_FA_AS_MODE_BUILD))
+            cmd->state.anatomy_as_mode = HK_FA_AS_MODE_BUILD;
          VkResult result = hk_cmd_build_agx3_batch_from_ir(
             commandBuffer, items, item_count, static_batch);
+         cmd->state.anatomy_as_mode = saved_anatomy_as_mode;
          if (result != VK_SUCCESS)
             vk_command_buffer_set_error(&cmd->vk, result);
       }
@@ -2525,12 +2652,418 @@ hk_m5_cmd_build_acceleration_structures(
    free(nonempty_strides);
 }
 
+/* Maximum infos and geometries buffered across consecutive M5
+ * vkCmdBuildAccelerationStructuresKHR calls before flushing. */
+#define HK_M5_AS_BATCH_MAX_INFOS 512u
+#define HK_M5_AS_BATCH_MAX_GEOMS 4096u
+
+static bool
+hk_m5_as_build_collect_call_intervals(
+   struct hk_device *dev, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   VkAccelerationStructureTypeKHR *type_out, uint32_t *total_geoms_out,
+   struct hk_as_build_va_interval *intervals_out, uint32_t *interval_count_out)
+{
+   if (!infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS || !dev->vk.as_build_ops)
+      return false;
+
+   uint32_t total_geoms = 0;
+   uint32_t interval_count = 0;
+   VkAccelerationStructureTypeKHR call_type =
+      VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+
+   for (uint32_t i = 0; i < infoCount; ++i) {
+      const VkAccelerationStructureBuildGeometryInfoKHR *info = &pInfos[i];
+      if (info->pNext)
+         return false;
+      if (i == 0)
+         call_type = info->type;
+      else if (info->type != call_type)
+         return false;
+      if (call_type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+          call_type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+         return false;
+      if (info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
+          info->mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
+         return false;
+
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     info->dstAccelerationStructure);
+      if (!dst)
+         return false;
+      const uint64_t dst_va = vk_acceleration_structure_get_va(dst);
+      uint64_t dst_end = 0;
+      if (!dst_va || !dst->size ||
+          __builtin_add_overflow(dst_va, dst->size, &dst_end))
+         return false;
+      intervals_out[interval_count++] = (struct hk_as_build_va_interval){
+         .start = dst_va,
+         .end = dst_end,
+         .write = true,
+      };
+
+      if (info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) {
+         VK_FROM_HANDLE(vk_acceleration_structure, src,
+                        info->srcAccelerationStructure);
+         if (!src)
+            return false;
+         const uint64_t src_va = vk_acceleration_structure_get_va(src);
+         uint64_t src_end = 0;
+         if (!src_va || !src->size ||
+             __builtin_add_overflow(src_va, src->size, &src_end))
+            return false;
+         intervals_out[interval_count++] = (struct hk_as_build_va_interval){
+            .start = src_va,
+            .end = src_end,
+            .write = false,
+         };
+      }
+
+      if (info->geometryCount > HK_M5_AS_BATCH_MAX_GEOMS - total_geoms)
+         return false;
+      if (info->geometryCount &&
+          ((!info->pGeometries && !info->ppGeometries) ||
+           !ppBuildRangeInfos || !ppBuildRangeInfos[i]))
+         return false;
+
+      const VkAccelerationStructureGeometryKHR *first_geom =
+         info->geometryCount
+            ? (info->pGeometries ? &info->pGeometries[0]
+                                 : info->ppGeometries[0])
+            : NULL;
+      if (info->geometryCount && !first_geom)
+         return false;
+
+      bool compatible =
+         first_geom != NULL ||
+         (info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+          info->geometryCount == 0);
+
+      uint32_t stack_prims[32];
+      uint32_t *prims =
+         info->geometryCount <= ARRAY_SIZE(stack_prims)
+            ? stack_prims
+            : malloc(info->geometryCount * sizeof(*prims));
+      if (!prims)
+         return false;
+
+      uint64_t primitives = 0;
+      for (uint32_t g = 0; g < info->geometryCount; ++g) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
+         if (!geom || geom->pNext) {
+            if (prims != stack_prims)
+               free(prims);
+            return false;
+         }
+         switch (geom->geometryType) {
+         case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
+            if (geom->geometry.triangles.pNext) {
+               if (prims != stack_prims)
+                  free(prims);
+               return false;
+            }
+            break;
+         case VK_GEOMETRY_TYPE_AABBS_KHR:
+            if (geom->geometry.aabbs.pNext) {
+               if (prims != stack_prims)
+                  free(prims);
+               return false;
+            }
+            break;
+         case VK_GEOMETRY_TYPE_INSTANCES_KHR:
+            if (geom->geometry.instances.pNext) {
+               if (prims != stack_prims)
+                  free(prims);
+               return false;
+            }
+            break;
+         default:
+            if (prims != stack_prims)
+               free(prims);
+            return false;
+         }
+         compatible &= geom->geometryType == first_geom->geometryType;
+         prims[g] = ppBuildRangeInfos[i][g].primitiveCount;
+         primitives += prims[g];
+      }
+
+      struct hk_agx3_as_layout layout;
+      const bool triangles =
+         info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+         (!first_geom ||
+          first_geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+          first_geom->geometryType == VK_GEOMETRY_TYPE_AABBS_KHR);
+      const bool instances =
+         first_geom && info->geometryCount == 1 &&
+         info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+         first_geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      if (!compatible || (!triangles && !instances) ||
+          primitives > UINT32_MAX ||
+          !hk_agx3_as_layout_init(primitives, &layout)) {
+         if (prims != stack_prims)
+            free(prims);
+         return false;
+      }
+
+      if (primitives > 0) {
+         VkAccelerationStructureBuildSizesInfoKHR sizes = {
+            .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+         };
+         vk_get_as_build_sizes(hk_device_to_handle(dev),
+                               VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                               info, prims, &sizes, &dev->accel_struct_args);
+         const uint64_t scratch_bytes =
+            info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+               ? MAX2(sizes.buildScratchSize, sizes.updateScratchSize)
+               : sizes.buildScratchSize;
+         const uint64_t scratch_va = info->scratchData.deviceAddress;
+         uint64_t scratch_end = 0;
+         if (!scratch_va || !scratch_bytes ||
+             __builtin_add_overflow(scratch_va, scratch_bytes, &scratch_end)) {
+            if (prims != stack_prims)
+               free(prims);
+            return false;
+         }
+         intervals_out[interval_count++] = (struct hk_as_build_va_interval){
+            .start = scratch_va,
+            .end = scratch_end,
+            .write = true,
+         };
+      }
+
+      if (prims != stack_prims)
+         free(prims);
+      total_geoms += info->geometryCount;
+   }
+
+   *type_out = call_type;
+   *total_geoms_out = total_geoms;
+   *interval_count_out = interval_count;
+   return true;
+}
+
+static bool
+hk_m5_as_build_intervals_overlap_pending(
+   const struct hk_as_build_pending *p,
+   const struct hk_as_build_va_interval *incoming, uint32_t incoming_count)
+{
+   const uint32_t pending_count =
+      util_dynarray_num_elements(&p->intervals, struct hk_as_build_va_interval);
+   const struct hk_as_build_va_interval *pending = p->intervals.data;
+   for (uint32_t i = 0; i < incoming_count; ++i) {
+      for (uint32_t j = 0; j < pending_count; ++j) {
+         if (hk_as_build_va_intervals_conflict(&incoming[i], &pending[j]))
+            return true;
+      }
+   }
+   return false;
+}
+
+void
+hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   if (!p->infos.size)
+      return;
+
+   /* Move pending buffers out and clear cmd->as_build_pending first so
+    * internal dispatches and barriers during execution never re-enter. */
+   struct hk_as_build_pending local = *p;
+   hk_as_build_pending_init(p);
+
+   const uint32_t count = util_dynarray_num_elements(
+      &local.infos, VkAccelerationStructureBuildGeometryInfoKHR);
+   VkAccelerationStructureBuildGeometryInfoKHR *infos = local.infos.data;
+   const VkAccelerationStructureGeometryKHR *geoms = local.geoms.data;
+   const VkAccelerationStructureBuildRangeInfoKHR *ranges = local.ranges.data;
+   const uint32_t *geom_offsets = local.geom_offsets.data;
+
+   const VkAccelerationStructureBuildRangeInfoKHR *stack_range_ptrs[64];
+   const VkAccelerationStructureBuildRangeInfoKHR **range_ptrs =
+      count <= ARRAY_SIZE(stack_range_ptrs)
+         ? stack_range_ptrs
+         : malloc(count * sizeof(*range_ptrs));
+   if (!range_ptrs) {
+      hk_as_build_pending_fini(&local);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   static const VkAccelerationStructureBuildRangeInfoKHR empty_range = {0};
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t off = geom_offsets[i];
+      if (infos[i].geometryCount) {
+         infos[i].pGeometries = &geoms[off];
+         infos[i].ppGeometries = NULL;
+         range_ptrs[i] = &ranges[off];
+      } else {
+         infos[i].pGeometries = NULL;
+         infos[i].ppGeometries = NULL;
+         range_ptrs[i] = &empty_range;
+      }
+   }
+
+   hk_m5_cmd_build_acceleration_structures(
+      hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+
+   if (range_ptrs != stack_range_ptrs)
+      free(range_ptrs);
+
+   /* Return backing storage for reuse on subsequent batches to avoid
+    * steady-state malloc churn. */
+   if (!p->infos.capacity && !p->geoms.capacity && !p->ranges.capacity &&
+       !p->geom_offsets.capacity && !p->intervals.capacity) {
+      hk_as_build_pending_clear(&local);
+      *p = local;
+   } else {
+      hk_as_build_pending_fini(&local);
+   }
+}
+
+bool
+hk_m5_as_build_pending_try_queue(
+   struct hk_cmd_buffer *cmd, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   bool *flushed_prior_out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (flushed_prior_out)
+      *flushed_prior_out = false;
+
+   if (!dev->m5_native_as || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.conditional.active || vk_command_buffer_has_error(&cmd->vk) ||
+       !infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   const uint32_t max_intervals = infoCount * 3u;
+   struct hk_as_build_va_interval stack_intervals[48];
+   struct hk_as_build_va_interval *intervals =
+      max_intervals <= ARRAY_SIZE(stack_intervals)
+         ? stack_intervals
+         : malloc(max_intervals * sizeof(*intervals));
+   if (!intervals)
+      return false;
+
+   VkAccelerationStructureTypeKHR call_type =
+      VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+   uint32_t total_geoms = 0;
+   uint32_t interval_count = 0;
+   if (!hk_m5_as_build_collect_call_intervals(dev, infoCount, pInfos,
+                                              ppBuildRangeInfos, &call_type,
+                                              &total_geoms, intervals,
+                                              &interval_count)) {
+      if (intervals != stack_intervals)
+         free(intervals);
+      return false;
+   }
+
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   const uint32_t pending_infos = util_dynarray_num_elements(
+      &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
+   const uint32_t pending_geoms = util_dynarray_num_elements(
+      &p->geoms, VkAccelerationStructureGeometryKHR);
+   if (pending_infos &&
+       (pending_infos + infoCount > HK_M5_AS_BATCH_MAX_INFOS ||
+        pending_geoms + total_geoms > HK_M5_AS_BATCH_MAX_GEOMS ||
+        (p->has_type && p->type != call_type) ||
+        hk_m5_as_build_intervals_overlap_pending(p, intervals,
+                                                 interval_count))) {
+      if (flushed_prior_out)
+         *flushed_prior_out = true;
+      hk_m5_as_build_pending_flush(cmd);
+      if (vk_command_buffer_has_error(&cmd->vk)) {
+         if (intervals != stack_intervals)
+            free(intervals);
+         return true;
+      }
+   }
+
+   const unsigned saved_infos = p->infos.size;
+   const unsigned saved_geoms = p->geoms.size;
+   const unsigned saved_ranges = p->ranges.size;
+   const unsigned saved_offsets = p->geom_offsets.size;
+   const unsigned saved_intervals = p->intervals.size;
+   const bool saved_has_type = p->has_type;
+   const VkAccelerationStructureTypeKHR saved_type = p->type;
+
+   VkAccelerationStructureBuildGeometryInfoKHR *dst_infos = util_dynarray_grow(
+      &p->infos, VkAccelerationStructureBuildGeometryInfoKHR, infoCount);
+   uint32_t *dst_offsets =
+      util_dynarray_grow(&p->geom_offsets, uint32_t, infoCount);
+   VkAccelerationStructureGeometryKHR *dst_geoms = total_geoms
+      ? util_dynarray_grow(&p->geoms, VkAccelerationStructureGeometryKHR,
+                           total_geoms)
+      : NULL;
+   VkAccelerationStructureBuildRangeInfoKHR *dst_ranges = total_geoms
+      ? util_dynarray_grow(&p->ranges, VkAccelerationStructureBuildRangeInfoKHR,
+                           total_geoms)
+      : NULL;
+   struct hk_as_build_va_interval *dst_intervals = interval_count
+      ? util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval,
+                           interval_count)
+      : NULL;
+
+   if (!dst_infos || !dst_offsets ||
+       (total_geoms && (!dst_geoms || !dst_ranges)) ||
+       (interval_count && !dst_intervals)) {
+      p->infos.size = saved_infos;
+      p->geoms.size = saved_geoms;
+      p->ranges.size = saved_ranges;
+      p->geom_offsets.size = saved_offsets;
+      p->intervals.size = saved_intervals;
+      p->has_type = saved_has_type;
+      p->type = saved_type;
+      if (intervals != stack_intervals)
+         free(intervals);
+      return false;
+   }
+
+   uint32_t geom_base = saved_geoms / sizeof(VkAccelerationStructureGeometryKHR);
+   uint32_t local_geom = 0;
+   for (uint32_t i = 0; i < infoCount; ++i) {
+      dst_infos[i] = pInfos[i];
+      dst_infos[i].pGeometries = NULL;
+      dst_infos[i].ppGeometries = NULL;
+      dst_offsets[i] = geom_base + local_geom;
+      for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g) {
+         const VkAccelerationStructureGeometryKHR *src_geom =
+            pInfos[i].pGeometries ? &pInfos[i].pGeometries[g]
+                                  : pInfos[i].ppGeometries[g];
+         dst_geoms[local_geom] = *src_geom;
+         dst_ranges[local_geom] = ppBuildRangeInfos[i][g];
+         local_geom++;
+      }
+   }
+   if (interval_count)
+      memcpy(dst_intervals, intervals, interval_count * sizeof(*intervals));
+
+   p->type = call_type;
+   p->has_type = true;
+
+   if (intervals != stack_intervals)
+      free(intervals);
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
 {
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (!infoCount)
+      return;
+
+   if (hk_m5_as_build_pending_try_queue(cmd, infoCount, pInfos,
+                                        ppBuildRangeInfos, NULL))
+      return;
+
+   hk_m5_as_build_pending_flush(cmd);
    hk_m5_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
                                            ppBuildRangeInfos, NULL, NULL);
 }

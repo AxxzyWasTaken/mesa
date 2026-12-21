@@ -4206,7 +4206,10 @@ test_as_build_pure_ssbo_weak_barrier(void)
          assert(!f.cs.pending_ssbo_image_flush);
       }
 
-      /* 3. Indirect AS dispatch (needs_flush=true) materializes the flush. */
+      /* 3. Indirect AS dispatch (needs_flush=true) materializes the flush once
+       *    at the phase boundary; subsequent indirect and direct dispatches
+       *    (e.g. batched STAGE_NODE -> SAVE_PLAN -> STAGE_ENVELOPE) emit no
+       *    further flushes. */
       if (weak_chip) {
          agx3_reset_cs_with_weak_barrier(&f);
          f.cmd.in_meta = true;
@@ -4217,6 +4220,9 @@ test_as_build_pure_ssbo_weak_barrier(void)
          hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
          assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current);
          assert(!f.cs.pending_ssbo_image_flush);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+         assert(f.cs.stats.flushes == 1 && !f.cs.pending_ssbo_image_flush);
       }
 
       /* 4. BOTTOM_OF_PIPE in src and TOP_OF_PIPE in dst still flush immediately. */

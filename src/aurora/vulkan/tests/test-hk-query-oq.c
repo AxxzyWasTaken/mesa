@@ -78,6 +78,14 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No AGX3C AS builds are queued here. */
+void
+hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
+{
+   (void)cmd;
+   abort();
+}
+
 /* No tessellation batches are queued here. */
 void
 hk_tess_batch_flush(struct hk_cmd_buffer *cmd)

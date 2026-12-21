@@ -1442,6 +1442,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_compute_pair_arena_reset(&cmd->compute_pair_arena, false);
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
    util_dynarray_clear(&cmd->meta_push_saves);
+   hk_as_build_pending_clear(&cmd->as_build_pending);
    cmd->rt_stack_replay_size = 0;
    cmd->has_rt_stack_replay = false;
 }
@@ -1472,6 +1473,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    free(cmd->copy_regions);
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
+   hk_as_build_pending_fini(&cmd->as_build_pending);
    if (cmd->m5_pushed_images)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
@@ -1524,6 +1526,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_as_build_pending_init(&cmd->as_build_pending);
    hk_g17p_storage_cmd_init(&cmd->g17p_storage);
    list_inithead(&cmd->alias_link);
 
@@ -1584,8 +1587,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
 
    vk_command_buffer_reset(&cmd->vk);
    hk_free_resettable_cmd_buffer(cmd, already_reaped);
-   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
       hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
+      hk_as_build_pending_fini(&cmd->as_build_pending);
+   }
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
    memset(&cmd->tiled_upload_pending, 0, sizeof(cmd->tiled_upload_pending));
 
@@ -3539,6 +3544,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_as_build_pending_drain(cmd);
 
    if (cmd->sync.in_pass)
       hk_fs2cs_flush_pending(cmd);

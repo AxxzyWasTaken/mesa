@@ -4569,7 +4569,8 @@ hk_CmdBuildAccelerationStructuresKHR(
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
-   hk_copy_pending_drain(m5_dispatch_cmd);
+   hk_copy_pending_drain_buffers(m5_dispatch_cmd);
+   hk_tiled_upload_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    /* Scratch is a raw device address with no explicit byte extent. */
    if (infoCount)
@@ -4581,6 +4582,7 @@ hk_CmdBuildAccelerationStructuresKHR(
       return;
    }
 
+   hk_as_build_pending_drain(m5_dispatch_cmd);
    hk_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
                                         ppBuildRangeInfos, NULL, NULL);
 }

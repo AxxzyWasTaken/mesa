@@ -1809,6 +1809,15 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
+  test('hk_m5_as_batch', executable('hk_m5_as_batch_test',
+    files('tests/test-hk-m5-as-batch.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_m5_as_build_pending_flush',
+      '-Wl,--wrap=vk_cmd_build_acceleration_structures_indirect']),
+    suite : ['asahi'])
   test('hk_agx3c_packed64_tlas', executable('hk_agx3c_packed64_tlas_test',
     files('tests/test-hk-agx3c-packed64-tlas.c'),
     include_directories : [inc_include, inc_src]),

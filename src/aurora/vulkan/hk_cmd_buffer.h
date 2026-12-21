@@ -4812,6 +4812,63 @@ struct hk_tiled_upload_pending {
    bool crossed_barrier;
 };
 
+struct hk_as_build_va_interval {
+   uint64_t start;
+   uint64_t end;
+   bool write;
+};
+
+struct hk_as_build_pending {
+   struct util_dynarray infos;
+   struct util_dynarray geoms;
+   struct util_dynarray ranges;
+   struct util_dynarray geom_offsets;
+   struct util_dynarray intervals;
+   VkAccelerationStructureTypeKHR type;
+   bool has_type;
+};
+
+static inline void
+hk_as_build_pending_init(struct hk_as_build_pending *p)
+{
+   p->infos = UTIL_DYNARRAY_INIT;
+   p->geoms = UTIL_DYNARRAY_INIT;
+   p->ranges = UTIL_DYNARRAY_INIT;
+   p->geom_offsets = UTIL_DYNARRAY_INIT;
+   p->intervals = UTIL_DYNARRAY_INIT;
+   p->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+   p->has_type = false;
+}
+
+static inline void
+hk_as_build_pending_clear(struct hk_as_build_pending *p)
+{
+   util_dynarray_clear(&p->infos);
+   util_dynarray_clear(&p->geoms);
+   util_dynarray_clear(&p->ranges);
+   util_dynarray_clear(&p->geom_offsets);
+   util_dynarray_clear(&p->intervals);
+   p->has_type = false;
+}
+
+static inline void
+hk_as_build_pending_fini(struct hk_as_build_pending *p)
+{
+   util_dynarray_fini(&p->infos);
+   util_dynarray_fini(&p->geoms);
+   util_dynarray_fini(&p->ranges);
+   util_dynarray_fini(&p->geom_offsets);
+   util_dynarray_fini(&p->intervals);
+   hk_as_build_pending_init(p);
+}
+
+static inline bool
+hk_as_build_va_intervals_conflict(const struct hk_as_build_va_interval *a,
+                                  const struct hk_as_build_va_interval *b)
+{
+   return (a->write || b->write) && a->start < b->end && b->start < a->end;
+}
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -5273,6 +5330,11 @@ struct hk_cmd_buffer {
    struct hk_tiled_upload_pending tiled_upload_pending;
    struct hk_tiled_upload_region *tiled_upload_regions;
    struct hk_tiled_upload_attach *tiled_upload_attach;
+
+   /* Consecutive non-overlapping AGX3C vkCmdBuildAccelerationStructuresKHR
+    * calls buffered so single-AS calls share one batched build/refit pipeline
+    * (hk_agx3c_acceleration_structure.c). */
+   struct hk_as_build_pending as_build_pending;
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;
@@ -6423,6 +6485,7 @@ void hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why);
  * work or a dependency, before it changes any state. */
 void hk_copy_pending_flush(struct hk_cmd_buffer *cmd);
 void hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd);
+void hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd);
 
 static inline void
 hk_copy_pending_drain_buffers(struct hk_cmd_buffer *cmd)
@@ -6439,12 +6502,21 @@ hk_tiled_upload_pending_drain(struct hk_cmd_buffer *cmd)
 }
 
 static inline void
+hk_as_build_pending_drain(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->as_build_pending.infos.size))
+      hk_m5_as_build_pending_flush(cmd);
+}
+
+static inline void
 hk_copy_pending_drain(struct hk_cmd_buffer *cmd)
 {
    if (unlikely(cmd->copy_pending.batch.count))
       hk_copy_pending_flush(cmd);
    if (unlikely(cmd->tiled_upload_pending.count))
       hk_tiled_upload_pending_flush(cmd);
+   if (unlikely(cmd->as_build_pending.infos.size))
+      hk_m5_as_build_pending_flush(cmd);
 }
 
 /* A dependency that only orders transfer commands among themselves keeps
