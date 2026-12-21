@@ -38,6 +38,7 @@
 #include "util/u_debug.h"
 #include "util/u_atomic.h"
 #include "util/u_call_once.h"
+#include "util/u_memory.h"
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
@@ -25232,11 +25233,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       void *fs2cs_nir = NULL;
       size_t fs2cs_nir_size = 0;
-      if (sw_stage == MESA_SHADER_FRAGMENT && !has_ia &&
-          hk_fs2cs_supported_chip(dev->dev.chip) &&
-          hk_fs2cs_fs_eligible(nir, NULL)) {
-         hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
-      }
+      const bool save_fs2cs =
+         sw_stage == MESA_SHADER_FRAGMENT && !has_ia &&
+         hk_fs2cs_supported_chip(dev->dev.chip) &&
+         hk_fs2cs_fs_eligible(nir, NULL);
 
       const bool reopt_enabled =
          allow_tier0 && dev->reopt.enabled &&
@@ -25268,10 +25268,32 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const mesa_shader_stage tier1_nir_stage = nir->info.stage;
       const nir_shader_compiler_options *const tier1_nir_options = nir->options;
       size_t reopt_job_size = 0;
+
+      if (save_fs2cs && !try_tier1)
+         hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
+
       if (try_tier1) {
          struct blob tier1_blob;
          blob_init(&tier1_blob);
          nir_serialize(&tier1_blob, nir, false);
+
+         /* Both consumers want the same lowered NIR. Keep the raw bytes
+          * for the cache key and pack the FS2CS snapshot before a hit can
+          * free nir. A failed FS2CS serialization still leaves Tier 1 its
+          * own attempt, as when the snapshots were built separately.
+          */
+         if (save_fs2cs) {
+            if (tier1_blob.out_of_memory) {
+               blob_finish(&tier1_blob);
+               blob_init(&tier1_blob);
+               nir_serialize(&tier1_blob, nir, false);
+            } else {
+               hk_pack_nested_nir_bytes(tier1_blob.data, tier1_blob.size,
+                                        tier1_nir_stage, &fs2cs_nir,
+                                        &fs2cs_nir_size);
+            }
+         }
+
          if (!tier1_blob.out_of_memory) {
             has_tier1_key = hk_tier1_variant_cache_key_bytes(
                dev, tier1_blob.data, tier1_blob.size, info->flags,
@@ -25282,10 +25304,22 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                ralloc_free(nir);
                result = VK_SUCCESS;
                loaded_tier1 = true;
-            } else if (reopt_room &&
-                       hk_pack_nested_nir_bytes(tier1_blob.data, tier1_blob.size,
-                                                tier1_nir_stage, &tier1_nir_data,
-                                                &tier1_nir_size)) {
+            } else if (reopt_room) {
+               /* The worker can outlive the shader. Give it an independent
+                * copy of the packed snapshot instead of compressing twice.
+                */
+               if (fs2cs_nir) {
+                  tier1_nir_data = mem_dup(fs2cs_nir, fs2cs_nir_size);
+                  if (tier1_nir_data)
+                     tier1_nir_size = fs2cs_nir_size;
+               } else {
+                  hk_pack_nested_nir_bytes(tier1_blob.data, tier1_blob.size,
+                                           tier1_nir_stage, &tier1_nir_data,
+                                           &tier1_nir_size);
+               }
+            }
+
+            if (tier1_nir_data) {
                reopt_job_size =
                   tier1_nir_size + sizeof(struct hk_tier1_reopt);
                if (!hk_reopt_try_reserve(&dev->reopt.pending_jobs,

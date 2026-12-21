@@ -447,6 +447,67 @@ check_g18g_frag_mono_round_trip(void)
    fixture_fini(&f);
 }
 
+/* The worker consumes its snapshot before publishing the optimized twin.
+ * Both shaders must still own usable, independent FS2CS snapshots.
+ */
+static void
+check_tier1_fs2cs_snapshots(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17S);
+   struct hk_device *dev = f.dev;
+   CHECK(util_queue_init(&dev->reopt.queue, "hk:reopt", 8, 1, 0, NULL));
+   CHECK(mtx_init(&dev->reopt.pause_mtx, mtx_plain) == thrd_success);
+   CHECK(cnd_init(&dev->reopt.pause_cnd) == thrd_success);
+   dev->reopt.initialized = true;
+   dev->reopt.enabled = true;
+
+   /* Keep more than 256 instructions live through lowering. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "tier1 fs2cs");
+   b.shader->info.internal = false;
+   nir_def *v = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                       .base = 0, .range = 4);
+   for (unsigned i = 0; i < 140; ++i)
+      v = nir_fadd_imm(&b, nir_fmul(&b, v, v), 0.125f);
+   nir_store_output(&b, v, nir_imm_int(&b, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                     .num_slots = 1},
+                    .src_type = nir_type_float32, .write_mask = 1);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *base = NULL;
+   CHECK(hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &base) == VK_SUCCESS);
+   CHECK(base && base->is_tier0);
+   util_queue_finish(&dev->reopt.queue);
+   CHECK(!dev->reopt.pending_jobs && !dev->reopt.pending_bytes);
+   struct hk_api_shader *twin =
+      __atomic_load_n(&base->tier1_twin, __ATOMIC_ACQUIRE);
+   CHECK(twin);
+   struct hk_shader *shaders[] = {&base->variants[0], &twin->variants[0]};
+   CHECK(shaders[0]->fs2cs_nir != shaders[1]->fs2cs_nir);
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i) {
+      const struct hk_shader *shader = shaders[i];
+      CHECK(shader->fs2cs_nir && shader->fs2cs_nir_size);
+      nir_shader *nir = hk_deserialize_nested_nir(
+         NULL, shader->fs2cs_nir, shader->fs2cs_nir_size, MESA_SHADER_FRAGMENT);
+      CHECK(nir);
+      ralloc_free(nir);
+   }
+
+   destroy(&f, base);
+   util_queue_destroy(&dev->reopt.queue);
+   cnd_destroy(&dev->reopt.pause_cnd);
+   mtx_destroy(&dev->reopt.pause_mtx);
+   fixture_fini(&f);
+}
+
 static nir_shader *
 build_simple_cs(unsigned add)
 {
@@ -542,6 +603,7 @@ main(void)
    check_chip(AGX_CHIP_G17P);
    check_chip(AGX_CHIP_G17S);
    check_g18g_frag_mono_round_trip();
+   check_tier1_fs2cs_snapshots();
    check_tier1_round_trip(MESA_SHADER_FRAGMENT);
    check_tier1_round_trip(MESA_SHADER_COMPUTE);
    glsl_type_singleton_decref();
