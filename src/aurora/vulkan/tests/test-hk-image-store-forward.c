@@ -897,6 +897,155 @@ check_same_binding_alias_and_var_access(void)
    return ok;
 }
 
+/* Fragment helper and demoted invocations drop image stores in hardware while
+ * subsequent image loads still read memory. Forwarding must gate recording on
+ * !is_helper_invocation() so helper stores never fabricate forwarded values or
+ * clobber an earlier active store made before demote. */
+static bool
+check_fragment_helper_invocation(void)
+{
+   nir_shader_compiler_options options = {0};
+   bool ok = true;
+
+   /* 1. Single store + load in a fragment shader, tested for both robust modes
+    *    and both active (helper=false) and helper (helper=true) invocations. */
+   for (unsigned robust = 0; robust < 2; ++robust) {
+      for (unsigned is_helper = 0; is_helper < 2; ++is_helper) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &options, "frag-helper-store");
+         const struct glsl_type *type =
+            glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT);
+         nir_variable *img =
+            nir_variable_create(b.shader, nir_var_image, type, "img");
+         nir_def *d = &nir_build_deref_var(&b, img)->def;
+         nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_image_deref_store(&b, d, coord, zero,
+                               nir_imm_ivec4(&b, 123, 0, 0, 0), zero,
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_SINT,
+                               .src_type = nir_type_int32);
+         nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                             .image_dim = GLSL_SAMPLER_DIM_2D,
+                                             .format = PIPE_FORMAT_R32_SINT,
+                                             .dest_type = nir_type_int32);
+         nir_intrinsic_instr *out = nir_store_ssbo(
+            &b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+         nir_validate_shader(b.shader, "before frag-helper-store");
+
+         bool progress = hk_nir_forward_image_stores(b.shader, robust != 0);
+         nir_validate_shader(b.shader, "after frag-helper-store");
+
+         unsigned helper_intr_count = 0;
+         nir_foreach_function_impl(impl, b.shader) {
+            nir_builder fix = nir_builder_create(impl);
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_image_deref_size) {
+                     fix.cursor = nir_after_instr(instr);
+                     nir_def_rewrite_uses(&intr->def,
+                                          nir_imm_ivec2(&fix, 4, 4));
+                     nir_instr_remove(instr);
+                  } else if (intr->intrinsic ==
+                             nir_intrinsic_is_helper_invocation) {
+                     helper_intr_count++;
+                     fix.cursor = nir_after_instr(instr);
+                     nir_def_rewrite_uses(&intr->def,
+                                          nir_imm_bool(&fix, is_helper != 0));
+                     nir_instr_remove(instr);
+                  }
+               }
+            }
+         }
+
+         fold_shader(b.shader);
+         nir_validate_shader(b.shader, "after frag-helper-store fold");
+
+         bool forwarded = nir_src_is_const(out->src[0]) &&
+                          nir_src_comp_as_int(out->src[0], 0) == 123;
+         bool expected = !is_helper;
+         bool case_ok = progress && helper_intr_count == 1 &&
+                        forwarded == expected;
+         printf("%s frag_helper(robust=%u helper=%u) progress=%u helpers=%u "
+                "forwarded=%u expected=%u\n",
+                case_ok ? "PASS" : "FAIL", robust, is_helper, progress,
+                helper_intr_count, forwarded, expected);
+         ok &= case_ok;
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 2. Active pixel stores 111, demotes, then executes a post-demote store of
+    *    222 at the same coordinate. The post-demote store is dropped by
+    *    hardware, so a subsequent load must observe 111, not 222. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &options, "frag-demote-store");
+      const struct glsl_type *type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT);
+      nir_variable *img =
+         nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 111, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_demote(&b);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 222, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out =
+         nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before frag-demote-store");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, false);
+      nir_lower_is_helper_invocation(b.shader);
+      nir_lower_vars_to_ssa(b.shader);
+
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_builder fix = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_helper_invocation) {
+                  fix.cursor = nir_after_instr(instr);
+                  nir_def_rewrite_uses(&intr->def, nir_imm_false(&fix));
+                  nir_instr_remove(instr);
+               }
+            }
+         }
+      }
+
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after frag-demote-store");
+
+      bool forwarded_111 = nir_src_is_const(out->src[0]) &&
+                           nir_src_comp_as_int(out->src[0], 0) == 111;
+      bool case_ok = progress && forwarded_111;
+      printf("%s frag_demote_preserves_pre_demote_store progress=%u "
+             "forwarded_111=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, forwarded_111);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -922,6 +1071,8 @@ main(int argc, char **argv)
          failed += !check_r64_forward();
       else if (!strcmp(argv[1], "--check-same-binding-alias"))
          failed += !check_same_binding_alias_and_var_access();
+      else if (!strcmp(argv[1], "--check-fragment-helper"))
+         failed += !check_fragment_helper_invocation();
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          failed = 1;
@@ -951,6 +1102,7 @@ main(int argc, char **argv)
    failed += !check_store_block_agx();
    failed += !check_r64_forward();
    failed += !check_same_binding_alias_and_var_access();
+   failed += !check_fragment_helper_invocation();
    glsl_type_singleton_decref();
    printf("image-store forwarding: %u failures\n", failed);
    return failed != 0;

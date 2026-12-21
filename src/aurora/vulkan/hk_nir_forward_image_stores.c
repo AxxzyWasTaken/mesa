@@ -388,9 +388,15 @@ record_store(nir_builder *b, const struct tracked_image *t,
               t->format);
 
    /* A robust store outside the view writes nothing, so it leaves the
-    * previous record in place. */
+    * previous record in place. In fragment shaders, helper and demoted
+    * invocations also drop image stores while subsequent image loads still
+    * read memory (e.g. for quad derivatives). */
    nir_def *write = robust_images ? in_bounds(b, t, intr, coord)
                                   : nir_imm_true(b);
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_def *active = nir_inot(b, nir_is_helper_invocation(b, 1));
+      write = robust_images ? nir_iand(b, write, active) : active;
+   }
 
    nir_store_var(b, t->valid, nir_ior(b, write, nir_load_var(b, t->valid)),
                  0x1);
