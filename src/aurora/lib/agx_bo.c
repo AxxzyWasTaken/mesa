@@ -688,7 +688,14 @@ agx_bo_cache_evict_all(struct agx_device *dev)
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
 
-   agx_bo_cache_free_list(dev, &evicted);
+   if (!list_is_empty(&evicted)) {
+      /* Match agx_bo_unreference(), agx_bo_cache_fetch(), and
+       * agx_bo_cache_finish_advise(): release bo_cache.lock first, then hold
+       * bo_map_lock while zeroing bo_map slots and closing GEM handles. */
+      simple_mtx_lock(&dev->bo_map_lock);
+      agx_bo_cache_free_list(dev, &evicted);
+      simple_mtx_unlock(&dev->bo_map_lock);
+   }
 }
 
 void
