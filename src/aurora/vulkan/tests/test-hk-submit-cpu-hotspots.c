@@ -13,7 +13,8 @@
  *    unaligned-slot cases.
  */
 
-#undef NDEBUG
+/* Match the NIR library's build mode when including hk_cmd_draw.c.
+ * CHECK below still evaluates every test in release builds. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
