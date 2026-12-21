@@ -322,7 +322,9 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
                 !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
-                nir_intrinsic_base(intr) == 1928)
+                (nir_intrinsic_base(intr) == 1928 ||
+                 (nir_intrinsic_base(intr) == 1920 &&
+                  intr->def.num_components >= 3)))
                saw_box_t = true;
             if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
                CHECK(nir_intrinsic_base(intr) == 123);

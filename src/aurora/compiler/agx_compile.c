@@ -26663,7 +26663,10 @@ agx_validate_scs_nir(nir_shader *nir, const struct agx_shader_key *key,
                            nir_intrinsic_component(in) == 4);
                   break;
                }
-               valid = (value->bit_size == 32 || (!store && value->bit_size == 16 && value->num_components == 1)) &&
+               valid = (value->bit_size == 32 ||
+                        (!store && value->bit_size == 16 &&
+                         (value->num_components == 1 ||
+                          key->dev.encoding == AGX_ISA_ENCODING_AGX3B))) &&
                        value->num_components <= 4 &&
                        in->src[store ? 1 : 0].ssa->bit_size == 32 &&
                        in->src[store ? 2 : 1].ssa->bit_size == 32 &&

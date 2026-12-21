@@ -770,12 +770,12 @@ static nir_def *
 gen1_rq_load_scs_ptr48(nir_builder *b, nir_def *query, nir_def *lane,
                        unsigned base)
 {
-   nir_def *at = nir_imul_imm(b, lane, 3), *half[3];
-   for (unsigned i = 0; i < 3; ++i)
-      half[i] = nir_u2u32(b, nir_load_scs_indexed_agx(b, 1, 16, query, at,
-                                                     .base = base + 2 * i, .component = 1));
+   nir_def *at = nir_imul_imm(b, lane, 3);
+   nir_def *half = nir_load_scs_indexed_agx(b, 3, 16, query, at,
+                                            .base = base, .component = 1);
    return nir_pack_64_2x32_split(b,
-      nir_ior(b, half[0], nir_ishl_imm(b, half[1], 16)), half[2]);
+      nir_pack_32_2x16(b, nir_channels(b, half, 0x3)),
+      nir_u2u32(b, nir_channel(b, half, 2)));
 }
 
 static nir_def *
@@ -2686,14 +2686,14 @@ agx_nir_gen1_load_candidate(nir_builder *b, nir_def *query,
     * query in slot A and lane/cursor offset in slot B. */
    nir_def *offset = nir_iadd(b, nir_imul_imm(b, lane, 200),
                                 nir_imul_imm(b, index, 20));
-   nir_def *prefix = nir_load_scs_indexed_agx(b, 2, 32, offset, query,
+   nir_def *quad = nir_load_scs_indexed_agx(b, 4, 32, offset, query,
       .base=1920, .component=0);
    return (struct agx_gen1_ray_candidate){
-      .compressed_address = nir_iand_imm(b, nir_pack_64_2x32(b, prefix),
-                                         UINT64_C(0xffffffffffff)),
-      .flags = nir_ushr_imm(b, nir_channel(b, prefix, 1), 16),
-      .barycentrics = nir_load_scs_indexed_agx(b, 2, 32, offset, query,
-         .base=1928, .component=0),
+      .compressed_address = nir_iand_imm(b,
+         nir_pack_64_2x32(b, nir_channels(b, quad, 0x3)),
+         UINT64_C(0xffffffffffff)),
+      .flags = nir_ushr_imm(b, nir_channel(b, quad, 1), 16),
+      .barycentrics = nir_channels(b, quad, 0xc),
       .distance = nir_load_scs_indexed_agx(b, 1, 32, offset, query,
          .base=1936, .component=0),
    };

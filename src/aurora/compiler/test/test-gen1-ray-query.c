@@ -433,8 +433,12 @@ opaque_fastpath_and_per_query_hw_fields(void)
                cand_loads++;
             else if (base == 512)
                uv_loads++;
-            else if (base == 8960)
+            else if (base == 8960) {
+               CHECK(intr->def.bit_size == 16 && intr->def.num_components == 3);
                node_loads++;
+            } else {
+               CHECK(base != 8962 && base != 8964);
+            }
          } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
             CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
             if (intr->def.num_components == 4 || intr->def.num_components == 2)
@@ -516,8 +520,10 @@ single_step_proceed(uint32_t flags, bool expect_candidates, bool expect_box_t)
             unsigned base = nir_intrinsic_base(intr);
             if (base == 1920)
                cand_loads++;
-            /* No barycentric reads here. Only AABBs need union word 0. */
-            if (base == 1928)
+            /* No barycentric reads here. Only AABBs need union word 0
+             * (coalesced into the 4x32 candidate load at 1920). */
+            CHECK(base != 1928);
+            if (base == 1920 && intr->def.num_components >= 3)
                box_t_loads++;
          }
       }
@@ -599,9 +605,14 @@ run_cand_prune_case(uint32_t flags, bool load_aabb_opaque, unsigned *node_scs_ou
          if (intr->intrinsic == nir_intrinsic_load_global_constant)
             global_const_loads++;
          else if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
-                  !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
-                  nir_intrinsic_base(intr) == 9152)
-            node_scs++;
+                  !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            unsigned base = nir_intrinsic_base(intr);
+            CHECK(base != 9154 && base != 9156);
+            if (base == 9152) {
+               CHECK(intr->def.bit_size == 16 && intr->def.num_components == 3);
+               node_scs++;
+            }
+         }
       }
    }
    *node_scs_out = node_scs;

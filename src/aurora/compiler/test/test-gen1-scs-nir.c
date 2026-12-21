@@ -25,4 +25,37 @@ static bool check(unsigned mode,unsigned count,enum agx_isa_encoding encoding,in
  if(ok){CHECK(part.info.uses_ray_traversal);CHECK(!part.info.ray_traversal_depth_nonzero);unsigned loads=0,stores=0;for(unsigned i=part.info.main_offset;i+14<=part.info.main_offset+part.info.main_size;i++){struct agx3_scs_desc d;bool l=agx3_scs_decode_load(encoding,(const uint8_t*)part.binary+i,14,&d),s=!l&&agx3_scs_decode_store(encoding,(const uint8_t*)part.binary+i,14,&d);if(l||s){CHECK(d.byte_offset==offset);CHECK(d.component_mask==((1<<count)-1));loads+=l;stores+=s;}}CHECK(loads==1&&stores==1);printf("bytes=%u gprs=%u\n",part.info.main_size,part.info.nr_gprs);}
  free(part.binary);ralloc_free(b.shader);return ok;
 }
-int main(void){setbuf(stdout,NULL);glsl_type_singleton_init_or_ref();for(unsigned m=0;m<4;m++)for(unsigned c=1;c<=4;c++)CHECK(check(m,c,AGX_ISA_ENCODING_AGX3B,0x6800));CHECK(!check(0,1,AGX_ISA_ENCODING_AGX3B,32768));CHECK(!check(0,1,AGX_ISA_ENCODING_AGX2,0));glsl_type_singleton_decref();return 0;}
+static bool check_indexed_i16(unsigned count, enum agx_isa_encoding encoding) {
+ nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,&agx_nir_options,"Gen1 SCS NIR i16");
+ b.shader->info.workgroup_size[0]=64;b.shader->info.workgroup_size[1]=b.shader->info.workgroup_size[2]=1;
+ nir_def *id=nir_load_local_invocation_index(&b);
+ nir_def *base=nir_imul_imm(&b,id,16),*index=nir_imul_imm(&b,id,3);
+ nir_def *loaded=nir_load_scs_indexed_agx(&b,count,16,base,index,.base=8960,.component=1);
+ nir_def *out=nir_u2u32(&b,loaded);
+ nir_def *address=nir_iadd_imm(&b,nir_u2u64(&b,nir_imul_imm(&b,id,16)),0x20d0020000ULL);
+ nir_store_global(&b,out,address,.align_mul=16,.write_mask=(1<<count)-1);
+ agx_preprocess_nir(b.shader);
+ enum agx_chip chip = encoding == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17G : AGX_CHIP_G17P;
+ struct agx_shader_key key={.dev={.chip=chip,.encoding=encoding},.no_preamble=true};
+ struct agx_shader_part part={0};
+ bool ok=agx_compile_shader_nir(b.shader,&key,&part);
+ printf("i16 count=%u encoding=%u: %s %s\n",count,encoding,ok?"PASS":"REFUSED",ok?"":agx_last_compile_refusal());
+ if(ok){
+  CHECK(part.info.uses_ray_traversal);
+  unsigned loads=0;
+  for(unsigned i=part.info.main_offset;i<part.info.main_offset+part.info.main_size;i++){
+   for(unsigned n=2;n<=AGX3_SCS_MAX_LENGTH&&i+n<=part.info.main_offset+part.info.main_size;n+=2){
+    struct agx3_scs_desc d;
+    if(agx3_scs_decode_load(encoding,(const uint8_t*)part.binary+i,n,&d)){
+     CHECK(d.byte_offset==8960);
+     CHECK(d.width==AGX3_MEM_W16);
+     CHECK(d.component_mask==((1u<<count)-1));
+     loads++;
+    }
+   }
+  }
+  CHECK(loads==1);
+ }
+ free(part.binary);ralloc_free(b.shader);return ok;
+}
+int main(void){setbuf(stdout,NULL);glsl_type_singleton_init_or_ref();for(unsigned m=0;m<4;m++)for(unsigned c=1;c<=4;c++)CHECK(check(m,c,AGX_ISA_ENCODING_AGX3B,0x6800));CHECK(!check(0,1,AGX_ISA_ENCODING_AGX3B,32768));CHECK(!check(0,1,AGX_ISA_ENCODING_AGX2,0));for(unsigned c=1;c<=4;c++)CHECK(check_indexed_i16(c,AGX_ISA_ENCODING_AGX3B));CHECK(check_indexed_i16(1,AGX_ISA_ENCODING_AGX3C));for(unsigned c=2;c<=4;c++)CHECK(!check_indexed_i16(c,AGX_ISA_ENCODING_AGX3C));glsl_type_singleton_decref();return 0;}
