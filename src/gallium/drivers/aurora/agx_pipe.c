@@ -554,12 +554,11 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
 static bool
 agx_prefer_pbo_upload_draw(struct pipe_screen *screen, struct pipe_resource *dst)
 {
-   /* M4 Pro benefits from the draw even for compressed uploads. A18 Pro
-    * shares its G17P profile, but direct copies win on compressed textures.
-    * A storage transition on the driver thread can change the modifier.
+   /* On A18 Pro the draw beats agx_image_copy_buffer() on large uploads, on
+    * M4 Pro the two are close. The draw also covers compressed formats that
+    * agx_image_copy_buffer() can only copy on the CPU.
     */
-   return agx_device(screen)->params.chip_id != AGX_CHIP_ID_A18_PRO ||
-          !ail_is_drm_modifier_compressed(p_atomic_read(&agx_resource(dst)->modifier));
+   return true;
 }
 
 static bool

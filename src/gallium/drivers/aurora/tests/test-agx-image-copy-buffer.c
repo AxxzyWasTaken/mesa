@@ -202,22 +202,14 @@ check_shim_paths(void)
       struct pipe_resource *pbo = screen->resource_create(screen, &buf_templ);
       CHECK(pbo != NULL);
 
-      /* A18 Pro stages compressed uploads through a render blit. The other
-       * native AGX3B test chip still uses an imageblock compute dispatch. */
-      const bool staging = dev->params.chip_id == AGX_CHIP_ID_A18_PRO;
+      /* Compressed uploads use an imageblock compute dispatch. */
       struct pipe_box full = {.width = 256, .height = 256, .depth = 1};
       pctx->image_copy_buffer(pctx, tex, pbo, 0, 256 * 4, 0, 0, &full);
       struct agx_batch *writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
       CHECK(writer != NULL);
-      uint8_t *cdm_after_full = NULL;
-      if (staging) {
-         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
-         pctx->flush(pctx, NULL, 0);
-      } else {
-         CHECK(agx_batch_is_compute(writer));
-         cdm_after_full = writer->cdm.current;
-         CHECK(cdm_after_full > (uint8_t *)agx_bo_map(writer->cdm.bo));
-      }
+      CHECK(agx_batch_is_compute(writer));
+      uint8_t *cdm_after_full = writer->cdm.current;
+      CHECK(cdm_after_full > (uint8_t *)agx_bo_map(writer->cdm.bo));
       CHECK(agx_resource_valid(agx_resource(tex), 0));
 
       /* Partial unaligned sub-rect upload into valid compressed texture */
@@ -225,13 +217,9 @@ check_shim_paths(void)
       pctx->image_copy_buffer(pctx, tex, pbo, 0, 45 * 4, 0, 0, &partial);
       writer = agx_writer_get(ctx, agx_resource(tex)->bo->handle);
       CHECK(writer != NULL);
-      if (staging) {
-         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
-      } else {
-         CHECK(agx_batch_is_compute(writer));
-         CHECK(!writer->native_rejected);
-         CHECK(writer->cdm.current > cdm_after_full);
-      }
+      CHECK(agx_batch_is_compute(writer));
+      CHECK(!writer->native_rejected);
+      CHECK(writer->cdm.current > cdm_after_full);
       CHECK(agx_resource_valid(agx_resource(tex), 0));
       CHECK(agx_resource(tex)->layout.compressed);
       pctx->flush(pctx, NULL, 0);
@@ -245,13 +233,9 @@ check_shim_paths(void)
       pctx->image_copy_buffer(pctx, tex_r8, pbo, 0, 256, 0, 0, &full);
       writer = agx_writer_get(ctx, agx_resource(tex_r8)->bo->handle);
       CHECK(writer != NULL);
-      if (staging) {
-         CHECK(!agx_batch_is_compute(writer) && writer->draws > 0);
-      } else {
-         CHECK(agx_batch_is_compute(writer));
-         CHECK(!writer->native_rejected);
-         CHECK(writer->cdm.current > (uint8_t *)agx_bo_map(writer->cdm.bo));
-      }
+      CHECK(agx_batch_is_compute(writer));
+      CHECK(!writer->native_rejected);
+      CHECK(writer->cdm.current > (uint8_t *)agx_bo_map(writer->cdm.bo));
       CHECK(agx_resource_valid(agx_resource(tex_r8), 0));
       pctx->flush(pctx, NULL, 0);
       pipe_resource_reference(&tex_r8, NULL);
