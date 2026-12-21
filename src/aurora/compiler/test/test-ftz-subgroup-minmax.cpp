@@ -54,12 +54,30 @@ flushes(nir_intrinsic_op intrinsic, nir_op op, unsigned bit_size, unsigned mode,
                                                   &agx_nir_options, "ftz");
    b.shader->info.float_controls_execution_mode = mode;
    nir_def *x = agx_test_load_preamble(&b, 1, bit_size, 0);
-   nir_def *r =
-      intrinsic == nir_intrinsic_reduce
-         ? nir_reduce(&b, x, .reduction_op = op, .cluster_size = cluster)
-      : intrinsic == nir_intrinsic_inclusive_scan
-         ? nir_inclusive_scan(&b, x, .reduction_op = op)
-         : nir_exclusive_scan(&b, x, .reduction_op = op);
+   nir_def *part = agx_test_load_preamble(&b, 4, 32, 4);
+   nir_def *r;
+   switch (intrinsic) {
+   case nir_intrinsic_reduce:
+      r = nir_reduce(&b, x, .reduction_op = op, .cluster_size = cluster);
+      break;
+   case nir_intrinsic_inclusive_scan:
+      r = nir_inclusive_scan(&b, x, .reduction_op = op);
+      break;
+   case nir_intrinsic_exclusive_scan:
+      r = nir_exclusive_scan(&b, x, .reduction_op = op);
+      break;
+   case nir_intrinsic_partitioned_reduce_nv:
+      r = nir_partitioned_reduce_nv(&b, x, part, .reduction_op = op);
+      break;
+   case nir_intrinsic_partitioned_inclusive_scan_nv:
+      r = nir_partitioned_inclusive_scan_nv(&b, x, part, .reduction_op = op);
+      break;
+   case nir_intrinsic_partitioned_exclusive_scan_nv:
+      r = nir_partitioned_exclusive_scan_nv(&b, x, part, .reduction_op = op);
+      break;
+   default:
+      UNREACHABLE("unexpected subgroup intrinsic");
+   }
    agx_test_store_preamble(&b, r, 16);
    switch (t) {
    case M5:
@@ -153,6 +171,55 @@ TEST(FtzSubgroupMinMax, G18ClustersOfOne)
          g18_stores_flushed(op, FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32))
          << "op " << op;
       EXPECT_FALSE(g18_stores_flushed(op, 0)) << "op " << op;
+   }
+}
+
+TEST(FtzSubgroupMinMax, SoftLoweredFp32ArithFlushed)
+{
+   const unsigned ftz32 = FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+   const unsigned rtz32 = FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+
+   for (enum target t : {M5, G17P, AGX2}) {
+      for (nir_op op : {nir_op_fadd, nir_op_fmul}) {
+         /* Non-quad clustered reductions lower in software and can pass a
+          * lane's own value through untouched (e.g. cluster_size == 1 or a
+          * single active lane in a cluster). */
+         for (unsigned cluster : {1u, 2u, 8u, 16u}) {
+            EXPECT_TRUE(flushes(nir_intrinsic_reduce, op, 32, ftz32, t, cluster))
+               << "target " << t << " op " << op << " cluster " << cluster;
+            EXPECT_FALSE(flushes(nir_intrinsic_reduce, op, 32, 0, t, cluster))
+               << "target " << t << " op " << op << " cluster " << cluster;
+         }
+
+         /* Hardware whole-subgroup and quad reductions flush on their own
+          * outside RoundingModeRTZ(32). */
+         EXPECT_FALSE(flushes(nir_intrinsic_reduce, op, 32, ftz32, t, 0))
+            << "target " << t << " op " << op;
+         EXPECT_FALSE(flushes(nir_intrinsic_reduce, op, 32, ftz32, t, 4))
+            << "target " << t << " op " << op;
+
+         /* Partitioned reductions and scans always lower in software. */
+         for (nir_intrinsic_op intr :
+              {nir_intrinsic_partitioned_reduce_nv,
+               nir_intrinsic_partitioned_inclusive_scan_nv,
+               nir_intrinsic_partitioned_exclusive_scan_nv}) {
+            EXPECT_TRUE(flushes(intr, op, 32, ftz32, t))
+               << "target " << t << " op " << op << " intrinsic " << intr;
+            EXPECT_FALSE(flushes(intr, op, 32, 0, t))
+               << "target " << t << " op " << op << " intrinsic " << intr;
+         }
+
+         /* Under RoundingModeRTZ(32), FP32 fadd/fmul reductions and scans are
+          * lowered in software and can bypass ALU on single-lane/first lanes. */
+         for (nir_intrinsic_op intr :
+              {nir_intrinsic_reduce, nir_intrinsic_inclusive_scan,
+               nir_intrinsic_exclusive_scan}) {
+            EXPECT_TRUE(flushes(intr, op, 32, ftz32 | rtz32, t))
+               << "target " << t << " op " << op << " intrinsic " << intr;
+            EXPECT_FALSE(flushes(intr, op, 32, rtz32, t))
+               << "target " << t << " op " << op << " intrinsic " << intr;
+         }
+      }
    }
 }
 

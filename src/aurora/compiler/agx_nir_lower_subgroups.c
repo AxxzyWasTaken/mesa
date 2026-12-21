@@ -1402,7 +1402,31 @@ flush_reduced_value(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    const nir_op op = nir_intrinsic_reduction_op(intr);
-   if ((op != nir_op_fmin && op != nir_op_fmax) || is_flushed(intr->src[0].ssa))
+   if (op == nir_op_fadd || op == nir_op_fmul) {
+      /* Software-lowered FP32 fadd/fmul reductions and scans (non-quad
+       * clustered reductions, partitioned reductions/scans, and RoundingModeRTZ
+       * reductions/scans) can return a lane's raw input untouched (e.g.
+       * cluster_size == 1, a single-active-lane cluster/partition, the first
+       * active lane of an inclusive scan, or the second active lane of an
+       * exclusive scan) without executing any FP32 ALU op. Flush first. */
+      const bool is_partitioned =
+         intr->intrinsic == nir_intrinsic_partitioned_reduce_nv ||
+         intr->intrinsic == nir_intrinsic_partitioned_inclusive_scan_nv ||
+         intr->intrinsic == nir_intrinsic_partitioned_exclusive_scan_nv;
+      const unsigned cluster = nir_intrinsic_has_cluster_size(intr)
+                                  ? nir_intrinsic_cluster_size(intr)
+                                  : 0;
+      const bool soft_cluster = intr->intrinsic == nir_intrinsic_reduce &&
+                                cluster > 0 && cluster != 4 && cluster < 32;
+      const bool rtz32 = nir_is_rounding_mode_rtz(
+         b->shader->info.float_controls_execution_mode, 32);
+      if (!is_partitioned && !soft_cluster && !rtz32)
+         return false;
+   } else if (op != nir_op_fmin && op != nir_op_fmax) {
+      return false;
+   }
+
+   if (is_flushed(intr->src[0].ssa))
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
