@@ -43,6 +43,7 @@ static enum export_mode export_mode;
 static bool polls_pending;
 static int info_status, info_errno;
 static unsigned exports, infos, resets, wait_calls, sync_merges;
+static unsigned syncobj_creates, syncobj_destroys;
 static unsigned wait_eintr_remaining;
 static bool wait_errno_etime;
 static void (*wait_blocking_hook)(void);
@@ -120,6 +121,28 @@ ioctl(int fd, unsigned long request, ...)
       next = dlsym(RTLD_NEXT, "ioctl");
    CHECK(next);
    return next(fd, request, arg);
+}
+
+int
+drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
+{
+   syncobj_creates++;
+   static int (*next)(int, uint32_t, uint32_t *);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjCreate");
+   CHECK(next);
+   return next(fd, flags, handle);
+}
+
+int
+drmSyncobjDestroy(int fd, uint32_t handle)
+{
+   syncobj_destroys++;
+   static int (*next)(int, uint32_t);
+   if (!next)
+      next = dlsym(RTLD_NEXT, "drmSyncobjDestroy");
+   CHECK(next);
+   return next(fd, handle);
 }
 
 /* With polls_pending, a zero-timeout poll sees every batch still running,
@@ -594,6 +617,107 @@ check_fence_finish_flushes_idle_tc(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static void
+check_fence_pool_and_handoff(struct pipe_screen *screen)
+{
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_screen *agx_scr = agx_screen(screen);
+   const unsigned capacity = ARRAY_SIZE(agx_scr->submit_syncobjs.handles);
+
+   export_mode = EXPORT_OK;
+   polls_pending = false;
+   wait_errno_etime = false;
+   wait_eintr_remaining = 0;
+
+   int dummy_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   CHECK(dummy_fd >= 0);
+
+   /* Warm the private syncobj pool up to capacity. */
+   for (unsigned i = 0; i < capacity; i++) {
+      struct pipe_fence_handle *f =
+         agx_fence_from_fd(ctx, dummy_fd, PIPE_FD_TYPE_NATIVE_SYNC);
+      CHECK(f && f->syncobj != 0 && f->owns_private_handle);
+      agx_fence_reference(screen, &f, NULL);
+   }
+
+   /* 1. Steady-state PIPE_FD_TYPE_NATIVE_SYNC imports reuse pooled handles
+    * without drmSyncobjCreate/Destroy churn.
+    */
+   syncobj_creates = 0;
+   syncobj_destroys = 0;
+   for (unsigned i = 0; i < capacity * 2; i++) {
+      struct pipe_fence_handle *f =
+         agx_fence_from_fd(ctx, dummy_fd, PIPE_FD_TYPE_NATIVE_SYNC);
+      CHECK(f && f->syncobj != 0 && f->owns_private_handle);
+      agx_fence_reference(screen, &f, NULL);
+   }
+   CHECK(syncobj_creates == 0 && syncobj_destroys == 0);
+
+   /* 2. Steady-state snapshot transfer fences reuse pooled handles too. */
+   for (unsigned i = 0; i < capacity * 2; i++) {
+      struct pipe_fence_handle *f = agx_fence_create(ctx);
+      CHECK(f && f->syncobj != 0 && f->owns_private_handle);
+      agx_fence_reference(screen, &f, NULL);
+   }
+   CHECK(syncobj_creates == 0 && syncobj_destroys == 0);
+
+   /* 3. Pending server-wait handoff with already-signaled ctx->syncobj
+    * skips exporting ctx->syncobj and merging sync_files while keeping
+    * ctx->in_sync_fd open and reusing pooled handles.
+    */
+   ctx->in_sync_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   CHECK(ctx->in_sync_fd >= 0);
+   exports = 0;
+   sync_merges = 0;
+   for (unsigned i = 0; i < capacity * 2; i++) {
+      struct pipe_fence_handle *f = agx_fence_create(ctx);
+      CHECK(f && f->syncobj != 0 && f->owns_private_handle);
+      CHECK(fcntl(ctx->in_sync_fd, F_GETFD) != -1);
+      agx_fence_reference(screen, &f, NULL);
+   }
+   CHECK(exports == 0 && sync_merges == 0);
+   CHECK(syncobj_creates == 0 && syncobj_destroys == 0);
+
+   /* 4. Contrasting case: when ctx->syncobj is still pending (ETIME), the
+    * handoff must still export and sync_merge while reusing a pooled handle.
+    */
+   wait_errno_etime = true;
+   exports = 0;
+   sync_merges = 0;
+   struct pipe_fence_handle *merged = agx_fence_create(ctx);
+   CHECK(merged && merged->syncobj != 0 && merged->owns_private_handle);
+   CHECK(exports == 1 && sync_merges == 1);
+   CHECK(syncobj_creates == 0 && syncobj_destroys == 0);
+   check_closed();
+   wait_errno_etime = false;
+   agx_fence_reference(screen, &merged, NULL);
+
+   /* 5. Contrasting case: PIPE_FD_TYPE_SYNCOBJ imports a shared handle and
+    * must never mark owns_private_handle or return it to the private pool.
+    */
+   const unsigned before_ready = agx_scr->submit_syncobjs.ready;
+   const unsigned before_returned = agx_scr->submit_syncobjs.returned;
+   struct pipe_fence_handle *shared =
+      agx_fence_from_fd(ctx, dummy_fd, PIPE_FD_TYPE_SYNCOBJ);
+   if (shared) {
+      CHECK(!shared->owns_private_handle);
+      if (shared->syncobj == 0)
+         shared->syncobj = 0xdeadbeefu;
+      syncobj_destroys = 0;
+      agx_fence_reference(screen, &shared, NULL);
+      CHECK(syncobj_destroys == 1);
+      CHECK(agx_scr->submit_syncobjs.ready == before_ready);
+      CHECK(agx_scr->submit_syncobjs.returned == before_returned);
+   }
+
+   close(ctx->in_sync_fd);
+   ctx->in_sync_fd = -1;
+   close(dummy_fd);
+   pctx->destroy(pctx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -695,6 +819,7 @@ main(int argc, char **argv)
    check_fence_server_sync_export_reset(screen);
    check_fence_populate_null_ctx(screen);
    check_fence_finish_flushes_idle_tc(screen);
+   check_fence_pool_and_handoff(screen);
 
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
