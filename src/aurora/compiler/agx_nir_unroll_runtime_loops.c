@@ -3033,6 +3033,49 @@ cf_list_has_loop(struct exec_list *cf_list)
    return false;
 }
 
+static bool
+loop_has_tex(nir_loop *loop)
+{
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+readonly_load_fits_budget(nir_function_impl *impl, bool *div_ready,
+                          nir_intrinsic_instr *intr, bool wide_nested,
+                          unsigned *div_dwords, unsigned *uni_dwords)
+{
+   const unsigned dwords =
+      intr->def.num_components * DIV_ROUND_UP(intr->def.bit_size, 32);
+
+   if (wide_nested && intr->intrinsic == nir_intrinsic_load_global_constant) {
+      if (!*div_ready) {
+         if (impl->function->shader->options)
+            nir_metadata_require(impl, nir_metadata_divergence);
+         else
+            nir_divergence_analysis_impl(impl, 0);
+         *div_ready = true;
+      }
+      if (!intr->def.divergent) {
+         if (*uni_dwords + dwords > 16)
+            return false;
+         *uni_dwords += dwords;
+         return true;
+      }
+   }
+
+   const unsigned max_dwords = wide_nested ? 64 : 16;
+   if (*div_dwords + dwords > max_dwords)
+      return false;
+   *div_dwords += dwords;
+   return true;
+}
+
 bool
 agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
 {
@@ -3046,6 +3089,7 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
 
       nir_metadata_require(impl, nir_metadata_dominance);
       bool progress = false;
+      bool div_ready = (impl->valid_metadata & nir_metadata_divergence) != 0;
       struct util_dynarray loops;
       util_dynarray_init(&loops, NULL);
       collect_loops(&impl->body, &loops);
@@ -3062,10 +3106,20 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
          if (!nir_block_is_reachable(header))
             continue;
 
+         const bool wide_nested =
+            (enclosing_loop(&loop->cf_node) != NULL ||
+             loop_has_nested_loop(&loop->body)) &&
+            !loop_has_tex(loop);
+
          /* 1. Hoist invariant global loads in unconditional blocks before the
           * first jump/exit directly to the preheader (always executed at least
-          * once), bounded to 16 dwords to preserve register occupancy. */
+          * once). Single-level and texture loops stay bounded to 16 dwords to
+          * preserve occupancy; nested non-texture read-only loops allow up to
+          * 64 dwords (plus a separate 16-dword uniform load_global_constant
+          * budget) because each hoisted load amortizes across outer * inner
+          * iterations. */
          unsigned hoisted_dwords = 0;
+         unsigned uniform_dwords = 0;
          struct hash_table *hremap = NULL;
          foreach_list_typed(nir_cf_node, cf, node, &loop->body) {
             if (cf->type == nir_cf_node_block) {
@@ -3086,20 +3140,21 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                      continue;
                   if (!is_loop_invariant_pure(intr->src[0].ssa, loop, 10))
                      continue;
-                  const unsigned dwords =
-                     intr->def.num_components *
-                     DIV_ROUND_UP(intr->def.bit_size, 32);
-                  if (hoisted_dwords + dwords > 16)
+                  if (!readonly_load_fits_budget(impl, &div_ready, intr,
+                                                 wide_nested, &hoisted_dwords,
+                                                 &uniform_dwords))
                      continue;
 
                   if (!hremap)
                      hremap = _mesa_pointer_hash_table_create(NULL);
-                  nir_builder b = nir_builder_at(nir_after_block_before_jump(pre));
-                  nir_def *addr = remat_outer(&b, intr->src[0].ssa, loop, hremap);
+                  nir_builder b =
+                     nir_builder_at(nir_after_block_before_jump(pre));
+                  nir_def *addr =
+                     remat_outer(&b, intr->src[0].ssa, loop, hremap);
                   nir_src_rewrite(&intr->src[0], addr);
                   nir_instr_remove(&intr->instr);
-                  nir_instr_insert(nir_after_block_before_jump(pre), &intr->instr);
-                  hoisted_dwords += dwords;
+                  nir_instr_insert(nir_after_block_before_jump(pre),
+                                   &intr->instr);
                   progress = true;
                }
                if (nir_block_ends_in_jump(blk))
@@ -3138,7 +3193,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                      ok = false;
                }
                nir_def *def = nir_instr_def(instr);
-               if (def && !(instr->type == nir_instr_type_phi && block == header)) {
+               if (def && !(instr->type == nir_instr_type_phi &&
+                            block == header)) {
                   nir_foreach_use_including_if(use, def) {
                      if (!block_in_loop(use_block(use), loop)) {
                         ok = false;
@@ -3160,6 +3216,7 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
          struct util_dynarray body_loads;
          util_dynarray_init(&body_loads, NULL);
          unsigned total_dwords = hoisted_dwords;
+         unsigned total_uniform_dwords = uniform_dwords;
          for (nir_cf_node *cf = nir_cf_node_next(&top_exit->cf_node); cf;
               cf = nir_cf_node_next(cf)) {
             if (cf->type != nir_cf_node_block)
@@ -3181,16 +3238,17 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                   continue;
                if (!is_loop_invariant_pure(intr->src[0].ssa, loop, 10))
                   continue;
-               const unsigned dwords =
-                  intr->def.num_components * DIV_ROUND_UP(intr->def.bit_size, 32);
-               if (total_dwords + dwords > 16)
+               if (!readonly_load_fits_budget(impl, &div_ready, intr,
+                                              wide_nested, &total_dwords,
+                                              &total_uniform_dwords))
                   continue;
-               total_dwords += dwords;
                util_dynarray_append(&body_loads, intr);
             }
          }
 
-         if (util_dynarray_num_elements(&body_loads, nir_intrinsic_instr *) == 0) {
+         if (total_dwords == hoisted_dwords ||
+             util_dynarray_num_elements(&body_loads, nir_intrinsic_instr *) ==
+                0) {
             util_dynarray_fini(&body_loads);
             continue;
          }
@@ -3230,7 +3288,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                   live_out_ok = false;
                   break;
                }
-               struct live_phi entry = { .phi = phi, .init_val = pre_src->src.ssa };
+               struct live_phi entry = { .phi = phi,
+                                         .init_val = pre_src->src.ssa };
                util_dynarray_append(&live_phis, entry);
             }
             if (!live_out_ok)
@@ -3285,7 +3344,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
             nir_instr_insert(nir_before_block(after_guard), &mphi->instr);
 
             nir_foreach_use_including_if_safe(src, &phi->def) {
-               if (!nir_src_is_if(src) && nir_src_use_instr(src) == &mphi->instr)
+               if (!nir_src_is_if(src) &&
+                   nir_src_use_instr(src) == &mphi->instr)
                   continue;
                if (!block_in_loop(use_block(src), loop))
                   nir_src_rewrite(src, &mphi->def);
@@ -3382,15 +3442,41 @@ cf_list_has_outer_jump(struct exec_list *list)
    return false;
 }
 
+static unsigned
+count_cf_list_mem_loads(struct exec_list *list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_load_shared:
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_load_ubo:
+               ++n;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return n;
+}
+
 static bool
-loop_can_unswitch_uniform(nir_loop *loop)
+loop_can_unswitch_uniform(nir_loop *loop, unsigned max_instrs)
 {
    nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
    return !loop->partially_unrolled &&
           !nir_loop_has_continue_construct(loop) &&
           loop_preheader_is_usable(loop) &&
           nir_block_is_reachable(nir_loop_first_block(loop)) &&
-          count_instrs(loop) <= 256 &&
+          count_instrs(loop) <= max_instrs &&
           splittable_outer(loop) &&
           live_outs_are_alu(loop) &&
           !(nir_block_first_instr(after) &&
@@ -3399,10 +3485,15 @@ loop_can_unswitch_uniform(nir_loop *loop)
 
 /*
  * Unswitch a loop-invariant uniform `if (cond)` out of its enclosing loop(s)
- * in two cases:
+ * in three cases:
  *  - Both arms are loop-free and perform substantial work (for example a mode
  *    flag selecting between bilinear resampling and direct copy inside a 2D
  *    image loop).
+ *  - Multiple loop-free sibling ifs in the same loop body share the same
+ *    uniform condition and guard memory loads (for example an unrolled feature
+ *    loop conditionally fetching optional weights), removing repeated CF
+ *    drains or per-component selects and exposing the taken-arm loads as
+ *    unconditional loop-invariant hoisting candidates.
  *  - Exactly one arm contains all nested loops of the enclosing loop and the
  *    opposite loop-free arm is compact (<= 16 ops, e.g. a border copy or
  *    zero-fill), so the inner loop is never duplicated.
@@ -3432,6 +3523,7 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
       int has_inner_loop = -1;
       nir_def *cond = NULL;
       bool single_arm_loop = false;
+      unsigned unswitch_budget = 256;
       foreach_list_typed(nir_cf_node, node, node, &inner->body) {
          if (node->type != nir_cf_node_if)
             continue;
@@ -3452,6 +3544,7 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
          const unsigned t_cnt = count_cf_list_instrs(&cand->then_list);
          const unsigned e_cnt = count_cf_list_instrs(&cand->else_list);
          bool cand_single_arm_loop = false;
+         unsigned cand_budget = 256;
          if (has_inner_loop) {
             /* Never duplicate an inner loop: only unswitch around `cand` when
              * all nested loops in `inner` live inside a single arm of `cand`
@@ -3484,9 +3577,24 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
             if (small_tot > 16 || big_tot < 8)
                continue;
             cand_single_arm_loop = true;
-         } else {
-            if (t_cnt < 4 || e_cnt < 4)
+         } else if (t_cnt < 4 || e_cnt < 4) {
+            unsigned shared_ifs = 0;
+            unsigned shared_loads = 0;
+            foreach_list_typed(nir_cf_node, sib, node, &inner->body) {
+               if (sib->type != nir_cf_node_if)
+                  continue;
+               nir_if *snif = nir_cf_node_as_if(sib);
+               if (snif->condition.ssa != c ||
+                   cf_list_has_outer_jump(&snif->then_list) ||
+                   cf_list_has_outer_jump(&snif->else_list))
+                  continue;
+               shared_ifs++;
+               shared_loads += count_cf_list_mem_loads(&snif->then_list) +
+                               count_cf_list_mem_loads(&snif->else_list);
+            }
+            if (shared_ifs < 2 || shared_loads < 2)
                continue;
+            cand_budget = 512;
          }
 
          if (!div_ready) {
@@ -3501,6 +3609,7 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
             continue;
 
          single_arm_loop = cand_single_arm_loop;
+         unswitch_budget = cand_budget;
          cond = c;
          break;
       }
@@ -3515,12 +3624,12 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
       while (!single_arm_loop) {
          nir_loop *parent = enclosing_loop(&target->cf_node);
          if (!parent || !is_loop_invariant_pure(cond, parent, 8) ||
-             !loop_can_unswitch_uniform(parent))
+             !loop_can_unswitch_uniform(parent, unswitch_budget))
             break;
          target = parent;
       }
       if (loop_or_ancestor_in_set(target, done) ||
-          !loop_can_unswitch_uniform(target))
+          !loop_can_unswitch_uniform(target, unswitch_budget))
          continue;
 
       nir_builder b = nir_builder_at(nir_before_cf_node(&target->cf_node));

@@ -3102,3 +3102,260 @@ TEST(AGX3FeatureMatchingOpts, G18gGraphicsUniformDmaLowersRootAndStaticUboLoads)
       ralloc_free(b.shader);
    }
 }
+
+/* Repeated one-armed sibling uniform ifs guarding loads inside a nested loop
+ * unswitch out of the outer loop, and agx_nir_hoist_readonly_loop_loads()
+ * hoists > 16 dwords of nested invariant loads out of BOTH unswitched copies
+ * without charging uniform load_global_constant against the divergent budget. */
+TEST(FeatureMatchingOpts, UnswitchRepeatedLoadUniformIfAndHoistNestedLoads)
+{
+   nir_builder b = make_compute("unswitch-repeated-load-if-nested-hoist");
+   nir_def *nblocks = load_push_u32(&b, 0);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *q_base = load_preamble_base(&b, 1, 64, 8);
+   nir_def *w_base = load_preamble_base(&b, 1, 64, 16);
+   nir_def *c_base = load_preamble_base(&b, 1, 64, 24);
+   nir_def *out_base = load_preamble_base(&b, 1, 64, 32);
+
+   nir_variable *accv = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_variable *blkv = nir_local_variable_create(b.impl, glsl_uint_type(), "blk");
+   nir_store_var(&b, accv, nir_imm_float(&b, 0.0f), 1);
+   nir_store_var(&b, blkv, nir_imm_int(&b, 0), 1);
+
+   nir_if *enter = nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, 0), nblocks));
+   {
+      nir_loop *outer = nir_push_loop(&b);
+      {
+         nir_def *blk = nir_load_var(&b, blkv);
+
+         nir_variable *jv = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
+         nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
+         nir_loop *inner = nir_push_loop(&b);
+         {
+            nir_def *j = nir_load_var(&b, jv);
+            nir_def *cand_off = nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, blk, 4), j), 7);
+            nir_def *flags = load_push_u32(&b, 4);
+            nir_def *use_weights = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1), 0);
+            nir_def *acc = nir_load_var(&b, accv);
+
+            for (unsigned k = 0; k < 8; ++k) {
+               nir_def *q_addr = nir_iadd(
+                  &b, q_base,
+                  nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 7), k * 16)));
+               nir_def *qv = load_global_ex(&b, 4, 32, q_addr, 16);
+
+               nir_variable *wv =
+                  nir_local_variable_create(b.impl, glsl_vec4_type(), "wv");
+               nir_store_var(&b, wv, nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f), 0xf);
+               nir_if *nif = nir_push_if(&b, use_weights);
+               {
+                  nir_def *w_addr = nir_iadd(
+                     &b, w_base,
+                     nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, nir_iand_imm(&b, gid, 15), 7),
+                                                k * 16)));
+                  nir_store_var(&b, wv, load_global_ex(&b, 4, 32, w_addr, 16), 0xf);
+               }
+               nir_pop_if(&b, nif);
+
+               nir_def *c_addr = nir_iadd(
+                  &b, c_base, nir_u2u64(&b, nir_iadd_imm(&b, cand_off, k * 16)));
+               nir_def *cv = load_global_ex(&b, 4, 32, c_addr, 16);
+               nir_def *d = nir_fmul(&b, nir_fsub(&b, qv, cv), nir_load_var(&b, wv));
+               for (unsigned c = 0; c < 4; ++c)
+                  acc = nir_ffma(&b, nir_channel(&b, d, c), nir_channel(&b, d, c), acc);
+            }
+
+            nir_store_var(&b, accv, acc, 1);
+            nir_def *next_j = nir_iadd_imm(&b, j, 1);
+            nir_store_var(&b, jv, next_j, 1);
+            nir_break_if(&b, nir_uge_imm(&b, next_j, 16));
+         }
+         nir_pop_loop(&b, inner);
+         nir_def *next_blk = nir_iadd_imm(&b, blk, 1);
+         nir_store_var(&b, blkv, next_blk, 1);
+         nir_break_if(&b, nir_uge(&b, next_blk, nblocks));
+      }
+      nir_pop_loop(&b, outer);
+   }
+   nir_pop_if(&b, enter);
+
+   store_global_ex(&b, nir_load_var(&b, accv),
+                   nir_iadd(&b, out_base, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))), 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "before unswitch-repeated-load-if");
+
+   ASSERT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 8, 320, NULL));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after unswitch-repeated-load-if");
+
+   /* The outer loop inside `enter->then_list` should be wrapped by the
+    * unswitched `if (use_weights)`. */
+   unsigned nested_unswitched_ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &enter->then_list) {
+      if (node->type == nir_cf_node_if)
+         nested_unswitched_ifs++;
+   }
+   EXPECT_EQ(nested_unswitched_ifs, 1u);
+
+   ASSERT_TRUE(agx_nir_hoist_readonly_loop_loads(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "after hoist-nested-loads");
+
+   /* Every query load (8x vec4 = 32 dw) in both arms and every weight load
+    * (8x vec4 = 32 dw) in the taken arm must hoist out of both loops (24
+    * hoisted vec4 loads total outside loops), leaving only the 8 candidate
+    * loads inside each unswitched inner loop (16 total). */
+   unsigned outside_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      bool in_loop = false;
+      for (nir_cf_node *p = block->cf_node.parent; p; p = p->parent) {
+         if (p->type == nir_cf_node_loop) {
+            in_loop = true;
+            break;
+         }
+      }
+      if (in_loop)
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global)
+            outside_loads++;
+      }
+   }
+   EXPECT_EQ(outside_loads, 24u);
+   EXPECT_EQ(count_in_loops(b.shader, nir_intrinsic_load_global), 16u);
+   ralloc_free(b.shader);
+}
+
+/* Negative tests for repeated-sibling unswitching and single-level hoisting:
+ * 1. Repeated uniform one-armed ifs without memory loads must not unswitch.
+ * 2. Repeated divergent one-armed ifs with memory loads must not unswitch.
+ * 3. Single-level (non-nested) read-only loops stay capped at 16 dwords. */
+TEST(FeatureMatchingOpts, UnswitchAndNestedHoistNegativeGuards)
+{
+   /* Case 1: pure ALU repeated sibling uniform ifs (no memory loads). */
+   {
+      nir_builder b = make_compute("unswitch-no-loads-neg");
+      nir_def *n = load_push_u32(&b, 0);
+      nir_def *flag = nir_ine_imm(&b, load_push_u32(&b, 4), 0);
+      nir_def *out = load_preamble_base(&b, 1, 64, 8);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *av = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, av, nir_imm_int(&b, 1), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, n));
+         for (unsigned k = 0; k < 3; ++k) {
+            nir_if *nif = nir_push_if(&b, flag);
+            nir_store_var(&b, av, nir_iadd_imm(&b, nir_load_var(&b, av), k + 1), 1);
+            nir_pop_if(&b, nif);
+         }
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+      store_global_ex(&b, nir_load_var(&b, av), out, 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      agx_nir_unroll_runtime_loops(b.shader, 8, 320, NULL);
+      /* Pure ALU repeated sibling ifs must never unswitch `flag` to top level. */
+      unsigned top_ifs_on_flag = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if &&
+             nir_cf_node_as_if(node)->condition.ssa == flag)
+            top_ifs_on_flag++;
+      }
+      EXPECT_EQ(top_ifs_on_flag, 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: divergent repeated sibling ifs guarding memory loads. */
+   {
+      nir_builder b = make_compute("unswitch-divergent-loads-neg");
+      nir_def *n = load_push_u32(&b, 0);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, gid, 1), 0);
+      nir_def *src = load_preamble_base(&b, 1, 64, 8);
+      nir_def *out = load_preamble_base(&b, 1, 64, 16);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *av = nir_local_variable_create(b.impl, glsl_uint_type(), "a");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, av, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, i, n));
+         for (unsigned k = 0; k < 3; ++k) {
+            nir_if *nif = nir_push_if(&b, cond);
+            nir_def *v = load_global_ex(&b, 1, 32, nir_iadd_imm(&b, src, k * 4), 4);
+            nir_store_var(&b, av, nir_iadd(&b, nir_load_var(&b, av), v), 1);
+            nir_pop_if(&b, nif);
+         }
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+      store_global_ex(&b, nir_load_var(&b, av), out, 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      agx_nir_unroll_runtime_loops(b.shader, 8, 320, NULL);
+      /* Divergent condition must never be hoisted as a top-level if. */
+      unsigned top_ifs_on_cond = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if &&
+             nir_cf_node_as_if(node)->condition.ssa == cond)
+            top_ifs_on_cond++;
+      }
+      EXPECT_EQ(top_ifs_on_cond, 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: single-level loop stays capped at 16 dwords (4 of 6 vec4s). */
+   {
+      nir_builder b = make_compute("hoist-single-level-16dw-cap");
+      nir_def *n = load_push_u32(&b, 0);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *src = load_preamble_base(&b, 1, 64, 8);
+      nir_def *out = load_preamble_base(&b, 1, 64, 16);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *av = nir_local_variable_create(b.impl, glsl_float_type(), "a");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, av, nir_imm_float(&b, 0.0f), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_def *acc = nir_load_var(&b, av);
+         for (unsigned k = 0; k < 6; ++k) {
+            nir_def *addr = nir_iadd(
+               &b, src, nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 7), k * 16)));
+            nir_def *v = load_global_ex(&b, 4, 32, addr, 16);
+            acc = nir_fadd(&b, acc, nir_channel(&b, v, 0));
+         }
+         nir_store_var(&b, av, acc, 1);
+         nir_def *next_i = nir_iadd_imm(&b, i, 1);
+         nir_store_var(&b, iv, next_i, 1);
+         nir_break_if(&b, nir_uge(&b, next_i, n));
+      }
+      nir_pop_loop(&b, loop);
+      store_global_ex(&b, nir_load_var(&b, av), out, 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      ASSERT_TRUE(agx_nir_hoist_readonly_loop_loads(b.shader));
+      nir_validate_shader(b.shader, "single-level-16dw-cap");
+      /* 4 vec4s (16 dwords) hoist; 2 vec4s remain in the single-level loop. */
+      EXPECT_EQ(count_in_loops(b.shader, nir_intrinsic_load_global), 2u);
+      ralloc_free(b.shader);
+   }
+}
