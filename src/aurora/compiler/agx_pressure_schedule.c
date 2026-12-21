@@ -1206,17 +1206,21 @@ agx_pressure_schedule(agx_context *ctx)
             prog_ra_peak = MAX2(prog_ra_peak, ra_peaks[block->index]);
          }
 
+         const bool ra_spill_rescue =
+            !remat_trial && spill_budget > 0 && prog_ra_peak > spill_budget;
          const signed raw_target_tier =
             remat_trial && prog_ra_peak > (signed)ctx->occupancy_remat_cap
                ? (signed)ctx->occupancy_remat_cap
-               : ((prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
-                     ? agx_prev_occupancy_tier_max(prog_ra_peak)
-                     : 0);
+               : (ra_spill_rescue
+                     ? spill_budget
+                     : ((prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
+                           ? agx_prev_occupancy_tier_max(prog_ra_peak)
+                           : 0));
          /* Leave 4 halves of RA/ILP headroom below the tier top so
           * agx_ilp_schedule keeps its strict step clamp armed instead of
           * falling back to uncapped dynamic growth. */
          const signed target_tier =
-            remat_trial
+            (remat_trial || ra_spill_rescue)
                ? raw_target_tier
                : ((ctx->stage == MESA_SHADER_COMPUTE && raw_target_tier > 4)
                      ? raw_target_tier - 4
@@ -1563,7 +1567,8 @@ static bool
 ilp_is_sample(const agx_context *ctx, const agx_instr *I)
 {
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-       (ctx->stage == MESA_SHADER_FRAGMENT || ilp_dynamic_caching(ctx)))
+       (ctx->stage == MESA_SHADER_FRAGMENT || ilp_dynamic_caching(ctx) ||
+        ctx->m5_dense_sample_cap > 0))
       return ilp_agx3b_sample_relocatable(I);
    if (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE)
       return ilp_g18g_sample_relocatable(I);
@@ -4608,6 +4613,24 @@ ilp_dynamic_growth(signed program_peak, signed block_peak, unsigned budget,
 }
 
 static bool
+ilp_block_has_ray_traversal(const agx_block *block)
+{
+   agx_foreach_instr_in_block(block, I) {
+      switch (I->op) {
+      case AGX_OPCODE_INTERSECT_RAY_M5:
+      case AGX_OPCODE_CONTINUE_RAY_M5:
+      case AGX_OPCODE_ENTER_QUERY_M5:
+      case AGX_OPCODE_INTERSECT_RAY_GEN1:
+      case AGX_OPCODE_CONTINUE_RAY_GEN1:
+         return true;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
 ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
                                    void *memctx, bool native_uniforms,
                                    unsigned alu_latency, signed peak,
@@ -4615,7 +4638,8 @@ ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
                                    const uint8_t *dense_ra_sizes,
                                    struct sched_dag_state *dag_state)
 {
-   if (!dense_ra_sizes || ctx->m5_dense_sample_cap == 0)
+   if (!dense_ra_sizes || ctx->m5_dense_sample_cap == 0 ||
+       ilp_block_has_ray_traversal(block))
       return false;
 
    const signed max_dense_cap = (signed)agx3_register_budget(ctx) - 4;
@@ -4716,9 +4740,9 @@ agx_ilp_schedule(agx_context *ctx)
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
    bool m5_dense_sample_trial = false;
-   if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic &&
-       ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut &&
-       !(ctx->out && ctx->out->uses_ray_traversal)) {
+   if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
+       (dynamic || (ctx->out && ctx->out->uses_ray_traversal)) &&
+       ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut) {
       /* Qualify spill-free multi-sample compute shaders directly by >= 4
        * relocatable texture/image reads on both AGX3B and non-G18G AGX3C. */
       unsigned total_samples = 0;
@@ -4854,7 +4878,8 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
    if ((m5_fragment_ilp || agx3b_fragment_ilp ||
-        ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d && dynamic)) &&
+        ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
+         (dynamic || m5_dense_sample_trial))) &&
        ra_size16) {
       frag_step_ra_size16 = ralloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       bool *is_vec4_tex = rzalloc_array(memctx, bool, MAX2(ctx->alloc, 1));
@@ -5265,8 +5290,10 @@ agx_ilp_schedule(agx_context *ctx)
               agx3b_pf_subpeak_block)) {
             const signed peak = ilp_block_peak(ctx, block, size16, memctx);
             const unsigned sample_halves =
-               (dynamic || loop_samples || g18_compute_sample_loop)
-                  ? ilp_block_sample_halves(ctx, block) : 0;
+               (dynamic || loop_samples || g18_compute_sample_loop ||
+                m5_dense_sample_trial)
+                  ? ilp_block_sample_halves(ctx, block)
+                  : 0;
             signed growth = dynamic
                ? ilp_dynamic_growth(program_peak, peak, budget,
                                     MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
@@ -5819,7 +5846,7 @@ agx_ilp_schedule(agx_context *ctx)
                      false, false, false, false,
                      false, false, false, &dag_state);
                }
-               if (!scheduled && !copy && dynamic &&
+               if (!scheduled && !copy && (dynamic || m5_dense_sample_trial) &&
                    (m5_compute || agx3b_compute) &&
                    !ctx->key->dev.emit_agx3d &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
@@ -5831,7 +5858,7 @@ agx_ilp_schedule(agx_context *ctx)
                         ctx, block, memctx, native_uniforms, alu_latency, peak,
                         sample_halves, loads, dense_ra_sizes, &dag_state);
                   }
-                  if (!scheduled) {
+                  if (!scheduled && dynamic) {
                      /* When hoisting all samples together exceeds the growth
                       * slack (or for 2-3 sample AGX3B/M5 compute blocks), fall
                       * back to a bounded in-flight sample window inside the

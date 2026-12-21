@@ -1784,6 +1784,10 @@ unsigned agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                             unsigned cand_threads);
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
+bool agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
+                                        const struct agx_shader_info *cand);
+bool agx_agx3c_preamble_480_should_rollback(const struct agx_shader_info *base,
+                                            const struct agx_shader_info *expanded);
 bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
                                     const struct agx_shader_info *coarse);
 

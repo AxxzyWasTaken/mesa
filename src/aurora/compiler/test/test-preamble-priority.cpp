@@ -553,3 +553,121 @@ TEST_F(PreamblePriority, SurvivingBranchFastPathMatchesExactFlattenSemantics)
       ralloc_free(b.shader);
    }
 }
+
+/* On AGX3C, compute and vertex preambles expand past 480 halves up to 504
+ * halves while respecting explicit caps and reserving room below 512 for hot
+ * promoted constants in main. */
+TEST_F(PreamblePriority, Agx3cComputeExpandsTo504AndReservesHotConstants)
+{
+   /* 1. Without hot constants in main, AGX3C compute fills past 480 up to 504. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs504");
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+      EXPECT_GT(sizes[0], 480u);
+      EXPECT_LE(sizes[0], 504u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Explicit caller cap (such as the 476-half fog reserve) is preserved. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs476");
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, true, false,
+                                              false, 476u, &flatten));
+      EXPECT_LE(sizes[0], 476u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. With >= 12 hot loop 32-bit float constants in main, AGX3C compute
+    *    reserves 24 halves below AGX_NUM_UNIFORMS (512 -> <= 488). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_cs_const_reserve");
+      nir_def *gid = nir_u2f32(
+         &b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+      for (unsigned i = 0; i < 260; ++i)
+         consume(&b, ubo_load(&b, 1, 4 * i));
+
+      nir_push_loop(&b);
+      nir_def *acc = gid;
+      for (unsigned i = 0; i < 12; ++i)
+         acc = nir_fadd(&b, acc, nir_imm_float(&b, 1.37f + (float)i * 0.13f));
+      consume(&b, acc);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+      EXPECT_LE(sizes[0], 488u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(PreamblePriority, AGX3CPreamble480RollbackHeuristic)
+{
+   struct agx_shader_info base = {};
+   struct agx_shader_info expanded = {};
+
+   /* Unchanged occupancy (248 halves -> 384 threads) with added spills: roll back */
+   base.nr_gprs = 248;
+   base.stats.spills = 113;
+   base.stats.fills = 197;
+   base.ra_spill_ops = 310;
+   base.scratch_size = 64;
+
+   expanded = base;
+   expanded.stats.spills = 120;
+   expanded.stats.fills = 192;
+   expanded.ra_spill_ops = 312;
+   EXPECT_TRUE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Unchanged occupancy (136 halves -> 768 threads) with added spills: roll back */
+   base = {};
+   base.nr_gprs = 136;
+   base.stats.spills = 22;
+   base.stats.fills = 23;
+   base.ra_spill_ops = 45;
+   base.scratch_size = 24;
+
+   expanded = base;
+   expanded.stats.spills = 25;
+   expanded.stats.fills = 26;
+   expanded.ra_spill_ops = 51;
+   EXPECT_TRUE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Improved occupancy tier keeps expanded 504 budget even if spills exist */
+   base = {};
+   base.nr_gprs = 160;
+   base.stats.spills = 10;
+   base.stats.fills = 10;
+   base.ra_spill_ops = 20;
+
+   expanded = base;
+   expanded.nr_gprs = 144;
+   expanded.stats.spills = 12;
+   expanded.stats.fills = 12;
+   expanded.ra_spill_ops = 24;
+   EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+
+   /* Unchanged occupancy with fewer spills keeps expanded 504 budget */
+   base = {};
+   base.nr_gprs = 184;
+   base.stats.spills = 20;
+   base.stats.fills = 20;
+   base.ra_spill_ops = 40;
+
+   expanded = base;
+   expanded.stats.spills = 16;
+   expanded.stats.fills = 16;
+   expanded.ra_spill_ops = 32;
+   EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
+}

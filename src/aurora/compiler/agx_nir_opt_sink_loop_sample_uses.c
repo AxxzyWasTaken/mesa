@@ -54,6 +54,61 @@ src_independent(nir_src *src, void *data)
    return (nir_def_instr(src->ssa)->pass_flags & SAMPLE_DEPENDENT) == 0;
 }
 
+static bool
+instr_drains_scoreboard(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_intersect_ray_agx:
+   case nir_intrinsic_continue_ray_agx:
+   case nir_intrinsic_enter_query_agx:
+   case nir_intrinsic_intersect_ray_gen1_agx:
+   case nir_intrinsic_continue_ray_gen1_agx:
+   case nir_intrinsic_rt_scs_barrier_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+cf_node_drains_scoreboard(nir_cf_node *node)
+{
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (instr_drains_scoreboard(instr))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether moving `instr` from top-level block `from` to `nir_after_phis(to)`
+ * would cross a barrier or ray-traversal instruction. Such instructions drain
+ * outstanding sample waits anyway, so sinking past them would only hold wider
+ * raw sample results live across the drain for no latency benefit. */
+static bool
+sink_crosses_scoreboard_drain(const nir_instr *instr, nir_block *from,
+                              nir_block *to)
+{
+   for (const nir_instr *it = nir_instr_next((nir_instr *)instr); it;
+        it = nir_instr_next((nir_instr *)it)) {
+      if (instr_drains_scoreboard(it))
+         return true;
+   }
+
+   for (nir_cf_node *node = nir_cf_node_next(&from->cf_node);
+        node && node != &to->cf_node; node = nir_cf_node_next(node)) {
+      if (cf_node_drains_scoreboard(node))
+         return true;
+   }
+
+   return false;
+}
+
 /* The top-level block of the loop body containing (or preceding the nested
  * control flow containing) block b, or NULL when b is outside the loop. */
 static nir_block *
@@ -152,7 +207,8 @@ sink_loop(nir_loop *loop)
 
          nir_block *target = loop_top_level_block(loop, lca);
          if (!target || target->index <= block->index ||
-             nir_block_is_unreachable(target))
+             nir_block_is_unreachable(target) ||
+             sink_crosses_scoreboard_drain(instr, block, target))
             continue;
          assert(nir_block_dominates(block, target));
 

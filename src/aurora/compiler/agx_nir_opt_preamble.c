@@ -2203,10 +2203,26 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
+      /* Match AGX3B compute/vertex general uniform capacity (504 halves) while
+       * preserving any caller cap (including the 476-half fog reserve) and
+       * reserving room below AGX_NUM_UNIFORMS (512) for hot promoted constants. */
+      const bool agx3c_expanded_stage =
+         nir->info.stage == MESA_SHADER_COMPUTE ||
+         nir->info.stage == MESA_SHADER_VERTEX;
+      if (agx3c_expanded_stage)
+         options.preamble_storage_size[nir_preamble_class_general] = 504;
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
                  max_general_uniforms);
+      if (agx3c_expanded_stage) {
+         const unsigned const_reserve = agx3b_promoted_constant_reserve(nir);
+         if (const_reserve && AGX_NUM_UNIFORMS > const_reserve) {
+            options.preamble_storage_size[nir_preamble_class_general] =
+               MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                    AGX_NUM_UNIFORMS - const_reserve);
+         }
+      }
       nir_divergence_analysis(nir);
       options.avoid_instr_cb =
          agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;

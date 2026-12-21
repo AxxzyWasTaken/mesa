@@ -1770,6 +1770,38 @@ TEST(M5NarrowBarriers, SingleSubgroupDeviceScopeSharedOnly)
    }
 }
 
+/* Single-subgroup workgroups (<= 32 threads) also narrow shared/exec barriers
+ * inside loops while leaving global barriers at workgroup scope. */
+TEST(M5NarrowBarriers, SingleSubgroupWorkgroupInsideLoop)
+{
+   for (unsigned width : {32u, 16u, 64u}) {
+      nir_builder b = compute_shader("narrow-loop-barriers");
+      b.shader->info.workgroup_size[0] = width;
+      nir_push_loop(&b);
+      nir_intrinsic_instr *shared =
+         barrier_in(&b, nir_var_mem_shared, SCOPE_WORKGROUP);
+      nir_intrinsic_instr *exec =
+         barrier_in(&b, (nir_variable_mode)0, SCOPE_NONE);
+      nir_intrinsic_instr *device = barrier_in(
+         &b, (nir_variable_mode)(nir_var_mem_shared | nir_var_mem_global),
+         SCOPE_WORKGROUP);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      const bool narrows = width <= 32;
+      EXPECT_EQ(agx_nir_narrow_single_subgroup_barriers(b.shader), narrows);
+      nir_validate_shader(b.shader, "narrow loop barriers");
+      const mesa_scope expect = narrows ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+      EXPECT_EQ(nir_intrinsic_execution_scope(shared), expect);
+      EXPECT_EQ(nir_intrinsic_memory_scope(shared), expect);
+      EXPECT_EQ(nir_intrinsic_execution_scope(exec), expect);
+      EXPECT_EQ(nir_intrinsic_memory_scope(exec), SCOPE_NONE);
+      EXPECT_EQ(nir_intrinsic_execution_scope(device), SCOPE_WORKGROUP);
+      EXPECT_EQ(nir_intrinsic_memory_scope(device), SCOPE_WORKGROUP);
+      ralloc_free(b.shader);
+   }
+}
+
 /* Rotated loops for the exact-tail path; shape selects the live-outs. */
 enum tail_shape {
    TAIL_INVARIANT_FROM_OUTER_PHI, /* t = w * 3 in the loop, w an if/else phi */
@@ -3782,4 +3814,151 @@ TEST(M5RuntimeLoops, LazyDivergenceUnswitchesUniformAndRejectsDivergent)
       }
       ralloc_free(b.shader);
    }
+}
+
+TEST(M5RuntimeLoops, Agx3cCompactUnrollSpillFallbackPolicy)
+{
+   auto make = [](unsigned nr_gprs, unsigned ra_ops, unsigned inner_ops,
+                  unsigned ra_bytes) {
+      struct agx_shader_info info = {};
+      info.nr_gprs = nr_gprs;
+      info.ra_spill_ops = ra_ops;
+      info.innermost_loop_ra_spill_ops = inner_ops;
+      info.ra_spill_bytes = ra_bytes;
+      return info;
+   };
+
+   /* 1. Strictly reduces RA spill ops/bytes at equal occupancy -> accept. */
+   {
+      auto base = make(252, 24, 16, 64);
+      auto cand_zero = make(252, 0, 0, 0);
+      auto cand_less_ops = make(252, 8, 8, 64);
+      auto cand_less_bytes = make(252, 24, 16, 32);
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_zero));
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_less_ops));
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_less_bytes));
+   }
+
+   /* 2. Regressing occupancy is rejected even if spills drop. */
+   {
+      auto base = make(128, 12, 8, 32);
+      auto cand_worse_occ = make(252, 0, 0, 0);
+      EXPECT_GT(agx_occupancy_for_register_count(base.nr_gprs).max_threads,
+                agx_occupancy_for_register_count(cand_worse_occ.nr_gprs)
+                   .max_threads);
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_worse_occ));
+   }
+
+   /* 3. Strictly improves occupancy without introducing new spills -> accept;
+    *    introducing new spills or growing spill frame -> reject. */
+   {
+      auto base = make(252, 8, 4, 16);
+      auto cand_better_occ = make(128, 8, 4, 16);
+      auto cand_more_ops = make(128, 12, 4, 16);
+      auto cand_more_bytes = make(128, 8, 4, 32);
+      EXPECT_GT(
+         agx_occupancy_for_register_count(cand_better_occ.nr_gprs).max_threads,
+         agx_occupancy_for_register_count(base.nr_gprs).max_threads);
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_better_occ));
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_more_ops));
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_more_bytes));
+   }
+
+   /* 4. Tie on occupancy + total spill ops/bytes falls back to
+    *    agx_unroll_tie_prefers_narrower(): complete tie keeps wider unroll,
+    *    while moving spills out of the innermost loop accepts compact. */
+   {
+      auto base = make(252, 12, 8, 32);
+      auto cand_tie = make(252, 12, 8, 32);
+      auto cand_no_inner = make(252, 12, 0, 32);
+      EXPECT_FALSE(agx_agx3c_compact_unroll_preferred(&base, &cand_tie));
+      EXPECT_TRUE(agx_agx3c_compact_unroll_preferred(&base, &cand_no_inner));
+   }
+}
+
+TEST(M5RuntimeLoops, Agx3cUnrollSpillFallsBackToCompact)
+{
+   /* Build a compute shader with high outer live pressure across a
+    * runtime-counted innermost loop so that unrolling the loop on AGX3C
+    * (252-half register file) pushes live values into RA spilling, while the
+    * compact (factor = 1) compile reduces or eliminates spilling. */
+   nir_builder b = compute_shader("agx3c_unroll_spill_fallback");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+
+   constexpr unsigned nr_outer = 114;
+   nir_def *outer[nr_outer];
+   for (unsigned k = 0; k < nr_outer; ++k) {
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 10), 4 * k);
+      outer[k] = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 4);
+   }
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_u2f32(&b, gid), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+      nir_def *off = nir_ishl_imm(&b, i, 4);
+      nir_def *addr = nir_iadd(&b, in_ptr, nir_u2u64(&b, off));
+      nir_def *v = nir_load_global(&b, 4, 32, addr, .align_mul = 4);
+      nir_def *dot = nir_ffma(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1),
+                              nir_load_var(&b, acc));
+      dot = nir_ffma(&b, nir_channel(&b, v, 2), nir_channel(&b, v, 3), dot);
+      nir_store_global(&b, dot, nir_iadd(&b, out_ptr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+      nir_store_var(&b, acc, dot, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_f2u32(&b, nir_load_var(&b, acc));
+   for (unsigned k = 0; k < nr_outer; ++k)
+      sum = nir_ixor(&b, sum, outer[k]);
+
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17S);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   /* Compare fast_compile (factor = 1) vs full unroll-choice compile. */
+   nir_shader *compact_ref_nir = nir_shader_clone(NULL, b.shader);
+   struct agx_shader_key fast_key = key;
+   fast_key.fast_compile = true;
+   struct agx_shader_part compact_ref = {};
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(compact_ref_nir, &fast_key,
+                                                 &compact_ref, NULL, NULL));
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   /* Unroll-choice must never end up with worse spilling than compact
+    * factor = 1 at equal-or-worse occupancy on AGX3C. */
+   if (agx_occupancy_for_register_count(compact_ref.info.nr_gprs).max_threads >=
+       agx_occupancy_for_register_count(out.info.nr_gprs).max_threads) {
+      EXPECT_LE(out.info.ra_spill_ops, compact_ref.info.ra_spill_ops);
+      EXPECT_LE(out.info.ra_spill_bytes, compact_ref.info.ra_spill_bytes);
+   }
+   ralloc_free(post_opt);
+   free(out.binary);
+   free(compact_ref.binary);
+   ralloc_free(compact_ref_nir);
+   ralloc_free(b.shader);
 }

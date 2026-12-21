@@ -21938,7 +21938,6 @@ after_pre_ilp:
    }
    if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-       !out->uses_ray_traversal &&
        ctx->nir->info.ray_queries == 0 && ctx->alloc <= 16384) {
       struct agx_sample_overlap_stats ov = {0};
       agx_measure_sample_overlaps(ctx, &ov);
@@ -21950,7 +21949,7 @@ after_pre_ilp:
    }
    if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d && !out->uses_ray_traversal &&
+       !ctx->key->dev.emit_agx3d &&
        ctx->nir->info.ray_queries == 0 && ctx->alloc <= 16384) {
       struct agx_sample_overlap_stats ov = {0};
       agx_measure_sample_overlaps(ctx, &ov);
@@ -28908,12 +28907,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* After load-hoist and NIR pressure-reduction retries, a spill-free
-    * ray-traversal compute shader can fit a tighter RT register budget
-    * (144/136/128 halves) that initially spilled before those passes ran.
-    * Accept strictly on higher occupancy with zero spills, zero extra loads,
-    * no loop cf_drains, and bounded instruction size. */
-   if (retry_rt_budgets && out->nr_gprs > 0 && agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+   /* After load-hoist and NIR pressure-reduction retries, a spill-free or
+    * zero-RA-spill fixed-frame ray-traversal compute shader can fit a tighter
+    * RT register budget (144/136/128 halves) that initially spilled before
+    * those passes ran. Accept strictly on higher occupancy with zero RA
+    * spills, unchanged fixed scratch frame, zero extra loads, no extra loop
+    * cf_drains, and bounded instruction size. */
+   const bool post_nir_rt_clean =
+      agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0;
+   const bool post_nir_rt_fixed_frame =
+      m5_main && out->uses_ray_traversal && out->spill_base_B > 0 &&
+      out->ra_spill_ops == 0 && out->ra_spill_bytes == 0;
+   if (retry_rt_budgets && out->nr_gprs > 0 &&
+       (post_nir_rt_clean || post_nir_rt_fixed_frame) &&
        out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
       static const unsigned post_nir_rt_steps[] = {144u, 136u, 128u};
       for (unsigned si = 0; si < ARRAY_SIZE(post_nir_rt_steps); ++si) {
@@ -28957,15 +28963,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned air_slack = MAX2(8u, out->stats.instrs / 32u);
          const unsigned nat_slack = MAX2(8u, out->stats.native / 32u);
          const bool better =
-            ok && cand_thr > cur_thr &&
-            cand_sp <= cur_sp && cand_scr <= cur_scr &&
-            (cur_sp > 0 || (cand_sp == 0 && cand_scr == 0)) &&
-            info.device_loads <= out->device_loads &&
-            info.shared_loads <= out->shared_loads &&
-            info.stats.texture_operations <= out->stats.texture_operations &&
-            info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-            info.stats.instrs <= out->stats.instrs + air_slack &&
-            info.stats.native <= out->stats.native + nat_slack;
+            ok &&
+            (post_nir_rt_clean
+                ? (cand_thr > cur_thr &&
+                   cand_sp <= cur_sp && cand_scr <= cur_scr &&
+                   (cur_sp > 0 || (cand_sp == 0 && cand_scr == 0)) &&
+                   info.device_loads <= out->device_loads &&
+                   info.shared_loads <= out->shared_loads &&
+                   info.stats.texture_operations <=
+                      out->stats.texture_operations &&
+                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                   info.stats.instrs <= out->stats.instrs + air_slack &&
+                   info.stats.native <= out->stats.native + nat_slack)
+                : (agx_m5_rt_fixed_frame_remat_fits(out, &info, tier) &&
+                   info.stats.texture_operations <=
+                      out->stats.texture_operations));
          if (better) {
             util_dynarray_fini(binary);
             *binary = trial;
@@ -29767,7 +29779,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       out->stats.texture_operations >= 4u &&
       out->nr_gprs <= AGX3C_NUM_REGS;
    if ((agx3b_dense_eligible || m5_dense_eligible) &&
-       !out->uses_ray_traversal && out->has_dense_sample_block &&
+       out->has_dense_sample_block &&
        out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0) {
       const struct agx_occupancy cur_occ =
@@ -30272,6 +30284,40 @@ static bool agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                                 bool opt_select_shifted_half,
                                 bool *cprog_rejected);
 
+/* On AGX3C compute/vertex shaders, expanding the general preamble uniform cap
+ * from 480 to 504 halves can lift occupancy or reduce spills, but on already-
+ * spilling shaders an extra preamble promotion can occasionally add spills at
+ * unchanged occupancy. Roll back to the 480-half cap when the 504-half compile
+ * regresses occupancy, or keeps the same occupancy while adding spills or
+ * scratch bytes. */
+bool
+agx_agx3c_preamble_480_should_rollback(const struct agx_shader_info *base,
+                                       const struct agx_shader_info *expanded)
+{
+   if (!base || !expanded)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned expanded_threads =
+      agx_occupancy_for_register_count(expanded->nr_gprs).max_threads;
+   if (expanded_threads < base_threads)
+      return true;
+   if (expanded_threads > base_threads)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned expanded_spills = agx_spill_ops(&expanded->stats);
+   if (expanded_spills > base_spills ||
+       expanded->ra_spill_ops > base->ra_spill_ops)
+      return true;
+   if (expanded_spills < base_spills ||
+       expanded->ra_spill_ops < base->ra_spill_ops)
+      return false;
+
+   return agx_effective_scratch_B(expanded) > agx_effective_scratch_B(base);
+}
+
 bool
 agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
                                const struct agx_shader_info *coarse)
@@ -30344,6 +30390,14 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       agx_nir_has_bounds_agx(nir);
    nir_shader *pre_coarse_clone =
       maybe_coarse_rollback ? nir_shader_clone(NULL, nir) : NULL;
+   const bool maybe_preamble_480_rollback =
+      !key->fast_compile && !post_opt_skip && !key->secondary &&
+      !key->no_preamble && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      (nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_VERTEX) &&
+      (key->max_preamble_uniforms == 0 || key->max_preamble_uniforms > 480u);
+   nir_shader *pre_preamble_480_clone =
+      maybe_preamble_480_rollback ? nir_shader_clone(NULL, nir) : NULL;
    const struct agx_shader_key saved_key = *key;
    const size_t blob_start =
       pre_preamble_blob ? pre_preamble_blob->size : 0;
@@ -30369,6 +30423,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       nir->options = &agx3_options;
    } else if (!agx_run_nir_prelude(nir, key, pre_preamble_optimized, &state,
                                    &agx3_options)) {
+      ralloc_free(pre_preamble_480_clone);
       ralloc_free(pre_coarse_clone);
       return false;
    }
@@ -30588,6 +30643,64 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       blob_finish(&base_blob);
    }
 
+   /* When the expanded 504-half AGX3C general preamble budget still leaves a
+    * spilling shader (above the 480-half threshold), compare against the
+    * legacy 480-half cap and roll back if the wider budget added spills at
+    * unchanged occupancy or lost occupancy. */
+   if (pre_preamble_480_clone && ok &&
+       (!cprog_rejected || !*cprog_rejected) &&
+       out->info.push_count > 448u &&
+       (out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0 ||
+        agx_spill_ops(&out->info.stats) > 0)) {
+      struct agx_shader_key base_key = saved_key;
+      base_key.max_preamble_uniforms = 480u;
+      struct agx_shader_part base_out = {0};
+      struct blob base_blob;
+      blob_init(&base_blob);
+      nir_shader *base_post_opt = NULL;
+      unsigned base_widest = 0;
+      bool base_shifted = false;
+      bool base_cprog_rejected = false;
+
+      const bool base_ok = agx_compile_shader_nir_core(
+         pre_preamble_480_clone, &base_key, &base_out,
+         pre_preamble_blob ? &base_blob : NULL,
+         post_opt_nir_out ? &base_post_opt : NULL, pre_preamble_optimized,
+         false, epilog_has_alu, preamble_newly_enabled, m5_unroll_factor,
+         m5_unroll_widest ? &base_widest : NULL, opt_select_shifted_half,
+         shifted_index, shifted_index_fired ? &base_shifted : NULL, pre_unroll,
+         cprog_rejected ? &base_cprog_rejected : NULL, allow_coarse_ubo);
+
+      if (base_ok && !base_cprog_rejected &&
+          agx_agx3c_preamble_480_should_rollback(&base_out.info, &out->info)) {
+         free(out->binary);
+         *out = base_out;
+         *key = base_key;
+         if (m5_unroll_widest)
+            *m5_unroll_widest = base_widest;
+         if (shifted_index_fired)
+            *shifted_index_fired = base_shifted;
+         if (post_opt_nir_out) {
+            ralloc_free(*post_opt_nir_out);
+            *post_opt_nir_out = base_post_opt;
+            base_post_opt = NULL;
+         }
+         if (pre_preamble_blob) {
+            pre_preamble_blob->size = blob_start;
+            blob_write_bytes(pre_preamble_blob, base_blob.data, base_blob.size);
+         }
+         nir_shader_replace(nir, pre_preamble_480_clone);
+         pre_preamble_480_clone = NULL;
+      } else {
+         if (base_out.binary && base_out.binary != out->binary)
+            free(base_out.binary);
+      }
+
+      ralloc_free(base_post_opt);
+      blob_finish(&base_blob);
+   }
+
+   ralloc_free(pre_preamble_480_clone);
    ralloc_free(pre_coarse_clone);
    return ok;
 }
@@ -31095,11 +31208,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
    /* Apple issues a loop body's samples in source order and consumes all of
     * them after the last one (native robust_loop witness); Mesa consumed each
-    * right after its sample. Geometry-side AGX3 stages, like the AGX3 copy-loop
-    * schedule; see agx_nir_opt_sink_loop_sample_uses.c. */
+    * right after its sample. Enable on non-fragment AGX3 stages (including
+    * compute, where hoisting already stops at barriers/stores/ray-queries and
+    * sinking stops at scoreboard drains); see
+    * agx_nir_opt_sink_loop_sample_uses.c. */
    if (is_agx3 &&
-       nir->info.stage != MESA_SHADER_FRAGMENT &&
-       nir->info.stage != MESA_SHADER_COMPUTE) {
+       nir->info.stage != MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, agx_nir_opt_sink_loop_sample_uses);
 
       /* Every control-flow instruction retires the samples in flight, so
@@ -31858,6 +31972,40 @@ agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
    return false;
 }
 
+/* On AGX3C, retry with compact (factor = 1) unrolling when wider runtime loop
+ * unrolling spilled registers (or failed). Accept the compact compile when it
+ * strictly reduces RA spill cost without regressing occupancy, strictly
+ * improves occupancy without introducing new spills, or wins the tie-breaker
+ * when spills and occupancy match. */
+bool
+agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand)
+{
+   if (!base || !cand)
+      return false;
+
+   const unsigned base_occ =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_occ =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+
+   if (cand_occ < base_occ)
+      return false;
+
+   if (cand->ra_spill_ops > base->ra_spill_ops ||
+       cand->ra_spill_bytes > base->ra_spill_bytes)
+      return false;
+
+   if (cand_occ > base_occ)
+      return true;
+
+   if (cand->ra_spill_ops < base->ra_spill_ops ||
+       cand->ra_spill_bytes < base->ra_spill_bytes)
+      return true;
+
+   return agx_unroll_tie_prefers_narrower(base, cand);
+}
+
 /* M5 unrolls short run-time-counted loops by up to 8 (see agx_optimize_nir).
  * More iterations per test never pays for fewer resident threads: when the
  * wider unroll leaves the shader below the occupancy of a register-light
@@ -31984,11 +32132,18 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
 
    /* On a 192-half register file (AGX3B), unrolling an already-wide loop
     * (such as a tiled multi-pixel stencil) can push register usage past half
-    * the register file (> 96 halves), reducing Dynamic Caching headroom while
-    * 252-half AGX3C targets still fit comfortably. Fall back to compact
-    * (un-unrolled) compilation when it saves registers on AGX3B. */
-   if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
-       (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2)) {
+    * the register file (> 96 halves), reducing Dynamic Caching headroom.
+    * On AGX3C (252-half register file), wider runtime unrolling can still
+    * push live pressure into RA spilling (or fail to compile). Fall back to
+    * compact (factor = 1) compilation when it improves register pressure or
+    * reduces RA spills without regressing occupancy. */
+   const bool try_compact_agx3b =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B && widest >= 2 &&
+      (!ok || out->info.nr_gprs > AGX3B_NUM_REGS / 2);
+   const bool try_compact_agx3c =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C && widest >= 2 &&
+      (!ok || out->info.ra_spill_ops > 0 || out->info.ra_spill_bytes > 0);
+   if (try_compact_agx3b || try_compact_agx3c) {
       nir_shader *compact_nir =
          owned_clone ? owned_clone : nir_shader_clone(NULL, clone_src);
       owned_clone = NULL;
@@ -31998,15 +32153,21 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
       nir_shader *compact_post_opt = NULL;
       bool compact_shifted = false;
       *key = saved_key;
-      if (agx_compile_shader_nir_internal(
-             compact_nir, key, &compact,
-             pre_preamble_blob ? &compact_blob : NULL,
-             post_opt_nir_out ? &compact_post_opt : NULL, false, false, false,
-             false, 1, NULL, opt_select_shifted_half, shifted_index,
-             shifted_index_fired ? &compact_shifted : NULL, pre, NULL) &&
-          (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
-           (compact.info.nr_gprs == out->info.nr_gprs &&
-            agx_unroll_tie_prefers_narrower(&out->info, &compact.info)))) {
+      const bool compact_ok = agx_compile_shader_nir_internal(
+         compact_nir, key, &compact,
+         pre_preamble_blob ? &compact_blob : NULL,
+         post_opt_nir_out ? &compact_post_opt : NULL, false, false, false,
+         false, 1, NULL, opt_select_shifted_half, shifted_index,
+         shifted_index_fired ? &compact_shifted : NULL, pre, NULL);
+      const bool accept_compact =
+         compact_ok &&
+         (try_compact_agx3b
+             ? (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
+                (compact.info.nr_gprs == out->info.nr_gprs &&
+                 agx_unroll_tie_prefers_narrower(&out->info, &compact.info)))
+             : (!ok ||
+                agx_agx3c_compact_unroll_preferred(&out->info, &compact.info)));
+      if (accept_compact) {
          if (ok)
             free(out->binary);
          *out = compact;

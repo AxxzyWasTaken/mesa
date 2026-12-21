@@ -6183,3 +6183,62 @@ TEST(M5CopySchedule, Agx3bFragmentLoopBatchesChainedDeviceLoadsAndSamples)
       ralloc_free(s.mem);
    }
 }
+
+/* Ray-traversal compute shaders can use the occupancy-tier-capped dense-sample
+ * overlap trial on non-traversal shading blocks while leaving blocks containing
+ * ray traversal instructions untouched. */
+TEST(M5DenseSampleSchedule, RayTraversalDenseSampleRespectsTraversalBlocks)
+{
+   for (bool has_ray_in_block : {false, true}) {
+      SCOPED_TRACE(has_ray_in_block);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.chip = AGX_CHIP_G17C;
+      s.b->shader->out->uses_ray_traversal = true;
+      s.b->shader->sample_sched_mode =
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      s.b->shader->m5_dense_sample_cap = 140;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      if (has_ray_in_block) {
+         agx_intersect_ray_m5(b, agx_mov_imm(b, 64, 0x100),
+                              agx_mov_imm(b, 64, 0x200),
+                              agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 0),
+                              base_x);
+      }
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                             false, false);
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 1, tex);
+         sp->dest[0] = c0;
+         acc = agx_fadd(b, acc, c0);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      if (has_ray_in_block) {
+         EXPECT_FALSE(s.body->no_hoist_loads);
+         EXPECT_EQ(ov.nonloop_overlaps, 0u);
+      } else {
+         EXPECT_TRUE(s.body->no_hoist_loads);
+         EXPECT_GT(ov.nonloop_overlaps, 0u);
+      }
+      ralloc_free(s.mem);
+   }
+}

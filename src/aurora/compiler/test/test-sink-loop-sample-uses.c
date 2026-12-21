@@ -532,6 +532,42 @@ test_sink_unreachable_earlier_use(void)
    ralloc_free(b->shader);
 }
 
+/* Compute loops must not sink sample consumers across a barrier (which already
+ * drains outstanding samples), while still batching samples on the same side. */
+static void
+test_sink_stops_at_barrier(void)
+{
+   struct loop_shader s;
+   loop_begin(&s);
+   s.b.shader->info.stage = MESA_SHADER_COMPUTE;
+   nir_builder *b = &s.b;
+
+   nir_def *t0 = txf3d(b, s.c, 32);
+   nir_def *n0 = nir_ineg(b, nir_channel(b, t0, 0));
+   nir_block *b_n0 = def_block(n0);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 3));
+   nir_pop_if(b, NULL);
+
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 4));
+   nir_pop_if(b, NULL);
+
+   nir_def *t1 = txf3d(b, nir_iadd_imm(b, s.c, 1), 32);
+   nir_def *acc = nir_iadd(b, s.acc, n0);
+   acc = nir_iadd(b, acc, nir_channel(b, t1, 0));
+   loop_end(&s, acc);
+
+   agx_nir_opt_sink_loop_sample_uses(b->shader);
+   nir_validate_shader(b->shader, "after barrier sink guard");
+   CHECK(def_block(n0) == b_n0);
+   ralloc_free(b->shader);
+}
+
 int
 main(void)
 {
@@ -546,6 +582,7 @@ main(void)
    test_hoist_jump_terminated_candidate();
    test_hoist_unreachable_candidate_dominance();
    test_sink_unreachable_earlier_use();
+   test_sink_stops_at_barrier();
    glsl_type_singleton_decref();
    if (failures) {
       fprintf(stderr, "%u check(s) failed\n", failures);
