@@ -1193,6 +1193,7 @@ struct agx_context {
       struct agx_linked_shader *gs_copy;
    } linked;
    uint32_t dirty;
+   uint64_t last_screen_desc_gen;
 
    /* ASAHI_MESA_DEBUG=perf, accumulated until PIPE_FLUSH_END_OF_FRAME. */
    struct {
@@ -1754,6 +1755,9 @@ struct agx_screen {
    uint64_t batch_seq;
    uint64_t flush_wait_seqid;
    uint64_t flush_pub_gen;
+   /* Monotonic generation bumped on every resource BO/layout swap so peer
+    * share-group contexts re-upload descriptors and VBOs. */
+   uint64_t desc_generation;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
@@ -1869,6 +1873,25 @@ static inline void
 agx_resource_bump_desc_generation(struct agx_resource *rsrc)
 {
    p_atomic_inc(&rsrc->desc_generation);
+   struct pipe_screen *pscreen = rsrc->base.b.screen;
+   if (pscreen && p_atomic_read(&pscreen->num_contexts) > 1)
+      p_atomic_inc(&agx_screen(pscreen)->desc_generation);
+}
+
+static inline void
+agx_sync_screen_desc_gen(struct agx_context *ctx)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   const uint64_t gen = p_atomic_read(&screen->desc_generation);
+   if (likely(ctx->last_screen_desc_gen == gen))
+      return;
+
+   ctx->last_screen_desc_gen = gen;
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; ++s) {
+      ctx->stage[s].dirty |=
+         AGX_STAGE_DIRTY_IMAGE | AGX_STAGE_DIRTY_CONST | AGX_STAGE_DIRTY_SSBO;
+   }
+   ctx->dirty |= AGX_DIRTY_VERTEX | AGX_DIRTY_VS | AGX_DIRTY_FS;
 }
 
 /* Under u_threaded_context, PIPE_MAP_THREAD_SAFE unmaps update

@@ -9309,7 +9309,9 @@ agx_upload_stage_table(struct agx_batch *batch,
 static inline void
 agx_update_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
 {
-   if (cs && batch->ctx->stage[cs->stage].dirty)
+   if (!cs)
+      return;
+   if (batch->ctx->stage[cs->stage].dirty)
       agx_upload_descriptors(batch, cs);
 }
 
@@ -22396,6 +22398,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
 
+   agx_sync_screen_desc_gen(ctx);
+
    /* Finish compiling any graphics shader that was bound before its
     * asynchronous compile completed (agx_bind_shader_state()). Every other
     * bound shader is already ready, so most draws skip this.
@@ -23664,6 +23668,8 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    if (unlikely(!ctx->compute_blitter.active &&
                 !agx_render_condition_check(ctx)))
       return;
+
+   agx_sync_screen_desc_gen(ctx);
 
    /* G17G has no proven indirect-grid compute dispatch (the compute Ioto
     * program refuses grid=1). Read the group counts back -- waiting for

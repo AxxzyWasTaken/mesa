@@ -583,7 +583,12 @@ check_texture_cache(struct pipe_screen *screen)
    draw_tri(pctx);
    CHECK(view->desc_generation == 1);
 
-   /* 2. Invalidation on agx_shadow() (BO swap while active batch reads it). */
+   /* 2. Invalidation on agx_shadow() (BO swap while active batch reads it).
+    * With a single context on the screen, screen->desc_generation must stay
+    * unchanged so single-context workloads incur zero extra dirtying. */
+   CHECK(p_atomic_read(&screen->num_contexts) == 1);
+   const uint64_t screen_gen_single =
+      p_atomic_read(&agx_screen(screen)->desc_generation);
    struct agx_bo *old_bo = rsrc->bo;
    const uint64_t gen_before_shadow = rsrc->desc_generation;
    {
@@ -597,6 +602,8 @@ check_texture_cache(struct pipe_screen *screen)
    }
    CHECK(rsrc->bo != old_bo);
    CHECK(rsrc->desc_generation == gen_before_shadow + 1);
+   CHECK(p_atomic_read(&agx_screen(screen)->desc_generation) ==
+         screen_gen_single);
 
    pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0, &pview);
    draw_tri(pctx);
@@ -689,6 +696,8 @@ check_texture_cache(struct pipe_screen *screen)
       pctx->buffer_unmap(pctx, xfer);
       CHECK(buf_rsrc->bo != old_buf_bo);
       CHECK(buf_rsrc->desc_generation == 2);
+      CHECK(p_atomic_read(&agx_screen(screen)->desc_generation) ==
+            screen_gen_single);
 
       pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0, &bview);
       draw_tri(pctx);
@@ -741,6 +750,270 @@ check_texture_cache(struct pipe_screen *screen)
    pctx->delete_sampler_state(pctx, sampler);
    teardown_pipeline(pctx, &pipe_state);
    pctx->destroy(pctx);
+   CHECK(p_atomic_read(&screen->num_contexts) == 0);
+
+   /* 7. Single-context threaded buffer replacement (agx_replace_buffer_storage)
+    * bumps resource desc_generation without advancing screen->desc_generation. */
+   {
+      struct pipe_context *tc_ctx =
+         screen->context_create(screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
+      CHECK(tc_ctx);
+      CHECK(p_atomic_read(&screen->num_contexts) == 1);
+      const uint64_t screen_gen_tc =
+         p_atomic_read(&agx_screen(screen)->desc_generation);
+
+      struct pipe_resource buf_tmpl = {
+         .target = PIPE_BUFFER,
+         .format = PIPE_FORMAT_R8_UNORM,
+         .width0 = 4096,
+         .height0 = 1,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_VERTEX_BUFFER,
+      };
+      struct pipe_resource *buf_res = screen->resource_create(screen, &buf_tmpl);
+      CHECK(buf_res);
+      struct agx_resource *buf_rsrc = agx_resource(buf_res);
+      CHECK(buf_rsrc->desc_generation == 1);
+
+      struct pipe_box box = {.width = 4096, .height = 1, .depth = 1};
+      struct pipe_transfer *xfer = NULL;
+      void *map = tc_ctx->buffer_map(tc_ctx, buf_res, 0, PIPE_MAP_WRITE, &box,
+                                     &xfer);
+      CHECK(map && xfer);
+      memset(map, 0x11, 4096);
+      tc_ctx->buffer_unmap(tc_ctx, xfer);
+
+      map = tc_ctx->buffer_map(tc_ctx, buf_res, 0,
+                               PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                               &box, &xfer);
+      CHECK(map && xfer);
+      memset(map, 0x22, 4096);
+      tc_ctx->buffer_unmap(tc_ctx, xfer);
+      tc_ctx->flush(tc_ctx, NULL, 0);
+
+      CHECK(buf_rsrc->desc_generation >= 2);
+      CHECK(p_atomic_read(&agx_screen(screen)->desc_generation) ==
+            screen_gen_tc);
+
+      pipe_resource_reference(&buf_res, NULL);
+      tc_ctx->destroy(tc_ctx);
+      CHECK(p_atomic_read(&screen->num_contexts) == 0);
+   }
+}
+
+static void
+check_sharegroup_desc_generation(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   const enum agx_descriptor_generation desc_gen =
+      agx_chip_descriptor_generation(dev->chip);
+   const size_t desc_size = agx_gallium_texture_descriptor_size(desc_gen);
+
+   struct pipe_context *pctx1 = screen->context_create(screen, NULL, 0);
+   CHECK(pctx1);
+   CHECK(p_atomic_read(&screen->num_contexts) == 1);
+   struct pipe_context *pctx2 = screen->context_create(screen, NULL, 0);
+   CHECK(pctx2);
+   CHECK(p_atomic_read(&screen->num_contexts) == 2);
+   struct agx_context *ctx1 = agx_context(pctx1);
+   struct agx_context *ctx2 = agx_context(pctx2);
+
+   struct pipeline_state pipe1, pipe2;
+   setup_pipeline(pctx1, screen, &pipe1);
+   setup_pipeline(pctx2, screen, &pipe2);
+
+   void *fs1 = create_fs_single_tex(pctx1, false, false);
+   void *fs2 = create_fs_single_tex(pctx2, true, false);
+   CHECK(fs1 && fs2);
+
+   struct pipe_sampler_state s_desc = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+   };
+   void *sampler1 = pctx1->create_sampler_state(pctx1, &s_desc);
+   CHECK(sampler1);
+   pctx1->bind_sampler_states(pctx1, MESA_SHADER_FRAGMENT, 0, 1, &sampler1);
+   pctx1->bind_fs_state(pctx1, fs1);
+   pctx2->bind_fs_state(pctx2, fs2);
+
+   /* Bind 1 vertex attribute on ctx1 so agx_upload_vbos() populates
+    * batch->uniforms.attrib_base[0]. */
+   struct pipe_vertex_element ve = {
+      .src_offset = 0,
+      .src_stride = 16,
+      .vertex_buffer_index = 0,
+      .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   void *ve1 = pctx1->create_vertex_elements_state(pctx1, 1, &ve);
+   CHECK(ve1);
+   pctx1->bind_vertex_elements_state(pctx1, ve1);
+
+   /* 1. Peer transition_resource() via flush_resource() on pctx2 while pctx1
+    *    keeps the texture bound with dirty == 0. */
+   struct pipe_resource *tex_res = create_tex2d(
+      screen, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE);
+   struct agx_resource *rsrc = agx_resource(tex_res);
+   struct pipe_sampler_view *pview1 =
+      create_view(pctx1, tex_res, PIPE_FORMAT_R8G8B8A8_UNORM);
+   struct agx_sampler_view *view1 = (struct agx_sampler_view *)pview1;
+
+   pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 1, 0, &pview1);
+   draw_tri(pctx1);
+   CHECK(view1->desc_generation == 1);
+   CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+   struct agx_gallium_texture_descriptor packed_v1 = view1->desc;
+
+   /* Peer context swaps tex_res's BO/layout without touching ctx1. */
+   const uint64_t screen_gen_before_flush =
+      p_atomic_read(&agx_screen(screen)->desc_generation);
+   pctx2->flush_resource(pctx2, tex_res);
+   CHECK(rsrc->desc_generation == 2);
+   CHECK(p_atomic_read(&agx_screen(screen)->desc_generation) >
+         screen_gen_before_flush);
+   CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+   /* Draw on ctx1 WITHOUT rebinding sampler views: screen->desc_generation
+    * must force re-pack & re-upload of view1's descriptor. */
+   draw_tri(pctx1);
+   CHECK(view1->desc_generation == rsrc->desc_generation);
+   CHECK(memcmp(&view1->desc, &packed_v1, desc_size) != 0);
+   {
+      struct agx_batch *batch = ctx1->batch;
+      CHECK(batch && batch->stage_uniforms[MESA_SHADER_FRAGMENT].texture_base);
+      const struct agx_gallium_texture_descriptor *uploaded = batch_data(
+         batch, batch->stage_uniforms[MESA_SHADER_FRAGMENT].texture_base,
+         desc_size);
+      CHECK(memcmp(uploaded, &view1->desc, desc_size) == 0);
+   }
+
+   /* 2. Peer agx_decompress() on a compressed texture while pctx1 keeps it
+    *    bound with dirty == 0. */
+   struct pipe_resource *comp_res = create_tex2d(
+      screen, PIPE_FORMAT_R8G8B8A8_UNORM, 256, 256,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET);
+   struct agx_resource *comp_rsrc = agx_resource(comp_res);
+   if (comp_rsrc->layout.compressed) {
+      struct pipe_sampler_view *cview1 =
+         create_view(pctx1, comp_res, PIPE_FORMAT_R8G8B8A8_UNORM);
+      struct agx_sampler_view *agx_cview1 = (struct agx_sampler_view *)cview1;
+
+      pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 1, 0, &cview1);
+      draw_tri(pctx1);
+      CHECK(agx_cview1->desc_generation == 1);
+      CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+      struct agx_gallium_texture_descriptor comp_desc = agx_cview1->desc;
+
+      agx_decompress(ctx2, comp_rsrc, "sharegroup peer decompress");
+      CHECK(!comp_rsrc->layout.compressed);
+      CHECK(comp_rsrc->desc_generation == 2);
+      CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+      draw_tri(pctx1);
+      CHECK(agx_cview1->desc_generation == comp_rsrc->desc_generation);
+      CHECK(memcmp(&agx_cview1->desc, &comp_desc, desc_size) != 0);
+
+      pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&cview1, NULL);
+   }
+   pipe_resource_reference(&comp_res, NULL);
+
+   /* 3. Peer agx_shadow() on a shared buffer bound as UBO + VBO on ctx1 while
+    *    ctx1 has dirty == 0. */
+   {
+      struct pipe_resource buf_tmpl = {
+         .target = PIPE_BUFFER,
+         .format = PIPE_FORMAT_R8_UNORM,
+         .width0 = 4096,
+         .height0 = 1,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_VERTEX_BUFFER |
+                 PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *buf_res = screen->resource_create(screen, &buf_tmpl);
+      CHECK(buf_res);
+      struct agx_resource *buf_rsrc = agx_resource(buf_res);
+
+      struct pipe_box box = {.width = 4096, .height = 1, .depth = 1};
+      struct pipe_transfer *xfer = NULL;
+      void *map = pctx2->buffer_map(pctx2, buf_res, 0, PIPE_MAP_WRITE, &box, &xfer);
+      CHECK(map && xfer);
+      memset(map, 0x42, 4096);
+      pctx2->buffer_unmap(pctx2, xfer);
+
+      struct pipe_constant_buffer cb = {
+         .buffer = buf_res,
+         .buffer_offset = 0,
+         .buffer_size = 256,
+      };
+      struct pipe_vertex_buffer vb = {
+         .buffer_offset = 0,
+         .buffer.resource = buf_res,
+      };
+      pctx1->set_constant_buffer(pctx1, MESA_SHADER_FRAGMENT, 0, &cb);
+      pctx1->set_vertex_buffers(pctx1, 1, &vb);
+      pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 1, 0, &pview1);
+      draw_tri(pctx1);
+
+      struct agx_bo *old_bo = buf_rsrc->bo;
+      CHECK(ctx1->batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[0] ==
+            old_bo->va->addr);
+      CHECK(ctx1->batch->uniforms.attrib_base[0] == old_bo->va->addr);
+      CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+      /* Make ctx2's active batch reference buf_res so discard map takes
+       * agx_shadow() on ctx2 without dirtying ctx1. */
+      struct pipe_sampler_view *bview2 =
+         create_view(pctx2, buf_res, PIPE_FORMAT_R32G32B32A32_FLOAT);
+      pctx2->set_sampler_views(pctx2, MESA_SHADER_FRAGMENT, 0, 1, 0, &bview2);
+      draw_tri(pctx2);
+      map = pctx2->buffer_map(
+         pctx2, buf_res, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+         &box, &xfer);
+      CHECK(map && xfer);
+      pctx2->buffer_unmap(pctx2, xfer);
+      CHECK(buf_rsrc->bo != old_bo);
+      CHECK(ctx1->dirty == 0 && ctx1->stage[MESA_SHADER_FRAGMENT].dirty == 0);
+
+      /* Draw on ctx1 WITHOUT rebinding UBO or VBO: both must pick up the new
+       * BO VA automatically. */
+      draw_tri(pctx1);
+      CHECK(ctx1->batch->stage_uniforms[MESA_SHADER_FRAGMENT].ubo_base[0] ==
+            buf_rsrc->bo->va->addr);
+      CHECK(ctx1->batch->uniforms.attrib_base[0] == buf_rsrc->bo->va->addr);
+
+      pctx2->flush(pctx2, NULL, 0);
+      pctx2->set_sampler_views(pctx2, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&bview2, NULL);
+      pctx1->set_constant_buffer(pctx1, MESA_SHADER_FRAGMENT, 0, NULL);
+      pctx1->set_vertex_buffers(pctx1, 0, NULL);
+      pipe_resource_reference(&buf_res, NULL);
+   }
+
+   pctx1->flush(pctx1, NULL, 0);
+   pctx1->set_sampler_views(pctx1, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+   pipe_sampler_view_reference(&pview1, NULL);
+   pipe_resource_reference(&tex_res, NULL);
+   pctx1->bind_vertex_elements_state(pctx1, pipe1.ve);
+   pctx1->delete_vertex_elements_state(pctx1, ve1);
+   pctx1->bind_sampler_states(pctx1, MESA_SHADER_FRAGMENT, 0, 1,
+                              (void *[]){NULL});
+   pctx1->bind_fs_state(pctx1, NULL);
+   pctx2->bind_fs_state(pctx2, NULL);
+   pctx1->delete_fs_state(pctx1, fs1);
+   pctx2->delete_fs_state(pctx2, fs2);
+   pctx1->delete_sampler_state(pctx1, sampler1);
+   teardown_pipeline(pctx1, &pipe1);
+   teardown_pipeline(pctx2, &pipe2);
+   pctx1->destroy(pctx1);
+   pctx2->destroy(pctx2);
+   CHECK(p_atomic_read(&screen->num_contexts) == 0);
 }
 
 int
@@ -770,6 +1043,7 @@ main(void)
    check_sampler_cache(screen, 0);
    check_sampler_cache(screen, PIPE_CONTEXT_NO_LOD_BIAS);
    check_texture_cache(screen);
+   check_sharegroup_desc_generation(screen);
 
    screen->destroy(screen);
    glsl_type_singleton_decref();

@@ -3226,6 +3226,8 @@ agx_destroy_context(struct pipe_context *pctx)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_screen *screen = agx_screen(pctx->screen);
 
+   p_atomic_dec(&pctx->screen->num_contexts);
+
    /* Batch state needs to be freed on completion, and we don't want to yank
     * buffers out from in-progress GPU jobs to avoid faults, so just wait until
     * everything in progress is actually done on context destroy. This will
@@ -3659,6 +3661,10 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_vs);
    agx_scratch_init(agx_device(screen), &ctx->scratch_fs);
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
+
+   p_atomic_inc(&screen->num_contexts);
+   ctx->last_screen_desc_gen =
+      p_atomic_read(&agx_screen(screen)->desc_generation);
 
    if (!(flags & PIPE_CONTEXT_PREFER_THREADED) ||
        (flags & PIPE_CONTEXT_COMPUTE_ONLY))
