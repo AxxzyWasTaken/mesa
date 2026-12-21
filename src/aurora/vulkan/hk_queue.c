@@ -2535,7 +2535,7 @@ hk_queue_ensure_drm(struct hk_device *dev, struct hk_queue *queue,
       queue->drm.async_submit = false;
    }
 
-   /* Native AGX3 and M5 admit GPU work at the API entrypoint, before semaphore
+   /* Native AGX3, M5, and drm/aurora admit GPU work at the API entrypoint, before semaphore
     * payloads move (hk_queue_admits_at_entry). Other devices retain admission
     * in the serialized driver callback. Host-only synchronization does not
     * need a kernel scheduling context. */
@@ -2613,7 +2613,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
 static bool
 hk_queue_admits_at_entry(const struct hk_device *dev)
 {
-   return agx_chip_agx3_path(dev->dev.chip);
+   return dev->dev.aurora_v2 != NULL || agx_chip_agx3_path(dev->dev.chip);
 }
 
 static inline struct hk_queue *

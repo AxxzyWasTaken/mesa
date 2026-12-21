@@ -123,8 +123,8 @@ new_sem(struct vk_device *dev, bool value)
 /* mode: 0 = Submit2, 1 = legacy Submit, 2 = opaque sparse bind,
  * 3 = empty recording, 4 = tiled sparse bind. */
 static void
-run(enum agx_chip chip, unsigned mode, bool temporary, bool threaded,
-    int error)
+run(enum agx_chip chip, bool aurora_v2, unsigned mode, bool temporary,
+    bool threaded, int error)
 {
    struct hk_device *dev = calloc(1, sizeof(*dev));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
@@ -147,6 +147,8 @@ run(enum agx_chip chip, unsigned mode, bool temporary, bool threaded,
    dev->vk.dispatch_table.QueueSubmit2 = hk_QueueSubmit2;
    CHECK(vk_device_queue_list_init(&dev->vk) == VK_SUCCESS);
    dev->dev.chip = chip;
+   static int dummy_aurora_v2;
+   dev->dev.aurora_v2 = aurora_v2 ? (struct agx_aurora_v2_state *)&dummy_aurora_v2 : NULL;
    dev->dev.ops.simple_ioctl = queue_ioctl;
 
    struct hk_queue queue = {0};
@@ -396,13 +398,24 @@ int
 main(void)
 {
    const int errors[] = {EBUSY, ENOSPC, ENOMEM, EIO, EPERM, EACCES};
-   const enum agx_chip chips[] = {AGX_CHIP_G17C, AGX_CHIP_G17P, AGX_CHIP_G18G};
-   for (unsigned c = 0; c < ARRAY_SIZE(chips); c++)
+   const struct {
+      enum agx_chip chip;
+      bool aurora_v2;
+   } targets[] = {
+      {AGX_CHIP_G13G, true},
+      {AGX_CHIP_G14G, true},
+      {AGX_CHIP_G15G, true},
+      {AGX_CHIP_G17C, false},
+      {AGX_CHIP_G17P, false},
+      {AGX_CHIP_G18G, false},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(targets); c++)
       for (unsigned mode = 0; mode < 5; mode++)
          for (unsigned temp = 0; temp < 2; temp++)
             for (unsigned thread = 0; thread < 2; thread++)
                for (unsigned e = 0; e < ARRAY_SIZE(errors); e++)
-                  run(chips[c], mode, temp, thread, errors[e]);
+                  run(targets[c].chip, targets[c].aurora_v2, mode, temp,
+                      thread, errors[e]);
    run_rq(false);
    run_rq(true);
    return 0;
