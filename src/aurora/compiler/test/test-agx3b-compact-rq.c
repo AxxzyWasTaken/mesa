@@ -179,6 +179,8 @@ check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
    bool saw_inst_2432 = false;
    bool saw_control = false;
    bool saw_candidate_offset = false;
+   const bool expect_level1_dist =
+      (flags & 0x4u) && !(flags & 0x2u) && ((flags & 0xc0u) != 0xc0u);
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -229,6 +231,51 @@ check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
    CHECK(!saw_candidate_offset);
    CHECK(sweep_touches == 12);
    CHECK(saw_inst_2432 == (load_instance_and_uv || load_positions));
+
+   /* After SSA + constant folding, only flag16 queries (TerminateOnFirstHit
+    * without NoOpaque or dual opacity cull) select the level-1 (+0x20000)
+    * distance payload on hit. */
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+
+   bool saw_level1_dist = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_uniform_agx &&
+                nir_intrinsic_base(intr) == 24) {
+               nir_instr *idx_instr = nir_def_instr(intr->src[1].ssa);
+               if (idx_instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(idx_instr)->op == nir_op_bcsel) {
+                  nir_alu_instr *sel = nir_instr_as_alu(idx_instr);
+                  for (unsigned s = 1; s <= 2; s++) {
+                     nir_instr *arm = nir_def_instr(sel->src[s].src.ssa);
+                     if (arm->type == nir_instr_type_alu &&
+                         nir_instr_as_alu(arm)->op == nir_op_iadd) {
+                        nir_alu_instr *add = nir_instr_as_alu(arm);
+                        if ((nir_src_is_const(add->src[0].src) &&
+                             nir_src_as_uint(add->src[0].src) == 0x20000u) ||
+                            (nir_src_is_const(add->src[1].src) &&
+                             nir_src_as_uint(add->src[1].src) == 0x20000u))
+                           saw_level1_dist = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+   CHECK(saw_level1_dist == expect_level1_dist);
    ralloc_free(nir);
 }
 
@@ -329,12 +376,17 @@ main(void)
    check_compact_lowering(RQ_EMPTY_LOOP, 0x0u, 0x0122u, false, false);
    check_compact_lowering(RQ_EMPTY_LOOP, 0x4u | 0x200u, 0x0122u, true, false);
 
-   /* A single Proceed can finish immediately only when hardware commits
-    * every triangle and the query skips procedural boxes. */
+   /* A single Proceed can finish immediately whenever hardware can never
+    * suspend for a candidate: SkipAABB plus Opaque / CullNoOpaque / SkipTriangles
+    * (with NoOpaque clear and not both opacity culls set). */
    check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x201u, 0x4922u, true, false);
    check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x205u, 0x4922u, false, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x211u, 0x4922u, false, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x280u, 0x00040122u, false, false);
+   check_compact_lowering(RQ_SINGLE_STEP_PROCEED, 0x300u, 0x40000122u, false, false);
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, false);
-   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x211u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x203u, false);
+   check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x2c1u, false);
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x0u, true);
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x200u, true);
    check_candidate_fallback(RQ_REINITIALIZED, 0x201u, false);
@@ -347,11 +399,16 @@ main(void)
    check_candidate_fallback(RQ_SINGLE_STEP_PROCEED, 0x1u, false);
    check_candidate_fallback(RQ_MIXED_TWO_QUERIES, 0x1u, false);
 
-   /* Dynamic or software-filtered ray flags stay on the 304 B/thread ABI. */
-   check_candidate_fallback(RQ_EMPTY_LOOP, 0x0u, true);
-   const uint32_t software_flags[] = {0x2u, 0x10u, 0x20u, 0x40u, 0x80u, 0x100u};
-   for (unsigned i = 0; i < sizeof(software_flags) / sizeof(software_flags[0]); ++i)
-      check_candidate_fallback(RQ_EMPTY_LOOP, software_flags[i], false);
+   /* Empty-loop queries never observe Proceed or candidates, so hardware
+    * flags (facing cull, opacity cull, SkipTriangles, NoOpaque, dynamic flags)
+    * all qualify for compact Profile 1. */
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x10u, 0x0122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x20u, 0x0122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x40u, 0x00020122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x80u, 0x00040122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x100u, 0x40000122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0x2u, 0x9122u, false, false);
+   check_compact_lowering(RQ_EMPTY_LOOP, 0xc0u, 0x40009122u, false, false);
 
    check_compact_runtime_bodies();
    puts("agx3b_compact_rq: PASS");

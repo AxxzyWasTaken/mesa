@@ -18,6 +18,7 @@
  * -Db_ndebug=true builds.
  */
 
+#include "agx3_alu_core.h"
 #include "agx3_binder.h"
 #include "agx3_cf_core.h"
 #include "agx3_rt_gen1_aabb.h"
@@ -43,7 +44,8 @@
 #define HEADER     64u
 #define BODY_MAX   (HEADER + 16384u)
 #define INSTR_MAX  8192u
-#define REBASE_MAX 16u
+#define REBASE_MAX  16u
+#define REPLACE_MAX 4u
 
 /* Field 71 of ldscs/stscs is the immediate SCS byte offset. */
 #define SCS_OFFSET_FIELD 71u
@@ -57,11 +59,21 @@ struct op_range {
    unsigned first, last; /* inclusive */
 };
 
+struct op_replace {
+   unsigned op;
+   uint8_t bytes[16];
+   uint8_t len;
+};
+
 struct compact_spec {
    const char *name;
    /* Ops of the full program that the compact body leaves out. */
    const struct op_range *omit;
    unsigned omit_count;
+   /* Ops of the full program replaced by a different instruction in the
+    * compact body (e.g., triangle op 589 draining scoreboards). */
+   const struct op_replace *replace;
+   unsigned replace_count;
    /* Immediate SCS offsets that move down by OMITTED_REGION_SIZE. Each one
     * must occur in an op the compact body keeps. */
    const unsigned *rebase;
@@ -168,6 +180,18 @@ omitted(const struct compact_spec *spec, unsigned j)
    return false;
 }
 
+static int
+replace_index(const struct compact_spec *spec, int op)
+{
+   if (op < 0)
+      return -1;
+   for (unsigned i = 0; i < spec->replace_count; ++i) {
+      if (spec->replace[i].op == (unsigned)op)
+         return (int)i;
+   }
+   return -1;
+}
+
 /* The index in spec->rebase of the SCS offset op moves, or -1. */
 static int
 rebase_index(const struct compact_spec *spec,
@@ -201,6 +225,8 @@ check_compact_body(const struct compact_spec *spec,
 
    if (spec->rebase_count > REBASE_MAX)
       return fail(name, "more than %u SCS offsets to move", REBASE_MAX);
+   if (spec->replace_count > REPLACE_MAX)
+      return fail(name, "more than %u ops to replace", REPLACE_MAX);
    for (unsigned i = 0; i < spec->omit_count; ++i) {
       if (spec->omit[i].first > spec->omit[i].last ||
           spec->omit[i].last >= count)
@@ -286,15 +312,28 @@ check_compact_body(const struct compact_spec *spec,
                   placed_omitted_ops + unplaced_omitted_ops, omitted_ops);
 
    at[0] = 0;
-   for (unsigned k = 0; k < fi.count; ++k)
-      at[k + 1] = at[k] + (keep[k] ? instr_size(&fi, k) : 0);
+   for (unsigned k = 0; k < fi.count; ++k) {
+      if (!keep[k]) {
+         at[k + 1] = at[k];
+         continue;
+      }
+      const int rep = replace_index(spec, op_of[k]);
+      at[k + 1] = at[k] + (rep >= 0 ? spec->replace[rep].len : instr_size(&fi, k));
+   }
 
    /* Build the expected compact body. */
    bool used[REBASE_MAX] = {false};
+   bool replaced[REPLACE_MAX] = {false};
    unsigned moved = 0, branches = 0;
    for (unsigned k = 0; k < fi.count; ++k) {
       if (!keep[k])
          continue;
+      const int rep = replace_index(spec, op_of[k]);
+      if (rep >= 0) {
+         memcpy(expect + at[k], spec->replace[rep].bytes, spec->replace[rep].len);
+         replaced[rep] = true;
+         continue;
+      }
       const unsigned n = instr_size(&fi, k);
       uint8_t *out = expect + at[k];
       memcpy(out, code + fi.start[k], n);
@@ -337,6 +376,11 @@ check_compact_body(const struct compact_spec *spec,
       if (!used[r])
          return fail(name, "no kept op uses SCS offset %u", spec->rebase[r]);
    }
+   for (unsigned r = 0; r < spec->replace_count; ++r) {
+      if (!replaced[r])
+         return fail(name, "no kept op matches replacement op %u",
+                     spec->replace[r].op);
+   }
 
    /* Compare instruction by instruction, so that a difference names its op. */
    const uint8_t *got = compact + HEADER;
@@ -344,7 +388,7 @@ check_compact_body(const struct compact_spec *spec,
    for (unsigned k = 0; k < fi.count; ++k) {
       if (!keep[k])
          continue;
-      const unsigned n = instr_size(&fi, k);
+      const unsigned n = at[k + 1] - at[k];
       if (c < ci.count && ci.start[c] == at[k] && instr_size(&ci, c) == n &&
           !memcmp(got + at[k], expect + at[k], n)) {
          c++;
@@ -393,14 +437,13 @@ check_program(const struct compact_spec *spec,
                              compact_length);
 }
 
-/* The triangle leaf leaves out its candidate-queue code: op 335, the
+/* The triangle leaf leaves out its candidate-queue code: the
  * enqueue block 450..588 (op 449 branches over it), and the queue-full
  * check 609..617 with the end 626 that closes it. Ops 618..625 between
  * them stay: they pick the leaf action and update the hit word at query
  * offset 260 (mesa#2924). The instance pointers move from 8960/9152 to
  * 2432/2624. */
 static const struct op_range triangle_omit[] = {
-   {335, 335},
    {450, 588},
    {609, 617},
    {626, 626},
@@ -505,10 +548,24 @@ main(void)
       return 1;
    }
 
-   static const struct compact_spec triangle = {
+   /* Compact triangle replaces op 589 (clr r19 on the non-opaque arm) with a
+    * 16-bit zeroing AND carrying scoreboard wait mask 0x3f so ops 168/169
+    * (r18/r74) have completed before op 591 despite omitting ops 450..588. */
+   struct op_replace triangle_replace[1] = {{.op = 589}};
+   if (!agx3_alu_bit_imm(ENC, AGX3_ALU_BAND, true, 19, 19, 0,
+                         AGX3_ALU_HINT_NONE, 0x3f,
+                         triangle_replace[0].bytes,
+                         &triangle_replace[0].len)) {
+      fprintf(stderr, "agx3_alu_bit_imm() failed\n");
+      return 1;
+   }
+
+   const struct compact_spec triangle = {
       .name = "triangle",
       .omit = triangle_omit,
       .omit_count = ARRAY_SIZE(triangle_omit),
+      .replace = triangle_replace,
+      .replace_count = ARRAY_SIZE(triangle_replace),
       .rebase = triangle_rebase,
       .rebase_count = ARRAY_SIZE(triangle_rebase),
    };
