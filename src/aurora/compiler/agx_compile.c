@@ -16436,14 +16436,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * algebraic/constant-folding/copy-prop/CSE/DCE to a fixpoint, leaving the
     * shader CSE/DCE-clean on return.
     */
-   const bool skip_heavy_pre_preamble = fast_compile && !pre_preamble_blob;
-   if (!skip_heavy_pre_preamble &&
-       nir_opt_reassociate_loop(
+   if (nir_opt_reassociate_loop(
           nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
                   (loop_nir_opts ? nir_reassociate_loop_invariant : 0)))
       pre_fuse_dirty = false;
 
-   if (has_loops && !skip_heavy_pre_preamble) {
+   if (has_loops) {
       agx_factor_loop_mac(nir);
 
       bool fma_reassoc = false;
@@ -16464,7 +16462,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
-   if (m5 && !g18_scans && !skip_heavy_pre_preamble) {
+   if (m5 && !g18_scans) {
       bool affine_sel = false;
       NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
       if (affine_sel) {
