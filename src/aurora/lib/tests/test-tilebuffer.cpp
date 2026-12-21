@@ -1850,7 +1850,7 @@ TEST(Tilebuffer, G17PClassifyMrtAllCombinations)
       EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&sparse));
 
       sparse.layered = true;
-      EXPECT_EQ(agx_g17p_classify_mrt(&sparse), AGX_G17P_MRT_RGBA8);
+      EXPECT_EQ(agx_g17p_classify_mrt(&sparse), AGX_G17P_MRT_MIXED);
       EXPECT_FALSE(agx_g17p_rt0_tile_layout_supported(&sparse));
    }
 
