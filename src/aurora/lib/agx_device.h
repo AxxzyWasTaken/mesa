@@ -334,6 +334,7 @@ struct agx_device {
       struct u_cnd_monotonic idle_cond;
       thrd_t idle_thread;
       bool idle_started, idle_stop, idle_pending;
+      uint64_t idle_wakes, idle_scans;
 
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;

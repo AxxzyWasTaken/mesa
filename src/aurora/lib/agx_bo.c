@@ -478,6 +478,7 @@ agx_bo_cache_idle_trim(void *data)
    struct agx_device *dev = data;
    u_thread_setname("agx-bo-cache");
 
+   bool empty_grace = false;
    mtx_lock(&dev->bo_cache.idle_lock);
    while (!dev->bo_cache.idle_stop) {
       while (!p_atomic_read(&dev->bo_cache.idle_pending) &&
@@ -487,40 +488,66 @@ agx_bo_cache_idle_trim(void *data)
       if (dev->bo_cache.idle_stop)
          break;
 
-      struct timespec deadline;
-      timespec_from_nsec(&deadline, os_time_get_nano() + INT64_C(1000000000));
-      /* Insertion wakes an empty cache, but must not postpone eviction of
-       * older entries or turn a busy cache into a polling loop. */
-      while (!dev->bo_cache.idle_stop &&
-             u_cnd_monotonic_timedwait(&dev->bo_cache.idle_cond,
-                                       &dev->bo_cache.idle_lock,
-                                       &deadline) == thrd_success) {}
-      if (dev->bo_cache.idle_stop)
-         break;
-
       p_atomic_set(&dev->bo_cache.idle_pending, false);
       mtx_unlock(&dev->bo_cache.idle_lock);
 
       struct list_head evicted;
       list_inithead(&evicted);
 
-      /* Match unreference/import lock order. Freeing also updates bo_map and
-       * VMA heaps; do not hold idle_lock while acquiring either BO lock, and
-       * defer agx_bo_free() until bo_cache.lock is released. */
-      simple_mtx_lock(&dev->bo_map_lock);
+      int64_t next_deadline_ns = 0;
       simple_mtx_lock(&dev->bo_cache.lock);
-      agx_bo_cache_evict_stale_bos(dev,
-                                   os_time_get_nano() / INT64_C(1000000000),
-                                   &evicted);
-      bool pending = !list_is_empty(&dev->bo_cache.lru);
+      const int64_t now_ns = os_time_get_nano();
+      const int64_t now_sec = now_ns / INT64_C(1000000000);
+      agx_bo_cache_evict_stale_bos(dev, now_sec, &evicted);
+      if (!list_is_empty(&dev->bo_cache.lru)) {
+         /* agx_bo_cache_evict_stale_bos() drops entries once
+          * now_sec - last_used > 2 (i.e. now_sec >= last_used + 3). Sleep
+          * directly until the oldest remaining BO reaches that boundary
+          * instead of waking every second while nothing can be evicted. */
+         const struct agx_bo *oldest =
+            list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
+         next_deadline_ns =
+            (oldest->last_used + INT64_C(3)) * INT64_C(1000000000);
+         if (next_deadline_ns <= now_ns)
+            next_deadline_ns = now_ns + INT64_C(1000000000);
+         empty_grace = false;
+      } else if (list_is_empty(&evicted) && !empty_grace) {
+         /* A put woke us but the BO was fetched again before this scan. Keep
+          * idle_pending armed for one stale window so rapid 0 -> 1 -> 0 churn
+          * stays on the lockless fast path; any BO inserted during this window
+          * has last_used >= now_sec and cannot expire before (now_sec + 3) s.
+          * Disarm only if the scan at this deadline also finds the LRU empty. */
+         next_deadline_ns = (now_sec + INT64_C(3)) * INT64_C(1000000000);
+         empty_grace = true;
+      } else {
+         empty_grace = false;
+      }
       simple_mtx_unlock(&dev->bo_cache.lock);
-      agx_bo_cache_free_list(dev, &evicted);
-      simple_mtx_unlock(&dev->bo_map_lock);
+
+      /* Match agx_bo_cache_evict_all(): release bo_cache.lock first, and only
+       * take bo_map_lock when stale BOs actually need freeing. */
+      if (!list_is_empty(&evicted)) {
+         simple_mtx_lock(&dev->bo_map_lock);
+         agx_bo_cache_free_list(dev, &evicted);
+         simple_mtx_unlock(&dev->bo_map_lock);
+      }
+
+      p_atomic_inc(&dev->bo_cache.idle_scans);
 
       mtx_lock(&dev->bo_cache.idle_lock);
-      /* Preserve any insertion which occurred after we cleared pending. */
-      if (pending)
-         p_atomic_set(&dev->bo_cache.idle_pending, true);
+      if (!next_deadline_ns)
+         continue;
+
+      /* Keep idle_pending armed while sleeping until the oldest entry's expiry
+       * (or the empty-grace boundary) so steady-state puts take the lockless
+       * fast path without waking us. */
+      p_atomic_set(&dev->bo_cache.idle_pending, true);
+      struct timespec deadline;
+      timespec_from_nsec(&deadline, next_deadline_ns);
+      while (!dev->bo_cache.idle_stop &&
+             u_cnd_monotonic_timedwait(&dev->bo_cache.idle_cond,
+                                       &dev->bo_cache.idle_lock,
+                                       &deadline) == thrd_success) {}
    }
    mtx_unlock(&dev->bo_cache.idle_lock);
    return 0;
@@ -538,7 +565,10 @@ agx_bo_cache_start_idle_trim(struct agx_device *dev)
       mtx_destroy(&dev->bo_cache.idle_lock);
       return;
    }
-   p_atomic_set(&dev->bo_cache.idle_pending, true);
+   simple_mtx_lock(&dev->bo_cache.lock);
+   const bool has_entries = !list_is_empty(&dev->bo_cache.lru);
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   p_atomic_set(&dev->bo_cache.idle_pending, has_entries);
    if (u_thread_create(&dev->bo_cache.idle_thread, agx_bo_cache_idle_trim,
                       dev) != thrd_success) {
       u_cnd_monotonic_destroy(&dev->bo_cache.idle_cond);
@@ -631,6 +661,7 @@ agx_bo_cache_wake_idle(struct agx_device *dev)
    mtx_lock(&dev->bo_cache.idle_lock);
    if (!p_atomic_read(&dev->bo_cache.idle_pending)) {
       p_atomic_set(&dev->bo_cache.idle_pending, true);
+      p_atomic_inc(&dev->bo_cache.idle_wakes);
       u_cnd_monotonic_signal(&dev->bo_cache.idle_cond);
    }
    mtx_unlock(&dev->bo_cache.idle_lock);
