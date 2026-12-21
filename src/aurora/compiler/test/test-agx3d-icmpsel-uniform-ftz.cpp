@@ -282,3 +282,107 @@ TEST(G18GFtz, FlushesFloatCompareInputs)
    EXPECT_EQ(out[3].u32, 0u);
    ralloc_free(b.shader);
 }
+
+TEST(G18GFtz, FlushesFminmaxAgxInputs)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "g18-ftz-fminmax-agx");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+   nir_def *offset = nir_imm_int(&b, 0);
+   nir_def *raw_pos = nir_load_ubo(&b, 1, 32, offset, offset);
+   nir_intrinsic_set_range(nir_def_as_intrinsic(raw_pos), 4);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(raw_pos), 4, 0);
+
+   nir_def *raw_neg = nir_load_ubo(&b, 1, 32, offset, nir_imm_int(&b, 4));
+   nir_intrinsic_set_range(nir_def_as_intrinsic(raw_neg), 4);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(raw_neg), 4, 0);
+
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_def *neg_one = nir_imm_float(&b, -1.0f);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+
+   /* nir_op_fmin_agx / nir_op_fmax_agx use uint32 NIR types, so FTZ lowering
+    * must still flush their fp32 inputs. */
+   nir_def *results = nir_vec4(
+      &b,
+      nir_fmin_agx(&b, raw_pos, one),
+      nir_fmax_agx(&b, raw_pos, zero),
+      nir_fmax_agx(&b, raw_neg, neg_one),
+      nir_fmin_agx(&b, raw_neg, zero));
+   nir_intrinsic_instr *store = agx_test_store_output(
+      &b, results, offset, nir_type_uint32, FRAG_RESULT_DATA0);
+
+   EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+   nir_validate_shader(b.shader, "g18-ftz-fminmax-agx");
+
+   nir_def_rewrite_uses(raw_pos, nir_imm_int(&b, 0x00000001u));
+   nir_def_rewrite_uses(raw_neg, nir_imm_int(&b, 0x80000001u));
+   nir_opt_constant_folding(b.shader);
+
+   ASSERT_TRUE(nir_src_is_const(store->src[0]));
+   const nir_const_value *out = nir_src_as_const_value(store->src[0]);
+   EXPECT_EQ(out[0].u32, 0x00000000u);
+   EXPECT_EQ(out[1].u32, 0x00000000u);
+   EXPECT_EQ(out[2].u32, 0x80000000u);
+   EXPECT_EQ(out[3].u32, 0x00000000u);
+   ralloc_free(b.shader);
+}
+
+TEST(G18GFtz, FlushesSparseTextureFloatChannelsOnly)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "g18-ftz-sparse-tex");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+   nir_def *offset = nir_imm_int(&b, 0);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->is_sparse = true;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_imm_vec2(&b, 0.5f, 0.5f));
+   nir_def_init(&tex->instr, &tex->def, 5, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_def *tex_res = &tex->def;
+   nir_def *rgb_and_code = nir_vec4(
+      &b,
+      nir_channel(&b, tex_res, 0),
+      nir_channel(&b, tex_res, 1),
+      nir_channel(&b, tex_res, 3),
+      nir_channel(&b, tex_res, 4));
+   nir_intrinsic_instr *store = agx_test_store_output(
+      &b, rgb_and_code, offset, nir_type_uint32, FRAG_RESULT_DATA0);
+
+   EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+   nir_validate_shader(b.shader, "g18-ftz-sparse-tex");
+
+   /* Channels 0..3 are sampled fp32 texels (denorms flush to signed zero);
+    * channel 4 is the integer residency code (low bits must stay intact even
+    * when they look like a denormal bit pattern such as 0x00000001). */
+   nir_const_value vals[5] = {
+      nir_const_value_for_uint(0x00000001u, 32),
+      nir_const_value_for_uint(0x80000001u, 32),
+      nir_const_value_for_uint(0x3f800000u, 32),
+      nir_const_value_for_uint(0x3f800000u, 32),
+      nir_const_value_for_uint(0x00000001u, 32),
+   };
+   b.cursor = nir_before_instr(&tex->instr);
+   nir_def_rewrite_uses(&tex->def, nir_build_imm(&b, 5, 32, vals));
+   nir_instr_remove(&tex->instr);
+   nir_opt_constant_folding(b.shader);
+
+   ASSERT_TRUE(nir_src_is_const(store->src[0]));
+   const nir_const_value *out = nir_src_as_const_value(store->src[0]);
+   EXPECT_EQ(out[0].u32, 0x00000000u);
+   EXPECT_EQ(out[1].u32, 0x80000000u);
+   EXPECT_EQ(out[2].u32, 0x3f800000u);
+   EXPECT_EQ(out[3].u32, 0x00000001u);
+   ralloc_free(b.shader);
+}
