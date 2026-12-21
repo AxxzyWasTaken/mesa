@@ -11,6 +11,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "compiler/spirv/spirv.h"
 #include <string.h>
@@ -1970,6 +1971,61 @@ check_trace_ray_drain_only(const struct hk_m5_rt_hw_config *hw)
    /* Negative: promote_opaque=false on plain ray keeps confirmation. */
    CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, false,
                                          false, false, false));
+
+   /* Dynamic CullNoOpaque with statically-0 CullOpaque (and either static-0 or
+    * dynamic NoOpaque), plus static CullNoOpaque with dynamic NoOpaque, all
+    * prove zero non-opaque triangles -> drain_only=true and compact SCS. */
+   for (unsigned variant = 0; variant < 3; ++variant) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "trace_ray_dyn_cull_no_opaque");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *as = nir_load_global_constant(&b, 1, 64,
+         nir_imm_int64(&b, 0x100000000ull), .align_mul = 8);
+      nir_def *dyn = nir_load_global_constant(&b, 1, 32,
+         nir_imm_int64(&b, 0x100000008ull), .align_mul = 4);
+      nir_def *flags;
+      if (variant == 0) {
+         /* Dynamic CullNoOpaque, CullOpaque=0, NoOpaque=0. */
+         flags = nir_iand_imm(&b, dyn,
+            ~(SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsNoOpaqueKHRMask));
+      } else if (variant == 1) {
+         /* Dynamic CullNoOpaque and dynamic NoOpaque, CullOpaque=0. */
+         flags = nir_iand_imm(&b, dyn, ~SpvRayFlagsCullOpaqueKHRMask);
+      } else {
+         /* Static CullNoOpaque, dynamic NoOpaque, CullOpaque=0. */
+         flags = nir_ior_imm(&b,
+            nir_iand_imm(&b, dyn, ~SpvRayFlagsCullOpaqueKHRMask),
+            SpvRayFlagsCullNoOpaqueKHRMask);
+      }
+
+      bool has_isec = false, has_ahit = false, drain_only = false;
+      nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+         &b, flags, false, false, &has_isec, &has_ahit, true, &drain_only);
+      CHECK(drain_only);
+
+      nir_def *rq = new_query(&b, "rt.query");
+      nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                        nir_imm_float(&b, 0.01f),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                        nir_imm_float(&b, 100.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_store_global(&b, ht, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      CHECK(agx3b_nir_ray_query_can_use_compact_scs(b.shader, false));
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+      nir_validate_shader(b.shader, "dynamic CullNoOpaque drain_only");
+      ralloc_free(b.shader);
+   }
    return true;
 }
 

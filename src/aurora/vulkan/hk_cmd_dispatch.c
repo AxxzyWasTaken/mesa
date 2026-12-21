@@ -10667,9 +10667,19 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    const bool conditional_active = cmd->state.conditional.active;
    cmd->state.conditional.active = false;
 
-   cmd->state.cs.cdm_barrier_full_needed = true;
-   cmd->state.cs.cdm_barrier_war_only = false;
-   cmd->state.cs.cdm_stream_has_images = true;
+   /* On native AGX3 (G15/G16/G17/M5), hk_agx3_prepare_cdm_dispatch_ex() tracks
+    * per-shader image writes and AS-build hazards accurately (and m5_rt_capture
+    * emits nothing into the stream). Keep the conservative pre-launch flags on
+    * AGX2 and AGX3D paths that do not route through prepare_cdm_dispatch_ex. */
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool native_agx3_cdm =
+      (agx_chip_g17_m5(dev->dev.chip) || agx_chip_native_agx3(dev->dev.chip)) &&
+      !agx_chip_is_agx3d(dev->dev.chip);
+   if (!cmd->m5_rt_capture && !native_agx3_cdm) {
+      cmd->state.cs.cdm_barrier_full_needed = true;
+      cmd->state.cs.cdm_barrier_war_only = false;
+      cmd->state.cs.cdm_stream_has_images = true;
+   }
    dispatch(cmd, grid);
 
    cmd->state.conditional.active = conditional_active;

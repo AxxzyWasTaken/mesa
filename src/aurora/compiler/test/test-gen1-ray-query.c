@@ -1012,6 +1012,157 @@ proceed_loop_guard_and_warp_init_hoist(void)
    printf("Gen1_PROCEED_LOOP_GUARD_AND_WARP_INIT_HOIST_PASS\n");
 }
 
+/* Verify Wave 5A Gen1 ray-query fastpaths:
+ *  1. Visibility-only compact & candidate queries skip gen1_rq_hw_commit_distance
+ *     (zero load_scs_uniform_agx at base=24) while distance-reading queries keep it.
+ *  2. Hoisted AS header loads (as+176 / as+0x50 / as+0x60) run once outside an
+ *     unconditional ray-march loop instead of every iteration, while a loop with
+ *     an early conditional skip does not speculatively load the AS header.
+ *  3. gen1_is_empty_proceed_loop accepts ieq(proceed, 0) / ine(proceed, 0) so
+ *     compact SCS eligibility covers DXIL/SPIR-V boolean comparison forms. */
+static void
+wave5a_distance_as_hoist_and_empty_loop(void)
+{
+   struct agx_gen1_ray_query_layout compact_layout = {
+      .payload_uniform = 118,
+      .bvh_uniform = 120,
+      .status_uniform = 124,
+      .context_uniform = 128,
+      .as_table_uniform = 130,
+      .launch_header = 0x3f810000,
+      .instance_traversal = true,
+      .candidates = false,
+   };
+   struct agx_gen1_ray_query_layout cand_layout = compact_layout;
+   cand_layout.candidates = true;
+
+   /* 1. Visibility-only vs distance-reading on both compact and candidate. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      const bool use_cand = (mode & 1) != 0;
+      const bool read_t = (mode & 2) != 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 hw_distance skip");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_def *as = nir_load_preamble(&b, 1, 64, .base = 200);
+      nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      const uint32_t flags =
+         SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask |
+         SpvRayFlagsTerminateOnFirstHitKHRMask;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, flags), nir_imm_int(&b, 255),
+                        nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0.01f),
+                        nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 50.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_ieq_imm(&b, nir_rq_proceed(&b, 1, rq), 0));
+      nir_pop_loop(&b, NULL);
+      /* Confirm ieq(proceed, 0) qualifies for compact SCS too. */
+      CHECK(agx3b_nir_ray_query_can_use_compact_scs(b.shader, false));
+
+      nir_def *out = nir_rq_load(&b, 1, 32, rq, .committed = true,
+         .ray_query_value = read_t ? nir_ray_query_value_intersection_t
+                                   : nir_ray_query_value_intersection_type);
+      nir_store_global(&b, out, nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(
+         b.shader, use_cand ? &cand_layout : &compact_layout));
+      nir_validate_shader(b.shader, "wave5a distance skip");
+
+      unsigned dist_loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_uniform_agx &&
+                nir_intrinsic_base(intr) == 24)
+               dist_loads++;
+         }
+      }
+      CHECK(read_t ? (dist_loads >= 1) : (dist_loads == 0));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Hoisted AS header loads outside an unconditional loop vs conditional loop. */
+   for (unsigned conditional = 0; conditional < 2; ++conditional) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 AS header hoist");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_def *as = nir_load_preamble(&b, 1, 64, .base = 200);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 204), 0);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *iter = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, iter, nir_imm_int(&b, 0), 1);
+
+      nir_loop *outer_loop = nir_push_loop(&b);
+      if (conditional)
+         nir_break_if(&b, nir_inot(&b, cond));
+      nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+      q->data.ray_query = true;
+      nir_def *rq = &nir_build_deref_var(&b, q)->def;
+      nir_rq_initialize(&b, rq, as,
+                        nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                                           SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0.01f), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), ht), 1);
+      nir_def *next = nir_iadd_imm(&b, nir_load_var(&b, iter), 1);
+      nir_store_var(&b, iter, next, 1);
+      nir_break_if(&b, nir_uge_imm(&b, next, 4));
+      nir_pop_loop(&b, outer_loop);
+
+      nir_store_global(&b, nir_load_var(&b, acc),
+                       nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &compact_layout));
+      nir_validate_shader(b.shader, "wave5a AS header hoist");
+
+      unsigned as_hdr_outside = 0, as_hdr_inside = 0;
+      nir_foreach_block(block, b.impl) {
+         bool in_outer = false;
+         for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+            if (n == &outer_loop->cf_node) {
+               in_outer = true;
+               break;
+            }
+         }
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               if (in_outer)
+                  as_hdr_inside++;
+               else
+                  as_hdr_outside++;
+            }
+         }
+      }
+      if (!conditional) {
+         CHECK(as_hdr_outside == 3 && as_hdr_inside == 0);
+      } else {
+         CHECK(as_hdr_outside == 0 && as_hdr_inside == 3);
+      }
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_WAVE5A_DISTANCE_AS_HOIST_EMPTY_LOOP_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -1041,6 +1192,7 @@ int main(void) {
  hw_commit_merge_accepts_exact_tmax();
  inline_sbt_and_triangles_only_cand_loop();
  proceed_loop_guard_and_warp_init_hoist();
+ wave5a_distance_as_hoist_and_empty_loop();
  glsl_type_singleton_decref();
  return 0;
 }

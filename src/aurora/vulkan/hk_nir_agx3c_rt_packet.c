@@ -221,17 +221,53 @@ hk_m5_rt_trace_ray_query_flags(nir_builder *b, nir_def *flags,
          SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask;
       struct hk_m5_rt_flag_bits qf_bits =
          hk_m5_rt_analyze_flags(nir_get_scalar(query_flags, 0));
+      const bool cull_opaque_clear =
+         (qf_bits.zeros & SpvRayFlagsCullOpaqueKHRMask) != 0;
+      const bool no_opaque_clear =
+         (qf_bits.zeros & SpvRayFlagsNoOpaqueKHRMask) != 0;
       if ((qf_bits.zeros & opacity_cull_mask) == opacity_cull_mask) {
          query_flags = nir_ior_imm(
             b, nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask),
             SpvRayFlagsOpaqueKHRMask);
+      } else if ((qf_bits.ones & SpvRayFlagsCullNoOpaqueKHRMask) &&
+                 cull_opaque_clear && !no_opaque_clear) {
+         /* CullNoOpaque with NoOpaque culls every triangle (SkipTriangles);
+          * clearing NoOpaque on both branches preserves exact semantics and
+          * exposes zero non-opaque triangles to drain_only / compact SCS. */
+         nir_def *no_op =
+            nir_test_mask(b, query_flags, SpvRayFlagsNoOpaqueKHRMask);
+         nir_def *cleared =
+            nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask);
+         query_flags = nir_bcsel(
+            b, no_op, nir_ior_imm(b, cleared, SpvRayFlagsSkipTrianglesKHRMask),
+            cleared);
       } else if (!(qf_bits.ones & opacity_cull_mask)) {
          nir_def *no_opacity_cull =
             nir_ieq_imm(b, nir_iand_imm(b, query_flags, opacity_cull_mask), 0);
          nir_def *promoted = nir_ior_imm(
             b, nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask),
             SpvRayFlagsOpaqueKHRMask);
-         query_flags = nir_bcsel(b, no_opacity_cull, promoted, query_flags);
+         nir_def *fallback = query_flags;
+         if (cull_opaque_clear) {
+            /* CullOpaque is statically 0, so the else branch guarantees
+             * CullNoOpaque is 1 at runtime. Materialize that bit (and fold
+             * NoOpaque + CullNoOpaque into SkipTriangles) so drain_only and
+             * Gen1 compact SCS analysis prove zero non-opaque candidates. */
+            if (no_opaque_clear) {
+               fallback =
+                  nir_ior_imm(b, query_flags, SpvRayFlagsCullNoOpaqueKHRMask);
+            } else {
+               nir_def *no_op =
+                  nir_test_mask(b, query_flags, SpvRayFlagsNoOpaqueKHRMask);
+               nir_def *cleared =
+                  nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask);
+               fallback = nir_bcsel(
+                  b, no_op,
+                  nir_ior_imm(b, cleared, SpvRayFlagsSkipTrianglesKHRMask),
+                  nir_ior_imm(b, cleared, SpvRayFlagsCullNoOpaqueKHRMask));
+            }
+         }
+         query_flags = nir_bcsel(b, no_opacity_cull, promoted, fallback);
       }
    }
 

@@ -190,6 +190,24 @@ hk_rt_pipeline_agx3b_rq_profile(const struct hk_ray_tracing_pipeline *pipeline,
    return HK_RT_RQ_PROFILE_NONE;
 }
 
+static bool
+hk_rt_pipeline_writes_images_for_cdm(
+   const struct hk_cmd_buffer *cmd,
+   const struct hk_ray_tracing_pipeline *pipeline)
+{
+   for (uint32_t k = 0; k < pipeline->kernel_count; ++k) {
+      const struct hk_api_shader *api = pipeline->kernels[k].shader;
+      if (!api)
+         return true;
+      const unsigned num_variants = hk_api_num_variants(api);
+      for (unsigned v = 0; v < num_variants; ++v) {
+         if (hk_agx3_shader_writes_images_for_cdm(cmd, &api->variants[v]))
+            return true;
+      }
+   }
+   return false;
+}
+
 static inline bool
 hk_trace_rays_single_kick_supported(enum agx_chip chip)
 {
@@ -314,9 +332,11 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    cs->current = (uint32_t *)(out + written);
    cs->strong_flush_end = NULL;
    /* The select launch's strong tail cleared cdm_stream_has_images before the
-    * returning Stream Link executes the raygen kernel; restore it so a later
-    * SSBO-only barrier still flushes raygen image writes. */
-   if (cs == cmd->current_cs.cs)
+    * returning Stream Link executes the raygen kernel; restore it when any
+    * kernel variant can write images so a later SSBO-only barrier still flushes
+    * raygen PBE writes, while pure-SSBO RT pipelines keep weak CDM barriers. */
+   if (cs == cmd->current_cs.cs &&
+       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline))
       cmd->state.cs.cdm_stream_has_images = true;
    cs->calls_stream = true;
    cs->stats.cmds++;

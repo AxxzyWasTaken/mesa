@@ -981,11 +981,16 @@ hk_rt_collect_stage_calls(struct hk_rt_compiler *compiler,
          continue;
 
       nir_shader *ahit = NULL;
-      if (which == HK_RT_GROUP_ISEC && group->ahit_index != VK_SHADER_UNUSED_KHR)
-         ahit = compiler->pipeline->stages[group->ahit_index]->nir;
-
-      const uint32_t hit_fields =
+      uint32_t hit_fields =
          s->used_hit_fields_valid ? s->used_hit_fields : HK_RT_HIT_FIELD_ALL;
+      if (which == HK_RT_GROUP_ISEC && group->ahit_index != VK_SHADER_UNUSED_KHR) {
+         const struct hk_rt_stage_nir *ahit_stage =
+            compiler->pipeline->stages[group->ahit_index];
+         ahit = ahit_stage->nir;
+         hit_fields |= ahit_stage->used_hit_fields_valid
+                          ? ahit_stage->used_hit_fields
+                          : HK_RT_HIT_FIELD_ALL;
+      }
 
       unsigned j;
       for (j = 0; j < count; ++j) {
@@ -1908,8 +1913,8 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
             .ray_query_value = nir_ray_query_value_intersection_type);
          nir_def *best = nir_rq_load(b, 1, 32, q, .committed = true,
             .ray_query_value = nir_ray_query_value_intersection_t);
-         hk_rt_native_load_hit_state(b, compiler, q, false, false,
-                                     HK_RT_HIT_FIELD_ALL, true);
+         nir_def *sbt_geo =
+            hk_rt_native_load_sbt_index(b, compiler, q, false, true, NULL);
          nir_store_var(b, state->terminate,
             nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
          struct hk_sbt_entry hit_entry = hk_load_hit_sbt_entry(
@@ -1932,6 +1937,15 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
                      b, compiler, hit_entry.value, HK_RT_GROUP_ISEC,
                      MESA_SHADER_NONE, &calls[i]);
                   nir_push_if(b, cond);
+                  /* Intersection candidates are AABBs: tmax is `best` above,
+                   * and reportIntersectionEXT overwrites hit_kind/attribs
+                   * before any paired any-hit runs. */
+                  const uint32_t isec_fields =
+                     calls[i].used_hit_fields &
+                     ~(HK_RT_HIT_FIELD_TMAX | HK_RT_HIT_FIELD_HIT_KIND |
+                       HK_RT_HIT_FIELD_BARYCENTRICS);
+                  hk_rt_native_load_hit_fields(b, compiler, q, false, false,
+                                               isec_fields, sbt_geo);
                   hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
                   struct hk_lower_isec_state isec_state = {
                      .compiler = compiler,
@@ -1950,9 +1964,26 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          {
             nir_store_var(b, state->accept, nir_imm_true(b), 1);
             if (has_ahit) {
-               hk_rt_emit_stage_dispatch(b, compiler, hit_entry.value,
-                                         HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
-                                         true);
+               struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+               const unsigned count = hk_rt_collect_stage_calls(
+                  compiler, HK_RT_GROUP_AHIT, MESA_SHADER_NONE, calls);
+               for (unsigned start = 0; start < count; start += HK_RT_SBT_IF_CHAIN_LIMIT) {
+                  const unsigned end = MIN2(start + HK_RT_SBT_IF_CHAIN_LIMIT, count);
+                  for (unsigned i = start; i < end; ++i) {
+                     nir_def *cond = hk_rt_stage_call_cond(
+                        b, compiler, hit_entry.value, HK_RT_GROUP_AHIT,
+                        MESA_SHADER_NONE, &calls[i]);
+                     nir_push_if(b, cond);
+                     hk_rt_native_load_hit_fields(b, compiler, q, false, true,
+                                                  calls[i].used_hit_fields,
+                                                  sbt_geo);
+                     hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+                     if (i + 1 < end)
+                        nir_push_else(b, NULL);
+                  }
+                  for (unsigned i = start; i < end; ++i)
+                     nir_pop_if(b, NULL);
+               }
             }
             nir_push_if(b, nir_load_var(b, state->accept));
             nir_rq_confirm_intersection(b, q);
