@@ -337,6 +337,46 @@ test_layout_classification(void)
    CHECK(tib.sample_size_B == 16);
    CHECK(agx_g17p_classify_mrt(&tib) == AGX_G17P_MRT_MIXED);
    CHECK(agx_g17p_rt0_tile_layout_supported(&tib));
+
+   /* Layered two-target passes must also route to AGX_G17P_MRT_MIXED so they
+    * pick up the 2D-ARRAY end-of-tile builtins instead of falling through into
+    * the 2D-only dual RGBA8 / R11G11B10 / WBOIT branches. */
+   enum pipe_format dual_rgba8[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM};
+   enum pipe_format dual_bgra_rgbx[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM};
+   enum pipe_format sparse_dual_rgba8[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_NONE, PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM};
+   enum pipe_format dual_r11[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R11G11B10_FLOAT};
+   enum pipe_format dual_wboit[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R8_UNORM};
+
+   struct {
+      const enum pipe_format *formats;
+      unsigned count;
+      enum agx_g17p_mrt_layout non_layered;
+   } dual_cases[] = {
+      {dual_rgba8, 2, AGX_G17P_MRT_RGBA8},
+      {dual_bgra_rgbx, 2, AGX_G17P_MRT_RGBA8},
+      {sparse_dual_rgba8, 4, AGX_G17P_MRT_RGBA8},
+      {dual_r11, 2, AGX_G17P_MRT_R11G11B10},
+      {dual_wboit, 2, AGX_G17P_MRT_WBOIT},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(dual_cases); ++i) {
+      tib = agx_build_tilebuffer_layout(dual_cases[i].formats,
+                                        dual_cases[i].count, 1, false);
+      CHECK(agx_g17p_classify_mrt(&tib) == dual_cases[i].non_layered);
+
+      struct agx_tilebuffer_layout layered = tib;
+      layered.layered = true;
+      CHECK(agx_g17p_classify_mrt(&layered) == AGX_G17P_MRT_MIXED);
+
+      /* Invalid sample counts remain rejected even when layered. */
+      layered.nr_samples = 3;
+      CHECK(agx_g17p_classify_mrt(&layered) == AGX_G17P_MRT_NONE);
+   }
    return 0;
 }
 

@@ -1538,12 +1538,15 @@ agx_g17p_classify_mrt_compact(const struct agx_tilebuffer_layout *tib,
    if (active_count < 2)
       return AGX_G17P_MRT_NONE;
 
-   /* Multisample multi-target layouts take the general mixed-format
-    * programs, whose end-of-tile builtin has a multisample form. */
+   /* Multisample and layered multi-target layouts take the general
+    * mixed-format programs, whose end-of-tile builtins have multisample and
+    * 2D-ARRAY forms. */
    if (tib->nr_samples == 2 || tib->nr_samples == 4 || tib->nr_samples == 8)
       return agx_g17p_classify_mixed_mrt(tib, active_count);
    if (tib->nr_samples != 1)
       return AGX_G17P_MRT_NONE;
+   if (tib->layered)
+      return agx_g17p_classify_mixed_mrt(tib, active_count);
 
    if (tib->spilled[0] || tib->spilled[1] || tib->_offset_B[0] != 0)
       return agx_g17p_classify_mixed_mrt(tib, active_count);
@@ -1560,7 +1563,7 @@ agx_g17p_classify_mrt_compact(const struct agx_tilebuffer_layout *tib,
       while (count < AGX_MAX_RENDER_TARGETS &&
              tib->logical_format[count] == format)
          count++;
-      bool supported = !tib->layered && count >= 2 && count <= 4 &&
+      bool supported = count >= 2 && count <= 4 &&
                        (rgba32 || count == 4) &&
                        tib->sample_size_B == count * stride;
       for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
@@ -1572,7 +1575,7 @@ agx_g17p_classify_mrt_compact(const struct agx_tilebuffer_layout *tib,
          return rgba32 ? AGX_G17P_MRT_RGBA32 : AGX_G17P_MRT_R32_QUAD;
    }
 
-   bool rgba8 = !tib->layered && active_count >= 2 && active_count <= 4 &&
+   bool rgba8 = active_count >= 2 && active_count <= 4 &&
                 tib->sample_size_B == ALIGN_POT(4 * active_count, 8);
    for (unsigned rt = 0; rt < active_count; ++rt) {
       const enum pipe_format f = tib->logical_format[rt];
