@@ -381,6 +381,36 @@ check_g18g_mrt_scratch(struct hk_device *dev)
    dev->vk.physical->disk_cache = saved_cache;
 }
 
+/* An input attachment can be known to the API shader even when no image
+ * instruction survives lowering. Such a fragment must not supply FS2CS NIR.
+ */
+static void
+check_input_attachment(struct hk_device *dev)
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_shader *nir = make_test_fs(TEST_FS_UINT_SOLID);
+      nir->info.internal = false;
+      if (i) {
+         nir_variable_create(nir, nir_var_image,
+                             glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false,
+                                             GLSL_TYPE_FLOAT), "unused");
+      }
+
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = nir,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct hk_api_shader *obj = NULL;
+      CHECK(hk_compile_shader(dev, &info, NULL, &dev->vk.enabled_features,
+                              &dev->vk.alloc, &obj) == VK_SUCCESS);
+      const struct hk_shader *fs = &obj->variants[0];
+      CHECK(fs->info.fs.has_input_attachments == (i != 0));
+      CHECK((fs->fs2cs_nir != NULL) == (i == 0));
+      hk_api_shader_destroy(&dev->vk, &obj->vk, &dev->vk.alloc);
+   }
+}
+
 static void
 check_controls(struct hk_device *dev, const struct hk_shader *original)
 {
@@ -432,6 +462,7 @@ check_controls(struct hk_device *dev, const struct hk_shader *original)
    }
    fault = NORMAL;
    check_g18g_mrt_scratch(dev);
+   check_input_attachment(dev);
    check_lifecycle(dev);
 }
 

@@ -25232,19 +25232,27 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
       void *fs2cs_nir = NULL;
       size_t fs2cs_nir_size = 0;
-      if (sw_stage == MESA_SHADER_FRAGMENT &&
+      if (sw_stage == MESA_SHADER_FRAGMENT && !has_ia &&
           hk_fs2cs_supported_chip(dev->dev.chip) &&
           hk_fs2cs_fs_eligible(nir, NULL)) {
          hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
       }
 
-      const bool can_tier0 =
+      const bool reopt_enabled =
          allow_tier0 && dev->reopt.enabled &&
-         !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE);
+      const bool reopt_room =
+         reopt_enabled &&
          __atomic_load_n(&dev->reopt.pending_jobs, __ATOMIC_RELAXED) <
             HK_REOPT_MAX_PENDING_JOBS &&
          __atomic_load_n(&dev->reopt.pending_bytes, __ATOMIC_RELAXED) <
-            HK_REOPT_MAX_PENDING_BYTES &&
+            HK_REOPT_MAX_PENDING_BYTES;
+
+      /* A cached fragment needs no background job slot. */
+      const bool try_tier1 =
+         reopt_enabled &&
+         (reopt_room || (sw_stage == MESA_SHADER_FRAGMENT &&
+                         hk_device_physical(dev)->vk.disk_cache)) &&
          !nir->info.internal && !twin_of &&
          !bs_cand && !s2d_cand && !co_cand && !lr_nir && !sample_variants &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
@@ -25260,7 +25268,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const mesa_shader_stage tier1_nir_stage = nir->info.stage;
       const nir_shader_compiler_options *const tier1_nir_options = nir->options;
       size_t reopt_job_size = 0;
-      if (can_tier0) {
+      if (try_tier1) {
          struct blob tier1_blob;
          blob_init(&tier1_blob);
          nir_serialize(&tier1_blob, nir, false);
@@ -25274,7 +25282,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                ralloc_free(nir);
                result = VK_SUCCESS;
                loaded_tier1 = true;
-            } else if (hk_pack_nested_nir_bytes(tier1_blob.data, tier1_blob.size,
+            } else if (reopt_room &&
+                       hk_pack_nested_nir_bytes(tier1_blob.data, tier1_blob.size,
                                                 tier1_nir_stage, &tier1_nir_data,
                                                 &tier1_nir_size)) {
                reopt_job_size =
@@ -25498,7 +25507,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
       if (sw_stage == MESA_SHADER_FRAGMENT) {
          shader->info.fs.has_input_attachments |= has_ia;
+         const bool store_tier1 =
+            has_tier1_key && !loaded_tier1 && !obj->is_tier0;
+         if (store_tier1 && g17p_collapsed_sample_shading)
+            shader->info.fs.uses_sample_shading = true;
          hk_first_fan_variant_sync(shader);
+
+         /* A synchronous full compile can populate the same cache as the
+          * worker once the API-level flags have been restored.
+          */
+         if (store_tier1)
+            hk_tier1_variant_store(dev, shader, tier1_key);
          if (lr_nir) {
             hk_prepare_local_read_nir(dev, lr_nir, &lr_info, info->robustness,
                                       key, features, info->set_layout_count,
