@@ -1553,10 +1553,10 @@ has_api_side_effect(const nir_shader *s)
  * Recognize a load_global_constant emitted by Poly's own gs_api_primitive_id()
  * or lower_gs_inputs(): either a direct field load from the vertex/geometry
  * parameter buffer, or a per-vertex input load from
- * poly_vertex_params::output_buffer. Application shaders cannot reference
- * those internal Poly parameter buffers, so any other load_global_constant is
- * conservatively treated as an application read (such as a lowered UBO) that
- * could alias main's writes.
+ * poly_vertex_params::output_buffer. Also allow constant offsets into the
+ * driver root table (e.g. lowered push constants). API stores cannot alias
+ * these private tables. Never follow a pointer loaded from the root: its
+ * target could be application memory that aliases main's writes.
  */
 static bool
 is_poly_param_buffer_addr(const nir_def *def, unsigned depth,
@@ -1569,7 +1569,8 @@ is_poly_param_buffer_addr(const nir_def *def, unsigned depth,
       const nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
       if (intr->intrinsic == nir_intrinsic_load_vertex_param_buffer_poly ||
           (!require_vertex_param &&
-           intr->intrinsic == nir_intrinsic_load_geometry_param_buffer_poly)) {
+           (intr->intrinsic == nir_intrinsic_load_geometry_param_buffer_poly ||
+            intr->intrinsic == nir_intrinsic_load_root_agx))) {
          *const_offset = 0;
          return true;
       }
@@ -1642,8 +1643,8 @@ is_poly_private_constant_load(const nir_intrinsic_instr *intr)
  * Conservatively detect any instruction left in replay that could observe
  * memory written by main, disagree when re-executed in the raster vertex
  * subgroup/clock context instead of main's compute dispatch, or keep a
- * memory-barrier loop alive in replay. Only Poly's own parameter and vertex
- * input loads (is_poly_private_constant_load) are exempt; any other global,
+ * memory-barrier loop alive in replay. Only driver-private constant loads
+ * (is_poly_private_constant_load) are exempt; any other global,
  * UBO, SSBO, image, or texture load (including load_global_constant from
  * lowered UBOs or RGB32 buffer fetches) is treated as potentially aliasing
  * main's writes.

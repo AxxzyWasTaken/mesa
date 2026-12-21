@@ -73,7 +73,7 @@ enum poly_gs_side_effects {
    POLY_GS_SIDE_EFFECTS_MAIN,
    /* Use POLY_GS_SIDE_EFFECTS_MAIN only when the shader has no unlowered ray
     * queries, replay drops every API side effect, and replay retains no
-    * non-Poly memory/UBO/image/texture loads, barriers, subgroup/quadgroup
+    * application memory/UBO/image/texture loads, barriers, subgroup/quadgroup
     * ops, or shader clocks; otherwise fall back to
     * POLY_GS_SIDE_EFFECTS_REPLAY. */
    POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT,
