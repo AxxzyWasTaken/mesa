@@ -2150,6 +2150,10 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
+      /* Worker count changes scheduling only, including serial replay. */
+      if (name_len == strlen("HK_RT_COMPILE_THREADS") &&
+          !strncmp(*e, "HK_RT_COMPILE_THREADS", name_len))
+         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);

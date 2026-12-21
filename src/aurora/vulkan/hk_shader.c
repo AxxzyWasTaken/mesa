@@ -20893,6 +20893,15 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
       return;
 
+   mtx_lock(&dev->reopt.pause_mtx);
+   while (dev->reopt.pause_count > 0 &&
+          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
+      cnd_wait(&dev->reopt.pause_cnd, &dev->reopt.pause_mtx);
+   mtx_unlock(&dev->reopt.pause_mtx);
+
+   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
+      return;
+
    simple_mtx_lock(&reopt->lock);
    const bool cancelled = reopt->cancelled;
    simple_mtx_unlock(&reopt->lock);

@@ -39,6 +39,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
 #include "util/hash_table.h"
+#include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
 #include "util/u_cpu_detect.h"
@@ -1622,6 +1623,41 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
       NULL);
 
+   /* Limit the backlog to one ready shader. Each worker may hold a very
+    * large NIR and the caller can prepare another while the queue drains.
+    * Never invoke application allocation callbacks from these threads.
+    * Only spin up the pool on chips that compile per-raygen kernels when
+    * VK_KHR_ray_tracing_pipeline is enabled; default scales by system RAM
+    * (10/8/4/2/1 workers for >=96/48/24/12/<12 GiB) so high-memory Macs
+    * compile multi-raygen pipelines fast without exhausting RAM on 16 GiB
+    * machines. */
+   if (dev->vk.enabled_extensions.KHR_ray_tracing_pipeline &&
+       agx_chip_is_admitted(dev->dev.chip) &&
+       !agx_chip_is_agx3d(dev->dev.chip) &&
+       dev->vk.alloc.pfnAllocation == vk_default_allocator()->pfnAllocation) {
+      const int64_t rt_threads_opt =
+         debug_get_num_option("HK_RT_COMPILE_THREADS", -1);
+      unsigned default_workers = 1;
+      uint64_t total_ram_B = 0;
+      if (os_get_total_physical_memory(&total_ram_B)) {
+         if (total_ram_B >= (96ull << 30))
+            default_workers = 10;
+         else if (total_ram_B >= (48ull << 30))
+            default_workers = 8;
+         else if (total_ram_B >= (24ull << 30))
+            default_workers = 4;
+         else if (total_ram_B >= (12ull << 30))
+            default_workers = 2;
+      }
+      const unsigned req_workers =
+         rt_threads_opt < 0 ? default_workers
+                            : (unsigned)CLAMP(rt_threads_opt, 0, 16);
+      const unsigned workers = MIN2(util_get_cpu_caps()->nr_cpus, req_workers);
+      if (workers > 1)
+         dev->rt_compile_queue_ok = util_queue_init(
+            &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
+   }
+
    const bool tier0_requested = hk_device_tier0_reopt_requested(
       &instance->vk.app_info, util_get_process_name());
    if (hk_device_tier0_reopt_supported(dev->dev.chip, tier0_requested,
@@ -1632,6 +1668,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
                           UTIL_QUEUE_INIT_RESIZE_IF_FULL |
                              UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
                           NULL)) {
+         mtx_init(&dev->reopt.pause_mtx, mtx_plain);
+         cnd_init(&dev->reopt.pause_cnd);
+         dev->reopt.pause_count = 0;
          dev->reopt.initialized = true;
          dev->reopt.enabled = true;
       }
@@ -1727,12 +1766,20 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    /* Stop and drain any background Tier 1 re-optimization jobs before tearing
     * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */
    if (dev->reopt.initialized) {
+      mtx_lock(&dev->reopt.pause_mtx);
       __atomic_store_n(&dev->reopt.stopping, 1, __ATOMIC_RELEASE);
+      cnd_broadcast(&dev->reopt.pause_cnd);
+      mtx_unlock(&dev->reopt.pause_mtx);
       dev->reopt.enabled = false;
       util_queue_finish(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.queue);
+      cnd_destroy(&dev->reopt.pause_cnd);
+      mtx_destroy(&dev->reopt.pause_mtx);
       dev->reopt.initialized = false;
    }
+
+   if (dev->rt_compile_queue_ok)
+      util_queue_destroy(&dev->rt_compile_queue);
 
    /* Finishes the running compiles and signals the queued ones without
     * running them, before any shader they would link is destroyed. */

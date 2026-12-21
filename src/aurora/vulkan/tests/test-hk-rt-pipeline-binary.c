@@ -42,6 +42,8 @@
 #define EARLY VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT
 
 static unsigned translations, backends, shader_destroys, live_nir;
+static unsigned fail_backend, off_thread;
+static thrd_t creator;
 static nir_shader *tracked_nir[64];
 static VkResult backend_result = VK_SUCCESS;
 static unsigned fail_translation;
@@ -131,8 +133,16 @@ __wrap_hk_compile_shader(struct hk_device *dev,
                          const VkAllocationCallbacks *alloc,
                          struct hk_api_shader **out)
 {
-   backends++;
+   unsigned call = __atomic_add_fetch(&backends, 1, __ATOMIC_RELAXED);
+   if (dev->rt_compile_queue_ok && !thrd_equal(creator, thrd_current())) {
+      CHECK(!alloc);
+      CHECK(info->robustness->storage_buffers ==
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
+      __atomic_add_fetch(&off_thread, 1, __ATOMIC_RELAXED);
+   }
    ralloc_free(info->nir);
+   if (call == fail_backend)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    if (backend_result != VK_SUCCESS)
       return backend_result;
    *out = calloc(1, sizeof(**out));
@@ -699,6 +709,56 @@ check_rt_expansion_retry(void)
 }
 
 static void
+check_parallel_raygen(void)
+{
+   creator = thrd_current();
+   CHECK(util_queue_init(&dev.rt_compile_queue, "rt-test", 1, 3, 0, &dev));
+   dev.rt_compile_queue_ok = true;
+   mtx_init(&dev.reopt.pause_mtx, mtx_plain);
+   cnd_init(&dev.reopt.pause_cnd);
+   dev.reopt.pause_count = 0;
+   dev.reopt.initialized = true;
+
+   VkRayTracingShaderGroupCreateInfoKHR groups[] = {group, group, group, group};
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.groupCount = ARRAY_SIZE(groups);
+   ci.pGroups = groups;
+   VkPipeline pipe;
+
+   /* A failure between successful jobs must drain the queue, free all
+    * successful outputs, resume reopt, and leave the device ready. */
+   const unsigned before = shader_destroys;
+   fail_backend = backends + 2;
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                        1, &ci, NULL, &pipe) ==
+         VK_ERROR_OUT_OF_HOST_MEMORY);
+   CHECK(!pipe && off_thread == 4 && shader_destroys == before + 3);
+   CHECK(live_nir == 0 && dev.reopt.pause_count == 0);
+   fail_backend = 0;
+
+   /* Multi-raygen parallel compilation succeeds and preserves group slots. */
+   CHECK(hk_CreateRayTracingPipelinesKHR(device, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                        1, &ci, NULL, &pipe) == VK_SUCCESS);
+   struct hk_ray_tracing_pipeline *p = hk_ray_tracing_pipeline_from_handle(pipe);
+   CHECK(off_thread == 8 && p->kernel_count == 4 && dev.reopt.pause_count == 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      CHECK(p->kernels[i].shader);
+      CHECK(p->kernels[i].raygen_handle_index == p->groups[i].handle.index);
+   }
+   p->base.ops->destroy(&dev.vk, &p->base, NULL);
+   CHECK(shader_destroys == before + 7 && live_nir == 0);
+
+   /* Application allocation callbacks must stay on the caller. */
+   CHECK(create(VK_NULL_HANDLE, &ci, &pipe) == VK_SUCCESS);
+   destroy(pipe);
+   CHECK(off_thread == 8 && shader_destroys == before + 11);
+   dev.reopt.initialized = false;
+   cnd_destroy(&dev.reopt.pause_cnd);
+   mtx_destroy(&dev.reopt.pause_mtx);
+   util_queue_destroy(&dev.rt_compile_queue);
+   dev.rt_compile_queue_ok = false;
+}
+static void
 check_rt_binary_load_and_api_null_guards(void)
 {
    /* Negative control A: NULL pointers on public entrypoints must fail
@@ -943,6 +1003,7 @@ main(int argc, char **argv)
    check_rt_replay_handle_overread_and_zeropage();
    check_rt_group_handle_bounds_and_stack_size();
    check_rt_library_overflow_and_nulls();
+   check_parallel_raygen();
    check_rt_expansion_retry();
    check_rt_binary_load_and_api_null_guards();
    serialized = 0;

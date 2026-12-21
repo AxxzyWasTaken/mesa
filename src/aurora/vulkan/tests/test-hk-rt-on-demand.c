@@ -537,7 +537,12 @@ main(void)
 
    /* A noborder run must never replace border-enabled disk-cache entries. */
    unsetenv("HK_PERFTEST");
+   unsetenv("HK_RT_COMPILE_THREADS");
    uint64_t normal_env = hk_codegen_env_hash();
+   setenv("HK_RT_COMPILE_THREADS", "6", 1);
+   T("parallel RT compilation keeps the cache identity",
+     normal_env == hk_codegen_env_hash());
+   unsetenv("HK_RT_COMPILE_THREADS");
    setenv("HK_PERFTEST", "noborder", 1);
    T("noborder has a separate disk-cache identity",
      normal_env != hk_codegen_env_hash());

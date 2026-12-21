@@ -364,6 +364,9 @@ struct hk_device {
       uint32_t stopping;
       uint32_t pending_jobs;
       uint64_t pending_bytes;
+      mtx_t pause_mtx;
+      cnd_t pause_cnd;
+      uint32_t pause_count;
    } reopt;
 
    struct hk_descriptor_table occlusion_queries;
@@ -521,6 +524,11 @@ struct hk_device {
     * program themselves, as before. */
    struct util_queue fs_mono_queue;
    bool fs_mono_queue_ok;
+
+   /* Shared by simultaneous pipeline builds. Only used for independent
+    * backends within one multi-raygen pipeline. */
+   struct util_queue rt_compile_queue;
+   bool rt_compile_queue_ok;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;
 
