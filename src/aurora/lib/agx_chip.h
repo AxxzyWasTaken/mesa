@@ -2243,6 +2243,16 @@ agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
    return agx_chip_is_agx3_single_die(chip) && !agx_chip_is_agx3d(chip);
 }
 
+/* Single-die M5 (G17G / G17S / G17C) hardware-verified coherent indirect
+ * dispatch argument fetch under weak 0x60000160 CDM ordering when no VA
+ * alias is live. Dual-die G17D and chips without AGX_CAP_CDM_PURE_SSBO_WEAK
+ * keep strong flushes before indirect compute dispatches. */
+static inline bool
+agx_chip_cdm_indirect_arg_weak(enum agx_chip chip)
+{
+   return agx_chip_g17_m5(chip) && agx_chip_cdm_pure_ssbo_weak(chip);
+}
+
 /* Clean render passes ordered after an earlier clean render in the same
  * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
  * barrier word (hk_sync_stream_created()). Enabled on all single-die

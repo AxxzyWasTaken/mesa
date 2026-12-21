@@ -371,7 +371,8 @@ hk_barrier_split_reason_name(enum hk_barrier_split_reason reason)
 bool
 hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
 {
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0 ||
+   if (!dep || dep->pNext != NULL ||
+       (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0 ||
        dep->imageMemoryBarrierCount != 0)
       return false;
 
@@ -423,8 +424,11 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES) != 0;
    const bool allow_all_commands =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS) != 0;
+   const bool allow_draw_indirect_dst =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST) != 0;
 
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0)
+   if (!dep || dep->pNext != NULL ||
+       (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
       return false;
 
    if (!allow_noop_image_barriers && dep->imageMemoryBarrierCount != 0)
@@ -439,10 +443,13 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
        (dep->imageMemoryBarrierCount && !dep->pImageMemoryBarriers))
       return false;
 
-   const VkPipelineStageFlags2 compute_stage =
+   const VkPipelineStageFlags2 compute_src_stage =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
+   const VkPipelineStageFlags2 compute_dst_stage =
+      compute_src_stage |
+      (allow_draw_indirect_dst ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0);
    /* Admitted alongside COMPUTE_SHADER_BIT / ACCELERATION_STRUCTURE_BUILD_BIT
     * when no graphics stream or transfer is open (!gfx_open &&
     * !cdm_stream_has_images && !xfer_blocks_weak && !copy_pending &&
@@ -535,8 +542,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
-      const bool entry_src = (b->srcStageMask & compute_stage) != 0;
-      const bool entry_dst = (b->dstStageMask & compute_stage) != 0;
+      const bool entry_src = (b->srcStageMask & compute_src_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
       if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
@@ -556,8 +563,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
-      const bool entry_src = (b->srcStageMask & compute_stage) != 0;
-      const bool entry_dst = (b->dstStageMask & compute_stage) != 0;
+      const bool entry_src = (b->srcStageMask & compute_src_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
       if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
@@ -599,10 +606,10 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       if (b->srcAccessMask & image_non_compute_write_access)
          return false;
       if ((b->srcAccessMask & image_write_access) &&
-          !(b->srcStageMask & compute_stage))
+          !(b->srcStageMask & compute_src_stage))
          return false;
-      has_compute_src |= (b->srcStageMask & compute_stage) != 0;
-      has_compute_dst |= (b->dstStageMask & compute_stage) != 0;
+      has_compute_src |= (b->srcStageMask & compute_src_stage) != 0;
+      has_compute_dst |= (b->dstStageMask & compute_dst_stage) != 0;
    }
 
    return has_compute_src && has_compute_dst;

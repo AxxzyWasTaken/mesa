@@ -2099,10 +2099,8 @@ static void
 hk_image_finish(struct hk_device *dev, struct hk_image *image,
                 const VkAllocationCallbacks *pAllocator)
 {
-   if (image->is_linear_shader_image) {
-      image->is_linear_shader_image = false;
-      p_atomic_dec(&dev->live_linear_shader_images);
-   }
+   if (image->is_linear_shader_image)
+      hk_device_memory_note_linear_image_destroy(dev, image);
 
    if (image->g17p_storage_decomp ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
@@ -2202,10 +2200,14 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
        (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
         (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
          image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
-      image->is_linear_shader_image = true;
-      if (p_atomic_inc_return(&dev->live_linear_shader_images) == 1 &&
-          dev->host_alias.dynamic)
-         hk_device_patch_linear_image_sites(dev);
+      const bool conservative_untracked =
+         (image->vk.create_flags &
+          (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+           VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) != 0 ||
+         image->vk.external_handle_types != 0;
+      hk_device_memory_note_linear_image_create(dev, image,
+                                                conservative_untracked);
    }
 
    *pImage = hk_image_to_handle(image);
@@ -2684,12 +2686,16 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
             return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                              "image plane %u exceeds bound memory", plane);
+         if (image->is_linear_shader_image)
+            hk_device_memory_note_linear_image_bind(dev, mem, image, plane);
       } else {
          for (unsigned plane = 0; plane < image->plane_count; plane++) {
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
                return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                 "image plane %u exceeds bound memory", plane);
          }
+         if (image->is_linear_shader_image)
+            hk_device_memory_note_linear_image_bind(dev, mem, image, 0);
       }
 
       hk_sync_note_image_bind(dev, image, mem);

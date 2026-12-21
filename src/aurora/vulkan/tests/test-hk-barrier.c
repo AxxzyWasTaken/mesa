@@ -1010,10 +1010,19 @@ check_pure_ssbo_flags(void)
       .dstStageMask = cs,
       .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
    };
+   VkDependencyInfo by_region_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   check("pure_ssbo: BY_REGION_BIT accepted",
+         hk_dependency_is_pure_compute_ssbo(&by_region_dep), 1);
+
    const VkDependencyFlags bad_flags[] = {
-      VK_DEPENDENCY_BY_REGION_BIT,
       VK_DEPENDENCY_DEVICE_GROUP_BIT,
       VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT,
+      VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT,
       1u << 31,
    };
 
@@ -1024,7 +1033,7 @@ check_pure_ssbo_flags(void)
          .memoryBarrierCount = 1,
          .pMemoryBarriers = &mb,
       };
-      check("pure_ssbo: non-zero dependencyFlags rejected",
+      check("pure_ssbo: non-region dependencyFlags rejected",
             hk_dependency_is_pure_compute_ssbo(&dep), 0);
    }
 }

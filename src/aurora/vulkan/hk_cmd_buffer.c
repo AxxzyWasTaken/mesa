@@ -404,7 +404,7 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
    simple_mtx_lock(&dev->host_alias.cmd_lock);
    const bool scope = hk_cdm_alias_scope(dev) ||
                       (cmd->linear_img_deferred_ro_tex &&
-                       p_atomic_read(&dev->live_linear_shader_images) > 0);
+                       p_atomic_read(&dev->live_linear_image_buffer_aliases) > 0);
    if (!scope) {
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
@@ -3846,15 +3846,24 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                     HK_SYNC_GFX_VTX_UBO)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool xfer_blocks_weak =
-      (cs && cs->has_unflushed_xfer_write) || xfer_forgets_to_gfx;
+      (cs && cs->has_unflushed_xfer_write &&
+       !(cs->pending_xfer_requires_global_store &&
+         !cmd->state.cs.cdm_stream_has_images &&
+         !(src_kinds & HK_SYNC_XFER))) ||
+      xfer_forgets_to_gfx;
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
-      (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0);
+      (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
+      (agx_chip_cdm_indirect_arg_weak(dev->dev.chip)
+          ? HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST
+          : 0);
    bool buffer_only_with_images = false;
    if (cmd->state.cs.cdm_stream_has_images &&
        pDependencyInfo->memoryBarrierCount == 0 &&
        pDependencyInfo->bufferMemoryBarrierCount > 0 &&
-       p_atomic_read(&dev->live_linear_shader_images) == 0 &&
+       (dev->host_alias.dynamic
+           ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
+           : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
        (dev->host_alias.dynamic ||
         !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
           dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
@@ -3865,8 +3874,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * availability or visibility work) therefore does not publish prior
        * optimal image writes. Keep cdm_stream_has_images set so any later
        * VkImageMemoryBarrier2, VkMemoryBarrier2, or stream close flushes them,
-       * and mark linear_img_deferred_ro_tex so late linear-image creation
-       * patches this weak barrier site to strong. */
+       * and mark linear_img_deferred_ro_tex so late linear-image/buffer alias
+       * creation patches this weak barrier site to strong. */
       const VkAccessFlags2 image_read_only_access =
          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
          VK_ACCESS_2_INDEX_READ_BIT |
@@ -3940,6 +3949,37 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           cs->current == cs->weak_barrier_end) {
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
+         const VkPipelineStageFlags2 indirect_dst_stages =
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         const VkAccessFlags2 indirect_dst_access =
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+            VK_ACCESS_2_MEMORY_READ_BIT;
+         bool covers_indirect = false;
+         for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; ++i) {
+            const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
+            if ((b->dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) ||
+                ((b->dstStageMask & indirect_dst_stages) &&
+                 (b->dstAccessMask & indirect_dst_access))) {
+               covers_indirect = true;
+               break;
+            }
+         }
+         for (uint32_t i = 0;
+              !covers_indirect && i < pDependencyInfo->bufferMemoryBarrierCount;
+              ++i) {
+            const VkBufferMemoryBarrier2 *b =
+               &pDependencyInfo->pBufferMemoryBarriers[i];
+            if ((b->dstAccessMask & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) ||
+                ((b->dstStageMask & indirect_dst_stages) &&
+                 (b->dstAccessMask & indirect_dst_access))) {
+               covers_indirect = true;
+               break;
+            }
+         }
+         if (covers_indirect)
+            cs->pending_indirect_arg_flush = true;
       }
       if (pure_ssbo_weak && buffer_only_with_images && !no_cache_flush &&
           dev->host_alias.dynamic)
@@ -3954,13 +3994,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               (cs->current == cs->weak_barrier_end ||
                cs->current == cs->strong_flush_end) &&
+              !(pDependencyInfo->imageMemoryBarrierCount == 0 &&
+                !cmd->state.cs.cdm_stream_has_images &&
+                agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
+                hk_dependency_is_coherent_xfer_barrier(pDependencyInfo)) &&
               hk_dependency_is_deferrable_xfer_visibility(pDependencyInfo)) {
       /* Defer a TRANSFER_WRITE -> non-TRANSFER visibility barrier across
        * subsequent independent CopyBufferToImage uploads in the same CDM
        * stream. Materialized with full alias/memory scope before the first
        * non-upload dispatch (hk_agx3_prepare_cdm_dispatch_ex()) or at stream
        * close (hk_cdm_end_stream_flush()), keeping app_dispatch_end and
-       * overlap_precomp_end intact so adjacent uploads overlap on AGX3 CDM. */
+       * overlap_precomp_end intact so adjacent uploads overlap on AGX3 CDM.
+       * Buffer-only coherent global-store transfer barriers fall through to
+       * the global-store branch below so pure-SSBO compute consumers can stay
+       * deferred under weak 0x60000160 ordering (without overlap). */
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope))
          cs->pending_xfer_visibility_flush = true;
    } else if (cs && cs->has_unflushed_xfer_write &&
@@ -3977,9 +4024,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* All prior writes in this CDM stream are coherent global-store
        * transfers (!cdm_stream_has_images) with no VA aliasing. Keep the weak
        * 0x60000160 ordering barrier in place (disallowing overlap) so later
-       * coherent global-store transfers see ordered, coherent memory while
-       * arming pending_xfer_requires_global_store so PBE, image, app compute,
-       * or stream-end consumers materialize the strong cache flush. */
+       * coherent global-store transfers and pure-SSBO compute consumers see
+       * ordered, coherent memory while arming pending_xfer_requires_global_store
+       * so PBE, image, texel, RT, indirect-arg, or stream-end consumers
+       * materialize the strong cache flush. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {

@@ -59,9 +59,11 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);
 
-/* The generated grid and refit data are private to CDM. The shader-write
- * dependency requests a CDM visibility flush, which also makes the
- * indirect grid visible before the next dispatch reads it.
+/* The generated grid and refit data are private to CDM. Keep dstStageMask
+ * compute-only so hk_sync_dependency_kinds() does not pull graphics tiling
+ * behind refit grid setup, while naming INDIRECT_COMMAND_READ_BIT so
+ * pending_indirect_arg_flush tracks indirect refit visibility on chips
+ * without agx_chip_cdm_indirect_arg_weak().
  */
 static inline const VkDependencyInfo *
 hk_m5_update_barrier_info(void)
@@ -71,7 +73,9 @@ hk_m5_update_barrier_info(void)
       .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
    };
    static const VkDependencyInfo dependency = {
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,

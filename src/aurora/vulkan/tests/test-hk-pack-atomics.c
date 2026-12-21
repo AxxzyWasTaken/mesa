@@ -62,22 +62,45 @@ main(void)
    CHECK(hk_pack_atomics_allowed(dev, &q0));
 
    /* A second non-emulated queue that has not yet lazily created its kernel
-    * queue (drm.id == UINT32_MAX) can still admit and submit concurrently with
-    * an in-flight packed atomic chain: must disable packed atomics. */
+    * queue (drm.id == UINT32_MAX) has no in-flight GPU work: packed atomics
+    * stay allowed (subsequent submits on q1 serialize behind q0's packed
+    * atomic timeline point). */
    init_queue(dev, &q1, 1, UINT32_MAX);
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
+   CHECK(hk_pack_atomics_allowed(dev, &q1));
+
+   /* Once q1 has a kernel queue with no in-flight work (timeline_value ==
+    * signalled_value), packed atomics stay allowed on q0; while q1 has
+    * in-flight work (timeline_value > signalled_value), packed atomics are
+    * disabled on q0 and re-enabled once q1 completes. */
+   q1.drm.id = 11;
+   q1.drm.timeline_value = 5;
+   q1.drm.signalled_value = 5;
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
+   q1.drm.timeline_value = 6;
    CHECK(!hk_pack_atomics_allowed(dev, &q0));
-   CHECK(!hk_pack_atomics_allowed(dev, &q1));
+   CHECK(hk_pack_atomics_allowed(dev, &q1));
+   q1.drm.signalled_value = 6;
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
 
    /* Once q1 is aliased/emulated onto q0, only one kernel queue can exist. */
+   q1.drm.timeline_value = 7;
    vk_queue_set_emulated(&q1.vk, &q0.vk);
    CHECK(hk_pack_atomics_allowed(dev, &q0));
    vk_queue_finish(&q1.vk);
 
-   /* A non-emulated host-AS queue with lazy drm.id == UINT32_MAX must also
-    * disable packed atomics; an emulated one sharing q0 does not. */
+   /* A non-emulated host-AS queue disables packed atomics only while it has
+    * in-flight GPU work; dormant, idle, or emulated host-AS queues do not. */
    init_queue(dev, &host_as, 1, UINT32_MAX);
    dev->host_as.queue = &host_as;
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
+   host_as.drm.id = 12;
+   host_as.drm.timeline_value = 3;
+   host_as.drm.signalled_value = 2;
    CHECK(!hk_pack_atomics_allowed(dev, &q0));
+   host_as.drm.signalled_value = 3;
+   CHECK(hk_pack_atomics_allowed(dev, &q0));
+   host_as.drm.timeline_value = 4;
    vk_queue_set_emulated(&host_as.vk, &q0.vk);
    CHECK(hk_pack_atomics_allowed(dev, &q0));
    dev->host_as.queue = NULL;
@@ -100,12 +123,12 @@ main(void)
    q0.kick.watched = false;
    CHECK(hk_pack_atomics_allowed(dev, &q0));
 
-   /* AGX2 (G13/G14), M5 (G17C), and M6 (G18G) share the same single-kernel-
-    * queue invariant as G17P: default-on with one queue and dormant kicker,
-    * disabled with a second non-emulated queue or active kick queue. */
+   /* AGX2 (G13/G14), M5 (G17C/G17S), and M6 (G18G) allow packed atomics with
+    * a dormant or idle second queue and dormant kicker, and disable them while
+    * a second non-emulated queue has in-flight work or a kick queue is active. */
    const enum agx_chip single_queue_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
-      AGX_CHIP_G17C, AGX_CHIP_G18G,
+      AGX_CHIP_G17C, AGX_CHIP_G17S, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(single_queue_chips); ++i) {
       dev->dev.chip = single_queue_chips[i];
@@ -113,6 +136,12 @@ main(void)
       q0.kick.watched = true;
       CHECK(hk_pack_atomics_allowed(dev, &q0));
       init_queue(dev, &q1, 1, UINT32_MAX);
+      CHECK(hk_pack_atomics_allowed(dev, &q0));
+      q1.drm.id = 20 + i;
+      q1.drm.timeline_value = 2;
+      q1.drm.signalled_value = 2;
+      CHECK(hk_pack_atomics_allowed(dev, &q0));
+      q1.drm.timeline_value = 3;
       CHECK(!hk_pack_atomics_allowed(dev, &q0));
       vk_queue_finish(&q1.vk);
       dev->compute_kick_queues = 1;
@@ -123,19 +152,23 @@ main(void)
    }
 
    /* Classic native AGX3B (G15G/G15S/G15C and G16G) serializes all compute
-    * commands of a VM on one firmware queue, so a second VkQueue does not
-    * block packed atomics unless DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL is
-    * advertised. */
+    * commands of a VM on one firmware queue, so an active second VkQueue does
+    * not block packed atomics unless DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL
+    * is advertised. */
    const enum agx_chip classic_agx3b[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(classic_agx3b); ++i) {
       dev->dev.chip = classic_agx3b[i];
       dev->dev.params.features = 0;
-      init_queue(dev, &q1, 1, UINT32_MAX);
+      init_queue(dev, &q1, 1, 30 + i);
+      q1.drm.timeline_value = 4;
+      q1.drm.signalled_value = 3;
       CHECK(hk_pack_atomics_allowed(dev, &q0));
       dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL;
       CHECK(!hk_pack_atomics_allowed(dev, &q0));
+      q1.drm.signalled_value = 4;
+      CHECK(hk_pack_atomics_allowed(dev, &q0));
       dev->dev.params.features = 0;
       vk_queue_finish(&q1.vk);
    }

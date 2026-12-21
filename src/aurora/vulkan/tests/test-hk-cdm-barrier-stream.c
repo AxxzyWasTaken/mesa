@@ -606,6 +606,7 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.memory_flush_end = NULL;
    f->cs.pending_ssbo_barrier_end = NULL;
    f->cs.pending_ssbo_image_flush = false;
+   f->cs.pending_indirect_arg_flush = false;
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;
    f->cs.pending_xfer_requires_global_store = false;
@@ -1196,9 +1197,11 @@ test_m5_indirect_refit_visibility(void)
          assert(f.cs.stats.flushes == 0 && f.cs.strong_flush_end == NULL);
          assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
          assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.pending_indirect_arg_flush);
          hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
          assert(f.cs.pending_ssbo_barrier_end == NULL);
          assert(!f.cs.pending_ssbo_image_flush);
+         assert(!f.cs.pending_indirect_arg_flush);
       }
 
       uint8_t flush[AGX3_CDM_BARRIER_SIZE];
@@ -2854,7 +2857,7 @@ test_wave7_cdm_flush_narrowing(void)
          assert(!f.cmd.state.cs.cdm_stream_has_images);
 
          /* Optimal image writer does NOT flush prior SSBO barrier when
-          * live_linear_shader_images == 0 (defers via linear_img_deferred_ro_tex),
+          * live_linear_image_buffer_aliases == 0 (defers via linear_img_deferred_ro_tex),
           * while still setting cdm_stream_has_images so the following
           * VkMemoryBarrier2 flushes strongly. */
          f.cmd.linear_img_deferred_ro_tex = false;
@@ -2877,7 +2880,7 @@ test_wave7_cdm_flush_narrowing(void)
          assert(f.cs.stats.flushes == 1);
          assert(!f.cmd.state.cs.cdm_stream_has_images);
 
-         /* Linear shader image creation increments live_linear_shader_images ->
+         /* Linear shader image/buffer alias increments live_linear_image_buffer_aliases ->
           * forces flush on ro_tex and img_writer AND patches only
           * linear_img_deferred_ro_tex CBs. */
          agx3_reset_cs_with_weak_barrier(&f);
@@ -2891,13 +2894,13 @@ test_wave7_cdm_flush_narrowing(void)
          list_addtail(&f.cmd.alias_link, &f.dev.host_alias.cmd_buffers);
          p_atomic_set(&f.cmd.alias_registered, 1);
          p_atomic_set(&f.cmd.alias_patched, 0);
-         p_atomic_set(&f.dev.live_linear_shader_images, 1);
+         p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
          assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
          assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &img_writer, NULL));
          assert(hk_device_patch_linear_image_sites(&f.dev) == 1);
          assert(p_atomic_read(&f.cmd.alias_patched) == 1);
          assert(!p_atomic_read(&f.cmd.alias_registered));
-         p_atomic_set(&f.dev.live_linear_shader_images, 0);
+         p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
       } else {
          assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex, NULL));
       }
@@ -4173,9 +4176,9 @@ test_as_build_pure_ssbo_weak_barrier(void)
       assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
       assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &img_cs, NULL));
       assert(hk_agx3_shader_writes_images_for_cdm(&f.cmd, &img_cs));
-      p_atomic_set(&f.dev.live_linear_shader_images, 1);
+      p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
       assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &img_cs, NULL));
-      p_atomic_set(&f.dev.live_linear_shader_images, 0);
+      p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
       f.cmd.sync.xfer_depth = 1;
       assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &pure_as_cs, NULL));
       f.cmd.sync.xfer_depth = 0;
@@ -4533,15 +4536,15 @@ test_agx3_ray_traversal_ssbo_weak_barrier(void)
       }
 
       /* 2. Ray-query shader that also samples textures or writes images
-       *    respects live_linear_shader_images. */
+       *    respects live_linear_image_buffer_aliases. */
       if (weak_chip) {
-         p_atomic_set(&f.dev.live_linear_shader_images, 1);
+         p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
          assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_ro_tex_cs,
                                                         NULL));
          assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_img_write_cs,
                                                         NULL));
          assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &rq_cs, NULL));
-         p_atomic_set(&f.dev.live_linear_shader_images, 0);
+         p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
       }
 
       /* 3. AS build -> barrier -> rq_cs MUST materialize the strong flush and
@@ -4781,6 +4784,433 @@ test_g18g_cdm_barrier_alias_scope_upgrade(void)
 }
 
 static void
+test_m5_indirect_arg_weak_barrier(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned clusters;
+   } chips[] = {
+      {AGX_CHIP_G17P, 16, 2},
+      {AGX_CHIP_G17G, 17, 1},
+      {AGX_CHIP_G17S, 17, 2},
+      {AGX_CHIP_G17C, 17, 4},
+      {AGX_CHIP_G17D, 17, 8},
+   };
+
+   const VkMemoryBarrier2 standalone_ind_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo standalone_ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &standalone_ind_mb,
+   };
+
+   const VkMemoryBarrier2 combined_ind_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo combined_ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &combined_ind_mb,
+   };
+
+   const VkMemoryBarrier2 ind_as_src_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .srcAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+   };
+   const VkDependencyInfo ind_as_src_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ind_as_src_mb,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fixture f;
+      fixture_init(&f, chips[ci].chip, chips[ci].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.dev.dev.params.num_clusters_total = chips[ci].clusters;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      const bool pure_weak = agx_chip_cdm_pure_ssbo_weak(chips[ci].chip);
+      const bool ind_weak = agx_chip_cdm_indirect_arg_weak(chips[ci].chip);
+
+      /* Case (a): standalone COMPUTE/SHADER_WRITE -> DRAW_INDIRECT/INDIRECT_COMMAND_READ
+       * stays weak on single-die M5 (agx_chip_cdm_indirect_arg_weak) with
+       * pending_indirect_arg_flush armed, and flushes immediately on G17P/G17D. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_CmdPipelineBarrier2(cb, &standalone_ind_dep);
+      if (ind_weak) {
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.strong_flush_end == NULL);
+         assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.pending_indirect_arg_flush);
+         /* Indirect pure-SSBO compute dispatch on M5 skips the strong flush
+          * (!agx_chip_cdm_indirect_arg_weak is false), leaving stream-end flush
+          * armed for any later graphics DRAW_INDIRECT consumer. */
+         const bool indirect_needs_flush =
+            f.cs.pending_indirect_arg_flush &&
+            !agx_chip_cdm_indirect_arg_weak(f.dev.dev.chip);
+         assert(!indirect_needs_flush);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, indirect_needs_flush,
+                                         false);
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_indirect_arg_flush);
+         /* Stream close flushes strongly for graphics/external consumers. */
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         assert(f.cs.stats.flushes == 1);
+         assert(!f.cs.pending_indirect_arg_flush);
+         assert(!f.cs.pending_ssbo_image_flush);
+      } else {
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(!f.cs.pending_indirect_arg_flush);
+      }
+
+      /* DRAW_INDIRECT is never admitted as a producer stage (only dst). */
+      assert(!hk_dependency_is_compute_stream_ssbo_ex(
+         &ind_as_src_dep, HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST));
+
+      /* Case (b): combined COMPUTE -> COMPUTE | DRAW_INDIRECT arms
+       * pending_indirect_arg_flush on all pure_ssbo_weak chips; M5 skips the
+       * indirect compute flush while G17P flushes when indirect_needs_flush is
+       * true. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_CmdPipelineBarrier2(cb, &combined_ind_dep);
+      if (pure_weak) {
+         assert(f.cs.stats.flushes == 0);
+         assert(f.cs.pending_ssbo_image_flush);
+         assert(f.cs.pending_indirect_arg_flush);
+         const bool indirect_needs_flush =
+            f.cs.pending_indirect_arg_flush &&
+            !agx_chip_cdm_indirect_arg_weak(f.dev.dev.chip);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, indirect_needs_flush,
+                                         false);
+         if (ind_weak) {
+            assert(f.cs.stats.flushes == 0);
+            assert(f.cs.pending_indirect_arg_flush);
+         } else {
+            assert(f.cs.stats.flushes == 1);
+            assert(!f.cs.pending_indirect_arg_flush);
+            assert(!f.cs.pending_ssbo_image_flush);
+         }
+      } else {
+         assert(f.cs.stats.flushes == 1);
+         assert(!f.cs.pending_indirect_arg_flush);
+      }
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+}
+
+static void
+test_agx3_coherent_xfer_pure_ssbo_compute_deferral(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      unsigned gen;
+      unsigned clusters;
+   } chips[] = {
+      {AGX_CHIP_G17P, 16, 2},
+      {AGX_CHIP_G17S, 17, 2},
+      {AGX_CHIP_G17C, 17, 4},
+   };
+
+   const VkMemoryBarrier2 xfer_to_cs_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_CLEAR_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo xfer_to_cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &xfer_to_cs_mb,
+   };
+
+   const VkMemoryBarrier2 cs_to_cs_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo cs_to_cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_to_cs_mb,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct fixture f;
+      fixture_init(&f, chips[ci].chip, chips[ci].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.dev.dev.params.num_clusters_total = chips[ci].clusters;
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      /* 1. Coherent global-store buffer transfer (FillBuffer/CopyBuffer/
+       *    UpdateBuffer) -> TRANSFER_WRITE to COMPUTE/SSBO_READ barrier ->
+       *    pure-SSBO compute consumer stays deferred with 0 strong flushes,
+       *    and a following COMPUTE->COMPUTE SSBO barrier also stays weak. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_sync_note_xfer_write(&f.cmd, &f.cs);
+      hk_CmdPipelineBarrier2(cb, &xfer_to_cs_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_xfer_requires_global_store);
+
+      /* Pure-SSBO direct compute dispatch skips the flush, keeping the
+       * deferred transfer visibility flush armed. */
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_xfer_requires_global_store);
+
+      /* Advance stream as if pure-SSBO compute ran with a weak tail. */
+      f.cs.current = f.stream + 128;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
+
+      /* Follow-on COMPUTE->COMPUTE SSBO barrier stays weak too. */
+      hk_CmdPipelineBarrier2(cb, &cs_to_cs_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_xfer_requires_global_store);
+      assert(f.cs.pending_ssbo_image_flush);
+
+      /* Second pure-SSBO direct compute dispatch also skips flush. */
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_xfer_visibility_flush);
+
+      /* Image/texel/RT/indirect consumer (needs_flush = true) materializes
+       * the deferred flush immediately. */
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_xfer_requires_global_store);
+      assert(!f.cs.pending_ssbo_image_flush);
+      assert(!f.cs.has_unflushed_xfer_write);
+
+      /* 2. Active VA alias forces immediate flush on the pure-SSBO compute
+       *    consumer even if pending_xfer_requires_global_store was armed. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_sync_note_xfer_write(&f.cmd, &f.cs);
+      hk_CmdPipelineBarrier2(cb, &xfer_to_cs_dep);
+      assert(f.cs.stats.flushes == 0);
+      p_atomic_set(&f.dev.alias_live, 1);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(!f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_xfer_requires_global_store);
+      p_atomic_set(&f.dev.alias_live, 0);
+
+      /* 3. Stream close materializes the flush when only pure-SSBO compute
+       *    consumers ran. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_sync_note_xfer_write(&f.cmd, &f.cs);
+      hk_CmdPipelineBarrier2(cb, &xfer_to_cs_dep);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      assert(f.cs.stats.flushes == 0);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.pending_xfer_requires_global_store);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+}
+
+static void
+test_agx3_linear_image_buffer_alias_tracking(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 17, 0);
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0x6000157cu;
+   list_inithead(&f.dev.host_alias.cmd_buffers);
+   simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+   u_rwlock_init(&f.dev.host_alias.patch_lock);
+   simple_mtx_init(&f.dev.linear_alias_lock, mtx_plain);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   struct hk_shader ro_tex_shader = {0};
+   ro_tex_shader.info.stage = MESA_SHADER_COMPUTE;
+   ro_tex_shader.info.reads_images = true;
+   ro_tex_shader.b.info.texture_state_count = 1;
+
+   struct hk_device_memory mem_img = {0}, mem_buf = {0}, mem_ext = {0};
+   hk_device_memory_init_linear_alias(&mem_img);
+   hk_device_memory_init_linear_alias(&mem_buf);
+   hk_device_memory_init_linear_alias(&mem_ext);
+   mem_ext.vk.import_handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+   struct hk_image lin_img = {0};
+   struct hk_buffer buf_other = {0}, buf_alias1 = {0}, buf_alias2 = {0};
+
+   /* 1. Unaliased linear shader image on mem_img + buffer on separate mem_buf:
+    *    live_linear_image_buffer_aliases stays 0 and weak-barrier deferral
+    *    remains active. */
+   hk_device_memory_note_linear_image_create(&f.dev, &lin_img, false);
+   hk_device_memory_note_linear_image_bind(&f.dev, &mem_img, &lin_img, 0);
+   hk_device_memory_note_buffer_bind(&f.dev, &mem_buf, &buf_other);
+   assert(p_atomic_read(&mem_img.bound_linear_shader_images) == 1);
+   assert(p_atomic_read(&mem_img.bound_buffers) == 0);
+   assert(p_atomic_read(&mem_buf.bound_buffers) == 1);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+   assert(f.cmd.linear_img_deferred_ro_tex);
+
+   /* Record a weak barrier site and register CB in host_alias.cmd_buffers. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   uint32_t *weak_word =
+      (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   *weak_word = 0x60000160u;
+   const VkMemoryBarrier2 cs_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo cs_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &cs_mb,
+   };
+   hk_CmdPipelineBarrier2(cb, &cs_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(*weak_word == 0x60000160u);
+   list_addtail(&f.cmd.alias_link, &f.dev.host_alias.cmd_buffers);
+   p_atomic_set(&f.cmd.alias_registered, 1);
+
+   /* 2. Binding buf_alias1 to the SAME mem_img creates a true alias (0 -> 1),
+    *    patches the recorded CB's weak barrier word to strong, and disables
+    *    deferral for subsequent shaders. */
+   hk_device_memory_note_buffer_bind(&f.dev, &mem_img, &buf_alias1);
+   assert(p_atomic_read(&mem_img.bound_buffers) == 1);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   assert(*weak_word == 0x6000157cu);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 1);
+   assert(p_atomic_read(&f.cmd.alias_registered) == 0);
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+
+   /* 3. Second aliased buffer keeps alias count at 1; destroying both buffers
+    *    returns live_linear_image_buffer_aliases to 0 and restores deferral. */
+   hk_device_memory_note_buffer_bind(&f.dev, &mem_img, &buf_alias2);
+   assert(p_atomic_read(&mem_img.bound_buffers) == 2);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   hk_device_memory_note_buffer_destroy(&f.dev, &buf_alias1);
+   assert(p_atomic_read(&mem_img.bound_buffers) == 1);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   hk_device_memory_note_buffer_destroy(&f.dev, &buf_alias2);
+   assert(p_atomic_read(&mem_img.bound_buffers) == 0);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+
+   /* 4. Freeing VkDeviceMemory before destroying bound buffer + linear image
+    *    unlinks safely and drops live_linear_image_buffer_aliases to 0. */
+   hk_device_memory_note_buffer_bind(&f.dev, &mem_img, &buf_alias1);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   hk_device_memory_note_free_linear_alias(&f.dev, &mem_img);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+   hk_device_memory_note_buffer_destroy(&f.dev, &buf_alias1);
+   hk_device_memory_note_linear_image_destroy(&f.dev, &lin_img);
+   hk_device_memory_note_buffer_destroy(&f.dev, &buf_other);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+
+   /* 5. Sparse/external linear shader image and sparse buffer bind are
+    *    conservatively tracked as aliased. */
+   struct hk_image sparse_lin = {0}, ext_lin = {0};
+   hk_device_memory_note_linear_image_create(&f.dev, &sparse_lin, true);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   hk_device_memory_note_linear_image_destroy(&f.dev, &sparse_lin);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+
+   hk_device_memory_note_linear_image_create(&f.dev, &ext_lin, false);
+   hk_device_memory_note_linear_image_bind(&f.dev, &mem_ext, &ext_lin, 0);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   hk_device_memory_note_linear_image_destroy(&f.dev, &ext_lin);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+
+   hk_device_memory_init_linear_alias(&mem_img);
+   hk_device_memory_note_linear_image_create(&f.dev, &lin_img, false);
+   hk_device_memory_note_linear_image_bind(&f.dev, &mem_img, &lin_img, 0);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+   hk_device_memory_note_sparse_buffer_bind(&f.dev, &mem_img);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 1);
+   hk_device_memory_note_free_linear_alias(&f.dev, &mem_img);
+   hk_device_memory_note_linear_image_destroy(&f.dev, &lin_img);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+
+   /* 6. Without host_alias.dynamic, post-record buffer binds cannot patch
+    *    recorded weak barriers, so creating any linear shader image must keep
+    *    the sticky flush decision at record time even while live aliases == 0. */
+   f.dev.host_alias.dynamic = false;
+   f.dev.had_linear_shader_image = 0;
+   f.dev.live_linear_image_buffer_aliases = 0;
+   f.cmd.linear_img_deferred_ro_tex = false;
+   assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+   struct hk_image non_dyn_lin = {0};
+   struct hk_device_memory mem_nondyn = {0};
+   hk_device_memory_init_linear_alias(&mem_nondyn);
+   hk_device_memory_note_linear_image_create(&f.dev, &non_dyn_lin, false);
+   hk_device_memory_note_linear_image_bind(&f.dev, &mem_nondyn, &non_dyn_lin, 0);
+   assert(p_atomic_read(&f.dev.had_linear_shader_image) == 1);
+   assert(p_atomic_read(&f.dev.live_linear_image_buffer_aliases) == 0);
+   assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &ro_tex_shader, NULL));
+   hk_device_memory_note_linear_image_destroy(&f.dev, &non_dyn_lin);
+   hk_device_memory_note_free_linear_alias(&f.dev, &mem_nondyn);
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   simple_mtx_destroy(&f.dev.linear_alias_lock);
+   u_rwlock_destroy(&f.dev.host_alias.patch_lock);
+   simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+   fixture_fini(&f);
+}
+
+static void
 test_agx3_optimal_image_and_buffer_only_barriers(void)
 {
    struct fixture f;
@@ -4900,14 +5330,14 @@ test_agx3_optimal_image_and_buffer_only_barriers(void)
    list_addtail(&f.cmd.alias_link, &f.dev.host_alias.cmd_buffers);
    p_atomic_set(&f.cmd.alias_registered, 1);
    p_atomic_set(&f.cmd.alias_patched, 0);
-   assert(p_atomic_inc_return(&f.dev.live_linear_shader_images) == 1);
+   assert(p_atomic_inc_return(&f.dev.live_linear_image_buffer_aliases) == 1);
    assert(hk_device_patch_linear_image_sites(&f.dev) == 1);
    assert(p_atomic_read(&f.cmd.alias_patched) == 1);
    assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &img_writer, NULL));
-   assert(p_atomic_inc_return(&f.dev.live_linear_shader_images) == 2);
-   assert(p_atomic_dec_return(&f.dev.live_linear_shader_images) == 1);
+   assert(p_atomic_inc_return(&f.dev.live_linear_image_buffer_aliases) == 2);
+   assert(p_atomic_dec_return(&f.dev.live_linear_image_buffer_aliases) == 1);
    assert(hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &img_writer, NULL));
-   assert(p_atomic_dec_return(&f.dev.live_linear_shader_images) == 0);
+   assert(p_atomic_dec_return(&f.dev.live_linear_image_buffer_aliases) == 0);
    assert(!hk_agx3_shader_needs_ssbo_flush_for_cdm(&f.cmd, &img_writer, NULL));
 
    /* 2. Pure VkBufferMemoryBarrier2 after optimal writes_images stays weak,
@@ -4999,7 +5429,7 @@ test_agx3_optimal_image_and_buffer_only_barriers(void)
    assert(f.cs.stats.flushes == 0);
    assert(*weak_word == 0x60000160u);
 
-   p_atomic_set(&f.dev.live_linear_shader_images, 1);
+   p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 1);
    struct vk_command_buffer *sub_cb = &f.cmd.vk;
    hk_submit_patch_linear_image_sites(&f.dev, &sub_cb, 1);
    assert(*weak_word == 0x6000157cu);
@@ -5009,7 +5439,7 @@ test_agx3_optimal_image_and_buffer_only_barriers(void)
    f.cmd.state.cs.cdm_stream_has_images = true;
    hk_CmdPipelineBarrier2(cb, &buf_only_dep);
    assert(f.cs.stats.flushes == 1);
-   p_atomic_set(&f.dev.live_linear_shader_images, 0);
+   p_atomic_set(&f.dev.live_linear_image_buffer_aliases, 0);
 
    util_dynarray_fini(&f.cmd.alias_sites);
    u_rwlock_destroy(&f.dev.host_alias.patch_lock);
@@ -5017,11 +5447,13 @@ test_agx3_optimal_image_and_buffer_only_barriers(void)
    fixture_fini(&f);
 }
 
+
 int
 main(void)
 {
    test_flush_capability_matches_stream();
    test_m5_indirect_refit_visibility();
+   test_m5_indirect_arg_weak_barrier();
    test_g17p_flush_pending_indirect();
    test_g15s_flush_pending_indirect();
    test_pure_ssbo_narrows_between_launches(AGX_CHIP_G14X, 14);
@@ -5047,11 +5479,13 @@ main(void)
    test_g17p_scoped_alias_fd();
    test_agx2_cdm_barrier_tracking_regressions();
    test_agx3_coherent_global_store_xfer_barrier();
+   test_agx3_coherent_xfer_pure_ssbo_compute_deferral();
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
    test_agx3_ray_traversal_ssbo_weak_barrier();
    test_agx3_indirect_vdm_deferred_flush();
+   test_agx3_linear_image_buffer_alias_tracking();
    test_agx3_optimal_image_and_buffer_only_barriers();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;

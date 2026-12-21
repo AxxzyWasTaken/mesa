@@ -160,6 +160,14 @@ struct hk_queue {
        */
       uint64_t timeline_value;
 
+      /* Highest timeline point already submitted to the kernel on this queue
+       * (published under dev->pack_atomics_lock after DRM_IOCTL_ASAHI_SUBMIT),
+       * plus the latest submitted point carrying packed global atomics and
+       * whether the latest submitted point carried an external/unproven wait. */
+      uint64_t submitted_timeline_value;
+      uint64_t packed_atomic_point;
+      bool has_pending_ext_wait;
+
       /* The highest timeline value a host wait or syncobj query has seen
        * signalled, updated monotonically via hk_queue_note_signalled(). Every
        * value at or below it is complete. */

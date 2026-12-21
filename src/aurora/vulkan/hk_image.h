@@ -41,7 +41,14 @@
 #define HK_MIP_TAIL_START_OFFSET 0x6d74000000000000UL
 
 struct hk_device_memory;
+struct hk_image;
 struct hk_physical_device;
+
+struct hk_linear_alias_image_node {
+   struct list_head link;
+   struct hk_image *image;
+   uint8_t slot;
+};
 
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
@@ -135,10 +142,17 @@ struct hk_image {
     * internally for meta operations). */
    bool app_attachment;
 
-   /* True if this image incremented dev->live_linear_shader_images on
-    * creation (VK_IMAGE_TILING_LINEAR or linear DRM modifier with SAMPLED or
-    * STORAGE usage). Cleared and decremented in hk_image_finish(). */
+   /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
+    * linear DRM modifier with SAMPLED or STORAGE usage). */
    bool is_linear_shader_image;
+   /* True if this linear shader image conservatively holds +1 on
+    * dev->live_linear_image_buffer_aliases (sparse, external, or untracked
+    * memory). */
+   bool linear_alias_untracked;
+   /* Per-plane (disjoint) or slot-0 (non-disjoint) private memory bindings for
+    * linear-image/buffer alias tracking, guarded by hk_device::linear_alias_lock. */
+   struct hk_device_memory *linear_alias_mems[3];
+   struct hk_linear_alias_image_node linear_alias_nodes[3];
 
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */

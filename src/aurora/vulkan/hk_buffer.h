@@ -80,6 +80,13 @@ struct hk_buffer {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+
+   /* Live binding link on linear_alias_mem->linear_alias_buffers for
+    * linear-shader-image / buffer memory-alias tracking, guarded by
+    * hk_device::linear_alias_lock. */
+   struct hk_device_memory *linear_alias_mem;
+   struct list_head linear_alias_link;
+
    struct hk_fa_cover_reject *cover_reject;
 };
 

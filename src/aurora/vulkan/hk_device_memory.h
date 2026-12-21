@@ -16,7 +16,9 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
+struct hk_buffer;
 struct hk_device;
+struct hk_image;
 struct hk_image_plane;
 
 /* What a shader can write in a memory object through a binding it is given:
@@ -172,6 +174,18 @@ struct hk_device_memory {
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
 
+   /* Atomic counters and live binding lists for linear-shader-image / buffer
+    * memory-alias tracking, guarded by hk_device::linear_alias_lock.
+    * linear_image_buffer_aliased is true while this memory contributes +1 to
+    * hk_device::live_linear_image_buffer_aliases (bound_buffers > 0 &&
+    * bound_linear_shader_images > 0). */
+   uint32_t bound_buffers;
+   uint32_t bound_linear_shader_images;
+   bool linear_image_buffer_aliased;
+   bool sparse_buffer_bound;
+   struct list_head linear_alias_buffers;
+   struct list_head linear_alias_images;
+
    struct hk_memory_shader_reach shader_reach;
 };
 
@@ -275,6 +289,26 @@ hk_cover_input_order(const struct rb_node *a, const struct rb_node *b)
 }
 
 void *hk_device_memory_copy_map(struct hk_device_memory *mem);
+
+void hk_device_memory_init_linear_alias(struct hk_device_memory *mem);
+void hk_device_memory_note_buffer_bind(struct hk_device *dev,
+                                       struct hk_device_memory *mem,
+                                       struct hk_buffer *buffer);
+void hk_device_memory_note_buffer_destroy(struct hk_device *dev,
+                                          struct hk_buffer *buffer);
+void hk_device_memory_note_sparse_buffer_bind(struct hk_device *dev,
+                                              struct hk_device_memory *mem);
+void hk_device_memory_note_linear_image_create(struct hk_device *dev,
+                                               struct hk_image *image,
+                                               bool conservative_untracked);
+void hk_device_memory_note_linear_image_bind(struct hk_device *dev,
+                                             struct hk_device_memory *mem,
+                                             struct hk_image *image,
+                                             uint8_t slot);
+void hk_device_memory_note_linear_image_destroy(struct hk_device *dev,
+                                                struct hk_image *image);
+void hk_device_memory_note_free_linear_alias(struct hk_device *dev,
+                                             struct hk_device_memory *mem);
 
 void hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
                                    uint64_t hi, bool other_address);

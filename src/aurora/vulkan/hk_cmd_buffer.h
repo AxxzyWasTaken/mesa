@@ -2916,6 +2916,11 @@ struct hk_cs {
     * materializing the strong flush; PBE transfers, texture consumers, app
     * compute dispatches, and stream close flush immediately. */
    bool pending_xfer_requires_global_store;
+   /* AGX3 CDM: set alongside pending_ssbo_image_flush when a deferred
+    * pure_ssbo_weak barrier covers indirect argument reads (DRAW_INDIRECT /
+    * ALL_GRAPHICS / ALL_COMMANDS with INDIRECT_COMMAND_READ / MEMORY_READ, or
+    * explicit INDIRECT_COMMAND_READ_BIT). Cleared on any strong CDM flush. */
+   bool pending_indirect_arg_flush;
 
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
@@ -4249,6 +4254,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->pending_indirect_arg_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -4271,6 +4277,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->pending_indirect_arg_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
       a->pending_xfer_requires_global_store = false;
@@ -5380,7 +5387,7 @@ struct hk_cmd_buffer {
    uint32_t alias_registered;
    /* True if this command buffer deferred a pure-SSBO visibility flush across
     * an optimal image dispatch or buffer-only barrier assuming
-    * dev->live_linear_shader_images == 0. */
+    * dev->live_linear_image_buffer_aliases == 0. */
    bool linear_img_deferred_ro_tex;
    struct list_head alias_link;
 

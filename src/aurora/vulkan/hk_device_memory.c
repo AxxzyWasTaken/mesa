@@ -8,6 +8,7 @@
 
 #include "hk_device.h"
 #include "hk_agx3b_storage_decomp.h"
+#include "hk_buffer.h"
 #include "hk_queue.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -841,6 +842,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    list_inithead(&mem->image_va_binds);
    list_inithead(&mem->buffer_va_binds);
+   hk_device_memory_init_linear_alias(mem);
    if (dedicated_info)
       mem->dedicated_buffer = dedicated_info->buffer;
 
@@ -990,6 +992,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
       hk_sparse_alias_memory_free(dev, mem);
    hk_g17p_storage_dev_forget_memory(dev, mem);
    hk_sync_note_memory_free(dev, mem);
+   hk_device_memory_note_free_linear_alias(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
@@ -1484,4 +1487,253 @@ hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
    }
    simple_mtx_unlock(&r->lock);
    return recorded;
+}
+
+void
+hk_device_memory_init_linear_alias(struct hk_device_memory *mem)
+{
+   list_inithead(&mem->linear_alias_buffers);
+   list_inithead(&mem->linear_alias_images);
+}
+
+static bool
+hk_device_memory_is_external_for_linear_alias(const struct hk_device_memory *mem)
+{
+   if (!mem)
+      return true;
+   if (mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_fd || mem->alias_import ||
+       mem->host_alias_tracked)
+      return true;
+   if (mem->bo &&
+       (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)))
+      return true;
+   return false;
+}
+
+void
+hk_device_memory_note_buffer_bind(struct hk_device *dev,
+                                  struct hk_device_memory *mem,
+                                  struct hk_buffer *buffer)
+{
+   if (!dev || !mem || !buffer)
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (buffer->linear_alias_mem != mem) {
+      if (buffer->linear_alias_mem) {
+         struct hk_device_memory *old = buffer->linear_alias_mem;
+         list_del(&buffer->linear_alias_link);
+         buffer->linear_alias_mem = NULL;
+         if (p_atomic_dec_return(&old->bound_buffers) == 0 &&
+             old->linear_image_buffer_aliased) {
+            old->linear_image_buffer_aliased = false;
+            p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+         }
+      }
+      buffer->linear_alias_mem = mem;
+      if (!mem->linear_alias_buffers.next)
+         list_inithead(&mem->linear_alias_buffers);
+      list_addtail(&buffer->linear_alias_link, &mem->linear_alias_buffers);
+      p_atomic_inc(&mem->bound_buffers);
+      if (!mem->linear_image_buffer_aliased &&
+          p_atomic_read(&mem->bound_linear_shader_images) > 0) {
+         mem->linear_image_buffer_aliased = true;
+         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+            should_patch = true;
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+void
+hk_device_memory_note_buffer_destroy(struct hk_device *dev,
+                                     struct hk_buffer *buffer)
+{
+   if (!dev || !buffer || !p_atomic_read(&buffer->linear_alias_mem))
+      return;
+
+   simple_mtx_lock(&dev->linear_alias_lock);
+   struct hk_device_memory *mem = buffer->linear_alias_mem;
+   if (mem) {
+      list_del(&buffer->linear_alias_link);
+      buffer->linear_alias_mem = NULL;
+      if (p_atomic_dec_return(&mem->bound_buffers) == 0 &&
+          mem->linear_image_buffer_aliased) {
+         mem->linear_image_buffer_aliased = false;
+         p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+}
+
+void
+hk_device_memory_note_sparse_buffer_bind(struct hk_device *dev,
+                                         struct hk_device_memory *mem)
+{
+   if (!dev || !mem)
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (!mem->sparse_buffer_bound) {
+      mem->sparse_buffer_bound = true;
+      p_atomic_inc(&mem->bound_buffers);
+      if (!mem->linear_image_buffer_aliased &&
+          p_atomic_read(&mem->bound_linear_shader_images) > 0) {
+         mem->linear_image_buffer_aliased = true;
+         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+            should_patch = true;
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+void
+hk_device_memory_note_linear_image_create(struct hk_device *dev,
+                                          struct hk_image *image,
+                                          bool conservative_untracked)
+{
+   if (!dev || !image)
+      return;
+   image->is_linear_shader_image = true;
+   p_atomic_set(&dev->had_linear_shader_image, 1);
+   if (!conservative_untracked)
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (!image->linear_alias_untracked) {
+      image->linear_alias_untracked = true;
+      if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+         should_patch = true;
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+static void
+hk_linear_image_detach_slot_locked(struct hk_device *dev,
+                                   struct hk_image *image, uint8_t slot)
+{
+   struct hk_device_memory *mem = image->linear_alias_mems[slot];
+   if (!mem)
+      return;
+   list_del(&image->linear_alias_nodes[slot].link);
+   image->linear_alias_mems[slot] = NULL;
+   if (p_atomic_dec_return(&mem->bound_linear_shader_images) == 0 &&
+       mem->linear_image_buffer_aliased) {
+      mem->linear_image_buffer_aliased = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+}
+
+void
+hk_device_memory_note_linear_image_bind(struct hk_device *dev,
+                                        struct hk_device_memory *mem,
+                                        struct hk_image *image, uint8_t slot)
+{
+   if (!dev || !image || !image->is_linear_shader_image ||
+       slot >= ARRAY_SIZE(image->linear_alias_mems))
+      return;
+
+   bool should_patch = false;
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (image->linear_alias_untracked) {
+      simple_mtx_unlock(&dev->linear_alias_lock);
+      return;
+   }
+
+   if (hk_device_memory_is_external_for_linear_alias(mem)) {
+      /* External, imported, exportable, host-ptr, or untracked memory could be
+       * aliased by a buffer in another import/process: promote conservatively. */
+      for (uint8_t s = 0; s < ARRAY_SIZE(image->linear_alias_mems); ++s)
+         hk_linear_image_detach_slot_locked(dev, image, s);
+      image->linear_alias_untracked = true;
+      if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+         should_patch = true;
+   } else if (image->linear_alias_mems[slot] != mem) {
+      hk_linear_image_detach_slot_locked(dev, image, slot);
+      image->linear_alias_mems[slot] = mem;
+      image->linear_alias_nodes[slot].image = image;
+      image->linear_alias_nodes[slot].slot = slot;
+      if (!mem->linear_alias_images.next)
+         list_inithead(&mem->linear_alias_images);
+      list_addtail(&image->linear_alias_nodes[slot].link,
+                   &mem->linear_alias_images);
+      p_atomic_inc(&mem->bound_linear_shader_images);
+      if (!mem->linear_image_buffer_aliased &&
+          p_atomic_read(&mem->bound_buffers) > 0) {
+         mem->linear_image_buffer_aliased = true;
+         if (p_atomic_inc_return(&dev->live_linear_image_buffer_aliases) == 1)
+            should_patch = true;
+      }
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
+
+   if (should_patch && dev->host_alias.dynamic)
+      hk_device_patch_linear_image_sites(dev);
+}
+
+void
+hk_device_memory_note_linear_image_destroy(struct hk_device *dev,
+                                           struct hk_image *image)
+{
+   if (!dev || !image || !image->is_linear_shader_image)
+      return;
+
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (image->linear_alias_untracked) {
+      image->linear_alias_untracked = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+   for (uint8_t s = 0; s < ARRAY_SIZE(image->linear_alias_mems); ++s)
+      hk_linear_image_detach_slot_locked(dev, image, s);
+   image->is_linear_shader_image = false;
+   simple_mtx_unlock(&dev->linear_alias_lock);
+}
+
+void
+hk_device_memory_note_free_linear_alias(struct hk_device *dev,
+                                        struct hk_device_memory *mem)
+{
+   if (!dev || !mem)
+      return;
+   if (p_atomic_read(&mem->bound_buffers) == 0 &&
+       p_atomic_read(&mem->bound_linear_shader_images) == 0 &&
+       !mem->linear_image_buffer_aliased)
+      return;
+
+   simple_mtx_lock(&dev->linear_alias_lock);
+   if (mem->linear_alias_buffers.next) {
+      list_for_each_entry_safe(struct hk_buffer, buf,
+                               &mem->linear_alias_buffers, linear_alias_link) {
+         list_del(&buf->linear_alias_link);
+         buf->linear_alias_mem = NULL;
+      }
+   }
+   if (mem->linear_alias_images.next) {
+      list_for_each_entry_safe(struct hk_linear_alias_image_node, node,
+                               &mem->linear_alias_images, link) {
+         list_del(&node->link);
+         node->image->linear_alias_mems[node->slot] = NULL;
+      }
+   }
+   p_atomic_set(&mem->bound_buffers, 0);
+   p_atomic_set(&mem->bound_linear_shader_images, 0);
+   mem->sparse_buffer_bound = false;
+   if (mem->linear_image_buffer_aliased) {
+      mem->linear_image_buffer_aliased = false;
+      p_atomic_dec(&dev->live_linear_image_buffer_aliases);
+   }
+   simple_mtx_unlock(&dev->linear_alias_lock);
 }

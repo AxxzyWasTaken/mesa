@@ -772,6 +772,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (unlikely(buffer->cover_reject))
       hk_frame_anatomy_forget_buffer(dev, buffer);
    hk_sync_note_buffer_destroy(dev, buffer);
+   hk_device_memory_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -942,6 +943,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
+         hk_device_memory_note_buffer_bind(dev, mem, buffer);
 
          const uint64_t offset = pBindInfos[i].memoryOffset;
          const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
