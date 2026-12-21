@@ -473,7 +473,8 @@ test_concurrent_multithread_stress(void)
    const int64_t dt_ns = os_time_get_nano() - t0;
 
    assert(p_atomic_read(&live.value) == 0);
-   assert(p_atomic_read(&mock.dontneed_calls) > 0);
+   /* Whether an aged BO is advised here depends on thread timing: another
+    * worker can reuse it first. The cases above check exact counts. */
    const uint32_t allocs = p_atomic_read(&mock.alloc_calls);
    const uint32_t dontneeds = p_atomic_read(&mock.dontneed_calls);
    const uint32_t willneeds = p_atomic_read(&mock.willneed_calls);
