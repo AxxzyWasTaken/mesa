@@ -470,3 +470,131 @@ TEST(QuadControl, DivergentQuadVotesPreserveHelperAndFullQuadInfo)
       ralloc_free(b.shader);
    }
 }
+
+static bool
+is_fmul_by_frcp_of(nir_scalar s, nir_def *expected_proj)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar rhs = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+      if (nir_scalar_is_alu(rhs) && nir_scalar_alu_op(rhs) == nir_op_frcp) {
+         nir_scalar base = nir_scalar_chase_movs(nir_scalar_chase_alu_src(rhs, 0));
+         if (base.def == expected_proj)
+            return true;
+      }
+   }
+   return false;
+}
+
+TEST(QuadControl, ComputeDerivativesProjectBeforeGradients)
+{
+   const struct {
+      nir_texop op;
+      bool is_shadow;
+      bool is_array;
+   } cases[] = {
+      {nir_texop_tex, false, false},
+      {nir_texop_txb, false, false},
+      {nir_texop_tex, true, false},
+      {nir_texop_txb, true, true},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << tc.op << ":" << tc.is_shadow << ":" << tc.is_array);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "compute-deriv-proj");
+      b.shader->info.derivative_group = DERIVATIVE_GROUP_QUADS;
+      b.shader->info.workgroup_size[0] = 4;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lane = nir_u2f32(&b, nir_load_subgroup_invocation(&b));
+      nir_def *q = nir_fadd_imm(&b, lane, 1.0f);
+      nir_def *u = nir_fmul_imm(&b, q, 0.5f);
+      nir_def *v = nir_fmul_imm(&b, q, 0.25f);
+      nir_def *slice = nir_imm_float(&b, 3.0f);
+      nir_def *coord =
+         tc.is_array ? nir_vec3(&b, u, v, slice) : nir_vec2(&b, u, v);
+      nir_def *ref = nir_fmul_imm(&b, q, 0.75f);
+
+      unsigned num_srcs = 2 + (tc.op == nir_texop_txb ? 1 : 0) +
+                          (tc.is_shadow ? 1 : 0);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, num_srcs);
+      tex->op = tc.op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = tc.is_array;
+      tex->is_shadow = tc.is_shadow;
+      tex->is_new_style_shadow = tc.is_shadow;
+      tex->coord_components = tc.is_array ? 3 : 2;
+      tex->dest_type = nir_type_float32;
+
+      unsigned idx = 0;
+      tex->src[idx++] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[idx++] = nir_tex_src_for_ssa(nir_tex_src_projector, q);
+      if (tc.op == nir_texop_txb)
+         tex->src[idx++] =
+            nir_tex_src_for_ssa(nir_tex_src_bias, nir_imm_float(&b, 1.0f));
+      if (tc.is_shadow)
+         tex->src[idx++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ref);
+
+      nir_def_init(&tex->instr, &tex->def, tc.is_shadow ? 1 : 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x10000),
+                       .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_lower_compute_derivatives(b.shader));
+      nir_validate_shader(b.shader, "compute-deriv-proj");
+
+      EXPECT_EQ(tex->op, nir_texop_txd);
+      EXPECT_LT(nir_tex_instr_src_index(tex, nir_tex_src_projector), 0);
+      EXPECT_LT(nir_tex_instr_src_index(tex, nir_tex_src_bias), 0);
+      EXPECT_GE(nir_tex_instr_src_index(tex, nir_tex_src_ddx), 0);
+      EXPECT_GE(nir_tex_instr_src_index(tex, nir_tex_src_ddy), 0);
+
+      /* Projected spatial coordinates must feed both the tex and the quad
+       * swaps; the array slice must remain unprojected. */
+      const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      ASSERT_GE(coord_idx, 0);
+      nir_def *new_coord = tex->src[coord_idx].src.ssa;
+      EXPECT_TRUE(is_fmul_by_frcp_of(nir_get_scalar(new_coord, 0), q));
+      EXPECT_TRUE(is_fmul_by_frcp_of(nir_get_scalar(new_coord, 1), q));
+      if (tc.is_array) {
+         nir_scalar s2 = nir_scalar_chase_movs(nir_get_scalar(new_coord, 2));
+         EXPECT_EQ(s2.def, slice);
+      }
+
+      if (tc.is_shadow) {
+         const int cmp_idx =
+            nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+         ASSERT_GE(cmp_idx, 0);
+         EXPECT_TRUE(is_fmul_by_frcp_of(
+            nir_get_scalar(tex->src[cmp_idx].src.ssa, 0), q));
+      }
+
+      unsigned h_swaps = 0, v_swaps = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_quad_swap_horizontal) {
+               h_swaps++;
+               EXPECT_TRUE(is_fmul_by_frcp_of(
+                  nir_get_scalar(intr->src[0].ssa, 0), q));
+            } else if (intr->intrinsic == nir_intrinsic_quad_swap_vertical) {
+               v_swaps++;
+               EXPECT_TRUE(is_fmul_by_frcp_of(
+                  nir_get_scalar(intr->src[0].ssa, 0), q));
+            }
+         }
+      }
+      EXPECT_EQ(h_swaps, 2u);
+      EXPECT_EQ(v_swaps, 2u);
+
+      ralloc_free(b.shader);
+   }
+}

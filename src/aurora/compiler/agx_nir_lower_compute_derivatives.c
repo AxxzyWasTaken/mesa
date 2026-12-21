@@ -80,11 +80,39 @@ lower_implicit_sample(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
        tex->sampler_dim == GLSL_SAMPLER_DIM_RECT)
       return false;
 
-   const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (coord_idx < 0)
       return false;
 
    b->cursor = nir_before_instr(&tex->instr);
+
+   /* Project coordinates and shadow comparator before taking quad derivatives
+    * so implicit LOD gradients measure d(P / q) rather than dP. */
+   nir_def *proj = nir_steal_tex_src(tex, nir_tex_src_projector);
+   if (proj) {
+      nir_def *inv_proj = nir_frcp(b, proj);
+      coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      nir_def *unprojected = tex->src[coord_idx].src.ssa;
+      nir_def *projected =
+         nir_fmul(b, unprojected, nir_f2fN(b, inv_proj, unprojected->bit_size));
+      if (tex->is_array) {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         unsigned i;
+         for (i = 0; i < tex->coord_components - 1; ++i)
+            comps[i] = nir_channel(b, projected, i);
+         comps[i] = nir_channel(b, unprojected, i);
+         projected = nir_vec(b, comps, tex->coord_components);
+      }
+      nir_src_rewrite(&tex->src[coord_idx].src, projected);
+
+      int cmp_idx = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+      if (cmp_idx >= 0) {
+         nir_def *cmp = tex->src[cmp_idx].src.ssa;
+         nir_src_rewrite(&tex->src[cmp_idx].src,
+                         nir_fmul(b, cmp, nir_f2fN(b, inv_proj, cmp->bit_size)));
+      }
+   }
+
    nir_def *coord = tex->src[coord_idx].src.ssa;
    const unsigned grad_comps = tex->coord_components - (tex->is_array ? 1 : 0);
    nir_def *c = nir_trim_vector(b, coord, grad_comps);
