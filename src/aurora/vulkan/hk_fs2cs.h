@@ -347,6 +347,11 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+void hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
+                             const struct hk_shader *vs,
+                             const struct hk_shader *fs,
+                             uint64_t *read_bloom_out,
+                             uint8_t *cdm_ro_stages_out);
 
 /* Implemented in hk_cmd_draw.c for fallback replay and VBO root refresh. */
 void hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,

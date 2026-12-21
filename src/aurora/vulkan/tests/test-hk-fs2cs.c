@@ -16,6 +16,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_fs2cs.h"
+#include "hk_image.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "util/u_math.h"
@@ -3344,6 +3345,322 @@ check_fs2cs_audit_regressions(void)
    }
 }
 
+static void
+check_fs2cs_read_img_scope(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_descriptor_set_layout *layout = calloc(1, sizeof(*layout));
+   struct hk_descriptor_set *set = calloc(1, sizeof(*set));
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   struct hk_shader vs = {0};
+   struct hk_shader fs = {0};
+   CHECK(dev && cmd && layout && set && push);
+
+   dev->dev.chip = AGX_CHIP_G17P;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+
+   const uint64_t bloom_a = hk_sync_image_bloom(0x40000000ull);
+   const uint64_t bloom_b = hk_sync_image_bloom(0x80000000ull);
+
+   /* 1. Neither VS nor FS reads images -> (0, 0). */
+   uint64_t bloom = UINT64_MAX;
+   uint8_t stages = HK_SYNC_CDM_RO_STAGE_ALL;
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == 0 && stages == 0);
+
+   /* 2. FS samples known descriptor set image B -> exact bloom_b, FRAG only. */
+   fs.info.reads_images = true;
+   set->layout = layout;
+   set->gfx_img_bloom = bloom_b;
+   cmd->state.gfx.descriptors.sets[0] = set;
+   cmd->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == bloom_b && stages == HK_SYNC_CDM_RO_STAGE_FRAG);
+
+   /* 3. Push descriptor set unions its bloom; VS reading adds VTX stage. */
+   vs.info.reads_images = true;
+   push->gfx_img_bloom = bloom_a;
+   cmd->state.gfx.descriptors.push[1] = push;
+   cmd->state.gfx.descriptors.push_active = BITFIELD_BIT(1);
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == (bloom_a | bloom_b) && stages == HK_SYNC_CDM_RO_STAGE_ALL);
+
+   /* 4. Update-after-bind layout falls back conservatively to UINT64_MAX. */
+   layout->has_uab_gfx_images = true;
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == UINT64_MAX && stages == HK_SYNC_CDM_RO_STAGE_ALL);
+   layout->has_uab_gfx_images = false;
+
+   /* 5. Unsafe descriptor set falls back conservatively to UINT64_MAX. */
+   set->gfx_img_unsafe = true;
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == UINT64_MAX);
+   set->gfx_img_unsafe = false;
+
+   /* 6. Descriptor buffer active falls back conservatively to UINT64_MAX. */
+   cmd->state.gfx.descriptors.buffer_active = true;
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == UINT64_MAX);
+
+   /* 7. Descriptor buffer active with neither VS nor FS reading images still
+    *    returns (0, 0) (no image-read stage). */
+   vs.info.reads_images = false;
+   fs.info.reads_images = false;
+   hk_fs2cs_read_img_scope(cmd, &vs, &fs, &bloom, &stages);
+   CHECK(bloom == 0 && stages == 0);
+
+   free(push);
+   free(set);
+   free(layout);
+   free(cmd);
+   free(dev);
+}
+
+/* Paired descriptor-buffer (desc->buffer_active) vs ordinary descriptor-set
+ * check with a pending CDM producer barrier on image A, covering both matching
+ * image A and unrelated image B (plus a non-sampling pass). Separately tracks
+ * stream reuse, stream splits, in-stream visibility flushes, and fresh-stream
+ * producer waits so equal join counts cannot hide an in-stream flush. */
+static void
+check_fs2cs_buffer_active_cdm_ro_paired(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_descriptor_set_layout *layout = calloc(1, sizeof(*layout));
+   struct hk_descriptor_set *set_a = calloc(1, sizeof(*set_a));
+   struct hk_descriptor_set *set_b = calloc(1, sizeof(*set_b));
+   CHECK(dev && layout && set_a && set_b);
+
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   dev->load_hazard_frag = false;
+
+   struct hk_image img_a = {
+      .vk.base.type = VK_OBJECT_TYPE_IMAGE,
+      .vk.tiling = VK_IMAGE_TILING_OPTIMAL,
+      .plane_count = 1,
+   };
+   img_a.planes[0].addr = 0x40000000ull;
+
+   const uint64_t bloom_a = hk_sync_image_bloom(0x40000000ull);
+   const uint64_t bloom_b = hk_sync_image_bloom(0x80000000ull);
+   CHECK((bloom_a & bloom_b) == 0);
+
+   set_a->layout = layout;
+   set_a->gfx_img_bloom = bloom_a;
+   set_b->layout = layout;
+   set_b->gfx_img_bloom = bloom_b;
+
+   struct hk_shader vs_none = {0};
+   struct hk_shader fs_none = {0};
+   struct hk_shader fs_reads = {0};
+   fs_reads.info.reads_images = true;
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_NONE,
+      .dstAccessMask = VK_ACCESS_2_NONE,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = hk_image_to_handle(&img_a),
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+
+   struct paired_case {
+      const char *label;
+      bool buffer_active;
+      struct hk_descriptor_set *set;
+      const struct hk_shader *fs;
+      bool expect_open_reuse;
+      bool expect_open_flush;
+      bool expect_older_reuse;
+      bool expect_fresh_wait;
+   };
+   const struct paired_case cases[] = {
+      {"desc-set matching A", false, set_a, &fs_reads, true, true, false, true},
+      {"desc-set unrelated B", false, set_b, &fs_reads, true, false, true, false},
+      {"buffer_active matching A", true, set_a, &fs_reads, true, true, false, true},
+      {"buffer_active unrelated B", true, set_b, &fs_reads, true, true, false, true},
+      {"buffer_active non-sampling", true, set_b, &fs_none, true, false, true, false},
+   };
+
+   /* Scenario 1: pending producer c_prod IS the open FS2CS stream.
+    * Under buffer_active=true, unrelated image B still joins c_prod (same
+    * reuse/join count as ordinary desc-set), but triggers overlaps=true
+    * (vis_flushes=1 vs 0 on ordinary desc-set). */
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const struct paired_case *tc = &cases[i];
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_cs *c_prod = calloc(1, sizeof(*c_prod));
+      struct hk_cs *vdm = calloc(1, sizeof(*vdm));
+      struct hk_cs *cs_fresh = calloc(1, sizeof(*cs_fresh));
+      CHECK(cmd && c_prod && vdm && cs_fresh);
+
+      cmd->vk.base.device = &dev->vk;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      list_inithead(&cmd->control_streams);
+      util_dynarray_init(&cmd->sync_pass_records, NULL);
+      hk_sync_reset(cmd);
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+
+      c_prod->type = HK_CS_CDM;
+      list_addtail(&c_prod->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, c_prod, &c_prod, true);
+      c_prod->stats.cmds = 1;
+      cmd->current_cs.cs = c_prod;
+
+      hk_sync_pipeline_barrier_info(cmd, &dep, hk_sync_image_class(cmd));
+
+      hk_sync_begin_rendering(cmd, false);
+      vdm->type = HK_CS_VDM;
+      list_addtail(&vdm->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm;
+      hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+
+      cmd->state.gfx.descriptors.buffer_active = tc->buffer_active;
+      cmd->state.gfx.descriptors.sets[0] = tc->set;
+      cmd->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+
+      uint64_t read_bloom = 0;
+      uint8_t cdm_ro_stages = 0;
+      hk_fs2cs_read_img_scope(cmd, &vs_none, tc->fs, &read_bloom,
+                              &cdm_ro_stages);
+      if (tc->buffer_active && tc->fs->info.reads_images)
+         CHECK(read_bloom == UINT64_MAX &&
+               cdm_ro_stages == HK_SYNC_CDM_RO_STAGE_FRAG);
+
+      bool overlaps = false;
+      const bool reused = hk_sync_can_reuse_fs2cs_cs_bloom(
+         cmd, vdm, c_prod, read_bloom, cdm_ro_stages, &overlaps);
+      const unsigned reuse_cnt = reused ? 1u : 0u;
+      const unsigned split_cnt = reused ? 0u : 1u;
+      const unsigned flush_cnt = (reused && overlaps) ? 1u : 0u;
+
+      CHECK(reused == tc->expect_open_reuse);
+      CHECK((reused && overlaps) == tc->expect_open_flush);
+
+      /* Fresh-stream replacement: check whether a new stream waits on c_prod. */
+      struct list_head *before = cmd->control_streams.prev;
+      cmd->current_cs.cs = NULL;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      cs_fresh->type = HK_CS_CDM;
+      list_addtail(&cs_fresh->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, cs_fresh, &cs_fresh, true);
+      cmd->sync.kind_override = 0;
+      cs_fresh->stats.cmds = 1;
+      hk_sync_replace_render_ex(cmd, vdm, before, read_bloom, cdm_ro_stages);
+      const bool waited = cs_fresh->sync.dep[HK_SYNC_CDM].cut == c_prod;
+      CHECK(waited == tc->expect_fresh_wait);
+
+      fprintf(stderr,
+              "[fs2cs-buffer-active] open-producer %-26s: reuse=%u split=%u vis_flush=%u fresh_wait=%u\n",
+              tc->label, reuse_cnt, split_cnt, flush_cnt, waited ? 1u : 0u);
+
+      hk_sync_forget_stream(cmd, vdm);
+      list_del(&vdm->node);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+      util_dynarray_fini(&cmd->sync_pass_records);
+      free(cs_fresh);
+      free(vdm);
+      free(c_prod);
+      free(cmd);
+   }
+
+   /* Scenario 2: open FS2CS stream c0 (HK_SYNC_GFX) does not cover a pending
+    * prior-submission compute producer on image A (deferred into
+    * cdm_ro_img_barriers[] with cdm_prior=HK_SYNC_COMPUTE via
+    * hk_sync_pipeline_barrier_info()). Ordinary desc-set on unrelated B reuses
+    * c0 (reuse=1, split=0, vis_flush=0); buffer_active=true on unrelated B
+    * conservatively splits (reuse=0, split=1) while a non-sampling pass under
+    * buffer_active=true still reuses c0. */
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const struct paired_case *tc = &cases[i];
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_cs *c0 = calloc(1, sizeof(*c0));
+      struct hk_cs *vdm = calloc(1, sizeof(*vdm));
+      CHECK(cmd && c0 && vdm);
+
+      cmd->vk.base.device = &dev->vk;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      list_inithead(&cmd->control_streams);
+      util_dynarray_init(&cmd->sync_pass_records, NULL);
+      hk_sync_reset(cmd);
+
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      c0->type = HK_CS_CDM;
+      list_addtail(&c0->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, c0, &c0, true);
+      cmd->sync.kind_override = 0;
+      c0->stats.cmds = 1;
+      cmd->current_cs.cs = c0;
+
+      cmd->sync.cdm_ro_img_barrier_count = 1;
+      cmd->sync.cdm_ro_img_barrier_frag_count = 1;
+      cmd->sync.cdm_ro_img_barrier_vtx_count = 0;
+      cmd->sync.cdm_ro_img_barrier_prior = HK_SYNC_COMPUTE;
+      cmd->sync.cdm_ro_img_barrier_frag_prior = HK_SYNC_COMPUTE;
+      cmd->sync.cdm_ro_img_barrier_bloom = bloom_a;
+      cmd->sync.cdm_ro_img_barrier_frag_bloom = bloom_a;
+      cmd->sync.cdm_ro_img_barriers[0] = (struct hk_sync_cdm_ro_img_barrier){
+         .cdm_cut = NULL,
+         .img_bloom = bloom_a,
+         .cdm_prior = HK_SYNC_COMPUTE,
+         .pending_stages = HK_SYNC_CDM_RO_STAGE_FRAG,
+      };
+
+      hk_sync_begin_rendering(cmd, false);
+      vdm->type = HK_CS_VDM;
+      list_addtail(&vdm->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm;
+      hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+
+      cmd->state.gfx.descriptors.buffer_active = tc->buffer_active;
+      cmd->state.gfx.descriptors.sets[0] = tc->set;
+      cmd->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+
+      uint64_t read_bloom = 0;
+      uint8_t cdm_ro_stages = 0;
+      hk_fs2cs_read_img_scope(cmd, &vs_none, tc->fs, &read_bloom,
+                              &cdm_ro_stages);
+
+      bool overlaps = false;
+      const bool reused = hk_sync_can_reuse_fs2cs_cs_bloom(
+         cmd, vdm, c0, read_bloom, cdm_ro_stages, &overlaps);
+      const unsigned reuse_cnt = reused ? 1u : 0u;
+      const unsigned split_cnt = reused ? 0u : 1u;
+      const unsigned flush_cnt = (reused && overlaps) ? 1u : 0u;
+
+      CHECK(reused == tc->expect_older_reuse);
+      CHECK(flush_cnt == 0);
+
+      fprintf(stderr,
+              "[fs2cs-buffer-active] prior-producer %-26s: reuse=%u split=%u vis_flush=%u\n",
+              tc->label, reuse_cnt, split_cnt, flush_cnt);
+
+      hk_sync_forget_stream(cmd, vdm);
+      list_del(&vdm->node);
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+      util_dynarray_fini(&cmd->sync_pass_records);
+      free(vdm);
+      free(c0);
+      free(cmd);
+   }
+
+   free(set_b);
+   free(set_a);
+   free(layout);
+   free(dev);
+}
+
 int
 main(void)
 {
@@ -3376,6 +3693,8 @@ main(void)
    check_agx2_tex_extent_unpack();
    check_agx2_precomp_direct_cs_preserves_open_fs2cs();
    check_fs2cs_audit_regressions();
+   check_fs2cs_read_img_scope();
+   check_fs2cs_buffer_active_cdm_ro_paired();
 
    glsl_type_singleton_decref();
    return 0;

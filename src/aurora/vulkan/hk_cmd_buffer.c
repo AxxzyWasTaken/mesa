@@ -12857,7 +12857,9 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
                                 AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cmd->current_cs.cs, alias_scope);
       }
-      hk_sync_replace_render(cmd, cs, before_fills);
+      /* Clear-only render passes read no application images, so they do not
+       * need deferred compute->read-only image waits. */
+      hk_sync_replace_render_ex(cmd, cs, before_fills, 0, 0);
       hk_cmd_buffer_end_compute(cmd);
    }
 

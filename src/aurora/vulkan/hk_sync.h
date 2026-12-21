@@ -1629,12 +1629,31 @@ bool hk_sync_load_hazard_frag(const struct hk_device *dev);
 /* An empty render `from` of the open pass instance is replaced by the compute
  * fills recorded after the position `after` of the control stream list: they
  * take over its waits and its place in the instance's footprints. */
-void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                            const struct list_head *after);
-bool hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
-                                   const struct hk_cs *from,
-                                   const struct hk_cs *cs,
-                                   bool *overlaps_cs_out);
+void hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                               const struct list_head *after,
+                               uint64_t read_bloom, uint8_t cdm_ro_stages);
+static inline void
+hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                       const struct list_head *after)
+{
+   hk_sync_replace_render_ex(cmd, from, after, UINT64_MAX,
+                             HK_SYNC_CDM_RO_STAGE_ALL);
+}
+bool hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
+                                      const struct hk_cs *from,
+                                      const struct hk_cs *cs,
+                                      uint64_t read_bloom,
+                                      uint8_t cdm_ro_stages,
+                                      bool *overlaps_cs_out);
+static inline bool
+hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *from, const struct hk_cs *cs,
+                              bool *overlaps_cs_out)
+{
+   return hk_sync_can_reuse_fs2cs_cs_bloom(cmd, from, cs, UINT64_MAX,
+                                           HK_SYNC_CDM_RO_STAGE_ALL,
+                                           overlaps_cs_out);
+}
 static inline bool
 hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
                            const struct hk_cs *from, const struct hk_cs *cs)
@@ -1644,9 +1663,18 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
 bool hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
                                              const VkDependencyInfo *info,
                                              uint64_t dirty_bloom);
-void hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd,
-                                    struct hk_cs *from, struct hk_cs *cs,
-                                    uint16_t stream_kinds);
+void hk_sync_replace_render_into_cs_ex(struct hk_cmd_buffer *cmd,
+                                       struct hk_cs *from, struct hk_cs *cs,
+                                       uint16_t stream_kinds,
+                                       uint64_t read_bloom,
+                                       uint8_t cdm_ro_stages);
+static inline void
+hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                               struct hk_cs *cs, uint16_t stream_kinds)
+{
+   hk_sync_replace_render_into_cs_ex(cmd, from, cs, stream_kinds, UINT64_MAX,
+                                     HK_SYNC_CDM_RO_STAGE_ALL);
+}
 /* The compute fills recorded after the position `after` of the control
  * stream list write the whole of a single-level, single-layer image for a
  * clear-only pass instance that has ended (a deferred clear recorded as a
