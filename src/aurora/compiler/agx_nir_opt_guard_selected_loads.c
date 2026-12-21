@@ -166,6 +166,7 @@ try_guard_select_in_block(nir_builder *b, nir_block *block,
 
          unsigned slice_loads = 0;
          unsigned slice_count = chain_len;
+         nir_intrinsic_instr *only_load = NULL;
          nir_foreach_instr_reverse(cand, block) {
             if (cand->index >= max_instr_idx || cand->index >= root->instr.index)
                continue;
@@ -183,11 +184,32 @@ try_guard_select_in_block(nir_builder *b, nir_block *block,
 
             BITSET_SET(in_slice, cand->index);
             slice_count++;
-            if (is_readonly_reorderable_load(cand))
+            if (is_readonly_reorderable_load(cand)) {
                slice_loads++;
+               only_load = nir_instr_as_intrinsic(cand);
+            }
          }
 
-         if (slice_loads < 2 || slice_count > 128)
+         /* Keep guarding when agx_nir_pair_record_loads() combined adjacent
+          * record loads (e.g. vec2+vec2 -> vec4 or vec2+scalar -> vec3) into
+          * one wide 12-16B device load whose components span the paired halves
+          * and still skip substantial exclusive address/predicate ALU, without
+          * affecting unrelated single scalar/vec2 load shaders. */
+         bool wide_paired_load = false;
+         if (slice_loads == 1 && only_load &&
+             only_load->intrinsic == nir_intrinsic_load_agx &&
+             only_load->def.bit_size >= 32 &&
+             only_load->def.num_components >= 3 &&
+             slice_count >= chain_len + 4) {
+            nir_component_mask_t read_mask =
+               nir_def_components_read(&only_load->def);
+            if (only_load->def.num_components == 4)
+               wide_paired_load = (read_mask & 0x3) && (read_mask & 0xc);
+            else
+               wide_paired_load = util_bitcount(read_mask) >= 3;
+         }
+
+         if ((slice_loads < 2 && !wide_paired_load) || slice_count > 128)
             continue;
 
          /* Collect slice instructions in forward program order. */

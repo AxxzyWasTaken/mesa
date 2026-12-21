@@ -15,7 +15,7 @@ record_load(nir_intrinsic_instr *load)
 
    return load->intrinsic == nir_intrinsic_load_agx &&
           load->def.bit_size == 32 &&
-          (load->def.num_components == 1 || load->def.num_components == 3) &&
+          load->def.num_components >= 1 && load->def.num_components <= 3 &&
           nir_intrinsic_format(load) == PIPE_FORMAT_R32_UINT &&
           !nir_intrinsic_sign_extend(load) &&
           (nir_intrinsic_access(load) & ~ACCESS_IN_BOUNDS) == access &&
@@ -39,37 +39,46 @@ enclosing_loop(nir_block *block)
    return p;
 }
 
-static bool
+static nir_intrinsic_instr *
 pair_loads(nir_intrinsic_instr *first, nir_intrinsic_instr *second)
 {
    if (first->src[0].ssa != second->src[0].ssa ||
        first->src[1].ssa != second->src[1].ssa ||
        nir_intrinsic_access(first) != nir_intrinsic_access(second))
-      return false;
+      return NULL;
 
    bool reverse = offset_B(first) > offset_B(second);
    nir_intrinsic_instr *lo = reverse ? second : first;
    nir_intrinsic_instr *hi = reverse ? first : second;
-   int n = lo->def.num_components;
+   unsigned lo_n = lo->def.num_components;
+   unsigned hi_n = hi->def.num_components;
+   unsigned total = lo_n + hi_n;
 
-   /* Complete a pair or vec4 at a naturally aligned displacement. Do not
-    * read padding or extend the access beyond either original field.
-    */
-   if (hi->def.num_components != 1 || offset_B(lo) % (4 * (n + 1)) ||
-       offset_B(hi) != offset_B(lo) + 4 * n)
-      return false;
+   /* Complete a naturally aligned vec2 (8B) or vec3/vec4 (16B) load without
+    * reading padding or crossing a 16-byte boundary. */
+   int align_B = total == 2 ? 8 : 16;
+   if (total > 4 || (offset_B(lo) & (align_B - 1)) != 0 ||
+       offset_B(hi) != offset_B(lo) + 4 * (int)lo_n)
+      return NULL;
 
    nir_builder b = nir_builder_at(nir_before_instr(&first->instr));
-   nir_def *vec = nir_load_agx(&b, n + 1, 32, lo->src[0].ssa, lo->src[1].ssa,
+   nir_def *vec = nir_load_agx(&b, total, 32, lo->src[0].ssa, lo->src[1].ssa,
                                .access = nir_intrinsic_access(lo),
                                .base = nir_intrinsic_base(lo),
                                .format = PIPE_FORMAT_R32_UINT);
-   nir_def_rewrite_uses(&lo->def, nir_trim_vector(&b, vec, n));
-   nir_def_rewrite_uses(&hi->def, nir_channel(&b, vec, n));
+   nir_def_rewrite_uses(&lo->def, nir_trim_vector(&b, vec, lo_n));
+   nir_def *hi_val = hi_n == 1 ? nir_channel(&b, vec, lo_n)
+                               : nir_channels(&b, vec, BITFIELD_RANGE(lo_n, hi_n));
+   nir_def_rewrite_uses(&hi->def, hi_val);
    nir_instr_remove(&lo->instr);
    nir_instr_remove(&hi->instr);
-   return true;
+   return nir_instr_as_intrinsic(nir_def_instr(vec));
 }
+
+struct recent_record_load {
+   nir_intrinsic_instr *load;
+   uint32_t pos;
+};
 
 static bool
 pair_impl(nir_function_impl *impl)
@@ -79,11 +88,13 @@ pair_impl(nir_function_impl *impl)
       if (!enclosing_loop(block))
          continue;
 
-      /* Keep both reads on exactly the same paths. Bound the search to
-       * the last 16 eligible fields to limit compile time on unrolled code.
-       */
-      nir_intrinsic_instr *recent[16] = {0};
+      /* Keep combined reads on exactly the same paths. Bound the search to
+       * the last 16 eligible fields to limit compile time on unrolled code,
+       * and track block order so chained merges always insert at the earliest
+       * contributing load to preserve SSA dominance. */
+      struct recent_record_load recent[16] = {{0}};
       unsigned next = 0;
+      uint32_t cur_pos = 0;
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -92,17 +103,41 @@ pair_impl(nir_function_impl *impl)
          if (!record_load(load))
             continue;
 
-         bool paired = false;
-         for (unsigned i = 0; i < ARRAY_SIZE(recent); ++i) {
-            if (recent[i] && pair_loads(recent[i], load)) {
-               recent[i] = NULL;
-               paired = true;
-               progress = true;
-               break;
+         nir_intrinsic_instr *cur = load;
+         uint32_t pos = cur_pos++;
+         bool merged_any;
+         do {
+            merged_any = false;
+            for (unsigned i = 0; i < ARRAY_SIZE(recent); ++i) {
+               if (!recent[i].load)
+                  continue;
+               bool recent_earlier = recent[i].pos < pos;
+               nir_intrinsic_instr *first =
+                  recent_earlier ? recent[i].load : cur;
+               nir_intrinsic_instr *second =
+                  recent_earlier ? cur : recent[i].load;
+               nir_intrinsic_instr *combined = pair_loads(first, second);
+               if (combined) {
+                  pos = MIN2(recent[i].pos, pos);
+                  recent[i].load = NULL;
+                  cur = combined;
+                  merged_any = true;
+                  progress = true;
+                  break;
+               }
             }
+         } while (merged_any && cur->def.num_components < 4);
+
+         if (cur->def.num_components < 4) {
+            unsigned slot = next++ % ARRAY_SIZE(recent);
+            for (unsigned i = 0; i < ARRAY_SIZE(recent); ++i) {
+               if (!recent[i].load) {
+                  slot = i;
+                  break;
+               }
+            }
+            recent[slot] = (struct recent_record_load){cur, pos};
          }
-         if (!paired)
-            recent[next++ % ARRAY_SIZE(recent)] = load;
       }
    }
 
