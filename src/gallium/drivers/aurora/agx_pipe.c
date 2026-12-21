@@ -1470,6 +1470,34 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
    agx_dirty_all(ctx);
 }
 
+static bool
+agx_retire_completed_readers(struct agx_context *ctx, struct agx_resource *rsrc)
+{
+   unsigned idx;
+   BITSET_FOREACH_SET(idx, ctx->batches.active, AGX_MAX_BATCHES) {
+      if (agx_batch_uses_bo(&ctx->batches.slots[idx], rsrc->bo))
+         return false;
+   }
+
+   BITSET_FOREACH_SET(idx, ctx->batches.queued, AGX_MAX_BATCHES) {
+      if (agx_batch_uses_bo(&ctx->batches.slots[idx], rsrc->bo))
+         return false;
+   }
+
+   BITSET_DECLARE(submitted, AGX_MAX_BATCHES);
+   BITSET_COPY(submitted, ctx->batches.submitted);
+   BITSET_FOREACH_SET(idx, submitted, AGX_MAX_BATCHES) {
+      struct agx_batch *batch = &ctx->batches.slots[idx];
+      if (!BITSET_TEST(ctx->batches.submitted, idx) ||
+          !agx_batch_uses_bo(batch, rsrc->bo))
+         continue;
+      if (!agx_poll_batch(ctx, batch))
+         return false;
+   }
+
+   return true;
+}
+
 static void
 agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
                     unsigned level,
@@ -1563,10 +1591,30 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
    }
 
    const bool allow_shadow = !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER);
+   const bool try_discard_shadow =
+      allow_shadow && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
+   const bool try_copy_shadow =
+      allow_shadow &&
+      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+      !(usage & TC_TRANSFER_MAP_NO_INVALIDATE) &&
+      rsrc->layout.size_B <= MAX_SHADOW_BYTES &&
+      rsrc->shadowed_bytes < MAX_TOTAL_SHADOW_BYTES;
+
+   /* If only submitted batches reference the resource, retire any that have
+    * already completed on the GPU before allocating a shadow BO, copying
+    * uncached memory on the CPU, and dirtying all context state. Active and
+    * queued readers bail out immediately with zero syscalls. */
+   if ((try_discard_shadow || try_copy_shadow) &&
+       !(agx_device(ctx->base.screen)->debug & AGX_DBG_NOSHADOW) &&
+       !agx_resource_is_shared(rsrc) &&
+       agx_retire_completed_readers(ctx, rsrc)) {
+      rsrc->shadowed_bytes = 0;
+      BITSET_ZERO(rsrc->invalidated_levels);
+      return;
+   }
 
    /* There are readers. Try to invalidate the resource to avoid a sync */
-   if (allow_shadow && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) &&
-       agx_shadow(ctx, rsrc, false))
+   if (try_discard_shadow && agx_shadow(ctx, rsrc, false))
       return;
 
    /* Or try to shadow it */
