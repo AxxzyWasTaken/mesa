@@ -57,6 +57,8 @@ struct ubo_granule_load {
 };
 
 struct ubo_granule_group {
+   nir_block *block;
+   unsigned last_index;
    nir_def *base;
    nir_def *idx; /* NULL for constant-offset groups */
    nir_scalar bound;
@@ -651,8 +653,9 @@ opt_ubo_granule_zero_page_impl(nir_function_impl *impl)
          nir_def *idx = is_dyn ? load->src[1].ssa : NULL;
 
          struct ubo_granule_group *group = NULL;
+         const bool is_preamble = impl->function->is_preamble;
          util_dynarray_foreach(&groups, struct ubo_granule_group *, gp) {
-            if ((*gp)->is_dyn == is_dyn && (*gp)->base == base &&
+            if ((is_preamble || ((*gp)->block == block && instr->index - (*gp)->last_index <= 48u)) && (*gp)->is_dyn == is_dyn && (*gp)->base == base &&
                 (*gp)->idx == idx && (*gp)->granule == granule &&
                 (*gp)->granule_B == granule_B &&
                 scalar_resolved_equal((*gp)->bound, bound)) {
@@ -664,6 +667,8 @@ opt_ubo_granule_zero_page_impl(nir_function_impl *impl)
          }
          if (!group) {
             group = rzalloc(mem_ctx, struct ubo_granule_group);
+            group->block = block;
+            group->last_index = instr->index;
             group->base = base;
             group->idx = idx;
             group->bound = bound;
@@ -681,6 +686,7 @@ opt_ubo_granule_zero_page_impl(nir_function_impl *impl)
             .checks = checks,
          };
          util_dynarray_append(&group->loads, entry);
+         group->last_index = instr->index;
          group->total_checks += nchecks;
       }
    }

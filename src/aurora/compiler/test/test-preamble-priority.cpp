@@ -671,3 +671,75 @@ TEST_F(PreamblePriority, AGX3CPreamble480RollbackHeuristic)
    expanded.ra_spill_ops = 32;
    EXPECT_FALSE(agx_agx3c_preamble_480_should_rollback(&base, &expanded));
 }
+
+TEST_F(PreamblePriority, SurvivingBranchInsideLoopBeatsOuterColdAndPreLoop)
+{
+   auto spec_ubo = [](nir_builder *b, unsigned comps, unsigned off) {
+      return nir_load_ubo(b, comps, 32, nir_imm_int(b, 0), nir_imm_int(b, off),
+                          .access = ACCESS_CAN_SPECULATE,
+                          .align_mul = 4, .range = 1 << 16);
+   };
+
+   /* Inside a loop, a surviving branch gets /2 instead of /8 so its loop-scaled
+    * weight (8 / 2 = 4.0) lets vec4 loads (benefit/size 1.5) beat unconditional
+    * pre-loop vec2 loads (weight 1.0, benefit/size 0.75); with /8 they would
+    * drop to 0.375 and lose. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "loop_if_vs_preloop");
+      nir_def *cond = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+
+      for (unsigned i = 0; i < 150; ++i)
+         consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
+
+      nir_push_loop(&b);
+      nir_push_if(&b, cond);
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, spec_ubo(&b, 4, 16 * (i + 1)));
+      nir_pop_if(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_loads(b.shader, 2), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Unconditional loop-body loads (weight 8.0) still beat a loop-internal
+    * surviving branch (weight 4.0) of the same width under saturated preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "loop_uncond_vs_if");
+      nir_def *cond = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+
+      nir_push_loop(&b);
+      nir_push_if(&b, cond);
+      for (unsigned i = 0; i < 150; ++i)
+         consume(&b, spec_ubo(&b, 2, 4096 + 8 * i));
+      nir_pop_if(&b, NULL);
+      for (unsigned i = 0; i < 8; ++i)
+         consume(&b, spec_ubo(&b, 2, 16 + 8 * i));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      /* All 8 unconditional loop loads (offsets 16..72) must be hoisted. */
+      unsigned uncond_left = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                nir_src_as_uint(intr->src[1]) >= 16 && nir_src_as_uint(intr->src[1]) < 1024)
+               uncond_left++;
+         }
+      }
+      EXPECT_EQ(uncond_left, 0u);
+      EXPECT_GT(main_loads(b.shader, 2), 0u);
+      ralloc_free(b.shader);
+   }
+}

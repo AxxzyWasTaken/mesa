@@ -404,13 +404,23 @@ execution_weight(nir_block *block, const void *data)
    const struct preamble_weight_ctx *wctx = data;
    if (!wctx)
       return weight;
+   bool in_loop = false;
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop) {
+         in_loop = true;
+         break;
+      }
+   }
+   bool past_loop = false;
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
       if (node == wctx->top_level_guard)
          continue;
-      if (is_branch(wctx->branches, node))
-         weight /= 8.0f;
-      else if (node->type == nir_cf_node_loop)
+      if (node->type == nir_cf_node_loop) {
          weight *= 8.0f;
+         past_loop = true;
+      } else if (is_branch(wctx->branches, node)) {
+         weight /= (in_loop && !past_loop) ? 2.0f : 8.0f;
+      }
    }
    return MIN2(weight, 64.0f);
 }

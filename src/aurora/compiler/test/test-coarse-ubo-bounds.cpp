@@ -1660,4 +1660,99 @@ TEST(CoarseUboBounds, UboGranuleZeroPageSkipsUnreachableBlocks)
    ralloc_free(b.shader);
 }
 
+
+TEST(UboGranuleZeroPage, NonPreambleLimitsGranuleGroupSpan)
+{
+   auto make_two_load_shader = [](bool is_preamble, unsigned gap_ops,
+                                  bool cross_block) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "granule span");
+      if (is_preamble)
+         b.impl->function->is_preamble = true;
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, root, nir_imm_int(&b, 0),
+         .access = (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                              ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *bound = nir_channel(&b, desc, 2);
+      nir_def *v0 = nir_load_constant_agx(
+         &b, 1, 32, base, nir_imm_int(&b, 0),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *acc = nir_bounds_agx(&b, v0, nir_imm_int(&b, 4), bound);
+      if (cross_block) {
+         nir_push_if(&b, nir_ine_imm(&b, acc, 0));
+         nir_def *v1 = nir_load_constant_agx(
+            &b, 1, 32, base, nir_imm_int(&b, 1),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE |
+                                                 ACCESS_UBO_GRANULE_64_AGX),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+         nir_def *c1 = nir_bounds_agx(&b, v1, nir_imm_int(&b, 8), bound);
+         nir_store_global(&b, c1, nir_load_preamble(&b, 1, 64, .base = 8),
+                          .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      } else {
+         for (unsigned i = 0; i < gap_ops; ++i)
+            acc = nir_iadd_imm(&b, acc, 1);
+         nir_def *v1 = nir_load_constant_agx(
+            &b, 1, 32, base, nir_imm_int(&b, 1),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE |
+                                                 ACCESS_UBO_GRANULE_64_AGX),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+         nir_def *c1 = nir_bounds_agx(&b, v1, nir_imm_int(&b, 8), bound);
+         nir_store_global(&b, nir_iadd(&b, acc, c1),
+                          nir_load_preamble(&b, 1, 64, .base = 8),
+                          .align_mul = 4);
+      }
+      return b.shader;
+   };
+
+   /* Non-preamble: distant loads (>48 instrs) or cross-block loads stay split
+    * so the zero-page base select is not stretched across long live ranges. */
+   {
+      nir_shader *s = make_two_load_shader(false, 60, false);
+      bool p = false;
+      NIR_PASS(p, s, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_FALSE(p);
+      nir_validate_shader(s, "non-preamble long span");
+      ralloc_free(s);
+   }
+   {
+      nir_shader *s = make_two_load_shader(false, 0, true);
+      bool p = false;
+      NIR_PASS(p, s, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_FALSE(p);
+      nir_validate_shader(s, "non-preamble cross block");
+      ralloc_free(s);
+   }
+   /* Non-preamble local loads (same block, <=48 instrs) still collapse. */
+   {
+      nir_shader *s = make_two_load_shader(false, 8, false);
+      bool p = false;
+      NIR_PASS(p, s, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_TRUE(p);
+      nir_validate_shader(s, "non-preamble local");
+      ralloc_free(s);
+   }
+   /* Preamble functions are uniform/single-lane and still collapse across spans. */
+   {
+      nir_shader *s = make_two_load_shader(true, 60, false);
+      bool p = false;
+      NIR_PASS(p, s, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_TRUE(p);
+      nir_validate_shader(s, "preamble long span");
+      ralloc_free(s);
+   }
+}
+
 } // namespace
