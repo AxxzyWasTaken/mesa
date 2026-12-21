@@ -14752,6 +14752,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                .levels = rt->layout.levels,
                .user_B = rt->layout.user_B,
                .driver_B = rt->layout.driver_B,
+               .split_scs = rt->split_scs,
             };
             m5_hw_ptr = &m5_hw;
          }

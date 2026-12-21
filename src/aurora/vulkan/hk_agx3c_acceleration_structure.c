@@ -864,6 +864,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          .job_count = args->node_bound,
          .counts = args->state,
          .leaf_bound = args->leaf_bound,
+         .flags = agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u,
       };
       vk_common_CmdPushConstants(command_buffer, layout[stage],
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1990,6 +1991,7 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    const struct hk_m5_leaf_batch_args nodes = {
       .tasks = hk_pool_upload(cmd, tasks, count * sizeof(*tasks), 8),
       .bases = bases.gpu, .count = count,
+      .flags = agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u,
    };
    free(tasks);
    result = nodes.tasks ? get_pipeline_spv(dev, "hk-agx3-node-encode-batched",

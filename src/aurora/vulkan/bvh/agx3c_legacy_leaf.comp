@@ -179,7 +179,8 @@ quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
  * exponent. Clears `ok` when the bounds do not fit. */
 uint64_t
 root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
-          vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
+          uint aabb_kind, vec3 base, uvec3 exponent, vec3 lo, vec3 hi,
+          inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
@@ -187,11 +188,11 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    uint word = 0u;
    uint high = 0u;
    /* Word0 bits 5..7 select record stride (class 5 = 64B triangle, class 7 =
-    * 128B instance, class 4 = 48B AABB). Non-QTB leaves have slot capacity 0
-    * and must use indexed lane mode (bit 0); count mode rejects capacity 0
-    * and breaks multi-AABB clusters. */
+    * 128B instance, class 4 = 48B AABB). On M5, non-QTB AABB leaves use
+    * indexed lane mode (0x81); on AGX3D (G18G / M6), hardware requires
+    * count mode (0x80) and skips 0x81 leaves. */
    if (t == 0)
-      word = (instances ? 0xe1u : aabbs ? 0x81u : 0xa0u) |
+      word = (instances ? 0xe1u : aabbs ? aabb_kind : 0xa0u) |
              (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
       word = floatBitsToUint(base[t - 1u]) >> 16;
@@ -370,6 +371,7 @@ main()
    args.status = task.status;
    args.counts = 0ul;
    args.leaf_bound = 0u;
+   args.flags = batch.flags;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
@@ -525,11 +527,13 @@ main()
    vec3 base, qbase = vec3(0);
    uvec3 exponent, qexp = uvec3(0);
    uint64_t my_root = 0ul;
+   uint aabb_kind =
+      (args.flags & HK_M5_LEAF_FLAG_G18_AABB) != 0u ? 0x80u : 0x81u;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
       if (ok)
          my_root = root_word(lane, count, kind, type0, DEREF(job).child_slot,
-                             base, exponent, my_lo, my_hi, ok);
+                             aabb_kind, base, exponent, my_lo, my_hi, ok);
       if (leaf && lane < count) {
          /* A QTB block that does not fit fails the node even when its root
           * does not. */

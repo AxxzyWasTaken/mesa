@@ -415,6 +415,17 @@ agx_compute_ray_query(const struct agx_device *dev)
    return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
 }
 
+/* Whether HAL400 (G18) compute commands may carry Gen2 ray-query SCS storage
+ * alongside G18_COMPUTE_RESOURCES. Kernels before the HAL400 compute ray-query
+ * support advertise COMPUTE_RAY_QUERY and G18_COMPUTE_RESOURCES but refuse the
+ * combined packet with EINVAL; require the dedicated capability bit so G18
+ * keeps falling back to software traversal on older kernels. */
+bool
+agx_g18_compute_ray_query(const struct agx_device *dev)
+{
+   return agx_aurora_v2_g18_compute_ray_query(dev);
+}
+
 static int
 agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                       uint32_t count, bool quiet_einval, bool *vm_failed_out)

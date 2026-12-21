@@ -4534,6 +4534,8 @@ struct hk_rt_stack_replay {
    uint32_t threadgroup_memory_size_B;
    uint8_t usc_clusters;
    bool uses_resource_info_query;
+   bool uses_ray_traversal;
+   bool ray_traversal_depth_nonzero;
    struct agx3_compute_direct_grid direct;
    uint32_t word0_and;
    uint32_t word0_or;

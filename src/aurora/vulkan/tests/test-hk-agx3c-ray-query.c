@@ -410,7 +410,9 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {
-      .dev = {.chip = chip, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .dev = {.chip = chip,
+              .encoding = AGX_ISA_ENCODING_AGX3C,
+              .emit_agx3d = agx_chip_is_agx3d(chip)},
       .no_preamble = true,
    };
    struct agx_shader_part part = {0};
@@ -436,13 +438,18 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
       .usc_clusters = 1,
    };
    struct agx3_g17p_graphics_program program;
-   CHECK(agx3_g17g_compute_program_generate(chip, &desc, &program));
+   if (agx_chip_is_agx3d(chip))
+      CHECK(agx3_g18g_compute_program_generate(&desc, &program));
+   else
+      CHECK(agx3_g17g_compute_program_generate(chip, &desc, &program));
    CHECK(program.length > 0);
    const unsigned threads =
       agx_occupancy_for_register_count(part.info.nr_gprs).max_threads;
    printf("callback %s (%s): %u bytes, %u registers (t%u), scratch=%u, "
           "spills=%u, %u entry bytes\n",
-          name, chip == AGX_CHIP_G17C ? "g17c" : "g17s",
+          name,
+          chip == AGX_CHIP_G18G ? "g18g" :
+          chip == AGX_CHIP_G17C ? "g17c" : "g17s",
           part.info.main_size, part.info.nr_gprs, threads,
           part.info.scratch_size, part.info.ra_spill_ops, program.length);
    if (!strcmp(name, "tri")) {
@@ -4740,6 +4747,10 @@ main(void)
       .driver_end = driver_end,
       .user_start = hw.user_start,
    };
+   struct hk_m5_rt_hw_config hw_g18 = hw;
+   hw_g18.split_scs = true;
+   struct hk_m5_rt rt_g18 = rt;
+   rt_g18.split_scs = true;
    glsl_type_singleton_init_or_ref();
    bool ok = check_committed_result(&hw, 0) && check_committed_result(&hw, 1) &&
              check_committed_result(&hw, 2) &&
@@ -4747,6 +4758,7 @@ main(void)
              check_committed_scs(&hw, 2) && check_committed_scs(&hw, 3) &&
              check(false, NULL) && check(true, NULL) &&
              check(false, &hw) && check(true, &hw) &&
+             check(false, &hw_g18) && check(true, &hw_g18) &&
              check_owner_guard(&hw) &&
              check_workgroup_clique_fallback(&hw) &&
              check_hit_payload_no_loop_carry(&hw) &&
@@ -4813,7 +4825,10 @@ main(void)
              check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
-             check_callback("nop", hk_m5_rt_build_nop_program(&rt));
+             check_callback("nop", hk_m5_rt_build_nop_program(&rt)) &&
+             check_callback_chip("tri-g18", AGX_CHIP_G18G, hk_m5_rt_build_tri_program(&rt_g18)) &&
+             check_callback_chip("aabb-g18", AGX_CHIP_G18G, hk_m5_rt_build_aabb_program(&rt_g18)) &&
+             check_callback_chip("nop-g18", AGX_CHIP_G18G, hk_m5_rt_build_nop_program(&rt_g18));
    glsl_type_singleton_decref();
    if (!ok)
       return 1;

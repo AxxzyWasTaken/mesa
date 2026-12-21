@@ -756,6 +756,7 @@ bool agx_probe_high_priority(struct agx_device *dev);
 bool agx_device_vm_failed(struct agx_device *dev);
 const int32_t *agx_vm_status_word(struct agx_device *dev);
 bool agx_compute_ray_query(const struct agx_device *dev);
+bool agx_g18_compute_ray_query(const struct agx_device *dev);
 
 int agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd);
 int agx_export_sync_file(struct agx_device *dev, struct agx_bo *bo);

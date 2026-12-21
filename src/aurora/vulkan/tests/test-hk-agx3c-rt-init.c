@@ -381,6 +381,27 @@ check_m5_rt_init_va_and_nulls(void)
    dev.dev.chip = AGX_CHIP_G17P;
    CHECK(!hk_m5_rt_supported(&dev.dev));
 
+   /* G18G (AGX3D) requires COMPUTE_RAY_QUERY, G18_COMPUTE_RESOURCES, and
+    * G18_COMPUTE_RAY_QUERY (so older kernels advertising only the first two
+    * keep falling back to software traversal). */
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.dev.params.features = 0;
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY |
+                             DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   dev.dev.params.features = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   aurora.info.feat_compat = 0;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   aurora.info.feat_compat = DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   /* Both old bits without DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY: must stay
+    * disabled to preserve software fallback on older kernels. */
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY |
+                             DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY;
+   CHECK(hk_m5_rt_supported(&dev.dev));
+
    CHECK(hk_m5_rt_init(NULL) == VK_ERROR_INITIALIZATION_FAILED);
    hk_m5_rt_finish(NULL);
    CHECK(hk_m5_rt_build_tri_program(NULL) == NULL);
@@ -542,6 +563,25 @@ main(int argc, char **argv)
    init_m5_dev(&dev, true, true);
    CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
    CHECK(dev.m5_rt.enabled);
+   CHECK(!dev.m5_rt.split_scs);
+   CHECK(fake_bo_live == 3);
+   hk_m5_rt_finish(&dev);
+   CHECK(!dev.m5_rt.enabled);
+   CHECK(fake_bo_live == 0);
+
+   /* G18G (AGX3D) happy path: sets split_scs, compiles & transcodes entries. */
+   reset_fakes(0, 0, false);
+   init_m5_dev(&dev, false, true);
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   struct agx_aurora_v2_state g18_aurora = {
+      .info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY |
+                          DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY,
+   };
+   dev.dev.aurora_v2 = &g18_aurora;
+   CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
+   CHECK(dev.m5_rt.enabled);
+   CHECK(dev.m5_rt.split_scs);
    CHECK(fake_bo_live == 3);
    hk_m5_rt_finish(&dev);
    CHECK(!dev.m5_rt.enabled);

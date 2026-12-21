@@ -1754,7 +1754,8 @@ hk_g17p_compute_uniform_ranges_ex(
    bool has_non_fast_dma = false;
    size_t count = 1;
    if (texture_pointers) {
-      const unsigned texture_uniform = agx_chip_g17_m5(chip) &&
+      const unsigned texture_uniform =
+         (agx_chip_g17_m5(chip) || agx_chip_is_agx3d(chip)) &&
          (root_uniform == 48 || root_uniform == 164 || root_uniform == 176) ? root_uniform - 8 :
          root_uniform >= 168 ? 168 : 0;
       ranges[count++] = (struct agx3_ioto_uniform_range){
@@ -5527,7 +5528,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size) ||
        (!g18 && agx_is_indirect(grid)) ||
        (g18_indirect && (!grid.ptr || sparse_indirect)) ||
-       s->b.info.uses_ray_traversal ||
+       (s->b.info.uses_ray_traversal && (!g18 || !dev->m5_rt.enabled)) ||
        (g18 && (s->b.info.nr_preamble_gprs ||
                 (scratch_bytes && !agx_g18_compute_resources(&dev->dev)) ||
                 scratch_bytes > max_spill ||
@@ -5742,6 +5743,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
+   const bool g18_hw_rq = g18 && s->b.info.uses_ray_traversal && dev->m5_rt.enabled;
+   if (g18_hw_rq) {
+      if (!dev->m5_rt.as_table_uniform) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      hk_cmd_buffer_retain_bo(cmd, dev->m5_rt.as_table_uniform);
+   }
 
    const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
    const uint32_t threadgroup_bytes =
@@ -5838,7 +5847,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                }
                launch_desc.program_va = program_t.gpu;
                if (!agx3_cdm_direct_template_sources_compute(
-                      s->b.info.uses_resource_info_query, false, false,
+                      s->b.info.uses_resource_info_query,
+                      s->b.info.uses_ray_traversal,
+                      s->b.info.ray_traversal_depth_nonzero,
                       &launch_desc.launch_sources) ||
                    !agx3_g17g_native_compute_program_bind(&launch_desc,
                                                           &launch)) {
@@ -5867,6 +5878,17 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (!ranges_ok) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
+      }
+      if (g18_hw_rq) {
+         if (range_count >= ARRAY_SIZE(ranges)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         ranges[range_count++] = (struct agx3_ioto_uniform_range){
+            .start_halfs = HK_M5_RT_UNIFORM_BASE,
+            .size_halfs = HK_M5_RT_UNIFORM_HALFS,
+            .address = dev->m5_rt.as_table_uniform->va->addr,
+         };
       }
       struct agx3_g17p_graphics_program_desc desc = {
          .shader_va = shader_va,
@@ -5983,6 +6005,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             rt_replay->usc_clusters = desc.usc_clusters;
             rt_replay->uses_resource_info_query =
                s->b.info.uses_resource_info_query;
+            rt_replay->uses_ray_traversal = s->b.info.uses_ray_traversal;
+            rt_replay->ray_traversal_depth_nonzero =
+               s->b.info.ray_traversal_depth_nonzero;
          }
       }
 
@@ -6030,7 +6055,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       if (!generated ||
           !agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
-                                                    false, false, &launch_desc.launch_sources) ||
+                                                    s->b.info.uses_ray_traversal,
+                                                    s->b.info.ray_traversal_depth_nonzero,
+                                                    &launch_desc.launch_sources) ||
           !agx3_g17g_native_compute_program_bind(&launch_desc, &launch)) {
          free(g18_tmpl);
          free(rt_replay);
@@ -6191,8 +6218,15 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          : cs == cmd->current_cs.post_gfx ? &cmd->current_cs.post_gfx
                                           : &cmd->current_cs.cs;
       void *tmpl_cpu = NULL;
-      if (hk_g18_emit_indirect_launch(cmd, target, &launch, grid, local_size,
-                                      &target_res, &tmpl_cpu) &&
+      const bool ind_ok = hk_g18_emit_indirect_launch(
+         cmd, target, &launch, grid, local_size, &target_res, &tmpl_cpu);
+      if (ind_ok) {
+         (*target)->m5_native_rq |= s->b.info.uses_ray_traversal;
+         (*target)->m5_max_workgroup_threads =
+            MAX2((*target)->m5_max_workgroup_threads,
+                 agx_workgroup_threads(local_size));
+      }
+      if (ind_ok &&
           unlikely(tmpl_cpu && !internal && !cmd->in_meta &&
                    cmd->state.cs.shader &&
                    cmd->state.cs.shader->late_desc_lazy_twin &&
@@ -6367,6 +6401,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .local_size = {local_size.x, local_size.y, local_size.z},
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
+      cs->m5_native_rq |= s->b.info.uses_ray_traversal;
+      cs->m5_max_workgroup_threads =
+         MAX2(cs->m5_max_workgroup_threads, agx_workgroup_threads(local_size));
       /* Launch-count cap only (the rel30 code cap is retired: the gate
        * showed generation streams never approach the code boundary).
        * Simultaneous-use RT global-stack launches also seal into a dedicated
@@ -6524,7 +6561,8 @@ hk_g18_materialize_rt_stack_launch(
    };
    struct agx3_compute_program launch;
    if (!agx3_cdm_direct_template_sources_compute(
-          replay->uses_resource_info_query, false, false,
+          replay->uses_resource_info_query, replay->uses_ray_traversal,
+          replay->ray_traversal_depth_nonzero,
           &launch_desc.launch_sources) ||
        !agx3_g17g_native_compute_program_bind(&launch_desc, &launch))
       return false;
@@ -10906,8 +10944,8 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
       count = 1;
       if (texture_pointers) {
          const unsigned texture_uniform =
-            m5 && (root_uniform == 48 || root_uniform == 164 ||
-                   root_uniform == 176)
+            (m5 || g18) && (root_uniform == 48 || root_uniform == 164 ||
+                            root_uniform == 176)
                ? root_uniform - 8
                : root_uniform >= 168 ? 168 : 0;
          ranges[count++] = (struct agx3_ioto_uniform_range){
@@ -11006,6 +11044,17 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
       out->m5_shared_B = desc.threadgroup_memory_size_B;
       out->m5_threads = local_size[0] * local_size[1] * local_size[2];
    } else if (g18) {
+      if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+         if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
+            return false;
+         ranges[count++] = (struct agx3_ioto_uniform_range){
+            .start_halfs = HK_M5_RT_UNIFORM_BASE,
+            .size_halfs = HK_M5_RT_UNIFORM_HALFS,
+            .address = dev->m5_rt.as_table_uniform->va->addr,
+         };
+         hk_lazy_twin_patch_retain_bo(alloc, dev->m5_rt.as_table_uniform);
+      }
+
       const uint32_t main_scratch =
          MAX2(s->b.info.scratch_size, linked->b.scratch_size);
       const uint32_t spectpr_scratch =
@@ -11077,7 +11126,8 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          .shader_va = shader_va,
       };
       if (!agx3_cdm_direct_template_sources_compute(
-             s->b.info.uses_resource_info_query, false, false,
+             s->b.info.uses_resource_info_query, s->b.info.uses_ray_traversal,
+             s->b.info.ray_traversal_depth_nonzero,
              &launch_desc.launch_sources) ||
           !agx3_g17g_native_compute_program_bind(&launch_desc, &launch))
          return false;

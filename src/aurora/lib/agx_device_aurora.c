@@ -1062,6 +1062,13 @@ agx_aurora_v2_compute_ray_query(const struct agx_device *dev)
                              DRM_AURORA_FEAT_COMPUTE_RAY_QUERY);
 }
 
+bool
+agx_aurora_v2_g18_compute_ray_query(const struct agx_device *dev)
+{
+   return dev->aurora_v2 && (dev->aurora_v2->info.feat_compat &
+                             DRM_AURORA_FEAT_G18_COMPUTE_RAY_QUERY);
+}
+
 struct agx_aurora_v2_helper_sub {
    struct drm_aurora_sub_hdr hdr;
    struct drm_aurora_scratch_helper stages[2];

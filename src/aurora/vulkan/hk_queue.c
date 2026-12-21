@@ -8224,6 +8224,8 @@ check_ts_aliases:
                    queue->sync.exact_prior ? cmd.prior_vdm : 0,
                    queue->sync.exact_prior ? cmd.prior_cdm : 0,
                    &cs->g18_compute_resources, &g18, &g18_header.size)) {
+               if (cs->m5_native_rq && dev->m5_rt.enabled)
+                  hk_m5_rt_fill_compute(dev, &g18.base);
                /* Kernels advertising DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES
                 * accept the 264-byte payload carrying the versioned resource
                 * suffix, preserving exact prior ordinals when

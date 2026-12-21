@@ -121,6 +121,19 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_S10_COMMITTED       (1u << 16)
 #define HK_M5_RT_S10_NEW_COMMITTED   (1u << 17)
 #define HK_M5_RT_S10_VISIBILITY_ONLY (1u << 18)
+/* Split-SCS (AGX3D / G18G) dual-slot s6 tracking: 0 = slot 0 holds the
+ * hardware-frozen committed instance pointer, 1 = slot 1 holds it. */
+#define HK_M5_RT_S10_S6_SAVED_SLOT1  (1u << 19)
+
+/* Split-SCS per-ray storage offsets on AGX3D (G18G, 64 cliques, levels = 1):
+ *   Array A (0x18000, 16 B/lane): {0, admit_tmax, tmin, cull_mask}
+ *   Array B (0x20000, 64 B/lane): +0x00 world ray, +0x20 object-space ray
+ *   s6      (0x40000, 16 B/lane): dual-slot 64-bit instance pointers */
+#define HK_M5_RT_G18_A_BASE_B        0x18000u
+#define HK_M5_RT_G18_A_TMAX_B        0x18004u
+#define HK_M5_RT_G18_B_BASE_B        0x20000u
+#define HK_M5_RT_G18_B_OBJ_OFF_B     0x20u
+#define HK_M5_RT_G18_S6_BASE_B       0x40000u
 
 #define HK_M5_RT_CAND_FRONTFACE     (1u << 0)
 #define HK_M5_RT_CAND_IS_AABB       (1u << 1)
@@ -177,6 +190,9 @@ struct hk_m5_rt_layout {
 
 struct hk_m5_rt {
    bool enabled;
+   /* AGX3D (G18G / M6) uses split SCS per-ray arrays (A/B/dual-slot s6) and
+    * 2-bit action return tokens in s1[slane]. */
+   bool split_scs;
    struct hk_m5_rt_layout layout;
    uint64_t scs_layout;
    uint32_t auxiliary_pages;

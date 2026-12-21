@@ -28637,3 +28637,95 @@ TEST_F(AGX3PackBinary, NestedLoopAlwaysFalseWhileCompiles)
       }
    }
 }
+
+/* G18G compute shaders using hardware ray traversal reserve u0..u39 and place
+ * the texture/image descriptor heap at g17p_texture_uniform_base = 40. Verify
+ * that texture fetch, texture sample, and storage image write all honor a
+ * non-zero heap uniform base instead of hardcoding u0. */
+TEST_F(AGX3PackBinary, G18GTextureAndImageWriteHonorHeapUniformBase)
+{
+   auto pack_fetch = [&](uint16_t base) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.g17p_texture_uniform_base = base;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+
+      agx_index coords = agx_register(8, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_index dst = agx_register(0, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 6);
+      I->dest[0] = dst;
+      I->src[0] = coords;
+      I->src[1] = agx_immediate(0);
+      I->src[2] = agx_immediate(0);
+      I->src[3] = agx_immediate(0);
+      I->src[4] = agx_immediate(0);
+      I->src[5] = agx_null();
+      I->dim = AGX_DIM_2D;
+      I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      I->mask = 0xf;
+      agx_builder_insert(&b->cursor, I);
+      agx_stop(b);
+      return pack(b);
+   };
+
+   auto pack_sample = [&](uint16_t base) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.g17p_texture_uniform_base = base;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+
+      agx_index coords = agx_register(8, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_index dst = agx_register(0, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *I = agx_texture_sample_to(
+         b, dst, coords, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 0xf;
+      agx_stop(b);
+      return pack(b);
+   };
+
+   auto pack_image_write = [&](uint16_t base) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.g17p_texture_uniform_base = base;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+
+      agx_index data = agx_register(0, AGX_SIZE_32);
+      data.channels_m1 = 3;
+      agx_index coords = agx_register(8, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_image_write(b, data, coords, agx_immediate(0), agx_immediate(0),
+                      agx_immediate(0), AGX_DIM_2D, false);
+      agx_stop(b);
+      return pack(b);
+   };
+
+   const auto fetch0 = pack_fetch(0);
+   const auto fetch40 = pack_fetch(40);
+   ASSERT_FALSE(fetch0.empty());
+   ASSERT_FALSE(fetch40.empty());
+   EXPECT_NE(fetch0, fetch40);
+
+   const auto sample0 = pack_sample(0);
+   const auto sample40 = pack_sample(40);
+   ASSERT_FALSE(sample0.empty());
+   ASSERT_FALSE(sample40.empty());
+   EXPECT_NE(sample0, sample40);
+
+   const auto write0 = pack_image_write(0);
+   const auto write40 = pack_image_write(40);
+   ASSERT_FALSE(write0.empty());
+   ASSERT_FALSE(write40.empty());
+   EXPECT_NE(write0, write40);
+}

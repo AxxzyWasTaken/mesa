@@ -2102,7 +2102,8 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                         bool image_read_bank0, bool g18g,
                         bool g18g_rotated_fetch,
                         uint16_t ms_array_scratch, bool pixel_entry,
-                        uint32_t *pixel_entry_offset, const char **why)
+                        uint32_t *pixel_entry_offset,
+                        uint16_t heap_uniform_base, const char **why)
 {
    const bool split = I->agx3_split_coords;
    const unsigned source_count = agx3_fetch_nr_srcs(I);
@@ -2505,6 +2506,7 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
    }
 
    const struct agx3_tex_fetch_desc d = {
+      .heap_uniform_base = heap_uniform_base,
       .dest = I->dest[0].value,
       .coord = g18g_array ? g18g_array_base + AGX3_TEX_G18G_ARRAY_X
                : g18g_ms ? AGX3_TEX_G18G_ARRAY_X
@@ -2576,7 +2578,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
       const bool encoded = agx3_emit_texture_fetch_g17g(emission, enc, I, slot, wait_mask,
           final, stage_coordinates, separate_write_coords, image_read_bank0,
           g18g, g18g_rotated_fetch, ms_array_scratch, pixel_entry,
-          pixel_entry_offset, &why);
+          pixel_entry_offset, heap_uniform_base, &why);
       if (!encoded && (agx_compiler_debug & (AGX_DBG_SHADERS | AGX_DBG_REFUSE)))
          fprintf(stderr, "AGX3 fetch refused: %s (g18=%u stage=%u slot=%u scratch=%u)\n",
                  why, g18g, stage_coordinates, slot, ms_array_scratch);
@@ -3381,6 +3383,7 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
                                    struct agx3_staging_banks *banks,
                                    uint16_t bank_floor,
                                    uint16_t bank_limit,
+                                   uint16_t heap_uniform_base,
                                    uint16_t *outstanding)
 {
    /* Native fragment references318/433 use the same typed IMGWCI layout.
@@ -3492,7 +3495,7 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
       .image_kind = immediate_index ? AGX3_TEX_OPERAND_IMMEDIATE :
                     register_index ? AGX3_TEX_OPERAND_REGISTER :
                                      AGX3_TEX_OPERAND_UNIFORM,
-      .uniform_base = uniform_heap ? I->src[3].value : 0,
+      .uniform_base = uniform_heap ? I->src[3].value : heap_uniform_base,
       .image_kill = register_index && (index.discard || index.kill),
    };
 
@@ -3863,7 +3866,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                          uint8_t native_coord_slot,
                          const uint16_t cem_scratch[3], bool vertex_stage,
                          bool compute_stage, uint16_t array_scratch,
-                         uint16_t lod_relay, bool g18g, const char **why)
+                         uint16_t lod_relay, bool g18g,
+                         uint16_t heap_uniform_base, const char **why)
 {
    const bool explicit_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN;
    const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
@@ -4716,6 +4720,7 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    const struct agx3_tex_sample_desc d = {
       /* The tex core's G18G sample forms (agx3_tex_sample_desc::g18g). */
       .g18g = g18g,
+      .heap_uniform_base = heap_uniform_base,
       .dest = I->dest[0].value,
       .coord = coord,
       .width = I->dest[0].size == AGX_SIZE_32 ? AGX3_TEX_W32 : AGX3_TEX_W16,
@@ -4834,7 +4839,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       return agx3_emit_texture_sample_g17g(emission, enc, I, slot, wait_mask, final,
           sample_group_nonterminal, sample_group_end, pixel_entry,
           pixel_entry_offset, native_coord_slot, cem_scratch, vertex_stage, compute_stage, array_scratch,
-          g17g_lod_relay, g18g, NULL);
+          g17g_lod_relay, g18g, heap_uniform_base, NULL);
 
    const bool published = agx_texture_resource(I) != 0;
    const bool scalar_cube = I->agx3_cube_scalar_coords;
@@ -17969,7 +17974,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                     emission, enc, I, wait, ctx->stage, &staging_banks,
                     g18g_image_write_floor,
                     g18g_compact_image_banks ? 16 : AGX3_STAGED_WRITE_LIMIT,
-                    &outstanding))
+                    ctx->key->g17p_texture_uniform_base, &outstanding))
                AGX3_REFUSE(I);
             /* Every write holds a sixteen-half bank; the first, in bank 0,
              * reserves 16 halves (specTPR f22 8, native kick 19 6: a

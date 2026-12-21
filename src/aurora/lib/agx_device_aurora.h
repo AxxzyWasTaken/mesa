@@ -111,6 +111,7 @@ void agx_aurora_v2_close_device(struct agx_device *dev);
 bool agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error);
 const int32_t *agx_aurora_v2_vm_status_word(struct agx_device *dev);
 bool agx_aurora_v2_compute_ray_query(const struct agx_device *dev);
+bool agx_aurora_v2_g18_compute_ray_query(const struct agx_device *dev);
 bool agx_aurora_v2_has_progress_timeline(const struct agx_device *dev);
 bool agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
                                             uint32_t queue_id,

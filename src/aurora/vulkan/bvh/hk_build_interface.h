@@ -403,7 +403,7 @@ struct hk_m5_leaf_batch_args {
    REF(hk_m5_leaf_task) tasks;
    REF(uint32_t) bases;
    uint32_t count;
-   uint32_t padding;
+   uint32_t flags;
 };
 
 /* Direct-to-native in-place M5 triangle BLAS refit
@@ -710,8 +710,12 @@ struct hk_agx3_leaf_args {
     * and pointer table offsets from counts->next_slot and leaf_bound directly
     * instead of reading them back from the envelope header. */
    uint32_t leaf_bound;
-   uint32_t padding;
+   uint32_t flags;
 };
+
+/* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
+ * (count mode) rather than M5's 0x81 (indexed lane mode). */
+#define HK_M5_LEAF_FLAG_G18_AABB (1u << 0)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
