@@ -38,6 +38,11 @@ struct agx_subgroup_lower_options {
    /* Under RoundingModeRTZ(32), lower 32-bit fadd/fmul reductions and scans
     * through shuffle + ALU so software FP32 RTZ rounds every step. */
    bool rtz32;
+   /* Under DenormPreserve(32) on targets whose native FP32 reductions and
+    * scans flush denormals (all pre-G18G chips), lower 32-bit fadd/fmul
+    * reductions and scans through shuffle + ALU so
+    * agx_nir_lower_denorm_preserve() preserves denormals at every step. */
+   bool preserve32_arith;
 };
 
 static nir_intrinsic_instr *
@@ -1344,7 +1349,8 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
    case nir_op_fmul:
       if (((agx_options->ftz16 || agx_options->rtz16) &&
            intr->def.bit_size == 16) ||
-          (agx_options->rtz32 && intr->def.bit_size == 32))
+          ((agx_options->rtz32 || agx_options->preserve32_arith) &&
+           intr->def.bit_size == 32))
          return true;
       return intr->def.bit_size == 64;
 
@@ -1428,6 +1434,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
     * identically across compute and graphics stages on AGX3B and AGX3C. */
    const bool preserve32 =
       nir_is_denorm_preserve(s->info.float_controls_execution_mode, 32);
+   const bool preserve32_arith = preserve32 && !g18g;
    const bool ftz16 =
       nir_is_denorm_flush_to_zero(s->info.float_controls_execution_mode, 16);
    const bool rtz16 =
@@ -1438,7 +1445,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    if (g17p) {
       return (struct agx_subgroup_lower_options){
          .optimize_ballot_count = false,
-         .g17p_clustered_float = true,
+         .g17p_clustered_float = !preserve32,
          .emulates_ufind_msb = true,
          .native_shuffle_xor = true,
          .m5_float_minmax = !preserve32,
@@ -1446,6 +1453,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
+         .preserve32_arith = preserve32_arith,
       };
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
@@ -1457,6 +1465,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
+         .preserve32_arith = preserve32_arith,
       };
    } else {
       return (struct agx_subgroup_lower_options){
@@ -1468,6 +1477,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
+         .preserve32_arith = preserve32_arith,
       };
    }
 }
