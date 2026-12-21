@@ -28,11 +28,18 @@ struct gen1_rq_state {
    bool needs_candidates;
    bool all_inits_eager;
    bool eager_launch;
+   unsigned committed_uv_loads;
+   unsigned committed_node_loads;
+   unsigned committed_dist_loads;
    bool exclusive_scs;
+   bool exclusive_committed_scs;
    bool cand_node_uncond;
    bool cand_geo_uncond;
    bool defer_cand_node;
    bool defer_cand_geo;
+   bool defer_committed_uv;
+   bool defer_committed_node;
+   bool defer_committed_dist;
 };
 
 static bool
@@ -929,22 +936,46 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
                         nir_def *lane, nir_deref_instr *flags,
                         nir_deref_instr *active,
                         nir_deref_instr *result[4], unsigned fields,
-                        bool skip_distance)
+                        bool skip_distance, bool initial_launch,
+                        bool term_always)
 {
    nir_push_if(b, gen1_rq_hw_commits(b, flags));
    nir_def *hit = nir_load_scs_indexed_agx(b, 2, 32, query, lane, .base = 256, .component = 3);
    nir_def *has_hit = nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, hit, 0), 30), 0);
    nir_push_if(b, has_hit);
    nir_def *ray_flags = nir_load_deref(b, flags);
+   nir_def *term = term_always
+      ? nir_imm_true(b)
+      : nir_test_mask(b, ray_flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
    nir_def *distance = nir_imm_int(b, 0);
    if (!skip_distance) {
-      distance = gen1_rq_hw_commit_distance(b,
-         nir_load_preamble(b, 1, 64, .base = 118), nir_ishl_imm(b, id, 5),
-         ray_flags, nir_imm_true(b));
-      nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
-      nir_def *committed = nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result[2]), 0), 30), 0);
-      nir_def *closer = nir_bcsel(b, committed, nir_flt(b, distance, best), nir_fge(b, best, distance));
-      nir_push_if(b, closer);
+      if (initial_launch) {
+         /* On initial launch no hit is committed yet and hardware already
+          * bounds hits to [tmin, tmax]. Skip the committed/best comparison,
+          * and when intersection_t is unread skip loading SCS distance on
+          * TerminateOnFirstHit since no candidates or refills can follow. */
+         if (fields & GEN1_RQ_HW_DISTANCE) {
+            distance = gen1_rq_hw_commit_distance(b,
+               nir_load_preamble(b, 1, 64, .base = 118), nir_ishl_imm(b, id, 5),
+               ray_flags, nir_imm_true(b));
+         } else if (!term_always) {
+            nir_def *zero_dist = nir_imm_int(b, 0);
+            nir_push_if(b, nir_inot(b, term));
+            nir_def *loaded_dist = gen1_rq_hw_commit_distance(b,
+               nir_load_preamble(b, 1, 64, .base = 118), nir_ishl_imm(b, id, 5),
+               ray_flags, nir_imm_true(b));
+            nir_pop_if(b, NULL);
+            distance = nir_if_phi(b, loaded_dist, zero_dist);
+         }
+      } else {
+         distance = gen1_rq_hw_commit_distance(b,
+            nir_load_preamble(b, 1, 64, .base = 118), nir_ishl_imm(b, id, 5),
+            ray_flags, nir_imm_true(b));
+         nir_def *best = nir_channel(b, nir_load_deref(b, result[1]), 2);
+         nir_def *committed = nir_ine_imm(b, nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result[2]), 0), 30), 0);
+         nir_def *closer = nir_bcsel(b, committed, nir_flt(b, distance, best), nir_fge(b, best, distance));
+         nir_push_if(b, closer);
+      }
    }
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *node = (fields & GEN1_RQ_HW_NODE) ?
@@ -955,29 +986,99 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
    nir_store_deref(b, result[0], nir_vec4(b, nir_unpack_64_2x32_split_x(b, node),
                                           nir_unpack_64_2x32_split_y(b, node),
                                           nir_imm_int(b, 1), zero), 15);
-   nir_store_deref(b, result[1], nir_vec4(b, zero, zero, distance, zero), 15);
+   if (!skip_distance)
+      nir_store_deref(b, result[1], nir_vec4(b, zero, zero, distance, zero), 15);
    nir_store_deref(b, result[2], nir_vec4(b, nir_channel(b, hit, 0), nir_channel(b, hit, 1),
                                           zero, zero), 15);
    nir_store_deref(b, result[3], nir_vec4(b, nir_channel(b, uv, 0), nir_channel(b, uv, 1),
                                           zero, zero), 15);
    if (!skip_distance) {
-      nir_push_if(b, nir_test_mask(b, ray_flags, 4));
-      nir_store_deref(b, active, nir_imm_false(b), 1);
-      nir_pop_if(b, NULL);
-      nir_pop_if(b, NULL);
+      if (term_always) {
+         nir_store_deref(b, active, nir_imm_false(b), 1);
+      } else {
+         nir_push_if(b, term);
+         nir_store_deref(b, active, nir_imm_false(b), 1);
+         nir_pop_if(b, NULL);
+      }
+      if (!initial_launch)
+         nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
    nir_pop_if(b, NULL);
 }
 
 static void
-gen1_rq_scs_query_lane(nir_builder *b, nir_def **out_query, nir_def **out_lane)
+gen1_rq_scs_query_lane_stride(nir_builder *b, nir_def **out_query,
+                              nir_def **out_lane, unsigned stride)
 {
    nir_def *id = nir_load_scs_thread_index_agx(b);
    nir_def *lane = nir_iand_imm(b, id, 31);
    *out_lane = lane;
    *out_query =
-      nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 304 * 32), 0x2f8000);
+      nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), stride), 0x2f8000);
+}
+
+static void
+gen1_rq_scs_query_lane(nir_builder *b, nir_def **out_query, nir_def **out_lane)
+{
+   gen1_rq_scs_query_lane_stride(b, out_query, out_lane, 304 * 32);
+}
+
+static nir_def *
+gen1_rq_load_deferred_committed_node(nir_builder *b,
+                                     const struct agx_gen1_ray_query_layout *layout,
+                                     nir_deref_instr *result2)
+{
+   nir_def *miss = nir_imm_int64(b, 0);
+   nir_def *has_hit = nir_ine_imm(b,
+      nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result2), 0), 30), 0);
+   nir_push_if(b, has_hit);
+   nir_def *query, *lane;
+   gen1_rq_scs_query_lane_stride(b, &query, &lane,
+                                 layout->candidates ? 304 * 32 : 0xb00);
+   nir_def *node = gen1_rq_load_scs_ptr48(b, query, lane,
+                                          layout->candidates ? 8960 : 2432);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, node, miss);
+}
+
+static nir_def *
+gen1_rq_load_deferred_committed_uv(nir_builder *b,
+                                   const struct agx_gen1_ray_query_layout *layout,
+                                   nir_deref_instr *result2)
+{
+   nir_def *miss = nir_imm_ivec2(b, 0, 0);
+   nir_def *has_hit = nir_ine_imm(b,
+      nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result2), 0), 30), 0);
+   nir_push_if(b, has_hit);
+   nir_def *query, *lane;
+   gen1_rq_scs_query_lane_stride(b, &query, &lane,
+                                 layout->candidates ? 304 * 32 : 0xb00);
+   nir_def *uv = nir_load_scs_indexed_agx(b, 2, 32, query, lane,
+                                          .base = 512, .component = 3);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, uv, miss);
+}
+
+static nir_def *
+gen1_rq_load_deferred_committed_dist(nir_builder *b,
+                                     const struct agx_gen1_ray_query_layout *layout,
+                                     nir_deref_instr *flags,
+                                     nir_deref_instr *result1,
+                                     nir_deref_instr *result2)
+{
+   nir_def *has_hit = nir_ine_imm(b,
+      nir_ushr_imm(b, nir_channel(b, nir_load_deref(b, result2), 0), 30), 0);
+   nir_push_if(b, has_hit);
+   nir_def *id = nir_load_scs_thread_index_agx(b);
+   nir_def *base = nir_load_preamble(b, 1, 64, .base = layout->payload_uniform);
+   nir_def *dist = gen1_rq_hw_commit_distance(b, base, nir_ishl_imm(b, id, 5),
+                                              nir_load_deref(b, flags),
+                                              nir_imm_true(b));
+   nir_push_else(b, NULL);
+   nir_def *miss = nir_channel(b, nir_load_deref(b, result1), 2);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, dist, miss);
 }
 
 static nir_def *
@@ -1137,7 +1238,7 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
    nir_pop_if(b,NULL);
    nir_def *completed=gen1_rq_refill_with_control(b,query,lane,id,nir_channel(b,nir_load_deref(b,result[1]),2),control);
    nir_store_deref(b,active,completed,1);
-   gen1_rq_merge_hw_commit(b,id,query,lane,flags,active,result,state->hw_fields,false);
+   gen1_rq_merge_hw_commit(b,id,query,lane,flags,active,result,state->hw_fields,false,false,(state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
    nir_break_if(b,nir_inot(b,nir_load_deref(b,active)));
    nir_store_var(b,ctrl_var,
       nir_load_scs_indexed_agx(b,1,32,query,lane,.base=1792,.component=2),1);
@@ -1951,11 +2052,16 @@ gen1_rq_emit_launch(nir_builder *b,
       if (started)
          nir_store_deref(b, started, nir_imm_true(b), 1);
       nir_store_deref(b, active, completed, 1);
+      const unsigned eager_hw_fields = state->hw_fields &
+         ~((state->defer_committed_uv ? GEN1_RQ_HW_UV : 0) |
+           (state->defer_committed_node ? GEN1_RQ_HW_NODE : 0) |
+           (state->defer_committed_dist ? GEN1_RQ_HW_DISTANCE : 0));
       const bool skip_distance =
-         !(state->hw_fields & GEN1_RQ_HW_DISTANCE) &&
+         !(eager_hw_fields & GEN1_RQ_HW_DISTANCE) &&
          !state->needs_candidates && state->no_candidates;
       gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                              state->hw_fields, skip_distance);
+                              eager_hw_fields, skip_distance, true,
+                              (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
       if (state->needs_candidates) {
          if (state->eager_launch) {
             /* Opaque fast-path bypass: if hardware finished with zero queued
@@ -1989,7 +2095,8 @@ gen1_rq_emit_launch(nir_builder *b,
                nir_channel(b, nir_load_deref(b, result[1]), 2), control);
             nir_store_deref(b, active, refill_ok, 1);
             gen1_rq_merge_hw_commit(b, id, query, lane, flags, active, result,
-                                    state->hw_fields, false);
+                                    state->hw_fields, false, false,
+                                    (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0);
             nir_break_if(b, nir_inot(b, nir_load_deref(b, active)));
             nir_pop_loop(b, NULL);
             nir_pop_if(b, NULL);
@@ -2004,22 +2111,29 @@ gen1_rq_emit_launch(nir_builder *b,
          nir_ushr_imm(b, nir_channel(b, hit_words, 0), 30), 0);
       nir_push_if(b, hit);
       nir_def *zero = nir_imm_int(b, 0);
-      nir_def *distance = (state->hw_fields & GEN1_RQ_HW_DISTANCE)
+      const bool eager_dist = (state->hw_fields & GEN1_RQ_HW_DISTANCE) &&
+                              !state->defer_committed_dist;
+      const bool eager_uv = (state->hw_fields & GEN1_RQ_HW_UV) &&
+                            !state->defer_committed_uv;
+      const bool eager_node = (state->hw_fields & GEN1_RQ_HW_NODE) &&
+                              !state->defer_committed_node;
+      nir_def *distance = eager_dist
          ? gen1_rq_hw_commit_distance(b, base, index, ray_flags,
                                       nir_imm_true(b))
          : zero;
-      nir_def *uv = (state->hw_fields & GEN1_RQ_HW_UV)
+      nir_def *uv = eager_uv
          ? nir_load_scs_indexed_agx(b, 2, 32, query, lane,
                                     .base = 512, .component = 3)
          : nir_imm_ivec2(b, 0, 0);
-      nir_def *pointer = (state->hw_fields & GEN1_RQ_HW_NODE)
+      nir_def *pointer = eager_node
          ? gen1_rq_load_scs_ptr48(b, query, lane, 2432)
          : nir_imm_int64(b, 0);
       nir_store_deref(b, result[0], nir_vec4(b,
          nir_unpack_64_2x32_split_x(b, pointer),
          nir_unpack_64_2x32_split_y(b, pointer),
          nir_imm_int(b, 1), zero), 15);
-      nir_store_deref(b, result[1], nir_vec4(b, zero, zero, distance, zero), 15);
+      if (eager_dist)
+         nir_store_deref(b, result[1], nir_vec4(b, zero, zero, distance, zero), 15);
       nir_store_deref(b, result[2], nir_vec4(b,
          nir_channel(b, hit_words, 0), nir_channel(b, hit_words, 1),
          zero, zero), 15);
@@ -2149,12 +2263,19 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    util_dynarray_foreach(&ops, struct gen1_rq_op, op) {
       nir_intrinsic_instr *intr = op->intr;
       struct gen1_rq_state *state = &queries_data[op->query_idx];
-      state->hw_fields |= gen1_rq_hw_fields(intr);
+      unsigned hf = gen1_rq_hw_fields(intr);
+      state->hw_fields |= hf;
       unsigned cf = gen1_rq_cand_fields(intr);
       state->cand_fields |= cf;
       if (intr->intrinsic == nir_intrinsic_rq_load) {
          if (nir_intrinsic_committed(intr)) {
             state->committed_cand_fields |= cf;
+            if (hf & GEN1_RQ_HW_UV)
+               state->committed_uv_loads++;
+            if (hf & GEN1_RQ_HW_NODE)
+               state->committed_node_loads++;
+            if (hf & GEN1_RQ_HW_DISTANCE)
+               state->committed_dist_loads++;
          } else if (cf & (GEN1_RQ_CAND_NODE | GEN1_RQ_CAND_GEO)) {
             bool in_dont_flatten = false;
             for (nir_cf_node *n = intr->instr.block->cf_node.parent;
@@ -2210,10 +2331,13 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
     * of eagerly in gen1_candidate_next. */
    const unsigned num_queries =
       util_dynarray_num_elements(&queries, struct gen1_rq_state);
-   util_dynarray_foreach(&queries, struct gen1_rq_state, state)
-      state->exclusive_scs = !glsl_type_is_array(state->query->type);
+   util_dynarray_foreach(&queries, struct gen1_rq_state, state) {
+      bool scalar = !glsl_type_is_array(state->query->type);
+      state->exclusive_scs = scalar;
+      state->exclusive_committed_scs = scalar;
+   }
 
-   if (layout->candidates) {
+   if (layout->instance_traversal) {
       nir_metadata_require(impl, nir_metadata_block_index);
       const unsigned num_blocks = impl->num_blocks;
       int *in_owner = ralloc_array(NULL, int, num_blocks);
@@ -2291,6 +2415,25 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                         !nir_intrinsic_committed(intr))) {
                if (cur != (int)qi)
                   queries_data[qi].exclusive_scs = false;
+            } else if (intr->intrinsic == nir_intrinsic_rq_load &&
+                       nir_intrinsic_committed(intr) &&
+                       gen1_rq_hw_fields(intr)) {
+               /* Also avoid deferring into a loop that does not re-init qi. */
+               bool clobbered = (cur != (int)qi);
+               if (!clobbered) {
+                  for (nir_cf_node *n = intr->instr.block->cf_node.parent;
+                       n && n->type != nir_cf_node_function; n = n->parent) {
+                     if (n->type == nir_cf_node_loop) {
+                        nir_block *hdr = nir_loop_first_block(nir_cf_node_as_loop(n));
+                        if (in_owner[hdr->index] == (int)qi) {
+                           clobbered = true;
+                           break;
+                        }
+                     }
+                  }
+               }
+               if (clobbered)
+                  queries_data[qi].exclusive_committed_scs = false;
             }
          }
       }
@@ -2312,6 +2455,15 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       state->defer_cand_geo = can_defer_cand &&
          (state->cand_fields & GEN1_RQ_CAND_GEO) &&
          !state->cand_geo_uncond;
+      const bool can_defer_committed = layout->instance_traversal &&
+         state->exclusive_committed_scs &&
+         (!layout->candidates || (!state->needs_candidates && state->no_candidates));
+      state->defer_committed_uv = can_defer_committed &&
+         state->committed_uv_loads == 1;
+      state->defer_committed_node = can_defer_committed &&
+         state->committed_node_loads == 1;
+      state->defer_committed_dist = can_defer_committed &&
+         state->committed_dist_loads == 1;
       state->eager_launch = state->num_inits > 0 && state->all_inits_eager;
       state->flags = nir_local_variable_create(impl,
          gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_flags");
@@ -2771,7 +2923,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             value=nir_ine_imm(&b,nir_channel(&b,nir_load_deref(&b,result[0]),2),0);
             break;
          case nir_ray_query_value_intersection_t:
-            value = nir_channel(&b, nir_load_deref(&b, result[1]), 2);
+            value = (!is_cand && state->defer_committed_dist)
+               ? gen1_rq_load_deferred_committed_dist(&b, layout, flags,
+                                                      result[1], result[2])
+               : nir_channel(&b, nir_load_deref(&b, result[1]), 2);
             break;
          case nir_ray_query_value_intersection_primitive_index:
             value = nir_iand_imm(
@@ -2793,8 +2948,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          case nir_ray_query_value_intersection_triangle_vertex_positions: {
             nir_def *node = (is_cand && state->defer_cand_node)
                ? gen1_rq_load_deferred_cand_node(&b)
-               : nir_pack_64_2x32(&b,
-                    nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+               : (!is_cand && state->defer_committed_node)
+                  ? gen1_rq_load_deferred_committed_node(&b, layout, result[2])
+                  : nir_pack_64_2x32(&b,
+                       nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             nir_def *primitive = nir_iand_imm(
                &b, nir_channel(&b, nir_load_deref(&b, result[2]), 0), 0x3fffffff);
             nir_def *geometry = nir_iand_imm(&b,
@@ -2814,8 +2971,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          case nir_ray_query_value_intersection_world_to_object: {
             nir_def *node = (is_cand && state->defer_cand_node)
                ? gen1_rq_load_deferred_cand_node(&b)
-               : nir_pack_64_2x32(&b,
-                    nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+               : (!is_cand && state->defer_committed_node)
+                  ? gen1_rq_load_deferred_committed_node(&b, layout, result[2])
+                  : nir_pack_64_2x32(&b,
+                       nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             const nir_ray_query_value field = nir_intrinsic_ray_query_value(intr);
             if (field == nir_ray_query_value_intersection_instance_sbt_index) {
                value = nir_iand_imm(&b, nir_load_global_constant(&b, 1, 32,
@@ -2833,14 +2992,34 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                   .align_mul = 4);
             } else {
                /* Native node stores four packed vec3 columns of world-to-
-                * object at16. Translation applies to origins only. */
+                * object at 16 (16-byte aligned). Load as aligned vec4 chunks
+                * (2x vec4 + 1 scalar for direction; 3x vec4 for origin). */
                const bool is_origin =
                   field == nir_ray_query_value_intersection_object_ray_origin;
                nir_def *ray = nir_load_deref(&b, is_origin ? origin : direction);
+               nir_def *w0 = nir_load_global_constant(&b, 4, 32,
+                  nir_iadd_imm(&b, node, 16), .align_mul = 16);
+               nir_def *w1 = nir_load_global_constant(&b, 4, 32,
+                  nir_iadd_imm(&b, node, 32), .align_mul = 16);
                nir_def *column[4];
-               for (unsigned c = 0; c < 4; ++c)
-                  column[c] = nir_load_global_constant(&b, 3, 32,
-                     nir_iadd_imm(&b, node, 16 + 12 * c), .align_mul = 4);
+               column[0] = nir_vec3(&b, nir_channel(&b, w0, 0),
+                                    nir_channel(&b, w0, 1), nir_channel(&b, w0, 2));
+               column[1] = nir_vec3(&b, nir_channel(&b, w0, 3),
+                                    nir_channel(&b, w1, 0), nir_channel(&b, w1, 1));
+               if (is_origin) {
+                  nir_def *w2 = nir_load_global_constant(&b, 4, 32,
+                     nir_iadd_imm(&b, node, 48), .align_mul = 16);
+                  column[2] = nir_vec3(&b, nir_channel(&b, w1, 2),
+                                       nir_channel(&b, w1, 3), nir_channel(&b, w2, 0));
+                  column[3] = nir_vec3(&b, nir_channel(&b, w2, 1),
+                                       nir_channel(&b, w2, 2), nir_channel(&b, w2, 3));
+               } else {
+                  nir_def *w2 = nir_load_global_constant(&b, 1, 32,
+                     nir_iadd_imm(&b, node, 48), .align_mul = 16);
+                  column[2] = nir_vec3(&b, nir_channel(&b, w1, 2),
+                                       nir_channel(&b, w1, 3), w2);
+                  column[3] = NULL;
+               }
                nir_def *component[3];
                for (unsigned r = 0; r < 3; ++r) {
                   component[r] = is_origin ? nir_channel(&b, column[3], r)
@@ -2860,8 +3039,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                nir_ray_query_value_intersection_instance_custom_index;
             nir_def *node = (is_cand && state->defer_cand_node)
                ? gen1_rq_load_deferred_cand_node(&b)
-               : nir_pack_64_2x32(&b,
-                    nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+               : (!is_cand && state->defer_committed_node)
+                  ? gen1_rq_load_deferred_committed_node(&b, layout, result[2])
+                  : nir_pack_64_2x32(&b,
+                       nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             nir_def *miss = nir_imm_int(&b, 0);
             nir_push_if(&b, nir_ine_imm(&b, node, 0));
             nir_def *loaded = nir_load_global_constant(&b, 1, 32,
@@ -2875,10 +3056,14 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          case nir_ray_query_value_intersection_instance_address:
             value = (is_cand && state->defer_cand_node)
                ? gen1_rq_load_deferred_cand_node(&b)
-               : nir_pack_64_2x32(&b, nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+               : (!is_cand && state->defer_committed_node)
+                  ? gen1_rq_load_deferred_committed_node(&b, layout, result[2])
+                  : nir_pack_64_2x32(&b, nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             break;
          case nir_ray_query_value_intersection_barycentrics:
-            value = nir_channels(&b, nir_load_deref(&b, result[3]), 3);
+            value = (!is_cand && state->defer_committed_uv)
+               ? gen1_rq_load_deferred_committed_uv(&b, layout, result[2])
+               : nir_channels(&b, nir_load_deref(&b, result[3]), 3);
             break;
          default:
             UNREACHABLE("preflighted Gen1 query load");

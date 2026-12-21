@@ -2372,15 +2372,24 @@ hk_rt_load_wto(nir_builder *b, const struct hk_rt_compiler *compiler,
       hk_load_wto_matrix(b, instance, NULL, rows);
       return;
    }
-   nir_def *cols[4];
-   for (unsigned c = 0; c < 4; ++c)
-      cols[c] = nir_load_global(b, 3, 32,
-         nir_iadd_imm(b, instance, 16 + c*12), .align_mul = 4,
-         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-   for (unsigned r = 0; r < 3; ++r)
-      rows[r] = nir_vec4(b, nir_channel(b, cols[0], r),
-         nir_channel(b, cols[1], r), nir_channel(b, cols[2], r),
-         nir_channel(b, cols[3], r));
+   /* Native instance nodes store four packed vec3 WTO columns at offset 16
+    * (16-byte aligned). Load as three aligned vec4 chunks instead of four
+    * unaligned vec3 loads. */
+   nir_def *w0 = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance, 16),
+                                 .align_mul = 16,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *w1 = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance, 32),
+                                 .align_mul = 16,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *w2 = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance, 48),
+                                 .align_mul = 16,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   rows[0] = nir_vec4(b, nir_channel(b, w0, 0), nir_channel(b, w0, 3),
+                      nir_channel(b, w1, 2), nir_channel(b, w2, 1));
+   rows[1] = nir_vec4(b, nir_channel(b, w0, 1), nir_channel(b, w1, 0),
+                      nir_channel(b, w1, 3), nir_channel(b, w2, 2));
+   rows[2] = nir_vec4(b, nir_channel(b, w0, 2), nir_channel(b, w1, 1),
+                      nir_channel(b, w2, 0), nir_channel(b, w2, 3));
 }
 
 
