@@ -24,37 +24,23 @@ struct ctx {
 };
 
 
-/* G17P's general multiply-high encoding is not hardware-qualified yet, while
- * nir_opt_idiv_const lowers non-power-of-two udiv to multiply-high. Vertex
- * divisors are pipeline constants, so use exact binary long division composed
- * only of the already-grounded integer shift, compare/select and subtract
- * families. The remainder never underflows and every shifted divisor fits in
- * 32 bits by construction.
+/* Constant unsigned division for instanced vertex divisors. Power-of-two
+ * divisors lower directly to a shift (and divisor 1 is identity), while
+ * non-power-of-two divisors emit nir_op_udiv so nir_opt_idiv_const() lowers
+ * them to native 32x32->64 multiply-high (imadd64) across AGX2 and AGX3.
  */
 static nir_def *
-g17p_udiv_imm(nir_builder *b, nir_def *numerator, uint32_t divisor)
+vbo_udiv_imm(nir_builder *b, nir_def *numerator, uint32_t divisor)
 {
    assert(divisor != 0);
 
-   if (util_is_power_of_two_or_zero(divisor))
+   if (divisor == 1)
+      return numerator;
+
+   if (util_is_power_of_two_nonzero(divisor))
       return nir_ushr_imm(b, numerator, util_logbase2(divisor));
 
-   nir_def *remainder = numerator;
-   nir_def *quotient = nir_imm_int(b, 0);
-
-   for (int shift = __builtin_clz(divisor); shift >= 0; --shift) {
-      const uint32_t shifted_divisor = divisor << shift;
-      nir_def *ge = nir_uge(b, remainder, nir_imm_int(b, shifted_divisor));
-      remainder = nir_bcsel(
-         b, ge, nir_isub(b, remainder, nir_imm_int(b, shifted_divisor)),
-         remainder);
-      quotient = nir_ior(
-         b, quotient,
-         nir_bcsel(b, ge, nir_imm_int(b, UINT32_C(1) << shift),
-                   nir_imm_int(b, 0)));
-   }
-
-   return quotient;
+   return nir_udiv_imm(b, numerator, divisor);
 }
 
 static bool
@@ -425,7 +411,7 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (attrib.divisor > 0) {
          nir_def *instance_id = nir_load_instance_id(b);
          el = ctx->native_raw
-                 ? g17p_udiv_imm(b, instance_id, attrib.divisor)
+                 ? vbo_udiv_imm(b, instance_id, attrib.divisor)
                  : nir_udiv_imm(b, instance_id, attrib.divisor);
       } else {
          el = nir_imm_int(b, 0);
@@ -990,10 +976,7 @@ coalesce_interleaved_vbos_in_block(nir_builder *b, nir_block *block,
       if (items[g_start].instanced) {
          if (items[g_start].divisor > 0) {
             nir_def *instance_id = nir_load_instance_id(b);
-            group_el = items[g_start].divisor > 1
-                          ? g17p_udiv_imm(b, instance_id,
-                                          items[g_start].divisor)
-                          : instance_id;
+            group_el = vbo_udiv_imm(b, instance_id, items[g_start].divisor);
          } else {
             group_el = nir_imm_int(b, 0);
          }
