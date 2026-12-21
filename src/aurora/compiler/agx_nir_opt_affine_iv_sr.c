@@ -6,6 +6,7 @@
 #include <math.h>
 #include "agx_compile.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -2759,6 +2760,115 @@ prune_dead_on_exit_cf_list(nir_builder *b, struct exec_list *list)
    return progress;
 }
 
+/* Strict abs(x - 0.5f) < 0.5f under binary32 round to nearest even.
+ * The subtraction rounds to -0.5f through 2^-26 inclusive. The upper
+ * endpoint is exactly 1. Positive float bit patterns are ordered. */
+static bool
+unit_bounds(nir_builder *b, nir_block *mid)
+{
+   if (b->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32)
+      return false;
+
+   bool progress = false;
+   nir_foreach_instr_safe(I, mid) {
+      if (I->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *cmp = nir_instr_as_alu(I);
+      if (cmp->op != nir_op_flt || cmp->def.num_components != 1 ||
+          cmp->src[0].src.ssa->bit_size != 32)
+         continue;
+      nir_scalar v = nir_get_scalar(&cmp->def, 0);
+      nir_scalar r = nir_scalar_chase_alu_src(v, 1);
+      v = nir_scalar_chase_alu_src(v, 0);
+      if (!nir_scalar_is_const(r) || nir_scalar_as_uint(r) != 0x3f000000 ||
+          !nir_scalar_is_alu(v) || nir_scalar_alu_op(v) != nir_op_fabs)
+         continue;
+      v = nir_scalar_chase_alu_src(v, 0);
+      if (!nir_scalar_is_alu(v) || nir_scalar_alu_op(v) != nir_op_fadd)
+         continue;
+      nir_scalar x = nir_scalar_chase_alu_src(v, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(v, 1);
+      if (nir_scalar_is_const(x)) {
+         nir_scalar tmp = x;
+         x = y;
+         y = tmp;
+      }
+      if (x.def->bit_size != 32 || !nir_scalar_is_const(y) ||
+          nir_scalar_as_uint(y) != 0xbf000000)
+         continue;
+      b->cursor = nir_before_instr(I);
+      nir_def *coord = nir_channel(b, x.def, x.comp);
+      nir_def *inside =
+         nir_ult_imm(b, nir_iadd_imm(b, coord, -0x32800001), 0x0cffffff);
+      nir_def_rewrite_uses(&cmp->def, inside);
+      nir_instr_remove(I);
+      progress = true;
+   }
+   return progress;
+}
+
+static bool
+reuse_sample_exit(nir_builder *b, nir_loop *loop)
+{
+   nir_block *head = nir_loop_first_block(loop);
+   nir_if *hit = nir_block_get_following_if(head);
+   if (!hit || nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *mid = nir_cf_node_as_block(nir_cf_node_next(&hit->cf_node));
+   nir_if *limit = nir_block_get_following_if(mid);
+   if (!limit ||
+       nir_cf_node_next(&limit->cf_node) != &nir_loop_last_block(loop)->cf_node)
+      return false;
+
+   nir_block *a = nir_if_first_then_block(hit);
+   nir_block *z = nir_if_first_then_block(limit);
+   if (a != nir_if_last_then_block(hit) || z != nir_if_last_then_block(limit) ||
+       !nir_cf_list_is_empty_block(&hit->else_list) ||
+       !nir_cf_list_is_empty_block(&limit->else_list) ||
+       !nir_block_ends_in_break(a) || !nir_block_ends_in_break(z))
+      return false;
+
+   nir_foreach_instr(instr, a)
+      if (instr->type != nir_instr_type_jump &&
+          instr->type != nir_instr_type_load_const)
+         return false;
+   nir_foreach_instr(instr, z)
+      if (instr->type != nir_instr_type_jump &&
+          instr->type != nir_instr_type_load_const)
+         return false;
+
+   unsigned samples = 0;
+   nir_foreach_instr(instr, head)
+      samples += instr->type == nir_instr_type_tex;
+   if (samples != 4)
+      return false;
+
+   /* A hit is the only way to take the first exit. On the other
+    * exit, the same iteration has necessarily tested false. */
+   nir_block *after = nir_loop_successor_block(loop);
+   if (nir_block_num_preds(after) != 2)
+      return false;
+   bool changed = unit_bounds(b, mid);
+   nir_foreach_phi_safe(phi, after) {
+      if (phi->def.bit_size != 1 || phi->def.num_components != 1)
+         continue;
+      nir_src x = nir_phi_get_src_from_block(phi, a)->src;
+      nir_src y = nir_phi_get_src_from_block(phi, z)->src;
+      if (!nir_src_is_const(x) || !nir_src_is_const(y) ||
+          nir_src_as_bool(x) == nir_src_as_bool(y))
+         continue;
+      b->cursor = nir_before_cf_node(&hit->cf_node);
+      nir_def *taken = hit->condition.ssa;
+      nir_def *value = nir_src_as_bool(x) ? taken : nir_inot(b, taken);
+      nir_def_rewrite_uses(&phi->def, value);
+      nir_instr_remove(&phi->instr);
+      changed = true;
+   }
+   return changed;
+}
+
 struct iv_sr_scan {
    bool has_iv_sr_loop;
    bool has_prune_loop;
@@ -2827,7 +2937,12 @@ agx_nir_opt_affine_iv_sr(nir_shader *shader)
 
       struct iv_sr_scan scan = {0};
       cf_list_scan_iv_sr_candidates(&impl->body, &scan);
-      if (!scan.has_iv_sr_loop && !scan.has_prune_loop) {
+      /* A sampled ray loop can use the exit condition even without a
+       * scalar induction variable or a boolean exit phi. */
+      const bool ray = shader->options &&
+                       shader->options->max_unroll_iterations_nested &&
+                       agx_profile_ray(shader);
+      if (!scan.has_iv_sr_loop && !scan.has_prune_loop && !ray) {
          nir_no_progress(impl);
          continue;
       }
@@ -2859,6 +2974,10 @@ agx_nir_opt_affine_iv_sr(nir_shader *shader)
          nir_progress(true, impl, nir_metadata_none);
          nir_metadata_require(impl, nir_metadata_block_index |
                                        nir_metadata_dominance);
+      }
+      if (ray) {
+         nir_foreach_loop(loop, impl) impl_progress |=
+            reuse_sample_exit(&b, loop);
       }
       if ((scan.has_prune_loop || cf_modified) &&
           prune_dead_on_exit_cf_list(&b, &impl->body))

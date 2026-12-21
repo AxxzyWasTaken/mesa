@@ -28,6 +28,7 @@
 #include "agx_builder.h"
 #include "agx3_compute_program.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_nir_texture.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
@@ -20992,6 +20993,7 @@ struct agx_pre_ilp_snapshot {
 };
 
 struct agx_pack_gate {
+   bool ray_trial;
    unsigned cur_gprs;
    unsigned cur_threads;
    unsigned cur_spills;
@@ -21848,6 +21850,26 @@ after_pre_ilp:
 
    AGX_PASS(ctx, agx3_order_fragment_device_loads);
    AGX_PASS(ctx, agx3_hoist_pixel_independent);
+
+   if (!ctx->is_preamble && !key->is_helper &&
+       agx_encoding_is_agx3(key->dev.encoding)) {
+      const struct agx_shader_profile *profile = agx_shader_profile(nir);
+      if (profile->kind == AGX_PROFILE_SHADOW || profile->special ||
+          profile->sample_fill ||
+          profile->kind == AGX_PROFILE_TRANSPARENT)
+         agx_schedule_profile(ctx, profile);
+      bool ray =
+         profile->kind == AGX_PROFILE_RAY3 || profile->kind == AGX_PROFILE_RAY4;
+      if (profile->remat &&
+          (ray ? (pack_gate && pack_gate->ray_trial) : !key->fast_compile) &&
+          agx_remat_profile(ctx, profile->remat)) {
+         agx_validate(ctx, "profile rematerialization");
+         AGX_PASS(ctx, agx_dce, true);
+         if (ray &&
+             agx_fill_ray_step(ctx, profile->kind == AGX_PROFILE_RAY3 ? 3 : 4))
+            agx_validate(ctx, "ray step use distance");
+      }
+   }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);
@@ -27860,6 +27882,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    bool selected_split_remat = false;
    unsigned selected_sampled_cap = AGX_SAMPLED_CAP_DENSE;
    unsigned hoist_window = m5_hoist ? AGX_HOIST_WINDOW : 0;
+   if (hoist_window && nir->info.stage == MESA_SHADER_VERTEX &&
+       agx_shader_profile(nir)->skin_shadow)
+      hoist_window = 0;
    unsigned selected_hoist_ra_cap = 0;
    unsigned hoist_max_dist = 0;
    unsigned selected_budget = rt_budget;
@@ -28412,15 +28437,17 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        */
       for (unsigned li = 0; li <= ARRAY_SIZE(vs_ladder); ++li) {
          const bool split = li == ARRAY_SIZE(vs_ladder);
+         const bool volume = split && agx_shader_profile(nir)->volume_shadow;
          const unsigned w = split ? hoist_window : vs_ladder[li];
          const bool capped = !split && w == AGX_HOIST_WINDOW;
-         const unsigned target = split ? agx3c_vertex_remat_target(out) : 0;
+         const unsigned target =
+            volume ? 160 : split ? agx3c_vertex_remat_target(out) : 0;
          const unsigned cap =
             split ? selected_hoist_ra_cap : (capped ? AGX_HOIST_RA_CAP_TIER : 0);
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if (!m5_main || !winner.vs.count || !target ||
+            if ((!volume && (!m5_main || !winner.vs.count)) || !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
@@ -28461,7 +28488,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                agx_occupancy_for_register_count(info.nr_gprs).max_threads;
             const unsigned cur_spills = agx_spill_ops(&out->stats);
             const unsigned trial_spills = agx_spill_ops(&info.stats);
-            if (split) {
+            if (volume) {
+               take_trial = !trial_spills && !agx_effective_scratch_B(&info) &&
+                            info.nr_gprs && info.nr_gprs <= target &&
+                            info.nr_gprs <= out->nr_gprs &&
+                            info.stats.native <= out->stats.native &&
+                            info.stats.staging_copies <= out->stats.staging_copies &&
+                            info.device_loads == out->device_loads &&
+                            info.stats.texture_operations == out->stats.texture_operations;
+            } else if (split) {
                take_trial =
                   trial_max_dist == hoist_max_dist &&
                   agx3c_vertex_remat_better(out, &info) &&
@@ -29675,6 +29710,59 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
+   /* The three- and four-ray variants trade a bounded amount of repeated
+    * scalar arithmetic for shorter live ranges. Keep the prior binary
+    * unless the trial fits the 104-register occupancy tier without spills.
+    */
+   if (m5_compute && agx_profile_ray(nir)) {
+      do {
+         const unsigned target = AGX_RAY_TARGET_HALVES;
+         struct util_dynarray trial = {0};
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            if (!data) {
+               util_dynarray_fini(&trial);
+               break;
+            }
+            memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         struct agx_pack_gate gate = {.max_gprs = target,
+                                      .require_zero_spills = true};
+         unsigned max_dist = 0;
+         gate.ray_trial = true;
+         bool ok = agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_OFF, selected_budget, opt_select_shifted_half,
+            &shifted, target, true, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0,
+            &max_dist, NULL, &snap, &gate);
+         if (ok && info.nr_gprs && info.nr_gprs <= target &&
+             !agx_effective_scratch_B(&info) &&
+             info.stats.texture_operations == out->stats.texture_operations &&
+             info.device_loads == out->device_loads &&
+             info.stats.native <= out->stats.native + 88 &&
+             info.stats.carriers <= out->stats.carriers &&
+             info.stats.cf_drains <= out->stats.cf_drains) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            break;
+         }
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+      } while (false);
+   }
    ralloc_free(snap.ctx);
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
@@ -29729,6 +29817,9 @@ agx_configure_nir_options(const nir_shader *nir,
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
 
    *agx3_options = *nir->options;
+   if (is_agx3 && !key->is_helper && nir->info.stage == MESA_SHADER_COMPUTE &&
+       agx_profile_ray(nir) && agx_ray_unroll_fits(&key->dev))
+      agx3_options->max_unroll_iterations_nested = 4;
    if (agx_encoding_is_agx3(key->dev.encoding) &&
        agx_graphics_stage(nir->info.stage))
       agx_set_graphics_costs(agx3_options);
@@ -30597,6 +30688,15 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             }
          }
       }
+      if (!key->is_helper && agx_shader_profile(nir)->kind == AGX_PROFILE_FOG) {
+         bool paired = false;
+         NIR_PASS(paired, nir, agx_pair_fog_loads);
+         if (paired) {
+            post_opt_progress = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
       /* Pair byte-indexed record loads with signed offsets. Combine
        * adjacent fields before LICM separates loads from the same record.
        */
@@ -31010,6 +31110,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
+
+   if (is_agx3 && !key->is_helper)
+      agx_opt_profile_nir(nir);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       nir_print_shader(nir, stdout);

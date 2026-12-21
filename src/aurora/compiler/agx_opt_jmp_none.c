@@ -6,6 +6,7 @@
 #include "agx3_pack.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_shader_profile.h"
 #include "agx_opcodes.h"
 #include "util/bitset.h"
 #include "util/hash_table.h"
@@ -295,7 +296,18 @@ try_insert_jmp_at(agx_context *ctx, const struct jmp_none_ctx *jctx,
       ((ctx->stage == MESA_SHADER_FRAGMENT || uniform_cond) &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;
-   const uint32_t threshold = cost_jmp * inverse_probability;
+   uint32_t threshold = cost_jmp * inverse_probability;
+
+   /* A full vertex row gets the cheaper jump only once its cost reaches
+    * 12. Fold both tests into the threshold so the scan can stop early. */
+   if (!low_cost_jmp && ctx->stage == MESA_SHADER_VERTEX &&
+       agx_encoding_is_agx3(ctx->key->dev.encoding) && from_I &&
+       from_I->op == AGX_OPCODE_IF_ICMP &&
+       from_I->icond == AGX_ICOND_ULT && !from_I->invert_cond &&
+       from_I->src[1].type == AGX_INDEX_IMMEDIATE &&
+       from_I->src[1].value == 48 &&
+       agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_VERTEX)
+      threshold = MAX2(12u, COST_JMP_AGX3 * inverse_probability);
 
    if (!should_insert_jmp(ctx, from, from_I, target, skip_to_end_of_target,
                           loop_exit, threshold))

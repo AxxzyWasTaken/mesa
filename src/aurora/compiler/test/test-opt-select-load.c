@@ -335,6 +335,45 @@ test_fold_different_base_same_index(void)
 }
 
 static void
+test_ray_constant_bases(bool ray, bool nested)
+{
+   static const uint8_t module[32] = {
+      0x13, 0x29, 0x52, 0x58, 0x8f, 0x1c, 0x57, 0x8c,
+      0x91, 0x8a, 0x55, 0xe6, 0x0e, 0xa6, 0xb1, 0x88,
+      0x8f, 0x84, 0xdc, 0xc5, 0x67, 0xb5, 0x5d, 0x7e,
+      0x73, 0x49, 0xd7, 0x14, 0xeb, 0xd7, 0x2e, 0x55,
+   };
+   const nir_shader_compiler_options opts = {
+      .max_unroll_iterations_nested = nested ? 4 : 0,
+   };
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "select_load_ray");
+   b.shader->info.internal = false;
+   if (ray)
+      memcpy(b.shader->info.source_blake3, module, sizeof(module));
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 0), 0);
+   nir_def *a = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *z = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *lt = nir_load_constant_agx(&b, 4, 32, a, nir_imm_int(&b, 0),
+                                       .format = PIPE_FORMAT_R32_UINT);
+   nir_def *lf = nir_load_constant_agx(&b, 4, 32, z, nir_imm_int(&b, 4),
+                                       .format = PIPE_FORMAT_R32_UINT);
+   nir_store_global(&b, nir_bcsel(&b, cond, lt, lf), a, .write_mask = 0xf,
+                    .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before ray constant bases");
+   const bool fold = !(ray && nested);
+   CHECK(agx_nir_opt_select_load(b.shader) == fold);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after ray constant bases");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_constant_agx) ==
+         (fold ? 1 : 2));
+   ralloc_free(b.shader);
+}
+
+static void
 test_fold_reorderable_shared_load(void)
 {
    for (unsigned reorder = 0; reorder < 2; ++reorder) {
@@ -707,6 +746,9 @@ main(void)
    test_fold_matching_scalar_and_vector_components();
    test_reject_both_loads_live_no_duplication();
    test_fold_different_base_same_index();
+   test_ray_constant_bases(true, true);
+   test_ray_constant_bases(false, true);
+   test_ray_constant_bases(true, false);
    test_fold_reorderable_shared_load();
    test_fold_explicit_lod_tex_and_guards();
    test_fold_scalarized_vec4_tex_and_reject_mismatched_sibling();

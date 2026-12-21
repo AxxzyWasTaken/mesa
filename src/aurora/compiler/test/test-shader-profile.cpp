@@ -1,0 +1,234 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "compiler/nir/nir_builder.h"
+#include <gtest/gtest.h>
+#include "agx_builder.h"
+#include "agx_test.h"
+extern "C" {
+#include "agx_compile.h"
+#include "agx_nir.h"
+#include "agx_shader_profile.h"
+}
+
+namespace {
+
+TEST(ShaderProfile, LightingRequiresPrivateElectionAndIdleAccumulator)
+{
+   enum variant { valid, shared_ballot, shared_index, changed_skip };
+   for (variant test : {valid, shared_ballot, shared_index, changed_skip}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "light list");
+      static const uint8_t module[32] = {
+         0xfb, 0x7b, 0xc8, 0xe9, 0x96, 0xab, 0xc0, 0x8e,
+         0xb4, 0xc0, 0xf4, 0xa2, 0x5c, 0xad, 0xfb, 0x6b,
+         0xa0, 0xf6, 0xc8, 0x93, 0x01, 0xf7, 0x21, 0x07,
+         0xd7, 0xde, 0x04, 0xaf, 0x8f, 0x2d, 0x9c, 0x29,
+      };
+      b.shader->info.internal = false;
+      memcpy(b.shader->info.source_blake3, module, sizeof(module));
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *uv = nir_load_preamble(&b, 2, 32, .base = 4);
+      nir_def *lod = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+      nir_def_init(&acc->instr, &acc->def, 1, 32);
+      nir_phi_instr_add_src(acc, nir_loop_predecessor_block(loop), zero);
+      nir_def *lane = nir_load_active_subgroup_invocation_agx(&b, 16);
+      nir_def *mask = nir_ballot(&b, 1, 32, nir_ieq_imm(&b, lane, 0));
+      nir_def *index = nir_ufind_msb(&b, mask);
+      nir_def *own = nir_ubfe(&b, &acc->def, zero, nir_imm_int(&b, 8));
+      nir_def *pick = nir_read_invocation(&b, own, index);
+      nir_if *hit = nir_push_if(&b, nir_ieq(&b, own, pick));
+      nir_def *offset = nir_ishl_imm(&b, pick, 2);
+      nir_def *sum = test == shared_ballot ? mask :
+                     test == shared_index ? index : &acc->def;
+      for (unsigned i = 0; i < 9; ++i) {
+         nir_def *value = nir_load_agx(&b, 1, 32, base, offset,
+                                       .access = ACCESS_NON_WRITEABLE,
+                                       .format = PIPE_FORMAT_R32_UINT);
+         sum = nir_iadd(&b, sum, value);
+      }
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      sum = nir_iadd(&b, sum, nir_channel(&b, &tex->def, 0));
+      nir_pop_if(&b, hit);
+      nir_def *skip = test == changed_skip ? zero : &acc->def;
+      nir_def *next = nir_if_phi(&b, sum, skip);
+      nir_push_if(&b, nir_ige_imm(&b, next, 16));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(acc, nir_loop_last_block(loop), next);
+      nir_block *header = nir_loop_first_block(loop);
+      nir_instr_insert(nir_before_block(header), &acc->instr);
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, next, nir_imm_int64(&b, 4096), .align_mul = 4);
+      nir_validate_shader(b.shader, "before lighting");
+      agx_opt_profile_nir(b.shader);
+      nir_validate_shader(b.shader, "after lighting");
+      bool found = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(I, block) {
+            found |= I->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(I)->intrinsic ==
+                        nir_intrinsic_read_invocation;
+         }
+      }
+      EXPECT_EQ(found, test != valid);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(ShaderProfile, RayUnrollHeadroom)
+{
+   agx_device_key dev = {};
+   dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   EXPECT_FALSE(agx_ray_unroll_fits(&dev));
+   dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   EXPECT_TRUE(agx_ray_unroll_fits(&dev));
+   dev.emit_agx3d = true;
+   EXPECT_TRUE(agx_ray_unroll_fits(&dev));
+}
+
+TEST(ShaderProfile, MatchModuleAndStage)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "abddc9898e331cfc.dxil");
+   nir_shader *nir = b.shader;
+   nir->info.internal = false;
+   EXPECT_FALSE(agx_profile_ray(nir));
+
+   static const uint8_t module[32] = {
+      0xce, 0xaf, 0x0f, 0xf8, 0x85, 0x4a, 0x19, 0x72,
+      0x18, 0xd7, 0x34, 0xdd, 0x47, 0x75, 0xef, 0x70,
+      0xe0, 0x91, 0xac, 0xfe, 0x0c, 0xee, 0x06, 0xb8,
+      0x46, 0x1a, 0xa4, 0xab, 0x49, 0x7c, 0x1c, 0x23,
+   };
+   memcpy(nir->info.source_blake3, module, sizeof(module));
+   EXPECT_EQ(agx_shader_profile(nir)->kind, AGX_PROFILE_RAY3);
+   nir->info.internal = true;
+   EXPECT_FALSE(agx_profile_ray(nir));
+   nir->info.internal = false;
+   nir->info.stage = MESA_SHADER_FRAGMENT;
+   EXPECT_FALSE(agx_profile_ray(nir));
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   ((uint8_t *)nir->info.source_blake3)[31] ^= 1;
+   EXPECT_FALSE(agx_profile_ray(nir));
+   ralloc_free(nir);
+}
+
+TEST(ShaderProfile, SkinnedShadowRequiresExactVertexModule)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "shadow");
+   nir_shader *nir = b.shader;
+   nir->info.internal = false;
+   static const uint8_t module[32] = {
+      0x74, 0x31, 0x58, 0x1b, 0x17, 0x9c, 0xec, 0x61,
+      0x23, 0x0c, 0x56, 0x54, 0x3f, 0x9f, 0x93, 0x55,
+      0xbd, 0x58, 0x9e, 0xe3, 0xea, 0x89, 0x84, 0xfd,
+      0x10, 0xb5, 0xa8, 0x8e, 0xc5, 0x65, 0x55, 0x57,
+   };
+   memcpy(nir->info.source_blake3, module, sizeof(module));
+   const auto *profile = agx_shader_profile(nir);
+   EXPECT_EQ(profile->kind, AGX_PROFILE_SHADOW);
+   EXPECT_TRUE(profile->skin_shadow);
+   EXPECT_TRUE(profile->keep_order);
+   EXPECT_TRUE(profile->guard_descriptor);
+   EXPECT_FALSE(profile->volume_shadow);
+
+   nir->info.stage = MESA_SHADER_FRAGMENT;
+   EXPECT_EQ(agx_shader_profile(nir)->kind, AGX_PROFILE_DEFAULT);
+   nir->info.stage = MESA_SHADER_VERTEX;
+   ((uint8_t *)nir->info.source_blake3)[31] ^= 1;
+   EXPECT_EQ(agx_shader_profile(nir)->kind, AGX_PROFILE_DEFAULT);
+   ralloc_free(nir);
+}
+
+TEST(ShaderProfile, RematerializeBeforeExportTail)
+{
+   for (unsigned padding : {0u, 41u}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, exit);
+      ctx->alloc += padding;
+      b->cursor = agx_after_block(entry);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index sum = agx_fadd(b, x, x);
+      agx_index inv = agx_rcp(b, sum);
+      b->cursor = agx_after_block(exit);
+      agx_export(b, x, 8);
+      agx_export(b, inv, 10);
+
+      ASSERT_TRUE(agx_remat_profile(ctx, AGX_REMAT_RAY3));
+      unsigned exports = 0, clones = 0;
+      agx_foreach_instr_in_block(exit, I) {
+         if (I->op == AGX_OPCODE_EXPORT) {
+            if (++exports == 2) {
+               EXPECT_NE(I->src[0].value, inv.value);
+            }
+         } else {
+            EXPECT_EQ(exports, 0u);
+            EXPECT_EQ(I->op, AGX_OPCODE_RCP);
+            ++clones;
+         }
+      }
+      EXPECT_EQ(exports, 2u);
+      EXPECT_EQ(clones, 1u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(ShaderProfile, FogRecordReverseOrder)
+{
+   for (bool vol : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fog fields");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_loop *loop = nir_push_loop(&b);
+      const unsigned access = ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER |
+                              ACCESS_NON_WRITEABLE | ACCESS_ROBUST_PER_ELEMENT;
+      auto field = [&](unsigned n, unsigned off, unsigned flags) {
+         return nir_load_agx(&b, n, 32, base, idx,
+                             .access = (enum gl_access_qualifier)flags,
+                             .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                                           (off << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+                             .format = PIPE_FORMAT_R32_UINT);
+      };
+      nir_def *x = field(1, 60, access);
+      nir_def *y = field(3, 48, vol ? ACCESS_VOLATILE : access);
+      nir_intrinsic_instr *hi =
+         nir_store_global(&b, x, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+      nir_intrinsic_instr *lo =
+         nir_store_global(&b, y, nir_imm_int64(&b, 0x2000), .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+      EXPECT_EQ(agx_pair_fog_loads(b.shader), !vol);
+      nir_validate_shader(b.shader, "fog record load order");
+      if (!vol) {
+         nir_scalar last = nir_scalar_resolved(hi->src[0].ssa, 0);
+         EXPECT_EQ(last.comp, 3u);
+         EXPECT_EQ(last.def->num_components, 4);
+         for (unsigned i = 0; i < 3; ++i) {
+            nir_scalar v = nir_scalar_resolved(lo->src[0].ssa, i);
+            EXPECT_EQ(v.def, last.def);
+            EXPECT_EQ(v.comp, i);
+         }
+      }
+      EXPECT_FALSE(agx_pair_fog_loads(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+} // namespace

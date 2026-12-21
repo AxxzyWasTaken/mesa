@@ -23,6 +23,9 @@
 #define HK_MIN_SSBO_ALIGNMENT            4
 #define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
 #define HK_MIN_UBO_ALIGNMENT             64
+/* A uniform buffer may start at any vec4. Keep allocation, descriptor
+ * placement and robust range rounding at their existing 64-byte granule. */
+#define HK_MIN_UBO_OFFSET_ALIGNMENT      16
 
 static inline uint32_t
 hk_min_ssbo_alignment(const struct agx_device *dev)

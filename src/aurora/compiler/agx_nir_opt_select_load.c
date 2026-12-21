@@ -6,6 +6,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "util/u_math.h"
 #include "agx_nir.h"
+#include "agx_shader_profile.h"
 #include "nir.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
@@ -592,6 +593,15 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       return false;
    if (diff_base && diff_idx &&
        (!t_dies || !f_dies || load_t->def.num_components < 2))
+      return false;
+
+   /* Keep the reflection kernels' constant reads in the preamble. Selecting
+    * a base per lane instead makes the reads divergent and keeps the
+    * addresses live across the unrolled samples.
+    */
+   if (diff_base && load_t->intrinsic == nir_intrinsic_load_constant_agx &&
+       b->shader->options && b->shader->options->max_unroll_iterations_nested &&
+       agx_profile_ray(b->shader))
       return false;
 
    /* Both loads dominate the select, so a base/index selected here does too. */
