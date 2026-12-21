@@ -220,10 +220,13 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
    store128(record + 64ul, uvec4(bounds[0], bounds[1], bounds[2], bounds[3]));
    store128(record + 80ul, uvec4(bounds[4], bounds[5], blas_words.x, blas_words.y));
-   /* The instance index is a 32-bit word of its own, at 100. */
+   /* The instance index is a 32-bit word of its own, at 100. Store
+    * sbt_offset_and_flags inline in the unused trailing word at 112 so Gen1
+    * shaders can read instance_sbt_index from the hot 128-byte instance record
+    * without chasing the relative transform pointer. */
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
-   store128(record + 112ul, uvec4(0u));
+   store128(record + 112ul, uvec4(sbt, 0u, 0u, 0u));
    /* Vulkan-only metadata lives outside the native 128-byte instance
     * record: the transform, then the instance's SBT word at 48. */
    uint64_t transform_address = output_bvh + transform;

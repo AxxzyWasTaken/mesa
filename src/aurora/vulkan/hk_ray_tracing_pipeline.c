@@ -201,24 +201,12 @@ struct hk_sbt_entry {
 static struct hk_sbt_entry
 hk_load_sbt_entry_at_addr(nir_builder *b, nir_def *addr)
 {
-   /* A record is only aligned to shaderGroupHandleAlignment. Read the aligned
-    * eight bytes holding the index and extract the 32-bit word with a 32-bit
-    * funnel shift (shift is 0, 8, 16 or 24, avoiding 64-bit shift lowering)
-    * without control flow: callers build around this load while other passes
-    * rewrite the shader, so it must not split their blocks. The second word is
-    * still inside the 32-byte handle. */
+   /* Every SBT record is aligned to shaderGroupHandleAlignment (32 bytes). */
    nir_def *handle_addr = nir_iadd_imm(
       b, addr, offsetof(struct hk_ray_tracing_group_handle, index));
-   nir_def *words = nir_load_global_constant(
-      b, 2, 32, nir_iand_imm(b, handle_addr, ~UINT64_C(3)), .align_mul = 4,
+   nir_def *value = nir_load_global_constant(
+      b, 1, 32, handle_addr, .align_mul = 4,
       .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-   nir_def *shift = nir_ishl_imm(
-      b, nir_iand_imm(b, nir_unpack_64_2x32_split_x(b, handle_addr), 3), 3);
-   nir_def *lo = nir_channel(b, words, 0);
-   nir_def *hi = nir_channel(b, words, 1);
-   nir_def *shifted = nir_ior(b, nir_ushr(b, lo, shift),
-                              nir_ishl(b, hi, nir_isub_imm(b, 32, shift)));
-   nir_def *value = nir_bcsel(b, nir_ieq_imm(b, shift, 0), lo, shifted);
 
    return (struct hk_sbt_entry){
       .value = value,

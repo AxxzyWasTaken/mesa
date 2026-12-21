@@ -744,6 +744,110 @@ hw_commit_merge_accepts_exact_tmax(void)
           dist_loads, bcsel_merges);
 }
 
+static void
+inline_sbt_and_triangles_only_cand_loop(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "Gen1 inline SBT and triangles-only candidate loop");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *query =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   query->data.ray_query = true;
+   nir_def *as = nir_load_global_constant(
+      &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+   nir_def *rq = &nir_build_deref_var(&b, query)->def;
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                     nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                     nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 10));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+      .committed = false);
+   nir_def *sbt = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+      .committed = false);
+   nir_def *cond = nir_iand(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f),
+                            nir_ine_imm(&b, sbt, 3));
+   nir_push_if(&b, cond);
+   nir_rq_confirm_intersection(&b, rq);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, NULL);
+   nir_def *hit_sbt = nir_rq_load(&b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index,
+      .committed = true);
+   nir_store_global(&b, hit_sbt, nir_imm_int64(&b, 0x10003070000ull),
+                    .align_mul = 4, .write_mask = 1);
+
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .instance_traversal = true, .candidates = true,
+      .launch_header = 0x210000,
+   };
+   CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+
+   unsigned ctrl_loads = 0, dist_loads = 0, quad_loads = 0, uv_loads = 0;
+   unsigned inline_sbt_loads = 0, hop_sbt_loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            unsigned base = nir_intrinsic_base(intr);
+            if (base == 1792)
+               ctrl_loads++;
+            else if (base == 1936)
+               dist_loads++;
+            else if (base == 1920 && intr->def.num_components == 4)
+               quad_loads++;
+            else if (base == 1928)
+               uv_loads++;
+         } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+            nir_scalar addr = nir_get_scalar(intr->src[0].ssa, 0);
+            if (nir_scalar_is_alu(addr) && nir_scalar_alu_op(addr) == nir_op_iadd) {
+               nir_scalar s1 = nir_scalar_chase_alu_src(addr, 1);
+               if (nir_scalar_is_const(s1)) {
+                  uint64_t off = nir_scalar_as_uint(s1);
+                  if (off == 112 && intr->def.bit_size == 32)
+                     inline_sbt_loads++;
+                  else if (off == 104 && intr->def.bit_size == 64)
+                     hop_sbt_loads++;
+               }
+            }
+         }
+      }
+   }
+   /* Control word loaded once for opaque fast-path bypass, once on proceed
+    * entry, and once after refill (reused across rejected candidates/refill). */
+   CHECK(ctrl_loads == 3);
+   /* Triangles-only loads distance (1936) first, then coalesced 4x32 at 1920. */
+   CHECK(dist_loads == 1 && quad_loads == 1 && uv_loads == 0);
+   /* Instance SBT index comes inline from record+112 with zero node+104 chase. */
+   CHECK(inline_sbt_loads == 2 && hop_sbt_loads == 0);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G16G, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+   ralloc_free(b.shader);
+   printf("Gen1_INLINE_SBT_AND_TRI_CAND_LOOP_PASS ctrl=%u quad=%u sbt=%u\n",
+          ctrl_loads, quad_loads, inline_sbt_loads);
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -771,6 +875,7 @@ int main(void) {
                      true, false);
  candidate_field_pruning();
  hw_commit_merge_accepts_exact_tmax();
+ inline_sbt_and_triangles_only_cand_loop();
  glsl_type_singleton_decref();
  return 0;
 }

@@ -1467,10 +1467,9 @@ hk_get_device_properties(const struct agx_device *dev,
       .minAccelerationStructureScratchOffsetAlignment = 128,
 
       /* VK_KHR_ray_tracing_pipeline.  shaderGroupHandleSize is fixed at 32 by
-       * the specification.  The base alignment is the largest the
-       * specification allows. G17P's SBT fetch takes records at any byte
-       * address (hk_load_sbt_entry), so it reports a handle alignment of 1;
-       * other chips keep the largest allowed, 32.
+       * the specification, and both base (64) and handle (32) alignments use
+       * the standard specification maxima so SBT fetches can be single aligned
+       * 32-bit loads.
        *
        * Trace recursion is unrolled into the megakernel at compile time up
        * to three levels. G17P runs deeper pipelines as continuations
@@ -1488,7 +1487,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderGroupBaseAlignment = 64,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
       .maxRayDispatchInvocationCount = 1u << 30,
-      .shaderGroupHandleAlignment = hk_gen1_rt_chip(dev) ? 1 : 32,
+      .shaderGroupHandleAlignment = 32,
       .maxRayHitAttributeSize = HK_RAY_HIT_ATTRIBS_SIZE,
 
       .rayTracingInvocationReorderReorderingHint =
