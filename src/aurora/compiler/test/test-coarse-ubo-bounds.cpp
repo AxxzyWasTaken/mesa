@@ -1492,4 +1492,172 @@ TEST(CoarseUboBounds, UboGranuleZeroPageUnwrapsConstUsubSatAndBoundsLt)
    }
 }
 
+TEST(CoarseUboBounds, UboGranuleZeroPageIsolatesPreambleClass)
+{
+   /* 1. A general-class store_preamble of a UBO descriptor size at slot 16
+    *    must NOT classify an image-class load_preamble at slot 16 as a
+    *    64B-aligned UBO descriptor size. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ubo-granule-cross-class");
+      b.shader->info.internal = false;
+
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre));
+      nir_def *root = nir_load_preamble(&pb, 1, 64, .base = 0);
+      nir_def *desc = emit_ubo_desc(&pb, root, 0);
+      nir_store_preamble(&pb, nir_channel(&pb, desc, 2), .base = 16,
+                         .preamble_class = nir_preamble_class_general);
+
+      nir_def *ubo_base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *img_val = nir_load_preamble(
+         &b, 1, 32, .base = 16, .preamble_class = nir_preamble_class_image);
+      nir_def *elem = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *sub = nir_imul_imm(&b, elem, 64);
+      nir_def *rem = nir_usub_sat(&b, img_val, sub);
+      nir_def *idx = nir_imul_imm(&b, elem, 4);
+      nir_def *v = nir_load_constant_agx(
+         &b, 4, 32, ubo_base, idx,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *c0 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 0), nir_imm_int(&b, 4), rem);
+      nir_def *c1 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 1), nir_imm_int(&b, 8), rem);
+      nir_def *c2 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 2), nir_imm_int(&b, 12), rem);
+      nir_def *c3 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 3), nir_imm_int(&b, 16), rem);
+      nir_store_global(&b, nir_vec4(&b, c0, c1, c2, c3),
+                       nir_load_preamble(&b, 1, 64, .base = 24),
+                       .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_FALSE(progress);
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 4u);
+      nir_validate_shader(b.shader, "ubo-granule-cross-class");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. An unrelated image-class store_preamble at slot 16 must NOT shadow a
+    *    legitimate general-class UBO descriptor size stored at slot 16. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ubo-granule-general-not-shadowed");
+      b.shader->info.internal = false;
+
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre));
+      nir_def *root = nir_load_preamble(&pb, 1, 64, .base = 0);
+      nir_def *desc = emit_ubo_desc(&pb, root, 0);
+      nir_store_preamble(&pb, nir_channel(&pb, desc, 2), .base = 16,
+                         .preamble_class = nir_preamble_class_general);
+      nir_store_preamble(&pb, nir_imm_int(&pb, 7), .base = 16,
+                         .preamble_class = nir_preamble_class_image);
+
+      nir_def *ubo_base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *gen_sz = nir_load_preamble(
+         &b, 1, 32, .base = 16, .preamble_class = nir_preamble_class_general);
+      nir_def *elem = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *sub = nir_imul_imm(&b, elem, 64);
+      nir_def *rem = nir_usub_sat(&b, gen_sz, sub);
+      nir_def *idx = nir_imul_imm(&b, elem, 4);
+      nir_def *v = nir_load_constant_agx(
+         &b, 4, 32, ubo_base, idx,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+      nir_def *c0 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 0), nir_imm_int(&b, 4), rem);
+      nir_def *c1 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 1), nir_imm_int(&b, 8), rem);
+      nir_def *c2 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 2), nir_imm_int(&b, 12), rem);
+      nir_def *c3 =
+         nir_bounds_agx(&b, nir_channel(&b, v, 3), nir_imm_int(&b, 16), rem);
+      nir_store_global(&b, nir_vec4(&b, c0, c1, c2, c3),
+                       nir_load_preamble(&b, 1, 64, .base = 24),
+                       .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 0u);
+      nir_validate_shader(b.shader, "ubo-granule-general-not-shadowed");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, UboGranuleZeroPageSkipsUnreachableBlocks)
+{
+   /* A reachable UBO load lets the pass run; two candidate loads sharing a
+    * block-local bound inside an unreachable merge block must be skipped
+    * cleanly rather than computing nir_dominance_lca(U, U) == NULL and
+    * crashing on assert(lca != NULL) / NULL dereference. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "ubo-granule-unreach-lca");
+   b.shader->info.internal = false;
+
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *desc = emit_ubo_desc(&b, root, 0);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                          nir_channel(&b, desc, 1));
+   nir_def *size = nir_channel(&b, desc, 2);
+   nir_def *cond = nir_ine_imm(&b, size, 0);
+
+   nir_if *outer = nir_push_if(&b, cond);
+   /* Single reachable UBO load (below the >=2 check threshold) so
+    * has_ubo_granule_candidate() enters opt_ubo_granule_zero_page_impl(). */
+   nir_def *vr = nir_load_constant_agx(
+      &b, 1, 32, base, nir_imm_int(&b, 0),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_UBO_GRANULE_64_AGX),
+      .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *rr = nir_bounds_agx(&b, vr, nir_imm_int(&b, 4), size);
+   nir_store_global(&b, rr, out, .align_mul = 4);
+   nir_jump(&b, nir_jump_return);
+   nir_push_else(&b, outer);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, outer);
+
+   /* Unreachable merge block with a block-local UBO descriptor and two
+    * candidate loads in the same granule. */
+   nir_def *udesc = emit_ubo_desc(&b, root, 1);
+   nir_def *ubase = nir_pack_64_2x32_split(&b, nir_channel(&b, udesc, 0),
+                                           nir_channel(&b, udesc, 1));
+   nir_def *usize = nir_channel(&b, udesc, 2);
+   nir_def *v0 = nir_load_constant_agx(
+      &b, 1, 32, ubase, nir_imm_int(&b, 0),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_UBO_GRANULE_64_AGX),
+      .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *r0 = nir_bounds_agx(&b, v0, nir_imm_int(&b, 4), usize);
+   nir_def *v1 = nir_load_constant_agx(
+      &b, 1, 32, ubase, nir_imm_int(&b, 1),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_UBO_GRANULE_64_AGX),
+      .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 0);
+   nir_def *r1 = nir_bounds_agx(&b, v1, nir_imm_int(&b, 8), usize);
+   nir_store_global(&b, nir_iadd(&b, r0, r1), out, .align_mul = 4);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_ubo_granule_zero_page);
+   EXPECT_FALSE(progress);
+   nir_validate_shader(b.shader, "ubo-granule-unreach-lca");
+   ralloc_free(b.shader);
+}
+
 } // namespace
