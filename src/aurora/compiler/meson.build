@@ -973,6 +973,7 @@ if with_tests
          'test/test-clone-pre-ilp.cpp',
          'test/test-lower-spill.cpp',
          'test/test-repair-ssa.cpp',
+         'test/test-validate.cpp',
          'test/test-preamble-image-payload.cpp',
          'test/test-preamble-share-values.cpp',
          'test/test-preamble-speculative-buffer.cpp',
