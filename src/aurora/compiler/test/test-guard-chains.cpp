@@ -2224,4 +2224,88 @@ TEST(GuardChains, ForwardMergeLoadsDistinguishesPreambleClass)
    }
 }
 
+TEST(GuardChains, NestedGuardPreservesUniformBufferDescLoad)
+{
+   /* Constant-offset, in-bounds, read-only global load from a valid 4x32
+    * ACCESS_BUFFER_DESCRIPTOR_AGX descriptor hoisted out of a divergent outer
+    * guard must guard on the uniform descriptor bound (desc.z >= end) rather
+    * than the divergent outer condition, preserving uniformity for preamble
+    * promotion and marking ACCESS_CAN_SPECULATE. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guard-uniform-desc");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *outer_cond = nir_ult_imm(&b, tid, 16);
+      nir_def *desc_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      const gl_access_qualifier desc_acc =
+         mode == 1 ? ACCESS_BUFFER_BINDING_AGX
+                   : (gl_access_qualifier)(ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE |
+                                           ACCESS_BUFFER_DESCRIPTOR_AGX);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, desc_addr, .access = desc_acc, .align_mul = 16);
+      nir_def *base = nir_pack_64_2x32_split(
+         &b, nir_channel(&b, desc, 0), nir_channel(&b, desc, 1));
+      const uint64_t off = mode == 3 ? AGX_ZERO_PAGE_SIZE : 16u;
+      nir_def *addr = nir_iadd_imm(&b, base, off);
+
+      nir_push_if(&b, outer_cond);
+      nir_def *loaded;
+      if (mode == 2) {
+         /* Writable load_global without ACCESS_NON_WRITEABLE must not become
+          * ACCESS_CAN_SPECULATE. */
+         loaded = nir_load_global(
+            &b, 4, 32, addr,
+            .access = (gl_access_qualifier)(ACCESS_CAN_REORDER |
+                                            ACCESS_IN_BOUNDS),
+            .align_mul = 16);
+      } else {
+         const gl_access_qualifier load_acc =
+            mode == 4 ? ACCESS_CAN_REORDER
+                      : (gl_access_qualifier)(ACCESS_CAN_REORDER |
+                                              ACCESS_IN_BOUNDS);
+         loaded = nir_load_global_constant(
+            &b, 4, 32, addr, .access = load_acc, .align_mul = 16);
+      }
+      nir_def *inner_cond = nir_ult(&b, tid, nir_channel(&b, loaded, 0));
+      nir_push_if(&b, inner_cond);
+      nir_store_global(&b, loaded, out_base, .write_mask = 0xf, .align_mul = 16);
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "guard-uniform-desc");
+      nir_divergence_analysis(b.shader);
+
+      nir_intrinsic_instr *target = NULL;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_global_constant ||
+                 intr->intrinsic == nir_intrinsic_load_global) &&
+                intr != nir_def_as_intrinsic(desc)) {
+               target = intr;
+            }
+         }
+      }
+      ASSERT_NE(target, nullptr) << "mode=" << mode;
+
+      if (mode == 0) {
+         EXPECT_FALSE(target->def.divergent);
+         EXPECT_NE(nir_intrinsic_access(target) & ACCESS_CAN_SPECULATE, 0u);
+      } else {
+         EXPECT_TRUE(target->def.divergent) << "mode=" << mode;
+         EXPECT_EQ(nir_intrinsic_access(target) & ACCESS_CAN_SPECULATE, 0u)
+            << "mode=" << mode;
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

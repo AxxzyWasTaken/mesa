@@ -28,7 +28,12 @@
  *    ACCESS_CAN_SPECULATE or when `c1` is `a != b` and a dominating
  *    unconditional global load reads the identical address expression with `b`
  *    substituted for `a` (so `a == b` reads an address already proven mapped
- *    and aligned). Otherwise their address is redirected to
+ *    and aligned). Constant-offset, in-bounds, read-only loads through a valid
+ *    4x32 ACCESS_BUFFER_DESCRIPTOR_AGX descriptor that fit within
+ *    AGX_ZERO_PAGE_SIZE are instead guarded by the descriptor bound
+ *    (`desc.z >= offset + bytes`) onto AGX_ZERO_PAGE_ADDRESS and marked
+ *    ACCESS_CAN_SPECULATE, preserving uniformity so preamble hoisting still
+ *    fires when `c1` is divergent. Otherwise their address is redirected to
  *    AGX_ZERO_PAGE_ADDRESS when `!c1`, as in agx_nir_opt_flatten_loads().
  *
  * 2. Independent prefix hoisting across pure `if`s:
@@ -569,6 +574,68 @@ match_suffix_identity_alu(const nir_alu_instr *alu, const nir_block *suffix_bloc
    return false;
 }
 
+static nir_intrinsic_instr *
+match_buffer_desc_const_addr(nir_def *addr, const nir_intrinsic_instr *intr,
+                             nir_def **base_out, uint64_t *off_out)
+{
+   const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+   const bool read_only =
+      intr->intrinsic == nir_intrinsic_load_global_constant ||
+      (acc & ACCESS_NON_WRITEABLE);
+   if (!read_only ||
+       (acc & (ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS)) !=
+          (ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS) ||
+       (acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return NULL;
+
+   const unsigned bytes = load_bytes(intr);
+   if (bytes == 0 || bytes > AGX_ZERO_PAGE_SIZE)
+      return NULL;
+
+   uint64_t off = 0;
+   nir_def *cur = addr;
+   for (unsigned depth = 0; depth < 8; ++depth) {
+      nir_alu_instr *alu = nir_def_as_alu_or_null(cur);
+      if (!alu || alu->op != nir_op_iadd || alu->def.bit_size != 64 ||
+          alu->def.num_components != 1)
+         break;
+      int ci = nir_src_is_const(alu->src[0].src) ? 0
+             : nir_src_is_const(alu->src[1].src) ? 1
+                                                 : -1;
+      if (ci < 0)
+         return NULL;
+      uint64_t c = nir_src_as_uint(alu->src[ci].src);
+      if (c > AGX_ZERO_PAGE_SIZE || off > AGX_ZERO_PAGE_SIZE - c)
+         return NULL;
+      off += c;
+      cur = alu->src[1 - ci].src.ssa;
+   }
+
+   if (!fits_zero_page(intr, off))
+      return NULL;
+
+   nir_alu_instr *pack = nir_def_as_alu_or_null(cur);
+   if (!pack || pack->op != nir_op_pack_64_2x32_split)
+      return NULL;
+
+   nir_scalar s0 =
+      nir_scalar_resolved(pack->src[0].src.ssa, pack->src[0].swizzle[0]);
+   nir_scalar s1 =
+      nir_scalar_resolved(pack->src[1].src.ssa, pack->src[1].swizzle[0]);
+   if (s0.def != s1.def || s0.comp != 0 || s1.comp != 1)
+      return NULL;
+
+   nir_intrinsic_instr *desc = nir_def_as_intrinsic_or_null(s0.def);
+   if (!desc || desc->def.num_components != 4 || desc->def.bit_size != 32 ||
+       !nir_intrinsic_has_access(desc) ||
+       !(nir_intrinsic_access(desc) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+      return NULL;
+
+   *base_out = cur;
+   *off_out = off;
+   return desc;
+}
+
 static bool
 try_fuse_nested_guard(nir_builder *b, nir_if *outer)
 {
@@ -743,7 +810,21 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
              !dominating_load_proves_safe(prev_block, outer_cond, intr)) {
             b->cursor = nir_before_instr(instr);
             nir_def *addr = intr->src[0].ssa;
-            if (fits_zero_page(intr, address_residual(addr))) {
+            nir_def *desc_base = NULL;
+            uint64_t desc_off = 0;
+            nir_intrinsic_instr *desc =
+               match_buffer_desc_const_addr(addr, intr, &desc_base, &desc_off);
+            if (desc) {
+               const uint32_t end_B = (uint32_t)(desc_off + load_bytes(intr));
+               nir_def *in_bounds =
+                  nir_uge_imm(b, nir_channel(b, &desc->def, 2), end_B);
+               nir_def *safe_base = nir_bcsel(
+                  b, in_bounds, desc_base,
+                  nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+               addr = desc_off ? nir_iadd_imm(b, safe_base, desc_off) : safe_base;
+               nir_intrinsic_set_access(
+                  intr, nir_intrinsic_access(intr) | ACCESS_CAN_SPECULATE);
+            } else if (fits_zero_page(intr, address_residual(addr))) {
                addr = address_unless(b, addr, outer_cond);
             } else {
                addr = nir_bcsel(

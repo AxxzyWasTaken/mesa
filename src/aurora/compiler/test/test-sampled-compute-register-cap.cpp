@@ -1335,6 +1335,33 @@ TEST(M5ComputeRegisterRetry, RtStepUp)
    drain_bad.stats.carriers = drain_cur.stats.carriers + 1;
    EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&drain_cur, &drain_bad));
 
+   /* Entering outer-loop static TPS from a spill-free baseline (e.g. after
+    * preamble promotion drops baseline spills to zero) allows up to
+    * ra_spill_ops / 4 new wait carriers while rejecting anything higher. */
+   agx_shader_info clean_cur = {};
+   clean_cur.nr_gprs = 144;
+   clean_cur.stats.gprs = 143;
+   clean_cur.ra_spill_ops = 0;
+   clean_cur.ra_spill_bytes = 0;
+   clean_cur.stats.loop_cf_drains = 7;
+   clean_cur.stats.cf_drains = 9;
+   clean_cur.stats.carriers = 5;
+
+   agx_shader_info clean_win = clean_cur;
+   clean_win.nr_gprs = 124;
+   clean_win.stats.gprs = 123;
+   clean_win.ra_spill_ops = 22;
+   clean_win.ra_spill_bytes = 44;
+   clean_win.innermost_loop_ra_spill_ops = 0;
+   clean_win.stats.loop_cf_drains = 5;
+   clean_win.stats.cf_drains = 7;
+   clean_win.stats.carriers = 10;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&clean_cur, &clean_win));
+
+   agx_shader_info clean_bad = clean_win;
+   clean_bad.stats.carriers = 11;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&clean_cur, &clean_bad));
+
    trial = {};
    trial.nr_gprs = 152;
    trial.stats.gprs = 151;
