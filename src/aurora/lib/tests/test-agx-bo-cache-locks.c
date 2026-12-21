@@ -530,6 +530,142 @@ test_evict_all_locks_bo_map_only_when_nonempty(void)
    CHECK(p_atomic_read(&cached.value) == 0);
 }
 
+static void
+test_idle_trim_empty_start_and_bo_map_lock_discipline(void)
+{
+#ifdef HAVE_LIBDRM
+   struct agx_device dev;
+   p_atomic_uint64_t live = {0}, cached = {0};
+   init_device(&dev, &live, &cached);
+   dev.is_virtio = true;
+   mock.assert_bo_map_locked_on_free = true;
+
+   /* 1. Starting idle trim on an empty cache must not arm idle_pending or
+    * schedule a spurious 1s timer wakeup. */
+   agx_bo_cache_start_idle_trim(&dev);
+   CHECK(dev.bo_cache.idle_started);
+   CHECK(!p_atomic_read(&dev.bo_cache.idle_pending));
+
+   /* 2. A fresh cached BO wakes idle_trim to compute its expiry deadline and
+    * sleep directly until then, without ever acquiring bo_map_lock while
+    * nothing is stale. Allocate the BO before holding bo_map_lock (mock
+    * allocation takes bo_map_lock; private unref does not). */
+   const size_t sz = 64 * 1024;
+   struct agx_bo *fresh = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "fresh");
+   CHECK(fresh != NULL);
+
+   struct holder_ctx h = {.dev = &dev};
+   thrd_t thr;
+   CHECK(thrd_create(&thr, bo_map_lock_holder_thread, &h) == thrd_success);
+   while (!p_atomic_read(&h.locked))
+      thrd_yield();
+
+   const uint32_t frees_before = p_atomic_read(&mock.free_calls);
+   const uint64_t scans_before = p_atomic_read(&dev.bo_cache.idle_scans);
+   agx_bo_unreference(&dev, fresh);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   CHECK(dev.bo_cache.size == sz);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   /* Wait deterministically for idle_trim to wake, complete its LRU scan, and
+    * park on its expiry deadline while bo_map_lock stays held on the contender
+    * thread. Stopping idle_trim while bo_map_lock is still held proves it did
+    * not block on bo_map_lock. */
+   const int64_t scan_deadline = os_time_get_nano() + INT64_C(500000000);
+   while (p_atomic_read(&dev.bo_cache.idle_scans) == scans_before &&
+          os_time_get_nano() < scan_deadline)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&dev.bo_cache.idle_scans) > scans_before);
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   CHECK(p_atomic_read(&mock.free_calls) == frees_before);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   CHECK(dev.bo_cache.size == sz);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   p_atomic_set(&h.release, 1);
+   thrd_join(thr, NULL);
+
+   /* 3. Backdating the cached BO past the 2-second stale window and starting
+    * idle_trim must evict it promptly under bo_map_lock (well under 1s) and
+    * disarm idle_pending once the cache drains. */
+   simple_mtx_lock(&dev.bo_cache.lock);
+   fresh->last_used -= 10;
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   dev.bo_cache.idle_stop = false;
+   agx_bo_cache_start_idle_trim(&dev);
+   CHECK(dev.bo_cache.idle_started);
+
+   const int64_t deadline = os_time_get_nano() + INT64_C(500000000);
+   while (p_atomic_read(&mock.free_calls) == frees_before &&
+          os_time_get_nano() < deadline)
+      os_time_sleep(2000);
+
+   CHECK(p_atomic_read(&mock.free_calls) == frees_before + 1);
+   simple_mtx_lock(&dev.bo_cache.lock);
+   CHECK(dev.bo_cache.size == 0);
+   simple_mtx_unlock(&dev.bo_cache.lock);
+
+   /* Wait briefly for idle_trim to park back on idle_cond with idle_pending
+    * cleared. */
+   while (p_atomic_read(&dev.bo_cache.idle_pending) &&
+          os_time_get_nano() < deadline)
+      os_time_sleep(1000);
+   CHECK(!p_atomic_read(&dev.bo_cache.idle_pending));
+
+   agx_bo_cache_stop_idle_trim(&dev);
+   finish_device(&dev);
+   CHECK(p_atomic_read(&live.value) == 0);
+   CHECK(p_atomic_read(&cached.value) == 0);
+#endif
+}
+
+static void
+test_idle_trim_oscillating_empty_churn(void)
+{
+#ifdef HAVE_LIBDRM
+   struct agx_device dev;
+   p_atomic_uint64_t live = {0}, cached = {0};
+   init_device(&dev, &live, &cached);
+   dev.is_virtio = true;
+
+   agx_bo_cache_start_idle_trim(&dev);
+   CHECK(dev.bo_cache.idle_started);
+   CHECK(!p_atomic_read(&dev.bo_cache.idle_pending));
+
+   const size_t sz = 64 * 1024;
+   struct agx_bo *bo = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "churn");
+   CHECK(bo != NULL);
+
+   const uint64_t wakes_before = p_atomic_read(&dev.bo_cache.idle_wakes);
+   const uint64_t scans_before = p_atomic_read(&dev.bo_cache.idle_scans);
+
+   /* Contrasting 0 -> 1 -> 0 churn: repeatedly put the sole BO into an empty
+    * cache and immediately fetch it back before idle_trim scans. The empty
+    * grace window must keep idle_pending armed so wakeups stay O(1), not O(N). */
+   for (unsigned i = 0; i < 200; i++) {
+      agx_bo_unreference(&dev, bo);
+      bo = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "churn");
+      CHECK(bo != NULL);
+      os_time_sleep(500);
+   }
+
+   const uint64_t wakes = p_atomic_read(&dev.bo_cache.idle_wakes) - wakes_before;
+   const uint64_t scans = p_atomic_read(&dev.bo_cache.idle_scans) - scans_before;
+   CHECK(scans >= 1);
+   CHECK(wakes <= 2);
+   CHECK(scans <= 2);
+   CHECK(p_atomic_read(&dev.bo_cache.idle_pending));
+
+   agx_bo_unreference(&dev, bo);
+   agx_bo_cache_stop_idle_trim(&dev);
+   finish_device(&dev);
+   CHECK(p_atomic_read(&live.value) == 0);
+   CHECK(p_atomic_read(&cached.value) == 0);
+#endif
+}
+
 int
 main(void)
 {
@@ -537,6 +673,8 @@ main(void)
    test_private_unreference_skips_bo_map_lock();
    test_advise_retry_batch_stale_and_overflow();
    test_evict_all_locks_bo_map_only_when_nonempty();
+   test_idle_trim_empty_start_and_bo_map_lock_discipline();
+   test_idle_trim_oscillating_empty_churn();
    test_concurrent_multithread_stress();
 
    printf("agx bo cache locks: ok\n");
