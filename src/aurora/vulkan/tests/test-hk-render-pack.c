@@ -5029,6 +5029,102 @@ test_robust_index_pre_cs_coalesce(void)
         plan_novis > 0 && ng == 1 && novis_n == 1 &&
         !pre[0].visible_completion && pre[0].memory_flush_end == NULL);
    }
+
+   /* 5. Eligibility rejects streams carrying patch sites or non-mergeable
+    *    compute boundaries, and coalescing preserves scratch, compute
+    *    attachments (enforcing max_attachments), and vertex/image sync flags. */
+   {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs pre[3];
+      uint8_t b0[128], b1[128], b2[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x71, strong_bar, term, true,
+                         vis, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x72, strong_bar, term, true,
+                         vis, mem_scope, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x73, strong_bar, term, true,
+                         vis, mem_scope, 0, 82, 32);
+
+      pre[0].sparse_sites = 1;
+      T("sparse_sites rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), true));
+      pre[0].sparse_sites = 0;
+
+      pre[0].lazy_twin_sites = 1;
+      T("lazy_twin_sites rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), true));
+      pre[0].lazy_twin_sites = 0;
+
+      pre[0].g17p_storage_no_merge = true;
+      T("g17p_storage_no_merge rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), false));
+      pre[0].g17p_storage_no_merge = false;
+
+      pre[0].sync.brl_transition = true;
+      T("brl_transition rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), false));
+      pre[0].sync.brl_transition = false;
+
+      /* Merge scratch, auxiliary metadata, attachments, and vtx/img sync. */
+      hk_drm_attachment_set_init(&pre[0].compute_attachments);
+      hk_drm_attachment_set_init(&pre[1].compute_attachments);
+      hk_drm_attachment_set_init(&pre[2].compute_attachments);
+      T("add pre[0] attachment",
+        hk_drm_attachment_set_add(&pre[0].compute_attachments,
+                                  UINT64_C(0x10000000), 4096));
+      T("add pre[1] attachment",
+        hk_drm_attachment_set_add(&pre[1].compute_attachments,
+                                  UINT64_C(0x20000000), 4096));
+      T("add pre[2] attachment",
+        hk_drm_attachment_set_add(&pre[2].compute_attachments,
+                                  UINT64_C(0x30000000), 4096));
+      pre[1].compute_attachments.complete = false;
+      pre[1].scratch.cs.main = true;
+      pre[1].scratch.cs.preamble = true;
+      pre[1].uses_sampler_heap = true;
+      pre[1].m5_matrix_ops = true;
+      pre[1].pre_gfx_writes_preamble = true;
+      pre[0].sync.pre_gfx_no_img_sync = true;
+      pre[1].sync.pre_gfx_no_img_sync = false;
+      pre[1].sync.vtx_exec = true;
+      pre[1].sync.vtx_mem = true;
+      pre[1].sync.vtx_vb = true;
+      pre[1].sync.vtx_ubo = true;
+
+      struct hk_device dev_att = dev;
+      dev_att.dev.params.max_attachments = 2;
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev_att, pre, 3, term, sizeof(term), false, 0, groups, &ng);
+      const bool att_limited = agx_chip_uses_attachment_hints(chip);
+      T("pre_cs plan enforces compute attachment limit on attachment-hint chips",
+        plan_B > 0 && ng == 1 && groups[0].first == 0 &&
+        groups[0].count == (att_limited ? 2u : 3u));
+
+      list_inithead(&pkt->control_streams);
+      for (unsigned i = 0; i < 3; ++i)
+         list_addtail(&pre[i].node, &pkt->control_streams);
+
+      uint8_t out_buf[4096];
+      assert(plan_B <= sizeof(out_buf));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev_att, pkt, NULL, pre, 3, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x72000000), term, sizeof(term));
+      T("pre_cs coalesce merges scratch, attachments, and vtx/img sync flags",
+        new_n == (att_limited ? 2u : 1u) &&
+        pre[0].scratch.cs.main && pre[0].scratch.cs.preamble &&
+        pre[0].uses_sampler_heap && pre[0].m5_matrix_ops &&
+        pre[0].pre_gfx_writes_preamble &&
+        pre[0].compute_attachments.count == (att_limited ? 2u : 3u) &&
+        !pre[0].compute_attachments.complete &&
+        !pre[0].sync.pre_gfx_no_img_sync &&
+        pre[0].sync.vtx_exec && pre[0].sync.vtx_mem &&
+        pre[0].sync.vtx_vb && pre[0].sync.vtx_ubo);
+   }
 }
 
 int

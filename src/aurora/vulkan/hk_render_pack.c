@@ -2968,7 +2968,10 @@ hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
        cs->query_reset_pending || cs->timestamp.start.handle ||
        cs->timestamp.end.handle || cs->g17p_timestamp_query ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
-       cs->uses_global_atomics || !rpack_pre_cs_copy_eligible(cs, alias_scope))
+       cs->g17p_storage_no_merge || cs->rt_global_stack_bo ||
+       cs->rt_stack_replay || cs->sparse_sites || cs->lazy_twin_sites ||
+       cs->sync.brl_transition || cs->uses_global_atomics ||
+       !rpack_pre_cs_copy_eligible(cs, alias_scope))
       return false;
 
    const uint8_t *start = (const uint8_t *)cs->start;
@@ -3017,19 +3020,26 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
 
    const uint32_t m5_window = hk_m5_rt_window_threads(&dev->m5_rt);
    const bool g18_res = agx_g18_compute_resources(&dev->dev);
+   const uint32_t att_limit = hk_compute_attachment_limit(dev);
    size_t total = 0;
    unsigned ng = 0;
 
    for (unsigned i = 0; i < n_pre;) {
       if (!hk_render_pack_pre_cs_coalesce_eligible(dev, &pre_cs[i], terminate,
                                                    terminate_size,
-                                                   alias_scope)) {
+                                                   alias_scope) ||
+          (att_limit &&
+           !hk_drm_attachment_set_can_add(&pre_cs[i].compute_attachments, NULL,
+                                          0, att_limit))) {
          ++i;
          continue;
       }
 
       const struct hk_cs *res_ref =
          pre_cs[i].compute_resources.size ? &pre_cs[i] : NULL;
+      struct hk_drm_attachment_set group_atts = {0};
+      if (att_limit)
+         hk_drm_attachment_set_copy(&group_atts, &pre_cs[i].compute_attachments);
       uint32_t max_wg = pre_cs[i].m5_max_workgroup_threads;
       uint32_t group_cmds = pre_cs[i].stats.cmds;
       unsigned j = i + 1;
@@ -3046,8 +3056,24 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
          if (agx_chip_g17_m5(dev->dev.chip) &&
              !hk_m5_rt_window_holds(m5_window, false, next_wg))
             break;
+         if (att_limit &&
+             !hk_drm_attachment_set_can_add(&group_atts,
+                                            pre_cs[j].compute_attachments.list,
+                                            pre_cs[j].compute_attachments.count,
+                                            att_limit))
+            break;
          if (!res_ref && pre_cs[j].compute_resources.size)
             res_ref = &pre_cs[j];
+         if (att_limit) {
+            for (unsigned a = 0; a < pre_cs[j].compute_attachments.count; ++a) {
+               const struct drm_asahi_attachment *att =
+                  &pre_cs[j].compute_attachments.list[a];
+               if (!att->pointer || !att->size)
+                  continue;
+               hk_drm_attachment_set_add(&group_atts, att->pointer, att->size);
+            }
+            group_atts.complete &= pre_cs[j].compute_attachments.complete;
+         }
          max_wg = next_wg;
          group_cmds += pre_cs[j].stats.cmds;
          ++j;
@@ -3195,6 +3221,8 @@ hk_render_pack_pre_cs_coalesce(
          merged.leading_barrier_end = NULL;
          merged.alias_sites = 0;
          merged.alias_pin = NULL;
+         merged.sparse_sites = 0;
+         merged.lazy_twin_sites = 0;
 
          int max_cut_old = -1;
          int max_cut_ta_old = -1;
@@ -3211,6 +3239,27 @@ hk_render_pack_pre_cs_coalesce(
 
             merged.stats.cmds += s->stats.cmds;
             merged.stats.flushes += s->stats.flushes;
+            merged.scratch.cs.main |= s->scratch.cs.main;
+            merged.scratch.cs.preamble |= s->scratch.cs.preamble;
+            merged.uses_sampler_heap |= s->uses_sampler_heap;
+            merged.m5_matrix_ops |= s->m5_matrix_ops;
+            merged.pre_gfx_writes_preamble |= s->pre_gfx_writes_preamble;
+            const unsigned att_count =
+               MIN2(s->compute_attachments.count,
+                    HK_DRM_MAX_FRAGMENT_ATTACHMENTS);
+            if (s->compute_attachments.count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS)
+               merged.compute_attachments.complete = false;
+            for (unsigned a = 0; a < att_count; ++a) {
+               const struct drm_asahi_attachment *att =
+                  &s->compute_attachments.list[a];
+               if (!att->pointer || !att->size)
+                  continue;
+               if (!hk_drm_attachment_set_add(&merged.compute_attachments,
+                                              att->pointer, att->size))
+                  merged.compute_attachments.complete = false;
+            }
+            merged.compute_attachments.complete &=
+               s->compute_attachments.complete;
             merged.m5_max_workgroup_threads =
                MAX2(merged.m5_max_workgroup_threads,
                     s->m5_max_workgroup_threads);
@@ -3224,7 +3273,12 @@ hk_render_pack_pre_cs_coalesce(
             merged.sync.depth_only_pre_gfx &= s->sync.depth_only_pre_gfx;
             merged.sync.robust_index_pre_gfx &= s->sync.robust_index_pre_gfx;
             merged.sync.indirect_vdm_pre_gfx &= s->sync.indirect_vdm_pre_gfx;
+            merged.sync.pre_gfx_no_img_sync &= s->sync.pre_gfx_no_img_sync;
             merged.sync.vtx_images |= s->sync.vtx_images;
+            merged.sync.vtx_exec |= s->sync.vtx_exec;
+            merged.sync.vtx_mem |= s->sync.vtx_mem;
+            merged.sync.vtx_vb |= s->sync.vtx_vb;
+            merged.sync.vtx_ubo |= s->sync.vtx_ubo;
             merged.sync.xfer_img_bloom |= s->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                hk_sync_dep_merge_prior(&merged.sync.dep[sq],
