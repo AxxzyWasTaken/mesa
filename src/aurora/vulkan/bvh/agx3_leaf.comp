@@ -600,12 +600,32 @@ main()
    vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
    uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
 
-   /* Fit the root word and QTB header before any lane writes its output. */
-   vec3 base, qbase = vec3(0);
-   uvec3 exponent, qexp = uvec3(0);
+   /* Fit the QTB header into 3 packed uint32s so block_lo/block_hi (6 floats)
+    * die before root_word(), and publish refit parent bounds right after
+    * fit_root() so node_lo/node_hi (6 floats) also die before root_word()
+    * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure). */
+   uvec3 qtb_hdr = uvec3(0u);
+   if (live && loaded_bad == 0u && leaf && lane < count) {
+      vec3 qbase;
+      uvec3 qexp;
+      if (fit_qtb(block_lo, block_hi, qbase, qexp)) {
+         qtb_hdr = uvec3(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
+                         (floatBitsToUint(qbase.y) >> 16) |
+                            (floatBitsToUint(qbase.z) & 0xffff0000u),
+                         qexp.x | (qexp.y << 8));
+      } else {
+         my_bad |= HK_AGX3_LEAF_RANGE;
+      }
+   }
+   vec3 base;
+   uvec3 exponent;
    uint64_t my_root = 0ul;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
+#ifdef HK_AGX3_REFIT
+      if (lane == 0 && ok)
+         store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)), node_lo, node_hi);
+#endif
       if (ok) {
 #if defined(HK_AGX3_REFIT)
          uint cs = child_slot;
@@ -614,10 +634,6 @@ main()
 #endif
          my_root = root_word(lane, count, kind, type0, cs,
                              args.slot_bias, base, exponent, my_lo, my_hi, ok);
-      }
-      if (leaf && lane < count) {
-         bool qtb_ok = fit_qtb(block_lo, block_hi, qbase, qexp);
-         ok = ok && qtb_ok;
       }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;
@@ -637,6 +653,9 @@ main()
       }
       return;
    }
+
+   if (lane == 0 && uint64_t(args.status) != 0ul)
+      DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
 
    /* Every lane stores its root word before starting child output. */
 #if !defined(HK_AGX3_REFIT)
@@ -713,14 +732,16 @@ main()
       uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
 #endif
       if (in_block == 0u) {
-         store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
-                             (floatBitsToUint(qbase.y) >> 16) |
-                                (floatBitsToUint(qbase.z) & 0xffff0000u),
-                             qexp.x | (qexp.y << 8), 0u));
+         store128(qtb, uvec4(qtb_hdr, 0u));
          uint present = min(4u, count - block * 4u);
          for (uint w = 4u + present * 3u; w < 16u; ++w)
             store32(qtb + uint64_t(w) * 4ul, 0u);
       }
+      vec3 qbase = vec3(uintBitsToFloat(qtb_hdr.x & 0xffff0000u),
+                        uintBitsToFloat(qtb_hdr.y << 16),
+                        uintBitsToFloat(qtb_hdr.y & 0xffff0000u));
+      uvec3 qexp = uvec3(qtb_hdr.z & 0xffu, qtb_hdr.z >> 8,
+                         (qtb_hdr.x >> 8) & 0xffu);
       /* QTB vertices are stored in reverse order, z/y/x per vertex.
        * An unpaired record repeats its final vertex. */
       vec3 inv_step = uintBitsToFloat(HK_AGX3_M5_QTB_INV_STEP_BITS(qexp));
@@ -736,13 +757,5 @@ main()
                            HK_AGX3_M5_QTB_WORD1(v2, v1),
                            HK_AGX3_M5_QTB_WORD2(v1, v0));
       store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
-   }
-   if (lane == 0) {
-      if (uint64_t(args.status) != 0ul)
-         DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_SUCCESS;
-#ifdef HK_AGX3_REFIT
-      /* Its parent's encoding reads these (agx3_refit.comp). */
-      store_aabb(uint64_t(INDEX(vk_aabb, args.bounds, record.position)), node_lo, node_hi);
-#endif
    }
 }

@@ -9,6 +9,19 @@
 
 TYPE(uvec3, 4);
 
+#define RO_TYPE(type, align)                                                  \
+   layout(buffer_reference, buffer_reference_align = align, scalar)           \
+   readonly buffer type##_ro_ref                                              \
+   {                                                                          \
+      type value;                                                             \
+   };
+#define RO_REF(type) type##_ro_ref
+#define RO_INDEX(type, ptr, idx) (RO_REF(type)(uint64_t(ptr)) + (idx))
+
+RO_TYPE(uint32_t, 4);
+RO_TYPE(hk_agx3_retained_state, 4);
+RO_TYPE(hk_agx3_retained_job, 4);
+
 bool
 finite(float x)
 {
@@ -44,7 +57,7 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
    for (uint a = 0; a < 3; ++a) {
       base[a] = origin_down(lo[a]);
       precise float extent = hi[a] - base[a];
-      if (!finite(base[a]) || !finite(extent))
+      if (!finite(base[a]) || !finite(extent) || lo[a] > hi[a])
          return false;
       precise float unit = extent * (1.0 / 127.0);
       uint bits = floatBitsToUint(unit);
@@ -53,9 +66,17 @@ fit_root(vec3 lo, vec3 hi, out vec3 base, out uvec3 exponent)
          ++e;
       e = max(e, 1u);
       /* step(e) is an exact power of two, so 127.0 * step(e) is exact in f32
-       * (or +inf for e >= 249, where any finite extent satisfies <= 127 * step(e)). */
-      while (e < 255u && extent > 127.0 * step(e))
+       * (or +inf for e >= 249, where any finite extent satisfies <= 127 * step(e)).
+       * unit = extent * (1.0 / 127.0) is within 1 ULP of extent/127, so at
+       * most one step bump is needed for extent and at most one more when
+       * base + 127 * step(e) rounds below hi. */
+      if (e < 255u && extent > 127.0 * step(e))
          ++e;
+      if (e < 255u) {
+         precise float hi_bound = base[a] + 127.0 * step(e);
+         if (hi_bound < hi[a])
+            ++e;
+      }
       if (e == 255u)
          return false;
       exponent[a] = e;
@@ -131,7 +152,6 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    if (t < count) {
       if (leaf || instances || aabbs)
          word |= (t << 16) | (1u << 20);
-      uvec3 qlo, qhi;
       for (uint a = 0; a < 3; ++a) {
          float s = step(exponent[a]);
          float inv_s = inv_step(exponent[a]);
@@ -149,11 +169,16 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
          }
          if (rlo > lo[a] || rhi < hi[a])
             ok = false;
-         qlo[a] = lo_q;
-         qhi[a] = hi_q;
+         if (a == 0u) {
+            high |= (lo_q << 25) | (hi_q << 4);
+         } else if (a == 1u) {
+            word |= hi_q << 29;
+            high |= (lo_q << 18) | (hi_q >> 3);
+         } else {
+            word |= hi_q << 22;
+            high |= lo_q << 11;
+         }
       }
-      word |= HK_AGX3_M5_ROOT_BOUNDS_LO(qhi);
-      high = HK_AGX3_M5_ROOT_BOUNDS_HI(qlo, qhi);
    }
    return packUint2x32(uvec2(word, high));
 }

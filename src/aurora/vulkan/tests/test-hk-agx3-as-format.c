@@ -174,6 +174,108 @@ check_m5_quantization_scale(void)
    }
 }
 
+static float
+gen1_origin_down(float x)
+{
+   uint32_t bits = fui(x);
+   uint32_t upper = bits >> 16;
+   if ((bits & 0x80000000u) != 0 && (bits & 65535u) != 0)
+      ++upper;
+   return uif(upper << 16);
+}
+
+static bool
+gen1_fit_root_axis(float lo, float hi, float *out_base, uint32_t *out_exp)
+{
+   const float base = gen1_origin_down(lo);
+   const float extent = hi - base;
+   if (!isfinite(base) || !isfinite(extent) || lo > hi)
+      return false;
+   const float unit = extent * (1.0f / 127.0f);
+   const uint32_t bits = fui(unit);
+   uint32_t e = (bits >> 23) & 255u;
+   if (e != 0 && (bits & 0x7fffffu) != 0)
+      ++e;
+   if (e < 1u)
+      e = 1u;
+   /* Single-step bump must match an unbounded loop on extent > 127 * step. */
+   uint32_t e_loop = e;
+   while (e_loop < 255u && extent > 127.0f * uif(e_loop << 23))
+      ++e_loop;
+   if (e < 255u && extent > 127.0f * uif(e << 23))
+      ++e;
+   assert(e == e_loop);
+   if (e < 255u) {
+      const float hi_bound = base + 127.0f * uif(e << 23);
+      if (hi_bound < hi)
+         ++e;
+   }
+   if (e == 255u)
+      return false;
+   *out_base = base;
+   *out_exp = e;
+   return true;
+}
+
+static void
+check_gen1_root_fit_rounding(void)
+{
+   /* Inverted and non-finite bounds must fail cleanly. */
+   float base = 0.0f;
+   uint32_t exp = 0;
+   assert(!gen1_fit_root_axis(2.0f, 1.0f, &base, &exp));
+   assert(!gen1_fit_root_axis(NAN, 1.0f, &base, &exp));
+   assert(!gen1_fit_root_axis(0.0f, INFINITY, &base, &exp));
+   assert(!gen1_fit_root_axis(-FLT_MAX, FLT_MAX, &base, &exp));
+
+   /* Exercise high-magnitude rounding cases where (hi - base) <= 127 * step(e)
+    * yet base + 127 * step(e) rounds below hi before the second exponent bump,
+    * as well as boundary extents across every valid exponent. */
+   unsigned second_bump_hits = 0;
+   const float bases[] = {
+      -1.0e20f, -1048576.0f, -1024.0f, -1.0f, -0.0f, 0.0f,
+      1.0f, 1024.0f, 1048576.0f, 1.0e20f,
+   };
+   for (unsigned bi = 0; bi < ARRAY_SIZE(bases); ++bi) {
+      for (unsigned e = 1; e <= 248; ++e) {
+         const float step = uif(e << 23);
+         const float limit = 127.0f * step;
+         const float lo_vals[] = {
+            bases[bi],
+            nextafterf(bases[bi], INFINITY),
+            nextafterf(bases[bi], -INFINITY),
+         };
+         for (unsigned li = 0; li < ARRAY_SIZE(lo_vals); ++li) {
+            const float lo = lo_vals[li];
+            const float hi_vals[] = {
+               lo,
+               nextafterf(lo, INFINITY),
+               lo + limit,
+               nextafterf(lo + limit, -INFINITY),
+               nextafterf(lo + limit, INFINITY),
+            };
+            for (unsigned hi_i = 0; hi_i < ARRAY_SIZE(hi_vals); ++hi_i) {
+               const float hi = hi_vals[hi_i];
+               if (!isfinite(hi) || lo > hi)
+                  continue;
+               if (!gen1_fit_root_axis(lo, hi, &base, &exp))
+                  continue;
+               const float s = uif(exp << 23);
+               assert(base <= lo);
+               assert(base + 127.0f * s >= hi);
+               if (exp > 1u) {
+                  const float prev_s = uif((exp - 1u) << 23);
+                  if (hi - base <= 127.0f * prev_s &&
+                      base + 127.0f * prev_s < hi)
+                     ++second_bump_hits;
+               }
+            }
+         }
+      }
+   }
+   assert(second_bump_hits > 0);
+}
+
 static void
 check_program(const struct hk_gen1_program *a, const struct hk_gen1_program *b)
 {
@@ -1176,6 +1278,7 @@ main(void)
    check_m5_qtb_layout();
    check_m5_root_bounds_words();
    check_m5_quantization_scale();
+   check_gen1_root_fit_rounding();
    for (enum agx_chip chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
       const bool expect_g15 =
          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_G15;
