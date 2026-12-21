@@ -1115,6 +1115,46 @@ agx_blit_elide_reload(struct agx_context *ctx,
  * level again and would never return. SNORM levels reach that copy: their
  * staging view is SINT.
  */
+static bool
+agx_blit_needs_dst_flush(struct agx_context *ctx,
+                         const struct pipe_blit_info *info)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_resource *src = agx_resource(info->src.resource);
+   struct agx_resource *dst = agx_resource(info->dst.resource);
+   if (!src->bo || !dst->bo)
+      return true;
+
+   struct agx_batch *dst_writer = agx_writer_get(ctx, dst->bo->handle);
+   if (!dst_writer || !agx_batch_is_active(dst_writer))
+      return false;
+
+   if (dst_writer->native_rejected || dst_writer->draws_refused)
+      return true;
+
+   /* Flush self-blits (same BO, including separate stencil) and any batch
+    * that also wrote the source (e.g. via image store) so the sampler reads
+    * prior writes instead of self-reading the active pass.
+    */
+   if (src->bo == dst->bo ||
+       (src->separate_stencil && src->separate_stencil->bo == dst->bo) ||
+       (dst->separate_stencil && src->bo == dst->separate_stencil->bo) ||
+       agx_writer_get(ctx, src->bo->handle) == dst_writer ||
+       (src->separate_stencil && src->separate_stencil->bo &&
+        agx_writer_get(ctx, src->separate_stencil->bo->handle) == dst_writer))
+      return true;
+
+   /* A G17P WSI seed blit attaches direct resolve + resolve_reload to the
+    * freshly seeded MSAA batch; start from a clean batch if dst already had
+    * an active writer.
+    */
+   if (agx_chip_native_agx3(dev->chip) &&
+       agx_g17p_direct_resolve_blit_shape(info, false))
+      return true;
+
+   return false;
+}
+
 void
 agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
@@ -1200,8 +1240,11 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
-   /* Handle self-blits */
-   agx_flush_writer(ctx, agx_resource(info->dst.resource), "Blit");
+   /* Handle self-blits and aliasing writers without breaking disjoint batches.
+    * Mismatched-framebuffer writers are still flushed by agx_batch_writes().
+    */
+   if (agx_blit_needs_dst_flush(ctx, info))
+      agx_flush_writer(ctx, agx_resource(info->dst.resource), "Blit");
 
    agx_blitter_save(
       ctx, ctx->blitter,

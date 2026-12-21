@@ -207,6 +207,147 @@ check_format(struct pipe_context *pipe, enum pipe_format format, unsigned level,
    pipe_resource_reference(&dst, NULL);
 }
 
+static void
+check_disjoint_blit_merge(struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct pipe_screen *screen = pipe->screen;
+   const struct pipe_resource color_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = PIPE_FORMAT_R8G8B8X8_UNORM,
+      .last_level = 0,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   const struct pipe_resource depth_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+      .last_level = 0,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL,
+   };
+
+   struct pipe_resource *src = screen->resource_create(screen, &color_templ);
+   struct pipe_resource *dst = screen->resource_create(screen, &color_templ);
+   struct pipe_resource *zs = screen->resource_create(screen, &depth_templ);
+   CHECK(src && dst && zs);
+   agx_resource_set_valid(agx_resource(src), 0);
+   agx_resource_set_valid(agx_resource(dst), 0);
+
+   struct pipe_framebuffer_state fb = {
+      .width = 128,
+      .height = 64,
+      .nr_cbufs = 1,
+      .cbufs[0] = {
+         .texture = dst,
+         .format = dst->format,
+         .level = 0,
+         .first_layer = 0,
+         .last_layer = 0,
+      },
+   };
+   const union pipe_color_union clear_color = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+   const struct pipe_blit_info left_half = {
+      .src = {.resource = src,
+              .format = src->format,
+              .level = 0,
+              .box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .dst = {.resource = dst,
+              .format = dst->format,
+              .level = 0,
+              .box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .mask = PIPE_MASK_RGB,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   const struct pipe_blit_info right_half = {
+      .src = {.resource = src,
+              .format = src->format,
+              .level = 0,
+              .box = {.x = 64, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .dst = {.resource = dst,
+              .format = dst->format,
+              .level = 0,
+              .box = {.x = 64, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1}},
+      .mask = PIPE_MASK_RGB,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+
+   /* 1. Clear followed by two disjoint partial blits stays in one render pass
+    * without flushing the clear or reloading dst from memory.
+    */
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &clear_color, 0.0, 0);
+   struct agx_batch *b0 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b0 && agx_batch_is_active(b0));
+   CHECK(b0->clear == PIPE_CLEAR_COLOR0 && !(b0->load & ~b0->clear) &&
+         b0->draws == 0);
+
+   pipe->blit(pipe, &left_half);
+   struct agx_batch *b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b1 == b0 && agx_batch_is_active(b1));
+   CHECK(b1->clear == PIPE_CLEAR_COLOR0 && !(b1->load & ~b1->clear) &&
+         b1->draws == 1);
+
+   pipe->blit(pipe, &right_half);
+   struct agx_batch *b2 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b2 == b0 && agx_batch_is_active(b2));
+   CHECK(b2->clear == PIPE_CLEAR_COLOR0 && !(b2->load & ~b2->clear) &&
+         b2->draws == 2);
+   pipe->flush(pipe, NULL, 0);
+
+   /* 2. Contrasting case: a true self-blit (src == dst) must still flush the
+    * prior writer so the sampler sees the cleared pixels.
+    */
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &clear_color, 0.0, 0);
+   b0 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b0 && agx_batch_is_active(b0) && b0->clear == PIPE_CLEAR_COLOR0);
+
+   struct pipe_blit_info self_blit = right_half;
+   self_blit.src.resource = dst;
+   self_blit.src.box = left_half.src.box;
+   pipe->blit(pipe, &self_blit);
+   b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b1 && agx_batch_is_active(b1));
+   CHECK(b1->clear == 0 && b1->load == PIPE_CLEAR_COLOR0 && b1->draws == 1);
+   pipe->flush(pipe, NULL, 0);
+
+   /* 3. Contrasting case: a writer batch with a different framebuffer key
+    * (color + depth) still flushes cleanly before a color-only blit.
+    */
+   struct pipe_framebuffer_state fb_zs = fb;
+   fb_zs.zsbuf.texture = zs;
+   fb_zs.zsbuf.format = zs->format;
+   pipe->set_framebuffer_state(pipe, &fb_zs);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0, 0, NULL,
+               &clear_color, 1.0, 0);
+   b0 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b0 && agx_batch_is_active(b0) && b0->key.zsbuf.texture == zs);
+
+   pipe->blit(pipe, &left_half);
+   b1 = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   CHECK(b1 && agx_batch_is_active(b1));
+   CHECK(b1->key.zsbuf.texture == NULL && b1->clear == 0 &&
+         b1->load == PIPE_CLEAR_COLOR0 && b1->draws == 1);
+   pipe->flush(pipe, NULL, 0);
+
+   struct pipe_framebuffer_state empty_fb = {0};
+   pipe->set_framebuffer_state(pipe, &empty_fb);
+   pipe_resource_reference(&zs, NULL);
+   pipe_resource_reference(&src, NULL);
+   pipe_resource_reference(&dst, NULL);
+}
+
 int
 main(void)
 {
@@ -232,6 +373,7 @@ main(void)
    check_format(pipe, PIPE_FORMAT_Z32_FLOAT, 0, 1, 4);
    check_format(pipe, PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 1, 1);
    check_format(pipe, PIPE_FORMAT_R8G8B8X8_UNORM, 0, 1, 1);
+   check_disjoint_blit_merge(pipe);
 
    pipe->draw_vbo = draw;
    pipe->destroy(pipe);
