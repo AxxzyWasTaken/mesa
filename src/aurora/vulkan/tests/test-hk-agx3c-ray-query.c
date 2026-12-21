@@ -4202,6 +4202,206 @@ check_instance_transform_loads(const struct hk_m5_rt_hw_config *hw)
    return true;
 }
 
+static bool
+check_hw_single_proceed_array(const struct hk_m5_rt_hw_config *hw,
+                              bool with_overlap)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      with_overlap ? "m5_rq_hw_arr_overlap" : "m5_rq_hw_arr_single");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const unsigned count = 4u;
+   nir_variable *arr = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_uint64_t_type(), count, 0), "rqs");
+   arr->data.ray_query = true;
+   b.shader->info.ray_queries++;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *idx = nir_umod_imm(&b, gid, count);
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+
+   nir_def *q_other = NULL;
+   if (with_overlap) {
+      q_other = new_query(&b, "q_other");
+      init(&b, q_other, as);
+   }
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 0x1);
+   nir_loop *init_loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge_imm(&b, i, count));
+      nir_def *q = &nir_build_deref_array(&b, nir_build_deref_var(&b, arr), i)->def;
+      init(&b, q, as);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 0x1);
+   }
+   nir_pop_loop(&b, init_loop);
+
+   nir_def *q_sel = &nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx)->def;
+   proceed_all(&b, q_sel);
+   nir_def *t = nir_rq_load(&b, 1, 32, q_sel, .committed = true,
+                            .ray_query_value = nir_ray_query_value_intersection_t);
+   if (with_overlap) {
+      proceed_all(&b, q_other);
+      nir_def *t2 = nir_rq_load(&b, 1, 32, q_other, .committed = true,
+                                .ray_query_value = nir_ray_query_value_intersection_t);
+      t = nir_fadd(&b, t, t2);
+   }
+   nir_store_global(&b, t, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+   nir_validate_shader(b.shader, "hw single-proceed array built");
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "hw single-proceed array lowered");
+
+   unsigned stack_cnt = 0;
+   nir_foreach_function_temp_variable(v, b.impl) {
+      if (v->name && strstr(v->name, "_stack"))
+         stack_cnt++;
+   }
+   bool saw_owner = false;
+   nir_foreach_variable_with_modes(v, b.shader, nir_var_shader_temp) {
+      if (v->name && strcmp(v->name, "m5_hw_owner") == 0)
+         saw_owner = true;
+   }
+   if (!with_overlap) {
+      CHECK(stack_cnt == 0);
+      CHECK(!saw_owner);
+   } else {
+      CHECK(stack_cnt == 2);
+   }
+
+   b.shader->info.ray_queries = 0;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = 40,
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   printf("hw single-proceed array (%s): %u bytes, %u regs, %u B scratch\n",
+          with_overlap ? "overlapping" : "alone",
+          out.info.binary_size, out.info.nr_gprs, out.info.scratch_size);
+   if (!with_overlap)
+      CHECK(out.info.scratch_size == 0);
+   free(out.binary);
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* Verify per-query overlap analysis: when q1 & q2 overlap on HW while q3 is a
+ * disjoint visibility-only shadow query, q3 stays pure-HW (no SW stack, no
+ * hw_owner guard, VISIBILITY_ONLY preserved, not coalesced into q1/q2). */
+static bool
+check_hw_per_query_overlap(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_per_query_overlap");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q1 = new_query(&b, "q1");
+   nir_def *q2 = new_query(&b, "q2");
+   nir_def *q3 = new_query(&b, "q3");
+
+   /* q1 and q2 overlap on HW. */
+   init(&b, q1, as);
+   init(&b, q2, as);
+   proceed_all(&b, q1);
+   proceed_all(&b, q2);
+   nir_def *t1 = nir_rq_load(&b, 1, 32, q1, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_t);
+   nir_def *t2 = nir_rq_load(&b, 1, 32, q2, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_t);
+
+   /* q3 is disjoint and visibility-only (single opaque proceed, unused return). */
+   nir_rq_initialize(&b, q3, as,
+                     nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
+                                        SpvRayFlagsTerminateOnFirstHitKHRMask),
+                     nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 0),
+                     nir_imm_vec3(&b, 0, 0, 1), nir_imm_float(&b, 10));
+   (void)nir_rq_proceed(&b, 1, q3);
+   nir_def *vis = nir_rq_load(&b, 1, 32, q3, .committed = true,
+                              .ray_query_value = nir_ray_query_value_intersection_type);
+
+   nir_store_global(&b, nir_fadd(&b, nir_fadd(&b, t1, t2), nir_u2f32(&b, vis)),
+                    nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+   nir_validate_shader(b.shader, "per-query overlap built");
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "per-query overlap lowered");
+
+   unsigned stack_cnt = 0;
+   nir_foreach_function_temp_variable(v, b.impl) {
+      if (v->name && strstr(v->name, "_stack")) {
+         CHECK(!strstr(v->name, "q3"));
+         stack_cnt++;
+      }
+   }
+   CHECK(stack_cnt == 2);
+
+   unsigned launches = 0;
+   bool saw_vis_only = false;
+   bool q3_guarded = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx) {
+            nir_cf_node *parent = block->cf_node.parent;
+            CHECK(parent && parent->type == nir_cf_node_if);
+            bool guarded = def_depends_on_owner_phi(
+               nir_cf_node_as_if(parent)->condition.ssa, 0);
+            if (launches == 2)
+               q3_guarded = guarded;
+            launches++;
+         } else if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+                    nir_src_num_components(intr->src[0]) == 4 &&
+                    !nir_src_is_const(intr->src[1])) {
+            nir_scalar st = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            if (nir_scalar_is_const(st) &&
+                (nir_scalar_as_uint(st) & HK_M5_RT_S10_VISIBILITY_ONLY))
+               saw_vis_only = true;
+         }
+      }
+   }
+   CHECK(launches == 3);
+   CHECK(saw_vis_only);
+   CHECK(!q3_guarded);
+
+   b.shader->info.ray_queries = 0;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = 40,
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   printf("hw per-query overlap (q1+q2 + disjoint vis q3): %u bytes, %u regs, %u B scratch\n",
+          out.info.binary_size, out.info.nr_gprs, out.info.scratch_size);
+   free(out.binary);
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -4295,6 +4495,9 @@ main(void)
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
              check_g18g_gfx_short_stack() &&
+             check_hw_single_proceed_array(&hw, false) &&
+             check_hw_single_proceed_array(&hw, true) &&
+             check_hw_per_query_overlap(&hw) &&
              check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
