@@ -954,7 +954,10 @@ convert_scaled_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_def *upper = nir_vec(b, upper_components, intr->num_components);
    nir_def *lower = nir_vec(b, lower_components, intr->num_components);
-   nir_def *rounded = nir_fround_even(b, intr->src[0].ssa);
+   nir_def *src = intr->src[0].ssa;
+   if (src->bit_size != 32)
+      src = nir_f2f32(b, src);
+   nir_def *rounded = nir_fround_even(b, src);
    nir_def *clamped = nir_fmin(b, nir_fmax(b, rounded, lower), upper);
    nir_src_rewrite(&intr->src[0],
                    is_signed ? nir_f2i32(b, clamped)
