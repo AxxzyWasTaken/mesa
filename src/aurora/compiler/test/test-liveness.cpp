@@ -337,6 +337,55 @@ TEST(Liveness, DenseTlsSlabAndNodePoolOverflow)
    ralloc_free(mem);
 }
 
+/* Repeated dense solves move the same live set between sparse chunks,
+ * including a partial last chunk, then shrink it to the empty set.
+ */
+TEST(Liveness, DenseLiveSetChangesChunks)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index values[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
+      while (ctx->alloc < i * U_SPARSE_BITSET_BITS_PER_NODE)
+         agx_temp(ctx, AGX_SIZE_32);
+      values[i] = agx_mov_imm(b, 32, i);
+   }
+
+   b->cursor = agx_after_block(exit);
+   agx_instr *first = agx_unit_test(b, values[0]);
+   agx_instr *second = agx_unit_test(b, values[2]);
+   auto check = [&](std::vector<unsigned> expected) {
+      agx_compute_liveness(ctx);
+      for (auto *set : {&entry->live_out, &exit->live_in}) {
+         std::vector<unsigned> got;
+         U_SPARSE_BITSET_FOREACH_SET(set, v)
+            got.push_back(v);
+         EXPECT_EQ(got, expected);
+      }
+   };
+
+   check({values[0].value, values[2].value});
+   first->src[0] = values[1];
+   second->src[0] = values[3];
+   check({values[1].value, values[3].value});
+   first->src[0] = values[3];
+   check({values[3].value});
+   EXPECT_FALSE(first->src[0].kill);
+   EXPECT_TRUE(second->src[0].kill);
+   first->src[0] = second->src[0] = agx_immediate(0);
+   check({});
+   first->src[0] = values[0];
+   second->src[0] = values[3];
+   check({values[0].value, values[3].value});
+   ralloc_free(mem);
+}
+
 TEST(Liveness, OversizedSlabDoesNotGrowTlsCap)
 {
    /* Build a multi-block shader whose dense liveness slab exceeds the 256 KiB
