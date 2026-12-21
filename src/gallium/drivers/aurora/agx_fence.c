@@ -14,12 +14,12 @@
 #include <inttypes.h>
 #include <xf86drm.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "agx_fence.h"
 #include "agx_state.h"
 
 #include "util/libsync.h"
-#include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/u_inlines.h"
 
@@ -249,7 +249,8 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
       return NULL;
    }
 
-   struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
    int ret;
 
    struct pipe_fence_handle *f = calloc(1, sizeof(*f));
@@ -257,7 +258,7 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
       return NULL;
 
    if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
-      ret = drmSyncobjCreate(dev->fd, 0, &f->syncobj);
+      ret = agx_acquire_submit_syncobj(screen, &f->syncobj);
       if (ret) {
          agx_msg("create syncobj failed\n");
          goto err_free_fence;
@@ -266,8 +267,9 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
       ret = drmSyncobjImportSyncFile(dev->fd, f->syncobj, fd);
       if (ret) {
          agx_msg("import syncfile failed\n");
-         goto err_destroy_syncobj;
+         goto err_recycle_syncobj;
       }
+      f->owns_private_handle = true;
    } else {
       ret = drmSyncobjFDToHandle(dev->fd, fd, &f->syncobj);
       if (ret) {
@@ -281,8 +283,8 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
 
    return f;
 
-err_destroy_syncobj:
-   drmSyncobjDestroy(dev->fd, f->syncobj);
+err_recycle_syncobj:
+   agx_recycle_submit_syncobj(screen, f->syncobj);
 err_free_fence:
    free(f);
    return NULL;
@@ -294,7 +296,8 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
    if (!ctx || !ctx->base.screen || !f)
       return false;
 
-   struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+   struct agx_device *dev = &screen->dev;
    int fd = -1, ret;
 
    /* A failed submission must not export an earlier rendering success. */
@@ -333,7 +336,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 
       uint32_t syncobj = 0;
 
-      ret = drmSyncobjCreate(dev->fd, 0, &syncobj);
+      ret = agx_acquire_submit_syncobj(screen, &syncobj);
       if (ret) {
          agx_msg("create syncobj failed\n");
          return false;
@@ -346,7 +349,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
       }
 
       int err = ret == -1 ? errno : -ret;
-      drmSyncobjDestroy(dev->fd, syncobj);
+      agx_recycle_submit_syncobj(screen, syncobj);
 
       if (err != EOPNOTSUPP && err != ENOSYS) {
          agx_msg("syncobj transfer failed: %s\n", strerror(err));
@@ -354,72 +357,80 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
       }
    }
 
-   /* Fallback path (or pending deferred server-wait): export a sync_file. */
-   ret = drmSyncobjExportSyncFile(dev->fd, ctx->syncobj, &fd);
-   if (ret || fd < 0) {
-      if (fd >= 0)
-         close(fd);
-      agx_msg("export failed\n");
-      return false;
-   }
+   int import_fd = -1;
+   bool close_import_fd = false;
 
    /* A fence-only flush can have a server wait that has yet to reach a GPU
     * submission. The newly exported fence must still follow that wait. In
     * particular, Wayland explicit-sync clients use exactly this sequence when
     * forwarding an acquire fence to a release fence without drawing.
     *
-    * Snapshot both the last rendering fence and the pending server waits.  A
-    * completed rendering fence can be discarded, avoiding a sync-file merge
-    * for the common no-work handoff.  Leave ctx->in_sync_fd intact: a later
-    * real submission must wait on it too.
+    * Poll the last rendering fence before exporting it: when it has already
+    * signaled, import ctx->in_sync_fd directly without exporting ctx->syncobj,
+    * duping, or merging sync_files. Leave ctx->in_sync_fd intact: a later real
+    * submission must wait on it too.
     */
    if (ctx->in_sync_fd >= 0) {
       ret = agx_syncobj_wait_eintr(dev->fd, &ctx->syncobj, 1, 0,
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
       if (ret == 0) {
-         int pending = os_dupfd_cloexec(ctx->in_sync_fd);
-         if (pending >= 0) {
-            close(fd);
-            fd = pending;
-         } else if (agx_fallback_wait(ctx->in_sync_fd, "fence dup failed")) {
-            close(fd);
-            fd = -1;
-         }
+         import_fd = ctx->in_sync_fd;
       } else if (agx_drm_error(ret) == ETIME) {
+         ret = drmSyncobjExportSyncFile(dev->fd, ctx->syncobj, &fd);
+         if (ret || fd < 0) {
+            if (fd >= 0)
+               close(fd);
+            agx_msg("export failed\n");
+            return false;
+         }
+
          int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
          if (merged >= 0) {
             close(fd);
-            fd = merged;
+            import_fd = merged;
+            close_import_fd = true;
          } else if (agx_fallback_wait(fd, "fence merge failed") ||
                     agx_fallback_wait(ctx->in_sync_fd, "fence merge failed")) {
             close(fd);
-            fd = -1;
+            agx_msg("failed to snapshot pending server wait\n");
+            return false;
+         } else {
+            import_fd = fd;
+            close_import_fd = true;
          }
       } else {
-         close(fd);
-         fd = -1;
-      }
-
-      if (fd < 0) {
          agx_msg("failed to snapshot pending server wait\n");
          return false;
       }
+   } else {
+      /* Fallback path when drmSyncobjTransfer is unsupported. */
+      ret = drmSyncobjExportSyncFile(dev->fd, ctx->syncobj, &fd);
+      if (ret || fd < 0) {
+         if (fd >= 0)
+            close(fd);
+         agx_msg("export failed\n");
+         return false;
+      }
+      import_fd = fd;
+      close_import_fd = true;
    }
 
    uint32_t syncobj = 0;
-   ret = drmSyncobjCreate(dev->fd, 0, &syncobj);
+   ret = agx_acquire_submit_syncobj(screen, &syncobj);
    if (ret) {
       agx_msg("create syncobj failed\n");
-      close(fd);
+      if (close_import_fd)
+         close(import_fd);
       return false;
    }
 
-   ret = drmSyncobjImportSyncFile(dev->fd, syncobj, fd);
-   close(fd);
+   ret = drmSyncobjImportSyncFile(dev->fd, syncobj, import_fd);
+   if (close_import_fd)
+      close(import_fd);
    if (ret) {
       agx_msg("import syncfile failed\n");
-      drmSyncobjDestroy(dev->fd, syncobj);
+      agx_recycle_submit_syncobj(screen, syncobj);
       return false;
    }
 
