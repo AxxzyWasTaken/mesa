@@ -140,7 +140,7 @@ TEST_F(Gen1RqAliasTest, ChainedCopiesAndWrapperRoundTrip)
          EXPECT_FALSE(nir_intrinsic_is_ray_query(intr->intrinsic));
          if ((intr->intrinsic == nir_intrinsic_load_global ||
               intr->intrinsic == nir_intrinsic_load_global_constant) &&
-             intr->num_components == 3 &&
+             intr->num_components == 4 &&
              nir_src_is_const(intr->src[0]) &&
              nir_src_as_uint(intr->src[0]) == 0x10002000050ull)
             bounds_reads++;
@@ -528,7 +528,7 @@ TEST_F(Gen1RqAliasTest, LargeSyntheticCopiesAndMultiQueryLinearScaling)
             EXPECT_FALSE(nir_intrinsic_is_ray_query(intr->intrinsic));
             if ((intr->intrinsic == nir_intrinsic_load_global ||
                  intr->intrinsic == nir_intrinsic_load_global_constant) &&
-                intr->num_components == 3 &&
+                intr->num_components == 4 &&
                 nir_src_is_const(intr->src[0]) &&
                 nir_src_as_uint(intr->src[0]) == 0x10002000050ull)
                bounds_reads++;

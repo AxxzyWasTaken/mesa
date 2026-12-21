@@ -149,7 +149,7 @@ standard_ray_query(unsigned count, unsigned array, bool instances, bool candidat
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if ((intr->intrinsic == nir_intrinsic_load_global ||
                  intr->intrinsic == nir_intrinsic_load_global_constant) &&
-                intr->num_components == 3 &&
+                intr->num_components == 4 &&
                 nir_src_is_const(intr->src[0]) &&
                 nir_src_as_uint(intr->src[0]) == 0x10002000050ull)
                bounds_reads++;
@@ -437,7 +437,7 @@ opaque_fastpath_and_per_query_hw_fields(void)
                node_loads++;
          } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
             CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
-            if (intr->def.num_components == 3)
+            if (intr->def.num_components == 4 || intr->def.num_components == 2)
                const_as_loads++;
          }
       }
@@ -696,7 +696,7 @@ hw_commit_merge_accepts_exact_tmax(void)
    };
    CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
 
-   unsigned dist_loads = 0, bcsel_merges = 0;
+   unsigned dist_loads = 0, fge_merges = 0, bcsel_merges = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -717,15 +717,17 @@ hw_commit_merge_accepts_exact_tmax(void)
             else if (alu->op == nir_op_flt && alu_uses_def(alu, &intr->def))
                has_flt = true;
          }
-         /* Both initial and refill merges inside the proceed loop must accept
-          * exact distance == tmax via fge(best, dist) when uncommitted while
-          * keeping strict flt(dist, best) once a hit is committed. */
-         CHECK(has_fge && has_flt);
-         bcsel_merges++;
+         /* Eager initial merge knows committed==false and folds to fge(best, dist);
+          * refill merge inside the proceed loop keeps both fge and flt. */
+         CHECK(has_fge);
+         fge_merges++;
+         if (has_flt)
+            bcsel_merges++;
       }
    }
    CHECK(dist_loads == 2);
-   CHECK(bcsel_merges == 2);
+   CHECK(fge_merges == 2);
+   CHECK(bcsel_merges >= 1);
 
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {

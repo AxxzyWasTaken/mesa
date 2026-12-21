@@ -256,7 +256,15 @@ check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
                 nir_intrinsic_base(intr) == 24) {
                nir_instr *idx_instr = nir_def_instr(intr->src[1].ssa);
                if (idx_instr->type == nir_instr_type_alu &&
-                   nir_instr_as_alu(idx_instr)->op == nir_op_bcsel) {
+                   nir_instr_as_alu(idx_instr)->op == nir_op_iadd) {
+                  nir_alu_instr *add = nir_instr_as_alu(idx_instr);
+                  if ((nir_src_is_const(add->src[0].src) &&
+                       nir_src_as_uint(add->src[0].src) == 0x20000u) ||
+                      (nir_src_is_const(add->src[1].src) &&
+                       nir_src_as_uint(add->src[1].src) == 0x20000u))
+                     saw_level1_dist = true;
+               } else if (idx_instr->type == nir_instr_type_alu &&
+                          nir_instr_as_alu(idx_instr)->op == nir_op_bcsel) {
                   nir_alu_instr *sel = nir_instr_as_alu(idx_instr);
                   for (unsigned s = 1; s <= 2; s++) {
                      nir_instr *arm = nir_def_instr(sel->src[s].src.ssa);
