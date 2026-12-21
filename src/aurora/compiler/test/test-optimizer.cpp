@@ -4668,6 +4668,49 @@ TEST_F(Optimizer, BackwardIgnoresNonSsaPhiSources)
    EXPECT_EQ(fmov_count, 0u);
 }
 
+TEST_F(Optimizer, AGX3CBallotIntegerImmediate)
+{
+   for (auto cond : {AGX_ICOND_ULT, AGX_ICOND_UGT, AGX_ICOND_UEQ,
+                     AGX_ICOND_SLT, AGX_ICOND_SGT, AGX_ICOND_SEQ}) {
+      for (unsigned mode = 0; mode < 4; ++mode) {
+         const bool invert = mode & 1;
+         const bool left = mode & 2;
+         const bool is_unsigned = cond == AGX_ICOND_ULT || cond == AGX_ICOND_UGT ||
+                                  cond == AGX_ICOND_UEQ;
+         if (!left && is_unsigned)
+            continue;
+
+         SCOPED_TRACE(testing::Message() << cond << " " << mode);
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         actual->shader->key = expected->shader->key = &key;
+         agx_index k = agx_immediate(32);
+         agx_index x = left ? k : wx, y = left ? wx : k;
+         agx_index out = agx_temp(actual->shader, AGX_SIZE_32);
+         agx_ballot_to(actual, out, agx_icmp(actual, x, y, cond, invert));
+         agx_unit_test(actual, out);
+
+         out = agx_temp(expected->shader, AGX_SIZE_32);
+         agx_temp(expected->shader, AGX_SIZE_16);
+         if (!invert && is_unsigned) {
+            enum agx_icond swapped = cond == AGX_ICOND_ULT ? AGX_ICOND_UGT :
+                                     cond == AGX_ICOND_UGT ? AGX_ICOND_ULT : cond;
+            agx_icmp_ballot_to(expected, out, wx, k, swapped, false);
+         } else {
+            agx_index opposite = agx_temp(expected->shader, AGX_SIZE_16);
+            agx_icmp_to(expected, opposite, x, y, cond, !invert);
+            agx_icmp_ballot_to(expected, out, opposite, agx_zero(),
+                               AGX_ICOND_UEQ, false);
+         }
+         agx_unit_test(expected, out);
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
 TEST_F(Optimizer, FactorSharedFaddCompare)
 {
    /* 1. Unrolled reverse-Z shadow PCF: 4x (1.0 - d_i) < z (including mixed

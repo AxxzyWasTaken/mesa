@@ -5350,6 +5350,27 @@ TEST_F(AGX3PackBinary, G17PBallotKeepsLiveMask)
    }
 }
 
+TEST_F(AGX3PackBinary, AGX3CBallotInvertsImmediateOnlyOnce)
+{
+   auto encode = [this](enum agx_icond cond, unsigned imm, bool invert) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_icmp_ballot_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_register(2, AGX_SIZE_32), agx_immediate(imm),
+                         cond, invert);
+      agx_stop(b);
+      return pack(b);
+   };
+
+   const auto lt = encode(AGX_ICOND_ULT, 32, false);
+   const auto gt = encode(AGX_ICOND_UGT, 31, false);
+   ASSERT_FALSE(lt.empty());
+   ASSERT_FALSE(gt.empty());
+   EXPECT_NE(lt, gt);
+   EXPECT_EQ(encode(AGX_ICOND_ULT, 32, true), gt);
+   EXPECT_EQ(encode(AGX_ICOND_UGT, 31, true), lt);
+   EXPECT_NE(encode(AGX_ICOND_UEQ, 32, true), encode(AGX_ICOND_UEQ, 32, false));
+}
+
 TEST_F(AGX3PackBinary, G17PBallotUnsignedImmediate)
 {
    /* Plain register source (no pending scoreboard slot): f46 = 0 (byte 1 = 0x07). */

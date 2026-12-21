@@ -8380,9 +8380,13 @@ agx3_emit_subgroup_ballot(struct util_dynarray *emission,
       .dest_cache = I->dest[0].cache,
       .src_live = !I->src[0].discard,
       .condition = condition,
-      .invert = (compare_immediate && enc == AGX_ISA_ENCODING_AGX3B)
-                   ? false
-                   : I->invert_cond,
+      /* The adjusted bound and swapped condition already account for
+       * inversion in both unsigned inequalities. AGX3C immediate equality
+       * still needs the invert bit for a non-equal comparison. */
+      .invert = I->invert_cond &&
+                !(compare_immediate && (enc == AGX_ISA_ENCODING_AGX3B ||
+                                        I->icond == AGX_ICOND_ULT ||
+                                        I->icond == AGX_ICOND_UGT)),
       .wait_mask = direct_wait ? wait_mask : 0,
    };
    uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;

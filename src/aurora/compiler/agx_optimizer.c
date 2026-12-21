@@ -2743,11 +2743,35 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
         def->src[1].type == AGX_INDEX_IMMEDIATE && def->src[1].value == 0 &&
         agx3_subgroup_float_ballot_zero_encodable(
            ctx->key->dev.encoding, agx_is_g18g(&ctx->key->dev), def->fcond));
-   if (quad && (agx3_modifiers || agx3c_float_immediate))
+
+   /* The AGX3C SIMD ballot accepts an immediate on the right only,
+    * and signed comparisons require zero there. Commute unsigned word
+    * forms locally so other users of the comparison are unaffected. */
+   const bool agx3c_integer =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !agx_is_g18g(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
+   const bool left_imm = agx3c_integer && def->src[0].type == AGX_INDEX_IMMEDIATE;
+   const bool signed_imm =
+      agx3c_integer && def->src[1].type == AGX_INDEX_IMMEDIATE &&
+      def->src[1].value != 0 && !agx_icond_is_unsigned(def->icond);
+   if (quad && (agx3_modifiers || agx3c_float_immediate || left_imm))
       return;
 
    /* Replace with a fused instruction since the # of sources changes */
    agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+
+   if (left_imm && !agx3_modifiers && !def->invert_cond &&
+       def->src[1].size == AGX_SIZE_32 &&
+       def->src[1].type != AGX_INDEX_IMMEDIATE &&
+       agx_icond_is_unsigned(def->icond)) {
+      enum agx_icond swapped = def->icond == AGX_ICOND_ULT ? AGX_ICOND_UGT :
+                               def->icond == AGX_ICOND_UGT ? AGX_ICOND_ULT :
+                                                             AGX_ICOND_UEQ;
+      agx_icmp_ballot_to(&b, I->dest[0], def->src[1], def->src[0], swapped,
+                         false);
+      agx_remove_instruction(I);
+      return;
+   }
 
    /* Every G17P SIMD ballot Apple's compiler emits compares one register
     * against a constant, so a ballot of two registers has no witnessed
@@ -2766,7 +2790,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    if (!quad && ctx->key &&
        ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          !agx3b_ballot_compare_encodable(def)) ||
-        agx3_modifiers || agx3c_float_immediate)) {
+        agx3_modifiers || agx3c_float_immediate || left_imm || signed_imm)) {
       agx_index opposite = agx_temp(ctx, AGX_SIZE_16);
 
       if (def->op == AGX_OPCODE_ICMP) {
