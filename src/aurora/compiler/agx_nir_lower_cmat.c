@@ -1894,10 +1894,12 @@ coords_inside(nir_builder *b, nir_def *c, unsigned lo, unsigned hi,
 }
 
 /* The deref of `count` elements at element index idx of the tensor. A byte
- * offset in memory other than global is 32 bits wide: where the elements'
+ * offset in 32-bit non-global memory is 32 bits wide: where the elements'
  * end in the binding (with the offset of the tensor's pointer in it) passes
  * 2^32, idx is replaced by one past any binding (nir_cap_tensor_index), so
- * that they do not wrap into the binding.
+ * that they do not wrap into the binding. 64-bit pointers (global memory and
+ * 64-bit-indexed storage buffers) widen the offset to 64 bits and do not wrap
+ * at 2^32.
  */
 static nir_deref_instr *
 tensor_elements(nir_builder *b, nir_deref_instr *ptr,
@@ -1905,7 +1907,7 @@ tensor_elements(nir_builder *b, nir_deref_instr *ptr,
                 unsigned count)
 {
    unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
-   if (!nir_deref_mode_is(ptr, nir_var_mem_global))
+   if (!nir_deref_mode_is(ptr, nir_var_mem_global) && ptr->def.bit_size == 32)
       idx = nir_cap_tensor_index(b, ptr, idx, bytes, count);
    nir_deref_instr *d =
       nir_build_deref_cast(b, &ptr->def, ptr->modes,

@@ -16,6 +16,7 @@
 #include "agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include <vulkan/vulkan_core.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1023,6 +1024,159 @@ check_workgroup_grid(unsigned threads, enum glsl_cmat_use use,
    return ok;
 }
 
+/* 64-bit-indexed SSBO derefs carry 64-bit byte offsets and must not cap tensor
+ * element indices at 2^32 bytes (0x3ffffffc / 0x3fffffff for 4-byte elements),
+ * whereas 32-bit SSBO derefs must still cap to avoid 32-bit offset wrap.
+ */
+static bool
+check_tensor_ssbo_index_cap(unsigned ptr_bits, unsigned dim)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat tensor ssbo cap");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shader_64bit_indexing = ptr_bits == 64;
+
+   struct glsl_struct_field fields[6] = {
+      [NIR_TENSOR_LAYOUT_BLOCKSIZE] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "blockSize",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_LAYOUT_DIM] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "layoutDim",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_STRIDE] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "stride",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_OFFSET] = {
+         .type = glsl_vector_type(GLSL_TYPE_INT, dim),
+         .name = "offset",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_SPAN] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "span",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_CLAMP_VALUE] = {
+         .type = &glsl_type_builtin_uint,
+         .name = "clampValue",
+         .location = -1,
+         .offset = -1,
+      },
+   };
+   const struct glsl_type *layout_type =
+      glsl_struct_type(fields, 6, "tensor_layout", false);
+   nir_deref_instr *layout = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, layout_type, "layout"));
+
+   nir_def *ones = nir_imm_ivec4(&b, 1, 1, 1, 1);
+   nir_def *dims = nir_imm_ivec4(&b, 65536, 16, 1, 1);
+   nir_def *strides = nir_imm_ivec4(&b, 16, 1, 1, 1);
+   nir_def *offsets = nir_imm_ivec4(&b, 0x3ffffff0 / 16, 0, 0, 0);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_BLOCKSIZE),
+                   nir_trim_vector(&b, ones, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_LAYOUT_DIM),
+                   nir_trim_vector(&b, dims, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_STRIDE),
+                   nir_trim_vector(&b, strides, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_OFFSET),
+                   nir_trim_vector(&b, offsets, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_SPAN),
+                   nir_trim_vector(&b, dims, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_CLAMP_VALUE),
+                   nir_imm_int(&b, 0), 1);
+
+   nir_def *desc_idx = nir_load_vulkan_descriptor(
+      &b, 1, ptr_bits, nir_imm_int(&b, 0),
+      .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_deref_instr *ssbo = nir_build_deref_cast(
+      &b, desc_idx, nir_var_mem_ssbo, glsl_float_type(), 4);
+
+   const struct glsl_type *mtype =
+      cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *mat = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, mtype, "mat"));
+   nir_deref_instr *clip = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, glsl_uvec_type(2), "clip"));
+   nir_store_deref(&b, clip, nir_imm_ivec2(&b, 0, 0), 0x3);
+
+   nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+      b.shader, nir_cmat_call_op_tensor_load, NULL, NULL);
+   call->params[0] = nir_src_for_ssa(&mat->def);
+   call->params[1] = nir_src_for_ssa(&ssbo->def);
+   call->params[2] = nir_src_for_ssa(&layout->def);
+   call->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   call->params[4] = nir_src_for_ssa(&clip->def);
+   struct nir_cmat_tensor_load tl = {
+      .layout_clamp_mode = NIR_TENSOR_CLAMP_UNDEFINED,
+   };
+   nir_cmat_call_set_tensor_load_info(call, tl);
+   nir_cmat_call_set_cmat_desc(call, *glsl_get_cmat_description(mtype));
+   nir_builder_instr_insert(&b, &call->instr);
+
+   nir_def *val = nir_cmat_extract(&b, 32, &mat->def, nir_imm_int(&b, 0));
+   nir_store_deref(&b, ssbo, val, 1);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_tensor, false, 1, 1, false);
+   nir_validate_shader(b.shader, "after tensor ssbo lowering");
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+
+   bool saw_cap = false;
+   bool saw_ssbo_ptr_as_array = false;
+   bool bad_ptr_bits = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_umin) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  if (nir_src_is_const(alu->src[s].src)) {
+                     uint32_t c = nir_src_as_uint(alu->src[s].src);
+                     if (c == 0x3ffffffcu || c == 0x3ffffffdu ||
+                         c == 0x3ffffffeu || c == 0x3fffffffu)
+                        saw_cap = true;
+                  }
+               }
+            }
+         } else if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type == nir_deref_type_ptr_as_array &&
+                nir_deref_mode_is(d, nir_var_mem_ssbo)) {
+               saw_ssbo_ptr_as_array = true;
+               if (d->def.bit_size != ptr_bits ||
+                   d->arr.index.ssa->bit_size != ptr_bits)
+                  bad_ptr_bits = true;
+            }
+         }
+      }
+   }
+
+   bool ok = saw_ssbo_ptr_as_array && !bad_ptr_bits &&
+             (ptr_bits == 64 ? !saw_cap : saw_cap);
+   if (!ok) {
+      fprintf(stderr,
+              "tensor ssbo %u-bit dim=%u: saw_ptr=%u bad_bits=%u saw_cap=%u\n",
+              ptr_bits, dim, saw_ssbo_ptr_as_array, bad_ptr_bits, saw_cap);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1074,6 +1228,10 @@ main(void)
    pass &= check_workgroup_grid(128, GLSL_CMAT_USE_ACCUMULATOR, 2, 2);
    pass &= check_workgroup_grid(256, GLSL_CMAT_USE_ACCUMULATOR, 4, 2);
    pass &= run_length_loop();
+   pass &= check_tensor_ssbo_index_cap(64, 2);
+   pass &= check_tensor_ssbo_index_cap(32, 2);
+   pass &= check_tensor_ssbo_index_cap(64, 3);
+   pass &= check_tensor_ssbo_index_cap(32, 3);
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
 }

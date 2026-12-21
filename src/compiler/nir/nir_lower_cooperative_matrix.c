@@ -1356,7 +1356,8 @@ nir_def *
 nir_cap_tensor_index(nir_builder *b, nir_deref_instr *ptr, nir_def *idx,
                      unsigned bytes, unsigned count)
 {
-   assert(util_is_power_of_two_nonzero(bytes) && idx->bit_size == 32);
+   assert(util_is_power_of_two_nonzero(bytes) && idx->bit_size == 32 &&
+          ptr->def.bit_size == 32);
    unsigned size = bytes * count;
    nir_def *base = nir_deref_mode_is(ptr, nir_var_mem_ssbo)
       ? deref_binding_offset(b, ptr) : nir_imm_int64(b, 0);
@@ -1543,12 +1544,15 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
          idx = nir_if_phi(b, idx, skipped);
       }
    } else {
-      /* A byte offset in memory other than global is 32 bits wide: an index
+      /* A byte offset in 32-bit non-global memory is 32 bits wide: an index
        * whose element's end in the binding passes 2^32 is replaced, so that
-       * it does not wrap into the binding.
+       * it does not wrap into the binding. 64-bit pointers (global memory and
+       * 64-bit-indexed storage buffers) widen the offset to 64 bits and do not
+       * wrap at 2^32.
        */
       nir_def *at = idx;
-      if (!nir_deref_mode_may_be(iter_deref, nir_var_mem_global)) {
+      if (!nir_deref_mode_may_be(iter_deref, nir_var_mem_global) &&
+          iter_deref->def.bit_size == 32) {
          unsigned bytes = glsl_base_type_bit_size(info->desc.element_type) / 8;
          at = nir_cap_tensor_index(b, iter_deref, idx, bytes, 1);
       }
