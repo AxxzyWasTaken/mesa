@@ -493,6 +493,17 @@ agx_nir_narrow_subgroup0_barriers(nir_shader *shader)
             ++gap;
             continue;
          }
+         if (instr->type == nir_instr_type_tex) {
+            /* Texture instructions read image or buffer memory that another
+             * subgroup may write via imageStore or storage buffers. */
+            gaps[gap].reads = true;
+            continue;
+         }
+         if (instr->type == nir_instr_type_call) {
+            gaps[gap].reads = true;
+            gaps[gap].writes = true;
+            continue;
+         }
          bool tile;
          if (instr->type != nir_instr_type_intrinsic)
             continue;
