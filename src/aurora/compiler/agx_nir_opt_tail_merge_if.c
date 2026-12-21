@@ -1150,6 +1150,34 @@ check_src_pair(struct tail_match_ctx *ctx, nir_src *src_t, nir_src *src_e,
 }
 
 static bool
+alu_src_must_preserve_const(nir_op op, unsigned s)
+{
+   switch (op) {
+   case nir_op_imadshl_agx:
+   case nir_op_imsubshl_agx:
+   case nir_op_extr_agx:
+      return s == 3;
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+   case nir_op_ubfe:
+   case nir_op_ibfe:
+      return s == 2;
+   case nir_op_bittest_select_agx3:
+   case nir_op_extract_u8:
+   case nir_op_extract_i8:
+   case nir_op_extract_u16:
+   case nir_op_extract_i16:
+   case nir_op_insert_u8:
+   case nir_op_insert_u16:
+   case nir_op_bounds_agx:
+   case nir_op_bounds_lt_agx:
+      return s == 1;
+   default:
+      return false;
+   }
+}
+
+static bool
 verify_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
 {
    switch (it->type) {
@@ -1158,6 +1186,14 @@ verify_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
       nir_alu_instr *ae = nir_instr_as_alu(ie);
       unsigned num_inputs = nir_op_infos[at->op].num_inputs;
       for (unsigned i = 0; i < num_inputs; i++) {
+         if (alu_src_must_preserve_const(at->op, i)) {
+            nir_def *ut = at->src[i].src.ssa;
+            nir_def *ue = ae->src[i].src.ssa;
+            if ((nir_def_instr(ut)->type == nir_instr_type_load_const ||
+                 nir_def_instr(ue)->type == nir_instr_type_load_const) &&
+                !const_values_equal(ut, ue))
+               return false;
+         }
          if (!check_src_pair(ctx, &at->src[i].src, &ae->src[i].src, false))
             return false;
       }
@@ -1179,8 +1215,31 @@ verify_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
    case nir_instr_type_tex: {
       nir_tex_instr *tt = nir_instr_as_tex(it);
       nir_tex_instr *te = nir_instr_as_tex(ie);
+      /* agx_nir_lower_texture encodes constant vs runtime offsets into
+       * nir_tex_src_backend2 with incompatible layouts (nibble-packed SMP
+       * immediate vs unpacked ivec2 / bank-6 word / gather 2x16), and skips
+       * bank-6 LOD/bias packing when lod/bias is constant alongside a runtime
+       * backend2. Never turn these compile-time constants into boundary phis. */
+      const int b2_idx = nir_tex_instr_src_index(tt, nir_tex_src_backend2);
+      const bool has_runtime_backend2 =
+         b2_idx >= 0 &&
+         (nir_def_instr(tt->src[b2_idx].src.ssa)->type !=
+             nir_instr_type_load_const ||
+          nir_def_instr(te->src[b2_idx].src.ssa)->type !=
+             nir_instr_type_load_const);
       for (unsigned i = 0; i < tt->num_srcs; i++) {
-         bool req = tex_src_requires_opaque_token(tt->src[i].src_type);
+         nir_tex_src_type st = tt->src[i].src_type;
+         if (st == nir_tex_src_backend2 || st == nir_tex_src_offset ||
+             (has_runtime_backend2 &&
+              (st == nir_tex_src_lod || st == nir_tex_src_bias))) {
+            nir_def *ut = tt->src[i].src.ssa;
+            nir_def *ue = te->src[i].src.ssa;
+            if ((nir_def_instr(ut)->type == nir_instr_type_load_const ||
+                 nir_def_instr(ue)->type == nir_instr_type_load_const) &&
+                !const_values_equal(ut, ue))
+               return false;
+         }
+         bool req = tex_src_requires_opaque_token(st);
          if (!check_src_pair(ctx, &tt->src[i].src, &te->src[i].src, req))
             return false;
       }
