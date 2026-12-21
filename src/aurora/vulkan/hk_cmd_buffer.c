@@ -4425,7 +4425,7 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
 
    if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
       hk_cmd_mark_gfx_used(cmd);
-      hk_m5_pass_merge_note_set_bind(cmd);
+      hk_m5_pass_merge_note_sets_bind(cmd, descriptorSetCount, pDescriptorSets);
       hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors, layout,
                               firstSet, descriptorSetCount, pDescriptorSets,
                               dynamicOffsetCount, pDynamicOffsets);
@@ -4466,7 +4466,7 @@ hk_CmdBindDescriptorSets2KHR(
                       VK_SHADER_STAGE_TASK_BIT_EXT |
                       VK_SHADER_STAGE_MESH_BIT_EXT)) {
       hk_cmd_mark_gfx_used(cmd);
-      hk_m5_pass_merge_note_set_bind(cmd);
+      hk_m5_pass_merge_note_sets_bind(cmd, set_count, sets);
       hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors, layout,
                               first_set, set_count, sets, dyn_count,
                               dyn_offsets);
@@ -7679,7 +7679,10 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    launch->loader = l;
    launch->hw_vs = hw_vs;
    launch->tile_size_px = tib->tile_size;
-   launch->sample_size_B = tib->sample_size_B;
+   launch->sample_size_B =
+      s->info.stage == MESA_SHADER_FRAGMENT
+         ? hk_agx3_fs_speclm_sample_size_B(hk_cmd_buffer_device(cmd), tib)
+         : tib->sample_size_B;
    launch->nr_samples = tib->nr_samples;
    launch->topology = gfx->topology;
    launch->provoking = gfx->provoking;
@@ -7758,10 +7761,14 @@ hk_g17p_launch_matches(const struct hk_device *dev,
    if (!hk_g17p_launch_slot_valid(gfx, stage, slot))
       return false;
 
+   const uint8_t eff_sample_size_B =
+      s->info.stage == MESA_SHADER_FRAGMENT
+         ? hk_agx3_fs_speclm_sample_size_B(dev, tib)
+         : tib->sample_size_B;
    const struct hk_g17p_launch *launch = &gfx->g17p_launch[stage][slot];
    if (launch->s != s || launch->linked != linked ||
        launch->flags != flags || launch->tile_size_px != tib->tile_size ||
-       launch->sample_size_B != tib->sample_size_B ||
+       launch->sample_size_B != eff_sample_size_B ||
        launch->nr_samples != tib->nr_samples)
       return false;
 
@@ -8000,8 +8007,12 @@ hk_g17p_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
+   const uint8_t eff_ss =
+      s->info.stage == MESA_SHADER_FRAGMENT
+         ? hk_agx3_fs_speclm_sample_size_B(dev, tib)
+         : tib->sample_size_B;
    const struct agx_ioto_g17p_imageblock imageblock = {
-      .sample_size_B = tib->sample_size_B,
+      .sample_size_B = eff_ss,
       /* Empty HAL300 fragment programs use the single-sample loader form. */
       .nr_samples = agx_chip_hal300_path(dev->dev.chip) &&
                        s->info.stage == MESA_SHADER_FRAGMENT &&
@@ -8133,7 +8144,11 @@ hk_g17p_graphics_program_desc_init(
                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
       .colour_classes = linked->b.g17p_colour_classes,
       .imageblock = {
-         .sample_size_B = cmd->state.gfx.render.tilebuffer.sample_size_B,
+         .sample_size_B =
+            fragment
+               ? hk_agx3_fs_speclm_sample_size_B(
+                    hk_cmd_buffer_device(cmd), &cmd->state.gfx.render.tilebuffer)
+               : cmd->state.gfx.render.tilebuffer.sample_size_B,
          .nr_samples = cmd->state.gfx.render.tilebuffer.nr_samples,
          .tile_size_px = cmd->state.gfx.render.tilebuffer.tile_size,
       },
@@ -8636,8 +8651,12 @@ hk_g17p_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
    const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
+   const uint8_t eff_ss =
+      s->info.stage == MESA_SHADER_FRAGMENT
+         ? hk_agx3_fs_speclm_sample_size_B(dev, tib)
+         : tib->sample_size_B;
    const struct agx_ioto_g17p_imageblock imageblock = {
-      .sample_size_B = tib->sample_size_B,
+      .sample_size_B = eff_ss,
       .nr_samples = tib->nr_samples,
       .tile_size_px = tib->tile_size,
    };
@@ -9368,7 +9387,10 @@ hk_agx3_indirect_ioto_prepare(
    if (!hk_agx3_indirect_loader_fits(l, launch, first, last)) {
       const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
       const struct agx_ioto_g17p_imageblock imageblock = {
-         .sample_size_B = tib->sample_size_B,
+         .sample_size_B =
+            s->info.stage == MESA_SHADER_FRAGMENT
+               ? hk_agx3_fs_speclm_sample_size_B(hk_cmd_buffer_device(cmd), tib)
+               : tib->sample_size_B,
          .nr_samples = tib->nr_samples,
          .tile_size_px = tib->tile_size,
       };
@@ -11049,7 +11071,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
    };
    if (fragment) {
       desc.imageblock = (struct agx_ioto_g17p_imageblock){
-         .sample_size_B = site->fs.tilebuffer.sample_size_B,
+         .sample_size_B =
+            hk_agx3_fs_speclm_sample_size_B(dev, &site->fs.tilebuffer),
          .nr_samples = site->fs.tilebuffer.nr_samples,
          .tile_size_px = site->fs.tilebuffer.tile_size,
       };
@@ -12114,6 +12137,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    cs->tib = render->tilebuffer;
+   cs->agx3_fs_speclm_sample_size_B =
+      hk_agx3_fs_speclm_sample_size_B(dev, &cs->tib);
    cs->area_x1 = render->area.offset.x + render->area.extent.width;
    cs->area_y1 = render->area.offset.y + render->area.extent.height;
    /* Attachmentless rendering defers its API sample count. Publish the

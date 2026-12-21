@@ -141,10 +141,13 @@ test_mrt_cutout_coverage(void)
       hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 5, false);
    CHECK(order);
    CHECK(hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 2, false));
+   CHECK(hk_mrt_needs_ordered_punch_through(AGX_CHIP_G16G, 1, 2, false));
+   CHECK(hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17P, 1, 5, false));
    CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 1, false));
    CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 4, 5, false));
    CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 5, true));
-   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17P, 1, 5, false));
+   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G13G, 1, 5, false));
+   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G14G, 1, 5, false));
 
    /* The background stays opaque. A cutout with the same export mask must
     * commit that background before discarding any of its own fragments.

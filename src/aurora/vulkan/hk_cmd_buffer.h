@@ -3079,6 +3079,28 @@ struct hk_cs {
     * the stream may have read or written the resolve target. */
    bool m5_non_local_src;
 
+   /* M5: a barrier in an earlier continuation of this stream had a colour
+    * attachment output / global first scope. */
+   bool m5_color_att_src;
+
+   /* HAL300: a draw in this depth/stencil-only stream encoded non-general
+    * varyings with no_color_attachment=true, so the stream cannot be upgraded
+    * to add colour attachments. */
+   bool m5_ppp_no_color_non_general_varyings;
+
+   /* A draw in this depth/stencil-only stream kept tag writes enabled with an
+    * OPAQUE or PUNCH_THROUGH pass type, allowing the ISP to skip the tile
+    * background shader on covered pixels. Adding LOAD_OP_CLEAR colour
+    * attachments via colour-add continuation must clear them with an ordered
+    * translucent boundary draw (AGX3) or refuse the merge. */
+   bool m5_no_color_hsr_skips_bg;
+
+   /* AGX3: fragment IOTO SPECLM sample_size_B baked into draws emitted so far
+    * in this control stream. A colour-adding continuation with prior draws must
+    * match this value so no single render command mixes SPECLM imageblock
+    * layouts. */
+   uint8_t agx3_fs_speclm_sample_size_B;
+
    /* M5: an earlier continuation of this stream crossed a barrier that made
     * attachment writes available (hk_m5_barrier_makes_att_visible()). A later
     * ordered barrier with srcAccessMask == 0 chains visibility onto it. */
@@ -3093,6 +3115,17 @@ struct hk_cs {
     * descriptor sets bound for graphics need not end an ordered continuation
     * (hk_m5_attachments_exclude_descriptors()). */
    bool m5_layout_proof;
+   /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
+    * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
+    * during an ordered continuation when !m5_layout_proof. */
+   uint64_t m5_ordered_att_bloom;
+   uint64_t m5_ordered_alias_gen;
+   const struct vk_image *m5_ordered_att_imgs[HK_MAX_RTS + 2];
+   uint8_t m5_ordered_att_img_count;
+   /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
+    * this render pass (excludes VkBufferView texel buffers). */
+   uint64_t m5_read_img_view_bloom;
+   uint32_t m5_read_img_view_desc_gen;
 
    /* Whether descriptor set/buffer binds or attachment push descriptors while
     * this ordered continuation is open must split the stream (true when
@@ -4954,6 +4987,13 @@ struct hk_cmd_buffer {
       /* A recorded barrier between this instance and the next made attachment
        * writes available (hk_m5_barrier_makes_att_visible()). */
       bool att_available;
+      /* A recorded image barrier between this instance and the next performed
+       * a layout transition or queue-family ownership transfer. */
+      bool any_image_transition;
+      /* A recorded barrier between this instance and the next had a first
+       * scope covering colour-attachment output (or ALL_GRAPHICS/ALL_COMMANDS/
+       * BOTTOM_OF_PIPE). */
+      bool color_att_src;
       /* Attachment-local availability stages reachable by a subsequent
        * barrier's srcStageMask without non-local visibility having occurred. */
       VkPipelineStageFlags2 att_local_avail_stages;
@@ -8115,12 +8155,84 @@ void hk_m5_pass_merge_end_ordered(struct hk_cmd_buffer *cmd,
  * bookkeeping of the images graphics push descriptors reference. */
 void hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
                                 struct hk_image_view *iview);
+/* On AGX3, mixing fragment IOTO SPECLM records with no_imageblock (0B) and
+ * imageblock (8B+) inside one render command causes a tiler fault when a
+ * colour-free pass is later merged with a colour-adding continuation.
+ * Single-sample non-layered 32x32 colour-free passes share Apple's 8-byte
+ * SPECLM spelling (just like hk_g17p_shrink_unused_color_tib and AGX3D
+ * scratch renders), allowing 0B -> 8B colour-adding merges without mixing
+ * SPECLM layouts. Attachmentless renders keep nr_samples == 0 and stay 0B. */
+static inline uint8_t
+hk_agx3_fs_speclm_sample_size_B(const struct hk_device *dev,
+                                const struct agx_tilebuffer_layout *tib)
+{
+   if (agx_chip_agx3_path(dev->dev.chip) && !tib->sample_size_B &&
+       tib->nr_samples == 1 && tib->tile_size == 32 * 32 && !tib->layered)
+      return 8;
+   return tib->sample_size_B;
+}
+
+static inline bool
+hk_m5_descriptor_set_may_read_atts(const struct hk_descriptor_set *set,
+                                   const struct vk_image *const *att_imgs,
+                                   uint8_t att_img_count, uint64_t att_bloom)
+{
+   if (!set)
+      return false;
+   if (att_bloom == UINT64_MAX || !set->layout ||
+       set->layout->has_uab_gfx_images ||
+       __atomic_load_n(&set->gfx_img_view_unsafe, __ATOMIC_RELAXED))
+      return true;
+   const uint64_t vb = __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
+   if ((vb & att_bloom) == 0)
+      return false;
+   const uint8_t sn = __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);
+   if (sn > ARRAY_SIZE(set->gfx_att_imgs) || att_img_count > HK_MAX_RTS + 2)
+      return true;
+   for (uint8_t i = 0; i < sn; ++i) {
+      const struct vk_image *img = set->gfx_att_imgs[i];
+      for (uint8_t j = 0; j < att_img_count; ++j) {
+         if (img == att_imgs[j])
+            return true;
+      }
+   }
+   return false;
+}
+
 static inline void
 hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (unlikely(cs && cs->m5_ordered_needs_att_split && !cs->m5_layout_proof))
       cmd->state.m5_ordered_split = true;
+}
+
+static inline void
+hk_m5_pass_merge_note_sets_bind(struct hk_cmd_buffer *cmd, uint32_t set_count,
+                                const VkDescriptorSet *sets)
+{
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (likely(!cs || !cs->m5_ordered_needs_att_split || cs->m5_layout_proof))
+      return;
+   const uint64_t att_bloom = cs->m5_ordered_att_bloom;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (att_bloom == UINT64_MAX || !dev ||
+       __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) !=
+          cs->m5_ordered_alias_gen) {
+      cmd->state.m5_ordered_split = true;
+      return;
+   }
+   for (uint32_t i = 0; i < set_count; ++i) {
+      if (sets[i] == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(hk_descriptor_set, set, sets[i]);
+      if (hk_m5_descriptor_set_may_read_atts(
+             set, cs->m5_ordered_att_imgs, cs->m5_ordered_att_img_count,
+             att_bloom)) {
+         cmd->state.m5_ordered_split = true;
+         return;
+      }
+   }
 }
 
 /* The vertex stage program of record draw_id > 0 of a multi-draw
@@ -8477,6 +8589,42 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_def_gen = 0;
          if (likely(!desc->push_dirty))
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
+      }
+   }
+   if (cmd->state.gfx.render.color_att_count == 0 &&
+       cs->m5_read_img_view_bloom != UINT64_MAX &&
+       (pre_raster_complex ||
+        (hw_vs && hw_vs->info.reads_images) ||
+        (fs && fs->info.reads_images))) {
+      if (unlikely(pre_raster_complex || desc->buffer_active)) {
+         cs->m5_read_img_view_bloom = UINT64_MAX;
+      } else if (unlikely(desc->push_dirty) ||
+                 cs->m5_read_img_view_desc_gen !=
+                    desc->non_dynbuf_generation + 1) {
+         uint64_t view_bloom = 0;
+         uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+         u_foreach_bit(s, active_sets) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_view_unsafe) {
+                  view_bloom = UINT64_MAX;
+                  break;
+               }
+               view_bloom |= desc->push[s]->gfx_img_view_bloom;
+            } else {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_view_unsafe,
+                                   __ATOMIC_RELAXED)) {
+                  view_bloom = UINT64_MAX;
+                  break;
+               }
+               view_bloom |=
+                  __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->m5_read_img_view_bloom |= view_bloom;
+         if (likely(!desc->push_dirty))
+            cs->m5_read_img_view_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
    const bool need_frag_img =

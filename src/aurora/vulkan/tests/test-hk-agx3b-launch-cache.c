@@ -1037,6 +1037,86 @@ test_fragment_range_replay(void)
    fixture_fini(&f);
 }
 
+static void
+test_agx3_fs_speclm_and_att_desc_filter(void)
+{
+   struct hk_device dev = {0};
+   struct agx_tilebuffer_layout tib = {
+      .sample_size_B = 0,
+      .nr_samples = 1,
+      .tile_size = 32 * 32,
+      .layered = false,
+   };
+
+   /* Single-sample non-layered 32x32 colour-free passes promote to 8B SPECLM
+    * across AGX3B / AGX3C / AGX3D so colour-adding merges never mix 0B and 8B. */
+   const enum agx_chip agx3_chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+      dev.dev.chip = agx3_chips[i];
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &tib) == 8);
+
+      /* Attachmentless (nr_samples == 0), layered, MSAA, non-32x32, and
+       * already-sized tilebuffers keep their exact sample_size_B. */
+      struct agx_tilebuffer_layout attachmentless = tib;
+      attachmentless.nr_samples = 0;
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &attachmentless) == 0);
+
+      struct agx_tilebuffer_layout layered = tib;
+      layered.layered = true;
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &layered) == 0);
+
+      struct agx_tilebuffer_layout msaa = tib;
+      msaa.nr_samples = 4;
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &msaa) == 0);
+
+      struct agx_tilebuffer_layout small_tile = tib;
+      small_tile.tile_size = 32 * 16;
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &small_tile) == 0);
+
+      struct agx_tilebuffer_layout wide = tib;
+      wide.sample_size_B = 16;
+      assert(hk_agx3_fs_speclm_sample_size_B(&dev, &wide) == 16);
+   }
+
+   /* Non-AGX3 chips stay untouched. */
+   dev.dev.chip = AGX_CHIP_G13G;
+   assert(hk_agx3_fs_speclm_sample_size_B(&dev, &tib) == 0);
+
+   /* Exact VkImage matching for ordered pass-merge descriptor filtering:
+    * a bloom collision on a distinct non-aliased image does not force a split,
+    * while a real image match or any fail-closed condition does. */
+   struct hk_descriptor_set_layout layout = {0};
+   struct hk_descriptor_set set = {.layout = &layout};
+   const struct vk_image *img_a = (const struct vk_image *)0x11110;
+   const struct vk_image *img_b = (const struct vk_image *)0x22220;
+   const struct vk_image *atts_a[1] = {img_a};
+   const struct vk_image *atts_b[1] = {img_b};
+   const uint64_t shared_bit = UINT64_C(1) << 7;
+
+   set.gfx_img_view_bloom = shared_bit;
+   set.gfx_att_imgs[0] = img_a;
+   set.gfx_att_img_count = 1;
+
+   assert(hk_m5_descriptor_set_may_read_atts(&set, atts_a, 1, shared_bit));
+   assert(!hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, shared_bit));
+   assert(!hk_m5_descriptor_set_may_read_atts(&set, atts_a, 1, UINT64_C(1) << 9));
+
+   /* Fail-closed checks: saturated bloom, UAB images, unsafe flag, overflow. */
+   assert(hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, UINT64_MAX));
+   layout.has_uab_gfx_images = true;
+   assert(hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, shared_bit));
+   layout.has_uab_gfx_images = false;
+   set.gfx_img_view_unsafe = true;
+   assert(hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, shared_bit));
+   set.gfx_img_view_unsafe = false;
+   set.gfx_att_img_count = ARRAY_SIZE(set.gfx_att_imgs) + 1;
+   assert(hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, shared_bit));
+}
+
 int
 main(void)
 {
@@ -1045,5 +1125,6 @@ main(void)
    test_secondary_cb_invalidation_preservation();
    test_xfer_draw_early_exit();
    test_g17p_fast_direct_dispatch();
+   test_agx3_fs_speclm_and_att_desc_filter();
    return 0;
 }

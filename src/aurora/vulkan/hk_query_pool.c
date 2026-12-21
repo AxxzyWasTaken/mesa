@@ -1758,12 +1758,16 @@ hk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
-   hk_m5_pass_merge_end_ordered(cmd, "query");
+   /* Occlusion queries only toggle VDM visibility-counter state and publish
+    * query-pool availability after the render; they do not access attachment
+    * memory or break an ordered render continuation. */
+   if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
+      hk_m5_pass_merge_end_ordered(cmd, "query");
    hk_flush_deferred_clears(cmd);
    hk_sync_note_pass_query(cmd);
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, flags, false);
 }
@@ -1773,12 +1777,13 @@ hk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                          uint32_t query, uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
-   hk_m5_pass_merge_end_ordered(cmd, "query");
+   if (pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION)
+      hk_m5_pass_merge_end_ordered(cmd, "query");
    hk_flush_deferred_clears(cmd);
    hk_sync_note_pass_query(cmd);
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, 0, true);
    if (vk_command_buffer_has_error(&cmd->vk))

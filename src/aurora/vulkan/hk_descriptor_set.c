@@ -496,6 +496,26 @@ hk_descriptor_set_merge_vs_img_alias(uint64_t *dst_state, bool *dst_unsafe,
 }
 
 static inline void
+hk_descriptor_set_note_gfx_att_img(struct hk_descriptor_set *set,
+                                   const struct vk_image *vk_img)
+{
+   uint8_t n = __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_RELAXED);
+   if (n > ARRAY_SIZE(set->gfx_att_imgs))
+      return;
+   for (uint8_t i = 0; i < n; ++i) {
+      if (set->gfx_att_imgs[i] == vk_img)
+         return;
+   }
+   if (n < ARRAY_SIZE(set->gfx_att_imgs)) {
+      set->gfx_att_imgs[n] = vk_img;
+      __atomic_store_n(&set->gfx_att_img_count, n + 1, __ATOMIC_RELEASE);
+   } else {
+      __atomic_store_n(&set->gfx_att_img_count, ARRAY_SIZE(set->gfx_att_imgs) + 1,
+                       __ATOMIC_RELEASE);
+   }
+}
+
+static inline void
 hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
                                 const struct vk_image *vk_img)
 {
@@ -509,6 +529,11 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
    if (!vs && !gfx)
       return;
    const struct hk_image *image = container_of(vk_img, struct hk_image, vk);
+   const bool can_be_att =
+      ((vk_img->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0) ||
+      ((vk_img->stencil_usage &
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0);
    const VkImageCreateFlags unsafe_flags =
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
@@ -519,11 +544,34 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
        image->plane_count > ARRAY_SIZE(image->planes)) {
       if (vs)
          __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
-      if (gfx)
+      if (gfx) {
          __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
+         __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
+      }
       return;
    }
+   uint64_t bloom = 0;
+   bool missing_addr = false;
+   for (uint8_t p = 0; p < image->plane_count; ++p) {
+      if (!image->planes[p].addr) {
+         missing_addr = true;
+         break;
+      }
+      bloom |= hk_sync_image_bloom(image->planes[p].addr);
+   }
+   if (gfx && can_be_att) {
+      if (missing_addr || image->disjoint ||
+          (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format))) {
+         __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
+      } else {
+         if (bloom)
+            __atomic_fetch_or(&set->gfx_img_view_bloom, bloom, __ATOMIC_RELAXED);
+         hk_descriptor_set_note_gfx_att_img(set, vk_img);
+      }
+   }
    const bool is_alias = (vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   if (gfx && is_alias)
+      __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
    uint64_t alias_gen = 0;
    if (is_alias) {
       /* Graphics read blooms do not follow image VA aliases. */
@@ -550,16 +598,12 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
          __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
       return;
    }
-   uint64_t bloom = 0;
-   for (uint8_t p = 0; p < image->plane_count; ++p) {
-      if (!image->planes[p].addr) {
-         if (vs)
-            __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
-         if (gfx)
-            __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
-         return;
-      }
-      bloom |= hk_sync_image_bloom(image->planes[p].addr);
+   if (missing_addr) {
+      if (vs)
+         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (gfx)
+         __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
+      return;
    }
    if (vs && is_alias) {
       hk_descriptor_set_merge_vs_img_alias(&set->vs_img_alias_state,
@@ -1975,15 +2019,34 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          }
          if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
              hk_descriptor_type_is_image(dst_binding_layout->type)) {
-            if (src->layout->has_uab_gfx_images ||
-                !(src_binding_layout->stage_flags &
-                  VK_SHADER_STAGE_ALL_GRAPHICS) ||
+            const bool copy_bad =
+               src->layout->has_uab_gfx_images ||
+               !(src_binding_layout->stage_flags &
+                 VK_SHADER_STAGE_ALL_GRAPHICS);
+            if (copy_bad ||
                 __atomic_load_n(&src->gfx_img_unsafe, __ATOMIC_RELAXED)) {
                __atomic_store_n(&dst->gfx_img_unsafe, true, __ATOMIC_RELAXED);
             } else {
                uint64_t b = __atomic_load_n(&src->gfx_img_bloom, __ATOMIC_RELAXED);
                if (b)
                   __atomic_fetch_or(&dst->gfx_img_bloom, b, __ATOMIC_RELAXED);
+            }
+            if (copy_bad ||
+                __atomic_load_n(&src->gfx_img_view_unsafe, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&dst->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
+            } else {
+               uint64_t vb = __atomic_load_n(&src->gfx_img_view_bloom, __ATOMIC_RELAXED);
+               if (vb)
+                  __atomic_fetch_or(&dst->gfx_img_view_bloom, vb, __ATOMIC_RELAXED);
+               uint8_t sn = __atomic_load_n(&src->gfx_att_img_count, __ATOMIC_ACQUIRE);
+               if (sn > ARRAY_SIZE(src->gfx_att_imgs)) {
+                  __atomic_store_n(&dst->gfx_att_img_count,
+                                   ARRAY_SIZE(dst->gfx_att_imgs) + 1,
+                                   __ATOMIC_RELAXED);
+               } else {
+                  for (uint8_t k = 0; k < sn; ++k)
+                     hk_descriptor_set_note_gfx_att_img(dst, src->gfx_att_imgs[k]);
+               }
             }
          }
 
@@ -2168,9 +2231,12 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    if (hash_changed) {
       push_set->vs_img_bloom = 0;
       push_set->gfx_img_bloom = 0;
+      push_set->gfx_img_view_bloom = 0;
+      push_set->gfx_att_img_count = 0;
       push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
       push_set->vs_img_unsafe = false;
       push_set->gfx_img_unsafe = false;
+      push_set->gfx_img_view_unsafe = false;
       push_set->has_alias_fd = false;
       push_set->has_minmax_sampler = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
@@ -2205,12 +2271,19 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .mapped_ptr = push_set->data,
       .vs_img_bloom = push_set->vs_img_bloom,
       .gfx_img_bloom = push_set->gfx_img_bloom,
+      .gfx_img_view_bloom = push_set->gfx_img_view_bloom,
+      .gfx_att_img_count = push_set->gfx_att_img_count,
       .vs_img_alias_state = push_set->vs_img_alias_state,
       .vs_img_unsafe = push_set->vs_img_unsafe,
       .gfx_img_unsafe = push_set->gfx_img_unsafe,
+      .gfx_img_view_unsafe = push_set->gfx_img_view_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
       .has_minmax_sampler = push_set->has_minmax_sampler,
    };
+   if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
+      memcpy(set->gfx_att_imgs, push_set->gfx_att_imgs,
+             push_set->gfx_att_img_count * sizeof(push_set->gfx_att_imgs[0]));
+   }
    return true;
 }
 
@@ -2356,8 +2429,31 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
    push_set->gfx_img_bloom |= set.gfx_img_bloom;
+   push_set->gfx_img_view_bloom |= set.gfx_img_view_bloom;
+   if (set.gfx_att_img_count > ARRAY_SIZE(set.gfx_att_imgs)) {
+      push_set->gfx_att_img_count = ARRAY_SIZE(push_set->gfx_att_imgs) + 1;
+   } else if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
+      for (uint8_t k = 0; k < set.gfx_att_img_count; ++k) {
+         bool found = false;
+         for (uint8_t j = 0; j < push_set->gfx_att_img_count; ++j) {
+            if (push_set->gfx_att_imgs[j] == set.gfx_att_imgs[k]) {
+               found = true;
+               break;
+            }
+         }
+         if (!found) {
+            if (push_set->gfx_att_img_count < ARRAY_SIZE(push_set->gfx_att_imgs))
+               push_set->gfx_att_imgs[push_set->gfx_att_img_count++] = set.gfx_att_imgs[k];
+            else {
+               push_set->gfx_att_img_count = ARRAY_SIZE(push_set->gfx_att_imgs) + 1;
+               break;
+            }
+         }
+      }
+   }
    push_set->vs_img_unsafe |= set.vs_img_unsafe;
    push_set->gfx_img_unsafe |= set.gfx_img_unsafe;
+   push_set->gfx_img_view_unsafe |= set.gfx_img_view_unsafe;
    push_set->has_alias_fd |= set.has_alias_fd;
    push_set->has_minmax_sampler |= set.has_minmax_sampler;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
@@ -3121,8 +3217,31 @@ hk_push_descriptor_set_update_template(
       push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
    push_set->gfx_img_bloom |= tmp_set.gfx_img_bloom;
+   push_set->gfx_img_view_bloom |= tmp_set.gfx_img_view_bloom;
+   if (tmp_set.gfx_att_img_count > ARRAY_SIZE(tmp_set.gfx_att_imgs)) {
+      push_set->gfx_att_img_count = ARRAY_SIZE(push_set->gfx_att_imgs) + 1;
+   } else if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
+      for (uint8_t k = 0; k < tmp_set.gfx_att_img_count; ++k) {
+         bool found = false;
+         for (uint8_t j = 0; j < push_set->gfx_att_img_count; ++j) {
+            if (push_set->gfx_att_imgs[j] == tmp_set.gfx_att_imgs[k]) {
+               found = true;
+               break;
+            }
+         }
+         if (!found) {
+            if (push_set->gfx_att_img_count < ARRAY_SIZE(push_set->gfx_att_imgs))
+               push_set->gfx_att_imgs[push_set->gfx_att_img_count++] = tmp_set.gfx_att_imgs[k];
+            else {
+               push_set->gfx_att_img_count = ARRAY_SIZE(push_set->gfx_att_imgs) + 1;
+               break;
+            }
+         }
+      }
+   }
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
    push_set->gfx_img_unsafe |= tmp_set.gfx_img_unsafe;
+   push_set->gfx_img_view_unsafe |= tmp_set.gfx_img_view_unsafe;
    push_set->has_alias_fd |= tmp_set.has_alias_fd;
    push_set->has_minmax_sampler |= tmp_set.has_minmax_sampler;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,

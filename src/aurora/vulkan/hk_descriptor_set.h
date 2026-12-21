@@ -199,6 +199,13 @@ struct hk_descriptor_set {
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
+    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
+    * render attachments). */
+   uint64_t gfx_img_view_bloom;
+   const struct vk_image *gfx_att_imgs[8];
+   uint8_t gfx_att_img_count;
+   bool gfx_img_view_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
@@ -251,6 +258,13 @@ struct hk_push_descriptor_set {
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
+    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
+    * render attachments). */
+   uint64_t gfx_img_view_bloom;
+   const struct vk_image *gfx_att_imgs[8];
+   uint8_t gfx_att_img_count;
+   bool gfx_img_view_unsafe;
    bool has_alias_fd;
    bool has_minmax_sampler;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];

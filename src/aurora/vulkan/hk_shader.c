@@ -16782,6 +16782,9 @@ hk_nir_intrinsic_is_texel_buffer(const nir_intrinsic_instr *intr)
 bool
 hk_shader_reads_images(const nir_shader *nir)
 {
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
