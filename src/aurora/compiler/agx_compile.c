@@ -31059,6 +31059,16 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      if (agx_encoding_is_agx3(key->dev.encoding)) {
+         bool batched_tex = false;
+         NIR_PASS(batched_tex, nir, agx_nir_opt_batch_raymarch_tex, 4);
+         if (batched_tex) {
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
    }
 
    /* Apple issues a loop body's samples in source order and consumes all of

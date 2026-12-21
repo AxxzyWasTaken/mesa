@@ -65,6 +65,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_sink_branch_alu.c',
   'agx_nir_opt_sink_loop_sample_uses.c',
   'agx_nir_opt_pair_cond_tex.c',
+  'agx_nir_opt_batch_raymarch_tex.c',
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_uniform_stride_chains.c',
   'agx_nir_lower_clip_m1_1.c',

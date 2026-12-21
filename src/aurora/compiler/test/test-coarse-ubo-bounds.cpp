@@ -1160,6 +1160,168 @@ TEST(CoarseUboBounds, FastOutsSkipMetadataWhenInapplicable)
    ralloc_free(b.shader);
 }
 
+static nir_def *
+emit_test_txl(nir_builder *b, nir_def *u, nir_def *v, nir_def *lod,
+              nir_def *tex_off, nir_def *samp)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(b, u, v));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+static unsigned
+count_ifs_in_cf_list(struct exec_list *list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += 1 + count_ifs_in_cf_list(&nif->then_list) +
+              count_ifs_in_cf_list(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += count_ifs_in_cf_list(&loop->body);
+      }
+   }
+   return n;
+}
+
+TEST(BatchRaymarchTex, BatchesDeepTxlLadderAndRejectsShallowOrDependent)
+{
+   /* 8-step nested raymarch ladder -> 2 batched blocks with batch_size=4. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch ladder 8");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *z = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *dv = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dz = nir_load_preamble(&b, 1, 32, .base = 20);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 24);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 32);
+      nir_def *imm_true = nir_imm_true(&b);
+
+      constexpr unsigned STEPS = 8;
+      nir_if *ifs[STEPS] = {};
+      nir_def *step_u[STEPS] = {}, *step_v[STEPS] = {}, *step_z[STEPS] = {};
+      for (unsigned i = 0; i < STEPS; ++i) {
+         u = nir_fadd(&b, u, du);
+         v = nir_fadd(&b, v, dv);
+         z = nir_fadd(&b, z, dz);
+         nir_def *t = emit_test_txl(&b, u, v, lod, tex_off, samp);
+         nir_def *hit = nir_flt(&b, z, nir_channel(&b, t, 0));
+         step_u[i] = u;
+         step_v[i] = v;
+         step_z[i] = z;
+         ifs[i] = nir_push_if(&b, hit);
+         nir_push_else(&b, ifs[i]);
+      }
+
+      nir_def *res_u = u, *res_v = v, *res_z = z;
+      nir_def *res_hit = nir_imm_false(&b);
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res_u = nir_if_phi(&b, step_u[i], res_u);
+         res_v = nir_if_phi(&b, step_v[i], res_v);
+         res_z = nir_if_phi(&b, step_z[i], res_z);
+         res_hit = nir_if_phi(&b, imm_true, res_hit);
+      }
+
+      nir_def *out =
+         nir_vec4(&b, res_u, res_v, res_z,
+                  nir_bcsel(&b, res_hit, nir_imm_float(&b, 1.0f),
+                            nir_imm_float(&b, 0.0f)));
+      nir_store_global(&b, out, dst, .align_mul = 4);
+
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 8u);
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_TRUE(progress);
+      nir_validate_shader(b.shader, "raymarch ladder 8");
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: shallow 2-step ladder must not be touched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch shallow 2");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+
+      nir_def *t0 = emit_test_txl(&b, u, v, lod, tex_off, samp);
+      nir_if *if0 = nir_push_if(&b, nir_flt(&b, u, nir_channel(&b, t0, 0)));
+      nir_push_else(&b, if0);
+      nir_def *u1 = nir_fadd(&b, u, du);
+      nir_def *t1 = emit_test_txl(&b, u1, v, lod, tex_off, samp);
+      nir_if *if1 = nir_push_if(&b, nir_flt(&b, u1, nir_channel(&b, t1, 0)));
+      nir_push_else(&b, if1);
+      nir_pop_if(&b, if1);
+      nir_def *r1 = nir_if_phi(&b, u1, zero);
+      nir_pop_if(&b, if0);
+      nir_def *r0 = nir_if_phi(&b, u, r1);
+      nir_store_global(&b, r0, dst, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_FALSE(progress);
+      nir_validate_shader(b.shader, "raymarch shallow 2");
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: dependent step txl (coord uses previous txl.x) must not merge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch dependent");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 24);
+
+      nir_if *ifs[5] = {};
+      nir_def *su[5] = {};
+      for (unsigned i = 0; i < 5; ++i) {
+         nir_def *t = emit_test_txl(&b, u, v, lod, tex_off, samp);
+         u = nir_fadd(&b, u, nir_channel(&b, t, 0)); /* dependent! */
+         su[i] = u;
+         ifs[i] = nir_push_if(&b, nir_flt(&b, u, nir_imm_float(&b, 0.5f)));
+         nir_push_else(&b, ifs[i]);
+      }
+      nir_def *res = u;
+      for (int i = 4; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, su[i], res);
+      }
+      nir_store_global(&b, res, dst, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_FALSE(progress);
+      nir_validate_shader(b.shader, "raymarch dependent");
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(CoarseUboBounds, UboGranuleZeroPageUnwrapsConstUsubSatAndBoundsLt)
 {
    nir_builder b = nir_builder_init_simple_shader(
