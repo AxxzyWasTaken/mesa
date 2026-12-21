@@ -712,6 +712,47 @@ TEST_F(Agx3bComputeOccupancySchedule, PressureScheduleEqualPeakTieBreakAppliesTo
    }
 }
 
+TEST_F(Agx3bComputeOccupancySchedule, SpillRetriesRespectCoherentLoads)
+{
+   /* Reverse use order keeps all coherent loads live together. Only
+    * independent loads may be sunk next to their consumers.
+    */
+   for (bool coherent : {false, true}) {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 64);
+      agx_context *ctx = b->shader;
+      agx_block *block = agx_start_block(ctx);
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index loads[36];
+
+      for (unsigned i = 0; i < ARRAY_SIZE(loads); ++i) {
+         loads[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, loads[i], base, agx_immediate(i * 4),
+                            AGX_FORMAT_I32, 0xf, 0, coherent);
+      }
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = ARRAY_SIZE(loads); i-- > 0;) {
+         agx_instr *split = agx_split(b, 4, loads[i]);
+         for (unsigned c = 0; c < 4; ++c) {
+            split->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+            acc = agx_iadd(b, acc, split->dest[c], 0);
+         }
+      }
+      agx_unit_test(b, acc);
+
+      ASSERT_GT(block_peak_halves(ctx, block), 256);
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "compute spill retries");
+      const int peak = block_peak_halves(ctx, block);
+      if (coherent)
+         EXPECT_GT(peak, 256);
+      else
+         EXPECT_LT(peak, 64);
+   }
+}
+
 TEST_F(Agx3bComputeOccupancySchedule, SpillModeDrainsReadyTextureSamplesAndCollects)
 {
    /* A spilling block with many texture samples reading shared 64-bit texture

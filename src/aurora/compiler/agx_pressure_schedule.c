@@ -175,6 +175,26 @@ instr_mem_space(const agx_instr *I)
    }
 }
 
+static bool
+independent_load_candidate(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_DEVICE_LOAD || I->op == AGX_OPCODE_LOCAL_LOAD) &&
+          !I->coherent;
+}
+
+static bool
+has_independent_load_candidate(agx_block *block)
+{
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (independent_load_candidate(I))
+         return true;
+   }
+
+   return false;
+}
+
 static struct dag *
 create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
            struct util_dynarray *all_nodes, struct sched_dag_state *state,
@@ -321,9 +341,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
           * ahead of inner dependent loads. Stores, atomics, barriers, and
           * coherent loads still flush pending_loads to preserve WAR/RAW. */
          if (reorder_indep_loads && dep == AGX_SCHEDULE_CLASS_LOAD &&
-             !I->coherent &&
-             (I->op == AGX_OPCODE_DEVICE_LOAD ||
-              I->op == AGX_OPCODE_LOCAL_LOAD)) {
+             independent_load_candidate(I)) {
             add_dep(node, memory_store[sp]);
             util_dynarray_append(&pending_loads[sp], node);
          } else {
@@ -698,7 +716,13 @@ compact_fragment_order(const agx_context *ctx, agx_block *block, unsigned nodes,
           (!growth && nodes <= 32 && peak >= 24 && peak <= 32);
 }
 
-static void
+enum pressure_result {
+   PRESSURE_INCOMPLETE,
+   PRESSURE_UNCHANGED,
+   PRESSURE_APPLIED,
+};
+
+static enum pressure_result
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
                         signed spill_budget, bool lifo_collect,
@@ -709,7 +733,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    if (nr_dag <= 1) {
       if (out_peak)
          *out_peak = 0;
-      return;
+      return PRESSURE_INCOMPLETE;
    }
 
    /* off by a constant, that's ok */
@@ -810,6 +834,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       node->delta = delta;
    }
 
+   bool complete = true;
    if (defer_live_in) {
       /* Identify SSA values live-in to block and dead on exit (live-in kills).
        * A pure subtree whose descendants kill more live-in halves than its
@@ -819,7 +844,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
          s->defined_in_dag = BITSET_CALLOC(ctx->alloc);
       BITSET_WORD *defined_in_dag = s->defined_in_dag;
       uint16_t *kill_in = calloc(nr_dag, sizeof(*kill_in));
-      if (defined_in_dag && kill_in) {
+      complete = defined_in_dag && kill_in;
+      if (complete) {
          util_dynarray_foreach(all_nodes, struct sched_node *, np) {
             const agx_instr *I = (*np)->instr;
             agx_foreach_ssa_dest(I, d)
@@ -881,7 +907,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
          : malloc(nr_dag * sizeof(struct sched_node *));
    if (!schedule) {
       clear_block_live(s->live, block, ctx->alloc);
-      return;
+      return PRESSURE_INCOMPLETE;
    }
    unsigned nr_ins = 0;
 
@@ -924,7 +950,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    if (!improved) {
       if (schedule != stack_schedule)
          free(schedule);
-      return;
+      return PRESSURE_UNCHANGED;
    }
 
    /* Apply the schedule */
@@ -935,6 +961,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 
    if (schedule != stack_schedule)
       free(schedule);
+
+   return complete ? PRESSURE_APPLIED : PRESSURE_INCOMPLETE;
 }
 
 static int64_t
@@ -1164,8 +1192,12 @@ agx_pressure_schedule(agx_context *ctx)
          continue;
 
       signed block_peak = 0;
-      pressure_schedule_block(ctx, block, &sctx, &all_nodes, is_agx3,
-                              spill_budget, false, false, &block_peak);
+      const bool break_peak_ties = is_agx3;
+      const enum pressure_result initial =
+         pressure_schedule_block(ctx, block, &sctx, &all_nodes, break_peak_ties,
+                                 spill_budget, false, false, &block_peak);
+      bool same_deps = false;
+      bool retry_reorder = !has_matmad;
 
       /* If a block still exceeds the active register budget and would spill,
        * retry with LIFO collect/texture-sample draining and independent
@@ -1174,11 +1206,26 @@ agx_pressure_schedule(agx_context *ctx)
       if (has_spill_budget && block_peak > spill_budget) {
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, has_matmad);
-         if (sctx.dag)
-            pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, true, false, &block_peak);
+         if (sctx.dag) {
+            const enum pressure_result lifo =
+               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                       spill_budget, true, false, &block_peak);
+
+            /* Without independent loads, the pending lists stay empty and
+             * reordering cannot change an edge. Both retries would repeat
+             * their earlier objective only if the first used peak ties and
+             * neither attempt applied a schedule or failed.
+             */
+            if (retry_reorder && block_peak > spill_budget &&
+                ctx->stage == MESA_SHADER_COMPUTE) {
+               same_deps = !has_independent_load_candidate(block);
+               if (same_deps && break_peak_ties &&
+                   initial == PRESSURE_UNCHANGED && lifo == PRESSURE_UNCHANGED)
+                  retry_reorder = false;
+            }
+         }
       }
-      if (has_spill_budget && !has_matmad && block_peak > spill_budget) {
+      if (has_spill_budget && retry_reorder && block_peak > spill_budget) {
          sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                &dag_state, false, true);
          if (sctx.dag)
@@ -1237,8 +1284,9 @@ agx_pressure_schedule(agx_context *ctx)
                if (!sctx.dag)
                   continue;
                signed tmp_peak = 0;
-               pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       spill_budget, false, true, &tmp_peak);
+               const enum pressure_result remat =
+                  pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
+                                          spill_budget, false, true, &tmp_peak);
                const signed cand_remat =
                   ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                const int64_t cand_excess =
@@ -1254,7 +1302,15 @@ agx_pressure_schedule(agx_context *ctx)
                   best_remat = cand_remat;
                   best_excess = cand_excess;
                   best_ra = cand_ra;
+                  if (!best_order)
+                     continue;
                }
+
+               /* Both remat passes restore orig_order and use the same
+                * objective. Keep the retry after an incomplete attempt.
+                */
+               if (same_deps && remat == PRESSURE_APPLIED)
+                  break;
             }
 
             if (best_order) {
