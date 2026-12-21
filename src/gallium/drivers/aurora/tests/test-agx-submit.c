@@ -38,6 +38,9 @@ static struct {
 /* Model a dma-buf's acquire and release without requiring a real GPU. */
 static uint32_t expected_anchor;
 static int shared_fd = -1;
+static int shared_ro_fd = -1;
+static uint64_t shared_export_flags, shared_import_flags;
+static uint64_t shared_ro_export_flags, shared_ro_import_flags;
 static bool released;
 int __real_drmIoctl(int fd, unsigned long request, void *arg);
 int __wrap_drmIoctl(int fd, unsigned long request, void *arg);
@@ -48,13 +51,30 @@ __wrap_drmIoctl(int fd, unsigned long request, void *arg)
    if (shared_fd >= 0 && fd == shared_fd) {
       if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
          struct dma_buf_export_sync_file *sync = arg;
+         shared_export_flags = sync->flags;
          sync->fd = dup(fd);
          CHECK(sync->fd >= 0);
          return 0;
       }
       CHECK(request == DMA_BUF_IOCTL_IMPORT_SYNC_FILE);
-      CHECK(((struct dma_buf_import_sync_file *)arg)->fd >= 0);
+      struct dma_buf_import_sync_file *sync = arg;
+      CHECK(sync->fd >= 0);
+      shared_import_flags = sync->flags;
       released = true;
+      return 0;
+   }
+   if (shared_ro_fd >= 0 && fd == shared_ro_fd) {
+      if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
+         struct dma_buf_export_sync_file *sync = arg;
+         shared_ro_export_flags = sync->flags;
+         sync->fd = dup(fd);
+         CHECK(sync->fd >= 0);
+         return 0;
+      }
+      CHECK(request == DMA_BUF_IOCTL_IMPORT_SYNC_FILE);
+      struct dma_buf_import_sync_file *sync = arg;
+      CHECK(sync->fd >= 0);
+      shared_ro_import_flags = sync->flags;
       return 0;
    }
    return __real_drmIoctl(fd, request, arg);
@@ -3423,6 +3443,103 @@ main(int argc, char **argv)
       run_stage_prefix_checks(screen);
    }
    run_zls_depth_only_checks(screen);
+   {
+      /* Compositor-style frame reading a client shared dmabuf while writing a
+       * scanout shared dmabuf: read-only shared BO must use DMA_BUF_SYNC_READ
+       * for both export and release import, written BO must keep RW/WRITE, and
+       * input syncobjs must recycle back to the screen pool. */
+      struct agx_screen *agx_scr = agx_screen(screen);
+      int (*saved_submit)(struct agx_device *, struct drm_asahi_submit *,
+                          struct agx_submit_virt *) = dev->ops.submit;
+      dev->ops.submit = inspect_coalesced_submit;
+      p_atomic_set(&agx_scr->flush_wait_seqid, 0);
+
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+      current_ctx = ctx;
+
+      shared_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+      shared_ro_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+      CHECK(shared_fd >= 0 && shared_ro_fd >= 0);
+
+      struct agx_va va = {.addr = 0x10000};
+      struct agx_bo bo_ro = {
+         .handle = 301, .refcnt = 1, .va = &va, .flags = AGX_BO_SHARED,
+         .prime_fd = shared_ro_fd,
+      };
+      struct agx_bo bo_rw = {
+         .handle = 302, .refcnt = 1, .va = &va, .flags = AGX_BO_SHARED,
+         .prime_fd = shared_fd,
+      };
+      struct agx_resource res_ro = {0}, res_rw = {0};
+      res_ro.base.b.screen = screen;
+      res_ro.base.b.target = PIPE_BUFFER;
+      res_ro.bo = &bo_ro;
+      res_rw.base.b.screen = screen;
+      res_rw.base.b.target = PIPE_BUFFER;
+      res_rw.bo = &bo_rw;
+
+      struct drm_asahi_cmd_render r = {0};
+      /* 1. Direct agx_batch_submit() path. */
+      coalesced_calls = 0;
+      shared_export_flags = shared_import_flags = 0;
+      shared_ro_export_flags = shared_ro_import_flags = 0;
+      released = false;
+      struct agx_batch *b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads(b, &res_ro);
+      agx_batch_writes(b, &res_rw, 0);
+
+      /* Mock /dev/null fds do not implement SYNC_IOC_MERGE, exercising the
+       * graceful per-BO fallback path with 2 pooled input syncobjs. */
+      agx_batch_submit(ctx, b, NULL, &r);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].in_binary_sync_count == 2);
+      CHECK(released);
+      CHECK(shared_ro_export_flags == DMA_BUF_SYNC_READ);
+      CHECK(shared_ro_import_flags == DMA_BUF_SYNC_READ);
+      CHECK(shared_export_flags == DMA_BUF_SYNC_RW);
+      CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
+      CHECK(agx_scr->submit_syncobjs.ready + agx_scr->submit_syncobjs.returned >= 2);
+
+      /* 2. Pending agx_submit_pending() coalesced path. */
+      coalesced_calls = 0;
+      shared_export_flags = shared_import_flags = 0;
+      shared_ro_export_flags = shared_ro_import_flags = 0;
+      released = false;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      agx_batch_reads(b, &res_ro);
+      agx_batch_writes(b, &res_rw, 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].in_binary_sync_count == 2);
+      CHECK(released);
+      CHECK(shared_ro_export_flags == DMA_BUF_SYNC_READ);
+      CHECK(shared_ro_import_flags == DMA_BUF_SYNC_READ);
+      CHECK(shared_export_flags == DMA_BUF_SYNC_RW);
+      CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
+
+      /* 3. Conservative fallback when bindless heap is present: even read-only
+       * shared BOs must be treated as RW/WRITE. */
+      coalesced_calls = 0;
+      shared_ro_export_flags = shared_ro_import_flags = 0;
+      b = agx_get_batch(ctx);
+      b->initialized = true;
+      b->heap = va.addr;
+      agx_batch_reads(b, &res_ro);
+      agx_batch_submit(ctx, b, NULL, &r);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].in_binary_sync_count == 1);
+      CHECK(shared_ro_export_flags == DMA_BUF_SYNC_RW);
+      CHECK(shared_ro_import_flags == DMA_BUF_SYNC_WRITE);
+
+      agx_sync_all(ctx, "shared bo sync checks");
+      dev->ops.submit = saved_submit;
+      close(shared_fd);
+      close(shared_ro_fd);
+      shared_fd = -1;
+      shared_ro_fd = -1;
+      pctx->destroy(pctx);
+   }
 done:
    screen->destroy(screen);
    driDestroyOptionInfo(&info);

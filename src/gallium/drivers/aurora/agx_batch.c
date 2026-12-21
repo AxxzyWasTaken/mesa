@@ -1847,20 +1847,171 @@ struct attachments {
 struct agx_shared_bo_sync {
    struct agx_bo *bo;
    uint32_t in_syncobj;
+   bool written;
 };
 
 static bool
-agx_wait_shared_bo(struct agx_bo *bo)
+agx_batch_bo_is_written(const struct agx_batch *batch, const struct agx_bo *bo)
 {
+   /* OpenCL global buffers and bindless heaps bypass per-BO write tracking. */
+   if (batch->ctx->global_buffers.size || batch->heap)
+      return true;
+
+   return agx_batch_written_has_bo(batch, bo);
+}
+
+static bool
+agx_pending_bo_is_written(const struct agx_pending_batch *entries,
+                          unsigned count, const struct agx_bo *bo)
+{
+   for (unsigned k = 0; k < count; ++k) {
+      if (agx_batch_bo_is_written(entries[k].batch, bo))
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_wait_shared_bo(struct agx_bo *bo, bool written)
+{
+   const uint64_t rw = written ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ;
    struct dma_buf_sync sync = {
-      .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW,
+      .flags = DMA_BUF_SYNC_START | rw,
    };
 
    if (bo->prime_fd < 0 || drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync))
       return false;
 
-   sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+   sync.flags = DMA_BUF_SYNC_END | rw;
    return drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync) == 0;
+}
+
+static int
+agx_export_shared_sync_file(struct agx_bo *bo, bool written)
+{
+   struct dma_buf_export_sync_file ioctl_data = {
+      .flags = written ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ,
+      .fd = -1,
+   };
+
+   if (bo->prime_fd < 0) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   int ret = drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &ioctl_data);
+   if (ret || ioctl_data.fd < 0)
+      return -1;
+
+   return ioctl_data.fd;
+}
+
+static int
+agx_import_shared_sync_file(struct agx_bo *bo, int fd, bool written)
+{
+   struct dma_buf_import_sync_file ioctl_data = {
+      .flags = written ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ,
+      .fd = fd,
+   };
+
+   if (fd < 0 || bo->prime_fd < 0) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   return drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &ioctl_data);
+}
+
+/* Export one shared BO's dma-buf input fence and coalesce it into *merged_fd
+ * so a multi-window compositor frame submits a single pooled input syncobj
+ * instead of creating and destroying one kernel syncobj per shared BO. Falls
+ * back to a per-BO pooled syncobj if sync_merge() is unsupported on the fd. */
+static bool
+agx_collect_shared_bo_in_sync(struct agx_screen *screen, struct agx_device *dev,
+                              struct agx_bo *bo, bool written, int *merged_fd,
+                              uint32_t *fallback_syncobj)
+{
+   *fallback_syncobj = 0;
+   int in_sync_fd = agx_export_shared_sync_file(bo, written);
+   if (in_sync_fd < 0)
+      return agx_wait_shared_bo(bo, written);
+
+   if (*merged_fd < 0) {
+      *merged_fd = in_sync_fd;
+      return true;
+   }
+
+   int combined = sync_merge("aurora-shared", *merged_fd, in_sync_fd);
+   if (combined >= 0) {
+      close(*merged_fd);
+      close(in_sync_fd);
+      *merged_fd = combined;
+      return true;
+   }
+
+   uint32_t handle = 0;
+   int ret = agx_acquire_submit_syncobj(screen, &handle);
+   if (!ret) {
+      ret = drmSyncobjImportSyncFile(dev->fd, handle, in_sync_fd);
+      if (ret) {
+         agx_recycle_submit_syncobj(screen, handle);
+         handle = 0;
+      }
+   }
+   if (ret && agx_fallback_wait(in_sync_fd, "shared BO import failed")) {
+      close(in_sync_fd);
+      return false;
+   }
+   close(in_sync_fd);
+   *fallback_syncobj = handle;
+   return true;
+}
+
+static bool
+agx_import_merged_shared_in_sync(struct agx_screen *screen,
+                                 struct agx_device *dev, int *merged_fd,
+                                 struct drm_asahi_sync *syncs,
+                                 unsigned *in_sync_count,
+                                 struct agx_shared_bo_sync *shared_bos,
+                                 unsigned shared_bo_count)
+{
+   if (*merged_fd < 0)
+      return true;
+
+   uint32_t handle = 0;
+   int ret = agx_acquire_submit_syncobj(screen, &handle);
+   if (!ret) {
+      ret = drmSyncobjImportSyncFile(dev->fd, handle, *merged_fd);
+      if (ret) {
+         agx_recycle_submit_syncobj(screen, handle);
+         handle = 0;
+      }
+   }
+
+   if (ret && agx_fallback_wait(*merged_fd, "shared BO import failed")) {
+      close(*merged_fd);
+      *merged_fd = -1;
+      return false;
+   }
+
+   close(*merged_fd);
+   *merged_fd = -1;
+
+   if (handle) {
+      agx_add_sync(syncs, in_sync_count, handle);
+      /* Attach the single pooled handle to the first free shared_bos slot so
+       * both normal completion and error retirement recycle it cleanly. */
+      bool attached = false;
+      for (unsigned i = 0; i < shared_bo_count; ++i) {
+         if (!shared_bos[i].in_syncobj) {
+            shared_bos[i].in_syncobj = handle;
+            attached = true;
+            break;
+         }
+      }
+      assert(attached);
+   }
+   return true;
 }
 
 /* A fresh private output distinguishes publication by this ioctl from a fence
@@ -2023,10 +2174,11 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
                          uint64_t anchor_point)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    for (unsigned i = 0; i < shared_bo_count; ++i) {
       if (shared_bos[i].in_syncobj)
-         drmSyncobjDestroy(dev->fd, shared_bos[i].in_syncobj);
+         agx_recycle_submit_syncobj(screen, shared_bos[i].in_syncobj);
    }
 
    free(syncs);
@@ -2742,45 +2894,28 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    u_rwlock_rdlock(&screen->destroy_lock);
 
+   int merged_shared_in_fd = -1;
    AGX_BATCH_FOREACH_BO(batch, entry) {
       struct agx_bo *bo = *entry;
 
       if (bo->flags & AGX_BO_SHARED) {
-         batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64, bo->va->addr);
+         const bool written = agx_batch_bo_is_written(batch, bo);
+         batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64 " (%s)",
+                     bo->va->addr, written ? "rw" : "ro");
 
-         /* Get a sync file fd from the buffer */
-         int in_sync_fd = agx_export_sync_file(dev, bo);
          uint32_t sync_handle = 0;
-         int ret = in_sync_fd >= 0
-                      ? drmSyncobjCreate(dev->fd, 0, &sync_handle)
-                      : -1;
-
-         if (!ret) {
-            ret = drmSyncobjImportSyncFile(dev->fd, sync_handle, in_sync_fd);
-            if (ret) {
-               drmSyncobjDestroy(dev->fd, sync_handle);
-               sync_handle = 0;
-            }
-         }
-
-         /* Preserve correctness if a sync-file fd or temporary syncobj cannot
-          * be allocated. The dma-buf ioctl waits all prior implicit access;
-          * if we already have the sync file, waiting it avoids cache-domain
-          * transitions. */
-         if (in_sync_fd < 0 ? !agx_wait_shared_bo(bo)
-                            : (ret && agx_fallback_wait(in_sync_fd, "shared BO import failed"))) {
+         if (!agx_collect_shared_bo_in_sync(screen, dev, bo, written,
+                                            &merged_shared_in_fd,
+                                            &sync_handle)) {
             const int sync_errno = errno ? errno : EIO;
-            if (in_sync_fd >= 0)
-               close(in_sync_fd);
+            if (merged_shared_in_fd >= 0)
+               close(merged_shared_in_fd);
             u_rwlock_rdunlock(&screen->destroy_lock);
             agx_retire_failed_submit(ctx, batch, syncs, shared_bos,
                                      shared_bo_count, virt.extres, &cmdbuf,
                                      sync_errno, 0, 0, 0);
             return;
          }
-
-         if (in_sync_fd >= 0)
-            close(in_sync_fd);
 
          if (sync_handle)
             agx_add_sync(syncs, &in_sync_count, sync_handle);
@@ -2789,6 +2924,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          shared_bos[shared_bo_count++] = (struct agx_shared_bo_sync){
             .bo = bo,
             .in_syncobj = sync_handle,
+            .written = written,
          };
          if (dev->is_virtio)
             virt.extres_count++;
@@ -2807,6 +2943,16 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             agx_add_sync(syncs, &in_sync_count, agx_bo_writer_syncobj(writer));
          }
       }
+   }
+
+   if (!agx_import_merged_shared_in_sync(screen, dev, &merged_shared_in_fd,
+                                         syncs, &in_sync_count, shared_bos,
+                                         shared_bo_count)) {
+      const int sync_errno = errno ? errno : EIO;
+      u_rwlock_rdunlock(&screen->destroy_lock);
+      agx_retire_failed_submit(ctx, batch, syncs, shared_bos, shared_bo_count,
+                               virt.extres, &cmdbuf, sync_errno, 0, 0, 0);
+      return;
    }
 
    if (dev->is_virtio && virt.extres_count) {
@@ -3505,20 +3651,20 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       bool transfer_failed = ret || out_sync_fd < 0;
 
       for (unsigned i = 0; i < shared_bo_count; i++) {
-         batch_debug(batch, "Signals shared BO @ 0x%" PRIx64,
-                     shared_bos[i].bo->va->addr);
+         batch_debug(batch, "Signals shared BO @ 0x%" PRIx64 " (%s)",
+                     shared_bos[i].bo->va->addr,
+                     shared_bos[i].written ? "w" : "r");
 
-         /* Free the in_sync handle we just acquired */
+         /* Recycle the pooled in_sync handle we just submitted. */
          if (shared_bos[i].in_syncobj) {
-            ret = drmSyncobjDestroy(dev->fd, shared_bos[i].in_syncobj);
-            if (ret)
-               transfer_failed = true;
+            agx_recycle_submit_syncobj(screen, shared_bos[i].in_syncobj);
             shared_bos[i].in_syncobj = 0;
          }
 
          /* And then import the out_sync sync file into it */
          if (out_sync_fd >= 0 &&
-             agx_import_sync_file(dev, shared_bos[i].bo, out_sync_fd))
+             agx_import_shared_sync_file(shared_bos[i].bo, out_sync_fd,
+                                         shared_bos[i].written))
             transfer_failed = true;
       }
 
@@ -3643,10 +3789,11 @@ agx_retire_failed_pending(struct agx_context *ctx,
                           uint32_t error_syncobj)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    for (unsigned i = 0; i < shared_bo_count; ++i) {
       if (shared_bos[i].in_syncobj)
-         drmSyncobjDestroy(dev->fd, shared_bos[i].in_syncobj);
+         agx_recycle_submit_syncobj(screen, shared_bos[i].in_syncobj);
    }
 
    free(syncs);
@@ -3750,6 +3897,7 @@ agx_submit_pending(struct agx_context *ctx)
 
    u_rwlock_rdlock(&screen->destroy_lock);
 
+   int merged_shared_in_fd = -1;
    for (unsigned k = 0; k < count; ++k) {
       struct agx_batch *batch = entries[k].batch;
 
@@ -3767,29 +3915,17 @@ agx_submit_pending(struct agx_context *ctx)
             if (seen)
                continue;
 
-            batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64, bo->va->addr);
+            const bool written = agx_pending_bo_is_written(entries, count, bo);
+            batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64 " (%s)",
+                        bo->va->addr, written ? "rw" : "ro");
 
-            int in_sync_fd = agx_export_sync_file(dev, bo);
             uint32_t sync_handle = 0;
-            int ret = in_sync_fd >= 0
-                         ? drmSyncobjCreate(dev->fd, 0, &sync_handle)
-                         : -1;
-
-            if (!ret) {
-               ret = drmSyncobjImportSyncFile(dev->fd, sync_handle, in_sync_fd);
-               if (ret) {
-                  drmSyncobjDestroy(dev->fd, sync_handle);
-                  sync_handle = 0;
-               }
-            }
-
-            if (in_sync_fd < 0
-                   ? !agx_wait_shared_bo(bo)
-                   : (ret && agx_fallback_wait(in_sync_fd,
-                                               "shared BO import failed"))) {
+            if (!agx_collect_shared_bo_in_sync(screen, dev, bo, written,
+                                               &merged_shared_in_fd,
+                                               &sync_handle)) {
                const int sync_errno = errno ? errno : EIO;
-               if (in_sync_fd >= 0)
-                  close(in_sync_fd);
+               if (merged_shared_in_fd >= 0)
+                  close(merged_shared_in_fd);
                u_rwlock_rdunlock(&screen->destroy_lock);
                agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
                                          shared_bo_count, virt.extres, &cmdbuf,
@@ -3798,15 +3934,13 @@ agx_submit_pending(struct agx_context *ctx)
                return;
             }
 
-            if (in_sync_fd >= 0)
-               close(in_sync_fd);
-
             if (sync_handle)
                agx_add_sync(syncs, &in_sync_count, sync_handle);
 
             shared_bos[shared_bo_count++] = (struct agx_shared_bo_sync){
                .bo = bo,
                .in_syncobj = sync_handle,
+               .written = written,
             };
             if (dev->is_virtio)
                virt.extres_count++;
@@ -3824,6 +3958,18 @@ agx_submit_pending(struct agx_context *ctx)
             }
          }
       }
+   }
+
+   if (!agx_import_merged_shared_in_sync(screen, dev, &merged_shared_in_fd,
+                                         syncs, &in_sync_count, shared_bos,
+                                         shared_bo_count)) {
+      const int sync_errno = errno ? errno : EIO;
+      u_rwlock_rdunlock(&screen->destroy_lock);
+      agx_retire_failed_pending(ctx, entries, count, syncs, shared_bos,
+                                shared_bo_count, virt.extres, &cmdbuf,
+                                sync_errno, 0);
+      util_dynarray_fini(&pending);
+      return;
    }
 
    if (dev->is_virtio && virt.extres_count) {
@@ -4021,13 +4167,13 @@ agx_submit_pending(struct agx_context *ctx)
 
       for (unsigned i = 0; i < shared_bo_count; i++) {
          if (shared_bos[i].in_syncobj) {
-            if (drmSyncobjDestroy(dev->fd, shared_bos[i].in_syncobj))
-               transfer_failed = true;
+            agx_recycle_submit_syncobj(screen, shared_bos[i].in_syncobj);
             shared_bos[i].in_syncobj = 0;
          }
 
          if (out_sync_fd >= 0 &&
-             agx_import_sync_file(dev, shared_bos[i].bo, out_sync_fd))
+             agx_import_shared_sync_file(shared_bos[i].bo, out_sync_fd,
+                                         shared_bos[i].written))
             transfer_failed = true;
       }
 
