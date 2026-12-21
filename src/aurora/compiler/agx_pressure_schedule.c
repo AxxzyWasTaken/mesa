@@ -9568,6 +9568,104 @@ start_mask_samples(agx_context *ctx)
    agx_validate(ctx, "shadow mask sample distance");
 }
 
+/* A second volume lookup in the taken arm uses independent coordinates.
+ * Scale the first sample's RGB in each arm so the second read can issue
+ * before the first wait. Keep both samples and the branch in place.
+ */
+static bool
+sink_volume_scales(agx_context *ctx, agx_block *head)
+{
+   agx_block *take = head->successors[0], *skip = head->successors[1];
+   if (!take || !skip || !agx_last_instr(head) ||
+       agx_last_instr(head)->op != AGX_OPCODE_IF_FCMP ||
+       agx_num_predecessors(take) != 1 || agx_num_predecessors(skip) != 1)
+      return false;
+
+   agx_block *join = take->successors[0];
+   if (!join || skip->successors[0] != join || take->successors[1] ||
+       skip->successors[1] || agx_num_predecessors(join) != 2 ||
+       !agx_first_instr(skip) ||
+       agx_first_instr(skip)->op != AGX_OPCODE_ELSE_FCMP ||
+       agx_last_instr(skip)->op != AGX_OPCODE_POP_EXEC ||
+       agx_next_op(agx_first_instr(skip)) != agx_last_instr(skip))
+      return false;
+
+   agx_instr *split = NULL, *scale[3], *after = NULL;
+   unsigned n = 0, channels = 0;
+   agx_foreach_instr_in_block(head, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_3D) {
+         if (split)
+            return false;
+         split = agx_next_op(I);
+         if (split->op != AGX_OPCODE_SPLIT || split->nr_dests != 4 ||
+             !agx_is_equiv(split->src[0], I->dest[0]))
+            return false;
+      } else if (split && I->op == AGX_OPCODE_FMUL &&
+                 I->src[1].type == AGX_INDEX_UNIFORM &&
+                 remat_chain_is_pure_alu(I, false)) {
+         for (unsigned c = 0; c < 3; ++c) {
+            if (agx_is_equiv(I->src[0], split->dest[c])) {
+               if (channels & BITFIELD_BIT(c))
+                  return false;
+               channels |= BITFIELD_BIT(c);
+               scale[n++] = I;
+            }
+         }
+      }
+   }
+   if (channels != BITFIELD_MASK(3))
+      return false;
+
+   agx_foreach_instr_in_block(take, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_3D &&
+          I != agx_last_instr(take))
+         after = agx_next_op(I);
+   }
+   if (!after || after->op != AGX_OPCODE_SPLIT)
+      return false;
+
+   /* The original definition must dominate every remaining use. Only
+    * rewrite the phi edge coming from the empty arm. */
+   unsigned edge = agx_predecessor_index(join, skip);
+   agx_instr *phi[3] = {0};
+   unsigned used = 0;
+   agx_foreach_block(ctx, block) {
+      bool ready = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (native_uniform_write(I) || I->op == AGX_OPCODE_UNIFORM_STORE)
+            return false;
+         agx_foreach_ssa_src(I, s) {
+            for (unsigned j = 0; j < 3; ++j) {
+               if (!agx_is_equiv(I->src[s], scale[j]->dest[0]))
+                  continue;
+               if (ready)
+                  used |= BITFIELD_BIT(j);
+               else if (block == join && I->op == AGX_OPCODE_PHI &&
+                        s == edge && !phi[j])
+                  phi[j] = I;
+               else
+                  return false;
+            }
+         }
+         ready |= I == after;
+      }
+   }
+   if (used != channels || !phi[0] || !phi[1] || !phi[2])
+      return false;
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(agx_last_instr(skip)));
+   for (unsigned j = 0; j < 3; ++j) {
+      agx_index dst = agx_temp_like(ctx, scale[j]->dest[0]);
+      remat_clone_instr(&b, scale[j], dst, ~0u, agx_null());
+      phi[j]->src[edge].value = dst.value;
+      phi[j]->src[edge].kill = false;
+      list_del(&scale[j]->link);
+      list_add(&scale[j]->link, &after->link);
+      after = scale[j];
+   }
+   return true;
+}
+
 void
 agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
 {
@@ -9839,6 +9937,13 @@ agx_schedule_profile(agx_context *ctx, const struct agx_shader_profile *profile)
          }
       }
       agx_validate(ctx, "bounded special function groups");
+   }
+
+   if (profile->kind == AGX_PROFILE_TRANSPARENT) {
+      agx_foreach_block(ctx, block) {
+         if (sink_volume_scales(ctx, block))
+            agx_validate(ctx, "volume scale placement");
+      }
    }
 }
 
