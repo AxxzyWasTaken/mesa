@@ -254,7 +254,8 @@ preamble_slot_is_ubo_desc_size(const nir_shader *nir, unsigned base,
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_store_preamble)
+         if (intr->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
             continue;
          const unsigned slot = nir_intrinsic_base(intr);
          nir_def *val = intr->src[0].ssa;
@@ -298,6 +299,7 @@ scalar_is_ubo_desc_size(const nir_shader *nir, nir_scalar s, bool in_preamble,
          return true;
       }
       if (!in_preamble && intr->intrinsic == nir_intrinsic_load_preamble &&
+          nir_intrinsic_preamble_class(intr) == nir_preamble_class_general &&
           depth > 0 && s.def->num_components == 1) {
          return preamble_slot_is_ubo_desc_size(nir, nir_intrinsic_base(intr),
                                                depth, align_tz_out);
@@ -525,6 +527,8 @@ opt_ubo_granule_zero_page_impl(nir_function_impl *impl)
    util_dynarray_init(&groups, mem_ctx);
 
    nir_foreach_block(block, impl) {
+      if (nir_block_is_unreachable(block))
+         continue;
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -692,7 +696,8 @@ opt_ubo_granule_zero_page_impl(nir_function_impl *impl)
          lca = lca ? nir_dominance_lca(lca, entry->load->instr.block)
                    : entry->load->instr.block;
       }
-      assert(lca != NULL);
+      if (!lca)
+         continue;
 
       nir_instr *earliest_in_lca = NULL;
       util_dynarray_foreach(&g->loads, struct ubo_granule_load, entry) {
