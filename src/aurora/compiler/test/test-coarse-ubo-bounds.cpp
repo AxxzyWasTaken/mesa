@@ -1201,6 +1201,12 @@ TEST(BatchRaymarchTex, BatchesDeepTxlLadderAndRejectsShallowOrDependent)
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch ladder 8");
+      /* A successful pass must also account for the untouched preamble. */
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre));
+      nir_store_preamble(&pb, nir_imm_float(&pb, 0.5f), .base = 0);
+      nir_metadata_require(pre, nir_metadata_block_index);
+
       nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
       nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
       nir_def *z = nir_load_preamble(&b, 1, 32, .base = 8);
@@ -1249,6 +1255,7 @@ TEST(BatchRaymarchTex, BatchesDeepTxlLadderAndRejectsShallowOrDependent)
       bool progress = false;
       NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
       EXPECT_TRUE(progress);
+      EXPECT_TRUE(pre->valid_metadata & nir_metadata_block_index);
       nir_validate_shader(b.shader, "raymarch ladder 8");
       EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 2u);
       ralloc_free(b.shader);

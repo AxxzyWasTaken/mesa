@@ -560,9 +560,8 @@ agx_nir_opt_batch_raymarch_tex(nir_shader *nir, unsigned batch_size)
 
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
-      if (impl->function->is_preamble)
-         continue;
-      bool impl_progress =
+      const bool impl_progress =
+         !impl->function->is_preamble &&
          batch_raymarch_in_list(&impl->body, batch_size, false);
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
    }
