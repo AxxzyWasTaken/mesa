@@ -192,6 +192,29 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
    NIR_PASS(_, nir, nir_lower_returns);
    NIR_PASS(_, nir, nir_inline_functions);
    nir_remove_non_exported(nir);
+
+   return nir;
+}
+
+/* Extract func, whose calls are all inlined, from the library shader and
+ * optimize it. Doing this for one kernel at a time lets the workers share the
+ * work, and stops each kernel at its own fixed point instead of the slowest
+ * one's. The caller frees the result. */
+static nir_shader *
+extract_kernel(nir_shader *lib, nir_function *func)
+{
+   struct exec_list all;
+   exec_list_move_nodes_to(&lib->functions, &all);
+   struct exec_node *prev = func->node.prev;
+   exec_node_remove(&func->node);
+   exec_list_push_tail(&lib->functions, &func->node);
+
+   nir_shader *nir = nir_shader_clone(NULL, lib);
+
+   exec_node_remove(&func->node);
+   exec_node_insert_after(prev, &func->node);
+   exec_list_move_nodes_to(&all, &lib->functions);
+
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_deref);
 
@@ -632,7 +655,7 @@ struct shared_state {
 };
 
 static bool
-compile_variant(FILE *fp_c, const nir_shader *nir_lib,
+compile_variant(FILE *fp_c, const nir_shader *kernel,
                 const struct nir_precomp_opts *opt,
                 const struct variant_job *job, struct variant_result *res)
 {
@@ -644,7 +667,7 @@ compile_variant(FILE *fp_c, const nir_shader *nir_lib,
       libfunc, MESA_SHADER_COMPUTE, v, &agx_nir_options, opt,
       load_kernel_input);
 
-   nir_link_shader_functions(s, nir_lib);
+   nir_link_shader_functions(s, kernel);
    NIR_PASS(_, s, nir_inline_functions);
    nir_remove_non_entrypoints(s);
    NIR_PASS(_, s, nir_opt_deref);
@@ -811,23 +834,34 @@ compile_variant(FILE *fp_c, const nir_shader *nir_lib,
 }
 
 static bool
-run_worker(FILE *fp, unsigned worker, const nir_shader *nir,
+run_worker(FILE *fp, unsigned worker, nir_shader *nir,
            const struct nir_precomp_opts *opt, const struct variant_job *jobs,
            unsigned nr_jobs, struct shared_state *shared)
 {
+   /* Variants of a kernel are next to each other, so keep the last kernel. */
+   nir_shader *kernel = NULL;
+   const nir_function *kernel_func = NULL;
+
    while (!p_atomic_read(&shared->failed)) {
       unsigned i = p_atomic_inc_return(&shared->next_job) - 1;
       if (i >= nr_jobs)
          break;
 
+      if (kernel_func != jobs[i].func) {
+         ralloc_free(kernel);
+         kernel = extract_kernel(nir, jobs[i].func);
+         kernel_func = jobs[i].func;
+      }
+
       struct variant_result *res = &shared->results[i];
       res->worker = worker;
       res->offset = ftell(fp);
-      if (res->offset < 0 || !compile_variant(fp, nir, opt, &jobs[i], res))
+      if (res->offset < 0 || !compile_variant(fp, kernel, opt, &jobs[i], res))
          return false;
       res->size = ftell(fp) - res->offset;
    }
 
+   ralloc_free(kernel);
    return fflush(fp) == 0 && !ferror(fp);
 }
 
@@ -854,7 +888,7 @@ copy_range(FILE *dst, FILE *src, long offset, long size)
  * The workers are processes because the compiler and ralloc trees hanging off
  * the library shader are not safe to share between threads. */
 static bool
-compile_variants(FILE *fp_c, const nir_shader *nir,
+compile_variants(FILE *fp_c, nir_shader *nir,
                  const struct nir_precomp_opts *opt,
                  const struct variant_job *jobs, unsigned nr_jobs,
                  struct shared_state *shared)
