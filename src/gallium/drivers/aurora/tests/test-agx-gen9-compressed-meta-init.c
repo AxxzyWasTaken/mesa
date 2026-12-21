@@ -9,9 +9,11 @@
  *    ail_subtile_uncompressed_mode(layout.format) (0x1f/0x3f/0x7f/0xff),
  *    never leaving 0x00 metadata that Gen9 hardware decodes as #FF00FF on
  *    4-byte formats, while leaving the body zeroed.
- * 2. Recycled BOs from agx_bo_cache carrying stale 0x00 or foreign-format
- *    metadata bytes at metadata_offset_B are unconditionally re-initialized
- *    to the new format's uncompressed subtile mode.
+ * 2. Recycled BOs from agx_bo_cache carrying stale non-zero body bytes (0xA5)
+ *    and stale 0x00 or foreign-format metadata bytes are zeroed in the body
+ *    and re-initialized to the new format's uncompressed subtile mode on both
+ *    resource creation and discard shadowing, while fresh kernel BOs avoid
+ *    redundant CPU body zeroing.
  * 3. Partial scissored FBO draws without clear and after invalidate_resource()
  *    keep valid uncompressed metadata on untouched tiles without batch reject.
  * 4. Gen10 (M5/G18G), AGX2 (M1/M2), and uncompressed resources keep their
@@ -31,6 +33,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/cache_ops.h"
 #include "util/driconf.h"
 #include "util/u_inlines.h"
 #include "util/u_simple_shaders.h"
@@ -271,9 +274,10 @@ check_fresh_shapes(struct pipe_screen *screen, const struct agx_device *dev,
 static void
 check_recycled_bo_metadata(struct pipe_screen *screen, struct agx_device *dev)
 {
-   /* Test poisoning a cached BO with both 0x00 (zeroed buffer / magenta case)
-    * and stale foreign-format metadata bytes (0x1f from R8, 0xaa garbage),
-    * then verifying reuse re-initializes metadata to 0x7f (RGBA8). */
+   /* Test poisoning a cached BO with both stale non-zero body bytes (0xA5) and
+    * stale metadata bytes (0x00 magenta case, 0x1f from R8, 0xaa garbage),
+    * then verifying reuse zeroes [0 .. metadata_offset_B) and re-initializes
+    * metadata to 0x7f (RGBA8). */
    const uint8_t poisons[] = {0x00, 0x1f, 0xaa, 0xff};
 
    for (unsigned p = 0; p < ARRAY_SIZE(poisons); ++p) {
@@ -291,11 +295,13 @@ check_recycled_bo_metadata(struct pipe_screen *screen, struct agx_device *dev)
 
       uint8_t *map1 = agx_bo_map(r1->bo);
       CHECK(map1 != NULL);
+      memset(map1, 0xa5, (size_t)meta_off);
       memset(map1 + meta_off, poisons[p], meta_size);
       pipe_resource_reference(&first, NULL);
 
-      /* Immediate reallocation of the same size/flags must hit agx_bo_cache
-       * and overwrite the poisoned metadata with AIL_COMP_UNCOMPRESSED_4. */
+      /* Immediate reallocation of the same size/flags must hit agx_bo_cache,
+       * zero the stale body bytes, and overwrite the poisoned metadata with
+       * AIL_COMP_UNCOMPRESSED_4. */
       struct pipe_resource *second = create_tex(
          screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 0,
          1, PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
@@ -305,14 +311,58 @@ check_recycled_bo_metadata(struct pipe_screen *screen, struct agx_device *dev)
       CHECK(r2->bo->handle == handle1);
       const uint8_t *map2 = agx_bo_map(r2->bo);
       CHECK(map2 != NULL);
+      CHECK(bytes_all_eq(map2, (size_t)r2->layout.metadata_offset_B, 0x00));
       CHECK(bytes_all_eq(map2 + r2->layout.metadata_offset_B,
                          (size_t)(r2->layout.size_B - r2->layout.metadata_offset_B),
                          AIL_COMP_UNCOMPRESSED_4));
       pipe_resource_reference(&second, NULL);
    }
 
-   /* Cross-format BO cache reuse: R8_UNORM (0x1f) -> R16G16B16A16_FLOAT (0xff)
-    * or matching-size R8_UNORM (128x128, 16 KiB body + meta) -> RGBA8 (64x64). */
+   /* Writeback-mapped recycled BO must also clear stale body bytes and
+    * re-initialize metadata. */
+   {
+      agx_bo_cache_evict_all(dev);
+      struct pipe_resource wb_templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 1,
+         .array_size = 1,
+         .nr_samples = 1,
+         .nr_storage_samples = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         .flags = PIPE_RESOURCE_FLAG_MAP_COHERENT,
+      };
+      struct pipe_resource *wb1 = screen->resource_create(screen, &wb_templ);
+      CHECK(wb1 != NULL);
+      struct agx_resource *r1 = agx_resource(wb1);
+      CHECK(r1->layout.compressed);
+      CHECK(r1->bo->flags & AGX_BO_WRITEBACK);
+      const uint32_t handle1 = r1->bo->handle;
+      uint8_t *map1 = agx_bo_map(r1->bo);
+      CHECK(map1 != NULL);
+      memset(map1, 0xa5, (size_t)r1->layout.metadata_offset_B);
+      memset(map1 + r1->layout.metadata_offset_B, 0x00,
+             (size_t)(r1->layout.size_B - r1->layout.metadata_offset_B));
+      pipe_resource_reference(&wb1, NULL);
+
+      struct pipe_resource *wb2 = screen->resource_create(screen, &wb_templ);
+      CHECK(wb2 != NULL);
+      struct agx_resource *r2 = agx_resource(wb2);
+      CHECK(r2->layout.compressed);
+      CHECK(r2->bo->handle == handle1);
+      const uint8_t *map2 = agx_bo_map(r2->bo);
+      CHECK(map2 != NULL);
+      CHECK(bytes_all_eq(map2, (size_t)r2->layout.metadata_offset_B, 0x00));
+      CHECK(bytes_all_eq(map2 + r2->layout.metadata_offset_B,
+                         (size_t)(r2->layout.size_B - r2->layout.metadata_offset_B),
+                         AIL_COMP_UNCOMPRESSED_4));
+      pipe_resource_reference(&wb2, NULL);
+   }
+
+   /* Cross-format BO cache reuse: R8_UNORM (128x128) -> RGBA8 (64x64) with
+    * poisoned body bytes. */
    agx_bo_cache_evict_all(dev);
    struct pipe_resource *r8 = create_tex(
       screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8_UNORM, 128, 128, 1, 1, 0, 1,
@@ -328,6 +378,7 @@ check_recycled_bo_metadata(struct pipe_screen *screen, struct agx_device *dev)
                       (size_t)(r8_res->layout.size_B -
                                r8_res->layout.metadata_offset_B),
                       AIL_COMP_UNCOMPRESSED_1));
+   memset(r8_map, 0xa5, (size_t)r8_res->layout.metadata_offset_B);
    pipe_resource_reference(&r8, NULL);
 
    struct pipe_resource *rgba8 = create_tex(
@@ -340,11 +391,270 @@ check_recycled_bo_metadata(struct pipe_screen *screen, struct agx_device *dev)
       CHECK(rgba8_res->bo->handle == r8_handle);
    const uint8_t *rgba8_map = agx_bo_map(rgba8_res->bo);
    CHECK(rgba8_map != NULL);
+   CHECK(bytes_all_eq(rgba8_map, (size_t)rgba8_res->layout.metadata_offset_B,
+                      0x00));
    CHECK(bytes_all_eq(rgba8_map + rgba8_res->layout.metadata_offset_B,
                       (size_t)(rgba8_res->layout.size_B -
                                rgba8_res->layout.metadata_offset_B),
                       AIL_COMP_UNCOMPRESSED_4));
+   const size_t comp_bo_size = rgba8_res->bo->size;
+   CHECK((rgba8_res->bo->flags & AGX_BO_ZERO_ON_REUSE) == 0);
    pipe_resource_reference(&rgba8, NULL);
+
+   /* Bidirectional cache reuse between ordinary uncompressed resources
+    * (allocated without AGX_BO_ZERO_ON_REUSE) and Gen9 compressed resources:
+    * 1) Freed poisoned uncompressed BO -> Gen9 compressed texture reuses the
+    *    same BO with zeroed body and 0x7f uncompressed metadata.
+    * 2) Freed poisoned Gen9 compressed BO -> uncompressed resource reuses the
+    *    same BO without redundant CPU zeroing. */
+   {
+      agx_bo_cache_evict_all(dev);
+
+      struct pipe_resource *uncomp = pipe_buffer_create(
+         screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, comp_bo_size);
+      CHECK(uncomp != NULL);
+      struct agx_resource *ures = agx_resource(uncomp);
+      CHECK(!ures->layout.compressed);
+      CHECK(ures->bo->size == comp_bo_size);
+      CHECK((ures->bo->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+      const uint32_t shared_handle = ures->bo->handle;
+      uint8_t *umap = agx_bo_map(ures->bo);
+      CHECK(umap != NULL);
+      memset(umap, 0xa5, comp_bo_size);
+      pipe_resource_reference(&uncomp, NULL);
+
+      struct pipe_resource *comp = create_tex(
+         screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 0,
+         1, PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
+      CHECK(comp != NULL);
+      struct agx_resource *cres = agx_resource(comp);
+      CHECK(cres->layout.compressed);
+      CHECK(cres->bo->handle == shared_handle);
+      CHECK((cres->bo->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+      uint8_t *cmap = agx_bo_map(cres->bo);
+      CHECK(cmap != NULL);
+      CHECK(bytes_all_eq(cmap, (size_t)cres->layout.metadata_offset_B, 0x00));
+      CHECK(bytes_all_eq(cmap + cres->layout.metadata_offset_B,
+                         (size_t)(cres->layout.size_B -
+                                  cres->layout.metadata_offset_B),
+                         AIL_COMP_UNCOMPRESSED_4));
+
+      memset(cmap, 0x5a, comp_bo_size);
+      pipe_resource_reference(&comp, NULL);
+
+      struct pipe_resource *uncomp2 = pipe_buffer_create(
+         screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, comp_bo_size);
+      CHECK(uncomp2 != NULL);
+      struct agx_resource *ures2 = agx_resource(uncomp2);
+      CHECK(!ures2->layout.compressed);
+      CHECK(ures2->bo->handle == shared_handle);
+      CHECK((ures2->bo->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+      const uint8_t *umap2 = agx_bo_map(ures2->bo);
+      CHECK(umap2 != NULL);
+      CHECK(bytes_all_eq(umap2, comp_bo_size, 0x5a));
+      pipe_resource_reference(&uncomp2, NULL);
+      agx_bo_cache_evict_all(dev);
+   }
+}
+
+static struct agx_bo *(*real_bo_alloc)(struct agx_device *dev, size_t size,
+                                       size_t align, enum agx_bo_flags flags,
+                                       struct agx_va *va);
+
+static struct agx_bo *
+sentinel_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+                  enum agx_bo_flags flags, struct agx_va *va)
+{
+   CHECK((flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   struct agx_bo *bo = real_bo_alloc(dev, size, align, flags, va);
+   if (bo) {
+      uint8_t *map = agx_bo_map(bo);
+      if (map) {
+         map[0] = 0x5a;
+         if ((bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
+            util_flush_range(map, 1);
+      }
+   }
+   return bo;
+}
+
+static void
+check_fresh_bo_skips_body_zero(struct pipe_screen *screen,
+                               struct agx_device *dev)
+{
+   /* Fresh kernel BOs are already zeroed by the kernel; verify userspace only
+    * zeroes recycled cached BOs and does not perform redundant body zeroing on
+    * a cache miss. */
+   agx_bo_cache_evict_all(dev);
+
+   real_bo_alloc = dev->ops.bo_alloc;
+   dev->ops.bo_alloc = sentinel_bo_alloc;
+   struct pipe_resource *fresh = create_tex(
+      screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 0, 1,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
+   dev->ops.bo_alloc = real_bo_alloc;
+   real_bo_alloc = NULL;
+
+   CHECK(fresh != NULL);
+   struct agx_resource *r1 = agx_resource(fresh);
+   CHECK(r1->layout.compressed);
+   const uint32_t handle1 = r1->bo->handle;
+   const uint64_t meta_off = r1->layout.metadata_offset_B;
+   const size_t meta_size = (size_t)(r1->layout.size_B - meta_off);
+
+   uint8_t *map1 = agx_bo_map(r1->bo);
+   CHECK(map1 != NULL);
+   CHECK(map1[0] == 0x5a);
+   CHECK(bytes_all_eq(map1 + meta_off, meta_size, AIL_COMP_UNCOMPRESSED_4));
+
+   /* Poison body and metadata, return to cache, and confirm reuse zeroes the
+    * entire body while re-initializing metadata. */
+   memset(map1, 0xa5, (size_t)meta_off);
+   memset(map1 + meta_off, 0x00, meta_size);
+   pipe_resource_reference(&fresh, NULL);
+
+   struct pipe_resource *reused = create_tex(
+      screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 0, 1,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
+   CHECK(reused != NULL);
+   struct agx_resource *r2 = agx_resource(reused);
+   CHECK(r2->layout.compressed);
+   CHECK(r2->bo->handle == handle1);
+   const uint8_t *map2 = agx_bo_map(r2->bo);
+   CHECK(map2 != NULL);
+   CHECK(bytes_all_eq(map2, (size_t)r2->layout.metadata_offset_B, 0x00));
+   CHECK(bytes_all_eq(map2 + r2->layout.metadata_offset_B,
+                      (size_t)(r2->layout.size_B - r2->layout.metadata_offset_B),
+                      AIL_COMP_UNCOMPRESSED_4));
+   pipe_resource_reference(&reused, NULL);
+   agx_bo_cache_evict_all(dev);
+}
+
+static void
+check_discard_shadow_recycled_bo(struct pipe_screen *screen,
+                                 struct pipe_context *pipe)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct agx_device *dev = agx_device(screen);
+
+   /* Mipmapped 64x64 RGBA8 has compressed top mips (0..2) and uncompressed
+    * tail mips (3..6). Mapping level 3 with PIPE_MAP_DISCARD_WHOLE_RESOURCE
+    * while an active batch reads the resource enters agx_shadow(..., false). */
+   agx_bo_cache_evict_all(dev);
+
+   struct pipe_resource *tex = create_tex(
+      screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 6, 1,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
+   CHECK(tex != NULL);
+   struct agx_resource *rsrc = agx_resource(tex);
+   if (!rsrc->layout.compressed ||
+       ail_is_level_logically_compressed(&rsrc->layout, 3)) {
+      pipe_resource_reference(&tex, NULL);
+      return;
+   }
+
+   /* Attach tex to an active batch before seeding the BO cache so batch pool
+    * initialization cannot reuse the seeded BO from the shared cache. */
+   agx_resource_set_valid(rsrc, 3);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   agx_batch_reads(batch, rsrc);
+
+   /* Seed the BO cache with a matching poisoned compressed BO. */
+   struct pipe_resource *seed = create_tex(
+      screen, PIPE_TEXTURE_2D, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, 6, 1,
+      PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
+   CHECK(seed != NULL);
+   struct agx_resource *sres = agx_resource(seed);
+   const uint32_t seed_handle = sres->bo->handle;
+   uint8_t *smap = agx_bo_map(sres->bo);
+   CHECK(smap != NULL);
+   memset(smap, 0xa5, (size_t)sres->layout.metadata_offset_B);
+   memset(smap + sres->layout.metadata_offset_B, 0x00,
+          (size_t)(sres->layout.size_B - sres->layout.metadata_offset_B));
+   pipe_resource_reference(&seed, NULL);
+
+   struct pipe_box box8 = {.width = 8, .height = 8, .depth = 1};
+   struct pipe_transfer *xfer = NULL;
+   void *tmap = pipe->texture_map(pipe, tex, 3,
+                                  PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                                  &box8, &xfer);
+   CHECK(tmap != NULL && xfer != NULL);
+   CHECK(rsrc->bo->handle == seed_handle);
+
+   const uint8_t *new_map = agx_bo_map(rsrc->bo);
+   CHECK(new_map != NULL);
+   CHECK(bytes_all_eq(new_map, (size_t)rsrc->layout.metadata_offset_B, 0x00));
+   CHECK(bytes_all_eq(new_map + rsrc->layout.metadata_offset_B,
+                      (size_t)(rsrc->layout.size_B -
+                               rsrc->layout.metadata_offset_B),
+                      AIL_COMP_UNCOMPRESSED_4));
+   pipe->texture_unmap(pipe, xfer);
+
+   /* Follow with a copy-shadow (needs_copy=true, which promotes to WRITEBACK
+    * without AGX_BO_ZERO_ON_REUSE) and confirm it reuses a freed WRITEBACK
+    * Gen9 compressed BO from the shared cache. Then follow with another
+    * discard-shadow (needs_copy=false) to confirm it still re-enables
+    * AGX_BO_ZERO_ON_REUSE and zeroes a recycled WRITEBACK compressed BO. */
+   struct pipe_resource wb_templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 64,
+      .height0 = 64,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 6,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      .flags = PIPE_RESOURCE_FLAG_MAP_COHERENT,
+   };
+   struct pipe_resource *wb_copy_seed = screen->resource_create(screen, &wb_templ);
+   CHECK(wb_copy_seed != NULL);
+   struct agx_resource *wb_copy_sres = agx_resource(wb_copy_seed);
+   CHECK(wb_copy_sres->layout.compressed);
+   CHECK(wb_copy_sres->bo->flags & AGX_BO_WRITEBACK);
+   CHECK((wb_copy_sres->bo->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   const uint32_t wb_copy_handle = wb_copy_sres->bo->handle;
+   pipe_resource_reference(&wb_copy_seed, NULL);
+
+   agx_batch_reads(batch, rsrc);
+   tmap = pipe->texture_map(pipe, tex, 3, PIPE_MAP_WRITE, &box8, &xfer);
+   CHECK(tmap != NULL && xfer != NULL);
+   CHECK(rsrc->bo->flags & AGX_BO_WRITEBACK);
+   CHECK((rsrc->bo->flags & AGX_BO_ZERO_ON_REUSE) == 0);
+   CHECK(rsrc->bo->handle == wb_copy_handle);
+   pipe->texture_unmap(pipe, xfer);
+
+   struct pipe_resource *wb_seed = screen->resource_create(screen, &wb_templ);
+   CHECK(wb_seed != NULL);
+   struct agx_resource *wb_sres = agx_resource(wb_seed);
+   const uint32_t wb_seed_handle = wb_sres->bo->handle;
+   uint8_t *wb_smap = agx_bo_map(wb_sres->bo);
+   CHECK(wb_smap != NULL);
+   memset(wb_smap, 0xa5, (size_t)wb_sres->layout.metadata_offset_B);
+   memset(wb_smap + wb_sres->layout.metadata_offset_B, 0x00,
+          (size_t)(wb_sres->layout.size_B - wb_sres->layout.metadata_offset_B));
+   pipe_resource_reference(&wb_seed, NULL);
+
+   agx_batch_reads(batch, rsrc);
+   tmap = pipe->texture_map(pipe, tex, 3,
+                            PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                            &box8, &xfer);
+   CHECK(tmap != NULL && xfer != NULL);
+   CHECK(rsrc->bo->handle == wb_seed_handle);
+
+   new_map = agx_bo_map(rsrc->bo);
+   CHECK(new_map != NULL);
+   CHECK(bytes_all_eq(new_map, (size_t)rsrc->layout.metadata_offset_B, 0x00));
+   CHECK(bytes_all_eq(new_map + rsrc->layout.metadata_offset_B,
+                      (size_t)(rsrc->layout.size_B -
+                               rsrc->layout.metadata_offset_B),
+                      AIL_COMP_UNCOMPRESSED_4));
+   pipe->texture_unmap(pipe, xfer);
+
+   agx_sync_all(ctx, "discard shadow test");
+   pipe_resource_reference(&tex, NULL);
+   agx_bo_cache_evict_all(dev);
 }
 
 static void
@@ -561,11 +871,13 @@ main(void)
 
    if (is_gen9) {
       check_recycled_bo_metadata(screen, dev);
+      check_fresh_bo_skips_body_zero(screen, dev);
       check_null_mmap_safety(screen, dev);
 
       struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
       CHECK(pipe != NULL);
       check_partial_fbo_and_invalidate(screen, pipe);
+      check_discard_shadow_recycled_bo(screen, pipe);
       pipe->destroy(pipe);
    }
 
