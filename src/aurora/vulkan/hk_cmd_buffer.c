@@ -404,7 +404,7 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
    simple_mtx_lock(&dev->host_alias.cmd_lock);
    const bool scope = hk_cdm_alias_scope(dev) ||
                       (cmd->linear_img_deferred_ro_tex &&
-                       p_atomic_read(&dev->had_linear_shader_image));
+                       p_atomic_read(&dev->live_linear_shader_images) > 0);
    if (!scope) {
       list_addtail(&cmd->alias_link, &dev->host_alias.cmd_buffers);
       p_atomic_set(&cmd->alias_registered, 1);
@@ -3850,10 +3850,53 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0);
+   bool buffer_only_with_images = false;
+   if (cmd->state.cs.cdm_stream_has_images &&
+       pDependencyInfo->memoryBarrierCount == 0 &&
+       pDependencyInfo->bufferMemoryBarrierCount > 0 &&
+       p_atomic_read(&dev->live_linear_shader_images) == 0 &&
+       (dev->host_alias.dynamic ||
+        !(dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind ||
+          dev->vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind ||
+          dev->vk.enabled_extensions.EXT_descriptor_buffer))) {
+      /* Optimal image writes in this open CDM stream cannot legally alias a
+       * VkBuffer without an UNDEFINED layout transition. A pure
+       * VkBufferMemoryBarrier2 (plus any batched image barriers carrying no
+       * availability or visibility work) therefore does not publish prior
+       * optimal image writes. Keep cdm_stream_has_images set so any later
+       * VkImageMemoryBarrier2, VkMemoryBarrier2, or stream close flushes them,
+       * and mark linear_img_deferred_ro_tex so late linear-image creation
+       * patches this weak barrier site to strong. */
+      const VkAccessFlags2 image_read_only_access =
+         VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+         VK_ACCESS_2_INDEX_READ_BIT |
+         VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+         VK_ACCESS_2_UNIFORM_READ_BIT |
+         VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_SHADER_READ_BIT |
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+         VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_TRANSFER_READ_BIT |
+         VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+      bool images_have_no_mem_work = true;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b =
+            &pDependencyInfo->pImageMemoryBarriers[i];
+         if ((b->srcAccessMask & ~image_read_only_access) != 0 ||
+             b->dstAccessMask != 0) {
+            images_have_no_mem_work = false;
+            break;
+         }
+      }
+      buffer_only_with_images = images_have_no_mem_work;
+   }
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
-      !cmd->state.cs.cdm_stream_has_images &&
+      (!cmd->state.cs.cdm_stream_has_images || buffer_only_with_images) &&
       !cmd->copy_pending.batch.count &&
       !cmd->tiled_upload_pending.count &&
       (!cs || !cs->imm_writes.size) &&
@@ -3886,8 +3929,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * the next application dispatch elide it) and skip the flags-5 cache
        * flush when the barrier is execution-only/WAR, a pure compute-stream
        * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
-       * accesses, and no VA aliasing), or when testing ordering-only compute
-       * barriers. Pure
+       * accesses or buffer-only barrier with no live linear shader images, and
+       * no VA aliasing), or when testing ordering-only compute barriers. Pure
        * execution/WAR barriers have no write availability or read visibility
        * accesses even under VA aliasing, so they need neither memory scope now
        * nor a later alias patch site. */
@@ -3898,6 +3941,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
       }
+      if (pure_ssbo_weak && buffer_only_with_images && !no_cache_flush &&
+          dev->host_alias.dynamic)
+         cmd->linear_img_deferred_ro_tex = true;
       if (!no_cache_flush)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && cs->has_unflushed_xfer_write &&

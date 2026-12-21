@@ -5378,8 +5378,9 @@ struct hk_cmd_buffer {
    struct util_dynarray alias_sites;
    uint32_t alias_patched;
    uint32_t alias_registered;
-   /* True if this command buffer deferred a pure-SSBO visibility flush across a
-    * read-only optimal texture dispatch assuming !dev->had_linear_shader_image. */
+   /* True if this command buffer deferred a pure-SSBO visibility flush across
+    * an optimal image dispatch or buffer-only barrier assuming
+    * dev->live_linear_shader_images == 0. */
    bool linear_img_deferred_ro_tex;
    struct list_head alias_link;
 

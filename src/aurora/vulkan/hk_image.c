@@ -2099,6 +2099,11 @@ static void
 hk_image_finish(struct hk_device *dev, struct hk_image *image,
                 const VkAllocationCallbacks *pAllocator)
 {
+   if (image->is_linear_shader_image) {
+      image->is_linear_shader_image = false;
+      p_atomic_dec(&dev->live_linear_shader_images);
+   }
+
    if (image->g17p_storage_decomp ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
@@ -2197,7 +2202,8 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
        (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
         (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
          image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
-      if (p_atomic_xchg(&dev->had_linear_shader_image, 1) == 0 &&
+      image->is_linear_shader_image = true;
+      if (p_atomic_inc_return(&dev->live_linear_shader_images) == 1 &&
           dev->host_alias.dynamic)
          hk_device_patch_linear_image_sites(dev);
    }

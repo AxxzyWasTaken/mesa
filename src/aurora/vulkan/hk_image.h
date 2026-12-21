@@ -135,6 +135,11 @@ struct hk_image {
     * internally for meta operations). */
    bool app_attachment;
 
+   /* True if this image incremented dev->live_linear_shader_images on
+    * creation (VK_IMAGE_TILING_LINEAR or linear DRM modifier with SAMPLED or
+    * STORAGE usage). Cleared and decremented in hk_image_finish(). */
+   bool is_linear_shader_image;
+
    /* An AX03 import (hk_ax03.c): the planes' addresses point into this
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
