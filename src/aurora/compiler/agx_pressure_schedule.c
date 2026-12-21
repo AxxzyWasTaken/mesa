@@ -592,8 +592,17 @@ restore_block_order(agx_block *block, agx_instr *const *arr, unsigned n)
 }
 
 static void
-clear_block_live(BITSET_WORD *live, const agx_block *block)
+clear_block_live(BITSET_WORD *live, const agx_block *block, unsigned alloc)
 {
+   /* This scratch set is empty on entry to each block walk. For the
+    * sets of up to 1 KiB, reset it without revisiting all the
+    * instructions and live-out values. Keep sparse clears for large shaders.
+    */
+   if (alloc <= 8192) {
+      memset(live, 0, BITSET_BYTES(alloc));
+      return;
+   }
+
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_CLEAR(live, v);
    agx_foreach_instr_in_block(block, I) {
@@ -635,7 +644,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       sched_liveness_update_dense(s->live, I);
    }
 
-   clear_block_live(s->live, block);
+   clear_block_live(s->live, block, ctx->alloc);
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
       BITSET_SET(s->live, v);
 
@@ -782,7 +791,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
          ? stack_schedule
          : malloc(nr_dag * sizeof(struct sched_node *));
    if (!schedule) {
-      clear_block_live(s->live, block);
+      clear_block_live(s->live, block, ctx->alloc);
       return;
    }
    unsigned nr_ins = 0;
@@ -800,7 +809,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       sched_apply_instr(s, node->instr);
    }
 
-   clear_block_live(s->live, block);
+   clear_block_live(s->live, block, ctx->alloc);
 
    if (out_peak)
       *out_peak = live_out_halves + MIN2(orig_max_pressure, max_pressure);
@@ -858,7 +867,7 @@ block_remat_excess(const agx_context *ctx, const agx_block *block,
       if (cur > budget)
          excess += (int64_t)(cur - budget);
    }
-   clear_block_live(live, block);
+   clear_block_live(live, block, ctx->alloc);
    return excess;
 }
 
@@ -1784,7 +1793,7 @@ ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
       sched_liveness_update_dense(live, I);
       max_demand = MAX2(max_demand, live_after);
    }
-   clear_block_live(live, block);
+   clear_block_live(live, block, ctx->alloc);
    return max_demand;
 }
 
