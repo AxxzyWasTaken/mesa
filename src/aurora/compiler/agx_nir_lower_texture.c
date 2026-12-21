@@ -3405,7 +3405,9 @@ lower_g17p_projected_3d_runtime_offset(nir_builder *b, nir_instr *instr,
    nir_def *homogeneous_scale = nir_fmul(b, size_rcp, projector);
    nir_def *homogeneous =
       nir_ffma(b, nir_i2f32(b, offset), homogeneous_scale, coord);
-   nir_src_rewrite(&tex->src[coord_idx].src,
+   const int new_coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(new_coord_idx >= 0);
+   nir_src_rewrite(&tex->src[new_coord_idx].src,
                    nir_fmul(b, homogeneous, nir_frcp(b, projector)));
    return true;
 }
@@ -3727,7 +3729,9 @@ lower_agx3d_txl_runtime_offset(nir_builder *b, nir_tex_instr *tex,
          b, new_coord, nir_f2fN(b, nir_channel(b, coord, a), 32), a);
    }
 
-   nir_src_rewrite(&tex->src[coord_idx].src, new_coord);
+   const int new_coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(new_coord_idx >= 0);
+   nir_src_rewrite(&tex->src[new_coord_idx].src, new_coord);
    return true;
 }
 
