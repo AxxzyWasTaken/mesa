@@ -50,12 +50,13 @@ extern "C" {
 #define AGX_M5_RT_640_SCRATCH_B            32u
 #define AGX_M5_RT_640_INNER_LOOP_SPILL_OPS 8u
 
-/* An M5 RT kernel that keeps the default budget also tries these smaller
- * budgets, in order: 144 halves (704 threads), then 128 halves (832 threads).
+/* An AGX3 RT kernel that keeps the default budget also tries these smaller
+ * budgets, in order: 144 halves (704 threads), 128 halves (832 threads),
+ * 112 halves (896 threads), and 104 halves (1024 threads).
  * It keeps each step that adds threads within the same allocator-only spill
  * bound, and stops at the first step that does not.
  */
-#define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u}
+#define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u, 112u, 104u}
 
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
@@ -65,6 +66,8 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+bool agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
+                                        const struct agx_shader_info *trial);
 bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand,
                                       unsigned target);

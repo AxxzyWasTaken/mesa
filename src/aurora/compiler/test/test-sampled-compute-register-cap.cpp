@@ -1165,6 +1165,8 @@ TEST(SampledComputeRegisterCap,
 
 TEST(M5ComputeRegisterRetry, OccupancyTiers)
 {
+   EXPECT_EQ(agx_occupancy_for_register_count(104).max_threads, 1024u);
+   EXPECT_EQ(agx_occupancy_for_register_count(112).max_threads, 896u);
    EXPECT_EQ(agx_occupancy_for_register_count(128).max_threads, 832u);
    EXPECT_EQ(agx_occupancy_for_register_count(144).max_threads, 704u);
    EXPECT_EQ(agx_occupancy_for_register_count(160).max_threads, 640u);
@@ -1177,8 +1179,11 @@ TEST(M5ComputeRegisterRetry, OccupancyTiers)
 TEST(M5ComputeRegisterRetry, RtStepUp)
 {
    static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
+   ASSERT_EQ(ARRAY_SIZE(step_up), 4u);
    EXPECT_EQ(agx_occupancy_for_register_count(step_up[0]).max_threads, 704u);
    EXPECT_EQ(agx_occupancy_for_register_count(step_up[1]).max_threads, 832u);
+   EXPECT_EQ(agx_occupancy_for_register_count(step_up[2]).max_threads, 896u);
+   EXPECT_EQ(agx_occupancy_for_register_count(step_up[3]).max_threads, 1024u);
 
    agx_shader_info base = {};
    base.nr_gprs = 160;
@@ -1198,6 +1203,55 @@ TEST(M5ComputeRegisterRetry, RtStepUp)
    trial.nr_gprs = 128;
    trial.stats.gprs = 127;
    EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&current, &trial));
+
+   /* Post-NIR RT step-up to 112 (896 threads) and 104 (1024 threads) accepts
+    * bounded outer-loop static TPS while rejecting inner-loop spills, extra
+    * memory loads, extra loop CF drains, or excessive code growth. */
+   agx_shader_info post_cur = {};
+   post_cur.nr_gprs = 128;
+   post_cur.stats.gprs = 127;
+   post_cur.device_loads = 65;
+   post_cur.stats.loop_cf_drains = 4;
+   post_cur.stats.instrs = 1592;
+   post_cur.stats.native = 1740;
+
+   agx_shader_info post_112 = post_cur;
+   post_112.nr_gprs = 112;
+   post_112.stats.gprs = 111;
+   post_112.ra_spill_ops = 8;
+   post_112.ra_spill_bytes = 16;
+   post_112.stats.instrs = 1619;
+   post_112.stats.native = 1770;
+   EXPECT_TRUE(agx_post_nir_rt_step_up_worthwhile(&post_cur, &post_112));
+
+   agx_shader_info post_104 = post_112;
+   post_104.nr_gprs = 104;
+   post_104.stats.gprs = 103;
+   post_104.ra_spill_ops = 16;
+   post_104.ra_spill_bytes = 32;
+   post_104.stats.instrs = 1628;
+   post_104.stats.native = 1776;
+   EXPECT_TRUE(agx_post_nir_rt_step_up_worthwhile(&post_112, &post_104));
+
+   agx_shader_info bad = post_104;
+   bad.innermost_loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_post_nir_rt_step_up_worthwhile(&post_112, &bad));
+
+   bad = post_104;
+   bad.ra_spill_bytes = 40;
+   EXPECT_FALSE(agx_post_nir_rt_step_up_worthwhile(&post_112, &bad));
+
+   bad = post_104;
+   bad.device_loads = post_112.device_loads + 1;
+   EXPECT_FALSE(agx_post_nir_rt_step_up_worthwhile(&post_112, &bad));
+
+   bad = post_104;
+   bad.stats.loop_cf_drains = post_112.stats.loop_cf_drains + 1;
+   EXPECT_FALSE(agx_post_nir_rt_step_up_worthwhile(&post_112, &bad));
+
+   bad = post_104;
+   bad.stats.instrs = post_112.stats.instrs + 64;
+   EXPECT_FALSE(agx_post_nir_rt_step_up_worthwhile(&post_112, &bad));
 
    /* Mandatory fixed NIR scratch (>= 64 B, many stack ops) with zero
     * register-allocator spills must NOT disqualify stepping up to 144/128
