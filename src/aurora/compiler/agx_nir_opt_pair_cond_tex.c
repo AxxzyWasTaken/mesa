@@ -266,6 +266,9 @@ tex_src_must_match(nir_tex_src_type type)
    case nir_tex_src_ddy:
    case nir_tex_src_backend1:
    case nir_tex_src_backend2:
+      /* Runtime backend2 values may differ across arms; compile-time constant
+       * backend2 (and lod/bias paired with a runtime backend2) are guarded
+       * separately so we never turn an immediate SMP offset into a bcsel. */
       return false;
    default:
       /* Handles, offsets, derefs, sampler indices, plane/constant offsets must
@@ -556,7 +559,15 @@ classify_src_pair(nir_def *d1, nir_def *d2, unsigned cur_idx,
    if (!def_dominates_block(d1, b5) || !def_dominates_block(d2, b5))
       return false;
 
-   out->kind = (d1 == d2) ? SRC_EXT_SAME : SRC_EXT_DIFF;
+   if (d1 == d2 ||
+       (nir_def_instr(d1)->type == nir_instr_type_load_const &&
+        nir_def_instr(d2)->type == nir_instr_type_load_const &&
+        load_consts_equal(nir_instr_as_load_const(nir_def_instr(d1)),
+                          nir_instr_as_load_const(nir_def_instr(d2))))) {
+      out->kind = SRC_EXT_SAME;
+   } else {
+      out->kind = SRC_EXT_DIFF;
+   }
    out->idx = 0;
    out->d1 = d1;
    out->d2 = d2;
@@ -865,6 +876,41 @@ try_pair_outer_if(nir_builder *b, nir_if *outer_if)
                                    false /* tex2 cannot depend on b6/b8 */,
                                    &tex_srcs[s]))
                return false;
+         }
+
+         /* agx_nir_lower_texture lowers nir_tex_src_offset into
+          * nir_tex_src_backend2 with incompatible bit layouts for compile-time
+          * constants (nibble-packed SMP immediate) vs runtime values (unpacked
+          * ivec2 or pre-packed bank-6 word / gather 2x16 pair). Never turn a
+          * constant backend2 (or a constant lod/bias paired with a runtime
+          * backend2, where pack_level was skipped) into a dynamic bcsel. */
+         const int b2_idx = nir_tex_instr_src_index(t1, nir_tex_src_backend2);
+         const bool has_runtime_backend2 =
+            b2_idx >= 0 &&
+            (nir_def_instr(t1->src[b2_idx].src.ssa)->type !=
+                nir_instr_type_load_const ||
+             nir_def_instr(t2->src[tex_src_map[b2_idx]].src.ssa)->type !=
+                nir_instr_type_load_const);
+         for (unsigned s = 0; s < t1->num_srcs; ++s) {
+            nir_tex_src_type st = t1->src[s].src_type;
+            if (st != nir_tex_src_backend2 &&
+                !(has_runtime_backend2 &&
+                  (st == nir_tex_src_lod || st == nir_tex_src_bias)))
+               continue;
+            nir_def *d1 = t1->src[s].src.ssa;
+            nir_def *d2 = t2->src[tex_src_map[s]].src.ssa;
+            bool c1 = nir_def_instr(d1)->type == nir_instr_type_load_const;
+            bool c2 = nir_def_instr(d2)->type == nir_instr_type_load_const;
+            if (!c1 && !c2)
+               continue;
+            if (!c1 || !c2)
+               return false;
+            const struct matched_src *ms = &tex_srcs[s];
+            if (ms->kind == SRC_EXT_SAME)
+               continue;
+            if (ms->kind == SRC_INTERNAL && const_equal[ms->idx])
+               continue;
+            return false;
          }
          num_tex_srcs = t1->num_srcs;
          tex_pos = (int)i;
