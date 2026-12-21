@@ -401,3 +401,156 @@ TEST_F(CompactConstants, LateM5FloatReusesPass1Rodata)
    EXPECT_EQ(i4->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(i4->src[1].value, 4u);
 }
+
+TEST_F(CompactConstants, PromoteConstantsRejectsNarrowSlotInAgx3bIcmpsel)
+{
+   /* AGX3B ICMPSEL with two immediate comparands: gather picks src[1]
+    * (w_other, which does not fit in the remaining 2 uniform halves), while
+    * src[0] (32-bit 0x00000000) shares its 64-bit key with a 16-bit 0x0000
+    * entry packed at even u510 beside 0x3c00 at u511. Apply must NOT promote
+    * src[0] to u510..u511 (which holds 0x3c000000, not 0x00000000). */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   struct agx_shader_info info = {};
+   info.push_count = 510;
+   b->shader->key = key;
+   b->shader->out = &info;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index x16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index y16 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index r0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index r1 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index h_zero = agx_mov_imm(b, 16, 0x0000u);
+   agx_index h_hi = agx_mov_imm(b, 16, 0x3c00u);
+   agx_index w_zero = agx_mov_imm(b, 32, 0x00000000u);
+   agx_index w_other = agx_mov_imm(b, 32, 0x12345678u);
+
+   agx_index a16 = x16;
+   for (unsigned i = 0; i < 3; ++i)
+      a16 = agx_fcmpsel(b, a16, y16, h_zero, y16, AGX_FCOND_LT);
+   for (unsigned i = 0; i < 2; ++i)
+      a16 = agx_fcmpsel(b, a16, y16, h_hi, y16, AGX_FCOND_LT);
+   agx_instr *isel = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    w_zero, w_other, r0, r1, AGX_ICOND_UEQ);
+   agx_unit_test(b, a16);
+   agx_unit_test(b, isel->dest[0]);
+
+   agx_opt_promote_constants(b->shader);
+
+   ASSERT_EQ(info.rodata.base_uniform, 510u);
+   ASSERT_EQ(b->shader->rodata[0], 0x0000u);
+   ASSERT_EQ(b->shader->rodata[1], 0x3c00u);
+   if (isel->src[0].type == AGX_INDEX_UNIFORM) {
+      unsigned off = isel->src[0].value - info.rodata.base_uniform;
+      ASSERT_LE(off + 2u, info.rodata.size_16);
+      uint32_t actual = 0;
+      memcpy(&actual, &b->shader->rodata[off], sizeof(actual));
+      EXPECT_EQ(actual, 0x00000000u);
+   }
+}
+
+TEST_F(CompactConstants, PromoteConstantsRejectsNarrowSlotInAgx3cIcmpsel)
+{
+   /* AGX3C (M5) ICMPSEL with two immediate comparands: gather masks off src[0]
+    * when both cmp0 and cmp1 are immediate (m5_isel_best_mask), so src[0]
+    * (32-bit 0x00000000) is not recorded with align_16=2. Fill u0..u1 with
+    * high-priority 16-bit 0x0000 and 0x3c00 and u2..u511 with higher-priority
+    * 32-bit constants so src[1] does not fit. Apply must NOT promote src[0]
+    * onto the 16-bit 0x0000 slot at u0 beside 0x3c00 at u1. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   struct agx_shader_info info = {};
+   b->shader->key = key;
+   b->shader->out = &info;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index r0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index r1 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index h_zero = agx_mov_imm(b, 16, 0x0000u);
+   agx_index h_hi = agx_mov_imm(b, 16, 0x3c00u);
+   agx_index w_zero = agx_mov_imm(b, 32, 0x00000000u);
+   agx_index w_other = agx_mov_imm(b, 32, 0x12345678u);
+
+   agx_index acc32 = r0;
+   for (unsigned i = 0; i < 3; ++i)
+      acc32 = agx_ffma(b, acc32, h_zero, r1);
+   for (unsigned i = 0; i < 2; ++i)
+      acc32 = agx_ffma(b, acc32, h_hi, r1);
+
+   for (unsigned i = 0; i < 255; ++i) {
+      agx_index filler = agx_mov_imm(b, 32, 0x3f800000u + i);
+      acc32 = agx_fadd(b, acc32, filler);
+      acc32 = agx_fadd(b, acc32, filler);
+   }
+
+   agx_instr *isel = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                    w_zero, w_other, r0, r1, AGX_ICOND_UEQ);
+   agx_unit_test(b, acc32);
+   agx_unit_test(b, isel->dest[0]);
+
+   agx_opt_promote_constants(b->shader);
+
+   ASSERT_EQ(info.rodata.base_uniform, 0u);
+   ASSERT_EQ(b->shader->rodata[0], 0x0000u);
+   ASSERT_EQ(b->shader->rodata[1], 0x3c00u);
+   for (unsigned s = 0; s < 2; ++s) {
+      if (isel->src[s].type == AGX_INDEX_UNIFORM) {
+         unsigned off = isel->src[s].value - info.rodata.base_uniform;
+         ASSERT_LE(off + 2u, info.rodata.size_16);
+         uint32_t actual = 0;
+         memcpy(&actual, &b->shader->rodata[off], sizeof(actual));
+         EXPECT_EQ(actual, 0x00000000u) << "s=" << s;
+      }
+   }
+}
+
+TEST_F(CompactConstants, PromoteConstantsRejectsNarrowSlotFor64BitRead)
+{
+   /* AGX3B / AGX3C with push_count=2 (2-mod-4): a 64-bit constant
+    * 0x0000000000000000 rejected at probe_uniform=2 must NOT promote onto a
+    * 32-bit 0x00000000 entry placed at 4-aligned u4 beside 0x40000000 at u6. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      key->dev.encoding = enc;
+      struct agx_shader_info info = {};
+      info.push_count = 2;
+      b->shader->key = key;
+      b->shader->out = &info;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index off = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index w_first = agx_mov_imm(b, 32, 0x3f800000u);
+      agx_index w_zero = agx_mov_imm(b, 32, 0x00000000u);
+      agx_index w_after = agx_mov_imm(b, 32, 0x40000000u);
+      agx_index addr64 = agx_mov_imm(b, 64, 0x0000000000000000ull);
+
+      agx_index a32 = agx_fadd(b, x32, w_first);
+      a32 = agx_fadd(b, a32, w_first);
+      a32 = agx_fadd(b, a32, w_first);
+      a32 = agx_fadd(b, a32, w_zero);
+      a32 = agx_fadd(b, a32, w_zero);
+      a32 = agx_fadd(b, a32, w_after);
+      agx_instr *ld = agx_device_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), addr64, off, AGX_FORMAT_I32,
+         0x1, 0, false);
+      agx_unit_test(b, a32);
+      agx_unit_test(b, ld->dest[0]);
+
+      agx_opt_promote_constants(b->shader);
+
+      ASSERT_EQ(info.rodata.base_uniform, 2u);
+      if (ld->src[0].type == AGX_INDEX_UNIFORM) {
+         unsigned uoff = ld->src[0].value - info.rodata.base_uniform;
+         ASSERT_LE(uoff + 4u, info.rodata.size_16);
+         uint64_t actual = 0;
+         memcpy(&actual, &b->shader->rodata[uoff], sizeof(actual));
+         EXPECT_EQ(actual, 0x0000000000000000ull) << "enc=" << enc;
+      }
+   }
+}
