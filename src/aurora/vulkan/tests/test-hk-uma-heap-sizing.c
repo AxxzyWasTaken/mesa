@@ -26,6 +26,7 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
+__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
 
 bool
 __wrap_hk_get_cgroup_memory_available(const char *proc_cgroup,
@@ -37,6 +38,7 @@ __wrap_hk_get_cgroup_memory_available(const char *proc_cgroup,
 
 static uint64_t fake_total_ram_B = MIB(63742);
 static uint64_t fake_avail_ram_B = MIB(48000);
+static uint64_t fake_swap_free_B;
 static bool fake_meminfo_ok = true;
 
 static size_t fake_kernel_params_bytes = sizeof(struct drm_asahi_params_global);
@@ -67,6 +69,13 @@ __wrap_os_get_available_system_memory(uint64_t *size)
    if (!fake_meminfo_ok)
       return false;
    *size = fake_avail_ram_B;
+   return true;
+}
+
+bool
+__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+{
+   *swap_free = fake_swap_free_B;
    return true;
 }
 
@@ -736,6 +745,71 @@ test_memory_budget_no_double_scaling(void)
    vk_object_base_finish(&instance.vk.base);
 }
 
+
+static void
+test_swap_uma_budget(void)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev;
+   struct hk_heap_usage usage;
+   struct agx_aurora_v2_state aurora = {0};
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   vk_instance_to_handle(&instance.vk);
+   init_mock_pdev(&pdev, &instance, &usage);
+   simple_mtx_init(&pdev.budget_sample.lock, mtx_plain);
+   struct hk_memory_heap *heap = &pdev.mem_heaps[0];
+
+   /* Swap-enabled 16 GiB drm/aurora host advertises full capacity (~13.5 GiB). */
+   fake_total_ram_B = GIB(16);
+   fake_meminfo_ok = true;
+   pdev.dev.aurora_v2 = &aurora;
+   pdev.dev.has_memory_limits = true;
+   pdev.dev.params.memory_limit = fake_total_ram_B - fake_total_ram_B / 8;
+   pdev.dev.params.client_memory_limit =
+      pdev.dev.params.memory_limit - fake_total_ram_B / 32;
+   hk_init_sysmem_heap(&pdev, heap, false, 0);
+   assert(heap->size == heap->capacity);
+
+   /* With 8 GiB used and MemAvailable = 512 MiB (< 1 GiB reserve), swapless
+    * budget drops below usage, while 8 GiB free swap/zram provides conservative
+    * headroom (512 MiB + 4 GiB - 1 GiB = 3.5 GiB -> 90%). */
+   usage.used[0] = GIB(8);
+   fake_avail_ram_B = MIB(512);
+   fake_swap_free_B = 0;
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(&pdev);
+   assert(b.heapUsage[0] == GIB(8));
+   assert(b.heapBudget[0] == GIB(8) - MIB(512));
+
+   fake_swap_free_B = GIB(8);
+   b = query_budget(&pdev);
+   const uint64_t expected_headroom =
+      vk_physical_device_heap_budget(GIB(3) + MIB(512), 0.9f, heap->size, 0);
+   assert(b.heapBudget[0] == GIB(8) + expected_headroom);
+
+   /* Physical RAM pressure (avail_ram / 2 <= reserve) must NOT reuse a cached
+    * budget sample within the 500 us window even when swap credit is large. */
+   unsigned reads_before = mem_reads;
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT live = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+   };
+   VkPhysicalDeviceMemoryProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+      .pNext = &live,
+   };
+   sample_time += 1000; /* Well within 500 us TTL. */
+   fake_avail_ram_B = MIB(128) - 1;
+   hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
+                                         &props);
+   assert(mem_reads == reads_before + 1);
+   /* Below the 128 MiB physical floor, swap credit is withheld immediately. */
+   assert(live.heapBudget[0] < live.heapUsage[0]);
+
+   fake_swap_free_B = 0;
+   simple_mtx_destroy(&pdev.budget_sample.lock);
+   vk_object_base_finish(&pdev.vk.base);
+   vk_object_base_finish(&instance.vk.base);
+}
+
 int
 main(void)
 {
@@ -743,6 +817,7 @@ main(void)
    test_resolve_uma_sysmem_heap();
    test_memory_budget_multi_pdev();
    test_swapless_uma();
+   test_swap_uma_budget();
    test_memory_budget_no_double_scaling();
 
    puts("uma heap sizing: ok");

@@ -12,6 +12,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
+#include "hk_memory_budget.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
 
@@ -40,9 +41,14 @@
  * (tens of MiB per call) are covered. Smaller allocations always pass:
  * below the reserve every vkAllocateMemory would fail, including ones the
  * compositor needs. heapBudget leaves out the same reserve.
+ *
+ * When Linux swap or RAM-backed zram is active, MemAvailable excludes cold
+ * anonymous pages that kswapd has not yet reclaimed under default
+ * vm.watermark_scale_factor. Fall back to hk_system_memory_budget_allows()
+ * with conservative SwapFree credit (capped for ~2:1 zram compression and
+ * withheld below the reserve / 8 physical RAM floor) so allocations are not
+ * rejected prematurely while swap remains unused.
  */
-#define HK_MEMORY_RESERVE_MIN   (1ull << 30)
-#define HK_MEMORY_CHECK_MIN     (1ull << 20)
 #define HK_MEMINFO_CACHE_TTL_NS (INT64_C(10) * 1000 * 1000)
 
 static simple_mtx_t hk_meminfo_cache_lock = SIMPLE_MTX_INITIALIZER;
@@ -54,11 +60,10 @@ uint64_t
 hk_memory_reserve(void)
 {
    uint64_t total;
-   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
-   if (os_get_total_physical_memory(&total))
-      reserve = MAX2(reserve, total / 50);
+   if (!os_get_total_physical_memory(&total))
+      total = 0;
 
-   return reserve;
+   return hk_memory_reserve_for_total(total);
 }
 
 static bool
@@ -69,7 +74,11 @@ hk_system_memory_fits(uint64_t size)
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
 
-   const uint64_t reserve = hk_memory_reserve();
+   uint64_t total_ram;
+   if (!os_get_total_physical_memory(&total_ram))
+      total_ram = 0;
+
+   const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
    const int64_t now = os_time_get_nano();
 
    simple_mtx_lock(&hk_meminfo_cache_lock);
@@ -92,14 +101,25 @@ hk_system_memory_fits(uint64_t size)
       return true;
    }
 
-   const bool fits = available >= reserve && size <= available - reserve;
+   const bool ram_fits =
+      hk_system_memory_budget_allows(size, available, 0, total_ram);
+   bool fits = ram_fits;
+   if (!ram_fits) {
+      uint64_t swap_free;
+      if (hk_get_free_swap_memory(&swap_free) && swap_free > 0)
+         fits = hk_system_memory_budget_allows(size, available, swap_free,
+                                               total_ram);
+   }
+
    simple_mtx_lock(&hk_meminfo_cache_lock);
-   if (fits) {
+   if (ram_fits) {
       hk_meminfo_cache_available = available - size;
       hk_meminfo_cache_ns = now;
       hk_meminfo_cache_valid = true;
    } else {
-      /* Ensure a retry after BO cache eviction always reads fresh headroom. */
+      /* Never cache swap-backed or refused admissions: re-check live
+       * MemAvailable and SwapFree on the next allocation so drops below the
+       * physical RAM floor and BO-cache eviction retries stay accurate. */
       hk_meminfo_cache_valid = false;
    }
    simple_mtx_unlock(&hk_meminfo_cache_lock);

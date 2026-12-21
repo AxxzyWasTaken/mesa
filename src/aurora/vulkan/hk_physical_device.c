@@ -3131,19 +3131,34 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
        pdev->budget_sample.available / 2 > reserve) {
       *available = pdev->budget_sample.available;
    } else {
-      ok = os_get_available_system_memory(available);
-      if (ok && !pdev->dev.is_virtio) {
-         uint64_t cgroup_avail;
-         if (hk_get_cgroup_memory_available("/proc/self/cgroup",
-                                            "/proc/self/mountinfo",
-                                            &cgroup_avail)) {
-            const uint64_t cgroup_cap =
-               cgroup_avail > UINT64_MAX - reserve ? UINT64_MAX
-                                                   : reserve + cgroup_avail;
-            *available = MIN2(*available, cgroup_cap);
+      uint64_t avail_ram = 0;
+      ok = os_get_available_system_memory(&avail_ram);
+      if (ok) {
+         uint64_t total_ram;
+         if (!os_get_total_physical_memory(&total_ram))
+            total_ram = 0;
+
+         uint64_t swap_free;
+         if (!hk_get_free_swap_memory(&swap_free))
+            swap_free = 0;
+
+         *available = hk_effective_available_memory(avail_ram, swap_free,
+                                                    total_ram);
+         if (!pdev->dev.is_virtio) {
+            uint64_t cgroup_avail;
+            if (hk_get_cgroup_memory_available("/proc/self/cgroup",
+                                               "/proc/self/mountinfo",
+                                               &cgroup_avail)) {
+               const uint64_t cgroup_cap =
+                  cgroup_avail > UINT64_MAX - reserve ? UINT64_MAX
+                                                      : reserve + cgroup_avail;
+               *available = MIN2(*available, cgroup_cap);
+            }
          }
       }
-      pdev->budget_sample.when_ns = ok ? now : 0;
+      /* Only reuse cached samples when physical RAM itself has ample margin
+       * above the reserve, so swap-backed or near-floor pressure stays live. */
+      pdev->budget_sample.when_ns = (ok && avail_ram / 2 > reserve) ? now : 0;
       if (ok)
          pdev->budget_sample.available = *available;
    }

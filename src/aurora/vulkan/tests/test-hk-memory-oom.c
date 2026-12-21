@@ -50,6 +50,7 @@ __typeof__(agx_bo_export) __wrap_agx_bo_export;
 __typeof__(agx_bo_import) __wrap_agx_bo_import;
 __typeof__(agx_bo_import_host_ptr) __wrap_agx_bo_import_host_ptr;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
+__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
@@ -59,8 +60,10 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
  * independent of the machine it runs on. */
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
+static uint64_t fake_swap_free;
 static int64_t fake_now_ns = INT64_C(1000000000);
 static bool meminfo_readable = true;
+static bool swap_readable = true;
 /* hk_AllocateMemory() reads /proc/meminfo only when the BO cache misses, and
  * never below 1 MiB. Count the reads to check that. */
 static unsigned meminfo_reads;
@@ -93,6 +96,15 @@ bool
 __wrap_os_get_total_physical_memory(uint64_t *size)
 {
    *size = fake_total;
+   return true;
+}
+
+bool
+__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+{
+   if (!swap_readable)
+      return false;
+   *swap_free = fake_swap_free;
    return true;
 }
 
@@ -759,6 +771,98 @@ test_cgroup_memory_budget(struct hk_device *dev)
    dev->dev.bo_cache.size_counter = NULL;
    pdev->mem_heap_count = 0;
    pdev->budget_sample.when_ns = 0;
+   fake_total = 32 * gib;
+   set_fake_available(64 * gib);
+   limited = true;
+}
+
+
+/* When Linux swap/zram is active, hk_init_sysmem_heap() advertises full UMA
+ * capacity rather than half RAM. Admission (hk_system_memory_fits) and
+ * VK_EXT_memory_budget must both credit conservative SwapFree headroom so
+ * MemAvailable dipping below the 1 GiB reserve under default
+ * vm.watermark_scale_factor does not cause premature OOM while preserving the
+ * physical RAM floor, heap limits, and cgroup v2 caps. */
+static void
+test_swap_zram_budget_admission(struct hk_device *dev)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_memory_heap *heap = &pdev->mem_heaps[0];
+   const uint64_t gib = 1024 * MIB;
+   VkDeviceMemory mem_a, mem_b;
+
+   passing = 1024;
+   limited = false;
+   free_returns_available = false;
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.bo_cache.size_counter = heap->cached;
+   pdev->mem_heap_count = 1;
+   fake_total = 16 * gib;
+   heap->capacity = heap->size = heap->allocation_limit = 13 * gib;
+   pdev->budget_sample.when_ns = 0;
+
+   /* 1. Swapless baseline: MemAvailable = 768 MiB (< 1 GiB reserve) refuses
+    * 64 MiB and reports zero headroom. */
+   fake_swap_free = 0;
+   swap_readable = true;
+   set_fake_available(768 * MIB);
+   assert(alloc(dev, 64 * MIB, &mem_a) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(budget_headroom(pdev) == 1);
+
+   /* 2. With 8 GiB swap/zram free (4 GiB conservative credit -> 4.75 GiB
+    * effective -> 3.75 GiB above reserve), 64 MiB is admitted and budget
+    * reports positive headroom. */
+   fake_swap_free = 8 * gib;
+   pdev->budget_sample.when_ns = 0;
+   const uint64_t expected_headroom =
+      vk_physical_device_heap_budget(3 * gib + 768 * MIB, 0.9f, heap->size, 0);
+   assert(budget_headroom(pdev) == expected_headroom);
+   meminfo_reads = 0;
+   assert(alloc(dev, 64 * MIB, &mem_a) == VK_SUCCESS);
+   assert(meminfo_reads == 1);
+
+   /* 3. Swap-backed admissions must NOT populate the 10 ms meminfo cache:
+    * dropping MemAvailable below the 128 MiB physical floor without advancing
+    * fake_now_ns must immediately refuse the next allocation and report
+    * over-budget (heapBudget < heapUsage). */
+   fake_available = 128 * MIB - 1;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 2);
+   pdev->budget_sample.when_ns = 0;
+   assert(heap_budget(pdev) < *heap->used);
+   assert(heap_budget(pdev) == 1);
+
+   /* 4. Unreadable swap falls back cleanly to physical RAM only. */
+   set_fake_available(768 * MIB);
+   swap_readable = false;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   swap_readable = true;
+
+   /* 5. A single allocation larger than effective_avail - reserve is still
+    * refused even when swap is active. */
+   set_fake_available(768 * MIB);
+   fake_swap_free = 8 * gib;
+   assert(alloc(dev, 4 * gib, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   /* 6. Cgroup v2 hard memory.max still clamps VK_EXT_memory_budget even when
+    * host swap is abundant. */
+   limited = true;
+   sibling_snapshot = limit - host - pinned - 128 * MIB;
+   pdev->budget_sample.when_ns = 0;
+   const uint64_t cgroup_headroom =
+      vk_physical_device_heap_budget(128 * MIB, 0.9f, heap->size, 0);
+   assert(budget_headroom(pdev) == cgroup_headroom);
+   limited = false;
+   sibling_snapshot = 0;
+
+   hk_FreeMemory(hk_device_to_handle(dev), mem_a, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.bo_cache.size_counter = NULL;
+   pdev->mem_heap_count = 0;
+   pdev->budget_sample.when_ns = 0;
+   heap->capacity = heap->size = heap->allocation_limit = 8 * gib;
+   fake_swap_free = 0;
+   swap_readable = true;
    fake_total = 32 * gib;
    set_fake_available(64 * gib);
    limited = true;
@@ -1828,6 +1932,7 @@ main(void)
 
    test_budget_admission(dev);
    test_cgroup_memory_budget(dev);
+   test_swap_zram_budget_admission(dev);
 
    assert(!pinned && !host_live && !kernel_oom_attempts);
    wsi_headless_finish_wsi(&pdev->wsi_device, vk_default_allocator());
