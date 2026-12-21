@@ -267,6 +267,91 @@ test_lod_array_coords(void)
 }
 
 static void
+test_finite_clamped_3d_lut_and_single_sided_clamp_elided(void)
+{
+   /* 1. Finite-clamped 3D LUT coordinate (e.g. [0.5/N, 1 - 0.5/N]) followed by
+    *    scale/bias cannot be NaN or +-Inf and needs zero sanitizers. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "lut3d_finite_clamp");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *hdr = nir_load_global(&b, 3, 32, base, .align_mul = 16);
+      nir_def *logged = nir_flog2(&b, hdr);
+      nir_def *clamped =
+         nir_fmin(&b, nir_fmax(&b, logged, nir_imm_float(&b, 0.015625f)),
+                  nir_imm_float(&b, 0.984375f));
+      nir_def *scaled = nir_fadd_imm(&b, nir_fmul_imm(&b, clamped, 0.5f), 0.25f);
+      nir_tex_instr *tex =
+         emit_tex(&b, nir_texop_txl, GLSL_SAMPLER_DIM_3D, false, scaled);
+      nir_store_global(&b, &tex->def, base, .align_mul = 16);
+
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      CHECK(count_nan_sanitizers(b.shader) == 0u);
+      nir_validate_shader(b.shader, "after lut3d_finite_clamp");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Direct single-sided clamps fmax(x, finite) and fmin(y, finite) cannot
+    *    produce NaN (only +Inf / -Inf, which fisnan leaves untouched). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "single_sided_clamp");
+      nir_def *bary =
+         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in =
+         nir_load_interpolated_input(&b, 2, 32, bary, nir_imm_int(&b, 0));
+      nir_def *u = nir_fmax(&b, nir_flog2(&b, nir_channel(&b, in, 0)),
+                            nir_imm_float(&b, 0.0f));
+      nir_def *v = nir_fmin(&b, nir_flog2(&b, nir_channel(&b, in, 1)),
+                            nir_imm_float(&b, 1.0f));
+      nir_tex_instr *tex = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                    false, nir_vec2(&b, u, v));
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      CHECK(count_nan_sanitizers(b.shader) == 0u);
+      nir_validate_shader(b.shader, "after single_sided_clamp");
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_inf_to_nan_and_both_nan_minmax_still_sanitized(void)
+{
+   /* Contrasting safety cases:
+    * - fmax(flog2(x), 0.0) can still be +Inf, so multiplying by 0.0 or taking
+    *   ddx(+Inf) can synthesize NaN and MUST still be sanitized.
+    * - fmax(flog2(x), flog2(y)) has NaN on both operands and MUST still be
+    *   sanitized. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "inf_to_nan_contrast");
+   nir_def *bary =
+      nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *in =
+      nir_load_interpolated_input(&b, 2, 32, bary, nir_imm_int(&b, 0));
+   nir_def *pos = nir_fmax(&b, nir_flog2(&b, nir_channel(&b, in, 0)),
+                           nir_imm_float(&b, 0.0f));
+   nir_def *inf_times_zero = nir_fmul_imm(&b, pos, 0.0f);
+   nir_def *inf_ddx = nir_ddx(&b, pos);
+   nir_def *both_nan = nir_fmax(&b, nir_flog2(&b, nir_channel(&b, in, 0)),
+                                nir_flog2(&b, nir_channel(&b, in, 1)));
+
+   nir_tex_instr *t0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                                nir_vec2(&b, inf_times_zero, inf_ddx));
+   nir_tex_instr *t1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                                nir_vec2(&b, both_nan, nir_channel(&b, in, 1)));
+   nir_store_output(&b, nir_fadd(&b, &t0->def, &t1->def), nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   CHECK(count_nan_sanitizers(b.shader) == 3u);
+   nir_validate_shader(b.shader, "after inf_to_nan_contrast");
+   ralloc_free(b.shader);
+}
+
+static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
    struct hk_instance instance = {0};
@@ -290,6 +375,8 @@ main(void)
    test_fsat_and_non_sampled_untouched();
    test_fp16_coord();
    test_lod_array_coords();
+   test_finite_clamped_3d_lut_and_single_sided_clamp_elided();
+   test_inf_to_nan_and_both_nan_minmax_still_sanitized();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);
