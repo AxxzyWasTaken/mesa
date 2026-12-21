@@ -24507,7 +24507,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (m5_without_layer) {
             /* Drop this attempt, which the payload lowering may already
              * have changed, and lay out the shader as it was before the
-             * layer stores, as without them. */
+             * layer stores, as without them. Reparent mesh_sw_nir first
+             * so freeing nir does not free the software-mesh source out
+             * from under the retry. */
+            if (mesh_sw_nir)
+               ralloc_steal(m5_without_layer, mesh_sw_nir);
             ralloc_free(nir);
             nir = m5_without_layer;
             m5_without_layer = NULL;
