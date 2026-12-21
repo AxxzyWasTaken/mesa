@@ -584,7 +584,9 @@ thread_kernel(void)
    CHECK(launches == 2);
    CHECK(k.in_last + k.elsewhere == count);
    launch_shape(b.impl, &k);
-   CHECK(k.context == 2 * 7);
+   /* Both launches share a dominating non-zero AS, so the warp-uniform
+    * context header (7 stores) is hoisted once ahead of the first launch. */
+   CHECK(k.context == 7);
 
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
