@@ -10164,6 +10164,48 @@ join_ray_checks(agx_context *ctx, agx_block *block, agx_block *mid,
    return true;
 }
 
+/* Four depth tests alternate with three ray depth calculations. Pull the
+ * first and last independent depths ahead of the first test. Leaving the
+ * middle one in place limits live ranges in the register-capped retry.
+ */
+static void
+schedule_ray_depths(agx_block *block, agx_instr *first,
+                    const agx_index result[4])
+{
+   agx_instr *ops[6];
+   struct list_head *p = &first->link;
+   for (unsigned i = 0; i < ARRAY_SIZE(ops); ++i, p = p->next) {
+      if (p == &block->instructions)
+         return;
+
+      agx_instr *I = list_entry(p, agx_instr, link);
+      if (I->op != (i == 1 ? AGX_OPCODE_FADD : AGX_OPCODE_FFMA) ||
+          !remat_chain_is_pure_alu(I, false))
+         return;
+
+      ops[i] = I;
+      if (i != 1 && i != 5)
+         continue;
+
+      /* Neither depth may consume a sample or cross its producer. */
+      agx_foreach_ssa_src(I, s) {
+         for (unsigned j = 0; j < 4; ++j) {
+            if (I->src[s].value == result[j].value)
+               return;
+         }
+         for (unsigned j = 0; j < i; ++j) {
+            if (I->src[s].value == ops[j]->dest[0].value)
+               return;
+         }
+      }
+   }
+
+   list_del(&ops[1]->link);
+   list_addtail(&ops[1]->link, &first->link);
+   list_del(&ops[5]->link);
+   list_addtail(&ops[5]->link, &first->link);
+}
+
 /* The first sample of a ray step is immediately consumed even though the
  * next point and bounds depend only on loop inputs. Move pure scalar work
  * into that gap. Keep both exits and all texture operations in place. */
@@ -10260,6 +10302,11 @@ agx_fill_ray_step(agx_context *ctx, unsigned rays)
          list_addtail(&prefix[i]->link, &first->link);
          progress = true;
       }
+      /* Only the primary step advances both coordinates with FMAs. */
+      if (amount >= 2 && prefix[0]->op == AGX_OPCODE_FFMA &&
+          prefix[1]->op == AGX_OPCODE_FFMA)
+         schedule_ray_depths(block, first, result);
+
       if (join_ray_checks(ctx, block, mid, tail)) {
          progress = true;
       }

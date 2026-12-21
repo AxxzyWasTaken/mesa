@@ -326,6 +326,77 @@ TEST(ShaderProfile, FillRayStepRespectsSampleDependencies)
    }
 }
 
+TEST(ShaderProfile, RayDepthsStayAfterTheirInputs)
+{
+   enum Mode { Independent, HitInput, SampleInput, ShortBlock };
+   for (Mode mode : {Independent, HitInput, SampleInput, ShortBlock}) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      agx_block *header = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *mid = agx_test_block(ctx);
+      agx_block *tail = agx_test_block(ctx);
+      agx_block *next = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(header, exit);
+      agx_block_add_successor(header, mid);
+      agx_block_add_successor(mid, tail);
+      agx_block_add_successor(tail, exit);
+      agx_block_add_successor(tail, next);
+
+      b->cursor = agx_after_block(header);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *xy = agx_collect_to(b, coord, 2);
+      xy->src[0] = xy->src[1] = x;
+      agx_index t[4];
+      for (unsigned j = 0; j < 4; ++j) {
+         t[j] = agx_temp(ctx, AGX_SIZE_32);
+         agx_texture_sample_to(b, t[j], coord, agx_immediate(0),
+                               agx_immediate(j), agx_immediate(0),
+                               agx_immediate(0), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 1, false, false, false,
+                               AGX_GATHER_NONE, false);
+      }
+      auto fma = [&](agx_index a, agx_index c) {
+         return agx_ffma_to(b, agx_temp(ctx, AGX_SIZE_32), a, a, c);
+      };
+      agx_instr *first = fma(t[0], x);
+      agx_instr *d1 = agx_fadd_to(b, agx_temp(ctx, AGX_SIZE_32), x, x);
+      agx_instr *hit = fma(t[1], d1->dest[0]);
+      agx_instr *d2 = fma(x, x);
+      agx_instr *second = fma(t[2], d2->dest[0]);
+      agx_instr *d3 = nullptr;
+      if (mode != ShortBlock) {
+         agx_index input = mode == HitInput ? hit->dest[0] :
+                           mode == SampleInput ? t[3] : x;
+         d3 = fma(x, input);
+         fma(t[3], d3->dest[0]);
+      }
+
+      b->cursor = agx_after_block(tail);
+      fma(x, x);
+      agx_instr *prefix = fma(x, x);
+      EXPECT_TRUE(agx_fill_ray_step(ctx, 3));
+      EXPECT_EQ(hit->link.next, &d2->link);
+      EXPECT_EQ(d2->link.next, &second->link);
+      if (mode == Independent) {
+         EXPECT_EQ(prefix->link.next, &d1->link);
+         EXPECT_EQ(d1->link.next, &d3->link);
+         EXPECT_EQ(d3->link.next, &first->link);
+         EXPECT_EQ(first->link.next, &hit->link);
+      } else {
+         EXPECT_EQ(prefix->link.next, &first->link);
+         EXPECT_EQ(first->link.next, &d1->link);
+         if (d3) {
+            EXPECT_EQ(second->link.next, &d3->link);
+         }
+      }
+      ralloc_free(mem);
+   }
+}
+
 TEST(ShaderProfile, RematerializeBeforeExportTail)
 {
    for (unsigned padding : {0u, 41u}) {
