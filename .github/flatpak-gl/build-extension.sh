@@ -20,8 +20,8 @@ work=${3:-$PWD/gl-aurora-$branch}
 commit=${AURORA_MESA_COMMIT:?exact Mesa commit is required}
 archive=${AURORA_MESA_ARCHIVE:?Mesa archive is required}
 sha256=$(sha256sum "$archive" | cut -d' ' -f1)
-libva_commit=${AURORA_LIBVA_COMMIT:-961df5dfeb9ebd7756106eb42edd12ebd584a5a2}
-libva_sha256=${AURORA_LIBVA_SHA256:-dc3ac255e02cb3d618708550f787571559d558e212c4fa3855bae9f088c3195d}
+libva_commit=${AURORA_LIBVA_COMMIT:?exact libva-v4l2_request commit is required}
+libva_sha256=${AURORA_LIBVA_SHA256:?its archive checksum is required}
 [[ $branch == 25.08 || $branch == 26.08 ]]
 [[ $commit =~ ^[0-9a-f]{40}$ && $sha256 =~ ^[0-9a-f]{64}$ && $archive == /* ]]
 [[ $libva_commit =~ ^[0-9a-f]{40}$ && $libva_sha256 =~ ^[0-9a-f]{64}$ ]]

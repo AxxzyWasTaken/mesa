@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      commits: ${{ steps.plan.outputs.commits }}
+      payloads: ${{ steps.plan.outputs.payloads }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,18 +46,18 @@ jobs:
           set -euo pipefail
           if [[ $EVENT == pull_request ]]; then
             # A recipe change is tested on the commit the PR is based on.
-            commits=$(printf '["%s"]' "$BASE")
+            payloads=$(python3 .github/flatpak-gl/plan.py --commit "$BASE" --rebuild)
           else
-            commits=$(python3 .github/flatpak-gl/plan.py ${COMMIT:+--commit "$COMMIT"})
+            payloads=$(python3 .github/flatpak-gl/plan.py ${COMMIT:+--commit "$COMMIT"})
           fi
-          echo "To build: $commits"
-          echo "commits=$commits" >> "$GITHUB_OUTPUT"
+          echo "To build: $payloads"
+          echo "payloads=$payloads" >> "$GITHUB_OUTPUT"
 
   build:
     # Packages wait for a running job by this name.
     name: build (${{ matrix.commit }})
     needs: plan
-    if: needs.plan.outputs.commits != '[]'
+    if: needs.plan.outputs.payloads != '[]'
     # The free hosted runner is enough: about 30 minutes for both runtimes.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
@@ -69,12 +69,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        commit: ${{ fromJSON(needs.plan.outputs.commits) }}
+        include: ${{ fromJSON(needs.plan.outputs.payloads) }}
     concurrency:
       group: flatpak-gl-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}-${{ matrix.commit }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       COMMIT: ${{ matrix.commit }}
+      AURORA_LIBVA_COMMIT: ${{ matrix.libva }}
+      AURORA_LIBVA_SHA256: ${{ matrix.libva_sha256 }}
       IMAGE: ghcr.io/aurora-silicon/mesa-ci:flatpak-gl-${{ matrix.commit }}
     steps:
       - uses: actions/checkout@v4
@@ -84,8 +86,11 @@ jobs:
       - name: Skip a payload that another run published
         id: published
         if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+          left=$(python3 .github/flatpak-gl/plan.py --commit "$COMMIT")
+          if [[ $left == '[]' ]]; then
             echo "$IMAGE exists"
             echo "yes=true" >> "$GITHUB_OUTPUT"
           fi
@@ -97,6 +102,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           mkdir -p out
           docker run --rm --privileged -v "$PWD:/src" -w /src \
+            -e AURORA_LIBVA_COMMIT -e AURORA_LIBVA_SHA256 \
             registry.fedoraproject.org/fedora:44 \
             bash .github/flatpak-gl/build-payload.sh "$COMMIT" out/flatpak-gl.tar
           sudo chown -R "$(id -u):$(id -g)" out
@@ -115,6 +121,7 @@ jobs:
           docker build --platform linux/arm64 -f out/Containerfile \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$COMMIT" \
+            --label "org.aurorasilicon.libva=$AURORA_LIBVA_COMMIT" \
             --tag "$IMAGE" out
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"

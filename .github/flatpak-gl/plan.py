@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Print the Mesa commits whose Flatpak GL payload has to be built, as JSON.
+"""Print the Flatpak GL payloads that have to be built, as a JSON list of
+{commit, libva, libva_sha256}.
 
 A payload is built once and tagged flatpak-gl-<commit> in the public mesa-ci
 package. With --commit only that commit is considered. Without it, the commits
 come from the aurora-flatpak-gl pins of the distributions, on main and in their
 open pull requests, so a payload is usually there before a package needs it.
+
+The video driver in the payload is the newest libva-v4l2-request-avd that the
+distributions pin for their own systems. A payload with another one is rebuilt.
 """
 import argparse
 import json
@@ -26,6 +30,9 @@ PINS = {
     'fedora-aurora': 'sources.json',
     'ubuntu-aurora': 'sources.json',
 }
+LIBVA = 'libva-v4l2-request-avd'
+LIBVA_REPO = 'libva-v4l2_request'
+LIBVA_LABEL = 'org.aurorasilicon.libva'
 # Pull requests nobody touched for this long are not built ahead.
 PR_AGE = 2 * 24 * 3600
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -54,11 +61,11 @@ def parse_pin(path, text):
     return commit if SHA.fullmatch(commit) else None
 
 
-def compare(base, head):
+def compare(base, head, repo='mesa'):
     """Git's relation of head to base: ahead, behind, identical, diverged, or
     None when the repository does not have one of them."""
     try:
-        return api(f'mesa/compare/{base}...{head}?per_page=1')['status']
+        return api(f'{repo}/compare/{base}...{head}?per_page=1')['status']
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
@@ -97,23 +104,48 @@ def on_our_branch(commit):
     return any(compare(branch, commit) in ('behind', 'identical') for branch in BRANCHES)
 
 
-def published(commit):
+def libva_pin():
+    """(commit, sha256) of the newest video driver the distributions pin on main."""
+    newest = None
+    for repo in PINS:
+        text = get(f'https://raw.githubusercontent.com/{ORG}/{repo}/main/sources.json')
+        source = json.loads(text)[LIBVA]
+        pin = source['commit'], source['sha256']
+        if not SHA.fullmatch(pin[0]) or not re.fullmatch(r'[0-9a-f]{64}', pin[1]):
+            raise ValueError(f'{repo}: unusable {LIBVA} pin {pin}')
+        if newest is None or compare(newest[0], pin[0], LIBVA_REPO) == 'ahead':
+            newest = pin
+    return newest
+
+
+def published(commit, libva):
+    """Whether the payload of this Mesa commit exists with this video driver."""
     token = json.loads(get(f'https://ghcr.io/token?scope=repository:{IMAGE}:pull'))['token']
     accept = ('application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, '
               'application/vnd.docker.distribution.manifest.v2+json')
+    headers = {'Authorization': f'Bearer {token}', 'Accept': accept}
+
+    def manifest(reference):
+        return json.loads(get(f'https://ghcr.io/v2/{IMAGE}/manifests/{reference}', headers))
+
     try:
-        get(f'https://ghcr.io/v2/{IMAGE}/manifests/flatpak-gl-{commit}',
-            {'Authorization': f'Bearer {token}', 'Accept': accept})
+        image = manifest(f'flatpak-gl-{commit}')
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False
         raise
-    return True
+    if 'manifests' in image:
+        image = manifest(next(m['digest'] for m in image['manifests']
+                              if m.get('platform', {}).get('architecture') == 'arm64'))
+    config = json.loads(get(f"https://ghcr.io/v2/{IMAGE}/blobs/{image['config']['digest']}",
+                            {'Authorization': f'Bearer {token}'}))
+    return (config.get('config', {}).get('Labels') or {}).get(LIBVA_LABEL) == libva
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--commit')
+    parser.add_argument('--rebuild', action='store_true', help='include published payloads')
     args = parser.parse_args()
     if args.commit:
         if not SHA.fullmatch(args.commit):
@@ -123,7 +155,9 @@ def main():
         wanted = [args.commit]
     else:
         wanted = pinned_commits()
-    print(json.dumps([c for c in wanted if not published(c) and on_our_branch(c)]))
+    libva, sha256 = libva_pin()
+    print(json.dumps([{'commit': c, 'libva': libva, 'libva_sha256': sha256}
+                      for c in wanted if (args.rebuild or not published(c, libva)) and on_our_branch(c)]))
 
 
 if __name__ == '__main__':

@@ -5,10 +5,12 @@
 # one Mesa commit and packs the OSTree repository as OUTPUT.tar (top directory
 # "repo"). Runs as root in a privileged fedora:44 aarch64 container; the build
 # itself runs as an ordinary user, because bubblewrap needs one.
+# AURORA_LIBVA_COMMIT and AURORA_LIBVA_SHA256 name the video driver (plan.py).
 set -euo pipefail
 commit=${1:?Mesa commit}
 output=$(realpath -m "${2:?output tar}")
 [[ $commit =~ ^[0-9a-f]{40}$ ]]
+: "${AURORA_LIBVA_COMMIT:?}" "${AURORA_LIBVA_SHA256:?}"
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 branches=(25.08 26.08)
 
