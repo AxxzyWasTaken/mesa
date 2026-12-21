@@ -22,7 +22,12 @@
 static bool
 vs_intrinsic_allowed(const nir_intrinsic_instr *intr)
 {
+   if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP))
+      return false;
+
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_active_subgroup_invocation_agx:
+   case nir_intrinsic_load_active_subgroup_count_agx:
    /* Side effects and unsupported cross-lane / stage operations. */
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_shared:
@@ -173,7 +178,26 @@ hk_fs2cs_vs_eligible(const nir_shader *vs)
 static bool
 fs_intrinsic_allowed(const nir_intrinsic_instr *intr)
 {
+   /* FS2CS does not preserve fragment subgroup/quad lane grouping once the
+    * fast path linearizes coordinates; only screen-space derivatives handled
+    * by lower_cs_derivs_and_tex() are permitted here. */
+   if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)) {
+      switch (intr->intrinsic) {
+      case nir_intrinsic_ddx:
+      case nir_intrinsic_ddx_coarse:
+      case nir_intrinsic_ddx_fine:
+      case nir_intrinsic_ddy:
+      case nir_intrinsic_ddy_coarse:
+      case nir_intrinsic_ddy_fine:
+         return true;
+      default:
+         return false;
+      }
+   }
+
    switch (intr->intrinsic) {
+   case nir_intrinsic_load_active_subgroup_invocation_agx:
+   case nir_intrinsic_load_active_subgroup_count_agx:
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_shared:
    case nir_intrinsic_store_scratch:
@@ -323,6 +347,7 @@ hk_fs2cs_fs_eligible(const nir_shader *fs, const struct hk_shader *shader)
    if (fs->info.fs.uses_discard || fs->info.fs.uses_sample_shading ||
        fs->info.fs.uses_sample_qualifier || fs->info.fs.uses_fbfetch_output ||
        fs->info.fs.needs_full_quad_helper_invocations ||
+       fs->info.fs.require_full_quads || fs->info.fs.quad_derivatives ||
        fs->info.writes_memory || fs->info.ray_queries ||
        fs->info.uses_wide_subgroup_intrinsics)
       return false;

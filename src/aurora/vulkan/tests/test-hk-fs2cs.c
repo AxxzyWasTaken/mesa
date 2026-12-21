@@ -363,6 +363,57 @@ check_fs_eligibility(void)
       CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
       ralloc_free(b.shader);
    }
+
+   /* Quad votes (both before and after lowering to quad_ballot_agx) must be
+    * rejected so FS2CS never linearizes 2x2 quad lanes. */
+   for (unsigned lowered = 0; lowered < 2; ++lowered) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "quad_vote_divergent_fs");
+      b.shader->info.internal = false;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *x = nir_f2i32(&b, nir_channel(&b, fc, 0));
+      nir_def *y = nir_f2i32(&b, nir_channel(&b, fc, 1));
+      nir_def *cond = nir_igt_imm(&b, nir_irem(&b, x, nir_imm_int(&b, 8)), 4);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *r_val = zero;
+      nir_def *g_val = zero;
+      nir_if *nif = nir_push_if(&b, cond);
+      {
+         nir_def *v = nir_igt_imm(&b, nir_irem(&b, y, nir_imm_int(&b, 8)), 4);
+         nir_def *any_v = nir_quad_vote_any(&b, 1, v);
+         nir_def *all_v = nir_quad_vote_all(&b, 1, v);
+         r_val = nir_bcsel(&b, any_v, nir_imm_float(&b, 1.0f), r_val);
+         g_val = nir_bcsel(&b, all_v, nir_imm_float(&b, 1.0f), g_val);
+      }
+      nir_pop_if(&b, nif);
+      nir_def *r = nir_if_phi(&b, r_val, zero);
+      nir_def *g = nir_if_phi(&b, g_val, zero);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, nir_vec4(&b, r, g, nir_imm_float(&b, 0.0f),
+                                    nir_imm_float(&b, 1.0f)),
+                       nir_imm_int(&b, 0),
+                       .io_semantics = out_sem, .write_mask = 0xf);
+      if (lowered)
+         agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17C);
+      nir_shader_gather_info(b.shader, b.impl);
+      CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
+      ralloc_free(b.shader);
+   }
+
+   /* Explicit quad-control execution modes must be rejected even without
+    * surviving quad intrinsics. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_shader *s = make_test_fs(TEST_FS_AFFINE_TEX);
+      if (mode == 0)
+         s->info.fs.require_full_quads = true;
+      else
+         s->info.fs.quad_derivatives = true;
+      CHECK(!hk_fs2cs_fs_eligible(s, NULL));
+      ralloc_free(s);
+   }
 }
 
 static void

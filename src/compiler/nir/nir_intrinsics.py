@@ -2608,7 +2608,7 @@ intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINA
 intrinsic("load_active_subgroup_count_agx", dest_comp=1, flags=[CAN_ELIMINATE])
 
 # Like ballot() but only within a quad.
-intrinsic("quad_ballot_agx", src_comp=[1], dest_comp=1, flags=[CAN_ELIMINATE])
+intrinsic("quad_ballot_agx", src_comp=[1], dest_comp=1, flags=QUADGROUP_FLAGS)
 
 # With [0, 1] clipping, no transform is needed on the output z' = z. But with [-1,
 # 1] clipping, we need to transform z' = (z + w) / 2. We express both cases as a

@@ -352,3 +352,121 @@ TEST(QuadControl, CapabilityUnificationAcrossAGX3BAndAGX3C)
       }
    }
 }
+
+TEST(QuadControl, DivergentQuadVotesPreserveHelperAndFullQuadInfo)
+{
+   /* quad_ballot_agx must preserve QUADGROUP/SUBGROUP semantics after
+    * agx_nir_lower_subgroups lowers quad_vote_any/quad_vote_all. */
+   EXPECT_TRUE(nir_intrinsic_infos[nir_intrinsic_quad_ballot_agx].flags &
+               NIR_INTRINSIC_QUADGROUP);
+   EXPECT_TRUE(nir_intrinsic_infos[nir_intrinsic_quad_ballot_agx].flags &
+               NIR_INTRINSIC_SUBGROUP);
+
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+      bool m5;
+      bool g18g;
+   } targets[] = {
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2, false, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false, false},
+      {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, true, false},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, false, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(agx_chip_name(t.chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "divergent quad votes");
+      b.shader->info.internal = false;
+
+      /* Model dEQP-VK.subgroups.shader_quad_control.divergent_condition:
+       * quad votes inside divergent control flow without RequireFullQuadsKHR
+       * or QuadDerivativesKHR execution modes. */
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *x = nir_f2i32(&b, nir_channel(&b, fc, 0));
+      nir_def *y = nir_f2i32(&b, nir_channel(&b, fc, 1));
+
+      auto check_cond = [&](nir_def *a, nir_def *c) {
+         nir_def *m8 = nir_irem(&b, a, nir_imm_int(&b, 8));
+         nir_def *gt4 = nir_igt_imm(&b, m8, 4);
+         nir_def *eq2 = nir_ieq_imm(&b, m8, 2);
+         nir_def *odd = nir_ine_imm(&b, nir_irem(&b, c, nir_imm_int(&b, 2)), 0);
+         return nir_ior(&b, gt4, nir_iand(&b, eq2, odd));
+      };
+
+      nir_def *cond = check_cond(x, y);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *r_val = zero;
+      nir_def *g_val = zero;
+      nir_if *nif = nir_push_if(&b, cond);
+      {
+         nir_def *v = check_cond(y, x);
+         nir_def *any_v = nir_quad_vote_any(&b, 1, v);
+         nir_def *all_v = nir_quad_vote_all(&b, 1, v);
+         r_val = nir_bcsel(&b, any_v, nir_imm_float(&b, 1.0f), r_val);
+         g_val = nir_bcsel(&b, all_v, nir_imm_float(&b, 1.0f), g_val);
+      }
+      nir_pop_if(&b, nif);
+
+      nir_def *r = nir_if_phi(&b, r_val, zero);
+      nir_def *g = nir_if_phi(&b, g_val, zero);
+      agx_test_store_local_pixel_agx(
+         &b, nir_vec4(&b, r, g, nir_imm_float(&b, 0.0f),
+                      nir_imm_float(&b, 1.0f)),
+         nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16), 0, 0xf,
+         PIPE_FORMAT_R32_UINT);
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      if (t.m5)
+         agx_preprocess_nir_m5_chip(b.shader, t.chip);
+      else if (t.g18g)
+         agx_preprocess_nir_g18g(b.shader);
+      else if (t.enc == AGX_ISA_ENCODING_AGX3B)
+         agx_preprocess_nir_native(b.shader, t.chip);
+      else
+         agx_preprocess_nir(b.shader);
+
+      nir_shader_gather_info(b.shader, b.impl);
+
+      EXPECT_TRUE(b.shader->info.fs.needs_coarse_quad_helper_invocations);
+      EXPECT_TRUE(b.shader->info.fs.needs_full_quad_helper_invocations);
+      EXPECT_FALSE(b.shader->info.uses_wide_subgroup_intrinsics);
+
+      /* Both quad_ballot_agx ops must remain inside the divergent if. */
+      unsigned ballots_in_if = 0, ballots_total = 0;
+      nir_foreach_block(block, b.impl) {
+         const bool inside_if = block->cf_node.parent->type == nir_cf_node_if;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_quad_ballot_agx) {
+               ballots_total++;
+               if (inside_if)
+                  ballots_in_if++;
+            }
+         }
+      }
+      EXPECT_EQ(ballots_total, 2u);
+      EXPECT_EQ(ballots_in_if, 2u);
+
+      agx_shader_key key = {};
+      key.dev.chip = t.chip;
+      key.dev.encoding = t.enc;
+      key.dev.emit_agx3d = t.g18g;
+      key.dev.shader_quad_control = agx_chip_agx3_shader_quad_control(t.chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      key.fs.nr_samples = 1;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      EXPECT_TRUE(part.info.needs_full_quads);
+      EXPECT_TRUE(part.info.disable_tri_merging);
+      EXPECT_FALSE(part.info.needs_quad_derivatives);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
