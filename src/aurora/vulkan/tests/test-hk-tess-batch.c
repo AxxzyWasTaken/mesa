@@ -872,6 +872,120 @@ main(void)
            last_precomp_threads == 1);
       hk_tess_batch_reset(gs_mix);
 
+      /* Direct G17P GS draws must apply the same scratch, SpecTPR scratch,
+       * ray-traversal, and FULLCDMBARRIER overlap guards as indirect/G18G. */
+      const uint32_t exp_dir_guarded[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+      };
+      {
+         struct hk_cmd_buffer *gs_dir_spill = new_cmd();
+         struct hk_cs *pre = open_pre_gfx(gs_dir_spill);
+         cur_draw = 0;
+         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs_spill, &gs_main_spill,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(gs_dir_spill);
+         n = decode(pre, r, MAX_RECORDS, &link_ok);
+         T("gs batch: direct high-scratch draw keeps weak barrier on G17P",
+           link_ok && n == ARRAY_SIZE(exp_dir_guarded) &&
+              memcmp(r, exp_dir_guarded, sizeof(exp_dir_guarded)) == 0);
+         hk_tess_batch_reset(gs_dir_spill);
+      }
+      {
+         static struct hk_shader gs_vs_spec, gs_main_spec;
+         gs_vs_spec.b.info.stats.instrs = gs_main_spec.b.info.stats.instrs = 2;
+         gs_vs_spec.b.info.agx3_spectpr_scratch_size =
+            HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+         gs_main_spec.b.info.agx3_spectpr_scratch_size =
+            HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
+         struct hk_cmd_buffer *gs_dir_spec = new_cmd();
+         struct hk_cs *pre = open_pre_gfx(gs_dir_spec);
+         cur_draw = 0;
+         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs_spec, &gs_main_spec,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(gs_dir_spec);
+         n = decode(pre, r, MAX_RECORDS, &link_ok);
+         T("gs batch: shader agx3_spectpr_scratch_size keeps weak barrier on G17P",
+           link_ok && n == ARRAY_SIZE(exp_dir_guarded) &&
+              memcmp(r, exp_dir_guarded, sizeof(exp_dir_guarded)) == 0);
+         hk_tess_batch_reset(gs_dir_spec);
+
+         struct hk_cmd_buffer *g18_dir_spec = new_cmd();
+         hk_cmd_buffer_device(g18_dir_spec)->dev.chip = AGX_CHIP_G18G;
+         struct hk_cs *g18_pre = open_pre_gfx(g18_dir_spec);
+         cur_draw = 0;
+         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs_spec, &gs_main_spec,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(g18_dir_spec);
+         n = decode(g18_pre, r, MAX_RECORDS, &link_ok);
+         const uint32_t exp_g18_spec[] = {
+            LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+            STRONG,
+            LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+            STRONG,
+            LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+            STRONG,
+            LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+            STRONG,
+         };
+         T("gs batch: shader agx3_spectpr_scratch_size keeps strong barrier on G18G",
+           link_ok && n == ARRAY_SIZE(exp_g18_spec) &&
+              memcmp(r, exp_g18_spec, sizeof(exp_g18_spec)) == 0);
+         hk_tess_batch_reset(g18_dir_spec);
+      }
+      {
+         static struct hk_shader gs_vs_rq, gs_main_rq;
+         gs_vs_rq.b.info.stats.instrs = gs_main_rq.b.info.stats.instrs = 2;
+         gs_vs_rq.b.info.uses_ray_traversal = true;
+         gs_main_rq.b.info.uses_ray_traversal = true;
+         struct hk_cmd_buffer *gs_dir_rq = new_cmd();
+         struct hk_cs *pre = open_pre_gfx(gs_dir_rq);
+         cur_draw = 0;
+         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs_rq, &gs_main_rq,
+                              agx_1d(64), agx_1d(32), wg);
+         cur_draw = 1;
+         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+         cur_draw = 0;
+         hk_tess_batch_flush(gs_dir_rq);
+         n = decode(pre, r, MAX_RECORDS, &link_ok);
+         T("gs batch: direct ray-traversal draw keeps weak barrier on G17P",
+           link_ok && n == ARRAY_SIZE(exp_dir_guarded) &&
+              memcmp(r, exp_dir_guarded, sizeof(exp_dir_guarded)) == 0);
+         hk_tess_batch_reset(gs_dir_rq);
+      }
+      {
+         struct hk_cmd_buffer *fb2_cmd = new_cmd();
+         hk_cmd_buffer_device(fb2_cmd)->perftest |= HK_PERF_FULLCDMBARRIER;
+         struct hk_cs *fb2_pre = open_pre_gfx(fb2_cmd);
+         record_draw(fb2_cmd, 0, 0);
+         record_draw(fb2_cmd, 1, 0);
+         hk_tess_batch_flush(fb2_cmd);
+         n = decode(fb2_pre, r, MAX_RECORDS, &link_ok);
+         T("FULLCDMBARRIER 2 draws on G17P keeps intra-stage weak + 5 strong flushes",
+           link_ok && n == 20 && count(r, n, WEAK) == 5 &&
+              count(r, n, STRONG) == 5);
+         hk_tess_batch_reset(fb2_cmd);
+      }
+
       hk_tess_batch_reset(gs_cmd);
 
       /* Conservative-mesh batching: 3 draws emit 1 batched prep (3 threads) ->

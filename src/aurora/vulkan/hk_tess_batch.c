@@ -78,12 +78,13 @@ stage_batch_prepare(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
 
    stage_batch_restore(dev, stages, dropped, dropped_mem, stage);
 
+   /* stage_batch_prepare() solely controls intra-stage barrier elision;
+    * clear dispatch-level overlap markers so a non-overlapping launch
+    * cannot have its trailing barrier rewound by the emitter. */
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = NULL;
+
    if (g18) {
-      /* stage_batch_prepare() solely controls intra-stage barrier elision;
-       * clear dispatch-level overlap markers so a non-overlapping launch
-       * cannot have its trailing strong barrier rewound by the emitter. */
-      cs->app_dispatch_end = NULL;
-      cs->overlap_precomp_end = NULL;
       if (allow_drop && cs->stats.cmds &&
           cs->current == cs->strong_flush_end &&
           cs->current != cs->alias_pin) {
@@ -230,8 +231,7 @@ hk_tess_batch_stage(struct hk_cmd_buffer *cmd, enum hk_tess_stage stage)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_tess_batch *batch = &cmd->tess_batch;
-   const bool allow_drop =
-      !agx_chip_is_agx3d(dev->dev.chip) || !HK_PERF(dev, FULLCDMBARRIER);
+   const bool allow_drop = !HK_PERF(dev, FULLCDMBARRIER);
    return stage_batch_prepare(cmd, batch->stages, batch->dropped,
                               batch->dropped_mem, stage, allow_drop);
 }
@@ -260,19 +260,18 @@ stage_batch_dispatch_shader(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
    if (!linked && shader->info.stage == MESA_SHADER_VERTEX)
       linked = cmd->state.gfx.linked[MESA_SHADER_VERTEX];
    const uint32_t scratch =
-      MAX3(shader->b.info.scratch_size,
-           linked ? linked->b.scratch_size : 0,
-           linked ? linked->b.agx3_spectpr_scratch_size : 0);
+      MAX2(MAX2(shader->b.info.scratch_size,
+                shader->b.info.agx3_spectpr_scratch_size),
+           linked ? MAX2(linked->b.scratch_size,
+                         linked->b.agx3_spectpr_scratch_size)
+                  : 0);
+   const bool mode_ok =
+      direct || (!g18 && grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
+                 agx_chip_elide_app_dispatch_barrier(dev->dev.chip));
    const bool can_overlap =
-      g18 ? (direct && !HK_PERF(dev, FULLCDMBARRIER) &&
-             !shader->b.info.uses_ray_traversal &&
-             scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B)
-          : (direct ||
-             (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
-              agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
-              !HK_PERF(dev, FULLCDMBARRIER) &&
-              !shader->b.info.uses_ray_traversal &&
-              scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B));
+      mode_ok && !HK_PERF(dev, FULLCDMBARRIER) &&
+      !shader->b.info.uses_ray_traversal &&
+      scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B;
 
    struct hk_cs *cs = stage_batch_prepare(
       cmd, stages, dropped, dropped_mem, stage,
