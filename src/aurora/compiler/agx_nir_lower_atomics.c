@@ -99,6 +99,167 @@ feq32_denorm_preserve(nir_builder *b, nir_def *x, nir_def *y)
    return nir_iand(b, not_nan, equal);
 }
 
+static nir_def *
+fminmax32_denorm_preserve(nir_builder *b, bool is_max, nir_def *x, nir_def *y)
+{
+   /* Exact bitwise IEEE-754 FP32 minNum/maxNum without FP ALU so denormals are
+    * never flushed when agx_nir_lower_denorm_preserve() has already run. */
+   nir_def *nan_x =
+      nir_ult(b, nir_imm_int(b, 0x7f800000u), nir_iand_imm(b, x, 0x7fffffffu));
+   nir_def *nan_y =
+      nir_ult(b, nir_imm_int(b, 0x7f800000u), nir_iand_imm(b, y, 0x7fffffffu));
+   nir_def *kx = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_inot(b, x),
+                           nir_ixor(b, x, nir_imm_int(b, 0x80000000u)));
+   nir_def *ky = nir_bcsel(b, nir_ilt_imm(b, y, 0), nir_inot(b, y),
+                           nir_ixor(b, y, nir_imm_int(b, 0x80000000u)));
+   nir_def *take_x = is_max ? nir_uge(b, kx, ky) : nir_uge(b, ky, kx);
+   nir_def *ordered = nir_bcsel(b, take_x, x, y);
+   return nir_bcsel(b, nan_x, y, nir_bcsel(b, nan_y, x, ordered));
+}
+
+static nir_def *
+fp32_exponent(nir_builder *b, nir_def *x)
+{
+   return nir_iand_imm(b, nir_ushr_imm(b, x, 23), 0xff);
+}
+
+static nir_def *
+fp32_is_denorm(nir_builder *b, nir_def *x)
+{
+   return nir_iand(b, nir_ieq_imm(b, fp32_exponent(b, x), 0),
+                   nir_ine_imm(b, nir_iand_imm(b, x, 0x7fffff), 0));
+}
+
+static nir_def *
+fp32_is_zero(nir_builder *b, nir_def *x)
+{
+   return nir_ieq_imm(b, nir_iand_imm(b, x, 0x7fffffff), 0);
+}
+
+static nir_def *
+fp32_is_finite(nir_builder *b, nir_def *x)
+{
+   return nir_ine_imm(b, fp32_exponent(b, x), 0xff);
+}
+
+static void
+fp32_unpack(nir_builder *b, nir_def *x, nir_def **sig, nir_def **e)
+{
+   nir_def *biased = fp32_exponent(b, x);
+   nir_def *m = nir_iand_imm(b, x, 0x7fffff);
+   nir_def *denorm = nir_ieq_imm(b, biased, 0);
+   *sig = nir_bcsel(b, denorm, m, nir_ior_imm(b, m, 0x800000));
+   *e = nir_bcsel(b, denorm, nir_imm_int(b, 1), biased);
+}
+
+static nir_def *
+fp32_msb64(nir_builder *b, nir_def *p)
+{
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, p);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, p);
+   return nir_bcsel(b, nir_ine_imm(b, hi, 0),
+                    nir_iadd_imm(b, nir_ufind_msb(b, hi), 32),
+                    nir_ufind_msb(b, lo));
+}
+
+static nir_def *
+fp32_round_pack(nir_builder *b, nir_def *sign, nir_def *p, nir_def *e, bool rtz)
+{
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, p);
+   nir_def *n = fp32_msb64(b, p);
+
+   nir_def *biased = nir_iadd_imm(b, nir_iadd(b, n, e), 127);
+   nir_def *normal = nir_ige_imm(b, biased, 1);
+   nir_def *shift = nir_bcsel(b, normal, nir_iadd_imm(b, n, -23),
+                              nir_ineg(b, nir_iadd_imm(b, e, 149)));
+   nir_def *base = nir_bcsel(
+      b, normal, nir_ishl_imm(b, nir_iadd_imm(b, biased, -1), 23),
+      nir_imm_int(b, 0));
+
+   nir_def *q_left =
+      nir_ishl(b, lo, nir_umin_imm(b, nir_ineg(b, shift), 31));
+
+   nir_def *s = nir_umin_imm(b, shift, 63);
+   nir_def *q = nir_ushr(b, p, s);
+   nir_def *q_right = nir_u2u32(b, q);
+   if (!rtz) {
+      nir_def *rem = nir_isub(b, p, nir_ishl(b, q, s));
+      nir_def *half = nir_ishl(b, nir_imm_int64(b, 1),
+                               nir_iadd_imm(b, nir_umax_imm(b, s, 1), -1));
+      nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, q_right, 1), 0);
+      nir_def *up = nir_ior(b, nir_ult(b, half, rem),
+                            nir_iand(b, nir_ieq(b, rem, half), odd));
+      up = nir_iand(b, up, nir_ine_imm(b, s, 0));
+      q_right = nir_iadd(b, q_right, nir_b2i32(b, up));
+   }
+   q_right = nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 63), shift),
+                       nir_imm_int(b, 0), q_right);
+
+   nir_def *bits = nir_iadd(
+      b, base, nir_bcsel(b, nir_ilt_imm(b, shift, 0), q_left, q_right));
+   bits = nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 254), biased),
+                    nir_imm_int(b, rtz ? 0x7f7fffff : 0x7f800000), bits);
+   return nir_ior(b, bits, sign);
+}
+
+static nir_def *
+fadd32_denorm_preserve(nir_builder *b, nir_def *x, nir_def *y)
+{
+   /* Exact FP32 addition preserving denormal operands and results when
+    * agx_nir_lower_denorm_preserve() has already run. */
+   const bool rtz = nir_is_rounding_mode_rtz(
+      b->shader->info.float_controls_execution_mode, 32);
+   nir_def *native = nir_fadd(b, x, y);
+
+   nir_def *slow = nir_ior(
+      b, nir_ior(b, fp32_is_denorm(b, x), fp32_is_denorm(b, y)),
+      nir_iand(b, nir_ieq_imm(b, fp32_exponent(b, native), 0),
+               nir_inot(b, nir_iand(b, fp32_is_zero(b, x), fp32_is_zero(b, y)))));
+   slow = nir_iand(b, slow,
+                   nir_iand(b, fp32_is_finite(b, x), fp32_is_finite(b, y)));
+
+   nir_if *nif = nir_push_if(b, slow);
+   nir_def *sx, *ex, *sy, *ey;
+   fp32_unpack(b, x, &sx, &ex);
+   fp32_unpack(b, y, &sy, &ey);
+   nir_def *emin = nir_imin(b, ex, ey);
+   nir_def *d = nir_isub(b, nir_imax(b, ex, ey), emin);
+
+   nir_def *dx = nir_umin_imm(b, nir_isub(b, ex, emin), 38);
+   nir_def *dy = nir_umin_imm(b, nir_isub(b, ey, emin), 38);
+   nir_def *ax = nir_ishl(b, nir_u2u64(b, sx), dx);
+   nir_def *ay = nir_ishl(b, nir_u2u64(b, sy), dy);
+
+   nir_def *nx = nir_ilt_imm(b, x, 0);
+   nir_def *ny = nir_ilt_imm(b, y, 0);
+   nir_def *same = nir_ieq(b, nx, ny);
+   nir_def *x_ge = nir_uge(b, ax, ay);
+   nir_def *mag = nir_bcsel(b, same, nir_iadd(b, ax, ay),
+                            nir_bcsel(b, x_ge, nir_isub(b, ax, ay),
+                                      nir_isub(b, ay, ax)));
+   nir_def *sign = nir_iand_imm(b, nir_bcsel(b, nir_ior(b, same, x_ge), x, y),
+                                0x80000000u);
+
+   nir_def *zero = nir_ieq_imm(b, mag, 0);
+   nir_def *sum = fp32_round_pack(
+      b, sign, nir_bcsel(b, zero, nir_imm_int64(b, 1), mag),
+      nir_iadd_imm(b, emin, -150), rtz);
+   sum = nir_bcsel(b, zero, nir_imm_int(b, 0), sum);
+
+   nir_def *far = native;
+   if (rtz) {
+      nir_def *x_big = nir_ilt(b, ey, ex);
+      nir_def *big = nir_bcsel(b, x_big, x, y);
+      nir_def *small = nir_bcsel(b, x_big, y, x);
+      nir_def *step =
+         nir_iand(b, nir_inot(b, same), nir_inot(b, fp32_is_zero(b, small)));
+      far = nir_bcsel(b, step, nir_iadd_imm(b, big, -1), big);
+   }
+   nir_def *exact = nir_bcsel(b, nir_ilt(b, nir_imm_int(b, 38), d), far, sum);
+   nir_pop_if(b, nif);
+   return nir_if_phi(b, exact, native);
+}
+
 static bool
 lower_16bit_atomic(nir_builder *b, nir_intrinsic_instr *intr)
 {
@@ -165,10 +326,16 @@ lower_16bit_atomic(nir_builder *b, nir_intrinsic_instr *intr)
    return true;
 }
 
+struct lower_atomics_opts {
+   bool native_fadd;
+   bool hw_ftz_fp32;
+};
+
 static bool
 lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (!needs_cas_loop(intr, *(bool *)data))
+   const struct lower_atomics_opts *opts = data;
+   if (!needs_cas_loop(intr, opts->native_fadd))
       return false;
 
    if (intr->def.bit_size == 16)
@@ -198,18 +365,28 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *updated;
    const unsigned save_fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_exact;
+   const bool preserve_fp32 =
+      opts->hw_ftz_fp32 &&
+      (b->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP32) != 0;
    if (is_swap) {
-      const bool preserve_fp32 =
-         (b->shader->info.float_controls_execution_mode &
-          FLOAT_CONTROLS_DENORM_PRESERVE_FP32) != 0;
       nir_def *match = preserve_fp32
                           ? feq32_denorm_preserve(b, old, intr->src[1].ssa)
                           : nir_feq(b, old, intr->src[1].ssa);
       nir_break_if(b, nir_inot(b, match));
       updated = intr->src[2].ssa;
    } else {
-      const nir_op alu_op = nir_atomic_op_to_alu(nir_intrinsic_atomic_op(intr));
-      updated = nir_build_alu2(b, alu_op, old, intr->src[1].ssa);
+      const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+      if (preserve_fp32 && op == nir_atomic_op_fadd) {
+         updated = fadd32_denorm_preserve(b, old, intr->src[1].ssa);
+      } else if (preserve_fp32 &&
+                 (op == nir_atomic_op_fmin || op == nir_atomic_op_fmax)) {
+         updated = fminmax32_denorm_preserve(b, op == nir_atomic_op_fmax, old,
+                                             intr->src[1].ssa);
+      } else {
+         updated =
+            nir_build_alu2(b, nir_atomic_op_to_alu(op), old, intr->src[1].ssa);
+      }
    }
    b->fp_math_ctrl = save_fp_math_ctrl;
    nir_def *seen =
@@ -226,8 +403,17 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
+agx_nir_lower_atomics_ex(nir_shader *s, bool native_fadd, bool hw_ftz_fp32)
+{
+   struct lower_atomics_opts opts = {
+      .native_fadd = native_fadd,
+      .hw_ftz_fp32 = hw_ftz_fp32,
+   };
+   return nir_shader_intrinsics_pass(s, lower, nir_metadata_none, &opts);
+}
+
+bool
 agx_nir_lower_atomics(nir_shader *s, bool native_fadd)
 {
-   return nir_shader_intrinsics_pass(s, lower, nir_metadata_none,
-                                     &native_fadd);
+   return agx_nir_lower_atomics_ex(s, native_fadd, true);
 }
