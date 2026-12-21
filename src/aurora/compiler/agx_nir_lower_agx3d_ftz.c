@@ -8,10 +8,12 @@
  * DenormFlushToZero(32), flush fp32 denormals to zero (preserving sign,
  * ±0, normals, ±inf, and NaNs bit-for-bit) in software:
  *
- * - Flush fp32 inputs to float-consuming ALU instructions (preserving raw
- *   bits for loads, stores, selects, and bitcasts).
- * - Flush fp32 results of float-producing ALU instructions and non-sparse,
- *   non-texelFetch texture instructions.
+ * - Flush fp32 inputs to float-consuming ALU instructions (including
+ *   fmin_agx/fmax_agx, whose NIR opcode types are untyped uint32), preserving
+ *   raw bits for loads, stores, selects, and bitcasts.
+ * - Flush fp32 results of float-producing ALU instructions and non-texelFetch
+ *   texture instructions (preserving the integer residency channel on sparse
+ *   samples).
  * - For fabs and fneg, flush the output instead of the input so backend
  *   modifier folding cannot bypass the flush.
  */
@@ -135,6 +137,12 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       const nir_op_info *info = &nir_op_infos[alu->op];
 
+      /* fmin_agx and fmax_agx operate on fp32 values but declare uint32
+       * operand/output types in NIR so constant folding preserves raw bits. */
+      const bool is_fminmax_agx =
+         (alu->op == nir_op_fmin_agx || alu->op == nir_op_fmax_agx) &&
+         alu->def.bit_size == 32;
+
       /* For fabs/fneg we flush the output instead of the input: one flush
        * instead of two, and keeping the integer select after fabs/fneg stops
        * backend modifier folding from bypassing the flush. */
@@ -142,7 +150,8 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 
       if (!sign_op) {
          for (unsigned i = 0; i < info->num_inputs; ++i) {
-            if (!fp32_type(info->input_types[i],
+            if (!is_fminmax_agx &&
+                !fp32_type(info->input_types[i],
                            nir_src_bit_size(alu->src[i].src)))
                continue;
             if (already_flushed(*flushed, alu->src[i].src.ssa))
@@ -159,7 +168,7 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
          }
       }
 
-      if (!fp32_type(info->output_type, alu->def.bit_size))
+      if (!is_fminmax_agx && !fp32_type(info->output_type, alu->def.bit_size))
          return progress;
 
       if (sign_op && already_flushed(*flushed, alu->src[0].src.ssa)) {
@@ -181,11 +190,25 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 
    if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
-      if (tex->is_sparse || is_texel_fetch(tex->op))
+      if (is_texel_fetch(tex->op))
          return false;
       if (nir_alu_type_get_type_size(tex->dest_type) == tex->def.bit_size &&
           fp32_type(tex->dest_type, tex->def.bit_size)) {
          b->cursor = nir_after_instr(&tex->instr);
+         if (tex->is_sparse) {
+            if (tex->def.num_components < 2)
+               return false;
+            const unsigned n_float = tex->def.num_components - 1;
+            nir_def *flushed_texels =
+               flush_fp32(b, nir_trim_vector(b, &tex->def, n_float));
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < n_float; ++c)
+               comps[c] = nir_channel(b, flushed_texels, c);
+            comps[n_float] = nir_channel(b, &tex->def, n_float);
+            nir_def *res = nir_vec(b, comps, tex->def.num_components);
+            nir_def_rewrite_uses_after(&tex->def, res);
+            return true;
+         }
          nir_def *res = flush_fp32(b, &tex->def);
          mark_flushed(flushed, res);
          nir_def_rewrite_uses_after(&tex->def, res);
