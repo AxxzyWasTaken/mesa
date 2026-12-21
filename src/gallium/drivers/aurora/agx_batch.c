@@ -854,9 +854,10 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
 
 static void
 agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
-                 bool completed)
+                 bool completed, bool check_fence)
 {
-   agx_check_batch_fence(ctx, batch);
+   if (check_fence)
+      agx_check_batch_fence(ctx, batch);
 
    if (completed) {
       if (!ctx->any_faults && batch->waited_flush_seqid) {
@@ -877,6 +878,27 @@ agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
    agx_batch_cleanup(ctx, batch, false);
 }
 
+/* Coalesced batches share a single kernel submission and completion fence.
+ * Check fence error status once for the submission and retire all completed
+ * siblings together so neither agx_cleanup_batches(), agx_poll_batch(), nor
+ * agx_sync_batch() pays redundant sync_file exports or wait ioctls per batch. */
+static void
+agx_retire_batch_group(struct agx_context *ctx, struct agx_batch *batch,
+                       bool completed)
+{
+   const uint64_t seq = completed ? batch->submit_seq : 0;
+   agx_retire_batch(ctx, batch, completed, true);
+
+   if (seq) {
+      unsigned i;
+      foreach_submitted(ctx, i) {
+         struct agx_batch *slot = &ctx->batches.slots[i];
+         if (!slot->submit_quarantined && slot->submit_seq == seq)
+            agx_retire_batch(ctx, slot, true, false);
+      }
+   }
+}
+
 int
 agx_cleanup_batches(struct agx_context *ctx)
 {
@@ -894,7 +916,7 @@ agx_cleanup_batches(struct agx_context *ctx)
          continue;
 
       if (slot->exported_fence && p_atomic_read(&slot->exported_fence->signaled)) {
-         agx_retire_batch(ctx, slot, true);
+         agx_retire_batch_group(ctx, slot, true);
          return i;
       }
 
@@ -922,17 +944,8 @@ agx_cleanup_batches(struct agx_context *ctx)
    int ret = agx_syncobj_wait_retry(dev->fd, syncobjs, count, 0, 0, &first);
    if (ret || first >= count)
       return -1;
-   uint64_t seq = batches[first]->submit_seq;
    int freed = agx_batch_idx(batches[first]);
-   agx_retire_batch(ctx, batches[first], true);
-
-   if (seq) {
-      foreach_submitted(ctx, i) {
-         struct agx_batch *slot = &ctx->batches.slots[i];
-         if (!slot->submit_quarantined && slot->submit_seq == seq)
-            agx_retire_batch(ctx, slot, true);
-      }
-   }
+   agx_retire_batch_group(ctx, batches[first], true);
 
    return freed;
 }
@@ -1181,7 +1194,7 @@ agx_flush_readers_except_range(struct agx_context *ctx,
       foreach_submitted(ctx, idx) {
          struct agx_batch *batch = &ctx->batches.slots[idx];
 
-         if (batch == except)
+         if (batch == except || !agx_batch_is_submitted(batch))
             continue;
 
          if (agx_batch_uses_bo(batch, rsrc->bo)) {
@@ -4358,9 +4371,10 @@ agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
 bool
 agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
 {
-   /* Polling must never submit an active or queued batch. A query may have
-    * writers in several slots, so retire only the completed submitted writer
-    * here. */
+   /* Polling must never submit an active or queued batch. Once a submitted
+    * batch has completed, retire it together with any coalesced siblings
+    * sharing its submit_seq so callers do not pay redundant waits or fence
+    * status checks. */
    if (agx_batch_is_active(batch) || agx_batch_is_queued(batch) ||
        batch->submit_quarantined)
       return false;
@@ -4368,12 +4382,17 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
    if (!agx_batch_is_submitted(batch))
       return true;
 
+   if (batch->exported_fence && p_atomic_read(&batch->exported_fence->signaled)) {
+      agx_retire_batch_group(ctx, batch, true);
+      return true;
+   }
+
    struct agx_device *dev = agx_device(ctx->base.screen);
    int ret = agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, 0, 0, NULL);
    if (ret)
       return false;
 
-   agx_retire_batch(ctx, batch, true);
+   agx_retire_batch_group(ctx, batch, true);
    return true;
 }
 
@@ -4395,6 +4414,11 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
    if (batch->submit_quarantined)
       return;
 
+   if (batch->exported_fence && p_atomic_read(&batch->exported_fence->signaled)) {
+      agx_retire_batch_group(ctx, batch, true);
+      return;
+   }
+
    assert(batch->syncobj);
    int ret =
       agx_syncobj_wait_retry(dev->fd, &batch->syncobj, 1, INT64_MAX, 0, NULL);
@@ -4408,7 +4432,7 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
       agx_batch_mark_context_fault(ctx);
       return;
    }
-   agx_retire_batch(ctx, batch, true);
+   agx_retire_batch_group(ctx, batch, true);
 }
 
 void

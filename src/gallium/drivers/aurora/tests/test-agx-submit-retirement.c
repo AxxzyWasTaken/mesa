@@ -47,6 +47,7 @@ enum mode {
    ALL_QUARANTINED,
    POLL_EINTR,
    ANCHOR_RESET_EINTR,
+   COALESCED_GROUP,
    SUCCESS,
 };
 enum completion { ABSENT, PENDING, COMPLETE };
@@ -57,6 +58,7 @@ static struct {
 } fences[256];
 static unsigned fence_count, calls, blocking_waits, resets, interruptions;
 static unsigned timeline_waits, timeline_interruptions;
+static unsigned total_syncobj_waits, export_sync_file_calls;
 static enum mode mode;
 static bool split, wait_error, use_libdrm_errno;
 static struct agx_device *device;
@@ -148,9 +150,20 @@ drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points,
 }
 
 int
+drmSyncobjExportSyncFile(int fd, uint32_t handle, int *out_sync_file_fd)
+{
+   export_sync_file_calls++;
+   int (*real_export)(int, uint32_t, int *) =
+      dlsym(RTLD_NEXT, "drmSyncobjExportSyncFile");
+   CHECK(real_export);
+   return real_export(fd, handle, out_sync_file_fd);
+}
+
+int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
                unsigned flags, uint32_t *first_signaled)
 {
+   total_syncobj_waits++;
    /* Driver setup/ordinary successful retirement belongs to the shim. */
    for (unsigned j = 0; j < count; ++j) {
       for (unsigned i = 0; i < fence_count; ++i) {
@@ -165,7 +178,7 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
             }
             continue;
          }
-         if (mode != ALL_QUARANTINED) {
+         if (mode != ALL_QUARANTINED && mode != COALESCED_GROUP) {
             CHECK(count == 1);
             CHECK(probe && probe->refcnt == 1);
             if (!during_wait) {
@@ -1002,6 +1015,142 @@ check_errno_poll_and_cleanup_eintr(struct pipe_screen *screen)
    mode = SUCCESS;
 }
 
+static int
+coalesced_group_submit(struct agx_device *dev, struct drm_asahi_submit *s,
+                       struct agx_submit_virt *virt)
+{
+   calls++;
+   const struct drm_asahi_sync *out =
+      (const void *)((uintptr_t)s->syncs + s->in_sync_count * sizeof(*out));
+   for (unsigned k = 0; k < s->out_sync_count; ++k) {
+      if (out[k].sync_type == DRM_ASAHI_SYNC_SYNCOBJ)
+         fences[track(out[k].handle)].state = PENDING;
+   }
+   return 0;
+}
+
+static void
+submit_coalesced_triple(struct agx_context *ctx, struct agx_batch *out[3])
+{
+   struct drm_asahi_cmd_render r = {0};
+   for (unsigned i = 0; i < 3; ++i) {
+      out[i] = agx_get_batch(ctx);
+      CHECK(out[i] != NULL);
+      agx_batch_queue_or_submit(ctx, out[i], NULL, &r);
+      CHECK(agx_batch_is_queued(out[i]));
+   }
+   const unsigned calls_before = calls;
+   agx_submit_pending(ctx);
+   CHECK(calls == calls_before + 1);
+   CHECK(out[0]->submit_seq != 0);
+   CHECK(out[1]->submit_seq == out[0]->submit_seq);
+   CHECK(out[2]->submit_seq == out[0]->submit_seq);
+   for (unsigned i = 0; i < 3; ++i)
+      CHECK(agx_batch_is_submitted(out[i]));
+   /* Lazy queue creation in agx_submit_pending() probes queue caps from the
+    * noop shim (which reports sync queues); enable async_submit afterward so
+    * retirement exercises agx_check_batch_fence(). */
+   ctx->async_submit = true;
+}
+
+static void
+check_coalesced_group_retirement(struct pipe_screen *screen)
+{
+   mode = COALESCED_GROUP;
+   use_libdrm_errno = false;
+   fence_count = calls = blocking_waits = resets = interruptions = 0;
+   compute_fence = private_fence = aggregate_batch = 0;
+   during_wait = NULL;
+   probe = NULL;
+   split = false;
+   wait_error = false;
+   device = agx_device(screen);
+   const uint32_t saved_max_cmds = device->params.max_commands_per_submission;
+   device->params.max_commands_per_submission = 64;
+   device->ops.submit = coalesced_group_submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+
+   /* 1. agx_cleanup_batches() retires all 3 coalesced siblings while checking
+    *    the shared submission fence only once (1 sync_file export, not 3). */
+   struct agx_batch *b[3];
+   submit_coalesced_triple(ctx, b);
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   export_sync_file_calls = 0;
+   CHECK(agx_cleanup_batches(ctx) >= 0);
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+   CHECK(export_sync_file_calls == 1);
+
+   /* 2. agx_poll_batch() on one coalesced batch retires all 3 siblings with
+    *    a single wait ioctl and a single fence-status export. */
+   submit_coalesced_triple(ctx, b);
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   total_syncobj_waits = 0;
+   export_sync_file_calls = 0;
+   CHECK(agx_poll_batch(ctx, b[0]));
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+   CHECK(total_syncobj_waits == 1);
+   CHECK(export_sync_file_calls == 1);
+
+   /* 3. agx_sync_batch() when exported_fence->signaled is already set skips
+    *    drmSyncobjWait and retires all 3 siblings with 1 fence export. */
+   submit_coalesced_triple(ctx, b);
+   struct pipe_fence_handle *f = agx_fence_create(ctx);
+   CHECK(f != NULL && b[2]->exported_fence == f);
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   p_atomic_set(&f->signaled, true);
+   total_syncobj_waits = 0;
+   export_sync_file_calls = 0;
+   agx_sync_batch(ctx, b[2]);
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+   CHECK(total_syncobj_waits == 0);
+   CHECK(export_sync_file_calls == 1);
+   agx_fence_reference(screen, &f, NULL);
+
+   /* 4. agx_poll_batch() on a batch whose exported_fence is already signaled
+    *    retires the coalesced group with 0 drmSyncobjWait ioctls. */
+   submit_coalesced_triple(ctx, b);
+   f = agx_fence_create(ctx);
+   CHECK(f != NULL && b[2]->exported_fence == f);
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   p_atomic_set(&f->signaled, true);
+   total_syncobj_waits = 0;
+   export_sync_file_calls = 0;
+   CHECK(agx_poll_batch(ctx, b[2]));
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+   CHECK(total_syncobj_waits == 0);
+   CHECK(export_sync_file_calls == 1);
+   agx_fence_reference(screen, &f, NULL);
+
+   /* 5. A quarantined sibling in the same submit_seq is left submitted while
+    *    non-quarantined siblings retire normally. */
+   submit_coalesced_triple(ctx, b);
+   b[1]->submit_quarantined = true;
+   for (unsigned i = 0; i < fence_count; ++i)
+      fences[i].state = COMPLETE;
+   total_syncobj_waits = 0;
+   export_sync_file_calls = 0;
+   CHECK(agx_poll_batch(ctx, b[0]));
+   CHECK(!agx_batch_is_submitted(b[0]) && !agx_batch_is_submitted(b[2]));
+   CHECK(agx_batch_is_submitted(b[1]));
+   CHECK(total_syncobj_waits == 1);
+   CHECK(export_sync_file_calls == 1);
+   b[1]->submit_quarantined = false;
+   CHECK(agx_poll_batch(ctx, b[1]));
+   CHECK(BITSET_IS_EMPTY(ctx->batches.submitted));
+
+   pctx->destroy(pctx);
+   device->params.max_commands_per_submission = saved_max_cmds;
+   device->ops.submit = submit;
+   mode = SUCCESS;
+}
+
 static void
 run_batch_hardening_checks(struct pipe_screen *screen)
 {
@@ -1019,7 +1168,8 @@ run_batch_hardening_checks(struct pipe_screen *screen)
    check_errno_anchor_reset_eintr(screen);
    check_errno_poll_and_cleanup_eintr(screen);
    check_all_quarantined(screen);
-   printf("batch hardening checks: 14/14 PASS\n");
+   check_coalesced_group_retirement(screen);
+   printf("batch hardening checks: 15/15 PASS\n");
 }
 
 int
@@ -1067,6 +1217,8 @@ main(int argc, char **argv)
          check_errno_anchor_reset_eintr(screen);
       else if (strcmp(argv[1], "--check-errno-poll-and-cleanup-eintr") == 0)
          check_errno_poll_and_cleanup_eintr(screen);
+      else if (strcmp(argv[1], "--check-coalesced-group-retirement") == 0)
+         check_coalesced_group_retirement(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 2;
