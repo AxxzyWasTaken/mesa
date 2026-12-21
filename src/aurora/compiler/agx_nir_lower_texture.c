@@ -3396,9 +3396,9 @@ lower_g17p_projected_3d_runtime_offset(nir_builder *b, nir_instr *instr,
       return false;
 
    b->cursor = nir_before_instr(instr);
-   nir_def *coord = tex->src[coord_idx].src.ssa;
+   nir_def *coord = nir_f2fN(b, tex->src[coord_idx].src.ssa, 32);
    nir_def *projector =
-      nir_steal_tex_src(tex, nir_tex_src_projector);
+      nir_f2fN(b, nir_steal_tex_src(tex, nir_tex_src_projector), 32);
    nir_def *offset = nir_steal_tex_src(tex, nir_tex_src_offset);
    nir_def *size_rcp = nir_frcp(b, nir_i2f32(b,
       nir_get_texture_size(b, tex)));
@@ -3551,7 +3551,8 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
       nir_def *coord = tex->src[coord_idx].src.ssa;
       unsigned spatial_components =
          tex->coord_components - (tex->is_array ? 1 : 0);
-      nir_def *spatial = nir_trim_vector(b, coord, spatial_components);
+      nir_def *spatial =
+         nir_f2fN(b, nir_trim_vector(b, coord, spatial_components), 32);
       nir_def *dPdx = nir_ddx(b, spatial);
       nir_def *dPdy = nir_ddy(b, spatial);
 
@@ -3600,8 +3601,7 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
                          0.5f),
             -1.0f);
       } else {
-         unsigned component_mask =
-            tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 7 : 3;
+         unsigned component_mask = nir_component_mask(spatial_components);
          nir_def *size = nir_channels(
             b, nir_i2f32(b, nir_get_texture_size(b, tex)), component_mask);
          nir_def *scaled_dx = nir_fmul(b, dPdx, size);
@@ -3714,7 +3714,8 @@ lower_agx3d_txl_runtime_offset(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *size = nir_imax(b, nir_ushr(b, txs0, level), nir_imm_int(b, 1));
    nir_def *scale = nir_frcp(b, nir_i2f32(b, size));
-   nir_def *spatial = nir_trim_vector(b, coord, spatial_components);
+   nir_def *spatial =
+      nir_f2fN(b, nir_trim_vector(b, coord, spatial_components), 32);
    nir_def *offset_spatial =
       nir_fadd(b, spatial, nir_fmul(b, nir_i2f32(b, offset), scale));
 
@@ -3722,8 +3723,8 @@ lower_agx3d_txl_runtime_offset(nir_builder *b, nir_tex_instr *tex,
    if (tex->is_array) {
       unsigned a = tex->coord_components - 1;
       new_coord = nir_pad_vector(b, offset_spatial, tex->coord_components);
-      new_coord =
-         nir_vector_insert_imm(b, new_coord, nir_channel(b, coord, a), a);
+      new_coord = nir_vector_insert_imm(
+         b, new_coord, nir_f2fN(b, nir_channel(b, coord, a), 32), a);
    }
 
    nir_src_rewrite(&tex->src[coord_idx].src, new_coord);

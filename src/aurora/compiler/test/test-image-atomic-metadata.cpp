@@ -591,3 +591,100 @@ TEST(ImageAtomicMetadata, ImageLoadStore64NonAtomicAndAtomic)
       }
    }
 }
+
+TEST(EarlyTextureLowering, Widens16BitCoordsInAgx3EarlyPasses)
+{
+   /* 1. agx_nir_lower_agx3d_min_lod on 16-bit 2D and Cube implicit-LOD coords. */
+   for (enum glsl_sampler_dim dim : {GLSL_SAMPLER_DIM_2D, GLSL_SAMPLER_DIM_CUBE}) {
+      SCOPED_TRACE(dim);
+      const unsigned comps = dim == GLSL_SAMPLER_DIM_CUBE ? 3u : 2u;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3d_min_lod_fp16");
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in = nir_load_interpolated_input(&b, comps, 32, bary, nir_imm_int(&b, 0));
+      nir_def *coord16 = nir_f2f16(&b, in);
+      nir_def *min_lod16 = nir_imm_float16(&b, 1.0f);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = dim;
+      tex->coord_components = comps;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord16);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_min_lod, min_lod16);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      EXPECT_TRUE(agx_nir_lower_agx3d_min_lod(b.shader));
+      nir_validate_shader(b.shader, "agx3d_min_lod_fp16");
+      EXPECT_EQ(tex->op, nir_texop_txl);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. agx_nir_lower_agx3d_texture_early txl runtime offset with 16-bit 2D array coord. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3d_txl_off_fp16");
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in = nir_load_interpolated_input(&b, 3, 32, bary, nir_imm_int(&b, 0));
+      nir_def *coord16 = nir_f2f16(&b, in);
+      nir_def *lod16 = nir_imm_float16(&b, 2.0f);
+      nir_def *off = nir_load_preamble(&b, 2, 32, .base = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->coord_components = 3;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord16);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod16);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_offset, off);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      EXPECT_TRUE(agx_nir_lower_agx3d_texture_early(b.shader, false, false));
+      nir_validate_shader(b.shader, "agx3d_txl_off_fp16");
+      EXPECT_EQ(nir_tex_instr_src_index(tex, nir_tex_src_offset), -1);
+      const int cidx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      ASSERT_GE(cidx, 0);
+      EXPECT_EQ(tex->src[cidx].src.ssa->bit_size, 32u);
+      EXPECT_EQ(tex->src[cidx].src.ssa->num_components, 3u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. agx_nir_lower_g17p_texture_early projected 3D runtime offset with 16-bit coord/projector. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g17p_proj3d_off_fp16");
+      nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in = nir_load_interpolated_input(&b, 4, 32, bary, nir_imm_int(&b, 0));
+      nir_def *in16 = nir_f2f16(&b, in);
+      nir_def *coord16 = nir_trim_vector(&b, in16, 3);
+      nir_def *proj16 = nir_channel(&b, in16, 3);
+      nir_def *off = nir_load_preamble(&b, 3, 32, .base = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->coord_components = 3;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord16);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_projector, proj16);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_offset, off);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      EXPECT_TRUE(agx_nir_lower_g17p_texture_early(b.shader, false, false));
+      nir_validate_shader(b.shader, "g17p_proj3d_off_fp16");
+      EXPECT_EQ(nir_tex_instr_src_index(tex, nir_tex_src_projector), -1);
+      EXPECT_EQ(nir_tex_instr_src_index(tex, nir_tex_src_offset), -1);
+      const int cidx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      ASSERT_GE(cidx, 0);
+      EXPECT_EQ(tex->src[cidx].src.ssa->bit_size, 32u);
+      ralloc_free(b.shader);
+   }
+}
