@@ -81,6 +81,14 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
       return nir_imm_intN_t(b, c >> shift, s.def->bit_size);
    }
 
+   /* Term-wise division mod 2^B preserves the low 16-bit element index across
+    * modular carries and borrows only when B - shift >= 16 (so a wrap at 2^B
+    * divides to bit B - shift >= 16 and is discarded by u2u16). Narrower
+    * inputs such as 16-bit byte arithmetic can wrap at 2^16 (e.g.
+    * `iadd(ishl(idx, 2), -4)`), shifting the borrow into bit 16 - shift. */
+   if (s.def->bit_size < 16 + shift)
+      return NULL;
+
    if (depth == 0 || !nir_scalar_is_alu(s))
       return NULL;
 
@@ -89,7 +97,7 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 1);
       if (!nir_scalar_is_const(amount))
          return NULL;
-      const uint64_t k = nir_scalar_as_uint(amount);
+      const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
       if (k < shift)
          return NULL;
       const nir_scalar value = nir_scalar_chase_alu_src(s, 0);
@@ -121,7 +129,7 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
       const nir_scalar amount = nir_scalar_chase_alu_src(s, 3);
       if (!nir_scalar_is_const(amount))
          return NULL;
-      const uint64_t k = nir_scalar_as_uint(amount);
+      const uint64_t k = nir_scalar_as_uint(amount) & (s.def->bit_size - 1);
       if (k < shift)
          return NULL;
       nir_scalar factor[2] = {nir_scalar_chase_alu_src(s, 0),
@@ -142,7 +150,7 @@ divide_exact(nir_builder *b, nir_scalar s, unsigned shift, unsigned depth)
          return NULL;
       const nir_scalar value = nir_scalar_chase_alu_src(s, 2);
       nir_def *v = nir_channel(b, value.def, value.comp);
-      nir_def *k_s = nir_imm_int(b, k - shift);
+      nir_def *k_s = nir_imm_intN_t(b, k - shift, s.def->bit_size);
       return nir_scalar_alu_op(s) == nir_op_imadshl_agx
                 ? nir_imadshl_agx(b, f[0], f[1], v, k_s)
                 : nir_imsubshl_agx(b, f[0], f[1], v, k_s);

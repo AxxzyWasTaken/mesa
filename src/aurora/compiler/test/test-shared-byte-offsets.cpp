@@ -1384,6 +1384,157 @@ TEST(SharedByteOffsets, NarrowedByteOffsetElementIndexFolds)
    ralloc_free(b.shader);
 }
 
+/* Distributing division by 2^shift into 16-bit byte arithmetic breaks modular
+ * 16-bit wraparound: `(idx16 << 2) + 0xFFFC` wraps mod 2^16, so dividing each
+ * term shifts the borrow into bit 14 (`+ 0x3FFF`) instead of discarding it,
+ * corrupting element index 4 into 0x4004 (+16384 elements OOB). Only widths
+ * with B >= 16 + shift preserve the low 16-bit element index across wraps. */
+TEST(SharedByteOffsets, Narrow16BitWrappingByteOffsetNotCorrupted)
+{
+   auto eval_case = [](unsigned elem_bits, unsigned input_bits,
+                       uint64_t input_val, bool use_element_pass,
+                       auto build_offset, uint16_t expected_idx,
+                       unsigned expected_ushr) {
+      nir_builder b = workgroup_shader("shared-narrow-wrap");
+      nir_def *in = nir_load_push_constant(&b, 1, input_bits, nir_imm_int(&b, 0),
+                                           .range = input_bits / 8);
+      nir_def *offset = build_offset(b, in);
+      nir_def *loaded = nir_load_shared(&b, 1, elem_bits, offset,
+                                        .align_mul = elem_bits / 8);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(loaded);
+      nir_store_global(&b, loaded, nir_imm_int64(&b, 0),
+                       .align_mul = elem_bits / 8);
+
+      if (use_element_pass) {
+         EXPECT_TRUE(agx_nir_lower_shared_element_index(b.shader));
+         if (nir_get_io_offset_src(intr)->ssa->bit_size != 16)
+            EXPECT_TRUE(agx_nir_lower_shared_bitsize(b.shader, false));
+      } else {
+         EXPECT_TRUE(agx_nir_lower_shared_bitsize(b.shader, true));
+      }
+      nir_validate_shader(b.shader, "shared-narrow-wrap lowered");
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), expected_ushr);
+
+      b.cursor = nir_before_impl(b.impl);
+      nir_def *c = nir_imm_intN_t(&b, input_val, input_bits);
+      nir_def_rewrite_uses(in, c);
+      nir_opt_constant_folding(b.shader);
+
+      nir_src *off = nir_get_io_offset_src(intr);
+      ASSERT_TRUE(nir_src_is_const(*off));
+      EXPECT_EQ(nir_src_as_uint(*off), expected_idx);
+      ralloc_free(b.shader);
+   };
+
+   /* 16-bit `s[idx - 1]`: (5 << 2) + 0xFFFC = 16 -> element 4, not 0x4004. */
+   for (bool elem_pass : {false, true}) {
+      eval_case(
+         32, 16, 5, elem_pass,
+         [](nir_builder &b, nir_def *in) {
+            return nir_iadd_imm(&b, nir_ishl_imm(&b, in, 2), 0xFFFC);
+         },
+         4u, 1u);
+
+      /* 16-bit reverse indexing: 32 + 5 * 0xFFFC = 12 -> element 3, not 0x4003. */
+      eval_case(
+         32, 16, 5, elem_pass,
+         [](nir_builder &b, nir_def *in) {
+            return nir_iadd_imm(&b, nir_imul_imm(&b, in, 0xFFFC), 32);
+         },
+         3u, 1u);
+
+      /* 16-bit left shift truncation: (0x4005 << 2) & 0xFFFF = 20 -> element 5,
+       * not 0x4005. */
+      eval_case(
+         32, 16, 0x4005, elem_pass,
+         [](nir_builder &b, nir_def *in) { return nir_ishl_imm(&b, in, 2); },
+         5u, 1u);
+
+      /* 16-bit element (shift = 1): (5 << 1) + 0xFFFE = 8 -> element 4,
+       * not 0x8004. */
+      eval_case(
+         16, 16, 5, elem_pass,
+         [](nir_builder &b, nir_def *in) {
+            return nir_iadd_imm(&b, nir_ishl_imm(&b, in, 1), 0xFFFE);
+         },
+         4u, 1u);
+
+      /* 32-bit wrapping byte offset has B - shift = 30 >= 16, so exact division
+       * still folds with 0 ushr and produces 4 after u2u16. */
+      eval_case(
+         32, 32, 5, elem_pass,
+         [](nir_builder &b, nir_def *in) {
+            return nir_iadd_imm(&b, nir_ishl_imm(&b, in, 2), 0xFFFFFFFCu);
+         },
+         4u, 0u);
+   }
+
+   /* 16-bit constant offset has no modular wrap and still divides without ushr. */
+   {
+      nir_builder b = workgroup_shader("shared-const16");
+      nir_def *loaded =
+         nir_load_shared(&b, 1, 32, nir_imm_intN_t(&b, 12, 16), .align_mul = 4);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(loaded);
+      nir_store_global(&b, loaded, nir_imm_int64(&b, 0), .align_mul = 4);
+      EXPECT_TRUE(agx_nir_lower_shared_element_index(b.shader));
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 0u);
+      ASSERT_TRUE(nir_src_is_const(*nir_get_io_offset_src(intr)));
+      EXPECT_EQ(nir_src_as_uint(*nir_get_io_offset_src(intr)), 3u);
+      nir_validate_shader(b.shader, "shared-const16");
+      ralloc_free(b.shader);
+   }
+}
+
+/* NIR shifts mask the shift count by bit_size - 1. An unmasked count >= 32
+ * (e.g. `ishl(x, 32)`, effective shift 0) must not be treated as `k >= shift`
+ * and rewritten into `ishl(x, 30)`. */
+TEST(SharedByteOffsets, MaskedShiftAmountInDivideExact)
+{
+   /* Effective shift 0: (20 << (32 & 31)) >> 2 == 5, must fall back to ushr. */
+   {
+      nir_builder b = workgroup_shader("shared-masked-shift-0");
+      nir_def *in = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                           .range = 4);
+      nir_def *offset = nir_ishl(&b, in, nir_imm_int(&b, 32));
+      nir_def *loaded = nir_load_shared(&b, 1, 32, offset, .align_mul = 4);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(loaded);
+      nir_store_global(&b, loaded, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_bitsize(b.shader, true));
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 1u);
+      nir_validate_shader(b.shader, "shared-masked-shift-0");
+
+      b.cursor = nir_before_impl(b.impl);
+      nir_def_rewrite_uses(in, nir_imm_int(&b, 20));
+      nir_opt_constant_folding(b.shader);
+      ASSERT_TRUE(nir_src_is_const(*nir_get_io_offset_src(intr)));
+      EXPECT_EQ(nir_src_as_uint(*nir_get_io_offset_src(intr)), 5u);
+      ralloc_free(b.shader);
+   }
+
+   /* Effective shift 2: (7 << (34 & 31)) >> 2 == 7, folds cleanly with 0 ushr. */
+   {
+      nir_builder b = workgroup_shader("shared-masked-shift-2");
+      nir_def *in = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                           .range = 4);
+      nir_def *offset = nir_ishl(&b, in, nir_imm_int(&b, 34));
+      nir_def *loaded = nir_load_shared(&b, 1, 32, offset, .align_mul = 4);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(loaded);
+      nir_store_global(&b, loaded, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_bitsize(b.shader, true));
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 0u);
+      nir_validate_shader(b.shader, "shared-masked-shift-2");
+
+      b.cursor = nir_before_impl(b.impl);
+      nir_def_rewrite_uses(in, nir_imm_int(&b, 7));
+      nir_opt_constant_folding(b.shader);
+      ASSERT_TRUE(nir_src_is_const(*nir_get_io_offset_src(intr)));
+      EXPECT_EQ(nir_src_as_uint(*nir_get_io_offset_src(intr)), 7u);
+      ralloc_free(b.shader);
+   }
+}
+
 /* A strided cluster spanning multiple 256-byte windows splits each element
  * offset into a shared chunk base (V + 64*k) plus immediate byte offset
  * (0/64/128/192), letting CSE collapse 8 taps into 2 adds instead of 15. */
