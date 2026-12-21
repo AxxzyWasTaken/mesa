@@ -16150,7 +16150,18 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * kernel is smaller without it. */
    if (!single_block && (byte_indices || m5)) {
       bool guarded = false;
-      NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
+      /* The full compiler can pair the independent reads exposed across
+       * large, unrolled read-only branches. Keep the ordinary budget for
+       * fast variants, which are more likely to spill the extra live values.
+       */
+      const struct agx_shader_profile *profile = agx_shader_profile(nir);
+      if (m5 && !fast_compile &&
+          (profile->kind == AGX_PROFILE_LIGHT ||
+           profile->remat == AGX_REMAT_COMPOSITE ||
+           nir->info.stage == MESA_SHADER_VERTEX))
+         NIR_PASS(guarded, nir, agx_nir_opt_guard_chains_wide);
+      else
+         NIR_PASS(guarded, nir, agx_nir_opt_guard_chains);
       if (guarded) {
          NIR_PASS(_, nir, nir_opt_algebraic);
          NIR_PASS(_, nir, nir_opt_cse);
