@@ -3045,10 +3045,61 @@ loop_has_tex(nir_loop *loop)
    return false;
 }
 
+static unsigned
+loop_live_divergent_dwords(nir_function_impl *impl, nir_loop *loop,
+                           bool *div_ready, nir_def **defs_by_index,
+                           unsigned defs_cap)
+{
+   if (!*div_ready) {
+      if (impl->function->shader->options)
+         nir_metadata_require(impl, nir_metadata_divergence);
+      else
+         nir_divergence_analysis_impl(impl, 0);
+      *div_ready = true;
+   }
+
+   nir_block *header = nir_loop_first_block(loop);
+   unsigned dwords = 0;
+
+   /* Count divergent values already live on entry to the loop header (live
+    * across the loop or read inside it) plus divergent header phis (loop-
+    * carried accumulators and induction variables). */
+   U_SPARSE_BITSET_FOREACH_SET(&header->live_in, idx) {
+      if (idx >= defs_cap)
+         continue;
+      nir_def *def = defs_by_index[idx];
+      if (!def || !def->divergent)
+         continue;
+      dwords += def->num_components * DIV_ROUND_UP(def->bit_size, 32);
+   }
+   nir_foreach_phi(phi, header) {
+      if (!phi->def.divergent)
+         continue;
+      dwords += phi->def.num_components * DIV_ROUND_UP(phi->def.bit_size, 32);
+   }
+
+   return dwords;
+}
+
+static unsigned
+nested_readonly_div_budget(unsigned live_div_dwords)
+{
+   /* Preserve the baseline 16-dword allowance unconditionally, and grant up to
+    * 48 extra dwords (64 total) only while existing divergent live pressure in
+    * the loop leaves headroom (scaling down 2:1 past 8 live dwords so loops
+    * with many live accumulators do not spill or drop occupancy tiers). */
+   if (live_div_dwords <= 8)
+      return 64;
+   if (live_div_dwords >= 32)
+      return 16;
+   return 16 + (32 - live_div_dwords) * 2;
+}
+
 static bool
 readonly_load_fits_budget(nir_function_impl *impl, bool *div_ready,
                           nir_intrinsic_instr *intr, bool wide_nested,
-                          unsigned *div_dwords, unsigned *uni_dwords)
+                          unsigned max_div_dwords, unsigned *div_dwords,
+                          unsigned *uni_dwords)
 {
    const unsigned dwords =
       intr->def.num_components * DIV_ROUND_UP(intr->def.bit_size, 32);
@@ -3069,8 +3120,7 @@ readonly_load_fits_budget(nir_function_impl *impl, bool *div_ready,
       }
    }
 
-   const unsigned max_dwords = wide_nested ? 64 : 16;
-   if (*div_dwords + dwords > max_dwords)
+   if (*div_dwords + dwords > max_div_dwords)
       return false;
    *div_dwords += dwords;
    return true;
@@ -3087,9 +3137,12 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
          continue;
       }
 
-      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                    nir_metadata_live_defs);
       bool progress = false;
       bool div_ready = (impl->valid_metadata & nir_metadata_divergence) != 0;
+      nir_def **defs_by_index = NULL;
+      const unsigned defs_cap = impl->ssa_alloc;
       struct util_dynarray loops;
       util_dynarray_init(&loops, NULL);
       collect_loops(&impl->body, &loops);
@@ -3110,14 +3163,35 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
             (enclosing_loop(&loop->cf_node) != NULL ||
              loop_has_nested_loop(&loop->body)) &&
             !loop_has_tex(loop);
+         unsigned max_div_dwords = 16;
+         if (wide_nested) {
+            if (!defs_by_index) {
+               defs_by_index = calloc(defs_cap, sizeof(*defs_by_index));
+               if (defs_by_index) {
+                  nir_foreach_block(blk, impl) {
+                     nir_foreach_instr(ins, blk) {
+                        nir_def *d = nir_instr_def(ins);
+                        if (d && d->index < defs_cap)
+                           defs_by_index[d->index] = d;
+                     }
+                  }
+               }
+            }
+            if (defs_by_index) {
+               const unsigned live_div =
+                  loop_live_divergent_dwords(impl, loop, &div_ready,
+                                             defs_by_index, defs_cap);
+               max_div_dwords = nested_readonly_div_budget(live_div);
+            }
+         }
 
          /* 1. Hoist invariant global loads in unconditional blocks before the
           * first jump/exit directly to the preheader (always executed at least
           * once). Single-level and texture loops stay bounded to 16 dwords to
           * preserve occupancy; nested non-texture read-only loops allow up to
-          * 64 dwords (plus a separate 16-dword uniform load_global_constant
-          * budget) because each hoisted load amortizes across outer * inner
-          * iterations. */
+          * 64 dwords bounded by existing divergent live pressure (plus a
+          * separate 16-dword uniform load_global_constant budget) because each
+          * hoisted load amortizes across outer * inner iterations. */
          unsigned hoisted_dwords = 0;
          unsigned uniform_dwords = 0;
          struct hash_table *hremap = NULL;
@@ -3141,7 +3215,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                   if (!is_loop_invariant_pure(intr->src[0].ssa, loop, 10))
                      continue;
                   if (!readonly_load_fits_budget(impl, &div_ready, intr,
-                                                 wide_nested, &hoisted_dwords,
+                                                 wide_nested, max_div_dwords,
+                                                 &hoisted_dwords,
                                                  &uniform_dwords))
                      continue;
 
@@ -3239,7 +3314,8 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
                if (!is_loop_invariant_pure(intr->src[0].ssa, loop, 10))
                   continue;
                if (!readonly_load_fits_budget(impl, &div_ready, intr,
-                                              wide_nested, &total_dwords,
+                                              wide_nested, max_div_dwords,
+                                              &total_dwords,
                                               &total_uniform_dwords))
                   continue;
                util_dynarray_append(&body_loads, intr);
@@ -3368,6 +3444,7 @@ agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
          break;
       }
 
+      free(defs_by_index);
       util_dynarray_fini(&loops);
       if (progress) {
          nir_progress(true, impl, nir_metadata_none);

@@ -3359,3 +3359,210 @@ TEST(FeatureMatchingOpts, UnswitchAndNestedHoistNegativeGuards)
       ralloc_free(b.shader);
    }
 }
+
+/* Pressure check for nested non-texture read-only load hoisting:
+ * - Low live pressure (1 accumulator, desc_search shape) keeps the full
+ *   64-dword budget (all 24 vec4s hoisted outside loops across both arms).
+ * - High live pressure (16 / 32 live accumulators) scales the extra nested
+ *   allowance back to the baseline 16 dwords per arm (8 vec4s hoisted total),
+ *   preventing register spills and occupancy drops across AGX2/AGX3C/AGX3D.
+ * - Nested texture loops stay strictly capped at 16 dwords per arm regardless
+ *   of live pressure. */
+TEST(FeatureMatchingOpts, NestedHoistAccumulatorPressureBounds)
+{
+   auto make_nested_acc_shader = [&](unsigned n_acc, bool with_tex) {
+      nir_builder b = make_compute("nested-hoist-pressure");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *nblocks = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *use_weights =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0);
+      nir_def *q_base = load_preamble_base(&b, 1, 64, 8);
+      nir_def *w_base = load_preamble_base(&b, 1, 64, 16);
+      nir_def *c_base = load_preamble_base(&b, 1, 64, 24);
+      nir_def *out_base = load_preamble_base(&b, 1, 64, 32);
+      nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+      nir_variable *blkv = nir_local_variable_create(b.impl, glsl_uint_type(), "blk");
+      nir_variable *jv = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
+      nir_store_var(&b, blkv, nir_imm_int(&b, 0), 1);
+
+      std::vector<nir_variable *> accs;
+      for (unsigned a = 0; a < n_acc; ++a) {
+         nir_variable *v = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+         nir_store_var(&b, v, nir_fadd_imm(&b, nir_u2f32(&b, gid), (float)(a + 1)), 1);
+         accs.push_back(v);
+      }
+
+      nir_if *enter = nir_push_if(&b, nir_ine_imm(&b, nblocks, 0));
+      {
+         nir_loop *outer = nir_push_loop(&b);
+         {
+            nir_def *blk = nir_load_var(&b, blkv);
+            nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
+            nir_loop *inner = nir_push_loop(&b);
+            {
+               nir_def *j = nir_load_var(&b, jv);
+               nir_def *cand_off =
+                  nir_ishl_imm(&b, nir_iadd(&b, nir_ishl_imm(&b, blk, 4), j), 7);
+
+               nir_def *tex_scale = nir_imm_float(&b, 1.0f);
+               if (with_tex) {
+                  nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+                  tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+                  tex->op = nir_texop_txl;
+                  tex->dest_type = nir_type_float32;
+                  tex->coord_components = 2;
+                  tex->texture_index = 0;
+                  tex->sampler_index = 0;
+                  nir_def *uv = nir_vec2(&b, nir_u2f32(&b, gid), nir_u2f32(&b, j));
+                  tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, uv);
+                  tex->src[1] = nir_tex_src_for_ssa(
+                     nir_tex_src_lod, nir_imm_floatN_t(&b, 0.0f, 16));
+                  nir_def_init(&tex->instr, &tex->def, 4, 32);
+                  nir_builder_instr_insert(&b, &tex->instr);
+                  tex_scale = nir_channel(&b, &tex->def, 0);
+               }
+
+               nir_def *dot_sum = nir_imm_float(&b, 0.0f);
+               for (unsigned k = 0; k < 8; ++k) {
+                  nir_def *q_addr = nir_iadd(
+                     &b, q_base,
+                     nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 7), k * 16)));
+                  nir_def *qv = load_global_ex(&b, 4, 32, q_addr, 16);
+
+                  nir_variable *wv = nir_local_variable_create(b.impl, glsl_vec4_type(), "wv");
+                  nir_store_var(&b, wv, nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f), 0xf);
+                  nir_if *nif = nir_push_if(&b, use_weights);
+                  {
+                     nir_def *w_addr = nir_iadd(
+                        &b, w_base,
+                        nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, nir_iand_imm(&b, gid, 15), 7),
+                                                   k * 16)));
+                     nir_store_var(&b, wv, load_global_ex(&b, 4, 32, w_addr, 16), 0xf);
+                  }
+                  nir_pop_if(&b, nif);
+
+                  nir_def *c_addr = nir_iadd(
+                     &b, c_base, nir_u2u64(&b, nir_iadd_imm(&b, cand_off, k * 16)));
+                  nir_def *cv = load_global_ex(&b, 4, 32, c_addr, 16);
+                  nir_def *d = nir_fmul(&b, nir_fsub(&b, qv, cv), nir_load_var(&b, wv));
+                  for (unsigned c = 0; c < 4; ++c)
+                     dot_sum = nir_ffma(&b, nir_channel(&b, d, c), nir_channel(&b, d, c), dot_sum);
+               }
+
+               dot_sum = nir_fmul(&b, dot_sum, tex_scale);
+               for (unsigned a = 0; a < n_acc; ++a) {
+                  nir_def *cur = nir_load_var(&b, accs[a]);
+                  nir_def *coef = nir_imm_float(&b, 1.0f + 0.03125f * (float)a);
+                  nir_store_var(&b, accs[a], nir_ffma(&b, dot_sum, coef, cur), 1);
+               }
+
+               nir_def *next_j = nir_iadd_imm(&b, j, 1);
+               nir_store_var(&b, jv, next_j, 1);
+               nir_break_if(&b, nir_uge_imm(&b, next_j, 16));
+            }
+            nir_pop_loop(&b, inner);
+            nir_def *next_blk = nir_iadd_imm(&b, blk, 1);
+            nir_store_var(&b, blkv, next_blk, 1);
+            nir_break_if(&b, nir_uge(&b, next_blk, nblocks));
+         }
+         nir_pop_loop(&b, outer);
+      }
+      nir_pop_if(&b, enter);
+
+      for (unsigned a = 0; a < n_acc; ++a) {
+         nir_def *off = nir_u2u64(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 6), a * 4));
+         store_global_ex(&b, nir_load_var(&b, accs[a]), nir_iadd(&b, out_base, off), 4);
+      }
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      agx_preprocess_nir(b.shader);
+      return b.shader;
+   };
+
+   struct case_expect {
+      bool with_tex;
+      unsigned n_acc;
+      unsigned expected_moved;
+      unsigned expected_in_loop;
+      unsigned max_gprs_agx3d;
+   } cases[] = {
+      {false, 1u, 24u, 16u, 168u},
+      {false, 16u, 8u, 32u, 136u},
+      {false, 32u, 8u, 32u, 168u},
+      {true, 8u, 8u, 32u, 128u},
+   };
+
+   struct target_cfg {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const auto &c : cases) {
+      nir_shader *ns = make_nested_acc_shader(c.n_acc, c.with_tex);
+      ASSERT_TRUE(agx_nir_unroll_runtime_loops(ns, 8, 320, NULL));
+      NIR_PASS(_, ns, nir_opt_dead_cf);
+      NIR_PASS(_, ns, nir_opt_cse);
+      NIR_PASS(_, ns, nir_opt_dce);
+      ASSERT_TRUE(agx_nir_hoist_readonly_loop_loads(ns));
+      NIR_PASS(_, ns, nir_opt_dce);
+      nir_validate_shader(ns, "nested-hoist-pressure");
+
+      unsigned outside = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(ns);
+      nir_foreach_block(block, impl) {
+         bool in_loop = false;
+         for (nir_cf_node *p = block->cf_node.parent; p; p = p->parent)
+            if (p->type == nir_cf_node_loop) {
+               in_loop = true;
+               break;
+            }
+         if (in_loop)
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global)
+               outside++;
+         }
+      }
+      EXPECT_EQ(outside, c.expected_moved)
+         << "tex=" << c.with_tex << " acc=" << c.n_acc;
+      EXPECT_EQ(count_in_loops(ns, nir_intrinsic_load_global),
+                c.expected_in_loop)
+         << "tex=" << c.with_tex << " acc=" << c.n_acc;
+      ralloc_free(ns);
+
+      for (const auto &t : targets) {
+         nir_shader *s = make_nested_acc_shader(c.n_acc, c.with_tex);
+         struct agx_shader_key key = {};
+         key.dev.encoding = t.enc;
+         key.dev.chip = t.chip;
+         key.dev.emit_agx3d = t.emit_agx3d;
+         key.dev.soft_fault = (t.enc != AGX_ISA_ENCODING_AGX2);
+         key.no_preamble = (t.enc != AGX_ISA_ENCODING_AGX2);
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part))
+            << "tex=" << c.with_tex << " acc=" << c.n_acc;
+         EXPECT_EQ(part.info.stats.spills, 0u)
+            << "tex=" << c.with_tex << " acc=" << c.n_acc;
+         EXPECT_EQ(part.info.scratch_size, 0u)
+            << "tex=" << c.with_tex << " acc=" << c.n_acc;
+         if (t.emit_agx3d) {
+            EXPECT_LE(part.info.stats.gprs, c.max_gprs_agx3d)
+               << "tex=" << c.with_tex << " acc=" << c.n_acc;
+         }
+         free(part.binary);
+         ralloc_free(s);
+      }
+   }
+}
