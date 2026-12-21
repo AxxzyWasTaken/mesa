@@ -2751,20 +2751,25 @@ hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, uses_images, uses_images);
 }
 
-/* On G17P/G16G, indirect compute launches run a 1-thread compute grid helper
- * that reads the indirect args buffer via a normal compute global load
- * (same coherency path as SSBO compute reads) and writes the mode-2 geometry
- * block, which CDM fetches coherently under the weak 0x60000160 ordering
- * record (!agx_chip_indirect_geometry_flush()). Skip forcing a strong CDM
- * flush before non-sparse indirect dispatches on pure-SSBO weak-barrier chips;
- * shader image/texel/ray consumers still flush via
- * hk_agx3_shader_uses_images_for_cdm(). */
+/* On single-die AGX3B (G15/G16G/G17P), INDIRECT_GLOBAL launches run a 1-thread
+ * compute grid helper that reads the indirect args buffer via a normal compute
+ * global load (same coherency path as SSBO compute reads) and writes the
+ * mode-2 geometry block; on G15, hk_flush_pending_indirect() and
+ * agx3_compute_program_core.c still emit the wide-visibility flush after the
+ * helper(s) before CDM fetches the geometry block. Only INDIRECT_LOCAL
+ * bypasses the grid helper and feeds grid.ptr directly to CDM, requiring
+ * agx_chip_indirect_geometry_flush() before launch on G15. Skip forcing a
+ * strong CDM flush before non-sparse helper-backed indirect dispatches on
+ * pure-SSBO weak-barrier chips; shader image/texel/ray consumers still flush
+ * via hk_agx3_shader_needs_ssbo_flush_for_cdm(). */
 bool
 hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
-                                  uint64_t sparse_map_addr)
+                                  uint64_t sparse_map_addr,
+                                  enum agx_cdm_mode mode)
 {
    return sparse_map_addr != 0 ||
-          agx_chip_indirect_geometry_flush(dev->dev.chip) ||
+          (mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
+           agx_chip_indirect_geometry_flush(dev->dev.chip)) ||
           !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip);
 }
 
@@ -5125,7 +5130,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool indirect_needs_flush =
          indirect &&
          (cs->pending_xfer_visibility_flush ||
-          hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr));
+          hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr, grid.mode));
       const bool xfer_needs_flush =
          cs->pending_xfer_visibility_flush &&
          !hk_agx3_shader_is_pure_ssbo_for_xfer(cmd, s, linked);

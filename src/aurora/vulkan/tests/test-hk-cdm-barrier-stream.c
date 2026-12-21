@@ -1633,8 +1633,14 @@ test_g15s_flush_pending_indirect(void)
    mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
    hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
    assert((uint8_t *)f.cs.current - f.stream == expected_len);
+   assert(memcmp(f.stream + expected_len - sizeof(weak_bytes), weak_bytes,
+                 sizeof(weak_bytes)) == 0);
+   assert(f.cs.pending_indirect_arg_flush);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert((uint8_t *)f.cs.current - f.stream == expected_len);
    assert(memcmp(f.stream + expected_len - sizeof(wide_bytes), wide_bytes,
                  sizeof(wide_bytes)) == 0);
+   assert(!f.cs.pending_indirect_arg_flush);
    util_dynarray_fini(&f.cs.pending_indirect);
    fixture_fini(&f);
 }
@@ -2149,14 +2155,16 @@ test_g17p_query_reset_skips_alias_site(void)
 static void
 test_g17p_indirect_ssbo_weak_barrier(void)
 {
-   /* G17P and G16G elide the strong flush before non-sparse indirect compute
-    * launches when prior work is pure SSBO compute, while sparse indirect
-    * buffers, G15S (indirect geometry flush + wide vis), and chips without
-    * AGX_CAP_CDM_PURE_SSBO_WEAK keep flushing. */
+   /* Single-die AGX3B (G15/G16G/G17P) elides the strong flush before
+    * non-sparse INDIRECT_GLOBAL grid-helper launches when prior work is pure
+    * SSBO compute, while sparse indirect buffers, G15S INDIRECT_LOCAL (direct
+    * CDM geometry fetch without helper), and chips without
+    * agx_chip_cdm_pure_ssbo_weak() keep flushing. */
    struct fixture f;
    fixture_init(&f, AGX_CHIP_G17P, 16, 0);
-   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
-   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000));
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
 
    /* Simulated pure-SSBO producer -> DRAW_INDIRECT barrier -> non-sparse
     * indirect SSBO consumer keeps the weak barrier and flushes once at
@@ -2187,7 +2195,7 @@ test_g17p_indirect_ssbo_weak_barrier(void)
       hk_CmdPipelineBarrier2(cb, &ind_dep);
       assert(f.cs.stats.flushes == 0);
       assert(f.cs.pending_ssbo_image_flush);
-      const bool needs_flush = hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0);
+      const bool needs_flush = hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_GLOBAL);
       assert(!needs_flush);
       hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, needs_flush, false);
       assert(f.cs.stats.flushes == 0);
@@ -2201,16 +2209,20 @@ test_g17p_indirect_ssbo_weak_barrier(void)
    fixture_fini(&f);
 
    fixture_init(&f, AGX_CHIP_G16G, 16, 0);
-   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
-   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000));
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
    fixture_fini(&f);
 
    fixture_init(&f, AGX_CHIP_G15S, 15, 0);
-   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000, AGX_CDM_MODE_INDIRECT_GLOBAL));
    fixture_fini(&f);
 
    fixture_init(&f, AGX_CHIP_G17D, 17, 0);
-   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_GLOBAL));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0, AGX_CDM_MODE_INDIRECT_LOCAL));
    fixture_fini(&f);
 }
 
@@ -4791,6 +4803,8 @@ test_m5_indirect_arg_weak_barrier(void)
       unsigned gen;
       unsigned clusters;
    } chips[] = {
+      {AGX_CHIP_G15S, 15, 2},
+      {AGX_CHIP_G16G, 16, 1},
       {AGX_CHIP_G17P, 16, 2},
       {AGX_CHIP_G17G, 17, 1},
       {AGX_CHIP_G17S, 17, 2},
@@ -4855,8 +4869,8 @@ test_m5_indirect_arg_weak_barrier(void)
       const bool ind_weak = agx_chip_cdm_indirect_arg_weak(chips[ci].chip);
 
       /* Case (a): standalone COMPUTE/SHADER_WRITE -> DRAW_INDIRECT/INDIRECT_COMMAND_READ
-       * stays weak on single-die M5 (agx_chip_cdm_indirect_arg_weak) with
-       * pending_indirect_arg_flush armed, and flushes immediately on G17P/G17D. */
+       * stays weak on all single-die AGX3B/AGX3C chips (agx_chip_cdm_indirect_arg_weak)
+       * with pending_indirect_arg_flush armed, and flushes immediately on dual-die G17D. */
       agx3_reset_cs_with_weak_barrier(&f);
       f.cmd.state.cs.cdm_stream_has_images = false;
       hk_CmdPipelineBarrier2(cb, &standalone_ind_dep);
@@ -4893,9 +4907,8 @@ test_m5_indirect_arg_weak_barrier(void)
          &ind_as_src_dep, HK_CDM_SSBO_BARRIER_ALLOW_DRAW_INDIRECT_DST));
 
       /* Case (b): combined COMPUTE -> COMPUTE | DRAW_INDIRECT arms
-       * pending_indirect_arg_flush on all pure_ssbo_weak chips; M5 skips the
-       * indirect compute flush while G17P flushes when indirect_needs_flush is
-       * true. */
+       * pending_indirect_arg_flush on all pure_ssbo_weak chips and keeps the
+       * weak barrier across single-die AGX3B/AGX3C when ind_weak holds. */
       agx3_reset_cs_with_weak_barrier(&f);
       f.cmd.state.cs.cdm_stream_has_images = false;
       hk_CmdPipelineBarrier2(cb, &combined_ind_dep);
