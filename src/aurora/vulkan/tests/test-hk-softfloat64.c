@@ -6,6 +6,7 @@
 #include "hk_nir_lower_softfloat64.h"
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/os_time.h"
@@ -362,6 +363,284 @@ test_clustered_rt_compile(const nir_shader *lib, nir_op op, unsigned width)
    ralloc_free(b.shader);
 }
 
+/* Verify that clustered vector FP64 subgroup reductions share a single
+ * dont_unroll loop across all vector components, fold gl_SubgroupSize to 32
+ * to drop dead cluster_size > 32 branches, and compile compactly via the
+ * soft-FP64 outliner across AGX2 / AGX3B / AGX3C. */
+static void
+test_clustered_vector_shared_loop(const nir_shader *lib)
+{
+   static const struct target_spec targets[] = {
+      {"G13G-AGX2", AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},
+      {"G17P-AGX3B", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {"G17S-AGX3C", AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   };
+   static const unsigned cluster_sizes[] = { 2, 4, 8, 16, 32, 64, 128 };
+
+   for (unsigned ti = 0; ti < ARRAY_SIZE(targets); ++ti) {
+      const struct target_spec *t = &targets[ti];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_clustered_dvec4");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *sg_size = nir_load_subgroup_size(&b);
+      nir_def *addr = nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = 0),
+                               nir_u2u64(&b, nir_ishl_imm(&b, lane, 5)));
+      nir_def *v = nir_load_global(&b, 4, 64, addr, .align_mul = 8);
+      nir_variable *acc = nir_local_variable_create(
+         b.impl, glsl_vector_type(GLSL_TYPE_UINT64, 4), "acc");
+      nir_store_var(&b, acc, v, 0xf);
+
+      for (unsigned ci = 0; ci < ARRAY_SIZE(cluster_sizes); ++ci) {
+         unsigned cs = cluster_sizes[ci];
+         nir_push_if(&b, nir_uge_imm(&b, sg_size, cs));
+         {
+            nir_def *cur = nir_load_var(&b, acc);
+            nir_def *red = nir_reduce(&b, cur, .reduction_op = nir_op_fadd,
+                                      .cluster_size = cs);
+            nir_store_var(&b, acc, nir_fadd(&b, cur, red), 0xf);
+         }
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_store_global(&b, nir_load_var(&b, acc), addr, .write_mask = 0xf,
+                       .align_mul = 8);
+
+      CHECK(hk_nir_lower_fp64_subgroups(b.shader));
+
+      /* Dead k=64, 128 branches must be gone, leaving 5 shared loops (one per
+       * live cluster size 2..32), NOT 4 * 5 = 20 per-component loops. */
+      unsigned dont_unroll_loops = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop &&
+             nir_cf_node_as_loop(node)->control == nir_loop_control_dont_unroll)
+            dont_unroll_loops++;
+      }
+      CHECK(dont_unroll_loops == 5);
+
+      preprocess_for_target(b.shader, t);
+      CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+      CHECK(!hk_nir_uses_float64(b.shader));
+      nir_validate_shader(b.shader, "fp64_clustered_dvec4");
+
+      struct agx_shader_key key = {0};
+      key.dev.chip = t->chip;
+      key.dev.encoding = t->enc;
+      struct agx_shader_part out = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+      CHECK(out.info.binary_size > 0);
+      CHECK(out.info.stats.instrs > 0 && out.info.stats.instrs < 3500);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Exercise tricky structured control flow through the soft-FP64 outliner:
+ * nested ifs, loop with parallel phi swap + divergent continue + early break,
+ * cold if whose condition was computed before an outlined FP64 call, cold loop
+ * with exit phis, and mixed fadd/fmul/fmad64 outlining. */
+static void
+test_outline_control_flow_edges(const nir_shader *lib)
+{
+   static const struct target_spec targets[] = {
+      {"G13G-AGX2", AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},
+      {"G17P-AGX3B", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {"G17S-AGX3C", AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   };
+
+   for (unsigned ti = 0; ti < ARRAY_SIZE(targets); ++ti) {
+      const struct target_spec *t = &targets[ti];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_outline_cf_edges");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, lane, 4)));
+      nir_def *a0 = nir_load_global(&b, 1, 64, addr, .align_mul = 8);
+      nir_def *b0 = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, addr, 8), .align_mul = 8);
+      nir_def *cold_cond = nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0);
+
+      nir_variable *va = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "a");
+      nir_variable *vb = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "b");
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *vtag = nir_local_variable_create(b.impl, glsl_uint_type(), "tag");
+      nir_store_var(&b, va, a0, 1);
+      nir_store_var(&b, vb, b0, 1);
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, vtag, lane, 1);
+
+      /* Hot loop with divergent continue, early break, parallel swap, and
+       * repeated fadd/fmul/fmad64. */
+      nir_loop *loop = nir_push_loop(&b);
+      nir_loop_add_continue_construct(loop);
+      loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         nir_break_if(&b, nir_uge_imm(&b, i, 8));
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 1), 1);
+
+         nir_def *a = nir_load_var(&b, va);
+         nir_def *bv = nir_load_var(&b, vb);
+
+         nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, nir_ixor(&b, i, lane), 3), 0));
+         {
+            /* Parallel swap on continue path. */
+            nir_store_var(&b, va, bv, 1);
+            nir_store_var(&b, vb, a, 1);
+            nir_jump(&b, nir_jump_continue);
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *s1 = nir_fadd(&b, a, bv);
+         nir_def *p1 = nir_fmul(&b, s1, a);
+         nir_def *m1 = nir_fmad(&b, p1, bv, s1);
+         nir_def *s2 = nir_fadd(&b, m1, p1);
+         nir_def *p2 = nir_fmul(&b, s2, m1);
+
+         /* Cold if whose condition was computed before the FP64 calls. */
+         nir_push_if(&b, cold_cond);
+         {
+            nir_store_var(&b, vtag, nir_iadd_imm(&b, nir_load_var(&b, vtag), 3), 1);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_store_var(&b, vtag, nir_iadd_imm(&b, nir_load_var(&b, vtag), 7), 1);
+         }
+         nir_pop_if(&b, NULL);
+
+         /* Cold loop with exit phi inside a hot state. */
+         nir_variable *ck = nir_local_variable_create(b.impl, glsl_uint_type(), "ck");
+         nir_store_var(&b, ck, nir_imm_int(&b, 0), 1);
+         nir_loop *cloop = nir_push_loop(&b);
+         cloop->control = nir_loop_control_dont_unroll;
+         {
+            nir_def *k = nir_load_var(&b, ck);
+            nir_break_if(&b, nir_uge_imm(&b, k, 4));
+            nir_store_var(&b, vtag, nir_ixor(&b, nir_load_var(&b, vtag), k), 1);
+            nir_store_var(&b, ck, nir_iadd_imm(&b, k, 1), 1);
+         }
+         nir_pop_loop(&b, cloop);
+
+         nir_store_var(&b, va, nir_fadd(&b, p2, s2), 1);
+         nir_store_var(&b, vb, nir_fmul(&b, p2, s1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      /* Post-loop FP64 chain + cold-cond use. */
+      nir_def *fa = nir_load_var(&b, va);
+      nir_def *fb = nir_load_var(&b, vb);
+      nir_def *out_v = nir_fadd(&b, nir_fmul(&b, fa, fb),
+                                nir_fmad(&b, fa, fa, fb));
+      nir_store_global(&b, out_v, addr, .write_mask = 1, .align_mul = 8);
+      nir_store_global(&b, nir_load_var(&b, vtag), nir_iadd_imm(&b, addr, 8),
+                       .write_mask = 1, .align_mul = 4);
+
+      nir_lower_vars_to_ssa(b.shader);
+      nir_lower_continue_constructs(b.shader);
+      hk_nir_lower_fp64_subgroups(b.shader);
+      preprocess_for_target(b.shader, t);
+      CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+      CHECK(!hk_nir_uses_float64(b.shader));
+      nir_validate_shader(b.shader, "fp64_outline_cf_edges");
+
+      struct agx_shader_key key = {0};
+      key.dev.chip = t->chip;
+      key.dev.encoding = t->enc;
+      struct agx_shader_part out = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+      CHECK(out.info.binary_size > 0);
+      CHECK(out.info.stats.instrs > 0 && out.info.stats.instrs < 3500);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Exercise region-scoped outlining on a multi-stage continuation dispatcher
+ * loop (modeled on RT megakernels with 6 stages, external live state,
+ * exported stage-transition phis, and clustered dvec4 FP64 ops per stage). */
+static void
+test_outline_multistage_dispatcher(const nir_shader *lib)
+{
+   const struct target_spec target = {
+      "G17P-AGX3B", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B
+   };
+   static const unsigned cluster_sizes[] = { 2, 4, 8, 16, 32 };
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_multistage_rt_dispatcher");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, lane, 5)));
+   nir_def *init_v = nir_load_global(&b, 4, 64, addr, .align_mul = 8);
+
+   nir_variable *pc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "rt_pc");
+   nir_variable *payload = nir_local_variable_create(
+      b.impl, glsl_vector_type(GLSL_TYPE_UINT64, 4), "rt_payload");
+   nir_store_var(&b, pc_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, payload, init_v, 0xf);
+
+   nir_loop *sched = nir_push_loop(&b);
+   sched->control = nir_loop_control_dont_unroll;
+   {
+      nir_def *pc = nir_load_var(&b, pc_var);
+      nir_break_if(&b, nir_uge_imm(&b, pc, 6));
+
+      for (unsigned stage = 0; stage < 6; ++stage) {
+         nir_push_if(&b, nir_ieq_imm(&b, pc, stage));
+         {
+            nir_def *v = nir_load_var(&b, payload);
+            for (unsigned ci = 0; ci < ARRAY_SIZE(cluster_sizes); ++ci) {
+               nir_def *red = nir_reduce(&b, v, .reduction_op = nir_op_fadd,
+                                         .cluster_size = cluster_sizes[ci]);
+               v = nir_fadd(&b, v, red);
+            }
+            if (stage == 0) {
+               nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                          nir_load_preamble(&b, 1, 64, .base = 12),
+                                          lane, nir_imm_int(&b, 0), .base = 123);
+            }
+            nir_store_var(&b, payload, v, 0xf);
+            nir_store_var(&b, pc_var, nir_imm_int(&b, stage + 1), 1);
+         }
+         nir_push_else(&b, NULL);
+      }
+      for (unsigned stage = 0; stage < 6; ++stage)
+         nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, sched);
+
+   nir_store_global(&b, nir_load_var(&b, payload), addr, .write_mask = 0xf,
+                    .align_mul = 8);
+
+   nir_lower_vars_to_ssa(b.shader);
+   CHECK(hk_nir_lower_fp64_subgroups(b.shader));
+   preprocess_for_target(b.shader, &target);
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(!hk_nir_uses_float64(b.shader));
+   nir_validate_shader(b.shader, "fp64_multistage_rt_dispatcher");
+
+   struct agx_shader_key key = {0};
+   key.dev.chip = target.chip;
+   key.dev.encoding = target.enc;
+   key.has_scratch = true;
+   key.max_scratch_B = 8192;
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   CHECK(out.info.uses_ray_traversal);
+   CHECK(out.info.binary_size > 0);
+   CHECK(out.info.stats.instrs > 0 && out.info.stats.instrs < 25000);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
 static void
 test_full_ops_and_compile(const nir_shader *lib, const struct target_spec *t,
                           bool print_stats)
@@ -471,6 +750,484 @@ test_full_ops_and_compile(const nir_shader *lib, const struct target_spec *t,
    }
 }
 
+/* Verify that hk_nir_outline_softfloat64() actually wrapped the region in
+ * its dont_unroll state-machine loop dispatched via subgroup-minimum PC. */
+static bool
+has_outlined_sm_loop(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_reduce &&
+             nir_intrinsic_reduction_op(intr) == nir_op_umin &&
+             nir_intrinsic_cluster_size(intr) == 0) {
+            for (const nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+               if (n->type == nir_cf_node_loop &&
+                   nir_cf_node_as_loop(n)->control == nir_loop_control_dont_unroll)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static nir_def *
+emit_outlined_fadd64_chain(nir_builder *b, nir_def *base, nir_def *acc,
+                           unsigned count)
+{
+   unsigned saved_fp = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *rhs = nir_load_global(b, 1, 64,
+                                     nir_iadd_imm(b, base, 64 + 8 * i),
+                                     .align_mul = 8);
+      acc = nir_fadd(b, acc, rhs);
+   }
+   b->fp_math_ctrl = saved_fp;
+   return acc;
+}
+
+static bool
+lower_desc_set_and_root_to_preamble(nir_builder *b, nir_intrinsic_instr *intr,
+                                    UNUSED void *data)
+{
+   unsigned base;
+   if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
+      base = 16 + 4 * nir_intrinsic_desc_set(intr);
+   } else if (intr->intrinsic == nir_intrinsic_load_root_agx) {
+      base = 8;
+   } else {
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 64, .base = base));
+   return true;
+}
+
+static void
+lower_bindless_for_target_compile(nir_shader *nir, const struct target_spec *t)
+{
+   agx_nir_lower_texture(nir);
+   if (t->enc != AGX_ISA_ENCODING_AGX2) {
+      CHECK(agx_nir_lower_g17p_indexed_samplers(nir, true));
+      nir_shader_intrinsics_pass(nir, lower_desc_set_and_root_to_preamble,
+                                 nir_metadata_control_flow, NULL);
+   }
+   nir_validate_shader(nir, "post_bindless_lower");
+}
+
+static nir_def *
+emit_tex_txl_2d(nir_builder *b, nir_def *tex_handle, nir_def *smp_handle,
+                nir_def *coord, nir_def *lod)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_handle);
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_handle);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+/* Regression test: a single bindless_image_agx handle shared across image ops
+ * separated by >= 4 outlined 64-bit fadd ops must be rematerialized directly
+ * in each state (with its dynamic offset carried across states), never spilled
+ * into a slot variable / phi that crashes agx_translate_bindless_handle().
+ * Also tests a second handle defined in a middle state (after an outlined op)
+ * and reused in a later state and inside a cold if, exercising orig_srcs
+ * preservation across in-place rewrites. */
+static void
+test_outline_bindless_image_handle(const nir_shader *lib,
+                                   const struct target_spec *targets,
+                                   unsigned num_targets)
+{
+   for (unsigned ti = 0; ti < num_targets; ++ti) {
+      const struct target_spec *t = &targets[ti];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_outline_bindless_image");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *a = nir_load_global(&b, 1, 64, base, .align_mul = 8);
+      nir_def *c = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8), .align_mul = 8);
+      nir_def *dyn_off = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 3), 5);
+      nir_def *dyn_off2 = nir_iadd_imm(&b, dyn_off, 32);
+      nir_def *img_h = nir_bindless_image_agx(&b, dyn_off, .desc_set = 0);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *lod0 = nir_imm_intN_t(&b, 0, 16);
+      nir_def *coord = nir_vec4(&b, lane, zero, zero, zero);
+      nir_def *loaded = nir_bindless_image_load(
+         &b, 4, 32, img_h, coord, zero, lod0,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .dest_type = nir_type_float32);
+
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *acc = nir_fadd(&b, a, c);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      /* Define a second bindless_image_agx in state 1 (using state-0 dyn_off2)
+       * and reuse it in a later state after further outlined ops. */
+      nir_def *img_h2 = nir_bindless_image_agx(&b, dyn_off2, .desc_set = 0);
+      nir_def *loaded2 = nir_bindless_image_load(
+         &b, 4, 32, img_h2, coord, zero, lod0,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .dest_type = nir_type_float32);
+
+      acc = emit_outlined_fadd64_chain(&b, base, acc, 4);
+
+      nir_def *f = nir_f2f32(&b, acc);
+      nir_def *out_val = nir_fadd(&b, nir_fadd(&b, loaded, loaded2),
+                                  nir_vec4(&b, f, f, f, f));
+      nir_bindless_image_store(
+         &b, img_h, coord, zero, out_val, lod0,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         .src_type = nir_type_float32);
+
+      /* Also reuse img_h2 inside a cold if subtree in the same late state. */
+      nir_push_if(&b, nir_ine_imm(&b, lane, 0));
+      {
+         nir_bindless_image_store(
+            &b, img_h2, coord, zero, out_val, lod0,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_type = nir_type_float32);
+      }
+      nir_pop_if(&b, NULL);
+
+      preprocess_for_target(b.shader, t);
+      CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+      CHECK(!hk_nir_uses_float64(b.shader));
+      nir_validate_shader(b.shader, "fp64_outline_bindless_image");
+      CHECK(has_outlined_sm_loop(b.shader));
+
+      /* Every image op must directly consume bindless_image_agx (no phi). */
+      unsigned img_ops = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_load &&
+                intr->intrinsic != nir_intrinsic_bindless_image_store)
+               continue;
+            nir_intrinsic_instr *h = nir_src_as_intrinsic(intr->src[0]);
+            CHECK(h != NULL && h->intrinsic == nir_intrinsic_bindless_image_agx);
+            img_ops++;
+         }
+      }
+      CHECK(img_ops == 4);
+
+      lower_bindless_for_target_compile(b.shader, t);
+
+      struct agx_shader_key key = {0};
+      key.dev.chip = t->chip;
+      key.dev.encoding = t->enc;
+      struct agx_shader_part out = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+      CHECK(out.info.binary_size > 0);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: a single bindless_image_agx texture handle and a single
+ * bindless_sampler_agx sampler handle shared across texture reads separated by
+ * >= 4 outlined 64-bit fadd ops must stay direct intrinsics (never phis) and
+ * compile cleanly across AGX2, AGX3B, and AGX3C. */
+static void
+test_outline_bindless_sampler_handle(const nir_shader *lib,
+                                     const struct target_spec *targets,
+                                     unsigned num_targets)
+{
+   for (unsigned ti = 0; ti < num_targets; ++ti) {
+      const struct target_spec *t = &targets[ti];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_outline_bindless_sampler");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *a = nir_load_global(&b, 1, 64, base, .align_mul = 8);
+      nir_def *c = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8), .align_mul = 8);
+
+      nir_def *tex_off = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 3), 5);
+      nir_def *smp_off = nir_iadd_imm(&b, tex_off, 64);
+      nir_def *smp_idx = nir_u2u16(&b, nir_iand_imm(&b, lane, 7));
+
+      nir_def *tex_h = nir_bindless_image_agx(&b, tex_off, .desc_set = 0);
+      nir_def *smp_h = nir_bindless_sampler_agx(&b, smp_off, smp_idx, .desc_set = 0);
+
+      nir_def *coord0 = nir_vec2(&b, nir_u2f32(&b, lane), nir_imm_float(&b, 0.25f));
+      nir_def *t0 = emit_tex_txl_2d(&b, tex_h, smp_h, coord0, nir_imm_float(&b, 0.0f));
+
+      nir_def *acc = emit_outlined_fadd64_chain(&b, base, nir_fadd(&b, a, c), 4);
+
+      nir_def *coord1 = nir_vec2(&b, nir_f2f32(&b, acc), nir_imm_float(&b, 0.75f));
+      nir_def *t1 = emit_tex_txl_2d(&b, tex_h, smp_h, coord1, nir_imm_float(&b, 0.0f));
+
+      nir_def *sum = nir_fadd(&b, t0, t1);
+      nir_store_global(&b, sum, nir_iadd_imm(&b, base, 32), .write_mask = 0xf,
+                       .align_mul = 16);
+
+      preprocess_for_target(b.shader, t);
+      CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+      CHECK(!hk_nir_uses_float64(b.shader));
+      nir_validate_shader(b.shader, "fp64_outline_bindless_sampler");
+      CHECK(has_outlined_sm_loop(b.shader));
+
+      unsigned tex_ops = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            int th = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            int sh = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+            CHECK(th >= 0 && sh >= 0);
+            nir_intrinsic_instr *ti_intr = nir_src_as_intrinsic(tex->src[th].src);
+            nir_intrinsic_instr *si_intr = nir_src_as_intrinsic(tex->src[sh].src);
+            CHECK(ti_intr != NULL &&
+                  ti_intr->intrinsic == nir_intrinsic_bindless_image_agx);
+            CHECK(si_intr != NULL &&
+                  si_intr->intrinsic == nir_intrinsic_bindless_sampler_agx);
+            tex_ops++;
+         }
+      }
+      CHECK(tex_ops == 2);
+
+      lower_bindless_for_target_compile(b.shader, t);
+
+      struct agx_shader_key key = {0};
+      key.dev.chip = t->chip;
+      key.dev.encoding = t->enc;
+      struct agx_shader_part out = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+      CHECK(out.info.binary_size > 0);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: nested remat-with-sources intrinsics
+ * (hk_border_sampler_agx inside bindless_sampler_agx, and
+ * load_from_texture_handle_agx consuming bindless_image_agx) stay directly
+ * chased across >= 4 outlined 64-bit fadd ops. */
+static void
+test_outline_nested_border_sampler_and_handle_addr(const nir_shader *lib)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_outline_nested_border");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *a = nir_load_global(&b, 1, 64, base, .align_mul = 8);
+   nir_def *c = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8), .align_mul = 8);
+
+   nir_def *tex_off = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 3), 5);
+   nir_def *smp_off = nir_iadd_imm(&b, tex_off, 64);
+   nir_def *native_idx = nir_u2u16(&b, nir_iand_imm(&b, lane, 7));
+   nir_def *clamp_field = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 16), .align_mul = 4);
+   nir_def *alt_white = nir_iadd_imm(&b, native_idx, 1);
+
+   nir_def *border = nir_hk_border_sampler_agx(&b, native_idx, clamp_field, alt_white);
+   nir_def *tex_h = nir_bindless_image_agx(&b, tex_off, .desc_set = 0);
+   nir_def *smp_h = nir_bindless_sampler_agx(&b, smp_off, border, .desc_set = 0);
+   nir_def *desc_addr = nir_load_from_texture_handle_agx(&b, tex_h);
+
+   nir_def *coord0 = nir_vec2(&b, nir_u2f32(&b, lane), nir_imm_float(&b, 0.25f));
+   nir_def *t0 = emit_tex_txl_2d(&b, tex_h, smp_h, coord0, nir_imm_float(&b, 0.0f));
+   nir_def *w0 = nir_load_global_constant(&b, 1, 32, desc_addr, .align_mul = 4);
+
+   nir_def *acc = emit_outlined_fadd64_chain(&b, base, nir_fadd(&b, a, c), 4);
+
+   nir_def *coord1 = nir_vec2(&b, nir_f2f32(&b, acc), nir_imm_float(&b, 0.75f));
+   nir_def *t1 = emit_tex_txl_2d(&b, tex_h, smp_h, coord1, nir_imm_float(&b, 0.0f));
+   nir_def *w1 = nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, desc_addr, 4),
+                                          .align_mul = 4);
+
+   nir_def *sum = nir_fadd(&b, t0, t1);
+   nir_store_global(&b, sum, nir_iadd_imm(&b, base, 32), .write_mask = 0xf,
+                    .align_mul = 16);
+   nir_store_global(&b, nir_iadd(&b, w0, w1), nir_iadd_imm(&b, base, 48),
+                    .write_mask = 1, .align_mul = 4);
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(!hk_nir_uses_float64(b.shader));
+   nir_validate_shader(b.shader, "fp64_outline_nested_border");
+   CHECK(has_outlined_sm_loop(b.shader));
+
+   unsigned tex_ops = 0;
+   unsigned handle_addr_ops = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            int th = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            int sh = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+            CHECK(th >= 0 && sh >= 0);
+            nir_intrinsic_instr *ti = nir_src_as_intrinsic(tex->src[th].src);
+            nir_intrinsic_instr *si = nir_src_as_intrinsic(tex->src[sh].src);
+            CHECK(ti != NULL && ti->intrinsic == nir_intrinsic_bindless_image_agx);
+            CHECK(si != NULL && si->intrinsic == nir_intrinsic_bindless_sampler_agx);
+            nir_intrinsic_instr *bi = nir_src_as_intrinsic(si->src[1]);
+            CHECK(bi != NULL && bi->intrinsic == nir_intrinsic_hk_border_sampler_agx);
+            tex_ops++;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
+               nir_intrinsic_instr *hi = nir_src_as_intrinsic(intr->src[0]);
+               CHECK(hi != NULL &&
+                     hi->intrinsic == nir_intrinsic_bindless_image_agx);
+               handle_addr_ops++;
+            }
+         }
+      }
+   }
+   CHECK(tex_ops == 2);
+   CHECK(handle_addr_ops == 2);
+   ralloc_free(b.shader);
+}
+
+/* Regression test: fragment shader load_barycentric_pixel and
+ * load_barycentric_at_offset (with a dynamic offset source) shared across
+ * load_interpolated_input ops separated by >= 4 outlined 64-bit fadd ops
+ * remain direct barycentric intrinsics and compile across AGX2/AGX3B/AGX3C. */
+static void
+test_outline_fragment_barycentric_handles(const nir_shader *lib,
+                                          const struct target_spec *targets,
+                                          unsigned num_targets)
+{
+   for (unsigned ti = 0; ti < num_targets; ++ti) {
+      const struct target_spec *t = &targets[ti];
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fp64_outline_barycentric");
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *a = nir_load_global(&b, 1, 64, base, .align_mul = 8);
+      nir_def *c = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8), .align_mul = 8);
+      nir_def *off = nir_load_global(&b, 2, 32, nir_iadd_imm(&b, base, 16), .align_mul = 8);
+
+      nir_def *bary_px = nir_load_barycentric_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *bary_off = nir_load_barycentric_at_offset(
+         &b, 32, off, .interp_mode = INTERP_MODE_SMOOTH);
+
+      nir_def *v0 = nir_load_interpolated_input(
+         &b, 4, 32, bary_px, nir_imm_int(&b, 0), .base = 0, .component = 0,
+         .io_semantics.location = VARYING_SLOT_VAR0, .io_semantics.num_slots = 1);
+      nir_def *v1 = nir_load_interpolated_input(
+         &b, 4, 32, bary_off, nir_imm_int(&b, 0), .base = 0, .component = 0,
+         .io_semantics.location = VARYING_SLOT_VAR1, .io_semantics.num_slots = 1);
+
+      nir_def *acc = emit_outlined_fadd64_chain(&b, base, nir_fadd(&b, a, c), 4);
+
+      nir_def *v2 = nir_load_interpolated_input(
+         &b, 4, 32, bary_px, nir_imm_int(&b, 0), .base = 0, .component = 0,
+         .io_semantics.location = VARYING_SLOT_VAR2, .io_semantics.num_slots = 1);
+      nir_def *v3 = nir_load_interpolated_input(
+         &b, 4, 32, bary_off, nir_imm_int(&b, 0), .base = 0, .component = 0,
+         .io_semantics.location = VARYING_SLOT_VAR3, .io_semantics.num_slots = 1);
+
+      nir_def *f = nir_f2f32(&b, acc);
+      nir_def *colour = nir_fadd(&b, nir_fadd(&b, v0, v1),
+                                 nir_fadd(&b, nir_fadd(&b, v2, v3),
+                                          nir_vec4(&b, f, f, f, f)));
+      nir_store_local_pixel_agx(&b, colour, nir_imm_intN_t(&b, 0xFF, 16),
+                                nir_undef(&b, 2, 16), .base = 0,
+                                .write_mask = 0xf, .format = PIPE_FORMAT_R32_UINT);
+      b.shader->info.inputs_read =
+         BITFIELD64_BIT(VARYING_SLOT_VAR0) | BITFIELD64_BIT(VARYING_SLOT_VAR1) |
+         BITFIELD64_BIT(VARYING_SLOT_VAR2) | BITFIELD64_BIT(VARYING_SLOT_VAR3);
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      preprocess_for_target(b.shader, t);
+      CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+      CHECK(!hk_nir_uses_float64(b.shader));
+      nir_validate_shader(b.shader, "fp64_outline_barycentric");
+      CHECK(has_outlined_sm_loop(b.shader));
+
+      unsigned interp_ops = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+            nir_intrinsic_instr *bi = nir_src_as_intrinsic(intr->src[0]);
+            CHECK(bi != NULL && nir_intrinsic_is_load_barycentric(bi->intrinsic));
+            interp_ops++;
+         }
+      }
+      CHECK(interp_ops == 4);
+
+      agx_nir_lower_interpolation(b.shader, false, t->enc != AGX_ISA_ENCODING_AGX2);
+      nir_validate_shader(b.shader, "fp64_outline_barycentric_post_interp");
+
+      struct agx_shader_key key = {0};
+      key.dev.chip = t->chip;
+      key.dev.encoding = t->enc;
+      struct agx_shader_part out = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+      CHECK(out.info.binary_size > 0);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Regression test: a deref chain defined in a middle state (after an outlined
+ * op) with a cross-state dynamic index from state 0 and reused in a later state
+ * must not read mutated in-place sources during Pass 3 rematerialization. */
+static void
+test_outline_midstate_deref(const nir_shader *lib)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fp64_outline_midstate_deref");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *shared_arr = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(glsl_uint_type(), 32, 4),
+      "sarr");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *idx = nir_iand_imm(&b, nir_iadd_imm(&b, lane, 1), 31);
+   nir_def *a = nir_load_global(&b, 1, 64, base, .align_mul = 8);
+   nir_def *c = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8), .align_mul = 8);
+
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *acc = nir_fadd(&b, a, c);
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   /* Defined in state 1 using state-0 idx, then reused in state 5. */
+   nir_deref_instr *d = nir_build_deref_array(
+      &b, nir_build_deref_var(&b, shared_arr), idx);
+   nir_def *v0 = nir_load_deref(&b, d);
+
+   acc = emit_outlined_fadd64_chain(&b, base, acc, 4);
+
+   nir_store_deref(&b, d, nir_iadd(&b, v0, nir_f2u32(&b, acc)), 1);
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(!hk_nir_uses_float64(b.shader));
+   nir_validate_shader(b.shader, "fp64_outline_midstate_deref");
+   CHECK(has_outlined_sm_loop(b.shader));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -478,18 +1235,27 @@ main(void)
    nir_shader *lib = hk_create_softfloat64_shader();
    CHECK(lib != NULL);
 
+   static const struct target_spec targets[] = {
+      {"G13G-AGX2", AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},
+      {"G17P-AGX3B", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {"G17S-AGX3C", AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   };
+
    test_non_fp64_fast_path(lib);
    test_f64_to_f16_single_rounding(lib);
    test_f64_to_f32_rtz(lib);
    test_subgroup_loop_preserved_before_preprocess(lib);
    test_clustered_rt_compile(lib, nir_op_fadd, 4);
    test_clustered_rt_compile(lib, nir_op_fmul, 3);
+   test_clustered_vector_shared_loop(lib);
+   test_outline_control_flow_edges(lib);
+   test_outline_multistage_dispatcher(lib);
+   test_outline_bindless_image_handle(lib, targets, ARRAY_SIZE(targets));
+   test_outline_bindless_sampler_handle(lib, targets, ARRAY_SIZE(targets));
+   test_outline_nested_border_sampler_and_handle_addr(lib);
+   test_outline_fragment_barycentric_handles(lib, targets, ARRAY_SIZE(targets));
+   test_outline_midstate_deref(lib);
 
-   static const struct target_spec targets[] = {
-      {"G13G-AGX2", AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2},
-      {"G17P-AGX3B", AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
-      {"G17S-AGX3C", AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
-   };
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);
 
