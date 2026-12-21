@@ -838,11 +838,36 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    swap_readable = true;
 
-   /* 5. A single allocation larger than effective_avail - reserve is still
-    * refused even when swap is active. */
+   /* 5. A single allocation larger than effective_avail - reserve (3.75 GiB)
+    * is still refused even when swap is active, without entering the kernel BO
+    * allocator. Check a < 4 GiB size first so 32-bit hosts exercise the swap
+    * admission path, then check >= 4 GiB sizes so 32-bit hosts cannot truncate
+    * aligned_size modulo 2^32 into 0 or a small BO. */
    set_fake_available(768 * MIB);
    fake_swap_free = 8 * gib;
+   bo_calls = 0;
+   meminfo_reads = 0;
+   assert(alloc(dev, 3 * gib + 896 * MIB, &mem_b) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 1);
+   assert(bo_calls == 0);
    assert(alloc(dev, 4 * gib, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+
+   if ((uint64_t)SIZE_MAX < 4 * gib) {
+      /* Even with abundant RAM, requests whose page-aligned size exceeds
+       * SIZE_MAX must fail before reaching size_t-taking BO helpers. */
+      set_fake_available(12 * gib);
+      bo_calls = 0;
+      meminfo_reads = 0;
+      assert(alloc(dev, (uint64_t)SIZE_MAX - 16384 + 2, &mem_b) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(alloc(dev, 4 * gib, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(alloc(dev, 4 * gib + 64 * MIB, &mem_b) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(bo_calls == 0 && meminfo_reads == 0);
+      set_fake_available(768 * MIB);
+   }
 
    /* 6. Cgroup v2 hard memory.max still clamps VK_EXT_memory_budget even when
     * host swap is abundant. */

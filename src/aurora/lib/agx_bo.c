@@ -975,6 +975,10 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
                  struct agx_va *va, const char *label)
 {
    assert(size > 0 && va != NULL);
+   if (size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
+      agx_va_free(dev, va, false);
+      return NULL;
+   }
    const bool count_live = !(flags & AGX_BO_UNCOUNTED);
    flags = (flags & ~AGX_BO_UNCOUNTED) | AGX_BO_NO_CACHE;
 
@@ -991,6 +995,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    struct agx_bo *bo;
    bool reused = false;
    assert(size > 0);
+   if (size > SIZE_MAX - (AIL_PAGESIZE - 1))
+      return NULL;
    const bool count_live = !(flags & AGX_BO_UNCOUNTED);
    flags &= ~AGX_BO_UNCOUNTED;
 

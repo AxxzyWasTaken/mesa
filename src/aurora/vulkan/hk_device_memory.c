@@ -593,6 +593,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * VK_ERROR_OUT_OF_DEVICE_MEMORY. */
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
+   if (aligned_size != (size_t)aligned_size) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "aligned allocationSize %" PRIu64 " exceeds %u-bit "
+                       "address space",
+                       aligned_size, (unsigned)(sizeof(size_t) * 8));
+   }
    uint64_t used = p_atomic_read(heap->used);
    uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
    if (used > limit || aligned_size > limit - used)
