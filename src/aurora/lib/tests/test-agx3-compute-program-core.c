@@ -287,6 +287,122 @@ test_g15_hal200_launch(void)
    return true;
 }
 
+/* Verify that G15 with the HAL200-layout spill-carrying launch
+ * (agx_dev_g15_spill_launch()) matches the exact 11-word single-kick
+ * vkCmdTraceRays* template/select transform across 1D/2D/3D and partial-edge
+ * grids, while legacy G15 firmware keeps bit 19 set on 1D grids (justifying
+ * gating single-kick on agx_dev_g15_spill_launch()). */
+static bool
+test_g15_hal200_single_kick_launch(void)
+{
+   static const enum agx_chip g15_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G15C,
+   };
+   static const uint32_t dims[][3] = {
+      {1, 1, 1}, {31, 1, 1}, {32, 1, 1}, {33, 1, 1}, {64, 1, 7},
+      {1, 2, 1}, {7, 2, 1}, {8, 2, 1}, {9, 2, 1}, {9, 2, 2},
+      {1, 4, 1}, {7, 4, 1}, {8, 4, 1}, {9, 4, 1}, {9, 4, 2},
+      {1, 5, 1}, {7, 5, 1}, {8, 5, 1}, {9, 5, 1}, {9, 5, 2},
+      {1920, 1080, 1},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(g15_chips); ++c) {
+      const enum agx_chip chip = g15_chips[c];
+      CHECK(agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK));
+      CHECK(agx3_cdm_barrier_flags_grounded(chip, 5));
+
+      for (unsigned spill = 0; spill < 2; ++spill) {
+         struct agx3_cdm_direct_template_sources sources;
+         CHECK(agx3_cdm_direct_template_sources_compute(spill != 0, false, false,
+                                                        &sources));
+         const struct agx3_g17p_native_compute_program_desc desc = {
+            .chip = chip,
+            .program_va = UINT64_C(0x100000b0000),
+            .shader_va = UINT64_C(0x10000000100),
+            .launch_sources = sources,
+         };
+         struct agx3_compute_program program;
+         CHECK(agx3_g17p_native_compute_program_bind(&desc, &program));
+         program.g15_hal200_launch = true;
+
+         const struct agx3_compute_direct_grid tmpl_grid = {
+            .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+            .size = {32, 2, 2},
+            .local_size = {32, 1, 1},
+            .dimensions = 3,
+         };
+         uint32_t tmpl[11];
+         struct agx3_compute_dispatch_sink sink = {
+            .data = (uint8_t *)tmpl,
+            .capacity = sizeof(tmpl),
+            .length = 0,
+         };
+         CHECK(agx3_g17p_native_compute_dispatch_append_with_barrier(
+            &program, &tmpl_grid, 0, &sink));
+         CHECK(sink.length == sizeof(tmpl));
+
+         for (unsigned i = 0; i < ARRAY_SIZE(dims); ++i) {
+            const uint32_t w = dims[i][0], h = dims[i][1], d = dims[i][2];
+            const uint32_t groups_x = h > 1 ? ((w >> 3) + ((w & 7) ? 1 : 0))
+                                            : ((w >> 5) + ((w & 31) ? 1 : 0));
+            const uint32_t groups_y = h > 1 ? ((h >> 2) + ((h & 3) ? 1 : 0)) : h;
+
+            uint32_t model[11];
+            memcpy(model, tmpl, sizeof(model));
+            if (groups_y < 2 && d < 2)
+               model[0] &= UINT32_C(0xfff1ffff);
+            model[4] = groups_x << 5;
+            model[5] = groups_y;
+            model[6] = d;
+
+            const struct agx3_compute_direct_grid grid = {
+               .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+               .size = {groups_x * 32, groups_y, d},
+               .local_size = {32, 1, 1},
+               .dimensions = d != 1 ? 3 : groups_y != 1 ? 2 : 1,
+            };
+            uint32_t host[11];
+            struct agx3_compute_dispatch_sink host_sink = {
+               .data = (uint8_t *)host,
+               .capacity = sizeof(host),
+               .length = 0,
+            };
+            CHECK(agx3_g17p_native_compute_dispatch_append_with_barrier(
+               &program, &grid, 0, &host_sink));
+            CHECK(host_sink.length == sizeof(host));
+            CHECK(memcmp(model, host, sizeof(host)) == 0);
+         }
+
+         /* Legacy G15 without spill-launch keeps word 0 unchanged on 1D grids. */
+         if (!spill) {
+            struct agx3_compute_program legacy = program;
+            legacy.g15_hal200_launch = false;
+            const struct agx3_compute_direct_grid grid_1d = {
+               .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+               .size = {32, 1, 1},
+               .local_size = {32, 1, 1},
+               .dimensions = 1,
+            };
+            uint32_t legacy_1d[11];
+            struct agx3_compute_dispatch_sink legacy_sink = {
+               .data = (uint8_t *)legacy_1d,
+               .capacity = sizeof(legacy_1d),
+               .length = 0,
+            };
+            CHECK(agx3_g17p_native_compute_dispatch_append_with_barrier(
+               &legacy, &grid_1d, 0, &legacy_sink));
+            CHECK(legacy_sink.length == sizeof(legacy_1d));
+            CHECK(legacy_1d[0] == tmpl[0]);
+            CHECK((legacy_1d[0] & UINT32_C(0x000e0000)) != 0);
+         }
+      }
+   }
+
+   return true;
+}
+
 static bool
 test_g17p_native_compute_join(void)
 {
@@ -1133,6 +1249,7 @@ main(void)
 {
    if (!test_prepare_and_launch() || !test_a18_pro_one_dimensional_launch() ||
        !test_g15_hal200_launch() ||
+       !test_g15_hal200_single_kick_launch() ||
        !test_g17p_native_compute_join() ||
        !test_g17p_prepared_indirect_template_matches_encoder() ||
        !test_g17g_native_compute_join() ||
