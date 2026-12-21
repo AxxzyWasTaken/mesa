@@ -97,10 +97,56 @@ take_scaled(nir_builder *b, const struct lower_address_options *options,
    }
 }
 
+static bool
+iand_offset_feeds_const_reassoc(nir_def *off_def, unsigned format_shift,
+                                unsigned max_shift)
+{
+   nir_foreach_use(use, off_def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->def.bit_size != 64)
+         continue;
+
+      nir_scalar other = {0};
+      if (alu->op == nir_op_iadd) {
+         unsigned other_idx = alu->src[0].src.ssa == off_def ? 1 : 0;
+         other = nir_scalar_chase_movs(nir_get_scalar(
+            alu->src[other_idx].src.ssa, alu->src[other_idx].swizzle[0]));
+      } else if ((alu->op == nir_op_ulea_agx || alu->op == nir_op_ilea_agx) &&
+                 alu->src[1].src.ssa == off_def) {
+         other = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+      } else {
+         continue;
+      }
+
+      if (!nir_scalar_is_alu(other) || nir_scalar_alu_op(other) != nir_op_iadd)
+         continue;
+
+      for (unsigned j = 0; j < 2; ++j) {
+         nir_scalar c = nir_scalar_chase_alu_src(other, j);
+         if (!nir_scalar_is_const(c))
+            continue;
+         uint64_t raw = nir_scalar_as_uint(c);
+         if (raw == 0)
+            continue;
+         uint32_t sh = MIN2((uint32_t)__builtin_ctzll(raw), max_shift);
+         if (sh >= format_shift && (raw >> sh) <= UINT16_MAX)
+            return true;
+      }
+   }
+   return false;
+}
+
 static void
 peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
                 nir_scalar *offset, uint8_t *shift, unsigned max_shift,
-                bool sign_extend, bool allow_byte_index, bool access_in_bounds)
+                bool sign_extend, bool allow_byte_index, bool access_in_bounds,
+                bool allow_iand_peel)
 {
    nir_scalar value = nir_scalar_chase_movs(*offset);
    if (!nir_scalar_is_alu(value))
@@ -114,6 +160,44 @@ peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
          take_scaled(b, options, value, nir_scalar_chase_alu_src(value, 0),
                      nir_scalar_as_uint(amount), sign_extend, allow_byte_index,
                      access_in_bounds, offset, shift);
+      return;
+   }
+
+   if (op == nir_op_iand) {
+      /* Algebraic simplification folds `(off >> k) << k` into `off & ~((1<<k)-1)`.
+       * When unscaled byte indices are not available (AGX2, and atomics), any
+       * 32-bit mask with `amount` trailing zero bits satisfies
+       * `ext(val) == ext(val >> amount) << amount` bit-for-bit across all 2^32
+       * inputs without wrapping, exposing `ushr(off, k)` to element-scaled
+       * addressing and subword load narrowing. */
+      if (!allow_iand_peel || (allow_byte_index && !sign_extend) ||
+          value.def->bit_size != 32)
+         return;
+
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar mask_s = nir_scalar_chase_alu_src(value, i);
+         if (!nir_scalar_is_const(mask_s))
+            continue;
+
+         const uint32_t mask = (uint32_t)nir_scalar_as_uint(mask_s);
+         if (mask == 0)
+            return;
+
+         const unsigned low_zeros = __builtin_ctz(mask);
+         const unsigned amount = MIN2(low_zeros, max_shift);
+         if (amount == 0 || amount >= 32)
+            return;
+
+         nir_scalar other = nir_scalar_chase_alu_src(value, 1 - i);
+         nir_def *v = (mask == (~0u << amount))
+                         ? nir_channel(b, other.def, other.comp)
+                         : nir_channel(b, value.def, value.comp);
+         *offset = nir_get_scalar(
+            sign_extend ? nir_ishr_imm(b, v, amount) : nir_ushr_imm(b, v, amount),
+            0);
+         *shift = amount;
+         return;
+      }
       return;
    }
 
@@ -159,8 +243,8 @@ strip_zero_shift(nir_scalar value)
 static bool
 peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
                  nir_scalar wide, nir_scalar *narrow, uint8_t *shift,
-                 unsigned max_shift, bool allow_byte_index,
-                 bool access_in_bounds)
+                 unsigned format_shift, unsigned max_shift,
+                 bool allow_byte_index, bool access_in_bounds)
 {
    wide = strip_zero_shift(wide);
    if (!nir_scalar_is_alu(wide) || nir_scalar_alu_op(wide) != nir_op_u2u64)
@@ -170,8 +254,11 @@ peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
    if (narrow->def->bit_size != 32)
       return false;
 
+   const bool allow_iand_peel =
+      options->byte_offsets ||
+      !iand_offset_feeds_const_reassoc(wide.def, format_shift, max_shift);
    peel_scaled_u32(b, options, narrow, shift, max_shift, false,
-                   allow_byte_index, access_in_bounds);
+                   allow_byte_index, access_in_bounds, allow_iand_peel);
    return true;
 }
 
@@ -1479,11 +1566,16 @@ match_base:
             uint8_t extra_shift = 0;
             if (op != nir_op_ulea_agx ||
                 !peel_u2u64_index(b, options, offset, &offset, &extra_shift,
-                                  max_shift - shift, allow_byte,
-                                  access_in_bounds))
+                                  format_shift, max_shift - shift, allow_byte,
+                                  access_in_bounds)) {
+               const bool allow_iand_peel =
+                  options->byte_offsets ||
+                  !iand_offset_feeds_const_reassoc(offset.def, format_shift,
+                                                   max_shift);
                peel_scaled_u32(b, options, &offset, &extra_shift,
                                max_shift - shift, op == nir_op_ilea_agx,
-                               allow_byte, access_in_bounds);
+                               allow_byte, access_in_bounds, allow_iand_peel);
+            }
 
             unsigned total_shift = shift + extra_shift;
             /* Only an unpeeled offset is the value the access extends. */
@@ -1516,7 +1608,7 @@ match_base:
             const bool allow_byte = byte_indices && !shift_must_match;
             nir_scalar term = nir_scalar_chase_alu_src(base, i);
             bool peeled = peel_u2u64_index(b, options, term, &narrow, &shift,
-                                           max_shift, allow_byte,
+                                           format_shift, max_shift, allow_byte,
                                            access_in_bounds);
             if (!peeled)
                peeled = peel_bounded_wide_index(b, options, term, &narrow,

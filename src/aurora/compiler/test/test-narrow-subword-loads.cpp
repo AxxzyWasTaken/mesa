@@ -317,3 +317,37 @@ TEST_F(NarrowSubwordLoads, RefusesMisalignedByteHalfwordShift)
       ralloc_free(b.shader);
    }
 }
+
+/* On AGX2 (byte_indices=false), packed byte loads `buf[off >> 2]` simplify to
+ * `load_global(base + u2u64(off & ~3))`. Verify address lowering peels the
+ * mask to `ushr(off, 2)` and subword narrowing turns it into an R8_UINT load
+ * indexed directly by `off`. */
+TEST_F(NarrowSubwordLoads, MaskedGlobalByteLoadLowersAndNarrowsWithoutByteIndices)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx2 masked byte load");
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *off = nir_load_subgroup_invocation(&b);
+   nir_def *addr =
+      nir_iadd(&b, base, nir_u2u64(&b, nir_iand_imm(&b, off, 0xfffffffcu)));
+   nir_def *word = nir_load_global(&b, 1, 32, addr,
+                                   .access = ACCESS_NON_WRITEABLE,
+                                   .align_mul = 4);
+   nir_def *shift = nir_iand_imm(&b, nir_ishl_imm(&b, off, 3), 31);
+   nir_def *val = nir_ubitfield_extract(&b, word, shift, nir_imm_int(&b, 8));
+   nir_store_global(&b, val, agx_test_load_preamble(&b, 1, 64, 8),
+                    .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_lower_address(b.shader, false, false, false));
+   ASSERT_TRUE(agx_nir_opt_narrow_subword_loads(b.shader));
+   nir_validate_shader(b.shader, "after agx2 masked byte load");
+
+   nir_intrinsic_instr *load = find_agx_load(b.shader);
+   ASSERT_NE(load, nullptr);
+   EXPECT_EQ(load->def.bit_size, 16u);
+   EXPECT_EQ(nir_intrinsic_format(load), PIPE_FORMAT_R8_UINT);
+   EXPECT_EQ(nir_intrinsic_base(load), 0u);
+   EXPECT_EQ(load->src[0].ssa, base);
+   EXPECT_EQ(load->src[1].ssa, off);
+   ralloc_free(b.shader);
+}
