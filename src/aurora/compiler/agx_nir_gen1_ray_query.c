@@ -1669,15 +1669,26 @@ gen1_rq_find_or_add_query(struct util_dynarray *queries,
 }
 
 /* Emit the dispatch/warp-uniform SCS setup (context header 0x6000..0x6068 and
- * constant warp save-area words 256..288) once under a single `nir_elect(1)`.
+ * constant warp save-area words 256..288) once under a single subgroup leader check.
  * Either hoisted once before all launches sharing a dominating non-zero AS, or
  * emitted lazily inside `if (valid_bounds)` on a thread's first launch. */
+/* Emit an AGX-native subgroup leader check instead of nir_intrinsic_elect.
+ * GS and TES defer ray-query lowering until after agx_preprocess_nir*(), when
+ * agx_nir_lower_subgroups_for_target() has already run, so leaving a generic
+ * nir_intrinsic_elect would reach agx_emit_intrinsic() unlowered.
+ */
+static nir_def *
+gen1_rq_elect(nir_builder *b)
+{
+   return nir_ieq_imm(b, nir_load_active_subgroup_invocation_agx(b, 16), 0);
+}
+
 static void
 gen1_rq_emit_warp_init(nir_builder *b,
                        const struct agx_gen1_ray_query_layout *layout,
                        bool fragment)
 {
-   nir_push_if(b, nir_elect(b, 1));
+   nir_push_if(b, gen1_rq_elect(b));
    if (layout->context_uniform) {
       nir_def *context =
          nir_load_preamble(b, 1, 64, .base = layout->context_uniform);
@@ -1862,7 +1873,7 @@ gen1_rq_emit_launch(nir_builder *b,
          nir_iand_imm(b, ray_mask, 255), nir_imm_int(b, 0)),
          query, lane, .base = layout->candidates ? 8320 : 1792, .component = 3);
    /* Native Gen1 publishes {0,1} to the saved warp context before launch. */
-   nir_push_if(b, nir_elect(b, 1));
+   nir_push_if(b, gen1_rq_elect(b));
    nir_store_scs_uniform_agx(b, nir_imm_ivec2(b, 0, 1), savebase, saveindex,
       .base = 256, .format = PIPE_FORMAT_R32_UINT, .component = 2);
    nir_pop_if(b, NULL);

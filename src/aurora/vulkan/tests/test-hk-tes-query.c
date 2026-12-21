@@ -6,7 +6,9 @@
 #include "hk_native_vertex_template.h"
 #include "hk_nir_lower_tes_rq.h"
 #include "aurora/lib/agx_vdm_state_update_core.h"
+#include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/lib/agx_uvs.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/nir/poly_nir.h"
@@ -81,6 +83,7 @@ check_descriptor(bool push, unsigned set, unsigned binding, bool hardware)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          CHECK(!nir_intrinsic_is_ray_query(intr->intrinsic));
+         CHECK(intr->intrinsic != nir_intrinsic_elect);
          CHECK(intr->intrinsic != nir_intrinsic_load_vulkan_descriptor);
          if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
             CHECK(nir_intrinsic_desc_set(intr) == set);
@@ -162,6 +165,7 @@ check_variant_context(bool hardware, bool null_as)
       .launch_header = 0x210000, .instance_traversal = true,
       .candidates = true, .graphics_stage = true, .compute_kernel = true,
    };
+   agx_preprocess_nir_g17p(b.shader);
    CHECK(hk_nir_lower_tes_variant(b.shader, hardware, &rq_layout));
    CHECK(b.shader->info.ray_queries == 0);
    CHECK(b.shader->info.stage ==
@@ -176,6 +180,7 @@ check_variant_context(bool hardware, bool null_as)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          CHECK(!nir_intrinsic_is_ray_query(intr->intrinsic));
+         CHECK(intr->intrinsic != nir_intrinsic_elect);
          if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
             ++intersections;
             before_first_query = false;
@@ -230,6 +235,47 @@ check_variant_context(bool hardware, bool null_as)
       CHECK(stores == 1);
    }
    nir_validate_shader(b.shader, "TES query variant context");
+   if (!null_as) {
+      if (!hardware) {
+         b.shader->info.stage = MESA_SHADER_COMPUTE;
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+      } else {
+         b.shader->info.stage = MESA_SHADER_VERTEX;
+         nir_shader_gather_info(b.shader, b.impl);
+         struct agx_unlinked_uvs_layout uvs = {0};
+         agx_nir_lower_uvs(b.shader, &uvs, false, false, -1);
+      }
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_vertex_param_buffer_poly ||
+                intr->intrinsic == nir_intrinsic_load_tess_param_buffer_poly) {
+               nir_builder lb = nir_builder_at(nir_before_instr(instr));
+               nir_def *p = nir_load_preamble(&lb, 1, 64, .base = 176);
+               nir_def_replace(&intr->def, p);
+            } else if (!hardware &&
+                       intr->intrinsic == nir_intrinsic_store_output) {
+               /* Software TES hands VARYING_SLOT_PRIMITIVE_ID to the later
+                * poly_nir_lower_vs_before_gs pass; drop it for standalone
+                * backend compilation of the lowered ray-query kernel. */
+               nir_instr_remove(instr);
+            }
+         }
+      }
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+   }
    ralloc_free(b.shader);
 }
 

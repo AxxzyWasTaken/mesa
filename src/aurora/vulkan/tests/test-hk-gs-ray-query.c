@@ -3,6 +3,7 @@
  */
 #include "hk_nir_lower_gs.h"
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "nir_builder.h"
 #include "poly/nir/poly_nir.h"
@@ -1047,6 +1048,110 @@ check_independent_fallback_unroll_mismatch(void)
    return true;
 }
 
+static bool
+check_no_unlowered_elect(nir_shader *nir)
+{
+   if (!nir)
+      return true;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            CHECK(nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_elect);
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+check_gen1_gs_rq_compile_g17p(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "GS Gen1 RQ G17P compile");
+   b.shader->info.io_lowered = true;
+   b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
+   b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
+   b.shader->info.gs.vertices_in = 1;
+   b.shader->info.gs.vertices_out = 1;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_variable *query =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   query->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, query)->def;
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+      nir_imm_int64(&b, 0x10004000100ull), .align_mul = 8);
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, 0), nir_imm_int(&b, 255),
+      nir_imm_vec3(&b, 0, 0, 0), nir_imm_float(&b, 0),
+      nir_imm_vec3(&b, 0, 0, -1), nir_imm_float(&b, 9));
+   nir_def *hit = nir_rq_proceed(&b, 1, rq);
+   nir_if *nif = nir_push_if(&b, hit);
+   nir_store_output(&b, nir_vec4(&b, nir_b2f32(&b, hit), nir_imm_float(&b, 0),
+                                 nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   nir_emit_vertex(&b, 0);
+   nir_pop_if(&b, nif);
+   nir_shader_gather_info(b.shader, b.impl);
+   agx_preprocess_nir_g17p(b.shader);
+
+   const struct agx_gen1_ray_query_layout rq_layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164, .as_table_first = 1,
+      .launch_header = 0x210000, .instance_traversal = true,
+      .candidates = true, .graphics_stage = true, .compute_kernel = true,
+   };
+   nir_shader *count = NULL, *rast = NULL, *pre = NULL;
+   struct poly_gs_info info;
+   CHECK(hk_nir_lower_gs(b.shader, &count, &rast, &pre, &info, &rq_layout,
+                         HK_GS_RAY_QUERY_NONE, POLY_GS_SIDE_EFFECTS_REPLAY,
+                         NULL, false));
+   CHECK(check_no_unlowered_elect(b.shader));
+   CHECK(check_no_unlowered_elect(count));
+   CHECK(check_no_unlowered_elect(rast));
+   CHECK(check_no_unlowered_elect(pre));
+
+   CHECK(rast != NULL);
+   b.shader->info.stage = MESA_SHADER_COMPUTE;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_geometry_param_buffer_poly ||
+             intr->intrinsic == nir_intrinsic_load_vertex_param_buffer_poly) {
+            nir_builder lb = nir_builder_at(nir_before_instr(instr));
+            nir_def *p = nir_load_preamble(&lb, 1, 64, .base = 176);
+            nir_def_replace(&intr->def, p);
+         }
+      }
+   }
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+      .no_preamble = true,
+      .has_scratch = true,
+   };
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   CHECK(part.info.uses_ray_traversal && part.info.main_size);
+   free(part.binary);
+
+   printf("GS Gen1 RQ G17P compile: PASS\n");
+   ralloc_free(b.shader);
+   ralloc_free(count);
+   ralloc_free(rast);
+   ralloc_free(pre);
+   return true;
+}
+
 int
 main(void)
 {
@@ -1085,6 +1190,7 @@ main(void)
    valid &= check_independent_fallback_barrier();
    valid &= check_independent_fallback_quad_ballot();
    valid &= check_independent_fallback_unroll_mismatch();
+   valid &= check_gen1_gs_rq_compile_g17p();
    glsl_type_singleton_decref();
    return valid ? 0 : 1;
 }

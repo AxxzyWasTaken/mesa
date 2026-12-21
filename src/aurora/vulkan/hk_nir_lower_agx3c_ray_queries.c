@@ -1294,7 +1294,11 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 
    /* Unconditionally initialize this clique's 48-byte query descriptor at
     * s2 +0x100. */
-   nir_push_if(b, nir_elect(b, 1));
+   /* Use AGX-native subgroup leader check so post-preprocess GS/TES lowering
+    * never leaves an unlowered nir_intrinsic_elect for agx_emit_intrinsic().
+    */
+   nir_push_if(b,
+               nir_ieq_imm(b, nir_load_active_subgroup_invocation_agx(b, 16), 0));
    {
       nir_def *desc_at =
          nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, lane, 5), 48), 0x6100u);
