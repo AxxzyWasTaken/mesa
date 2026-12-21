@@ -282,12 +282,23 @@ load_speculatable(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static nir_def *
-load_root(nir_builder *b, unsigned num_components, unsigned bit_size,
-          nir_def *offset, unsigned align)
+load_root_ex(nir_builder *b, unsigned num_components, unsigned bit_size,
+             nir_def *offset, unsigned align, bool can_speculate)
 {
    nir_def *addr = nir_iadd(b, nir_load_root_agx(b), nir_u2u64(b, offset));
 
-   return load_speculatable(b, num_components, bit_size, addr, align);
+   if (can_speculate)
+      return load_speculatable(b, num_components, bit_size, addr, align);
+
+   return nir_load_global_constant(b, num_components, bit_size, addr,
+                                   .align_mul = align);
+}
+
+static nir_def *
+load_root(nir_builder *b, unsigned num_components, unsigned bit_size,
+          nir_def *offset, unsigned align)
+{
+   return load_root_ex(b, num_components, bit_size, offset, align, true);
 }
 
 static bool
@@ -315,6 +326,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
 
    b->cursor = nir_before_instr(&load->instr);
 
+   const bool can_speculate = ctx->soft_fault || nir_src_is_const(load->src[0]);
    nir_def *constant_data =
       load_root(b, 1, 64, nir_imm_int(b, root_offset), 8);
    nir_def *offset = nir_iadd_imm(b, load->src[0].ssa, base);
@@ -323,7 +335,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
       b, load->def.num_components, load->def.bit_size, addr,
       .align_mul = nir_intrinsic_align_mul(load),
       .align_offset = nir_intrinsic_align_offset(load),
-      .access = ACCESS_CAN_SPECULATE);
+      .access = can_speculate ? ACCESS_CAN_SPECULATE : 0);
 
    nir_def_rewrite_uses(&load->def, data);
 
@@ -456,6 +468,10 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
       (map_address || ssbo_64bit) ? 4 : num_components;
    const unsigned load_bit_size = ssbo_64bit ? 32 : bit_size;
 
+   const bool can_speculate =
+      ctx->soft_fault || ctx->clamp_desc_array_bounds ||
+      nir_def_is_const(index);
+
    if (ctx->clamp_desc_array_bounds)
       index = clamp_desc_array_index(b, index, binding_layout->array_size);
 
@@ -487,7 +503,8 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
       if (binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
           ctx->ssbo_addr_format == nir_address_format_64bit_global) {
          assert(num_components == 1 && bit_size == 64);
-         nir_def *desc = load_root(b, 1, 64, root_desc_offset, 16);
+         nir_def *desc =
+            load_root_ex(b, 1, 64, root_desc_offset, 16, can_speculate);
          if (buffer_binding || always_valid) {
             nir_intrinsic_instr *desc_intr = nir_def_as_intrinsic(desc);
             nir_intrinsic_set_access(
@@ -501,7 +518,8 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
       assert((ssbo_64bit ? num_components == 4 && bit_size == 64
                          : num_components == (map_address ? 5 : 4) &&
                               bit_size == 32));
-      nir_def *desc = load_root(b, 4, 32, root_desc_offset, 16);
+      nir_def *desc =
+         load_root_ex(b, 4, 32, root_desc_offset, 16, can_speculate);
       if (buffer_binding || always_valid) {
          nir_intrinsic_instr *desc_intr = nir_def_as_intrinsic(desc);
          nir_intrinsic_set_access(
@@ -514,7 +532,8 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          nir_def *root_size_offset = nir_iadd_imm(
             b, nir_amul_imm(b, index, sizeof(uint64_t)),
             hk_root_descriptor_offset(dynamic_buffer_sizes));
-         nir_def *size64 = load_root(b, 1, 64, root_size_offset, 8);
+         nir_def *size64 =
+            load_root_ex(b, 1, 64, root_size_offset, 8, can_speculate);
          if (buffer_binding || always_valid) {
             nir_intrinsic_instr *size_intr = nir_def_as_intrinsic(size64);
             nir_intrinsic_set_access(
@@ -608,14 +627,17 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
           ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
          (static_set_valid || soft_fault_db_valid);
 
+      const enum gl_access_qualifier desc_access =
+         (can_speculate ? ACCESS_CAN_SPECULATE : 0) |
+         (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
+         (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0);
+
       nir_def *desc;
       nir_def *set_addr = nir_load_descriptor_set_agx(b, set);
       desc = nir_load_global_constant_offset(
          b, load_components, load_bit_size, set_addr, desc_ubo_offset,
          .align_mul = desc_align_mul, .align_offset = desc_align_offset,
-         .access = ACCESS_CAN_SPECULATE |
-                   (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
-                   (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+         .access = desc_access);
 
       if (ssbo_64bit) {
          assert(num_components == 4 && bit_size == 64);
@@ -632,9 +654,7 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
                             offsetof(struct hk_storage_buffer_address, size64)),
                .align_mul = size_align_mul,
                .align_offset = size_align_offset,
-               .access = ACCESS_CAN_SPECULATE |
-                         (always_valid ? ACCESS_BUFFER_DESCRIPTOR_AGX : 0) |
-                         (buffer_binding ? ACCESS_BUFFER_BINDING_AGX : 0));
+               .access = desc_access);
          } else {
             size64 = nir_u2u64(b, nir_channel(b, desc, 2));
          }
@@ -790,11 +810,12 @@ lower_load_push_constant(nir_builder *b, nir_intrinsic_instr *load,
 
    b->cursor = nir_before_instr(&load->instr);
 
+   const bool can_speculate = ctx->soft_fault || nir_src_is_const(load->src[0]);
    nir_def *offset =
       nir_iadd_imm(b, load->src[0].ssa, push_region_offset + base);
 
-   nir_def *val = load_root(b, load->def.num_components, load->def.bit_size,
-                            offset, load->def.bit_size / 8);
+   nir_def *val = load_root_ex(b, load->def.num_components, load->def.bit_size,
+                               offset, load->def.bit_size / 8, can_speculate);
 
    nir_def_rewrite_uses(&load->def, val);
 
@@ -2578,11 +2599,14 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_address_format_64bit_global: {
       nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
       nir_def *offset = nir_channel(b, addr, 3);
+      const bool can_speculate =
+         ctx->soft_fault || nir_scalar_is_const(nir_scalar_resolved(offset, 0));
       /* Mask off the binding stride */
       base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
       desc = nir_load_global_constant_offset(
          b, 1, 64, base, offset, .align_mul = 16, .align_offset = 0,
-         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+         .access = (can_speculate ? ACCESS_CAN_SPECULATE : 0) |
+                   ACCESS_BUFFER_BINDING_AGX);
       nir_def_rewrite_uses(&intrin->def, desc);
       return true;
    }
@@ -2590,13 +2614,17 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_address_format_64bit_global_64bit_offset: {
       nir_def *base = nir_channel(b, addr, 0);
       nir_def *offset = nir_channel(b, addr, 2);
+      const bool can_speculate =
+         ctx->soft_fault || nir_scalar_is_const(nir_scalar_resolved(offset, 0));
+      const enum gl_access_qualifier acc =
+         (can_speculate ? ACCESS_CAN_SPECULATE : 0) | ACCESS_BUFFER_BINDING_AGX;
       nir_def *dyn_size_base = nir_channel(b, addr, 3);
       nir_def *stride = nir_u2u32(b, nir_ushr_imm(b, base, 56));
       /* Mask off the binding stride */
       base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
       desc = nir_load_global_constant_offset(
          b, 4, 32, base, nir_u2u32(b, offset), .align_mul = 16, .align_offset = 0,
-         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+         .access = acc);
 
       nir_def *is_dyn = nir_ine_imm(b, dyn_size_base, 0);
       nir_def *size64_base = nir_bcsel(b, is_dyn, dyn_size_base, base);
@@ -2607,7 +2635,7 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
       nir_def *size64 = nir_load_global_constant_offset(
          b, 1, 64, size64_base, nir_u2u32(b, size64_offset),
          .align_mul = 8, .align_offset = 0,
-         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+         .access = acc);
       nir_def *has_size64 = nir_ior(
          b, is_dyn,
          nir_ige_imm(b, stride, sizeof(struct hk_storage_buffer_address)));
@@ -2661,11 +2689,14 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_address_format_64bit_global_32bit_offset_map: {
       nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
       nir_def *offset = nir_channel(b, addr, 3);
+      const bool can_speculate =
+         ctx->soft_fault || nir_scalar_is_const(nir_scalar_resolved(offset, 0));
       /* Mask off the binding stride */
       base = nir_iand_imm(b, base, BITFIELD64_MASK(56));
       desc = nir_load_global_constant_offset(
          b, 4, 32, base, offset, .align_mul = 16, .align_offset = 0,
-         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_BINDING_AGX);
+         .access = (can_speculate ? ACCESS_CAN_SPECULATE : 0) |
+                   ACCESS_BUFFER_BINDING_AGX);
       break;
    }
 
