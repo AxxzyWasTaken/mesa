@@ -13908,7 +13908,6 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    const bool lower_agx3_robust_fetches =
       agx_chip_agx3_path(dev->dev.chip) &&
       !native_robust_images &&
-      !hw_txf_bounds &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
 
    if (agx_chip_descriptor_generation(dev->dev.chip) == 9) {

@@ -6458,6 +6458,76 @@ test_g17c_txf_layer_saturation(void)
    return true;
 }
 
+static bool
+test_gen9_hw_txf_bounds(void)
+{
+   /* Gen9 with HW_TXF_BOUNDS relies on hardware for spatial coordinates and
+    * missing-alpha one, while retaining software bounds for non-zero array
+    * layers, non-zero LODs, and multisample indices:
+    * 0: 2D lod=0 -> no descriptor loads or bcsels.
+    * 1: 2D array lod=0, static layer=0 -> no descriptor loads or bcsels.
+    * 2: 2D array lod=0, runtime layer -> layer check + bcsel + umin 65535.
+    * 3: 2D runtime lod -> levels check + bcsel.
+    * 4: 2D_MS_ARRAY runtime sample & layer -> sample + layer checks + bcsels. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      const bool is_ms = mode == 4;
+      const bool is_array = mode == 1 || mode == 2 || mode == 4;
+      const bool runtime = mode == 3 || mode == 4;
+      nir_shader *nir =
+         build_cs_texel_fetch_case(is_ms, is_array, 0, runtime, 0);
+
+      if (mode == 1) {
+         /* Replace runtime layer component with constant 0. */
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               int cidx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+               b.cursor = nir_before_instr(instr);
+               nir_def *c = tex->src[cidx].src.ssa;
+               c = nir_vector_insert_imm(&b, c, nir_imm_int(&b, 0), 2);
+               nir_src_rewrite(&tex->src[cidx].src, c);
+            }
+         }
+      }
+
+      agx_nir_lower_texture_with_buffer_metadata(
+         nir, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
+
+      unsigned fetches = 0, bcsels = 0, desc_loads = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if ((tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
+                   nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0)
+                  fetches++;
+            } else if (instr->type == nir_instr_type_alu) {
+               if (nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  bcsels++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global_constant)
+                  desc_loads++;
+            }
+         }
+      }
+
+      const bool ok =
+         (mode == 0 || mode == 1)
+            ? (fetches == 1 && bcsels == 0 && desc_loads == 0)
+            : (fetches == 1 && bcsels >= 2 && desc_loads > 0);
+      ralloc_free(nir);
+      if (!ok)
+         return false;
+   }
+
+   return true;
+}
+
 static nir_shader *
 build_cs_sampled_storage(unsigned mode)
 {
@@ -12252,6 +12322,7 @@ main(int argc, char **argv)
    RUN(test_agx3b_quadrant_fold);
    RUN(test_agx3_graphics_costs);
    RUN(test_g17c_txf_layer_saturation);
+   RUN(test_gen9_hw_txf_bounds);
    RUN(test_agx3_tiny_push_vertex_preamble_inlined);
    RUN(test_agx3_vertex_set_pointer_uniform_halfs);
    RUN(test_agx3_packed_byte_word_tile_store);

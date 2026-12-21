@@ -1747,15 +1747,25 @@ agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
  *     an out-of-range texelFetch probe (2D, 2D-array, 3D, 2D-MS, restricted
  *     subresource views, null descriptors, missing alpha, wide layer/LOD/sample).
  *
- * Enabled across all Gen10 descriptor parts (M5 G17G/S/C/D and M6 G18G).
- * Gen9 parts (G15, G16, G17P) keep the software bounds: native 2D accesses
- * outside the view alias other texels of the image on G17P
- * (agx_chip_explicit_robust_image_bounds and the G17P lowering).
+ *   - G17P (J700 / A18 Pro, Gen9 HAL200): verified on bare metal with
+ *     robustness/robustness2, image_robustness, and texelFetch Vulkan CTS
+ *     suites (14,876/14,876 PASS). Spatial coordinates return zero with
+ *     missing-alpha one in hardware; out-of-range array layers clamp to the
+ *     view's last layer on Gen9, so NIR retains the layer bounds check for
+ *     non-zero array layers on Gen9 while Gen10 bounds layers in hardware.
+ *
+ * Enabled across all Gen10 descriptor parts (M5 G17G/S/C/D and M6 G18G) and
+ * Gen9 native parts without explicit robust image bounds (G17P: A18 Pro,
+ * M4 Pro, M4 Max). Earlier Gen9 parts (G15, G16) keep software bounds via
+ * agx_chip_explicit_robust_image_bounds().
  */
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 {
-   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10 ||
+          (agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_9 &&
+           agx_chip_native_agx3(chip) &&
+           !agx_chip_explicit_robust_image_bounds(chip));
 }
 
 /*

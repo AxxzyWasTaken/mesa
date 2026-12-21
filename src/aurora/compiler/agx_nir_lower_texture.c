@@ -1942,42 +1942,84 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
                            coord);
       }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf &&
-              (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+              (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+               tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
                tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
-              has_nonzero_lod(tex) &&
               nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 &&
               !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
-      /* Spatial coordinates and saturated 16-bit array layers are bounded in
-       * hardware, but an out-of-range LOD (including 65536/-65536 saturated
-       * to 0xFFFF before 16-bit narrowing) must be checked against the view's
-       * mip count and clamped to a safe hardware level. */
-      nir_src *lod_src =
-         &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src;
-      nir_def *lod = nir_u2u32(b, lod_src->ssa);
-      nir_def *levels = nir_build_texture_query(
-         b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
-      g17p_txf_oob = nir_uge(b, lod, levels);
-      if (g17p_txf_zero_oob)
-         g17p_txf_oob = g17p_txf_oob
-               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
-               : g17p_txf_zero_oob;
-      nir_src_rewrite(lod_src,
-                      nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
+      /* Spatial coordinates are bounded in hardware. On Gen9, an out-of-range
+       * array layer clamps to the view's last layer instead of returning zero,
+       * so check non-zero array layers against the view's layer count. */
+      g17p_txf_handled = true;
+      const bool check_layer =
+         gen9 && tex->is_array &&
+         !nir_scalar_is_zero(
+            nir_scalar_resolved(coord, tex->coord_components - 1));
+      if (check_layer) {
+         const unsigned lc = tex->coord_components - 1;
+         nir_def *size = txf_texture_size(b, tex);
+         g17p_txf_oob =
+            nir_uge(b, nir_channel(b, coord, lc), nir_channel(b, size, lc));
+      }
+      if (has_nonzero_lod(tex)) {
+         /* Out-of-range LOD (including 65536/-65536 saturated to 0xFFFF before
+          * 16-bit narrowing) must be checked against the view's mip count and
+          * clamped to a safe hardware level. */
+         nir_src *lod_src =
+            &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src;
+         nir_def *lod = nir_u2u32(b, lod_src->ssa);
+         nir_def *levels = nir_build_texture_query(
+            b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+         nir_def *oob_lod = nir_uge(b, lod, levels);
+         g17p_txf_oob =
+            g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_lod) : oob_lod;
+         if (g17p_txf_zero_oob)
+            g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
+         nir_src_rewrite(lod_src,
+                         nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
+      } else if (g17p_txf_oob && g17p_txf_zero_oob) {
+         g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
+      }
+      if (check_layer && g17p_txf_oob) {
+         const unsigned lc = tex->coord_components - 1;
+         coord = nir_vector_insert_imm(
+            b, coord,
+            nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, coord->bit_size),
+                      nir_channel(b, coord, lc)),
+            lc);
+      }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf_ms && ms_idx &&
               !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
-      /* Check the saturated sample index against the view's sample count and
-       * clamp invalid sample indices to 0 before packing so hardware never
-       * fetches an invalid sample and robustImageAccess2 returns zero / alpha
-       * one. */
+      /* Check the saturated sample index (and on Gen9, non-zero array layer)
+       * against the view bounds so hardware never fetches an invalid sample
+       * or clamped layer and robustImageAccess2 returns zero / alpha one. */
+      g17p_txf_handled = true;
       nir_def *sample = nir_u2u32(b, ms_idx);
       nir_def *samples = nir_build_texture_query(
          b, tex, nir_texop_texture_samples, 1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, sample, samples);
+      const bool check_layer =
+         gen9 && tex->is_array &&
+         !nir_scalar_is_zero(
+            nir_scalar_resolved(coord, tex->coord_components - 1));
+      if (check_layer) {
+         const unsigned lc = tex->coord_components - 1;
+         nir_def *size = txf_texture_size(b, tex);
+         g17p_txf_oob = nir_ior(
+            b, g17p_txf_oob,
+            nir_uge(b, nir_channel(b, coord, lc), nir_channel(b, size, lc)));
+      }
       if (g17p_txf_zero_oob)
-         g17p_txf_oob = g17p_txf_oob
-               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
-               : g17p_txf_zero_oob;
+         g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
       ms_idx = nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, 16), ms_idx);
+      if (check_layer) {
+         const unsigned lc = tex->coord_components - 1;
+         coord = nir_vector_insert_imm(
+            b, coord,
+            nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, coord->bit_size),
+                      nir_channel(b, coord, lc)),
+            lc);
+      }
    }
 
    /* Without image robustness an out-of-range layer only has to stay memory
@@ -4024,10 +4066,13 @@ agx_nir_lower_texture_with_buffer_metadata(nir_shader *s, unsigned generation,
                                            uint64_t sparse_ro_offset,
                                            bool sparse_buffer_residency)
 {
-   /* hk's image robustness covers both formatless loads and texel fetches. */
+   /* hk's image robustness covers both formatless loads and texel fetches.
+    * When HW_TXF_BOUNDS is set, texel fetches use the hardware-bounded path
+    * while formatless image loads still retain their Gen9 software bounds. */
+   const bool hw_txf_bounds = generation & AGX_NIR_TEXTURE_HW_TXF_BOUNDS;
    return lower_texture(s, generation, true, robust_formatless_images,
-                        robust_formatless_images, sparse_ro_offset,
-                        sparse_buffer_residency, NULL);
+                        robust_formatless_images && !hw_txf_bounds,
+                        sparse_ro_offset, sparse_buffer_residency, NULL);
 }
 
 bool
