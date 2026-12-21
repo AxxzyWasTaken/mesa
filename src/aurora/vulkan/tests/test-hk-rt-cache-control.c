@@ -965,7 +965,8 @@ test_rt_pipeline_optimizations(void)
 
       /* Inspect NIR intrinsics for Opt 1, Opt 3, and Opt 4. */
       unsigned rq_unused_loads = 0, rq_cand_type_loads = 0;
-      unsigned rq_sbt_loads = 0, rq_sbt_guarded = 0;
+      unsigned rq_sbt_loads = 0, rq_sbt_guarded = 0, rq_sbt_live = 0;
+      unsigned rq_sbt_dont_flatten = 0, rq_sbt_fused_global = 0;
       unsigned scratch_ops = 0, reorder_sbt_loads = 0;
       nir_function_impl *impl = nir_shader_get_entrypoint(captured_nir);
       nir_foreach_block(block, impl) {
@@ -994,9 +995,33 @@ test_rt_pipeline_optimizations(void)
                   rq_unused_loads++;
                if (v == nir_ray_query_value_intersection_instance_sbt_index) {
                   rq_sbt_loads++;
+                  const bool is_live = !list_is_empty(&intr->def.uses);
+                  if (is_live)
+                     rq_sbt_live++;
                   if (block->cf_node.parent &&
-                      block->cf_node.parent->type == nir_cf_node_if)
+                      block->cf_node.parent->type == nir_cf_node_if) {
                      rq_sbt_guarded++;
+                     nir_if *nif = nir_cf_node_as_if(block->cf_node.parent);
+                     if (nif->control == nir_selection_control_dont_flatten) {
+                        rq_sbt_dont_flatten++;
+                        if (is_live) {
+                           bool has_sbt_load = false;
+                           nir_foreach_block_in_cf_node(sb, &nif->cf_node) {
+                              nir_foreach_instr(si, sb) {
+                                 if (si->type != nir_instr_type_intrinsic)
+                                    continue;
+                                 nir_intrinsic_instr *sintr =
+                                    nir_instr_as_intrinsic(si);
+                                 if (sintr->intrinsic ==
+                                     nir_intrinsic_load_global_constant)
+                                    has_sbt_load = true;
+                              }
+                           }
+                           if (has_sbt_load)
+                              rq_sbt_fused_global++;
+                        }
+                     }
+                  }
                }
             }
          }
@@ -1005,6 +1030,8 @@ test_rt_pipeline_optimizations(void)
       CHECK(rq_unused_loads == 0);
       CHECK(rq_cand_type_loads == 0);
       CHECK(rq_sbt_loads > 0 && rq_sbt_guarded == rq_sbt_loads);
+      CHECK(rq_sbt_dont_flatten == rq_sbt_loads);
+      CHECK(rq_sbt_live > 0 && rq_sbt_fused_global == rq_sbt_live);
       CHECK(scratch_ops == 0);
 
       /* Constant miss SBT load must be hoisted into a top-level uniform if

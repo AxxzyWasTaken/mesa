@@ -608,7 +608,8 @@ hk_load_hit_sbt_entry(nir_builder *b, struct hk_rt_compiler *compiler,
       return hk_load_sbt_entry(b, sbt_index, HK_RT_CMD_HIT_ADDRESS);
 
    compiler->used_single_hit = true;
-   nir_push_if(b, nir_load_var(b, state->single_hit));
+   nir_if *nif = nir_push_if(b, nir_load_var(b, state->single_hit));
+   nif->control = nir_selection_control_dont_flatten;
    nir_def *fast_val = nir_load_var(b, state->hit_base_value);
    nir_def *fast_ptr = nir_load_var(b, state->hit_base_record_ptr);
    nir_push_else(b, NULL);
@@ -1753,7 +1754,9 @@ hk_rt_native_load_sbt_index(nir_builder *b, struct hk_rt_compiler *compiler,
    const bool guard_single_hit = skip_sbt_on_single_hit && state->single_hit;
    if (guard_single_hit) {
       compiler->used_single_hit = true;
-      nir_push_if(b, nir_inot(b, nir_load_var(b, state->single_hit)));
+      nir_if *nif =
+         nir_push_if(b, nir_inot(b, nir_load_var(b, state->single_hit)));
+      nif->control = nir_selection_control_dont_flatten;
    }
    nir_def *sbt_geo = preloaded_geo;
    if (!sbt_geo) {
@@ -1770,6 +1773,41 @@ hk_rt_native_load_sbt_index(nir_builder *b, struct hk_rt_compiler *compiler,
       return preloaded_geo;
    }
    return sbt_geo;
+}
+
+/* Resolve the hit SBT entry for native traversal in a single uniform
+ * single_hit branch (marked dont_flatten so agx_nir_opt_flatten_loads does not
+ * speculatively issue both the instance SBT index load and the hit SBT load
+ * when single_hit is true). */
+static struct hk_sbt_entry
+hk_rt_native_load_hit_sbt_entry(nir_builder *b, struct hk_rt_compiler *compiler,
+                                nir_def *q, bool committed,
+                                nir_def **out_geo)
+{
+   struct hk_rt_shader_state *state = &compiler->state;
+   if (!state->single_hit) {
+      *out_geo = hk_rt_native_load_sbt_index(b, compiler, q, committed, false,
+                                             NULL);
+      return hk_load_sbt_entry(b, nir_load_var(b, state->sbt_index),
+                               HK_RT_CMD_HIT_ADDRESS);
+   }
+
+   compiler->used_single_hit = true;
+   *out_geo = NULL;
+   nir_if *nif = nir_push_if(b, nir_load_var(b, state->single_hit));
+   nif->control = nir_selection_control_dont_flatten;
+   nir_def *fast_val = nir_load_var(b, state->hit_base_value);
+   nir_def *fast_ptr = nir_load_var(b, state->hit_base_record_ptr);
+   nir_push_else(b, NULL);
+   hk_rt_native_load_sbt_index(b, compiler, q, committed, false, NULL);
+   struct hk_sbt_entry dyn =
+      hk_load_sbt_entry(b, nir_load_var(b, state->sbt_index),
+                        HK_RT_CMD_HIT_ADDRESS);
+   nir_pop_if(b, nif);
+   return (struct hk_sbt_entry){
+      .value = nir_if_phi(b, fast_val, dyn.value),
+      .shader_record_ptr = nir_if_phi(b, fast_ptr, dyn.shader_record_ptr),
+   };
 }
 
 /* Load only the native hit-state fields in `used_fields` from the ray query.
@@ -1974,12 +2012,11 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_push_loop(b);
       nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
       {
-         nir_def *sbt_geo =
-            hk_rt_native_load_sbt_index(b, compiler, q, false, true, NULL);
          nir_store_var(b, state->terminate,
             nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
-         struct hk_sbt_entry hit_entry = hk_load_hit_sbt_entry(
-            b, compiler, nir_load_var(b, state->sbt_index));
+         nir_def *sbt_geo = NULL;
+         struct hk_sbt_entry hit_entry =
+            hk_rt_native_load_hit_sbt_entry(b, compiler, q, false, &sbt_geo);
          nir_store_var(b, state->accept, nir_imm_true(b), 1);
          struct hk_rt_stage_call calls[compiler->pipeline->group_count];
          const unsigned count = hk_rt_collect_stage_calls(
@@ -2020,12 +2057,11 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
             .ray_query_value = nir_ray_query_value_intersection_type);
          nir_def *best = nir_rq_load(b, 1, 32, q, .committed = true,
             .ray_query_value = nir_ray_query_value_intersection_t);
-         nir_def *sbt_geo =
-            hk_rt_native_load_sbt_index(b, compiler, q, false, true, NULL);
          nir_store_var(b, state->terminate,
             nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
-         struct hk_sbt_entry hit_entry = hk_load_hit_sbt_entry(
-            b, compiler, nir_load_var(b, state->sbt_index));
+         nir_def *sbt_geo = NULL;
+         struct hk_sbt_entry hit_entry =
+            hk_rt_native_load_hit_sbt_entry(b, compiler, q, false, &sbt_geo);
          nir_store_var(b, state->shader_record_ptr, hit_entry.shader_record_ptr, 1);
          nir_push_if(b, nir_ieq_imm(b, candidate_type, 1));
          {
@@ -2125,10 +2161,9 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
           * hit fields lazily inside its matched branch so null-CHIT groups and
           * simpler closest-hit stages skip unused hit-state loads and keep
           * hit-state live ranges strictly inside the matched stage. */
-         nir_def *sbt_geo =
-            hk_rt_native_load_sbt_index(b, compiler, q, true, true, NULL);
+         nir_def *sbt_geo = NULL;
          struct hk_sbt_entry chit_entry =
-            hk_load_hit_sbt_entry(b, compiler, nir_load_var(b, state->sbt_index));
+            hk_rt_native_load_hit_sbt_entry(b, compiler, q, true, &sbt_geo);
          struct hk_rt_stage_call calls[compiler->pipeline->group_count];
          const unsigned count = hk_rt_collect_stage_calls(
             compiler, HK_RT_GROUP_RECURSIVE, MESA_SHADER_CLOSEST_HIT, calls);

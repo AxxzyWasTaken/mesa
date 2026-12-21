@@ -19,6 +19,7 @@ struct gen1_rq_state {
    nir_variable *result[4], *candidate[4], *started, *cursor, *refills;
    unsigned hw_fields;
    unsigned cand_fields;
+   unsigned committed_cand_fields;
    unsigned num_inits;
    uint32_t common_flags; /* Bits set by every initializer of this variable. */
    bool uses_candidates;
@@ -27,6 +28,11 @@ struct gen1_rq_state {
    bool needs_candidates;
    bool all_inits_eager;
    bool eager_launch;
+   bool exclusive_scs;
+   bool cand_node_uncond;
+   bool cand_geo_uncond;
+   bool defer_cand_node;
+   bool defer_cand_geo;
 };
 
 static bool
@@ -965,6 +971,53 @@ gen1_rq_merge_hw_commit(nir_builder *b, nir_def *id, nir_def *query,
 }
 
 static void
+gen1_rq_scs_query_lane(nir_builder *b, nir_def **out_query, nir_def **out_lane)
+{
+   nir_def *id = nir_load_scs_thread_index_agx(b);
+   nir_def *lane = nir_iand_imm(b, id, 31);
+   *out_lane = lane;
+   *out_query =
+      nir_iadd_imm(b, nir_imul_imm(b, nir_ushr_imm(b, id, 5), 304 * 32), 0x2f8000);
+}
+
+static nir_def *
+gen1_rq_load_deferred_cand_node(nir_builder *b)
+{
+   nir_def *query, *lane;
+   gen1_rq_scs_query_lane(b, &query, &lane);
+   return agx_nir_gen1_candidate_instance_pointer(b, query, lane);
+}
+
+static nir_def *
+gen1_rq_load_deferred_cand_geo(nir_builder *b, nir_deref_instr *cursor,
+                               const struct gen1_rq_state *state)
+{
+   nir_def *query, *lane;
+   gen1_rq_scs_query_lane(b, &query, &lane);
+   nir_def *idx = nir_usub_sat(b, nir_load_deref(b, cursor), nir_imm_int(b, 1));
+   nir_def *offset = nir_iadd(b, nir_imul_imm(b, lane, 200),
+                              nir_imul_imm(b, idx, 20));
+   nir_def *prefix = nir_load_scs_indexed_agx(b, 2, 32, offset, query,
+                                              .base = 1920, .component = 0);
+   nir_def *addr = nir_iand_imm(b, nir_pack_64_2x32(b, prefix),
+                                UINT64_C(0xffffffffffff));
+   nir_def *cflags = nir_ushr_imm(b, nir_channel(b, prefix, 1), 16);
+   nir_def *leaf_type = nir_iand_imm(b, nir_ushr_imm(b, cflags, 11), 7);
+   nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
+   nir_def *geo_off;
+   if (state->common_flags & SpvRayFlagsSkipAABBsKHRMask) {
+      geo_off = nir_bcsel(b, paired, nir_imm_int(b, 48), nir_imm_int(b, 12));
+   } else {
+      nir_def *aabb = nir_ieq_imm(b, leaf_type, 5);
+      geo_off = nir_bcsel(b, paired, nir_imm_int(b, 48),
+                          nir_bcsel(b, aabb, nir_imm_int(b, 24), nir_imm_int(b, 12)));
+   }
+   return nir_load_global_constant(b, 1, 32,
+                                   nir_iadd(b, addr, nir_u2u64(b, geo_off)),
+                                   .align_mul = 4);
+}
+
+static void
 gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *cursor,
                      nir_deref_instr *flags,nir_deref_instr *minimum,
                      nir_deref_instr *result[4],nir_deref_instr *candidate[4],
@@ -1030,8 +1083,13 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
       nir_push_if(b, nir_inot(b, is_box));
       nir_def *paired = nir_ieq_imm(b, leaf_type, 1);
       nir_def *packet[4], *opaque, *instance_flags;
+      unsigned pkt_fields = state->cand_fields;
+      if (state->defer_cand_node)
+         pkt_fields &= ~GEN1_RQ_CAND_NODE;
+      if (state->defer_cand_geo)
+         pkt_fields &= ~GEN1_RQ_CAND_GEO;
       gen1_candidate_packet(b, query, lane, &c, paired, nir_imm_false(b),
-                            distance, ray_flags, state->cand_fields, packet,
+                            distance, ray_flags, pkt_fields, packet,
                             &opaque, &instance_flags);
       for (unsigned i = 0; i < 4; i++)
          nir_store_deref(b, candidate[i], packet[i], 15);
@@ -1059,8 +1117,13 @@ gen1_candidate_next(nir_builder *b,nir_deref_instr *active,nir_deref_instr *curs
        * culls, and SkipTriangles directly. Any surviving candidate here is
        * guaranteed to be an unculled non-opaque triangle or procedural AABB. */
       nir_def *packet[4],*opaque,*instance_flags;
+      unsigned pkt_fields = state->cand_fields;
+      if (state->defer_cand_node)
+         pkt_fields &= ~GEN1_RQ_CAND_NODE;
+      if (state->defer_cand_geo)
+         pkt_fields &= ~GEN1_RQ_CAND_GEO;
       gen1_candidate_packet(b,query,lane,&c,paired,aabb,distance,ray_flags,
-                            state->cand_fields,packet,&opaque,&instance_flags);
+                            pkt_fields,packet,&opaque,&instance_flags);
       for(unsigned i=0;i<4;i++)nir_store_deref(b,candidate[i],packet[i],15);
       nir_store_var(b,more,nir_imm_true(b),1);nir_jump(b,nir_jump_break);
       nir_pop_if(b,NULL);
@@ -2087,7 +2150,30 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       nir_intrinsic_instr *intr = op->intr;
       struct gen1_rq_state *state = &queries_data[op->query_idx];
       state->hw_fields |= gen1_rq_hw_fields(intr);
-      state->cand_fields |= gen1_rq_cand_fields(intr);
+      unsigned cf = gen1_rq_cand_fields(intr);
+      state->cand_fields |= cf;
+      if (intr->intrinsic == nir_intrinsic_rq_load) {
+         if (nir_intrinsic_committed(intr)) {
+            state->committed_cand_fields |= cf;
+         } else if (cf & (GEN1_RQ_CAND_NODE | GEN1_RQ_CAND_GEO)) {
+            bool in_dont_flatten = false;
+            for (nir_cf_node *n = intr->instr.block->cf_node.parent;
+                 n && n->type != nir_cf_node_function; n = n->parent) {
+               if (n->type == nir_cf_node_if &&
+                   nir_cf_node_as_if(n)->control ==
+                      nir_selection_control_dont_flatten) {
+                  in_dont_flatten = true;
+                  break;
+               }
+            }
+            if (!in_dont_flatten) {
+               if (cf & GEN1_RQ_CAND_NODE)
+                  state->cand_node_uncond = true;
+               if (cf & GEN1_RQ_CAND_GEO)
+                  state->cand_geo_uncond = true;
+            }
+         }
+      }
       switch (intr->intrinsic) {
       case nir_intrinsic_rq_initialize: {
          struct gen1_rq_flag_bits bits =
@@ -2118,10 +2204,114 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       }
    }
 
+   /* Prove per-query SCS exclusivity via forward dataflow over basic blocks so
+    * candidate instance pointers (SCS 9152) and BVH leaf geometry indices (SCS
+    * 1920) can be loaded lazily at rq_load / confirm / generate sites instead
+    * of eagerly in gen1_candidate_next. */
+   const unsigned num_queries =
+      util_dynarray_num_elements(&queries, struct gen1_rq_state);
+   util_dynarray_foreach(&queries, struct gen1_rq_state, state)
+      state->exclusive_scs = !glsl_type_is_array(state->query->type);
+
+   if (layout->candidates) {
+      nir_metadata_require(impl, nir_metadata_block_index);
+      const unsigned num_blocks = impl->num_blocks;
+      int *in_owner = ralloc_array(NULL, int, num_blocks);
+      int *blk_start = ralloc_array(NULL, int, num_blocks);
+      int *blk_end = ralloc_array(NULL, int, num_blocks);
+      const int OWNER_UNDEF = -2;
+      const int OWNER_CLOBBERED = -1;
+      for (unsigned i = 0; i < num_blocks; ++i) {
+         in_owner[i] = OWNER_UNDEF;
+         blk_start[i] = -1;
+         blk_end[i] = -1;
+      }
+      unsigned op_count = util_dynarray_num_elements(&ops, struct gen1_rq_op);
+      struct gen1_rq_op *ops_data = ops.data;
+      for (unsigned oi = 0; oi < op_count; ++oi) {
+         unsigned bi = ops_data[oi].intr->instr.block->index;
+         if (blk_start[bi] < 0)
+            blk_start[bi] = (int)oi;
+         blk_end[bi] = (int)oi + 1;
+      }
+      in_owner[nir_start_block(impl)->index] = OWNER_CLOBBERED;
+      bool changed = true;
+      while (changed) {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            unsigned bi = block->index;
+            int cur = in_owner[bi];
+            if (cur == OWNER_UNDEF)
+               continue;
+            if (blk_start[bi] >= 0) {
+               for (int oi = blk_start[bi]; oi < blk_end[bi]; ++oi) {
+                  nir_intrinsic_instr *intr = ops_data[oi].intr;
+                  if (intr->instr.block != block)
+                     continue;
+                  unsigned qi = ops_data[oi].query_idx;
+                  if (intr->intrinsic == nir_intrinsic_rq_initialize ||
+                      intr->intrinsic == nir_intrinsic_rq_proceed) {
+                     cur = glsl_type_is_array(queries_data[qi].query->type)
+                        ? OWNER_CLOBBERED : (int)qi;
+                  }
+               }
+            }
+            for (unsigned s = 0; s < 2; ++s) {
+               nir_block *succ = block->successors[s];
+               if (!succ || succ == impl->end_block)
+                  continue;
+               unsigned si = succ->index;
+               int next = in_owner[si];
+               int merged = (next == OWNER_UNDEF) ? cur
+                  : (next == cur) ? cur : OWNER_CLOBBERED;
+               if (merged != next) {
+                  in_owner[si] = merged;
+                  changed = true;
+               }
+            }
+         }
+      }
+      nir_foreach_block(block, impl) {
+         unsigned bi = block->index;
+         int cur = in_owner[bi];
+         if (blk_start[bi] < 0)
+            continue;
+         for (int oi = blk_start[bi]; oi < blk_end[bi]; ++oi) {
+            nir_intrinsic_instr *intr = ops_data[oi].intr;
+            if (intr->instr.block != block)
+               continue;
+            unsigned qi = ops_data[oi].query_idx;
+            if (intr->intrinsic == nir_intrinsic_rq_initialize ||
+                intr->intrinsic == nir_intrinsic_rq_proceed) {
+               cur = glsl_type_is_array(queries_data[qi].query->type)
+                  ? OWNER_CLOBBERED : (int)qi;
+            } else if (intr->intrinsic == nir_intrinsic_rq_confirm_intersection ||
+                       intr->intrinsic == nir_intrinsic_rq_generate_intersection ||
+                       (intr->intrinsic == nir_intrinsic_rq_load &&
+                        !nir_intrinsic_committed(intr))) {
+               if (cur != (int)qi)
+                  queries_data[qi].exclusive_scs = false;
+            }
+         }
+      }
+      ralloc_free(in_owner);
+      ralloc_free(blk_start);
+      ralloc_free(blk_end);
+      (void)num_queries;
+   }
+
    util_dynarray_foreach(&queries, struct gen1_rq_state, state) {
       state->needs_candidates = layout->candidates &&
          (state->uses_candidates ||
           (state->proceed_observable && !state->no_candidates));
+      const bool can_defer_cand = state->needs_candidates &&
+         state->exclusive_scs && !(state->cand_fields & GEN1_RQ_CAND_OPAQUE);
+      state->defer_cand_node = can_defer_cand &&
+         (state->cand_fields & GEN1_RQ_CAND_NODE) &&
+         !state->cand_node_uncond;
+      state->defer_cand_geo = can_defer_cand &&
+         (state->cand_fields & GEN1_RQ_CAND_GEO) &&
+         !state->cand_geo_uncond;
       state->eager_launch = state->num_inits > 0 && state->all_inits_eager;
       state->flags = nir_local_variable_create(impl,
          gen1_rq_field_type(state->query->type, glsl_uint_type()), "rq_flags");
@@ -2503,6 +2693,24 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          nir_def *best=nir_channel(&b,nir_load_deref(&b,result[1]),2);
          nir_push_if(&b,nir_iand(&b,nir_fge(&b,distance,nir_load_deref(&b,tmin)),nir_fge(&b,best,distance)));
          for(unsigned i=0;i<4;i++)nir_store_deref(&b,result[i],nir_load_deref(&b,candidate[i]),15);
+         if (state->defer_cand_node && (state->hw_fields & GEN1_RQ_HW_NODE)) {
+            nir_def *node = gen1_rq_load_deferred_cand_node(&b);
+            nir_def *p0 = nir_load_deref(&b, result[0]);
+            nir_store_deref(&b, result[0],
+               nir_vec4(&b, nir_unpack_64_2x32_split_x(&b, node),
+                        nir_unpack_64_2x32_split_y(&b, node),
+                        nir_channel(&b, p0, 2), nir_channel(&b, p0, 3)), 15);
+         }
+         if (state->defer_cand_geo && (state->committed_cand_fields & GEN1_RQ_CAND_GEO)) {
+            nir_def *geo = gen1_rq_load_deferred_cand_geo(&b, cursor, state);
+            nir_def *p2 = nir_load_deref(&b, result[2]);
+            nir_def *w1 = nir_ior(&b,
+               nir_iand_imm(&b, nir_channel(&b, p2, 1), ~0xffffffu),
+               nir_iand_imm(&b, geo, 0xffffffu));
+            nir_store_deref(&b, result[2],
+               nir_vec4(&b, nir_channel(&b, p2, 0), w1,
+                        nir_channel(&b, p2, 2), nir_channel(&b, p2, 3)), 15);
+         }
          nir_def *packet=nir_load_deref(&b,result[1]);
          nir_store_deref(&b,result[1],nir_vec4(&b,nir_channel(&b,packet,0),nir_channel(&b,packet,1),distance,nir_channel(&b,packet,3)),15);
          nir_push_if(&b,nir_test_mask(&b,nir_load_deref(&b,flags),4));
@@ -2512,6 +2720,24 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       }
       case nir_intrinsic_rq_confirm_intersection:
          for(unsigned i=0;i<4;i++)nir_store_deref(&b,result[i],nir_load_deref(&b,candidate[i]),15);
+         if (state->defer_cand_node && (state->hw_fields & GEN1_RQ_HW_NODE)) {
+            nir_def *node = gen1_rq_load_deferred_cand_node(&b);
+            nir_def *p0 = nir_load_deref(&b, result[0]);
+            nir_store_deref(&b, result[0],
+               nir_vec4(&b, nir_unpack_64_2x32_split_x(&b, node),
+                        nir_unpack_64_2x32_split_y(&b, node),
+                        nir_channel(&b, p0, 2), nir_channel(&b, p0, 3)), 15);
+         }
+         if (state->defer_cand_geo && (state->committed_cand_fields & GEN1_RQ_CAND_GEO)) {
+            nir_def *geo = gen1_rq_load_deferred_cand_geo(&b, cursor, state);
+            nir_def *p2 = nir_load_deref(&b, result[2]);
+            nir_def *w1 = nir_ior(&b,
+               nir_iand_imm(&b, nir_channel(&b, p2, 1), ~0xffffffu),
+               nir_iand_imm(&b, geo, 0xffffffu));
+            nir_store_deref(&b, result[2],
+               nir_vec4(&b, nir_channel(&b, p2, 0), w1,
+                        nir_channel(&b, p2, 2), nir_channel(&b, p2, 3)), 15);
+         }
          nir_push_if(&b,nir_test_mask(&b,nir_load_deref(&b,flags),4));
          nir_store_deref(&b,active,nir_imm_false(&b),1);
          nir_pop_if(&b,NULL);
@@ -2519,8 +2745,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       case nir_intrinsic_rq_terminate:
          nir_store_deref(&b, active, nir_imm_false(&b), 1);
          break;
-      case nir_intrinsic_rq_load:
-         if(layout->candidates && !nir_intrinsic_committed(intr))
+      case nir_intrinsic_rq_load: {
+         const bool is_cand = layout->candidates && !nir_intrinsic_committed(intr);
+         if (is_cand)
             for(unsigned i=0;i<4;i++)result[i]=candidate[i];
          switch (nir_intrinsic_ray_query_value(intr)) {
          case nir_ray_query_value_flags:
@@ -2552,7 +2779,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             break;
          case nir_ray_query_value_intersection_geometry_index:
             value = nir_iand_imm(&b,
-               nir_channel(&b, nir_load_deref(&b, result[2]), 1), 0xffffff);
+               (is_cand && state->defer_cand_geo)
+                  ? gen1_rq_load_deferred_cand_geo(&b, cursor, state)
+                  : nir_channel(&b, nir_load_deref(&b, result[2]), 1),
+               0xffffff);
             break;
          /* Gen1 agx.is_triangle_front_facing_intersection_result reads
           * the signed second committed-hit word from payload segment7. */
@@ -2561,12 +2791,17 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                nir_channel(&b, nir_load_deref(&b, result[2]), 1), 0);
             break;
          case nir_ray_query_value_intersection_triangle_vertex_positions: {
-            nir_def *node = nir_pack_64_2x32(&b,
-               nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+            nir_def *node = (is_cand && state->defer_cand_node)
+               ? gen1_rq_load_deferred_cand_node(&b)
+               : nir_pack_64_2x32(&b,
+                    nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             nir_def *primitive = nir_iand_imm(
                &b, nir_channel(&b, nir_load_deref(&b, result[2]), 0), 0x3fffffff);
             nir_def *geometry = nir_iand_imm(&b,
-               nir_channel(&b, nir_load_deref(&b, result[2]), 1), 0xffffff);
+               (is_cand && state->defer_cand_geo)
+                  ? gen1_rq_load_deferred_cand_geo(&b, cursor, state)
+                  : nir_channel(&b, nir_load_deref(&b, result[2]), 1),
+               0xffffff);
             value = nir_load_global(&b, 3, 32, nir_iadd_imm(&b,
                agx_nir_gen1_vertex_position_address(&b, node, geometry, primitive),
                12 * nir_intrinsic_column(intr)), .align_mul = 4);
@@ -2577,8 +2812,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          case nir_ray_query_value_intersection_object_ray_origin:
          case nir_ray_query_value_intersection_object_to_world:
          case nir_ray_query_value_intersection_world_to_object: {
-            nir_def *node = nir_pack_64_2x32(&b,
-               nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+            nir_def *node = (is_cand && state->defer_cand_node)
+               ? gen1_rq_load_deferred_cand_node(&b)
+               : nir_pack_64_2x32(&b,
+                    nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             const nir_ray_query_value field = nir_intrinsic_ray_query_value(intr);
             if (field == nir_ray_query_value_intersection_instance_sbt_index) {
                value = nir_iand_imm(&b, nir_load_global_constant(&b, 1, 32,
@@ -2621,8 +2858,10 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             const bool is_custom =
                nir_intrinsic_ray_query_value(intr) ==
                nir_ray_query_value_intersection_instance_custom_index;
-            nir_def *node = nir_pack_64_2x32(&b,
-               nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+            nir_def *node = (is_cand && state->defer_cand_node)
+               ? gen1_rq_load_deferred_cand_node(&b)
+               : nir_pack_64_2x32(&b,
+                    nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             nir_def *miss = nir_imm_int(&b, 0);
             nir_push_if(&b, nir_ine_imm(&b, node, 0));
             nir_def *loaded = nir_load_global_constant(&b, 1, 32,
@@ -2634,7 +2873,9 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             break;
          }
          case nir_ray_query_value_intersection_instance_address:
-            value = nir_pack_64_2x32(&b, nir_channels(&b, nir_load_deref(&b, result[0]), 3));
+            value = (is_cand && state->defer_cand_node)
+               ? gen1_rq_load_deferred_cand_node(&b)
+               : nir_pack_64_2x32(&b, nir_channels(&b, nir_load_deref(&b, result[0]), 3));
             break;
          case nir_ray_query_value_intersection_barycentrics:
             value = nir_channels(&b, nir_load_deref(&b, result[3]), 3);
@@ -2643,6 +2884,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             UNREACHABLE("preflighted Gen1 query load");
          }
          break;
+      }
       default:
          UNREACHABLE("preflighted Gen1 query operation");
       }
