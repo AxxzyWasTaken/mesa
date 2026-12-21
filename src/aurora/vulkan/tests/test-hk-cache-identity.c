@@ -239,16 +239,31 @@ main(void)
    CHECK(both_differ(vulkan_id, clamp_rt_id));
    CHECK(both_differ(clamp_z_id, clamp_rt_id));
 
+   instance.drirc.misc.d3d_clamp_float_rt = false;
+   instance.drirc.misc.d3d_nan_texcoord = true;
+   const uint64_t nan_tc = hk_physical_device_compiler_flags(&pdev);
+   CHECK((nan_tc & vulkan_mip) == vulkan_mip);
+   CHECK(nan_tc & ~vulkan_mip);
+   CHECK(nan_tc != d3d_mip && nan_tc != clamp_z && nan_tc != clamp_rt);
+   CHECK((uint32_t)nan_tc == (uint32_t)vulkan_mip);
+   flags = nan_tc;
+   const struct id nan_tc_id = identity(&dev);
+   CHECK(both_differ(vulkan_id, nan_tc_id));
+   CHECK(both_differ(clamp_rt_id, nan_tc_id));
+
    instance.drirc.misc.d3d_nearest_mip = true;
    instance.drirc.misc.clamp_unorm16_unit_z_sqrt = true;
+   instance.drirc.misc.d3d_clamp_float_rt = true;
    const uint64_t all_opts = hk_physical_device_compiler_flags(&pdev);
-   CHECK(all_opts == (d3d_mip | clamp_z | clamp_rt));
+   CHECK(all_opts == (d3d_mip | clamp_z | clamp_rt | nan_tc));
    flags = all_opts;
    CHECK(both_differ(clamp_rt_id, identity(&dev)));
+   CHECK(both_differ(nan_tc_id, identity(&dev)));
 
    instance.drirc.misc.d3d_nearest_mip = false;
    instance.drirc.misc.clamp_unorm16_unit_z_sqrt = false;
    instance.drirc.misc.d3d_clamp_float_rt = false;
+   instance.drirc.misc.d3d_nan_texcoord = false;
    CHECK(hk_physical_device_compiler_flags(&pdev) == vulkan_mip);
 
    printf("hk_cache_identity: OK\n");

@@ -279,7 +279,8 @@ hk_drirc_key_bits(const struct hk_physical_device *pdev)
 
    return ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 32) |
           ((uint64_t)instance->drirc.misc.clamp_unorm16_unit_z_sqrt << 33) |
-          ((uint64_t)instance->drirc.misc.d3d_clamp_float_rt << 34);
+          ((uint64_t)instance->drirc.misc.d3d_clamp_float_rt << 34) |
+          ((uint64_t)instance->drirc.misc.d3d_nan_texcoord << 35);
 }
 
 uint64_t
@@ -14014,6 +14015,11 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D)
          NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
+
+   const struct hk_instance *instance =
+      hk_physical_device_instance(hk_device_physical(dev));
+   if (instance->drirc.misc.d3d_nan_texcoord && !nir->info.internal)
+      NIR_PASS(_, nir, hk_nir_lower_d3d_nan_texcoord);
 
    if (!hk_chip_has_native_sampler_minmax(dev->dev.chip)) {
       if (lower_minmax)

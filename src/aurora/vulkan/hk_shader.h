@@ -2274,6 +2274,8 @@ struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir,
                          VkShaderStageFlags next_stage_mask);
 
+bool hk_nir_lower_d3d_nan_texcoord(nir_shader *nir);
+
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,
    const struct hk_descriptor_set_layout *const *hk_layouts,

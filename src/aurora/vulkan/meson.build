@@ -82,6 +82,7 @@ hk_files = files(
   'hk_nir_wgid.h',
   'hk_image_view.c',
   'hk_nir_copy_identity4.c',
+  'hk_nir_lower_d3d_nan_texcoord.c',
   'hk_nir_tensor_ops.c',
   'hk_nir_tensor_ops.h',
   'hk_nir_match_pointwise_clamp.c',
@@ -1326,6 +1327,18 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     env : hk_clamp_unorm16_unit_z_env, suite : ['asahi'])
+  hk_d3d_nan_texcoord_env = environment()
+  hk_d3d_nan_texcoord_env.set('DRIRC_CONFIGDIR', meson.current_source_dir())
+  hk_d3d_nan_texcoord_env.unset('HOME')
+  hk_d3d_nan_texcoord_env.unset('hk_d3d_nan_texcoord')
+  hk_d3d_nan_texcoord_env.unset('MESA_DRICONF_EXECUTABLE_OVERRIDE')
+  test('hk_d3d_nan_texcoord', executable('hk_d3d_nan_texcoord_test',
+    files('tests/test-hk-d3d-nan-texcoord.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
+    env : hk_d3d_nan_texcoord_env, suite : ['asahi'])
   test('hk_push_descriptor_size', executable('hk_push_descriptor_size_test',
     files('tests/test-hk-push-descriptor-size.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

@@ -54,6 +54,11 @@ def declare_options():
           "already round RTZ) as Direct3D's data conversion rules require, "
           "preventing finite blends and stores from overflowing to infinity",
           c_name="d3d_clamp_float_rt"),
+        B("hk_d3d_nan_texcoord", False,
+          "Map NaN floating-point spatial texture coordinates to 0.0 as "
+          "Direct3D 11/12 fixed-point texture addressing requires, rather "
+          "than letting hardware CLAMP_TO_EDGE fall through to 1.0",
+          c_name="d3d_nan_texcoord"),
         B("hk_image_view_min_lod", False,
           "Emulate VK_EXT_image_view_min_lod (conformant but slower)",
           c_name="image_view_min_lod"),
