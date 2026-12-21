@@ -108,11 +108,25 @@ hk_nir_uses_float64(const nir_shader *nir)
    return false;
 }
 
+static nir_def *
+flush_fp16_subnormals(nir_builder *b, nir_def *val)
+{
+   nir_def *is_sub = nir_ieq_imm(b, nir_iand_imm(b, val, 0x7c00u), 0);
+   return nir_bcsel(b, is_sub, nir_iand_imm(b, val, 0x8000u), val);
+}
+
+static nir_def *
+flush_fp32_subnormals(nir_builder *b, nir_def *val)
+{
+   nir_def *is_sub = nir_ieq_imm(b, nir_iand_imm(b, val, 0x7f800000u), 0);
+   return nir_bcsel(b, is_sub, nir_iand_imm(b, val, 0x80000000u), val);
+}
+
 /* Exact IEEE-754 binary64 -> binary16 conversion with single rounding
  * (round-to-nearest-even or round-toward-zero), avoiding the double rounding
  * that a two-step f64 -> f32 -> f16 conversion would introduce. */
 static nir_def *
-lower_f64_to_f16(nir_builder *b, nir_def *src, bool rtz)
+lower_f64_to_f16(nir_builder *b, nir_def *src, bool rtz, bool ftz)
 {
    nir_def *lo = nir_unpack_64_2x32_split_x(b, src);
    nir_def *hi = nir_unpack_64_2x32_split_y(b, src);
@@ -149,23 +163,35 @@ lower_f64_to_f16(nir_builder *b, nir_def *src, bool rtz)
 
    /* Subnormal fp16 (998 <= exp64 <= 1008): shift s = 1009 - exp64 in [1..11].
     * Clamp s to [1..11] so shifts are always well-defined even on other lanes. */
-   nir_def *s_raw = nir_isub(b, nir_imm_int(b, 1009), exp64);
-   nir_def *s = nir_umin(b, nir_umax(b, s_raw, nir_imm_int(b, 1)),
-                         nir_imm_int(b, 11));
-   nir_def *sig = nir_ior_imm(b, frac_hi, 0x00100000u);
-   nir_def *sh_m10 = nir_iadd_imm(b, s, 10); /* [11..21] */
-   nir_def *sub_m10 = nir_ushr(b, sig, sh_m10);
    nir_def *sub_val;
-   if (rtz) {
-      sub_val = nir_ior(b, sign16, sub_m10);
+   if (rtz && ftz) {
+      sub_val = sign16;
    } else {
-      nir_def *sh_rnd = nir_iadd_imm(b, s, 9); /* [10..20] */
-      nir_def *round_bit = nir_iand_imm(b, nir_ushr(b, sig, sh_rnd), 1u);
-      nir_def *rem_mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), sh_rnd), -1);
-      nir_def *sticky =
-         nir_b2i32(b, nir_ine_imm(b, nir_ior(b, nir_iand(b, sig, rem_mask), lo), 0));
-      nir_def *inc = nir_iand(b, round_bit, nir_ior(b, sticky, nir_iand_imm(b, sub_m10, 1u)));
-      sub_val = nir_ior(b, sign16, nir_iadd(b, sub_m10, inc));
+      nir_def *s_raw = nir_isub(b, nir_imm_int(b, 1009), exp64);
+      nir_def *s = nir_umin(b, nir_umax(b, s_raw, nir_imm_int(b, 1)),
+                            nir_imm_int(b, 11));
+      nir_def *sig = nir_ior_imm(b, frac_hi, 0x00100000u);
+      nir_def *sh_m10 = nir_iadd_imm(b, s, 10); /* [11..21] */
+      nir_def *sub_m10 = nir_ushr(b, sig, sh_m10);
+      if (rtz) {
+         sub_val = nir_ior(b, sign16, sub_m10);
+      } else {
+         nir_def *sh_rnd = nir_iadd_imm(b, s, 9); /* [10..20] */
+         nir_def *round_bit = nir_iand_imm(b, nir_ushr(b, sig, sh_rnd), 1u);
+         nir_def *rem_mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), sh_rnd), -1);
+         nir_def *sticky =
+            nir_b2i32(b, nir_ine_imm(b, nir_ior(b, nir_iand(b, sig, rem_mask), lo), 0));
+         nir_def *inc = nir_iand(b, round_bit, nir_ior(b, sticky, nir_iand_imm(b, sub_m10, 1u)));
+         nir_def *sub_mag = nir_iadd(b, sub_m10, inc);
+         if (ftz) {
+            /* Under RTNE + FTZ16, values that round up to the smallest normal
+             * (0x0400 = 2^-14) keep that normal result, while rounded
+             * subnormals flush to signed zero. */
+            sub_mag = nir_bcsel(b, nir_ult_imm(b, sub_mag, 0x0400u),
+                                nir_imm_int(b, 0), sub_mag);
+         }
+         sub_val = nir_ior(b, sign16, sub_mag);
+      }
    }
 
    /* Underflow (exp64 < 998): strictly below 2^-25, rounds to signed zero. */
@@ -229,24 +255,42 @@ static bool
 lower_fp64_extra_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    b->cursor = nir_before_instr(&alu->instr);
+   const unsigned mode = b->shader->info.float_controls_execution_mode;
    nir_def *rep = NULL;
 
    switch (alu->op) {
    case nir_op_f2f64: {
       nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
-      if (src->bit_size == 16)
+      if (src->bit_size == 16) {
+         if (nir_is_denorm_flush_to_zero(mode, 16))
+            src = flush_fp16_subnormals(b, src);
          rep = nir_f2f64(b, nir_f2f32(b, src));
+      } else if (src->bit_size == 32 && nir_is_denorm_flush_to_zero(mode, 32)) {
+         /* float64.glsl's __fp32_to_fp64() reads raw bits and normalizes FP32
+          * subnormals into non-zero FP64 values unless flushed beforehand. */
+         nir_def *flushed = flush_fp32_subnormals(b, src);
+         nir_src_rewrite(&alu->src[0].src, flushed);
+         for (unsigned c = 0; c < alu->def.num_components; c++)
+            alu->src[0].swizzle[c] = c;
+         return true;
+      }
       break;
    }
    case nir_op_f2f32: {
       nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
       if (src->bit_size != 64)
          return false;
-      if (nir_is_rounding_mode_rtz(
-             b->shader->info.float_controls_execution_mode, 32)) {
-         bool ftz = nir_is_denorm_flush_to_zero(
-            b->shader->info.float_controls_execution_mode, 32);
+      const bool ftz = nir_is_denorm_flush_to_zero(mode, 32);
+      if (nir_is_rounding_mode_rtz(mode, 32)) {
          rep = lower_f64_to_f32_rtz(b, src, ftz);
+      } else if (ftz) {
+         /* float64.glsl's __fp64_to_fp32() emits integer bit-packing that
+          * produces raw FP32 subnormals; flush post-rounding so values that
+          * round up to the smallest normal (+-2^-126) survive intact. */
+         b->cursor = nir_after_instr(&alu->instr);
+         nir_def *flushed = flush_fp32_subnormals(b, &alu->def);
+         nir_def_rewrite_uses_after(&alu->def, flushed);
+         return true;
       }
       break;
    }
@@ -256,11 +300,11 @@ lower_fp64_extra_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
       if (src->bit_size != 64)
          return false;
-      bool rtz = alu->op == nir_op_f2f16_rtz ||
-                 (alu->op == nir_op_f2f16 &&
-                  nir_is_rounding_mode_rtz(
-                     b->shader->info.float_controls_execution_mode, 16));
-      rep = lower_f64_to_f16(b, src, rtz);
+      const bool rtz = alu->op == nir_op_f2f16_rtz ||
+                       (alu->op == nir_op_f2f16 &&
+                        nir_is_rounding_mode_rtz(mode, 16));
+      const bool ftz = nir_is_denorm_flush_to_zero(mode, 16);
+      rep = lower_f64_to_f16(b, src, rtz, ftz);
       break;
    }
    case nir_op_i2f64: {

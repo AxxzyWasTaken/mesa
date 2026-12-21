@@ -179,6 +179,218 @@ test_f64_to_f32_rtz(const nir_shader *lib)
    CHECK(eval_f64_to_f32_rtz(lib, double_to_bits(-ldexp(1.0, -127)), true) == 0x80000000u);
 }
 
+static uint16_t
+eval_f64_to_f16_mode(const nir_shader *lib, uint64_t bits, nir_op op,
+                     unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "f64_to_f16_mode");
+   b.shader->info.float_controls_execution_mode = mode;
+   nir_def *x = nir_imm_int64(&b, bits);
+   nir_def *h = nir_build_alu1(&b, op, x);
+   nir_store_global(&b, h, nir_imm_int64(&b, 0x10000), .write_mask = 1);
+
+   bool lowered = hk_nir_lower_softfloat64_with_lib(b.shader, lib);
+   CHECK(lowered);
+   CHECK(!hk_nir_uses_float64(b.shader));
+   nir_validate_shader(b.shader, "f64_to_f16_mode");
+
+   bool found = false;
+   uint16_t out = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_global)
+            continue;
+         CHECK(nir_src_is_const(intr->src[0]));
+         out = (uint16_t)nir_src_as_uint(intr->src[0]);
+         found = true;
+      }
+   }
+   CHECK(found);
+   ralloc_free(b.shader);
+   return out;
+}
+
+static void
+fold_const_shader(nir_shader *nir)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_opt_deref);
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_loop);
+      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+}
+
+static uint32_t
+eval_f64_to_f32_mode(const nir_shader *lib, uint64_t bits, unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "f64_to_f32_mode");
+   b.shader->info.float_controls_execution_mode = mode;
+   nir_def *x = nir_imm_int64(&b, bits);
+   nir_def *f = nir_f2f32(&b, x);
+   nir_store_global(&b, f, nir_imm_int64(&b, 0x10000), .write_mask = 1);
+
+   bool lowered = hk_nir_lower_softfloat64_with_lib(b.shader, lib);
+   CHECK(lowered);
+   CHECK(!hk_nir_uses_float64(b.shader));
+   fold_const_shader(b.shader);
+   nir_validate_shader(b.shader, "f64_to_f32_mode");
+
+   bool found = false;
+   uint32_t out = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_global)
+            continue;
+         CHECK(nir_src_is_const(intr->src[0]));
+         out = (uint32_t)nir_src_as_uint(intr->src[0]);
+         found = true;
+      }
+   }
+   CHECK(found);
+   ralloc_free(b.shader);
+   return out;
+}
+
+static uint64_t
+eval_fN_to_f64_mode(const nir_shader *lib, uint32_t bits, unsigned src_bits,
+                    unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fN_to_f64_mode");
+   b.shader->info.float_controls_execution_mode = mode;
+   nir_def *x = nir_imm_intN_t(&b, bits, src_bits);
+   nir_def *d = nir_f2f64(&b, x);
+   nir_store_global(&b, d, nir_imm_int64(&b, 0x10000), .write_mask = 1);
+
+   bool lowered = hk_nir_lower_softfloat64_with_lib(b.shader, lib);
+   CHECK(lowered);
+   CHECK(!hk_nir_uses_float64(b.shader));
+   fold_const_shader(b.shader);
+   nir_validate_shader(b.shader, "fN_to_f64_mode");
+
+   bool found = false;
+   uint64_t out = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_global)
+            continue;
+         CHECK(nir_src_is_const(intr->src[0]));
+         out = nir_src_as_uint(intr->src[0]);
+         found = true;
+      }
+   }
+   CHECK(found);
+   ralloc_free(b.shader);
+   return out;
+}
+
+static void
+test_f64_ftz_conversions(const nir_shader *lib)
+{
+   const unsigned ftz16 = FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+   const unsigned pres16 = FLOAT_CONTROLS_DENORM_PRESERVE_FP16;
+   const unsigned ftz32 = FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+   const unsigned pres32 = FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+
+   /* 1. f64 -> f16 under DenormFlushToZero(16): subnormal results flush to
+    *    signed zero across f2f16, f2f16_rtne, and f2f16_rtz, while subnormals
+    *    that round up to normal 2^-14 (0x0400) under RTNE stay normal. */
+   const nir_op f16_ops[] = {nir_op_f2f16, nir_op_f2f16_rtne, nir_op_f2f16_rtz};
+   const uint64_t pos_sub16 = double_to_bits(ldexp(1.0, -20));
+   const uint64_t neg_sub16 = double_to_bits(-ldexp(1.0, -20));
+   const uint64_t min_sub16 = double_to_bits(ldexp(1.0, -25)) + 1;
+   const uint64_t neg_min_sub16 = double_to_bits(-ldexp(1.0, -25)) + 1;
+   const uint64_t carry_norm16 =
+      double_to_bits(ldexp(1.0 - ldexp(1.0, -12), -14));
+
+   for (unsigned i = 0; i < ARRAY_SIZE(f16_ops); ++i) {
+      CHECK(eval_f64_to_f16_mode(lib, pos_sub16, f16_ops[i], ftz16) == 0x0000);
+      CHECK(eval_f64_to_f16_mode(lib, neg_sub16, f16_ops[i], ftz16) == 0x8000);
+      CHECK(eval_f64_to_f16_mode(lib, min_sub16, f16_ops[i], ftz16) == 0x0000);
+      CHECK(eval_f64_to_f16_mode(lib, neg_min_sub16, f16_ops[i], ftz16) == 0x8000);
+      CHECK(eval_f64_to_f16_mode(lib, double_to_bits(ldexp(1.0, -14)),
+                                 f16_ops[i], ftz16) == 0x0400);
+      CHECK(eval_f64_to_f16_mode(lib, double_to_bits(-1.5),
+                                 f16_ops[i], ftz16) == 0xbe00);
+      CHECK(eval_f64_to_f16_mode(lib, double_to_bits(INFINITY),
+                                 f16_ops[i], ftz16) == 0x7c00);
+      CHECK((eval_f64_to_f16_mode(lib, 0x7ff8000000000001ull,
+                                  f16_ops[i], ftz16) & 0x7e00) == 0x7e00);
+   }
+   CHECK(eval_f64_to_f16_mode(lib, carry_norm16, nir_op_f2f16, ftz16) == 0x0400);
+   CHECK(eval_f64_to_f16_mode(lib, carry_norm16, nir_op_f2f16_rtne, ftz16) == 0x0400);
+   CHECK(eval_f64_to_f16_mode(lib, carry_norm16, nir_op_f2f16_rtz, ftz16) == 0x0000);
+   CHECK(eval_f64_to_f16_mode(lib, carry_norm16, nir_op_f2f16,
+                              ftz16 | FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16) == 0x0000);
+   /* Preserved when DenormFlushToZero(16) is not set. */
+   CHECK(eval_f64_to_f16_mode(lib, pos_sub16, nir_op_f2f16, pres16) == 0x0010);
+   CHECK(eval_f64_to_f16_mode(lib, neg_sub16, nir_op_f2f16, pres16) == 0x8010);
+
+   /* 2. f64 -> f32 under DenormFlushToZero(32) without RTZ(32) (RTNE mode). */
+   const uint64_t pos_sub32 = double_to_bits(ldexp(1.0, -127));
+   const uint64_t neg_sub32 = double_to_bits(-ldexp(1.0, -127));
+   const uint64_t min_sub32 = double_to_bits(ldexp(1.0, -149));
+   const uint64_t carry_norm32 =
+      double_to_bits(ldexp(1.0 - ldexp(1.0, -25), -126));
+   CHECK(eval_f64_to_f32_mode(lib, pos_sub32, ftz32) == 0x00000000u);
+   CHECK(eval_f64_to_f32_mode(lib, neg_sub32, ftz32) == 0x80000000u);
+   CHECK(eval_f64_to_f32_mode(lib, min_sub32, ftz32) == 0x00000000u);
+   CHECK(eval_f64_to_f32_mode(lib, carry_norm32, ftz32) == 0x00800000u);
+   CHECK(eval_f64_to_f32_mode(lib, double_to_bits(ldexp(1.0, -126)), ftz32) == 0x00800000u);
+   CHECK(eval_f64_to_f32_mode(lib, double_to_bits(-1.5), ftz32) == 0xbfc00000u);
+   CHECK(eval_f64_to_f32_mode(lib, double_to_bits(INFINITY), ftz32) == 0x7f800000u);
+   CHECK(eval_f64_to_f32_mode(lib, pos_sub32, pres32) == 0x00400000u);
+   CHECK(eval_f64_to_f32_mode(lib, neg_sub32, pres32) == 0x80400000u);
+
+   /* 3. f32 -> f64 under DenormFlushToZero(32): FP32 subnormal inputs must
+    *    flush to signed zero instead of normalizing in __fp32_to_fp64(). */
+   CHECK(eval_fN_to_f64_mode(lib, 0x00400000u, 32, ftz32) == 0x0000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x80400000u, 32, ftz32) == 0x8000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x00000001u, 32, ftz32) == 0x0000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x80000001u, 32, ftz32) == 0x8000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x00800000u, 32, ftz32) ==
+         double_to_bits(ldexp(1.0, -126)));
+   CHECK(eval_fN_to_f64_mode(lib, 0xbfc00000u, 32, ftz32) ==
+         double_to_bits(-1.5));
+   CHECK(eval_fN_to_f64_mode(lib, 0x00400000u, 32, pres32) == pos_sub32);
+   CHECK(eval_fN_to_f64_mode(lib, 0x80400000u, 32, pres32) == neg_sub32);
+
+   /* 4. f16 -> f64 under DenormFlushToZero(16): FP16 subnormal inputs must
+    *    flush to signed zero before widening. */
+   CHECK(eval_fN_to_f64_mode(lib, 0x0001u, 16, ftz16) == 0x0000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x8001u, 16, ftz16) == 0x8000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x0200u, 16, ftz16) == 0x0000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x8200u, 16, ftz16) == 0x8000000000000000ull);
+   CHECK(eval_fN_to_f64_mode(lib, 0x0400u, 16, ftz16) ==
+         double_to_bits(ldexp(1.0, -14)));
+   CHECK(eval_fN_to_f64_mode(lib, 0xbe00u, 16, ftz16) ==
+         double_to_bits(-1.5));
+   CHECK(eval_fN_to_f64_mode(lib, 0x0001u, 16, pres16) ==
+         double_to_bits(ldexp(1.0, -24)));
+   CHECK(eval_fN_to_f64_mode(lib, 0x8200u, 16, pres16) ==
+         double_to_bits(-ldexp(1.0, -15)));
+}
+
 static void
 test_non_fp64_fast_path(const nir_shader *lib)
 {
@@ -481,6 +693,7 @@ main(void)
    test_non_fp64_fast_path(lib);
    test_f64_to_f16_single_rounding(lib);
    test_f64_to_f32_rtz(lib);
+   test_f64_ftz_conversions(lib);
    test_subgroup_loop_preserved_before_preprocess(lib);
    test_clustered_rt_compile(lib, nir_op_fadd, 4);
    test_clustered_rt_compile(lib, nir_op_fmul, 3);
