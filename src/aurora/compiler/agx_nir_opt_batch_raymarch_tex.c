@@ -426,9 +426,15 @@ apply_step_merge(nir_if *outer_if, const struct matched_step *st)
       util_dynarray_append(&rewires, rw);
    }
 
-   /* 1. Hoist step instructions before outer_if. */
+   /* 1. Hoist step instructions before outer_if, dropping conditional
+    *    no-wrap flags that are no longer guarded by outer_if. */
    nir_cursor before_outer = nir_before_cf_node(&outer_if->cf_node);
    nir_foreach_instr_safe(instr, st->pre_blk) {
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         alu->no_signed_wrap = false;
+         alu->no_unsigned_wrap = false;
+      }
       nir_instr_move(before_outer, instr);
    }
 
@@ -506,7 +512,9 @@ batch_raymarch_in_list(struct exec_list *cf_list, unsigned batch_size,
             nir_block *prev_blk = nir_cf_node_as_block(prev_node);
             unsigned prev_tex_count = 0;
             nir_tex_instr *anchor_tex =
-               find_anchor_tex_in_block(prev_blk, &prev_tex_count);
+               nir_block_ends_in_jump(prev_blk)
+                  ? NULL
+                  : find_anchor_tex_in_block(prev_blk, &prev_tex_count);
             if (anchor_tex && prev_tex_count < batch_size) {
                const bool ok_ladder =
                   in_ladder ||

@@ -1329,6 +1329,115 @@ TEST(BatchRaymarchTex, BatchesDeepTxlLadderAndRejectsShallowOrDependent)
    }
 }
 
+TEST(BatchRaymarchTex, SkipsJumpingPrevBlockAndClearsHoistedNoWrapFlags)
+{
+   /* 1. prev_blk ending in a jump must not receive hoisted instructions after
+    *    the jump. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch jump prev_blk");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *z = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *dv = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dz = nir_load_preamble(&b, 1, 32, .base = 20);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 24);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 32);
+
+      nir_loop *loop = nir_push_loop(&b);
+      constexpr unsigned STEPS = 4;
+      nir_if *ifs[STEPS] = {};
+      nir_def *step_u[STEPS] = {};
+      for (unsigned i = 0; i < STEPS; ++i) {
+         u = nir_fadd(&b, u, du);
+         v = nir_fadd(&b, v, dv);
+         z = nir_fadd(&b, z, dz);
+         nir_def *t = emit_test_txl(&b, u, v, lod, tex_off, samp);
+         nir_def *hit = nir_flt(&b, z, nir_channel(&b, t, 0));
+         step_u[i] = u;
+         if (i == 0) {
+            nir_jump(&b, nir_jump_break);
+            /* Move cursor past the break before pushing dead outer_if so the
+             * block before ifs[0] ends in a jump (valid pre-dead-cf NIR). */
+            nir_block *cur_blk = nir_cursor_current_block(b.cursor);
+            b.cursor = nir_after_block(cur_blk);
+         }
+         ifs[i] = nir_push_if(&b, hit);
+         nir_push_else(&b, ifs[i]);
+      }
+      nir_def *res = u;
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, step_u[i], res);
+      }
+      nir_store_global(&b, res, dst, .align_mul = 4);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "raymarch jump prev_blk before");
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_FALSE(progress);
+      nir_validate_shader(b.shader, "raymarch jump prev_blk after");
+      EXPECT_EQ(count_ifs_in_cf_list(&loop->body), STEPS);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Hoisting step ALU out of outer_if must clear no_signed_wrap and
+    *    no_unsigned_wrap flags. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch hoist nowrap");
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *z = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *dz = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 24);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 32);
+
+      constexpr unsigned STEPS = 5;
+      nir_if *ifs[STEPS] = {};
+      nir_def *step_idx[STEPS] = {};
+      nir_alu_instr *step_adds[STEPS] = {};
+      for (unsigned i = 0; i < STEPS; ++i) {
+         idx = nir_iadd_imm(&b, idx, 1);
+         nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(idx));
+         add->no_signed_wrap = true;
+         add->no_unsigned_wrap = true;
+         step_adds[i] = add;
+
+         nir_def *u = nir_u2f32(&b, idx);
+         z = nir_fadd(&b, z, dz);
+         nir_def *t = emit_test_txl(&b, u, v, lod, tex_off, samp);
+         nir_def *hit = nir_flt(&b, z, nir_channel(&b, t, 0));
+         step_idx[i] = idx;
+         ifs[i] = nir_push_if(&b, hit);
+         nir_push_else(&b, ifs[i]);
+      }
+      nir_def *res = idx;
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, step_idx[i], res);
+      }
+      nir_store_global(&b, res, dst, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_TRUE(progress);
+      nir_validate_shader(b.shader, "raymarch hoist nowrap");
+      /* Steps 1..3 were hoisted unconditionally before ifs[0]. */
+      for (unsigned i = 1; i <= 3; ++i) {
+         EXPECT_FALSE(step_adds[i]->no_signed_wrap);
+         EXPECT_FALSE(step_adds[i]->no_unsigned_wrap);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(CoarseUboBounds, UboGranuleZeroPageUnwrapsConstUsubSatAndBoundsLt)
 {
    nir_builder b = nir_builder_init_simple_shader(
