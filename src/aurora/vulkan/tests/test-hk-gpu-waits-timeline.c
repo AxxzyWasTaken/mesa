@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "util/hash_table.h"
+#include "vk_drm_syncobj.h"
 #include "hk_device.h"
 #include "hk_gpu_waits.h"
 #include "hk_physical_device.h"
@@ -30,6 +31,41 @@ static unsigned failures = 0;
       }                                                                        \
    } while (0)
 
+static VkResult mock_signal_result = VK_SUCCESS;
+static uint64_t mock_query_done = 0;
+static int mock_query_ret = 0;
+static unsigned mock_query_calls = 0;
+static void (*mock_query_hook)(void *ctx) = NULL;
+static void *mock_query_hook_ctx = NULL;
+
+void
+vk_drm_syncobj_finish(struct vk_device *vk, struct vk_sync *sync)
+{
+   (void)vk;
+   (void)sync;
+}
+
+int
+drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
+                uint32_t handle_count)
+{
+   (void)fd;
+   (void)handles;
+   mock_query_calls++;
+   if (mock_query_hook) {
+      void (*hook)(void *) = mock_query_hook;
+      void *ctx = mock_query_hook_ctx;
+      mock_query_hook = NULL;
+      mock_query_hook_ctx = NULL;
+      hook(ctx);
+   }
+   if (mock_query_ret != 0)
+      return mock_query_ret;
+   for (uint32_t i = 0; i < handle_count; ++i)
+      points[i] = mock_query_done;
+   return 0;
+}
+
 static VkResult
 mock_init(struct vk_device *vk, struct vk_sync *sync, uint64_t initial_value)
 {
@@ -44,14 +80,14 @@ mock_finish(struct vk_device *vk, struct vk_sync *sync)
 static VkResult
 mock_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
 {
-   return VK_SUCCESS;
+   return mock_signal_result;
 }
 
 static VkResult
 mock_signal_many(struct vk_device *vk, uint32_t count,
                  const struct vk_sync_signal *signals)
 {
-   return VK_SUCCESS;
+   return mock_signal_result;
 }
 
 static VkResult
@@ -837,6 +873,192 @@ test_between_begin_and_end(void)
    free_fixture(f);
 }
 
+struct toctou_ctx {
+   struct fixture *f;
+   struct vk_sync *sync;
+   uint64_t value;
+};
+
+static void
+hook_taint_value(void *p)
+{
+   struct toctou_ctx *ctx = p;
+   const struct vk_sync_signal s = {.sync = ctx->sync, .signal_value = ctx->value};
+   hk_gpu_waits_taint_signals(&ctx->f->dev, 1, &s);
+}
+
+static void
+hook_host_signal(void *p)
+{
+   struct toctou_ctx *ctx = p;
+   ctx->f->type->signal(&ctx->f->dev.vk, ctx->sync, ctx->value);
+}
+
+static void
+hook_destroy(void *p)
+{
+   struct toctou_ctx *ctx = p;
+   hk_gpu_waits_forget_destroyed(&ctx->f->dev, ctx->sync, NULL);
+}
+
+static void
+init_drm_timeline(struct fixture *f, struct vk_drm_syncobj *obj,
+                  uint64_t initial)
+{
+   memset(obj, 0, sizeof(*obj));
+   obj->base.type = f->type;
+   obj->base.flags = VK_SYNC_IS_TIMELINE;
+   obj->syncobj = 7;
+   if (f->type->init(&f->dev.vk, &obj->base, initial) != VK_SUCCESS)
+      abort();
+}
+
+static void
+test_gpu_provenance_host_signal_and_toctou(void)
+{
+   struct fixture *f = new_fixture();
+   /* Make the mock sync type identify as a drm_syncobj so
+    * hk_gpu_waits_is_gpu_submitted() exercises the drmSyncobjQuery() path. */
+   f->pdev.syncobj_base_type.finish = vk_drm_syncobj_finish;
+   f->pdev.syncobj_sync_type.finish = vk_drm_syncobj_finish;
+
+   /* 1. Failed host vkSignalSemaphore() must not clear gpu_only_ext_value. */
+   struct vk_drm_syncobj failed_sig;
+   init_drm_timeline(f, &failed_sig, 0);
+   submit_signal(f, &f->q1, 0, 1, &failed_sig.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL /* !PURE_GPU_INTERNAL */, VK_SUCCESS);
+   mock_signal_result = VK_ERROR_DEVICE_LOST;
+   T("failed host signal returns error",
+     f->type->signal(&f->dev.vk, &failed_sig.base, 10) == VK_ERROR_DEVICE_LOST);
+   mock_signal_result = VK_SUCCESS;
+   submit_signal(f, &f->q1, 0, 2, &failed_sig.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   mock_query_done = 4;
+   mock_query_ret = 0;
+   mock_query_calls = 0;
+   T("failed host signal preserves external watermark",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &failed_sig.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 2. Failed host signal_many() must not clear gpu_only_ext_value either. */
+   struct vk_drm_syncobj failed_many;
+   init_drm_timeline(f, &failed_many, 0);
+   submit_signal(f, &f->q1, 0, 3, &failed_many.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   mock_signal_result = VK_ERROR_DEVICE_LOST;
+   const struct vk_sync_signal many_sig = {
+      .sync = &failed_many.base, .signal_value = 10,
+   };
+   T("failed host signal_many returns error",
+     f->type->signal_many(&f->dev.vk, 1, &many_sig) == VK_ERROR_DEVICE_LOST);
+   mock_signal_result = VK_SUCCESS;
+   submit_signal(f, &f->q1, 0, 4, &failed_many.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   mock_query_done = 4;
+   mock_query_calls = 0;
+   T("failed host signal_many preserves external watermark",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &failed_many.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 3. Host signal to an earlier point while a non-pure-GPU submit is
+    *    between begin_submit and end_submit drops the reservation; the
+    *    dropped in-flight submit's value must still be tracked in
+    *    gpu_only_ext_value rather than silently lost. */
+   struct vk_drm_syncobj inflight;
+   init_drm_timeline(f, &inflight, 0);
+   const struct vk_sync_signal s10 = {.sync = &inflight.base, .signal_value = 10};
+   const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &s10);
+   T("host signal to earlier value 5 succeeds",
+     f->type->signal(&f->dev.vk, &inflight.base, 5) == VK_SUCCESS);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, tok, 1, &s10, VK_SUCCESS,
+                           0 /* !PURE_GPU_INTERNAL */, 0);
+   submit_signal(f, &f->q1, 0, 5, &inflight.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   mock_query_done = 5;
+   mock_query_calls = 0;
+   T("in-flight non-pure submit unreserved by earlier host signal stays tainted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &inflight.base, 12) &&
+     mock_query_calls == 1);
+   /* Once the host observes point 10 complete, gpu_only_ext_value clears. */
+   mock_query_done = 10;
+   mock_query_calls = 0;
+   T("in-flight external watermark clears once completed",
+     hk_gpu_waits_is_gpu_submitted(&f->dev, &inflight.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 4a. TOCTOU during drmSyncobjQuery(): concurrent taint raises
+    *     gpu_only_ext_value above done -> must return false and keep taint. */
+   struct vk_drm_syncobj race_taint;
+   init_drm_timeline(f, &race_taint, 0);
+   submit_signal(f, &f->q1, 0, 6, &race_taint.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 7, &race_taint.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   struct toctou_ctx ctx = {.f = f, .sync = &race_taint.base, .value = 10};
+   mock_query_done = 5;
+   mock_query_hook = hook_taint_value;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent taint above done rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_taint.base, 12));
+   mock_query_done = 9;
+   mock_query_calls = 0;
+   T("TOCTOU: concurrent taint above done was not cleared",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_taint.base, 12) &&
+     mock_query_calls == 1);
+
+   /* 4b. TOCTOU during drmSyncobjQuery(): concurrent permanent taint (0). */
+   struct vk_drm_syncobj race_perm;
+   init_drm_timeline(f, &race_perm, 0);
+   submit_signal(f, &f->q1, 0, 8, &race_perm.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 9, &race_perm.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   ctx = (struct toctou_ctx){.f = f, .sync = &race_perm.base, .value = 0};
+   mock_query_done = 5;
+   mock_query_hook = hook_taint_value;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent permanent taint rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_perm.base, 12));
+
+   /* 4c. TOCTOU during drmSyncobjQuery(): concurrent host signal resets
+    *     gpu_only_value to 0 -> must return false. */
+   struct vk_drm_syncobj race_host;
+   init_drm_timeline(f, &race_host, 0);
+   submit_signal(f, &f->q1, 0, 10, &race_host.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 11, &race_host.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   ctx = (struct toctou_ctx){.f = f, .sync = &race_host.base, .value = 6};
+   mock_query_done = 5;
+   mock_query_hook = hook_host_signal;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent host signal rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_host.base, 12));
+
+   /* 4d. TOCTOU during drmSyncobjQuery(): concurrent destroy drops tl. */
+   struct vk_drm_syncobj race_drop;
+   init_drm_timeline(f, &race_drop, 0);
+   submit_signal(f, &f->q1, 0, 12, &race_drop.base, 5,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 0, 13, &race_drop.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   ctx = (struct toctou_ctx){.f = f, .sync = &race_drop.base, .value = 0};
+   mock_query_done = 5;
+   mock_query_hook = hook_destroy;
+   mock_query_hook_ctx = &ctx;
+   T("TOCTOU: concurrent destroy rejects gpu_submitted",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &race_drop.base, 12));
+
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -854,6 +1076,7 @@ main(void)
    test_untracked();
    test_binary_unchanged();
    test_between_begin_and_end();
+   test_gpu_provenance_host_signal_and_toctou();
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
