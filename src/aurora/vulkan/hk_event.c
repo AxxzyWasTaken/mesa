@@ -506,6 +506,20 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    }
 
    hk_flush_deferred_clears(cmd);
+   /* Close any open physical render stream before emitting a CDM event poll
+    * or recording wait dependencies via hk_sync_pipeline_barrier_info().
+    * This is intentionally unconditional across polling and non-polling chips:
+    * on polling chips (G17P), post-wait draws must open a resumed VDM stream
+    * ordered after the CDM poll P1 rather than continuing V1 ahead of P1; on
+    * non-polling chips, hk_sync_pipeline_barrier_info() updates cmd->sync.req
+    * for future streams rather than retrofitting cmd->current_cs.gfx->sync.dep,
+    * so leaving V1 open would drop dependencies (e.g., on pre-pass compute
+    * work) for post-wait draws. */
+   if (eventCount && cmd->sync.in_pass &&
+       (cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
+        cmd->current_cs.post_gfx))
+      hk_cmd_buffer_end_graphics(cmd);
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_COMPUTE);
@@ -629,6 +643,11 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                            dstStageMask, memoryBarrierCount, pMemoryBarriers,
                            bufferMemoryBarrierCount, pBufferMemoryBarriers,
                            imageMemoryBarrierCount, pImageMemoryBarriers);
+   if (cmd->sync.brl_event_poll) {
+      const uint16_t dst_kinds = hk_sync_kinds_dst(dstStageMask);
+      if (dst_kinds)
+         hk_sync_after_stream(cmd, cmd->sync.brl_event_poll, dst_kinds);
+   }
    cmd->state.brl_legacy_event_wait = false;
    brl_sync_event_done(cmd);
 }
