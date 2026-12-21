@@ -621,6 +621,13 @@ agx_is_texture_publication(const agx_instr *I)
           I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
 }
 
+static inline bool
+agx_is_zero_layer_array_publication(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
+          I->dim == AGX_DIM_2D_ARRAY;
+}
+
 static inline uint32_t
 agx_publication_resource(const agx_instr *I)
 {

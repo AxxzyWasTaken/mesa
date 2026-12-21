@@ -1007,7 +1007,8 @@ agx3_split_texture_coordinates(agx_context *ctx)
 bool
 agx3_fold_m5_zero_layers(agx_context *ctx)
 {
-   return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   return (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           split_texture_coordinates(ctx, true);
 }
 
@@ -1096,10 +1097,17 @@ ssa_preserves_publications(const agx_instr *I)
 static bool
 scalar_publication_lod_ok(const agx_instr *I, bool compute)
 {
-   assert(I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs == 6);
+   assert(I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          I->nr_srcs == (I->agx3_split_coords ? 8 : 6));
    if (compute)
       return I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0;
+
+   if (I->dim == AGX_DIM_2D_ARRAY && I->shadow)
+      return I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+             ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+               I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
+              I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0);
 
    return I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
           ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
@@ -1110,14 +1118,43 @@ scalar_publication_lod_ok(const agx_instr *I, bool compute)
 static bool
 scalar_texture_publication_candidate(const agx_instr *I, bool m5, bool compute)
 {
-   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(I) &&
-          !I->agx3_tex_coords_staged &&
-          I->dim == (m5 ? AGX_DIM_3D : AGX_DIM_2D) && !I->query_lod &&
-          (!I->offset || I->offset_xyz) && I->nr_dests == 1 && I->nr_srcs == 6 &&
-          I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
-          !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_32 &&
-          agx_channels(I->src[0]) == (m5 ? 3 : 2) &&
-          (!compute ||
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || agx_texture_resource(I) ||
+       I->agx3_tex_coords_staged || I->query_lod ||
+       (I->offset && !I->offset_xyz) || I->nr_dests != 1)
+      return false;
+
+   const bool zero_layer_array = !m5 && I->dim == AGX_DIM_2D_ARRAY;
+   if (!zero_layer_array && I->dim != (m5 ? AGX_DIM_3D : AGX_DIM_2D))
+      return false;
+
+   if (zero_layer_array) {
+      if (I->sparse)
+         return false;
+      if (I->agx3_split_coords) {
+         if (I->nr_srcs != 8 || !agx3_tex_zero_layer(I) ||
+             I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+             I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32 ||
+             agx_channels(I->src[0]) != 1 ||
+             I->src[6].type != AGX_INDEX_NORMAL || I->src[6].memory ||
+             I->src[6].abs || I->src[6].neg || I->src[6].size != AGX_SIZE_32 ||
+             agx_channels(I->src[6]) != 1)
+            return false;
+      } else {
+         if (I->nr_srcs != 6 ||
+             I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+             I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32 ||
+             agx_channels(I->src[0]) != 3)
+            return false;
+      }
+   } else {
+      if (I->agx3_split_coords || I->nr_srcs != 6 ||
+          I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+          I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32 ||
+          agx_channels(I->src[0]) != (m5 ? 3 : 2))
+         return false;
+   }
+
+   return (!compute ||
            (!I->shadow && !I->sparse && I->gather == AGX_GATHER_NONE &&
             (!I->offset ||
              (I->src[5].type == AGX_INDEX_IMMEDIATE &&
@@ -1174,42 +1211,69 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
       agx_index x, y, reference;
       uint32_t value;
       unsigned cost;
+      bool zero_layer_array;
    };
    bool progress = false;
    agx_foreach_block(ctx, block) {
       struct scalar_publication available[AGX3_STAGING_HALFS / 4];
       unsigned count = 0, reserved = 0;
       agx_foreach_instr_in_block_safe(block, I) {
+         agx_instr *cur = I;
          bool eligible = scalar_texture_publication_candidate(I, m5, compute);
-         agx_instr *collect = eligible ? defs[I->src[0].value] : NULL;
-         eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
-                     collect->nr_srcs == (m5 ? 3 : 2) &&
-                     (!m5 || scalar_publication_source(collect->src[2])) &&
-                     (m5 ? (scalar_publication_source(collect->src[0]) &&
-                            scalar_publication_source(collect->src[1]) &&
-                            (!I->shadow || scalar_publication_source(I->src[5])))
-                         : (agx3b_scalar_publication_source(collect->src[0],
-                                                            immutable_uniforms) &&
-                            agx3b_scalar_publication_source(collect->src[1],
-                                                            immutable_uniforms) &&
-                            (!I->shadow ||
-                             agx3b_scalar_publication_source(
-                                I->src[5], immutable_uniforms))));
+         const bool zero_layer_array =
+            eligible && !m5 && I->dim == AGX_DIM_2D_ARRAY;
+         agx_index raw_x = agx_null(), raw_y = agx_null(), raw_z = agx_null();
          if (eligible) {
-            agx_index x = m5 ? collect->src[0]
+            if (zero_layer_array && I->agx3_split_coords) {
+               raw_x = I->src[0];
+               raw_y = I->src[6];
+            } else {
+               agx_instr *collect = defs[I->src[0].value];
+               const unsigned want_srcs = (m5 || zero_layer_array) ? 3 : 2;
+               eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
+                           collect->nr_srcs == want_srcs;
+               if (eligible) {
+                  raw_x = collect->src[0];
+                  raw_y = collect->src[1];
+                  if (m5) {
+                     raw_z = collect->src[2];
+                  } else if (zero_layer_array) {
+                     const agx_instr *layer =
+                        collect->src[2].type == AGX_INDEX_NORMAL
+                           ? defs[collect->src[2].value]
+                           : NULL;
+                     eligible &= layer && layer->op == AGX_OPCODE_MOV_IMM &&
+                                 layer->imm == 0;
+                  }
+               }
+            }
+         }
+         eligible &=
+            m5 ? (scalar_publication_source(raw_x) &&
+                  scalar_publication_source(raw_y) &&
+                  scalar_publication_source(raw_z) &&
+                  (!I->shadow || scalar_publication_source(I->src[5])))
+               : (agx3b_scalar_publication_source(raw_x, immutable_uniforms) &&
+                  agx3b_scalar_publication_source(raw_y, immutable_uniforms) &&
+                  (!I->shadow ||
+                   agx3b_scalar_publication_source(I->src[5],
+                                                   immutable_uniforms)));
+         if (eligible) {
+            agx_index x = m5 ? raw_x
                              : agx3b_resolve_scalar_pub_source(
-                                  collect->src[0], defs, immutable_uniforms);
-            agx_index y = m5 ? collect->src[1]
+                                  raw_x, defs, immutable_uniforms);
+            agx_index y = m5 ? raw_y
                              : agx3b_resolve_scalar_pub_source(
-                                  collect->src[1], defs, immutable_uniforms);
+                                  raw_y, defs, immutable_uniforms);
             agx_index reference =
-               m5 ? collect->src[2]
+               m5 ? raw_z
                   : I->shadow ? agx3b_resolve_scalar_pub_source(
                                    I->src[5], defs, immutable_uniforms)
                               : agx_null();
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
-               if (same_register_value(available[j].x, x) &&
+               if (available[j].zero_layer_array == zero_layer_array &&
+                   same_register_value(available[j].x, x) &&
                    same_register_value(available[j].y, y) &&
                    publication_covers(available[j].reference, reference)) {
                   match = j;
@@ -1224,7 +1288,8 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                        (count - match - 1) * sizeof(*available));
                available[count - 1] = hit;
             } else {
-               const unsigned cost = (m5 || I->shadow) ? 8 : 4;
+               const unsigned cost =
+                  zero_layer_array ? 8 : ((m5 || I->shadow) ? 8 : 4);
                while (reserved + cost > AGX3_STAGING_HALFS) {
                   reserved -= available[0].cost;
                   memmove(available, available + 1, --count * sizeof(*available));
@@ -1233,20 +1298,42 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                /* The M5 publication stages x, y and z with the wide scalar
                 * COPY, which reads the whole register file, so it reads
                 * them where they live. */
-               agx_publish_texture_scalar_agx3(&b, x, y, reference, ++next);
+               agx_instr *pub = agx_publish_texture_scalar_agx3(
+                  &b, x, y, reference, ++next);
+               if (zero_layer_array)
+                  pub->dim = AGX_DIM_2D_ARRAY;
                value = next;
                available[count++] = (struct scalar_publication){
-                  x, y, reference, value, cost,
+                  x, y, reference, value, cost, zero_layer_array,
                };
                reserved += cost;
             }
-            I->src[0] = agx_get_vec_index(value, AGX_SIZE_32, (m5 || I->shadow) ? 3 : 2);
-            I->src[0].type = AGX_INDEX_RESOURCE;
-            if (I->shadow)
-               I->src[5] = agx_null();
+            const unsigned res_channels =
+               zero_layer_array ? 4 : ((m5 || I->shadow) ? 3 : 2);
+            if (I->agx3_split_coords) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               agx_instr *sample = agx_alloc_instr(&b, I->op, 1, 6);
+               memcpy(&sample->op, &I->op, sizeof(*I) - offsetof(agx_instr, op));
+               sample->nr_srcs = 6;
+               sample->agx3_split_coords = false;
+               sample->dest[0] = I->dest[0];
+               memcpy(sample->src, I->src, 6 * sizeof(agx_index));
+               sample->src[0] = agx_get_vec_index(value, AGX_SIZE_32, res_channels);
+               sample->src[0].type = AGX_INDEX_RESOURCE;
+               if (sample->shadow)
+                  sample->src[5] = agx_null();
+               agx_builder_insert(&b.cursor, sample);
+               agx_remove_instruction(I);
+               cur = sample;
+            } else {
+               I->src[0] = agx_get_vec_index(value, AGX_SIZE_32, res_channels);
+               I->src[0].type = AGX_INDEX_RESOURCE;
+               if (I->shadow)
+                  I->src[5] = agx_null();
+            }
             progress = true;
          }
-         if (!ssa_preserves_publications(I))
+         if (!ssa_preserves_publications(cur))
             count = reserved = 0;
       }
    }
@@ -1297,13 +1384,18 @@ texture_publications_fit(agx_context *ctx)
          active_halves = 6;
       if (agx_is_texture_publication(I)) {
          const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
+         const bool zero_layer_array = agx_is_zero_layer_array_publication(I);
          if (!I->imm || ids[I->imm])
             goto done;
          if (I->agx3_tex_coords_staged) {
             if (active == UINT32_MAX)
                goto done;
-            if (scalar && !agx_is_null(I->src[2]))
+            if (zero_layer_array) {
+               active_halves = 8;
+               values[active].alignment = 8;
+            } else if (scalar && !agx_is_null(I->src[2])) {
                active_halves = 6;
+            }
             values[active].halves = active_halves;
             values[active].fixed_base = UINT16_MAX;
             ids[I->imm] = active + 1;
@@ -1312,8 +1404,11 @@ texture_publications_fit(agx_context *ctx)
             ids[I->imm] = ++value_count;
             values[value_count - 1] = (struct agx3_resource_value){
                .producer = k,
-               .halves = agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6,
-               .alignment = 4, .fixed_base = UINT16_MAX,
+               .halves = zero_layer_array
+                  ? 8
+                  : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6),
+               .alignment = zero_layer_array ? 8 : 4,
+               .fixed_base = UINT16_MAX,
             };
          }
       } else if (I->agx3_tex_coords_staged) {

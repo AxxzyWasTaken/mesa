@@ -2015,8 +2015,12 @@ agx3_stage_layer(enum agx_isa_encoding enc, uint16_t bank, agx_index layer,
                  uint8_t slot, bool cache, uint8_t *bytes, uint8_t *len)
 {
    if (layer.type == AGX_INDEX_IMMEDIATE) {
-      assert(enc == AGX_ISA_ENCODING_AGX3C && agx3_tex_imm(layer, 0));
-      return agx3_stage_clr_m5(bank + AGX3_TEX_G17G_LEVEL_WORD, slot, bytes, len);
+      assert(agx3_tex_imm(layer, 0));
+      if (enc == AGX_ISA_ENCODING_AGX3C)
+         return agx3_stage_clr_m5(bank + AGX3_TEX_G17G_LEVEL_WORD, slot, bytes, len);
+      assert(enc == AGX_ISA_ENCODING_AGX3B);
+      return agx3_stage_clr(enc, bank + AGX3_TEX_G17G_LEVEL_WORD, false, slot,
+                            0, bytes, len);
    }
 
    return agx3_tex_stage_array_layer_at(enc, bank, layer.value, slot, 0, cache,
@@ -2038,7 +2042,8 @@ agx3_fetch_coords_ok(const agx_instr *I, enum agx_isa_encoding enc,
          return false;
       for (unsigned c = 0; c < count; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
-         if (c == 2 && enc == AGX_ISA_ENCODING_AGX3C &&
+         if (c == 2 &&
+             (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              agx3_tex_zero_layer(I))
             continue;
          if (!agx3_split_coord_ok(coord, c, enc))
@@ -4998,13 +5003,16 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * SMP names a separate staging bank, not those source GPRs. */
    const unsigned max_coord = 128 - (2 * agx_channels(I->src[0]));
    const bool published_shape =
-      ((enc == AGX_ISA_ENCODING_AGX3B && I->dim == AGX_DIM_2D) ||
+      ((enc == AGX_ISA_ENCODING_AGX3B &&
+        (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY)) ||
        (enc == AGX_ISA_ENCODING_AGX3C && three_d && !shadow && !offset)) &&
       !query_lod &&
       !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
       !I->src[0].cache && !I->src[0].discard &&
       I->src[0].size == AGX_SIZE_32 &&
-      agx_channels(I->src[0]) == ((three_d || shadow) ? 3 : 2) &&
+      agx_channels(I->src[0]) ==
+         ((enc == AGX_ISA_ENCODING_AGX3B && I->dim == AGX_DIM_2D_ARRAY) ? 4
+          : (three_d || shadow) ? 3 : 2) &&
       (implicit_lod || immediate_lod) &&
       (agx_is_null(I->src[5]) || (!shadow && immediate_offset)) &&
       (!offset || immediate_offset);
@@ -5037,7 +5045,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
          return agx3_tex_decline(I, __LINE__);
       for (unsigned c = 0; c < split_coords; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
-         if (c == 2 && enc == AGX_ISA_ENCODING_AGX3C &&
+         if (c == 2 &&
+             (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              agx3_tex_zero_layer(I))
             continue;
          if (!agx3_split_coord_ok(coord, c, enc))
@@ -5517,7 +5526,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * standalone texture encoder. Reused array coordinates include the layer.
     */
    if (array && !cube && !query_lod && !combined_array_lod && !reuse_xy &&
-       !register_offset &&
+       !published && !register_offset &&
        !staged_offset &&
        (!agx3_stage_layer(enc, bank_base, c2, stage_slot,
                           enc == AGX_ISA_ENCODING_AGX3C ? !c2.discard : c2.cache,
@@ -5703,7 +5712,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                               : AGX3_TEX_LOD_AUTO,
       .lod_x64 = immediate_lod ? immediate_x64_field : 0,
       .array = array,
-      .array_layer = array && !query_lod
+      .array_layer = array && !query_lod && !published
                         ? (cube_array ? I->src[0].value + 6 : c2.value) : 0,
       .three_d = three_d,
       .cube = cube,
@@ -15295,15 +15304,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 I->imm > resource_capacity || publication_values[I->imm])
                AGX3_PACK_FAIL();
             pub_staged_mask = active_coord_mask;
-            const unsigned halves =
-               ((pub_staged_mask & 4u) || !agx_is_null(I->src[2])) ? 6 : 4;
+            const bool zero_layer_array = agx_is_zero_layer_array_publication(I);
+            const unsigned halves = zero_layer_array
+               ? 8
+               : (((pub_staged_mask & 4u) || !agx_is_null(I->src[2])) ? 6 : 4);
             resources[active_coord_resource].halves = halves;
+            if (zero_layer_array)
+               resources[active_coord_resource].alignment = 8;
             resources[active_coord_resource].fixed_base = UINT16_MAX;
             publication_values[I->imm] = active_coord_resource + 1;
             active_coord_resource = UINT32_MAX;
             active_coord_mask = 0;
-            bool has_unfused = false;
-            for (unsigned c = 0; c < halves / 2; ++c) {
+            bool has_unfused = zero_layer_array;
+            for (unsigned c = 0; c < 3; ++c) {
                if (!(pub_staged_mask & BITFIELD_BIT(c)) &&
                    !agx_is_null(I->src[c]))
                   has_unfused = true;
@@ -15644,6 +15657,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          }
          if (agx_is_texture_publication(I) && !partial_staged_pub) {
             const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
+            const bool zero_layer_array = agx_is_zero_layer_array_publication(I);
             if (!I->imm || I->imm > resource_capacity ||
                 publication_values[I->imm] || I->nr_srcs != (scalar ? 3 : 2))
                AGX3_PACK_FAIL();
@@ -15651,8 +15665,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             publication_values[I->imm] = value + 1;
             resources[value] = (struct agx3_resource_value){
                .producer = k - 1,
-               .halves = agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6,
-               .alignment = enc == AGX_ISA_ENCODING_AGX3C ? 8 : 4,
+               .halves = zero_layer_array
+                  ? 8
+                  : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6),
+               .alignment =
+                  (enc == AGX_ISA_ENCODING_AGX3C || zero_layer_array) ? 8 : 4,
                .fixed_base = UINT16_MAX,
             };
          }
@@ -16960,6 +16977,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          }
 
          if (agx_is_texture_publication(I)) {
+            const bool zero_layer_array = agx_is_zero_layer_array_publication(I);
             if (I->agx3_tex_coords_staged) {
                if (enc != AGX_ISA_ENCODING_AGX3B || !native_coord_slot ||
                    I->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
@@ -16970,12 +16988,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                const uint16_t base = resource_bases[value];
                const uint16_t span = resources[value].halves;
                const uint8_t smask = native_coord_staged_mask[instr_index];
-               if (span != 4 && span != 6)
+               const unsigned nsrcs = zero_layer_array ? 3 : span / 2;
+               if (span != 4 && span != 6 && !(zero_layer_array && span == 8))
                   AGX3_REFUSE(I);
                agx3_staging_release(&staging_banks, outstanding_here);
                agx_index carrier_reg = agx_null();
-               bool has_unfused = false;
-               for (unsigned c = 0; c < span / 2; ++c) {
+               bool has_unfused = zero_layer_array;
+               for (unsigned c = 0; c < nsrcs; ++c) {
                   if ((smask & BITFIELD_BIT(c)) || agx_is_null(I->src[c]))
                      continue;
                   const agx_index src = I->src[c];
@@ -17004,7 +17023,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      outstanding &= (uint16_t)~retire;
                      agx3_staging_forget(&staging_banks, retire);
                   }
-                  for (unsigned c = 0; c < span / 2; ++c) {
+                  for (unsigned c = 0; c < nsrcs; ++c) {
                      if (smask & BITFIELD_BIT(c))
                         continue;
                      const agx_index src = I->src[c];
@@ -17025,7 +17044,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                            bytes, &len);
                      } else {
                         bool last = true;
-                        for (unsigned later = c + 1; later < span / 2; ++later) {
+                        for (unsigned later = c + 1; later < nsrcs; ++later) {
                            if (!(smask & BITFIELD_BIT(later)) &&
                                !agx_is_null(I->src[later]) &&
                                agx3_tex_plain_reg(I->src[later]) &&
@@ -17037,6 +17056,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                            src.cache, src.discard && last, bytes, &len);
                      }
                      if (!emitted || !agx3_append(emission, bytes, len))
+                        AGX3_REFUSE(I);
+                  }
+                  if (zero_layer_array) {
+                     uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+                     if (!agx3_stage_clr(enc, base + AGX3_TEX_G17G_LEVEL_WORD,
+                                         false, native_coord_slot, 0, bytes,
+                                         &len) ||
+                         !agx3_append(emission, bytes, len))
                         AGX3_REFUSE(I);
                   }
                }
@@ -17098,8 +17125,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             outstanding &= (uint16_t)~retire;
             outstanding |= (uint16_t)(1u << (slot - 1));
             agx3_staging_forget(&staging_banks, retire);
-            for (unsigned c = 0; c < span / 2; ++c) {
+            const unsigned nsrcs = zero_layer_array ? 3 : span / 2;
+            for (unsigned c = 0; c < nsrcs; ++c) {
                const agx_index src = I->src[scalar ? c : (c < 2 ? 0 : 1)];
+               if (zero_layer_array && c == 2 && agx_is_null(src))
+                  continue;
                uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
                bool copied = false;
                if (scalar && enc == AGX_ISA_ENCODING_AGX3B &&
@@ -17120,7 +17150,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    * annotation must land on the last native read of that GPR.
                    */
                   bool last = true;
-                  for (unsigned later = c + 1; later < span / 2; ++later) {
+                  for (unsigned later = c + 1; later < nsrcs; ++later) {
                      const agx_index next_src =
                         I->src[scalar ? later : (later < 2 ? 0 : 1)];
                      if (!agx3_tex_plain_reg(next_src))
@@ -17140,6 +17170,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                           src.discard && last, bytes, &len);
                }
                if (!copied || !agx3_append(emission, bytes, len))
+                  AGX3_REFUSE(I);
+            }
+            if (zero_layer_array) {
+               uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+               if (!agx3_stage_clr(enc, base + AGX3_TEX_G17G_LEVEL_WORD, false,
+                                   slot, 0, bytes, &len) ||
+                   !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
             }
             if (!agx3_staging_hold(&staging_banks, base, span, slot))
@@ -18276,7 +18313,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      if (m5_banked_2d_grad && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_2d_array && relocatable_coordinates &&
-                             enc == AGX_ISA_ENCODING_AGX3C) {
+                             (enc == AGX_ISA_ENCODING_AGX3B ||
+                              enc == AGX_ISA_ENCODING_AGX3C)) {
                      next_sample = agx3_m5_next_array_sample(
                         block, I, allow_interleaved);
                   } else if (relocatable_coordinates) {
