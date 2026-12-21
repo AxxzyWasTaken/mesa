@@ -470,6 +470,7 @@ struct hk_fast_link_key_fs {
    struct agx_fs_prolog_key prolog;
    struct agx_fs_epilog_key epilog;
    struct hk_local_read_link_key local_read;
+   bool pure_noop;
 };
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on
@@ -1564,6 +1565,11 @@ struct hk_linked_shader {
     * this linked shader; NULL when the API shader's layout applies. */
    struct hk_shader *g17p_layout;
 
+   /* Non-owning source override (e.g. dev->null_fs variant when a draw's
+    * fragment stage is elided to a pure no-op). Lifetime is tied to the
+    * device, so hk_destroy_linked_shader() does not free it. */
+   struct hk_shader *borrowed_source;
+
    /* Distinct from hk_shader::counts due to addition of cf_binding_count, which
     * is delayed since it depends on cull distance.
     */
@@ -1746,6 +1752,8 @@ static inline struct hk_shader *
 hk_linked_shader_source(struct hk_shader *source,
                         const struct hk_linked_shader *linked)
 {
+   if (linked && linked->borrowed_source)
+      return linked->borrowed_source;
    if (linked && linked->variant_source)
       return linked->variant_source;
    if (linked && linked->g17p_layout)

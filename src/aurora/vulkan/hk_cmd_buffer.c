@@ -10827,10 +10827,9 @@ uint64_t
 hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                     struct hk_linked_shader *linked)
 {
-   /* An inline-blend program with its own constant program launches with
-    * its own uniform layout (hk_linked_shader::g17p_layout). */
-   if (linked && linked->g17p_layout)
-      s = linked->g17p_layout;
+   /* A linked program may launch with its own uniform layout or borrowed
+    * source shader (e.g. dev->null_fs for pure no-op fragment draws). */
+   s = hk_linked_shader_source(s, linked);
    if (s->info.stage == MESA_SHADER_VERTEX)
       cmd->state.gfx.lazy_vs_bypass.active = false;
    else if (s->info.stage == MESA_SHADER_FRAGMENT)

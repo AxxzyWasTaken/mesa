@@ -1566,6 +1566,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_pure_noop_fs', executable('hk_pure_noop_fs_test',
+    files('tests/test-hk-pure-noop-fs.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_async_submit_error', executable('hk_async_submit_error_test',
     files('tests/test-hk-async-submit-error.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

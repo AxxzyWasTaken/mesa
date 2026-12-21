@@ -14324,6 +14324,49 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                              uint32_t key_hash, bool promote_fast,
                              bool defer_mono)
 {
+   if (key->pure_noop && dev->null_fs) {
+      struct hk_shader *null_fs =
+         hk_fs_variant(dev->null_fs, key->epilog.nr_samples);
+      struct agx_fs_epilog_key epilog_key;
+      memset(&epilog_key, 0, sizeof(epilog_key));
+      epilog_key.link = null_fs->info.fs.epilog_key;
+      epilog_key.nr_samples = key->epilog.nr_samples;
+      agx_fs_epilog_apply_device_policy_dev(&dev->dev, &epilog_key);
+      epilog_key.preserve_zero_mask = false;
+      for (unsigned rt = 0; rt < ARRAY_SIZE(epilog_key.remap); ++rt)
+         epilog_key.remap[rt] = -1;
+
+      BITSET_DECLARE(null_partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+      BITSET_ZERO(null_partitions);
+
+      hk_internal_builder_t epilog_builder =
+         agx_chip_native_agx3(dev->dev.chip)
+            ? build_g17p_fs_epilog
+         : agx_chip_is_agx3d(dev->dev.chip) &&
+               (epilog_key.nr_samples == 2 || epilog_key.nr_samples == 4)
+            ? build_g18_msaa4_fs_epilog
+            : agx_nir_fs_epilog;
+      struct agx_shader_part *epilog = hk_get_prolog_epilog(
+         dev, &epilog_key, sizeof(epilog_key), epilog_builder, true, true, 0,
+         null_partitions,
+         agx_chip_agx3_path(dev->dev.chip) ? epilog_key.nr_samples : 0);
+      if (!epilog)
+         return NULL;
+
+      struct hk_linked_shader *linked =
+         hk_fast_link(dev, true, null_fs, NULL, epilog, 0);
+      if (!linked)
+         return NULL;
+
+      linked->borrowed_source = null_fs;
+      linked->fs_color_written = 0;
+      linked->partial_mrt_opaque_eligible = false;
+      hk_shader_fast_link_publish_locked_hashed(shader, linked, key,
+                                                sizeof(*key), key_hash,
+                                                promote_fast);
+      return linked;
+   }
+
    /* TODO: prolog without fs needs to work too... */
    bool needs_prolog = key->prolog.statistics || key->prolog.run_zs_tests ||
                        key->prolog.cull_distance_size ||
@@ -15903,6 +15946,9 @@ static inline struct hk_api_shader *
 hk_cmd_late_lazy_fs_api(struct hk_cmd_buffer *cmd)
 {
    if (cmd->in_meta)
+      return NULL;
+   if (cmd->state.gfx.fast_link_fs.valid &&
+       cmd->state.gfx.fast_link_fs.key.pure_noop)
       return NULL;
    struct hk_api_shader *api = hk_bound_fs_obj(&cmd->state.gfx);
    if (api && api->late_desc_lazy_twin &&
@@ -18078,9 +18124,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
    bool linked_fs_dirty = IS_LINKED_DIRTY(FRAGMENT);
-   /* The launch follows the linked program's own layout, if it has one. */
-   if (linked_fs && linked_fs->g17p_layout)
-      fs = linked_fs->g17p_layout;
+   /* The launch follows the linked program's own layout/source, if it has one. */
+   fs = hk_linked_shader_source(fs, linked_fs);
 
    bool varyings_dirty = gfx->dirty & HK_DIRTY_VARYINGS;
 
@@ -18103,10 +18148,12 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          IS_DIRTY(MS_RASTERIZATION_SAMPLES) || fs_dirty || linked_fs_dirty,
 
       .fragment_front_face = face_dirty,
-      .fragment_front_face_2 = fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
+      .fragment_front_face_2 =
+         fs_dirty || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
       .fragment_front_stencil = stencil_face_dirty,
       .fragment_back_face = face_dirty,
-      .fragment_back_face_2 = fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
+      .fragment_back_face_2 =
+         fs_dirty || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
       .fragment_back_stencil = stencil_face_dirty,
       .output_select = hw_vs_dirty || linked_fs_dirty || varyings_dirty,
       .varying_counts_32 = varyings_dirty,
@@ -18945,6 +18992,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
        !native_samples)
       samples_shaded = dyn->ms.rasterization_samples;
 
+   memset(key, 0, sizeof(*key));
    *key = (struct hk_fast_link_key_fs){
       .prolog.statistics = in->statistics,
       .prolog.cull_distance_size = in->cull_distance_size,
@@ -19055,6 +19103,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->epilog.max_bytes_per_tile = in->tib->max_bytes_per_tile;
    key->epilog.max_samples_per_tile = in->tib->max_samples_per_tile;
    bool has_masked_rt = false;
+   bool any_color_written = false;
    for (uint32_t i = 0; i < in->color_att_count; i++) {
       const VkFormat format = *(const VkFormat *)(
          (const uint8_t *)in->color_formats + i * in->color_formats_stride);
@@ -19094,6 +19143,14 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       unsigned write_mask = write_enable ? cb->write_mask : 0;
       if (format != VK_FORMAT_UNDEFINED && write_mask != BITFIELD_MASK(4))
          has_masked_rt = true;
+      if (format != VK_FORMAT_UNDEFINED && write_mask != 0) {
+         const int loc = key->epilog.remap[i];
+         if (loc >= 0) {
+            const unsigned src = key->epilog.link.broadcast_rt0 ? 0 : loc;
+            if (key->epilog.link.loc_written & BITFIELD_BIT(src))
+               any_color_written = true;
+         }
+      }
 
       if (agx_chip_agx3bc_path(dev->dev.chip) && !write_enable) {
          key->epilog.preserve_rt |= BITFIELD_BIT(i);
@@ -19281,6 +19338,42 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
             }
          }
       }
+   }
+
+   const bool pure_noop =
+      dev->null_fs != NULL &&
+      !any_color_written &&
+      key->epilog.clear_fill_rt == 0 &&
+      !fs->info.agx_import &&
+      !fs->info.fs.writes_memory &&
+      !fs->info.fs.may_kill &&
+      !fs->b.info.writes_sample_mask &&
+      fs->b.info.tag_write_disable &&
+      !key->epilog.link.write_z &&
+      !key->epilog.link.write_s &&
+      !key->prolog.statistics &&
+      !key->prolog.cull_distance_size &&
+      !key->prolog.line_stipple &&
+      !has_sample_mask &&
+      key->prolog.api_sample_mask == 0xff &&
+      !key->prolog.run_zs_tests &&
+      !key->epilog.blend.alpha_to_coverage &&
+      !key->epilog.defer_api_sample_mask &&
+      !key->epilog.native_spills;
+
+   if (pure_noop) {
+      /* A draw that writes no colour channels and has no observable fragment
+       * side effects (memory writes, discard/sample-mask, depth/stencil
+       * export, fragment-invocation statistics, or prolog kills) only needs
+       * fixed-function ISP depth/stencil/occlusion work. Canonicalize the link
+       * key so the linker elides the main shader and tilebuffer preservation
+       * RMW via tag_write_disable. */
+      struct hk_fast_link_key_fs noop_key;
+      memset(&noop_key, 0, sizeof(noop_key));
+      noop_key.epilog.nr_samples = samples;
+      noop_key.prolog.api_sample_mask = 0xff;
+      noop_key.pure_noop = true;
+      memcpy(key, &noop_key, sizeof(*key));
    }
 
    return true;
@@ -20515,8 +20608,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          gfx->fast_link_fs.app_color_written |
          agx_fs_epilog_clear_fill_mask(key.epilog.clear_fill_rt);
       gfx->fast_link_fs.bg_clear_fill_rt = cs ? cs->bg_clear_fill_rt : 0;
+      const struct hk_shader *eff_fs =
+         hk_linked_shader_source(fs, gfx->linked[MESA_SHADER_FRAGMENT]);
       gfx->fast_link_fs.reads_tib =
-         fs->b.info.reads_tib ||
+         eff_fs->b.info.reads_tib ||
          gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile;
       gfx->fast_link_fs.desc_gen = desc->generation;
    }
@@ -21299,7 +21394,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    const size_t gfx_root_size = hk_gfx_root_size_from_stages(
-      hw_vs->root_descriptor_size, true, hk_bound_fs(cmd)->root_descriptor_size,
+      hw_vs->root_descriptor_size, true, fs->root_descriptor_size,
       sizeof(struct hk_root_descriptor_table));
    const bool root_needs_growth =
       hk_root_upload_needs_growth(desc->uploaded_root_size, gfx_root_size);
@@ -24124,8 +24219,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                      agx_fs_epilog_clear_fill_mask(lr_key.epilog.clear_fill_rt);
                   gfx->fast_link_fs.bg_clear_fill_rt =
                      cs ? cs->bg_clear_fill_rt : 0;
+                  const struct hk_shader *eff_fs = hk_linked_shader_source(
+                     fs, gfx->linked[MESA_SHADER_FRAGMENT]);
                   gfx->fast_link_fs.reads_tib =
-                     fs->b.info.reads_tib ||
+                     eff_fs->b.info.reads_tib ||
                      (gfx->linked[MESA_SHADER_FRAGMENT] &&
                       gfx->linked[MESA_SHADER_FRAGMENT]->uses_local_read_tile);
                   gfx->fast_link_fs.desc_gen = desc->generation;

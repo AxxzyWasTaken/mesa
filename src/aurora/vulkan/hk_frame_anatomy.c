@@ -1149,8 +1149,7 @@ hk_frame_anatomy_note_fs(struct hk_cs *cs, const struct hk_shader *fs)
    if (cs->type == HK_CS_VDM) {
       const struct hk_linked_shader *linked =
          cs->cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
-      if (linked && linked->g17p_layout)
-         fs = linked->g17p_layout;
+      fs = hk_linked_shader_source((struct hk_shader *)fs, linked);
    }
 
    for (unsigned i = 0; i < HK_FA_FS_MAX; ++i) {
