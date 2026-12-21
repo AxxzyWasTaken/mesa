@@ -353,6 +353,10 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
                                      DRM_ASAHI_FEATURE_RENDER_RESOURCES |
                                      DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
    }
+   if (agx_chip_is_agx3d(chip)) {
+      f->pdev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES |
+                                     DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+   }
    if (agx_chip_native_g15(chip))
       f->pdev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
    f->pdev.vk.properties.subgroupSize = 32;
@@ -582,8 +586,43 @@ test_compute_end_to_end(enum agx_chip chip)
       agx_workgroup(cs_s->b.info.workgroup_size[0],
                     cs_s->b.info.workgroup_size[1],
                     cs_s->b.info.workgroup_size[2]);
+   struct agx_ptr g18_ind_tmpl = {0};
    if (agx_chip_g17_m5(chip)) {
       hk_dispatch_m5_native(&f->cmd, &f->cs, cs_s, ind, wg);
+   } else if (agx_chip_is_agx3d(chip)) {
+      /* Standalone fixture has no precompiled libagx_g18_indirect_launch
+       * helper; seed a 48-byte G18G indirect template (matching
+       * hk_g18_emit_indirect_launch()) and register its INDIRECT site. */
+      g18_ind_tmpl = hk_pool_alloc(&f->cmd, 48, 16);
+      CHECK(g18_ind_tmpl.cpu != NULL);
+      memcpy(g18_ind_tmpl.cpu, f->cs.start, 40);
+      uint32_t w0 = 0;
+      memcpy(&w0, g18_ind_tmpl.cpu, sizeof(w0));
+      w0 = util_cpu_to_le32(util_le32_to_cpu(w0) | UINT32_C(0x10000000));
+      memcpy(g18_ind_tmpl.cpu, &w0, sizeof(w0));
+      struct hk_lazy_twin_site ind_site = {
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
+         .ref = cs_api->lazy_twin_ref,
+         .cs = &f->cs,
+         .record = g18_ind_tmpl.cpu,
+         .needs_border = cs_api->border_source != NULL,
+         .needs_minmax = cs_api->minmax_source != NULL,
+         .needs_lod_bias = cs_api->lod_bias_source != NULL,
+         .needs_long_texel = cs_api->long_texel_source != NULL,
+         .min_lod_unemulated_mask =
+            cs_api->min_lod_source
+               ? (cs_api->min_lod_candidate_mask &
+                  ~cs_api->min_lod_emulated_mask)
+               : 0,
+         .root_gpu = f->cmd.state.cs.descriptors.uploaded_root.gpu,
+         .root_cpu = f->cmd.state.cs.descriptors.uploaded_root.cpu,
+         .root_size = f->cmd.state.cs.descriptors.uploaded_root_size,
+         .comp = {
+            .local_size = {wg.x, wg.y, wg.z},
+            .cdm_mode = (uint8_t)ind.mode,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &ind_site);
    } else if (agx_chip_native_agx3(chip)) {
       hk_dispatch_g17p_native(&f->cmd, &f->cs, cs_s, ind, wg);
    } else {
@@ -697,6 +736,14 @@ test_compute_end_to_end(enum agx_chip chip)
    CHECK(resolved && resolved->border_emulating && resolved->min_lod_emulating);
    CHECK(hk_only_variant(resolved)->b.info.stats.instrs == eager_instrs);
 
+   if (agx_chip_is_agx3d(chip)) {
+      CHECK(f->cs.g18_compute_resources.version == 2);
+      CHECK(f->cs.g18_compute_resources.registers_16 >=
+            hk_only_variant(resolved)->only_linked->b.nr_gprs);
+      CHECK((f->cs.g18_compute_resources.flags & ((1u << 0) | (1u << 3))) ==
+            ((1u << 0) | (1u << 3)));
+   }
+
    fprintf(stderr,
            "chip %u CS late-desc lazy twin: fast=%u eager=%u (-%u instrs), "
            "patched 3 CDM sites OK\n",
@@ -803,9 +850,9 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
    struct agx_tilebuffer_layout tib =
       agx_build_tilebuffer_layout(&rt0_fmt, 1, 1, false);
    struct hk_lazy_twin_site fs_site = {
-      .kind = agx_chip_is_agx2(chip)   ? HK_LAZY_TWIN_SITE_LEGACY_PPP_FS
-            : agx_chip_g17_m5(chip)    ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
-                                       : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+      .kind = agx_chip_is_agx2(chip)     ? HK_LAZY_TWIN_SITE_LEGACY_PPP_FS
+            : agx_chip_hal300_path(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
+                                         : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
       .ref = fs_api->lazy_twin_ref,
       .cs = &f->gfx_cs,
       .record = fs_rec,
@@ -865,12 +912,18 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
    if (agx_chip_is_agx2(chip)) {
       CHECK(memcmp(vs_before, vs_rec, 8) != 0);
       CHECK(memcmp(fs_before, fs_rec, 8) != 0);
-   } else if (agx_chip_g17_m5(chip)) {
+   } else if (agx_chip_hal300_path(chip)) {
       CHECK(memcmp(vs_before, vs_rec, AGX_VDM_STATE_UPDATE_LENGTH) != 0);
       /* HAL300 PPP: bytes 0..11 untouched, bytes 12..23 (staging + pair)
        * patched cleanly. */
       CHECK(memcmp(fs_before, fs_rec, 12) == 0);
       CHECK(memcmp(fs_before + 12, fs_rec + 12, 12) != 0);
+      if (agx_chip_is_agx3d(chip)) {
+         CHECK(f->gfx_cs.g18_render_resources.version == 1u);
+         CHECK((f->gfx_cs.g18_render_resources.flags & 3u) == 3u);
+         CHECK(f->gfx_cs.g18_render_resources.vertex_registers_16 > 0);
+         CHECK(f->gfx_cs.g18_render_resources.fragment_registers_16 > 0);
+      }
    } else {
       CHECK(memcmp(vs_before, vs_rec, AGX_VDM_STATE_UPDATE_LENGTH) != 0);
       CHECK(memcmp(fs_before, fs_rec, 28) != 0);
@@ -2499,7 +2552,7 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    void *record = NULL;
    const uint32_t tiles_x = 8, tiles_y = 8;
    const uint32_t wg_sz = block_fmt != HK_FS2CS_BLOCK_NONE ? 16 : 8;
-   if (agx_chip_g17_m5(chip)) {
+   if (agx_chip_hal300_path(chip)) {
       CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
                                  root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                  &record));
@@ -2844,9 +2897,11 @@ main(void)
    test_compute_end_to_end(AGX_CHIP_G14G);
    test_compute_end_to_end(AGX_CHIP_G17P);
    test_compute_end_to_end(AGX_CHIP_G17S);
+   test_compute_end_to_end(AGX_CHIP_G18G);
    test_graphics_vs_fs_patching(AGX_CHIP_G14G);
    test_graphics_vs_fs_patching(AGX_CHIP_G17P);
    test_graphics_vs_fs_patching(AGX_CHIP_G17S);
+   test_graphics_vs_fs_patching(AGX_CHIP_G18G);
    test_agx3_no_helper_scratch(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17S);
    test_edge_cases_g17p();
@@ -2854,6 +2909,7 @@ main(void)
    test_compute_workgroup_split_mismatch(AGX_CHIP_G14G);
    test_compute_workgroup_split_mismatch(AGX_CHIP_G17P);
    test_compute_workgroup_split_mismatch(AGX_CHIP_G17S);
+   test_compute_workgroup_split_mismatch(AGX_CHIP_G18G);
    test_unsignaled_external_wait_patching();
    test_m5_graphics_spilling_twin_render_resources(true);
    test_m5_graphics_spilling_twin_render_resources(false);
@@ -2868,6 +2924,8 @@ main(void)
    test_agx3_push_only_vs_declines_dynbuf_for_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G18G,
                                                  HK_FS2CS_BLOCK_NONE);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
                                                  HK_FS2CS_BLOCK_NONE);

@@ -12899,7 +12899,7 @@ hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 {
    if (dev->disable_late_desc_lazy_twins)
       return false;
-   if (!agx_chip_agx3bc_path(dev->dev.chip) &&
+   if (!agx_chip_agx3_path(dev->dev.chip) &&
        agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2)
       return false;
    switch (stage) {

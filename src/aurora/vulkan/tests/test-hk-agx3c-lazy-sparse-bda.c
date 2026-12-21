@@ -1341,13 +1341,15 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    /* 5. Late-updated sampled descriptors (UPDATE_AFTER_BIND,
     * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) keep the
     * fast non-emulating twin with CB patch-site tracking on supported chips
-    * (AGX2, native AGX3, M5), fall back to eager compilation on G18G or when
+    * (AGX2, native AGX3, M5, G18G), fall back to eager compilation when
     * HK_LATE_DESC_LAZY_TWINS=0 (disable_late_desc_lazy_twins), and serialize/
     * deserialize cleanly. Unrelated UPDATE_AFTER_BIND storage buffers do not
     * mark late_desc_lazy_twin or disable lazy deferral. */
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
-   const bool chip_late_patchable = chip != AGX_CHIP_G18G;
+   const bool chip_late_patchable =
+      agx_chip_agx3_path(chip) ||
+      agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
    const struct {
       VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;
@@ -2136,7 +2138,9 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    CHECK(instrs(twin) == instrs(eager));
 
    p_atomic_set(&pdev->border_emulation, 0);
-   const bool chip_late_patchable = chip != AGX_CHIP_G18G;
+   const bool chip_late_patchable =
+      agx_chip_agx3_path(chip) ||
+      agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
    const struct {
       VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;

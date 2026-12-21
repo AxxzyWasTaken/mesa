@@ -5637,6 +5637,12 @@ struct hk_lazy_twin_staged_patch {
    bool m5_vertex_tps;
    uint32_t m5_render_primary_B;
    uint32_t m5_render_secondary_B;
+   bool has_g18_compute_res;
+   struct drm_asahi_g18_compute_resources g18_compute_res;
+   bool has_g18_render_res;
+   uint32_t g18_render_nr_gprs;
+   uint32_t g18_render_scratch_B;
+   uint32_t g18_render_staging_halfs;
 };
 
 struct agx_ptr hk_lazy_twin_patch_alloc_bytes(
@@ -8887,7 +8893,8 @@ bool hk_g18_emit_indirect_launch(
    struct hk_cmd_buffer *cmd, struct hk_cs **target,
    const struct agx3_compute_program *launch, struct agx_grid grid,
    struct agx_workgroup local_size,
-   const struct drm_asahi_g18_compute_resources *target_res);
+   const struct drm_asahi_g18_compute_resources *target_res,
+   void **tmpl_cpu_out);
 void hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                               enum agx_barrier barrier,
                               enum libagx_program idx, const void *data,

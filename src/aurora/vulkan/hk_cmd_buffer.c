@@ -1300,6 +1300,16 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
                   dev, p->cs, p->hw_stage == MESA_SHADER_FRAGMENT,
                   p->m5_render_primary_B, p->m5_render_secondary_B);
             }
+            if (p->has_g18_compute_res) {
+               hk_g18_merge_compute_resources(&p->cs->g18_compute_resources,
+                                              &p->g18_compute_res);
+            }
+            if (p->has_g18_render_res) {
+               hk_g18_note_render_stage_resources(
+                  &p->cs->g18_render_resources,
+                  p->hw_stage == MESA_SHADER_FRAGMENT, p->g18_render_nr_gprs,
+                  p->g18_render_scratch_B, p->g18_render_staging_halfs);
+            }
          }
       }
       __sync_synchronize();
@@ -10905,6 +10915,61 @@ hk_lazy_twin_upload_agx3_graphics_program(
       }
    }
 
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (desc.scratch_size) {
+         desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
+         const bool tps_envelope_ok =
+            agx_g18_graphics_scratch(&dev->dev) &&
+            desc.scratch_size <= (uint32_t)UINT16_MAX * 4u &&
+            (!fragment ||
+             (site->fs.tilebuffer.nr_samples <= 1u &&
+              site->fs.tilebuffer.tile_size == 32u * 32u &&
+              (site->fs.tilebuffer.sample_size_B == 0u ||
+               site->fs.tilebuffer.sample_size_B == 8u)));
+         if (!tps_envelope_ok)
+            return 0;
+      }
+
+      desc.program_va = dev->dev.shader_base + 0x10000;
+      struct hk_agx3_g17p_graphics_program program;
+      const bool gen_ok = desc.scratch_size
+         ? hk_agx3_g18g_graphics_program_generate_tps(&desc, &program)
+         : hk_agx3_g17g_basic_graphics_program_generate(dev->dev.chip, &desc,
+                                                        &program);
+      if (!gen_ok)
+         return 0;
+
+      struct util_dynarray code;
+      util_dynarray_init(&code, NULL);
+      memcpy(util_dynarray_grow_bytes(&code, 1, program.length), program.bytes,
+             program.length);
+      const struct agx3_transcode_ioto ioto = {
+         .api_program = true,
+         .shader_gprs = desc.nr_gprs,
+      };
+      const char *why = NULL;
+      unsigned at = 0;
+      if (!agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) ||
+          code.size == 0) {
+         util_dynarray_fini(&code);
+         return 0;
+      }
+      struct agx_ptr dst = hk_lazy_twin_patch_alloc_bytes(
+         alloc, code.size, AGX_IOTO_PROGRAM_ALIGNMENT);
+      if (!dst.cpu || !agx_va_in_usc_window(&dev->dev, dst.gpu) ||
+          !agx_va_in_usc_window(&dev->dev, desc.shader_va)) {
+         util_dynarray_fini(&code);
+         return 0;
+      }
+      memcpy(dst.cpu, code.data, code.size);
+      util_dynarray_fini(&code);
+
+      hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+      if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+         hk_lazy_twin_patch_retain_bo(alloc, s->bo);
+      return dst.gpu;
+   }
+
    struct agx3_g17p_graphics_program_template *t = malloc(sizeof(*t));
    if (!t)
       return 0;
@@ -11335,9 +11400,12 @@ hk_g18_emit_indirect_launch(
    struct hk_cmd_buffer *cmd, struct hk_cs **target,
    const struct agx3_compute_program *launch, struct agx_grid grid,
    struct agx_workgroup local_size,
-   const struct drm_asahi_g18_compute_resources *target_res)
+   const struct drm_asahi_g18_compute_resources *target_res,
+   void **tmpl_cpu_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (tmpl_cpu_out)
+      *tmpl_cpu_out = NULL;
    if (!agx_is_indirect(grid) || !grid.ptr || !launch || !target || !target_res) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
@@ -11408,10 +11476,13 @@ hk_g18_emit_indirect_launch(
    }
    memcpy((uint8_t *)noop_tmpl + 44, terminate, sizeof(terminate));
 
-   const uint64_t tmpl_gpu = hk_pool_upload(cmd, tmpl, sizeof(tmpl), 16);
+   struct agx_ptr tmpl_mem = hk_pool_alloc(cmd, sizeof(tmpl), 16);
+   const uint64_t tmpl_gpu = tmpl_mem.gpu;
+   if (tmpl_mem.cpu)
+      memcpy(tmpl_mem.cpu, tmpl, sizeof(tmpl));
    const uint64_t noop_gpu =
       hk_pool_upload(cmd, noop_tmpl, sizeof(noop_tmpl), 16);
-   if (!tmpl_gpu || !noop_gpu) {
+   if (!tmpl_mem.cpu || !tmpl_gpu || !noop_gpu) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
    }
@@ -11477,6 +11548,8 @@ hk_g18_emit_indirect_launch(
    }
    exec_cs->g18_compute_resources = exec_res;
    hk_cmd_buffer_retain_bo(cmd, noop_prog->bo);
+   if (tmpl_cpu_out)
+      *tmpl_cpu_out = tmpl_mem.cpu;
    return true;
 }
 
@@ -11522,7 +11595,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
       if (agx_is_indirect(grid)) {
          if (hk_g18_emit_indirect_launch(cmd, target, &launch, grid,
-                                         prog->b.workgroup, &prog_res))
+                                         prog->b.workgroup, &prog_res, NULL))
             hk_cmd_buffer_retain_bo(cmd, prog->bo);
          return;
       }

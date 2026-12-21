@@ -32051,6 +32051,15 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
             out->m5_render_primary_B = vertex;
             out->m5_render_secondary_B = secondary;
          }
+      } else if (agx_chip_is_agx3d(dev->dev.chip)) {
+         const uint32_t raw_scratch =
+            MAX2(linked_vs->b.scratch_size, linked_vs->b.agx3_spectpr_scratch_size);
+         out->has_g18_render_res = true;
+         out->g18_render_nr_gprs = linked_vs->b.nr_gprs;
+         out->g18_render_scratch_B =
+            raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+         out->g18_render_staging_halfs =
+            DIV_ROUND_UP(linked_vs->b.g17p_compiler_d, 2u);
       }
 
       if (site->kind == HK_LAZY_TWIN_SITE_AGX2_VDM_VS) {
@@ -32150,6 +32159,15 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
          out->has_m5_render_res = true;
          out->m5_render_primary_B = fragment;
       }
+   } else if (agx_chip_is_agx3d(dev->dev.chip)) {
+      const uint32_t raw_scratch =
+         MAX2(linked_fs->b.scratch_size, linked_fs->b.agx3_spectpr_scratch_size);
+      out->has_g18_render_res = true;
+      out->g18_render_nr_gprs = linked_fs->b.nr_gprs;
+      out->g18_render_scratch_B =
+         raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+      out->g18_render_staging_halfs =
+         DIV_ROUND_UP(linked_fs->b.g17p_compiler_d, 2u);
    }
 
    if (site->kind == HK_LAZY_TWIN_SITE_HAL200_PPP_FS) {
