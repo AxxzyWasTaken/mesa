@@ -915,6 +915,50 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    return nir_vec(b, values, intr->def.num_components);
 }
 
+/* At one fixed centre sample, smooth pixel and centroid inputs can share
+ * the same projective reciprocal. Leave centroid-only blocks alone: using
+ * the shared centre calculation there can extend the live range of W.
+ */
+bool
+agx_nir_share_center_w(nir_shader *s, unsigned samples)
+{
+   if (samples != 1 || s->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_foreach_block(block, impl) {
+      bool pixel = false, centroid = false;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_barycentric_pixel)
+            pixel |= nir_intrinsic_interp_mode(intr) == INTERP_MODE_SMOOTH;
+         else if (intr->intrinsic == nir_intrinsic_load_barycentric_centroid)
+            centroid |= nir_intrinsic_interp_mode(intr) == INTERP_MODE_SMOOTH;
+      }
+
+      if (!pixel || !centroid)
+         continue;
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_barycentric_centroid &&
+             nir_intrinsic_interp_mode(intr) == INTERP_MODE_SMOOTH) {
+            intr->intrinsic = nir_intrinsic_load_barycentric_pixel;
+            progress = true;
+         }
+      }
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 bool
 agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
                             bool clipped_barycentrics)

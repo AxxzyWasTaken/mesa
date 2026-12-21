@@ -740,9 +740,37 @@ test_lower_interpolation_loop_cyclic_at_offset_phi(enum agx_chip chip)
    ralloc_free(b.shader);
 }
 
+static void
+test_share_center_w(unsigned samples, bool pixel)
+{
+   nir_builder b = init_fs("share_center_w");
+   if (pixel)
+      nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+   nir_def *smooth = nir_load_barycentric_centroid(
+      &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *linear = nir_load_barycentric_centroid(
+      &b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+
+   bool share = pixel && samples == 1;
+   CHECK(agx_nir_share_center_w(b.shader, samples) == share);
+   CHECK(nir_def_as_intrinsic(smooth)->intrinsic ==
+         (share ? nir_intrinsic_load_barycentric_pixel
+                : nir_intrinsic_load_barycentric_centroid));
+   CHECK(nir_def_as_intrinsic(linear)->intrinsic ==
+         nir_intrinsic_load_barycentric_centroid);
+   CHECK(!agx_nir_share_center_w(b.shader, samples));
+   nir_validate_shader(b.shader, "after single sample specialization");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
+   test_share_center_w(0, true);
+   test_share_center_w(1, false);
+   test_share_center_w(1, true);
+   test_share_center_w(4, true);
    test_opt_if_loop_peel_barycentric(false);
    test_opt_if_loop_peel_barycentric(true);
    test_opt_loop_peel_initial_break_barycentric();

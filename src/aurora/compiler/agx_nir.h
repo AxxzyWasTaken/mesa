@@ -86,6 +86,9 @@ bool agx_nir_m5_split_or_selects(struct nir_shader *shader);
 bool agx_nir_shift_amount_zero_or_16(struct nir_def *def, unsigned comp);
 bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_pair_record_loads(struct nir_shader *shader);
+bool agx_nir_fold_coord_mode(struct nir_shader *shader);
+bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
+bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
                                unsigned max_loads);
@@ -583,13 +586,15 @@ bool agx_nir_unroll_runtime_loops(struct nir_shader *shader, unsigned factor,
                                   unsigned max_instrs, unsigned *widest);
 bool agx_nir_unroll_runtime_loops_ex(struct nir_shader *shader, unsigned factor,
                                      unsigned max_instrs, unsigned *widest,
-                                     bool rotate_main);
+                                     bool rotate_main, bool shared_bounds);
 bool agx_nir_unroll_and_jam(struct nir_shader *shader, unsigned factor,
                             unsigned *widest);
 bool agx_nir_opt_u8_absdiff_fp(struct nir_shader *shader);
 bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
+bool agx_nir_join_volume_writes(struct nir_shader *shader);
+bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);
 bool agx_nir_has_shareable_diamond_loads(struct nir_shader *shader);
 bool agx_nir_opt_share_diamond_guarded_loads(struct nir_shader *shader);

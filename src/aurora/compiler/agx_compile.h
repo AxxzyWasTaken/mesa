@@ -938,6 +938,7 @@ bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
 bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
 /* clipped_barycentrics: agx_chip_clipped_barycentrics() */
+bool agx_nir_share_center_w(nir_shader *s, unsigned samples);
 bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying,
                                  bool clipped_barycentrics);
 /* The slots of the PerVertexKHR inputs. */

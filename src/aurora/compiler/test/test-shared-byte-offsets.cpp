@@ -4078,3 +4078,289 @@ TEST(SharedByteOffsets, MultiFunctionRangeCacheIsolation)
       ralloc_free(b1.shader);
    }
 }
+
+TEST(SharedTileBounds, FullAndPartialBatches)
+{
+   nir_builder b = workgroup_shader("tile fill");
+   b.shader->info.shared_size = 216 * 4;
+   nir_def *index = nir_load_local_invocation_index(&b);
+   auto test = [&](nir_def *sum, unsigned limit) {
+      nir_if *nif = nir_push_if(&b, nir_uge(&b, sum, nir_imm_int(&b, limit)));
+      nir_store_shared(&b, sum, nir_ishl_imm(&b, index, 2), .align_mul = 4);
+      nir_pop_if(&b, nif);
+      return nif;
+   };
+
+   nir_if *full = test(nir_iadd_imm(&b, index, 64), 216);
+   nir_if *exact = test(nir_iadd(&b, nir_imm_int(&b, 128), index), 192);
+   nir_if *tail = test(nir_iadd_imm(&b, index, 192), 216);
+   nir_if *wrap = test(nir_iadd_imm(&b, index, -1), 216);
+   nir_def *group = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_if *other = test(nir_iadd_imm(&b, group, 64), 216);
+
+   EXPECT_FALSE(agx_nir_opt_shared_tile_bounds(b.shader));
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size_variable = true;
+   EXPECT_FALSE(agx_nir_opt_shared_tile_bounds(b.shader));
+   b.shader->info.workgroup_size_variable = false;
+   EXPECT_TRUE(agx_nir_opt_shared_tile_bounds(b.shader));
+   ASSERT_TRUE(nir_src_is_const(full->condition));
+   ASSERT_TRUE(nir_src_is_const(exact->condition));
+   EXPECT_FALSE(nir_src_as_bool(full->condition));
+   EXPECT_FALSE(nir_src_as_bool(exact->condition));
+   EXPECT_FALSE(nir_src_is_const(tail->condition));
+   EXPECT_FALSE(nir_src_is_const(wrap->condition));
+   EXPECT_FALSE(nir_src_is_const(other->condition));
+   EXPECT_FALSE(agx_nir_opt_shared_tile_bounds(b.shader));
+   nir_validate_shader(b.shader, "shared tile bounds");
+   ralloc_free(b.shader);
+}
+
+TEST(LinkReads, KeepCheckedNodesAndReuseTerminalAddress)
+{
+   enum Mutation { Safe, Write, Volatile, NonzeroExit, WrongOffset, NoPayload };
+   for (auto trial : {Safe, Write, Volatile, NonzeroExit, WrongOffset, NoPayload}) {
+      nir_builder b = workgroup_shader("linked-light-list");
+      nir_def *first = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_imm_int64(&b, 0x4000);
+      nir_def *limit = nir_imm_int(&b, 512);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *index = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(index, pre, first);
+
+      nir_def *off = nir_imadshl_agx(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                     &index->def, nir_imm_int(&b, 2));
+      const auto access = (gl_access_qualifier)(
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE |
+         (trial == Volatile ? ACCESS_VOLATILE : 0));
+      nir_def *word = nir_load_agx(&b, 1, 32, base, off, .access = access,
+                                   .base = 8, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *node = nir_bounds_lt_agx(&b, word,
+                                        trial == WrongOffset ? first : off, limit);
+      if (trial != NoPayload)
+         nir_load_agx(&b, 3, 32, base, node, .access = access, .base = 8,
+                      .format = PIPE_FORMAT_R32_UINT);
+
+      nir_push_if(&b, nir_ine_imm(&b, node, 42));
+      if (trial == Write)
+         nir_store_shared(&b, first, off, .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      nir_def *next = nir_ushr_imm(&b, node, 12);
+      nir_push_if(&b, nir_ieq_imm(&b, next, trial == NonzeroExit ? 1 : 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_block *last = nir_loop_last_block(loop);
+      nir_phi_instr_add_src(index, last, next);
+      nir_instr_insert(nir_before_block(header), &index->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before link pipelining");
+      EXPECT_EQ(agx_nir_pipeline_link_reads(b.shader), trial == Safe);
+      if (trial == Safe) {
+         nir_phi_instr *data = nir_src_as_phi(nir_def_as_alu(node)->src[0].src);
+         ASSERT_NE(data, nullptr);
+         auto seed = nir_src_as_intrinsic(nir_phi_get_src_from_block(data, pre)->src);
+         auto ahead = nir_src_as_intrinsic(nir_phi_get_src_from_block(data, last)->src);
+         ASSERT_NE(seed, nullptr);
+         ASSERT_NE(ahead, nullptr);
+         EXPECT_EQ(seed->instr.block, pre);
+         EXPECT_EQ(ahead->instr.block, header);
+         EXPECT_EQ(nir_src_as_alu(seed->src[1])->src[2].src.ssa, first);
+         nir_alu_instr *safe = nir_src_as_alu(ahead->src[1]);
+         ASSERT_NE(safe, nullptr);
+         ASSERT_EQ(safe->op, nir_op_bcsel);
+         EXPECT_EQ(safe->src[1].src.ssa, off);
+         auto back = nir_phi_get_src_from_block(index, last)->src.ssa;
+         EXPECT_EQ(nir_src_as_alu(safe->src[2].src)->src[2].src.ssa, back);
+         EXPECT_EQ(nir_src_as_alu(safe->src[0].src)->src[0].src.ssa, back);
+         EXPECT_EQ(nir_def_as_alu(node)->src[2].src.ssa, limit);
+         EXPECT_FALSE(agx_nir_pipeline_link_reads(b.shader));
+      }
+      nir_validate_shader(b.shader, "after link pipelining");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(WrappedCoordinates, RequireUniformModeAndRepeatedWraps)
+{
+   for (unsigned trial : {0u, 1u, 2u}) {
+      nir_builder b = workgroup_shader("coordinate-mode");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *mode = trial == 1 ? id : nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, mode, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *x = nir_u2f32(&b, id);
+      for (unsigned i = 0; i < (trial == 2 ? 3u : 4u); ++i) {
+         nir_def *twice = nir_fmul_imm(&b, x, 2.0f);
+         nir_def *frac = nir_fadd(&b, twice, nir_fneg(&b, nir_ffloor(&b, twice)));
+         x = nir_bcsel(&b, cond, x, frac);
+      }
+      nir_store_shared(&b, x, id, .write_mask = 1, .align_mul = 1);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "before uniform coordinate selection");
+      EXPECT_EQ(agx_nir_unswitch_wrapped_coords(b.shader), trial == 0);
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after uniform coordinate selection");
+
+      unsigned stores = 0, selects = 0, floors = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(i, block) {
+            if (i->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_store_shared)
+               ++stores;
+            if (i->type != nir_instr_type_alu)
+               continue;
+            selects += nir_instr_as_alu(i)->op == nir_op_bcsel;
+            floors += nir_instr_as_alu(i)->op == nir_op_ffloor;
+         }
+      }
+      EXPECT_EQ(stores, trial == 0 ? 2u : 1u);
+      EXPECT_EQ(floors, trial == 2 ? 3u : 4u);
+      EXPECT_EQ(selects, trial == 0 ? 0u : floors);
+      EXPECT_FALSE(agx_nir_unswitch_wrapped_coords(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(WrappedCoordinates, ShareOnlyEquivalentScaledSelects)
+{
+   for (unsigned trial : {0u, 1u, 2u, 3u, 4u}) {
+      nir_builder b = workgroup_shader("coordinate-select");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *mode = trial == 1 ? id : nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, mode, 0);
+      nir_def *x = nir_u2f32(&b, id);
+      nir_def *left = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *right = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *factor = nir_imm_float(&b, 2.0);
+      auto arm = [&](nir_def *limit, bool second) {
+         nir_def *neg = nir_fneg(&b, second && trial == 2 ? left : limit);
+         nir_def *diff = nir_fadd(&b, x, neg);
+         nir_def *test = nir_fge(&b, x, limit);
+         if (second && trial == 3)
+            nir_def_as_alu(test)->fp_math_ctrl ^= nir_fp_preserve_nan;
+         nir_def *v = nir_bcsel(&b, test, diff, x);
+         return nir_fmul(&b, v, second && trial == 4 ? left : factor);
+      };
+      nir_def *a = arm(left, false);
+      nir_def *c = arm(right, true);
+      nir_def *result = nir_bcsel(&b, cond, a, c);
+      nir_def *sink = nir_fabs(&b, result);
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(agx_nir_fold_coord_mode(b.shader), trial == 0);
+      if (!trial) {
+         auto scale = nir_src_as_alu(nir_def_as_alu(sink)->src[0].src);
+         ASSERT_NE(scale, nullptr);
+         ASSERT_EQ(scale->op, nir_op_fmul);
+         EXPECT_EQ(scale->src[1].src.ssa, factor);
+         auto pick = nir_src_as_alu(scale->src[0].src);
+         ASSERT_NE(pick, nullptr);
+         auto ge = nir_src_as_alu(pick->src[0].src);
+         ASSERT_NE(ge, nullptr);
+         auto mode_select = nir_src_as_alu(ge->src[1].src);
+         ASSERT_NE(mode_select, nullptr);
+         ASSERT_EQ(mode_select->op, nir_op_bcsel);
+         EXPECT_EQ(mode_select->src[0].src.ssa, cond);
+         EXPECT_EQ(mode_select->src[1].src.ssa, left);
+         EXPECT_EQ(mode_select->src[2].src.ssa, right);
+      }
+      nir_validate_shader(b.shader, "fold coordinate mode");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(WrappedCoordinates, PreambleOnlyForPrivateCompleteThresholds)
+{
+   enum Case { Direct, Reverse, Shared, AnotherLoad, HighHalf, Wide, Duplicate,
+               Conditional, Missing, ExtraMode, DifferentSlot };
+   for (unsigned trial = Direct; trial <= DifferentSlot; ++trial) {
+      SCOPED_TRACE(trial);
+      nir_builder b = workgroup_shader("coordinate-preamble");
+      nir_function *p = nir_function_create(b.shader, "preamble");
+      nir_function_impl *impl = nir_function_impl_create(p);
+      b.impl->preamble = p;
+      nir_builder pb = nir_builder_at(nir_before_impl(impl));
+      nir_def *flag = nir_imm_int(&pb, 3);
+      nir_def *lo = nir_imm_float(&pb, 5.0f);
+      nir_def *hi = nir_imm_float(&pb, 8.0f);
+      if (trial == Reverse)
+         nir_store_preamble(&pb, hi, .base = 12);
+      nir_store_preamble(&pb, flag, .base = 8);
+      if (trial != Missing)
+         nir_store_preamble(&pb, lo, .base = 10);
+      if (trial == Duplicate)
+         nir_store_preamble(&pb, hi, .base = 10);
+      if (trial == Conditional)
+         nir_push_if(&pb, nir_ine_imm(&pb, flag, 0));
+      if (trial != Reverse)
+         nir_store_preamble(&pb, hi, .base = 12);
+      if (trial == Conditional)
+         nir_pop_if(&pb, NULL);
+
+      nir_def *mode = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *cond = nir_ine_imm(&b, mode, 0);
+      nir_def *x = nir_u2f32(&b, nir_load_local_invocation_index(&b));
+      nir_def *left = nir_load_preamble(&b, 1, 32, .base = 10);
+      nir_def *right = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *factor = nir_imm_float(&b, 2.0f);
+      auto arm = [&](nir_def *limit) {
+         nir_def *diff = nir_fadd(&b, x, nir_fneg(&b, limit));
+         return nir_fmul(&b, nir_bcsel(&b, nir_fge(&b, x, limit), diff, x),
+                         factor);
+      };
+      nir_def *sink = nir_fabs(&b, nir_bcsel(&b, cond, arm(left), arm(right)));
+      if (trial == Shared)
+         nir_fabs(&b, left);
+      if (trial == AnotherLoad)
+         nir_load_preamble(&b, 1, 32, .base = 12);
+      if (trial == HighHalf)
+         nir_load_preamble(&b, 1, 16, .base = 11);
+      if (trial == Wide)
+         nir_load_preamble(&b, 1, 64, .base = 8);
+      if (trial == ExtraMode)
+         nir_b2i32(&b, cond);
+      if (trial == DifferentSlot)
+         nir_load_preamble(&b, 1, 32, .base = 14);
+
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_fold_coord_mode(b.shader));
+      bool lift = trial == Direct || trial == Reverse || trial == DifferentSlot;
+      unsigned stores = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            auto st = nir_instr_as_intrinsic(instr);
+            if (st->intrinsic != nir_intrinsic_store_preamble)
+               continue;
+            ++stores;
+            if (!lift)
+               continue;
+            EXPECT_EQ(nir_intrinsic_base(st), trial == Reverse ? 10u : 12u);
+            auto choose = nir_src_as_alu(st->src[0]);
+            ASSERT_NE(choose, nullptr);
+            EXPECT_EQ(choose->op, nir_op_bcsel);
+            EXPECT_EQ(choose->src[1].src.ssa, lo);
+            EXPECT_EQ(choose->src[2].src.ssa, hi);
+            auto test = nir_src_as_alu(choose->src[0].src);
+            ASSERT_NE(test, nullptr);
+            EXPECT_EQ(test->op, nir_op_ine);
+            EXPECT_EQ(test->src[0].src.ssa, flag);
+         }
+      }
+      EXPECT_EQ(stores, lift ? 1u : trial == Missing ? 2u :
+                        trial == Duplicate ? 4u : 3u);
+      auto scale = nir_src_as_alu(nir_def_as_alu(sink)->src[0].src);
+      auto pick = nir_src_as_alu(scale->src[0].src);
+      auto ge = nir_src_as_alu(pick->src[0].src);
+      if (lift)
+         EXPECT_EQ(ge->src[1].src.ssa, trial == Reverse ? left : right);
+      else
+         EXPECT_EQ(nir_src_as_alu(ge->src[1].src)->op, nir_op_bcsel);
+      ralloc_free(b.shader);
+   }
+}

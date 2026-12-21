@@ -611,6 +611,79 @@ clear_block_live(BITSET_WORD *live, const agx_block *block, unsigned alloc)
    }
 }
 
+/* On wide fragment outputs, the pressure order can eliminate copies into
+ * export registers even when it does not reduce the peak. Limit the tie
+ * break to compact blocks with several projected vectors and arithmetic.
+ * GET_SR is the register read in the projection tail. Keep long-latency
+ * operations on the existing schedule.
+ */
+static bool
+projective_tail(const agx_context *ctx, agx_block *block, unsigned nodes,
+                signed end, signed peak)
+{
+   if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
+       !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       nodes < 48 || nodes > 192 || end < 16 || peak < 48 || peak > 64)
+      return false;
+
+   unsigned projected = 0, fmas = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op != AGX_OPCODE_GET_SR && agx3_is_async(I))
+         return false;
+
+      projected += I->op == AGX_OPCODE_PERSP_MUL_AGX3;
+      fmas += I->op == AGX_OPCODE_FFMA;
+   }
+
+   return projected >= 6 && fmas >= 16;
+}
+
+/* The live SSA peak excludes the copies needed to install fragment outputs.
+ * For small, export-heavy blocks try a tied order which puts producers next
+ * to exports. In projection-heavy arithmetic tails allow one extra scalar
+ * when the entire scheduled peak still fits in 40 halves. Both orders must
+ * stay within the current spill budget, including fixed suffix uses.
+ */
+static bool
+compact_fragment_order(const agx_context *ctx, agx_block *block, unsigned nodes,
+                       signed live_out, signed end, signed peak, signed growth)
+{
+   if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
+       !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       end <= live_out || peak > 48 || nodes > 128)
+      return false;
+
+   const bool tail = !live_out && end >= 16 && peak <= 40 && nodes <= 96;
+   const bool projected_input = !growth && live_out >= 32;
+   if (!tail && !projected_input)
+      return false;
+
+   unsigned exports = 0, projected = 0, fmas = 0, samples = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD)
+         samples++;
+      else if (I->op != AGX_OPCODE_GET_SR && agx3_is_async(I))
+         return false;
+
+      exports += I->op == AGX_OPCODE_EXPORT;
+      projected += I->op == AGX_OPCODE_PERSP_MUL_AGX3;
+      fmas += I->op == AGX_OPCODE_FFMA;
+   }
+
+   const bool wide = projected >= 6 && fmas >= 16;
+   if (projected_input)
+      return wide && samples == 1;
+
+   if (samples || exports < 12)
+      return false;
+
+   return (wide && (growth == 0 || growth == 2)) ||
+          (!growth && nodes <= 32 && peak >= 24 && peak <= 32);
+}
+
 static void
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
@@ -664,6 +737,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
          sched_excess += (int64_t)(live_out_halves + pressure - spill_budget);
       sched_liveness_update_dense(s->live, I);
    }
+
+   const signed end_pressure = live_out_halves + pressure;
 
    /* Initialize per-node deltas and incremental def/use tables */
    util_dynarray_foreach(s->touched_defs, unsigned, v)
@@ -811,18 +886,27 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 
    clear_block_live(s->live, block, ctx->alloc);
 
-   if (out_peak)
-      *out_peak = live_out_halves + MIN2(orig_max_pressure, max_pressure);
+   const signed growth = max_pressure - orig_max_pressure;
+   const signed peak = live_out_halves + max_pressure;
+   const bool compact =
+      !defer_live_in && !lifo_collect && break_peak_ties && !orig_excess &&
+      !sched_excess && (growth == 0 || growth == 2) &&
+      compact_fragment_order(ctx, block, nr_dag, live_out_halves, end_pressure,
+                             peak, growth);
 
-   /* Bail if it looks like it's worse. On AGX3B/AGX3C, break equal-peak ties
-    * by lower integrated spill-budget excess so multi-barrier blocks that
-    * still hit the same single peak still benefit from lower pressure in
-    * other ranges. */
+   if (out_peak)
+      *out_peak = compact ? peak :
+                  live_out_halves + MIN2(orig_max_pressure, max_pressure);
+
+   /* Prefer lower peak pressure, then lower integrated spill-budget excess.
+    * When neither order exceeds the budget, account for fragment copies.
+    */
    const bool improved =
-      defer_live_in ||
-      max_pressure < orig_max_pressure ||
-      (!lifo_collect && break_peak_ties && max_pressure == orig_max_pressure &&
-       sched_excess < orig_excess);
+      defer_live_in || compact || growth < 0 ||
+      (!lifo_collect && break_peak_ties && !growth &&
+       (sched_excess < orig_excess ||
+        (!orig_excess && !sched_excess &&
+         projective_tail(ctx, block, nr_dag, end_pressure, peak))));
    if (!improved) {
       if (schedule != stack_schedule)
          free(schedule);

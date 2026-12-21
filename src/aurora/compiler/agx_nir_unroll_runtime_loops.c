@@ -397,9 +397,40 @@ loop_is_readonly_with_loads(nir_function_impl *impl, nir_loop *loop)
    return true;
 }
 
+/* A packed uniform can supply an invariant runtime count. Limit this
+ * extension to small, straight-line shared reductions. Consecutive iterations
+ * expose either a contiguous vector or independent strided reads.
+ */
+static bool
+shared_read_body(nir_block *header)
+{
+   unsigned loads = 0;
+   nir_foreach_instr(instr, header) {
+      switch (instr->type) {
+      case nir_instr_type_phi:
+      case nir_instr_type_load_const:
+      case nir_instr_type_alu:
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_load_shared ||
+             nir_intrinsic_access(in) != 0 || in->def.bit_size != 32)
+            return false;
+         loads += in->def.num_components;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+
+   return loads > 0 && loads <= 2;
+}
+
 static bool
 analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
-                  bool allow_runtime_step, bool allow_nested)
+                  bool allow_runtime_step, bool allow_nested,
+                  bool shared_bounds)
 {
    if (nir_loop_has_continue_construct(loop) || loop->partially_unrolled ||
        loop->control == nir_loop_control_dont_unroll ||
@@ -488,8 +519,17 @@ analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
 
    nir_scalar a = nir_scalar_chase_alu_src(cond, 0);
    nir_scalar b = nir_scalar_chase_alu_src(cond, 1);
-   if (a.def->bit_size != 32 || a.def->num_components != 1 ||
-       b.def->num_components != 1)
+   if (a.def->bit_size != 32 || a.def->num_components != 1)
+      return false;
+
+   /* Only accept a vector on the invariant side. The main loop guard
+    * extracts bound.comp in the preheader. Keep the induction scalar.
+    */
+   if (b.def->num_components != 1 &&
+       (!shared_bounds || !bottom || op != nir_op_uge || negate ||
+        !break_in_then || first != &nif->cf_node ||
+        !def_dominates_loop_preheader(b.def, loop) ||
+        !shared_read_body(header)))
       return false;
 
    /* One side is a phi of the header, or that phi plus a constant (or plus
@@ -600,6 +640,10 @@ analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
       return false;
    }
 
+   if (b.def->num_components != 1 &&
+       (!iv_left || step != 1 || offset != 1 || offset_is_step))
+      return false;
+
    *out = (struct counted_loop){
       .loop = loop,
       .nif = nif,
@@ -620,7 +664,7 @@ analyze_loop_opts(nir_loop *loop, struct counted_loop *out,
 static bool
 analyze_loop(nir_loop *loop, struct counted_loop *out)
 {
-   return analyze_loop_opts(loop, out, false, false);
+   return analyze_loop_opts(loop, out, false, false, false);
 }
 
 /* A comparison around the entire loop can prove that subtracting the guard
@@ -2332,7 +2376,7 @@ unswitch_nested(nir_function_impl *impl, unsigned factor, unsigned max_instrs,
          struct live_out outer_outs[16];
          unsigned outer_nouts = 0;
          nir_block *pre_outer = nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
-         if (analyze_loop_opts(outer, &ocl, false, true) &&
+         if (analyze_loop_opts(outer, &ocl, false, true, false) &&
              ((!ocl.bottom && ocl.offset == 0) ||
               (ocl.bottom && ocl.offset == ocl.step &&
                (ocl.rel == REL_LT || ocl.rel == REL_GT) &&
@@ -3770,7 +3814,7 @@ unswitch_uniform_ifs(nir_function_impl *impl, const struct util_dynarray *loops)
 bool
 agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
                                 unsigned max_instrs, unsigned *widest,
-                                bool rotate_main)
+                                bool rotate_main, bool shared_bounds)
 {
    bool any = false;
    assert(factor >= 2 && factor <= 16);
@@ -3886,11 +3930,13 @@ agx_nir_unroll_runtime_loops_ex(nir_shader *shader, unsigned factor,
          util_dynarray_foreach(&loops, nir_loop *, lp) {
             if ((skip_runtime_unroll &&
                  _mesa_set_search(skip_runtime_unroll, *lp)) ||
-                !analyze_loop_opts(*lp, &cl, true, false))
+                !analyze_loop_opts(*lp, &cl, true, false, shared_bounds))
                continue;
             if (cl.step == 0 && !loop_is_readonly_with_loads(impl, *lp))
                continue;
-            if ((f = choose_factor(impl, *lp, &cl, factor, max_instrs)))
+            unsigned limit = cl.bound.def->num_components > 1 ?
+                                MIN2(factor, 4) : factor;
+            if ((f = choose_factor(impl, *lp, &cl, limit, max_instrs)))
                break;
          }
          if (!f)
@@ -3954,5 +4000,5 @@ agx_nir_unroll_runtime_loops(nir_shader *shader, unsigned factor,
                              unsigned max_instrs, unsigned *widest)
 {
    return agx_nir_unroll_runtime_loops_ex(shader, factor, max_instrs, widest,
-                                          false);
+                                          false, false);
 }

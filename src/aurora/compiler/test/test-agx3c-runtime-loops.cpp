@@ -2592,6 +2592,46 @@ loop_has_bottom_exit_only(nir_loop *loop)
    return true;
 }
 
+TEST(M5RuntimeLoops, PackedSharedBound)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = compute_shader("packed-shared-bound");
+      b.shader->info.shared_size = 1024;
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_def *v = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0));
+      nir_intrinsic_set_range(nir_def_as_intrinsic(v), 16);
+      nir_def *n = nir_channel(&b, v, 2);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_def *addr = nir_ishl_imm(&b, i, 2);
+         nir_def *x = mode == 2 ? i : nir_load_shared(&b, 1, 32, addr,
+                                                      .align_mul = 4);
+         nir_store_var(&b, acc, nir_iadd(&b, x, nir_load_var(&b, acc)), 1);
+         nir_def *next = nir_iadd_imm(&b, i, 1);
+         nir_store_var(&b, iv, next, 1);
+         nir_break_if(&b, nir_uge(&b, next, n));
+      }
+      nir_pop_loop(&b, loop);
+      nir_intrinsic_set_align_mul(
+         nir_store_global(&b, nir_load_var(&b, acc),
+                          buffer_address(&b, nir_imm_int(&b, 0))), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned widest = 0;
+      EXPECT_EQ(agx_nir_unroll_runtime_loops_ex(b.shader, 8, 320, &widest,
+                                                false, mode != 0), mode == 1);
+      nir_validate_shader(b.shader, "packed shared count");
+      EXPECT_EQ(widest, mode == 1 ? 4u : 0u);
+      EXPECT_EQ(count_loops(b.shader), mode == 1 ? 2u : 1u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
 {
    /* 1. exact_tail pure integer-ALU bottom-tested loop: rotate_main=true
@@ -2627,7 +2667,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_shader *s = b.shader;
 
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, rotate_main));
+         agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, rotate_main, false));
       nir_validate_shader(s, "rotate-main exact-tail");
       EXPECT_EQ(count_loops(s), 2u);
       EXPECT_EQ(loops_inside_ifs(s), rotate_main ? 2u : 1u);
@@ -2660,7 +2700,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
    {
       nir_def *hi;
       nir_shader *s = counted_loop(BOTTOM_TESTED, &hi, false, INT64_MAX);
-      EXPECT_TRUE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, true));
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, true, false));
       nir_validate_shader(s, "rotate-main mem-skip");
       EXPECT_EQ(loops_inside_ifs(s), 1u);
       ralloc_free(s);
@@ -2702,7 +2742,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_validate_shader(b.shader, "rotate-main nonexact before");
 
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true, false));
       nir_validate_shader(b.shader, "rotate-main nonexact after");
       EXPECT_EQ(count_loops(b.shader), 2u);
       EXPECT_EQ(loops_inside_ifs(b.shader), 0u);
@@ -2741,7 +2781,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_validate_shader(b.shader, "rotate-main countdown before");
 
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true, false));
       nir_validate_shader(b.shader, "rotate-main countdown after");
       EXPECT_EQ(count_loops(b.shader), 2u);
       EXPECT_EQ(loops_inside_ifs(b.shader), 2u);
@@ -2792,7 +2832,7 @@ TEST(M5RuntimeLoops, BottomTestedRotateMainKeepsBottomTest)
       nir_store_ssbo(&b, nir_load_var(&b, acc), nir_imm_int(&b, 0), nir_imm_int(&b, 0));
       NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
       EXPECT_TRUE(
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true));
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, true, false));
       nir_validate_shader(b.shader, "rotate-main fp-skip after");
       EXPECT_EQ(loops_inside_ifs(b.shader), 1u);
       ralloc_free(b.shader);
@@ -3608,7 +3648,7 @@ TEST(InBoundsCheckedOffsets, Wave6FastOutsPreserveMetadata)
       EXPECT_FALSE(agx_nir_opt_u8_absdiff_fp(b.shader));
       EXPECT_FALSE(agx_nir_fold_m5_offsets_checked(b.shader, true, true, true));
       EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads_ex(b.shader, true));
-      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false, false));
       EXPECT_EQ((unsigned)(b.impl->valid_metadata &
                            (nir_metadata_dominance | nir_metadata_divergence |
                             nir_metadata_block_index)),
@@ -3636,7 +3676,7 @@ TEST(InBoundsCheckedOffsets, Wave6FastOutsPreserveMetadata)
                 0u);
 
       b.impl->valid_metadata = nir_metadata_none;
-      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 320, NULL, false, false));
       EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
       ralloc_free(b.shader);
    }
@@ -3655,7 +3695,7 @@ TEST(M5RuntimeLoops, LazyDivergenceSkipsBreakOnlyAndNonCandidateLoops)
        * would clear this bit back to false. */
       hi->divergent = true;
 
-      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, false));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(s, 4, 256, NULL, false, false));
       EXPECT_EQ((unsigned)(impl->valid_metadata & nir_metadata_divergence), 0u);
       EXPECT_TRUE(hi->divergent);
       EXPECT_EQ(count_loops(s), 1u);
@@ -3704,7 +3744,7 @@ TEST(M5RuntimeLoops, LazyDivergenceSkipsBreakOnlyAndNonCandidateLoops)
       NIR_PASS(_, b.shader, nir_opt_dce);
 
       b.impl->valid_metadata = nir_metadata_none;
-      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, false));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, false, false));
       EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
       ralloc_free(b.shader);
    }
@@ -3743,7 +3783,7 @@ TEST(M5RuntimeLoops, LazyDivergenceSkipsBreakOnlyAndNonCandidateLoops)
       NIR_PASS(_, b.shader, nir_opt_dce);
 
       b.impl->valid_metadata = nir_metadata_none;
-      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, false));
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops_ex(b.shader, 4, 256, NULL, false, false));
       EXPECT_EQ((unsigned)(b.impl->valid_metadata & nir_metadata_divergence), 0u);
       ralloc_free(b.shader);
    }
@@ -3801,7 +3841,7 @@ TEST(M5RuntimeLoops, LazyDivergenceUnswitchesUniformAndRejectsDivergent)
        * unswitch_uniform_ifs() in isolation. */
       b.impl->valid_metadata = nir_metadata_none;
       bool progress =
-         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 8, NULL, false);
+         agx_nir_unroll_runtime_loops_ex(b.shader, 4, 8, NULL, false, false);
       nir_validate_shader(b.shader, "lazy-div-unswitch");
       if (uniform_cond) {
          EXPECT_TRUE(progress);

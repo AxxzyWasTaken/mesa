@@ -1306,3 +1306,91 @@ TEST(PressureCSE, BoundedCapPreservesKillBitsWhenUnchanged)
       ralloc_free(mem);
    }
 }
+
+TEST(PressureSchedule, ProjectiveExportTie)
+{
+   for (bool agx3c : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding =
+         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* All 24 outputs die in the fixed suffix. Both orders have the same
+       * peak, but the pressure order brings each product to its consumer.
+       */
+      agx_index x = agx_uniform(0, AGX_SIZE_32);
+      agx_index y = agx_uniform(2, AGX_SIZE_32);
+      agx_index p[24], out[24];
+      for (unsigned i = 0; i < 24; ++i)
+         p[i] = agx_persp_mul_agx3(b, x, y, i);
+      for (unsigned i = 0; i < 24; ++i)
+         out[i] = agx_ffma(b, p[i], x, y);
+      for (unsigned i = 0; i < 24; ++i)
+         agx_export(b, out[i], 2 * i);
+      agx_stop(b);
+
+      unsigned before = peak_pressure(b->shader);
+      agx_pressure_schedule(b->shader);
+      EXPECT_LE(peak_pressure(b->shader), before);
+      unsigned products = 0, exports = 0, first = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         products += I->op == AGX_OPCODE_PERSP_MUL_AGX3;
+         if (!first && I->op == AGX_OPCODE_FFMA)
+            first = products;
+         if (I->op == AGX_OPCODE_EXPORT) {
+            ASSERT_LT(exports, 24u);
+            EXPECT_EQ(I->src[0].value, out[exports++].value);
+         }
+      }
+      EXPECT_EQ(exports, 24u);
+      EXPECT_EQ(first, agx3c ? 1u : 24u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(PressureSchedule, CompactExportTie)
+{
+   for (bool agx3c : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      key.dev.encoding =
+         agx3c ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* All 12 outputs die in the fixed suffix. Both orders have the same
+       * peak, but the pressure order brings each product to its consumer.
+       */
+      agx_index x = agx_uniform(0, AGX_SIZE_32);
+      agx_index y = agx_uniform(2, AGX_SIZE_32);
+      agx_index p[12], out[12];
+      for (unsigned i = 0; i < 12; ++i)
+         p[i] = agx_fmul(b, x, y);
+      for (unsigned i = 0; i < 12; ++i)
+         out[i] = agx_ffma(b, p[i], x, y);
+      for (unsigned i = 0; i < 12; ++i)
+         agx_export(b, out[i], 2 * i);
+      agx_stop(b);
+
+      unsigned before = peak_pressure(b->shader);
+      agx_pressure_schedule(b->shader);
+      EXPECT_LE(peak_pressure(b->shader), before);
+      unsigned products = 0, exports = 0, first = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         products += I->op == AGX_OPCODE_FMUL;
+         if (!first && I->op == AGX_OPCODE_FFMA)
+            first = products;
+         if (I->op == AGX_OPCODE_EXPORT) {
+            ASSERT_LT(exports, 12u);
+            EXPECT_EQ(I->src[0].value, out[exports++].value);
+         }
+      }
+      EXPECT_EQ(exports, 12u);
+      EXPECT_EQ(first, agx3c ? 1u : 12u);
+      ralloc_free(mem);
+   }
+}
