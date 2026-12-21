@@ -398,6 +398,125 @@ lower_compare(nir_builder *b, nir_op op, nir_def *x, nir_def *y)
                     native);
 }
 
+/* Hardware floor flushes negative denormals to -0.0, returning -0.0 instead
+ * of -1.0; positive denormals floor to +0.0. */
+static nir_def *
+lower_ffloor(nir_builder *b, nir_def *x)
+{
+   nir_def *native = nir_ffloor(b, x);
+   nir_def *exact = nir_bcsel(b, nir_ilt_imm(b, x, 0),
+                              nir_imm_float(b, -1.0f),
+                              nir_imm_float(b, 0.0f));
+   return nir_bcsel(b, is_denorm(b, x), exact, native);
+}
+
+/* Hardware ceil flushes positive denormals to +0.0, returning +0.0 instead
+ * of +1.0; negative denormals ceil to -0.0. */
+static nir_def *
+lower_fceil(nir_builder *b, nir_def *x)
+{
+   nir_def *native = nir_fceil(b, x);
+   nir_def *exact = nir_bcsel(b, nir_ilt_imm(b, x, 0),
+                              nir_imm_int(b, 0x80000000u),
+                              nir_imm_float(b, 1.0f));
+   return nir_bcsel(b, is_denorm(b, x), exact, native);
+}
+
+/* Hardware fsqrt, frsq, and flog2 flush denormal operands to signed zero.
+ * For positive denormal x = m * 2^-149 (1 <= m < 2^23):
+ *  - sqrt(x)  = sqrt(m * 2^-1) * 2^-74  (normal in [sqrt(0.5)*2^-74, 2^-63))
+ *  - rsq(x)   = rsq(m * 2^-1)  * 2^+74  (normal in (2^63, sqrt(2)*2^74])
+ *  - log2(x)  = log2(m) - 149.0         (normal in [-149.0, -126.0))
+ * Negative denormals are strictly negative and return qNaN. Pre-scale the
+ * operand on the rare denormal branch so a single native op serves both paths. */
+static nir_def *
+lower_denorm_domain_unary(nir_builder *b, nir_op op, nir_def *x)
+{
+   nir_def *denorm = is_denorm(b, x);
+
+   nir_if *pre_if = nir_push_if(b, denorm);
+   nir_def *m = nir_u2f32(b, nir_iand_imm(b, x, 0x7fffffu));
+   nir_def *scaled = op == nir_op_flog2 ? m : nir_fmul_imm(b, m, 0.5f);
+   nir_pop_if(b, pre_if);
+   nir_def *arg = nir_if_phi(b, scaled, x);
+
+   nir_def *val = nir_build_alu1(b, op, arg);
+
+   nir_if *post_if = nir_push_if(b, denorm);
+   nir_def *pos = op == nir_op_fsqrt ? nir_fmul_imm(b, val, 0x1p-74f)
+                : op == nir_op_frsq  ? nir_fmul_imm(b, val, 0x1p74f)
+                                     : nir_fadd_imm(b, val, -149.0f);
+   nir_def *exact =
+      nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_imm_int(b, 0x7fc00000u), pos);
+   nir_pop_if(b, post_if);
+   return nir_if_phi(b, exact, val);
+}
+
+/* Hardware frcp flushes both denormal inputs (|x| < 2^-126 -> +-inf even when
+ * |x| > 2^-128 has a finite reciprocal) and denormal outputs (2^126 < |x| < inf
+ * -> +-0.0 instead of 2^-128..2^-126). Pre-scale on the rare denormal/huge
+ * branch so a single hardware frcp serves all regimes. */
+static nir_def *
+lower_frcp(nir_builder *b, nir_def *x)
+{
+   nir_def *abs_x = nir_iand_imm(b, x, 0x7fffffffu);
+   nir_def *denorm_in = is_denorm(b, x);
+   nir_def *denorm_out = nir_iand(
+      b, nir_ult(b, nir_imm_int(b, 0x7e800000u), abs_x),
+      nir_ult(b, abs_x, nir_imm_int(b, 0x7f800000u)));
+   nir_def *slow = nir_ior(b, denorm_in, denorm_out);
+
+   nir_if *pre_if = nir_push_if(b, slow);
+   /* denorm_in:  m * 2^-24 in (0, 0.5), where m = abs_x >= 1.
+    * denorm_out: x * 2^-24 in +-(2^102, 2^104). */
+   nir_def *in_arg = nir_fmul_imm(b, nir_u2f32(b, abs_x), 0x1p-24f);
+   nir_def *out_arg = nir_fmul_imm(b, x, 0x1p-24f);
+   nir_def *slow_arg = nir_bcsel(b, denorm_in, in_arg, out_arg);
+   nir_pop_if(b, pre_if);
+   nir_def *arg = nir_if_phi(b, slow_arg, x);
+
+   nir_def *inv = nir_frcp(b, arg);
+
+   nir_if *post_if = nir_push_if(b, slow);
+   nir_if *in_if = nir_push_if(b, denorm_in);
+   /* For |x| > 2^-128 (abs_x > 0x200000), 1/|x| = inv * 2^125 stays finite
+    * and strictly normal; for abs_x <= 0x200000, 1/|x| >= 2^128 overflows to
+    * +-inf (RTE) or +-FLT_MAX (RTZ). */
+   nir_def *sign = nir_iand_imm(b, x, 0x80000000u);
+   nir_def *fin = nir_fmul_imm(b, inv, 0x1p125f);
+   nir_def *ovf =
+      nir_imm_int(b, rounds_toward_zero(b) ? 0x7f7fffffu : 0x7f800000u);
+   nir_def *res_in =
+      nir_ior(b, nir_bcsel(b, nir_ult_imm(b, abs_x, 0x200001u), ovf, fin), sign);
+   nir_push_else(b, in_if);
+   /* 2^126 < |x| < inf: inv = rcp(x * 2^-24) is normal in +-(2^-104, 2^-102);
+    * scale down by 2^-24 via exact_mul() to preserve the denormal result. */
+   nir_def *res_out = exact_mul(b, inv, nir_imm_float(b, 0x1p-24f));
+   nir_pop_if(b, in_if);
+   nir_def *exact = nir_if_phi(b, res_in, res_out);
+   nir_pop_if(b, post_if);
+   return nir_if_phi(b, exact, inv);
+}
+
+/* Hardware fexp2 flushes denormal results for -150 <= x < -126 to +0.0.
+ * Adding 32.0 is exact on [-150, -126) because ulp(x + 32) <= ulp(x), keeps
+ * exp2(x + 32) strictly normal in [2^-118, 2^-94) using a single hardware
+ * fexp2, and exact_mul() scales down by 2^-32 with exact denormal rounding
+ * (RTE or RTZ). */
+static nir_def *
+lower_fexp2(nir_builder *b, nir_def *x)
+{
+   nir_def *slow = nir_iand(b, nir_fge(b, x, nir_imm_float(b, -150.0f)),
+                            nir_flt(b, x, nir_imm_float(b, -126.0f)));
+   nir_def *arg = nir_bcsel(b, slow, nir_fadd_imm(b, x, 32.0f), x);
+   nir_def *y = nir_fexp2(b, arg);
+
+   nir_if *nif = nir_push_if(b, slow);
+   nir_def *exact = exact_mul(b, y, nir_imm_float(b, 0x1p-32f));
+   nir_pop_if(b, nif);
+   return nir_if_phi(b, exact, y);
+}
+
 static bool
 lower(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
@@ -447,6 +566,23 @@ lower(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       break;
    case nir_op_fsat:
       r = lower_fsat(b, nir_ssa_for_alu_src(b, alu, 0));
+      break;
+   case nir_op_ffloor:
+      r = lower_ffloor(b, nir_ssa_for_alu_src(b, alu, 0));
+      break;
+   case nir_op_fceil:
+      r = lower_fceil(b, nir_ssa_for_alu_src(b, alu, 0));
+      break;
+   case nir_op_fsqrt:
+   case nir_op_frsq:
+   case nir_op_flog2:
+      r = lower_denorm_domain_unary(b, alu->op, nir_ssa_for_alu_src(b, alu, 0));
+      break;
+   case nir_op_frcp:
+      r = lower_frcp(b, nir_ssa_for_alu_src(b, alu, 0));
+      break;
+   case nir_op_fexp2:
+      r = lower_fexp2(b, nir_ssa_for_alu_src(b, alu, 0));
       break;
    case nir_op_fsign: {
       /* A denormal has the sign of a nonzero value. */
