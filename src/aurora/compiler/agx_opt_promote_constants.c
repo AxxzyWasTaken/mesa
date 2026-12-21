@@ -247,6 +247,12 @@ lookup_ssa_const(struct const_table *constants, int32_t *ssa_to_entry,
    return idx >= 0 ? &constants->entries[idx] : NULL;
 }
 
+static inline bool
+const_info_valid_for_size(const struct constant_info *info, enum agx_size size)
+{
+   return info && info->promoted && info->align_16 >= agx_size_align_16(size);
+}
+
 /*
  * On AGX3B, a 16-bit float ALU operand read from the uniform file inside a
  * loop runs slower than reading it from a register (matching
@@ -1067,7 +1073,7 @@ agx3b_fcmpsel_late_apply_uniforms(const agx_context *ctx, agx_instr *I,
          continue;
       struct constant_info *info =
          lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
-      if (info && info->promoted) {
+      if (const_info_valid_for_size(info, I->src[s].size)) {
          avail |= 1u << s;
          uniforms[s] = info->uniform;
       }
@@ -1141,7 +1147,7 @@ agx3b_isel_apply_uniforms(const agx_context *ctx, agx_instr *I,
          continue;
       struct constant_info *info =
          lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
-      if (info && info->promoted) {
+      if (const_info_valid_for_size(info, I->src[s].size)) {
          avail |= 1u << s;
          uniforms[s] = info->uniform;
       }
@@ -1275,7 +1281,8 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
       if (imm1 && !imm0) {
          struct constant_info *info =
             lookup_ssa_const(constants, ssa_to_entry, values, I->src[1].value);
-         if (info && info->promoted) {
+         if (const_info_valid_for_size(info, I->src[1].size) &&
+             const_info_valid_for_size(info, I->src[3].size)) {
             unsigned uniforms[4] = {0, info->uniform, 0, info->uniform};
             if (m5_fcmpsel_mask_encodes(ctx, I, 0xa, uniforms)) {
                agx_replace_src(I, 1,
@@ -1291,7 +1298,8 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                  m5_fcmpsel_normal_f32(values[I->src[0].value])) {
          struct constant_info *info =
             lookup_ssa_const(constants, ssa_to_entry, values, I->src[0].value);
-         if (info && info->promoted) {
+         if (const_info_valid_for_size(info, I->src[0].size) &&
+             const_info_valid_for_size(info, I->src[2].size)) {
             agx_instr swapped = *I;
             agx_index ssrc[4] = {I->src[1], I->src[0], I->src[3], I->src[2]};
             swapped.src = ssrc;
@@ -1320,7 +1328,7 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
          continue;
       struct constant_info *info =
          lookup_ssa_const(constants, ssa_to_entry, values, I->src[s].value);
-      if (info && info->promoted) {
+      if (const_info_valid_for_size(info, I->src[s].size)) {
          avail |= 1u << s;
          uniforms[s] = info->uniform;
       }
@@ -1410,7 +1418,8 @@ agx3b_tied_minmax_apply_uniforms(const agx_context *ctx, agx_instr *I,
 
    struct constant_info *info =
       lookup_ssa_const(constants, ssa_to_entry, values, I->src[u].value);
-   if (info && info->promoted &&
+   if (const_info_valid_for_size(info, I->src[u].size) &&
+       const_info_valid_for_size(info, I->src[u + 2].size) &&
        agx3b_tied_minmax_uniform_ok(I->src[u].size, info->uniform,
                                     max_uniforms, block_in_loop)) {
       agx_replace_src(I, u, agx_uniform(info->uniform, I->src[u].size));
@@ -1777,7 +1786,8 @@ pass(agx_context *ctx, bool late_m5_float)
                   &constants, ssa_to_entry, values, I->src[multiplier].value);
                struct constant_info *c = lookup_ssa_const(
                   &constants, ssa_to_entry, values, I->src[2].value);
-               if (m && c && m->promoted && c->promoted) {
+               if (const_info_valid_for_size(m, I->src[multiplier].size) &&
+                   const_info_valid_for_size(c, I->src[2].size)) {
                   agx_instr candidate = *I;
                   agx_index sources[3];
                   memcpy(sources, I->src, sizeof(sources));
@@ -1817,7 +1827,7 @@ pass(agx_context *ctx, bool late_m5_float)
                   continue;
                struct constant_info *info = lookup_ssa_const(
                   &constants, ssa_to_entry, values, I->src[s].value);
-               if (info && info->promoted &&
+               if (const_info_valid_for_size(info, I->src[s].size) &&
                    late_agx3_float_use(ctx, I, s, info->uniform, I->src[s].size,
                                        block_in_loop))
                   agx_replace_src(I, s,
@@ -1832,7 +1842,8 @@ pass(agx_context *ctx, bool late_m5_float)
                &constants, ssa_to_entry, values, I->src[multiplier].value);
             struct constant_info *c = lookup_ssa_const(
                &constants, ssa_to_entry, values, I->src[2].value);
-            if (m && c && m->promoted && c->promoted) {
+            if (const_info_valid_for_size(m, I->src[multiplier].size) &&
+                const_info_valid_for_size(c, I->src[2].size)) {
                agx_instr candidate = *I;
                agx_index sources[3];
                memcpy(sources, I->src, sizeof(sources));
@@ -1865,7 +1876,8 @@ pass(agx_context *ctx, bool late_m5_float)
                &constants, ssa_to_entry, values, I->src[multiplier].value);
             struct constant_info *c = lookup_ssa_const(
                &constants, ssa_to_entry, values, I->src[2].value);
-            if (m && c && m->promoted && c->promoted) {
+            if (const_info_valid_for_size(m, I->src[multiplier].size) &&
+                const_info_valid_for_size(c, I->src[2].size)) {
                agx_instr candidate = *I;
                agx_index sources[3];
                memcpy(sources, I->src, sizeof(sources));
@@ -1895,7 +1907,7 @@ pass(agx_context *ctx, bool late_m5_float)
                   continue;
                struct constant_info *info = lookup_ssa_const(
                   &constants, ssa_to_entry, values, I->src[s].value);
-               if (info && info->promoted) {
+               if (const_info_valid_for_size(info, I->src[s].size)) {
                   avail |= 1u << s;
                   uniforms[s] = info->uniform;
                }
@@ -1934,7 +1946,7 @@ pass(agx_context *ctx, bool late_m5_float)
             struct constant_info *info =
                lookup_ssa_const(&constants, ssa_to_entry, values, v);
 
-            if (info && info->promoted &&
+            if (const_info_valid_for_size(info, I->src[s].size) &&
                 constant_use_accepts_uniform(ctx, I, s,
                                              info->uniform, I->src[s].size,
                                              block_in_loop)) {
@@ -1949,7 +1961,7 @@ pass(agx_context *ctx, bool late_m5_float)
                                            &eff_val, &eff_sz, &clear_mod)) {
                struct constant_info *einfo =
                   const_table_find(&constants, eff_val);
-               if (einfo && einfo->promoted &&
+               if (const_info_valid_for_size(einfo, eff_sz) &&
                    constant_use_accepts_uniform_effective(
                       ctx, I, s, einfo->uniform, eff_sz, clear_mod,
                       block_in_loop)) {
