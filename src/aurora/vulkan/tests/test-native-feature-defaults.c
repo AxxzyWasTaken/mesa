@@ -903,6 +903,13 @@ main(void)
    assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17D));
    assert(!agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G13G));
 
+   /* Ordered tile reduction uses native AGX3 simdbfly shuffles (AGX3B/C/D). */
+   assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3B));
+   assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3C));
+   assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3D));
+   assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX2));
+   assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_UNKNOWN));
+
    puts("native feature defaults: ok");
    return 0;
 }

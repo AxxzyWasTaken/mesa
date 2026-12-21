@@ -2040,6 +2040,14 @@ hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
    return native_f16_accum8 && (size == 8 || !gemm16);
 }
 
+static inline bool
+hk_encoding_uses_ordered_tile_reduction(enum agx_isa_encoding enc)
+{
+   return enc == AGX_ISA_ENCODING_AGX3B ||
+          enc == AGX_ISA_ENCODING_AGX3C ||
+          enc == AGX_ISA_ENCODING_AGX3D;
+}
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
                       bool null_descriptor, bool map_metadata,
