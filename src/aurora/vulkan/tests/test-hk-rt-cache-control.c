@@ -1090,6 +1090,107 @@ test_rt_pipeline_optimizations(void)
       destroy(p);
    }
 
+   /* 3. Multi-CHIT mutually-exclusive if/else-if SBT dispatch + per-stage lazy
+    *    hit-state loading on Gen1 native RT. */
+   VkRayTracingShaderGroupCreateInfoKHR multi_groups[4] = {
+      tri_groups[0],
+      tri_groups[1],
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+         .generalShader = VK_SHADER_UNUSED_KHR,
+         .closestHitShader = 4, /* hk_rt_recursion_chit_spv */
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+      tri_groups[2],
+   };
+   {
+      dev.dev.chip = AGX_CHIP_G15S;
+      dev.gen1_native_rq = true;
+      dev.gen1_rq_instances = true;
+      dev.m5_native_as = false;
+      dev.vk.enabled_features.rayTracingPositionFetch = false;
+
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(multi_groups);
+      ci.pGroups = multi_groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+
+      VkPipeline p = VK_NULL_HANDLE;
+      capture_last_nir = true;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      capture_last_nir = false;
+      CHECK(captured_nir != NULL);
+
+      struct hk_ray_tracing_pipeline *rtp =
+         hk_pipeline_to_ray_tracing(vk_pipeline_from_handle(p));
+      const uint32_t h1 = rtp->groups[1].handle.index;
+      const uint32_t h2 = rtp->groups[2].handle.index;
+      CHECK(h1 != h2);
+
+      /* Walk the NIR CF tree and verify the second CHIT handle test is nested
+       * inside the else-list of the first CHIT handle test (mutually-exclusive
+       * if / else if dispatch, never sibling sequential ifs). Use the last
+       * match for h1 since group 1 also carries an any-hit shader in the
+       * candidate loop before closest-hit dispatch. */
+      nir_function_impl *impl = nir_shader_get_entrypoint(captured_nir);
+      nir_if *chit1_if = NULL, *chit2_if = NULL;
+      nir_foreach_block(block, impl) {
+         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+         if (!next || next->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(next);
+         nir_scalar s = nir_get_scalar(nif->condition.ssa, 0);
+         if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ieq)
+            continue;
+         for (unsigned src = 0; src < 2; ++src) {
+            nir_scalar c = nir_scalar_chase_alu_src(s, src);
+            if (!nir_scalar_is_const(c))
+               continue;
+            uint32_t imm = (uint32_t)nir_scalar_as_uint(c);
+            if (imm == h1)
+               chit1_if = nif;
+            else if (imm == h2)
+               chit2_if = nif;
+         }
+      }
+      CHECK(chit1_if != NULL && chit2_if != NULL);
+      /* chit2_if must live inside chit1_if->else_list (not as a sibling). */
+      bool nested_in_else = false;
+      for (nir_cf_node *cur = &chit2_if->cf_node; cur && cur->parent;
+           cur = cur->parent) {
+         if (cur->parent == &chit1_if->cf_node) {
+            foreach_list_typed(nir_cf_node, en, node, &chit1_if->else_list) {
+               if (en == cur)
+                  nested_in_else = true;
+            }
+            break;
+         }
+      }
+      CHECK(nested_in_else);
+
+      const struct agx_gen1_ray_query_layout gen1_layout = {
+         .payload_uniform = 118,
+         .bvh_uniform = 96,
+         .status_uniform = 128,
+         .context_uniform = 160,
+         .as_table_uniform = 164,
+         .as_table_first = 1,
+         .launch_header = 0x210000,
+         .instance_traversal = true,
+         .candidates = true,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(captured_nir, &gen1_layout));
+      nir_validate_shader(captured_nir, "after multi-CHIT Gen1 lowering");
+
+      ralloc_free(captured_nir);
+      captured_nir = NULL;
+      destroy(p);
+   }
+
    dev.dev.chip = saved_chip;
    dev.gen1_native_rq = saved_gen1;
    dev.gen1_rq_instances = saved_inst;

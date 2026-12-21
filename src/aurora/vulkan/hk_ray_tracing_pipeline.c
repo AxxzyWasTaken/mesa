@@ -947,13 +947,12 @@ struct hk_rt_stage_call {
    /* The any-hit shader paired with an intersection shader's group, else NULL:
     * reportIntersectionEXT lowering binds it to the intersection body. */
    nir_shader *ahit;
-   nir_def *cond;
+   uint32_t used_hit_fields;
 };
 
 /*
- * Collect the distinct stage bodies the pipeline's groups select for `handle`
- * through `which`, each guarded by the disjunction of its groups' handle
- * tests.  Several groups commonly name the same stage; emitting one inlined
+ * Collect the distinct stage bodies the pipeline's groups select through
+ * `which`.  Several groups commonly name the same stage; emitting one inlined
  * copy per call site instead of one per group keeps a closest-hit shared by N
  * hit groups from appearing N times at every traceRayEXT.  The groups are
  * indistinguishable inside the stage: the shader record pointer was already
@@ -961,12 +960,64 @@ struct hk_rt_stage_call {
  * group_count entries.
  */
 static unsigned
-hk_rt_collect_stage_calls(nir_builder *b, struct hk_rt_compiler *compiler,
-                          nir_def *handle, enum hk_rt_group_stage which,
+hk_rt_collect_stage_calls(struct hk_rt_compiler *compiler,
+                          enum hk_rt_group_stage which,
                           mesa_shader_stage stage_filter,
                           struct hk_rt_stage_call *calls)
 {
    unsigned count = 0;
+
+   for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
+      const struct hk_ray_tracing_group *group = compiler->pipeline->groups + i;
+      const uint32_t index = which == HK_RT_GROUP_AHIT   ? group->ahit_index
+                             : which == HK_RT_GROUP_ISEC ? group->isec_index
+                                                         : group->recursive_index;
+      if (index == VK_SHADER_UNUSED_KHR)
+         continue;
+
+      const struct hk_rt_stage_nir *s = compiler->pipeline->stages[index];
+      nir_shader *stage = s->nir;
+      if (which == HK_RT_GROUP_RECURSIVE && stage->info.stage != stage_filter)
+         continue;
+
+      nir_shader *ahit = NULL;
+      if (which == HK_RT_GROUP_ISEC && group->ahit_index != VK_SHADER_UNUSED_KHR)
+         ahit = compiler->pipeline->stages[group->ahit_index]->nir;
+
+      const uint32_t hit_fields =
+         s->used_hit_fields_valid ? s->used_hit_fields : HK_RT_HIT_FIELD_ALL;
+
+      unsigned j;
+      for (j = 0; j < count; ++j) {
+         if (calls[j].stage == stage && calls[j].ahit == ahit)
+            break;
+      }
+
+      if (j == count) {
+         calls[count++] = (struct hk_rt_stage_call){
+            .stage = stage,
+            .ahit = ahit,
+            .used_hit_fields = hit_fields,
+         };
+      } else {
+         calls[j].used_hit_fields |= hit_fields;
+      }
+   }
+
+   return count;
+}
+
+/* Build the disjunction of handle tests matching `call` at the current cursor
+ * so tests for later branches are only evaluated inside earlier `else` blocks
+ * and neither the handle nor unmatched conditions stay live inside stage
+ * bodies. */
+static nir_def *
+hk_rt_stage_call_cond(nir_builder *b, struct hk_rt_compiler *compiler,
+                      nir_def *handle, enum hk_rt_group_stage which,
+                      mesa_shader_stage stage_filter,
+                      const struct hk_rt_stage_call *call)
+{
+   nir_def *cond = NULL;
 
    for (uint32_t i = 0; i < compiler->pipeline->group_count; i++) {
       const struct hk_ray_tracing_group *group = compiler->pipeline->groups + i;
@@ -984,24 +1035,43 @@ hk_rt_collect_stage_calls(nir_builder *b, struct hk_rt_compiler *compiler,
       if (which == HK_RT_GROUP_ISEC && group->ahit_index != VK_SHADER_UNUSED_KHR)
          ahit = compiler->pipeline->stages[group->ahit_index]->nir;
 
+      if (stage != call->stage || ahit != call->ahit)
+         continue;
+
       nir_def *test = nir_ieq_imm(b, handle, group->handle.index);
-
-      unsigned j;
-      for (j = 0; j < count; ++j) {
-         if (calls[j].stage == stage && calls[j].ahit == ahit)
-            break;
-      }
-
-      if (j == count) {
-         calls[count++] = (struct hk_rt_stage_call){
-            .stage = stage, .ahit = ahit, .cond = test,
-         };
-      } else {
-         calls[j].cond = nir_ior(b, calls[j].cond, test);
-      }
+      cond = cond ? nir_ior(b, cond, test) : test;
    }
 
-   return count;
+   return cond ? cond : nir_imm_false(b);
+}
+
+/* Cap `if / else if` nesting depth per chain so synthetic pipelines with
+ * hundreds of distinct stages cannot blow recursive NIR/compiler stacks, while
+ * keeping real pipelines in a single mutually-exclusive chain. */
+#define HK_RT_SBT_IF_CHAIN_LIMIT 32
+
+static void
+hk_rt_emit_stage_dispatch(nir_builder *b, struct hk_rt_compiler *compiler,
+                          nir_def *handle, enum hk_rt_group_stage which,
+                          mesa_shader_stage stage_filter, bool in_traversal)
+{
+   struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+   const unsigned count =
+      hk_rt_collect_stage_calls(compiler, which, stage_filter, calls);
+
+   for (unsigned start = 0; start < count; start += HK_RT_SBT_IF_CHAIN_LIMIT) {
+      const unsigned end = MIN2(start + HK_RT_SBT_IF_CHAIN_LIMIT, count);
+      for (unsigned i = start; i < end; i++) {
+         nir_def *cond = hk_rt_stage_call_cond(b, compiler, handle, which,
+                                               stage_filter, &calls[i]);
+         nir_push_if(b, cond);
+         hk_call_ray_tracing_stage(b, compiler, calls[i].stage, in_traversal);
+         if (i + 1 < end)
+            nir_push_else(b, NULL);
+      }
+      for (unsigned i = start; i < end; i++)
+         nir_pop_if(b, NULL);
+   }
 }
 
 /* Preserve invocation state across nested calls. SSA/DCE eliminates fields
@@ -1088,15 +1158,9 @@ hk_execute_callable_inline(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int32_t)stack_size), 0x1);
 
-   struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-   const unsigned count = hk_rt_collect_stage_calls(
-      b, compiler, callable_entry.value, HK_RT_GROUP_RECURSIVE,
-      MESA_SHADER_CALLABLE, calls);
-   for (unsigned i = 0; i < count; i++) {
-      nir_push_if(b, calls[i].cond);
-      hk_call_ray_tracing_stage(b, compiler, calls[i].stage, false);
-      nir_pop_if(b, NULL);
-   }
+   hk_rt_emit_stage_dispatch(b, compiler, callable_entry.value,
+                             HK_RT_GROUP_RECURSIVE, MESA_SHADER_CALLABLE,
+                             false);
 
    hk_rt_restore_state(b, &saved);
 }
@@ -1443,18 +1507,26 @@ hk_handle_aabb_intersection(nir_builder *b,
 
    struct hk_rt_stage_call calls[compiler->pipeline->group_count];
    const unsigned count = hk_rt_collect_stage_calls(
-      b, compiler, isec_entry.value, HK_RT_GROUP_ISEC, MESA_SHADER_NONE, calls);
-   for (unsigned i = 0; i < count; i++) {
-      nir_push_if(b, calls[i].cond);
-      hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-      nir_pop_if(b, NULL);
-
-      struct hk_lower_isec_state isec_state = {
-         .compiler = compiler,
-         .ahit = calls[i].ahit,
-      };
-      nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
-                                 nir_metadata_none, &isec_state);
+      compiler, HK_RT_GROUP_ISEC, MESA_SHADER_NONE, calls);
+   for (unsigned start = 0; start < count; start += HK_RT_SBT_IF_CHAIN_LIMIT) {
+      const unsigned end = MIN2(start + HK_RT_SBT_IF_CHAIN_LIMIT, count);
+      for (unsigned i = start; i < end; i++) {
+         nir_def *cond = hk_rt_stage_call_cond(
+            b, compiler, isec_entry.value, HK_RT_GROUP_ISEC, MESA_SHADER_NONE,
+            &calls[i]);
+         nir_push_if(b, cond);
+         hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+         struct hk_lower_isec_state isec_state = {
+            .compiler = compiler,
+            .ahit = calls[i].ahit,
+         };
+         nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
+                                    nir_metadata_none, &isec_state);
+         if (i + 1 < end)
+            nir_push_else(b, NULL);
+      }
+      for (unsigned i = start; i < end; i++)
+         nir_pop_if(b, NULL);
    }
 
    nir_push_if(b, nir_load_var(b, state->accept));
@@ -1529,15 +1601,8 @@ hk_handle_triangle_intersection(nir_builder *b,
       nir_store_var(b, state->shader_record_ptr,
                     ahit_entry.shader_record_ptr, 0x1);
 
-      struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-      const unsigned count = hk_rt_collect_stage_calls(
-         b, compiler, ahit_entry.value, HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
-         calls);
-      for (unsigned i = 0; i < count; i++) {
-         nir_push_if(b, calls[i].cond);
-         hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-         nir_pop_if(b, NULL);
-      }
+      hk_rt_emit_stage_dispatch(b, compiler, ahit_entry.value,
+                                HK_RT_GROUP_AHIT, MESA_SHADER_NONE, true);
    }
    nir_pop_if(b, NULL);
 
@@ -1563,14 +1628,45 @@ hk_handle_triangle_intersection(nir_builder *b,
    nir_pop_if(b, NULL);
 }
 
-/* Load native hit state straight from the ray query so we reuse the instance
- * node pointer and IDs traversal already fetched instead of chasing the TLAS
- * instance pointer table again.  Any-hit must see candidate state before
- * application acceptance. */
-static void
-hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_compiler *compiler,
-                            nir_def *q, bool committed, bool triangle_only,
-                            uint32_t used_fields, bool skip_sbt_on_single_hit)
+/* Compute the hit SBT index from the ray query, skipping the geometry/SBT
+ * loads when single_hit is true at runtime.  Returns the loaded geometry index
+ * when it dominates the caller (i.e. not guarded by single_hit), else NULL. */
+static nir_def *
+hk_rt_native_load_sbt_index(nir_builder *b, struct hk_rt_compiler *compiler,
+                            nir_def *q, bool committed,
+                            bool skip_sbt_on_single_hit,
+                            nir_def *preloaded_geo)
+{
+   struct hk_rt_shader_state *state = &compiler->state;
+   const bool guard_single_hit = skip_sbt_on_single_hit && state->single_hit;
+   if (guard_single_hit) {
+      compiler->used_single_hit = true;
+      nir_push_if(b, nir_inot(b, nir_load_var(b, state->single_hit)));
+   }
+   nir_def *sbt_geo = preloaded_geo;
+   if (!sbt_geo) {
+      sbt_geo = nir_rq_load(b, 1, 32, q, .committed = committed,
+         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+   }
+   nir_def *sbt = nir_rq_load(b, 1, 32, q, .committed = committed,
+      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
+   nir_store_var(b, state->traversal.sbt_offset_and_flags, sbt, 1);
+   nir_store_var(b, state->sbt_index,
+                 hk_hit_sbt_index(b, state, sbt_geo), 1);
+   if (guard_single_hit) {
+      nir_pop_if(b, NULL);
+      return preloaded_geo;
+   }
+   return sbt_geo;
+}
+
+/* Load only the native hit-state fields in `used_fields` from the ray query.
+ * Reuses `preloaded_geo` when the caller already fetched geometry_index for
+ * SBT lookup. */
+static nir_def *
+hk_rt_native_load_hit_fields(nir_builder *b, struct hk_rt_compiler *compiler,
+                             nir_def *q, bool committed, bool triangle_only,
+                             uint32_t used_fields, nir_def *preloaded_geo)
 {
    struct hk_rt_shader_state *state = &compiler->state;
    const bool need_gen1_pos_addr =
@@ -1598,10 +1694,12 @@ hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_compiler *compiler,
          .ray_query_value = nir_ray_query_value_intersection_primitive_index);
       nir_store_var(b, state->primitive_id, primitive, 1);
    }
-   nir_def *geometry = NULL;
+   nir_def *geometry = preloaded_geo;
    if ((used_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX) || need_gen1_pos_addr) {
-      geometry = nir_rq_load(b, 1, 32, q, .committed = committed,
-         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+      if (!geometry) {
+         geometry = nir_rq_load(b, 1, 32, q, .committed = committed,
+            .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+      }
       nir_store_var(b, state->geometry_id_and_flags, geometry, 1);
    }
    if (need_gen1_pos_addr) {
@@ -1645,23 +1743,22 @@ hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_compiler *compiler,
       if (!triangle_only)
          nir_pop_if(b, NULL);
    }
-   const bool guard_single_hit = skip_sbt_on_single_hit && state->single_hit;
-   if (guard_single_hit) {
-      compiler->used_single_hit = true;
-      nir_push_if(b, nir_inot(b, nir_load_var(b, state->single_hit)));
-   }
-   nir_def *sbt_geo = geometry;
-   if (!sbt_geo) {
-      sbt_geo = nir_rq_load(b, 1, 32, q, .committed = committed,
-         .ray_query_value = nir_ray_query_value_intersection_geometry_index);
-   }
-   nir_def *sbt = nir_rq_load(b, 1, 32, q, .committed = committed,
-      .ray_query_value = nir_ray_query_value_intersection_instance_sbt_index);
-   nir_store_var(b, state->traversal.sbt_offset_and_flags, sbt, 1);
-   nir_store_var(b, state->sbt_index,
-                 hk_hit_sbt_index(b, state, sbt_geo), 1);
-   if (guard_single_hit)
-      nir_pop_if(b, NULL);
+   return geometry;
+}
+
+/* Load native hit state straight from the ray query so we reuse the instance
+ * node pointer and IDs traversal already fetched instead of chasing the TLAS
+ * instance pointer table again.  Any-hit must see candidate state before
+ * application acceptance. */
+static void
+hk_rt_native_load_hit_state(nir_builder *b, struct hk_rt_compiler *compiler,
+                            nir_def *q, bool committed, bool triangle_only,
+                            uint32_t used_fields, bool skip_sbt_on_single_hit)
+{
+   nir_def *geometry = hk_rt_native_load_hit_fields(
+      b, compiler, q, committed, triangle_only, used_fields, NULL);
+   hk_rt_native_load_sbt_index(b, compiler, q, committed,
+                               skip_sbt_on_single_hit, geometry);
 }
 
 enum hk_native_commit_mode {
@@ -1758,27 +1855,40 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
       }
       nir_pop_loop(b, NULL);
    } else if (!has_isec) {
-      /* SkipAABBsKHR is already forced in query_flags whenever !has_isec. */
+      /* SkipAABBsKHR is already forced in query_flags whenever !has_isec.
+       * Resolve the SBT entry first and load each any-hit stage's used hit
+       * fields lazily inside its matched branch so null-AHIT groups and
+       * lightweight AHIT stages pay zero unused hit-state loads. */
       nir_push_loop(b);
       nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
       {
-         hk_rt_native_load_hit_state(b, compiler, q, false, true,
-                                     compiler->ahit_used_hit_fields, true);
+         nir_def *sbt_geo =
+            hk_rt_native_load_sbt_index(b, compiler, q, false, true, NULL);
          nir_store_var(b, state->terminate,
             nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask), 1);
          struct hk_sbt_entry hit_entry = hk_load_hit_sbt_entry(
             b, compiler, nir_load_var(b, state->sbt_index));
-         nir_store_var(b, state->shader_record_ptr,
-                       hit_entry.shader_record_ptr, 1);
          nir_store_var(b, state->accept, nir_imm_true(b), 1);
          struct hk_rt_stage_call calls[compiler->pipeline->group_count];
          const unsigned count = hk_rt_collect_stage_calls(
-            b, compiler, hit_entry.value, HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
-            calls);
-         for (unsigned i = 0; i < count; ++i) {
-            nir_push_if(b, calls[i].cond);
-            hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-            nir_pop_if(b, NULL);
+            compiler, HK_RT_GROUP_AHIT, MESA_SHADER_NONE, calls);
+         for (unsigned start = 0; start < count; start += HK_RT_SBT_IF_CHAIN_LIMIT) {
+            const unsigned end = MIN2(start + HK_RT_SBT_IF_CHAIN_LIMIT, count);
+            for (unsigned i = start; i < end; ++i) {
+               nir_def *cond = hk_rt_stage_call_cond(
+                  b, compiler, hit_entry.value, HK_RT_GROUP_AHIT,
+                  MESA_SHADER_NONE, &calls[i]);
+               nir_push_if(b, cond);
+               nir_store_var(b, state->shader_record_ptr,
+                             hit_entry.shader_record_ptr, 1);
+               hk_rt_native_load_hit_fields(b, compiler, q, false, true,
+                                            calls[i].used_hit_fields, sbt_geo);
+               hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+               if (i + 1 < end)
+                  nir_push_else(b, NULL);
+            }
+            for (unsigned i = start; i < end; ++i)
+               nir_pop_if(b, NULL);
          }
          nir_push_if(b, nir_load_var(b, state->accept));
          {
@@ -1814,33 +1924,35 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
                .ray_query_value = nir_ray_query_value_intersection_candidate_aabb_opaque), 1);
             struct hk_rt_stage_call calls[compiler->pipeline->group_count];
             const unsigned count = hk_rt_collect_stage_calls(
-               b, compiler, hit_entry.value, HK_RT_GROUP_ISEC,
-               MESA_SHADER_NONE, calls);
-            for (unsigned i = 0; i < count; ++i) {
-               nir_push_if(b, calls[i].cond);
-               hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-               nir_pop_if(b, NULL);
-               struct hk_lower_isec_state isec_state = {
-                  .compiler = compiler,
-                  .ahit = calls[i].ahit,
-               };
-               nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
-                                          nir_metadata_none, &isec_state);
+               compiler, HK_RT_GROUP_ISEC, MESA_SHADER_NONE, calls);
+            for (unsigned start = 0; start < count; start += HK_RT_SBT_IF_CHAIN_LIMIT) {
+               const unsigned end = MIN2(start + HK_RT_SBT_IF_CHAIN_LIMIT, count);
+               for (unsigned i = start; i < end; ++i) {
+                  nir_def *cond = hk_rt_stage_call_cond(
+                     b, compiler, hit_entry.value, HK_RT_GROUP_ISEC,
+                     MESA_SHADER_NONE, &calls[i]);
+                  nir_push_if(b, cond);
+                  hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+                  struct hk_lower_isec_state isec_state = {
+                     .compiler = compiler,
+                     .ahit = calls[i].ahit,
+                  };
+                  nir_shader_intrinsics_pass(b->shader, hk_lower_isec_intrinsic,
+                                             nir_metadata_none, &isec_state);
+                  if (i + 1 < end)
+                     nir_push_else(b, NULL);
+               }
+               for (unsigned i = start; i < end; ++i)
+                  nir_pop_if(b, NULL);
             }
          }
          nir_push_else(b, NULL);
          {
             nir_store_var(b, state->accept, nir_imm_true(b), 1);
             if (has_ahit) {
-               struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-               const unsigned count = hk_rt_collect_stage_calls(
-                  b, compiler, hit_entry.value, HK_RT_GROUP_AHIT,
-                  MESA_SHADER_NONE, calls);
-               for (unsigned i = 0; i < count; ++i) {
-                  nir_push_if(b, calls[i].cond);
-                  hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-                  nir_pop_if(b, NULL);
-               }
+               hk_rt_emit_stage_dispatch(b, compiler, hit_entry.value,
+                                         HK_RT_GROUP_AHIT, MESA_SHADER_NONE,
+                                         true);
             }
             nir_push_if(b, nir_load_var(b, state->accept));
             nir_rq_confirm_intersection(b, q);
@@ -1870,29 +1982,75 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
    }
    nir_push_if(b, load_hit);
    {
-      const bool load_all = commit_mode == HK_NATIVE_COMMIT_LOAD_ALL;
-      const uint32_t committed_fields =
-         load_all ? HK_RT_HIT_FIELD_ALL : compiler->chit_used_hit_fields;
-      hk_rt_native_load_hit_state(b, compiler, q, true, !has_isec,
-                                  committed_fields, !load_all);
-      if (has_isec) {
-         nir_push_if(b, nir_ieq_imm(b, type, 2));
-         nir_store_var(b, state->hit_kind,
-                       nir_load_var(b, compiler->native_hit_kind), 1);
-         nir_def *frame = nir_load_var(b, state->stack_ptr);
-         for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++i) {
-            nir_store_scratch(b,
-               nir_load_deref(b, hk_native_hit_attrib(b, compiler, i)),
-               nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
-               .write_mask = 0x1);
+      if (commit_mode == HK_NATIVE_COMMIT_DISPATCH_CHIT) {
+         /* Resolve the closest-hit SBT entry first and load each stage's used
+          * hit fields lazily inside its matched branch so null-CHIT groups and
+          * simpler closest-hit stages skip unused hit-state loads and keep
+          * hit-state live ranges strictly inside the matched stage. */
+         nir_def *sbt_geo =
+            hk_rt_native_load_sbt_index(b, compiler, q, true, true, NULL);
+         struct hk_sbt_entry chit_entry =
+            hk_load_hit_sbt_entry(b, compiler, nir_load_var(b, state->sbt_index));
+         struct hk_rt_stage_call calls[compiler->pipeline->group_count];
+         const unsigned count = hk_rt_collect_stage_calls(
+            compiler, HK_RT_GROUP_RECURSIVE, MESA_SHADER_CLOSEST_HIT, calls);
+         for (unsigned start = 0; start < count; start += HK_RT_SBT_IF_CHAIN_LIMIT) {
+            const unsigned end = MIN2(start + HK_RT_SBT_IF_CHAIN_LIMIT, count);
+            for (unsigned i = start; i < end; ++i) {
+               nir_def *cond = hk_rt_stage_call_cond(
+                  b, compiler, chit_entry.value, HK_RT_GROUP_RECURSIVE,
+                  MESA_SHADER_CLOSEST_HIT, &calls[i]);
+               nir_push_if(b, cond);
+               nir_store_var(b, state->shader_record_ptr,
+                             chit_entry.shader_record_ptr, 0x1);
+               hk_rt_native_load_hit_fields(b, compiler, q, true, !has_isec,
+                                            calls[i].used_hit_fields, sbt_geo);
+               if (has_isec &&
+                   (calls[i].used_hit_fields &
+                    (HK_RT_HIT_FIELD_HIT_KIND | HK_RT_HIT_FIELD_BARYCENTRICS))) {
+                  nir_push_if(b, nir_ieq_imm(b, type, 2));
+                  if (calls[i].used_hit_fields & HK_RT_HIT_FIELD_HIT_KIND) {
+                     nir_store_var(b, state->hit_kind,
+                                   nir_load_var(b, compiler->native_hit_kind), 1);
+                  }
+                  if (calls[i].used_hit_fields & HK_RT_HIT_FIELD_BARYCENTRICS) {
+                     nir_def *frame = nir_load_var(b, state->stack_ptr);
+                     for (unsigned w = 0; w < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++w) {
+                        nir_store_scratch(b,
+                           nir_load_deref(b, hk_native_hit_attrib(b, compiler, w)),
+                           nir_iadd_imm(b, frame, 4 * w), .align_mul = 4,
+                           .write_mask = 0x1);
+                     }
+                  }
+                  nir_pop_if(b, NULL);
+               }
+               hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
+               if (i + 1 < end)
+                  nir_push_else(b, NULL);
+            }
+            for (unsigned i = start; i < end; ++i)
+               nir_pop_if(b, NULL);
          }
-         nir_pop_if(b, NULL);
+      } else {
+         const bool load_all = commit_mode == HK_NATIVE_COMMIT_LOAD_ALL;
+         const uint32_t committed_fields =
+            load_all ? HK_RT_HIT_FIELD_ALL : compiler->chit_used_hit_fields;
+         hk_rt_native_load_hit_state(b, compiler, q, true, !has_isec,
+                                     committed_fields, !load_all);
+         if (has_isec) {
+            nir_push_if(b, nir_ieq_imm(b, type, 2));
+            nir_store_var(b, state->hit_kind,
+                          nir_load_var(b, compiler->native_hit_kind), 1);
+            nir_def *frame = nir_load_var(b, state->stack_ptr);
+            for (unsigned i = 0; i < HK_RAY_HIT_ATTRIBS_SIZE / 4; ++i) {
+               nir_store_scratch(b,
+                  nir_load_deref(b, hk_native_hit_attrib(b, compiler, i)),
+                  nir_iadd_imm(b, frame, 4 * i), .align_mul = 4,
+                  .write_mask = 0x1);
+            }
+            nir_pop_if(b, NULL);
+         }
       }
-      /* Dispatching closest-hit here keeps committed hit state and attributes
-       * dominated by the load above, so neither leaks across the enclosing
-       * accel_struct guard or any-hit loop as dead PHIs. */
-      if (commit_mode == HK_NATIVE_COMMIT_DISPATCH_CHIT)
-         hk_rt_dispatch_closest_hit(b, compiler);
    }
    nir_pop_if(b, NULL);
    return query;
@@ -2066,15 +2224,9 @@ hk_rt_dispatch_closest_hit(nir_builder *b, struct hk_rt_compiler *compiler)
    nir_store_var(b, state->shader_record_ptr,
                  chit_entry.shader_record_ptr, 0x1);
 
-   struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-   const unsigned count = hk_rt_collect_stage_calls(
-      b, compiler, chit_entry.value, HK_RT_GROUP_RECURSIVE,
-      MESA_SHADER_CLOSEST_HIT, calls);
-   for (unsigned i = 0; i < count; i++) {
-      nir_push_if(b, calls[i].cond);
-      hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-      nir_pop_if(b, NULL);
-   }
+   hk_rt_emit_stage_dispatch(b, compiler, chit_entry.value,
+                             HK_RT_GROUP_RECURSIVE, MESA_SHADER_CLOSEST_HIT,
+                             true);
 }
 
 static void
@@ -2091,15 +2243,8 @@ hk_rt_dispatch_miss(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->shader_record_ptr,
                  miss_entry.shader_record_ptr, 0x1);
 
-   struct hk_rt_stage_call calls[compiler->pipeline->group_count];
-   const unsigned count = hk_rt_collect_stage_calls(
-      b, compiler, miss_entry.value, HK_RT_GROUP_RECURSIVE,
-      MESA_SHADER_MISS, calls);
-   for (unsigned i = 0; i < count; i++) {
-      nir_push_if(b, calls[i].cond);
-      hk_call_ray_tracing_stage(b, compiler, calls[i].stage, true);
-      nir_pop_if(b, NULL);
-   }
+   hk_rt_emit_stage_dispatch(b, compiler, miss_entry.value,
+                             HK_RT_GROUP_RECURSIVE, MESA_SHADER_MISS, true);
 }
 
 static void
