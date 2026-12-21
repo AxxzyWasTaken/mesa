@@ -8336,18 +8336,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (!hk_sync_image_class(cmd))
       return;
 
-   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool load_hazard = hk_sync_load_hazard_frag(dev);
-   const bool need_frag_img =
-      unlikely(cmd->sync.frag_img_barrier_count) &&
-      !hk_sync_cs_covers_frag_img(cmd, cs);
-   const bool need_cdm_ro =
-      unlikely(cmd->sync.cdm_ro_img_barrier_frag_count) &&
-      !hk_sync_cs_covers_cdm_ro_frag(cmd, cs);
-   if (!load_hazard && !need_frag_img && !need_cdm_ro)
-      return;
-
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+
    if (cs->sync.read_img_bloom != UINT64_MAX &&
        (pre_raster_complex ||
         (hw_vs &&
@@ -8387,6 +8377,12 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
+   const bool need_frag_img =
+      unlikely(cmd->sync.frag_img_barrier_count) &&
+      !hk_sync_cs_covers_frag_img(cmd, cs);
+   const bool need_cdm_ro =
+      unlikely(cmd->sync.cdm_ro_img_barrier_frag_count) &&
+      !hk_sync_cs_covers_cdm_ro_frag(cmd, cs);
    if (unlikely(need_frag_img || need_cdm_ro)) {
       if (unlikely(cmd->in_meta)) {
          hk_sync_frag_images(cmd, cs, UINT64_MAX);
