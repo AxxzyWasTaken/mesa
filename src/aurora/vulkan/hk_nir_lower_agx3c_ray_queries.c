@@ -241,6 +241,7 @@ struct m5_rq_vars {
    bool needs_sw;
    bool eager_launch;
    bool cand_in_scs;
+   bool committed_in_scs;
 
    /* Hardware intersector state (non-NULL only when hw != NULL).
     * hw_meta packs: [7:0] cand_idx, [15:8] cand_count, [16] suspended,
@@ -754,12 +755,11 @@ m5_yield(nir_builder *b, struct m5_proceed *p)
 }
 
 static nir_def *
-m5_interval_upper(nir_builder *b, struct m5_proceed *p, nir_def *t)
+m5_interval_upper(nir_builder *b, struct m5_proceed *p, nir_def *t, nir_def *tmax)
 {
    /* The initial maximum is inclusive; a tie with a committed hit keeps it. */
    nir_def *none = nir_ieq_imm(b, rq_load(b, p->index, p->vars->closest.kind),
                                M5_HIT_NONE);
-   nir_def *tmax = rq_load(b, p->index, p->vars->closest.t);
    return nir_bcsel(b, none, nir_fge(b, tmax, t), nir_flt(b, t, tmax));
 }
 
@@ -1093,8 +1093,9 @@ m5_test_triangle(nir_builder *b, struct m5_proceed *p, nir_def *bit)
                                             nir_test_mask(b, d[0], M5_TRI_MARKER_OPAQUE));
       nir_def *opacity_cull = nir_bcsel(b, opaque, p->rf.cull_opaque, p->rf.cull_no_opaque);
 
+      nir_def *tmax = rq_load(b, p->index, vars->closest.t);
       nir_def *in_interval = nir_iand(b, nir_fge(b, t, rq_load(b, p->index, vars->tmin)),
-                                      m5_interval_upper(b, p, t));
+                                      m5_interval_upper(b, p, t, tmax));
       nir_def *accept = nir_iand(b, nir_iand(b, hit, in_interval),
                                  nir_inot(b, nir_ior(b, facing_cull, opacity_cull)));
 
@@ -1383,6 +1384,66 @@ m5_load_tri_vertex(nir_builder *b, nir_def *leaf_tag, unsigned column)
    return nir_if_phi(b, res, zero);
 }
 
+static nir_def *
+m5_committed_addr(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
+{
+   nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+   nir_def *warp = nir_iadd_imm(
+      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), m5_hw_s10_stride_shift(hw)),
+      hw->stacks_end);
+   nir_def *offset = nir_ishl_imm(b, nir_iand_imm(b, lane, 31), 5);
+   return nir_iadd_imm(b, nir_iadd(b, warp, offset), HK_M5_RT_S10_COMMITTED_B);
+}
+
+static bool
+m5_skip_triangles(const struct m5_rq_site *site)
+{
+   return site->flags_analyzed &&
+          (site->flag_bits.ones & SpvRayFlagsSkipTrianglesKHRMask);
+}
+
+/* Only the triangle callback can set NEW_COMMITTED. */
+static nir_def *
+m5_new_committed(nir_builder *b, const struct m5_rq_site *site, nir_def *status)
+{
+   if (m5_skip_triangles(site))
+      return nir_imm_false(b);
+   return nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
+}
+
+static void
+m5_record_opaque(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+                 const struct m5_rq_site *site, nir_def *warp, nir_def *lane,
+                 nir_def *dir_sub)
+{
+   struct m5_hit_vars *cl = &vars->closest;
+   rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+   if (vars->committed_in_scs)
+      return;
+
+   rq_store(b, index, cl->opaque, nir_imm_true(b));
+   nir_def *addr = nir_iadd_imm(b, nir_iadd(b, warp, nir_ishl_imm(b, lane, 5)),
+                                HK_M5_RT_S10_COMMITTED_B);
+   if (site->committed_c0_full || site->committed_c0_t) {
+      nir_def *c0 = m5_scs_load(b, site->committed_c0_full ? 4 : 1, addr);
+      nir_def *t = nir_channel(b, c0, 0);
+      rq_store(b, index, cl->t,
+               nir_bcsel(b, dir_sub, nir_fmul_imm(b, t, M5_SUBNORMAL_DIR_SCALE), t));
+      if (site->committed_c0_full) {
+         rq_store(b, index, cl->barycentrics, nir_channels(b, c0, 0x6));
+         rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
+      }
+   }
+   if (site->committed_c1) {
+      nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, addr, 16));
+      rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
+      rq_store(b, index, cl->frontface,
+               nir_test_mask(b, nir_channel(b, c1, 1), HK_M5_RT_CAND_FRONTFACE));
+      rq_store(b, index, cl->instance, m5_unpack_s10_inst(b, c1));
+      rq_store(b, index, cl->leaf_tag, m5_unpack_s10_leaf_tag(b, c1));
+   }
+}
+
 static void
 m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
              const struct m5_rq_site *site,
@@ -1555,7 +1616,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
                              ? nir_imm_int(b, 0)
                              : nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
       nir_def *suspended = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
-      nir_def *new_committed = nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
+      nir_def *new_committed = m5_new_committed(b, site, status);
       nir_def *term_first =
          nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
       nir_def *term_opaque = nir_iand(b, new_committed, term_first);
@@ -1572,42 +1633,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       {
          nir_push_if(b, new_committed);
          {
-            struct m5_hit_vars *cl = &vars->closest;
-            rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
-            rq_store(b, index, cl->opaque, nir_imm_true(b));
-            nir_def *s10_comm_done = NULL;
-            if (site->committed_c0_full || site->committed_c0_t || site->committed_c1) {
-               s10_comm_done = nir_iadd_imm(
-                  b, nir_iadd(b, s10_warp_done, nir_ishl_imm(b, s10_lane, 5)),
-                  HK_M5_RT_S10_COMMITTED_B);
-            }
-            if (site->committed_c0_full || site->committed_c0_t) {
-               nir_def *c0 = m5_scs_load(
-                  b, site->committed_c0_full ? 4 : 1, s10_comm_done);
-               nir_def *hit_t = site->committed_c0_full ? nir_channel(b, c0, 0) : c0;
-               nir_def *hit_t_s;
-               nir_push_if(b, dir_sub);
-               {
-                  hit_t_s = nir_fmul_imm(b, hit_t, M5_SUBNORMAL_DIR_SCALE);
-               }
-               nir_pop_if(b, NULL);
-               rq_store(b, index, cl->t, nir_if_phi(b, hit_t_s, hit_t));
-               if (site->committed_c0_full) {
-                  rq_store(b, index, cl->barycentrics,
-                           nir_vec2(b, nir_channel(b, c0, 1), nir_channel(b, c0, 2)));
-                  rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
-               }
-            }
-            if (site->committed_c1) {
-               nir_def *c1 = m5_scs_load(
-                  b, 4, nir_iadd_imm(b, s10_comm_done, 16));
-               rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
-               rq_store(b, index, cl->frontface,
-                        nir_test_mask(b, nir_channel(b, c1, 1),
-                                      HK_M5_RT_CAND_FRONTFACE));
-               rq_store(b, index, cl->instance, m5_unpack_s10_inst(b, c1));
-               rq_store(b, index, cl->leaf_tag, m5_unpack_s10_leaf_tag(b, c1));
-            }
+            m5_record_opaque(b, index, vars, site, s10_warp_done, s10_lane, dir_sub);
          }
          nir_pop_if(b, NULL);
 
@@ -1618,6 +1644,11 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
          nir_push_if(b, done);
          {
             rq_store(b, index, vars->active, nir_imm_false(b));
+            /* A first-batch final hit still needs its direction scale. */
+            if (vars->committed_in_scs)
+               rq_store(b, index, vars->hw_meta,
+                        nir_bcsel(b, dir_sub, nir_imm_int(b, M5_HW_META_DIR_SUB),
+                                  nir_imm_int(b, 0)));
          }
          nir_push_else(b, NULL);
          {
@@ -1666,6 +1697,49 @@ m5_scale_t_from_hw(nir_builder *b, nir_def *t, nir_def *meta)
    return nir_bcsel(b, dir_sub, nir_fmul_imm(b, t, M5_SUBNORMAL_DIR_SCALE), t);
 }
 
+/* The committed slot is undefined until the first hit. In particular, a
+ * null AS may skip launch entirely. Keep the original API tmax in closest.t
+ * and never speculate a payload load on the miss path. */
+static nir_def *
+m5_committed_load(nir_builder *b, struct m5_rq_vars *vars,
+                  const struct hk_m5_rt_hw_config *hw, unsigned offset, unsigned n)
+{
+   nir_def *kind = rq_load(b, NULL, vars->closest.kind);
+   nir_def *zero = nir_imm_zero(b, n, 32);
+   nir_def *data;
+   nir_if *hit = nir_push_if(b, nir_ine_imm(b, kind, M5_HIT_NONE));
+   hit->control = nir_selection_control_dont_flatten;
+   {
+      nir_def *addr = m5_committed_addr(b, hw);
+      data = m5_scs_load(b, n, offset ? nir_iadd_imm(b, addr, offset) : addr);
+   }
+   nir_pop_if(b, hit);
+   return nir_if_phi(b, data, zero);
+}
+
+static nir_def *
+m5_committed_t(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+               const struct hk_m5_rt_hw_config *hw, nir_def *c0)
+{
+   nir_def *initial = rq_load(b, index, vars->closest.t);
+   /* With triangles disabled and first-hit termination, the first valid
+    * generate ends traversal. No live candidate can have a previous hit. */
+   if (!vars->committed_in_scs ||
+       (!c0 && m5_skip_triangles(&vars->site) &&
+        (vars->site.flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask)))
+      return initial;
+
+   nir_def *kind = rq_load(b, index, vars->closest.kind);
+   nir_def *t = c0 ? nir_channel(b, c0, 0) : m5_committed_load(b, vars, hw, 0, 1);
+   /* Generated t is already in API units. Scaling it down and back could
+    * underflow, and a zero-direction ray has a synthetic HW interval. */
+   if (!m5_skip_triangles(&vars->site)) {
+      nir_def *scaled = m5_scale_t_from_hw(b, t, rq_load(b, index, vars->hw_meta));
+      t = nir_bcsel(b, nir_ieq_imm(b, kind, M5_HIT_TRIANGLE), scaled, t);
+   }
+   return nir_bcsel(b, nir_ieq_imm(b, kind, M5_HIT_NONE), initial, t);
+}
+
 static void
 m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             const struct m5_rq_site *site,
@@ -1689,6 +1763,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
    nir_loop *loop = nir_push_loop(b);
    {
       nir_def *meta = rq_load(b, index, vars->hw_meta);
+      nir_def *bound = m5_committed_t(b, index, vars, hw, NULL);
       nir_def *idx = NULL;
       if (!no_hw_cands) {
          idx = nir_iand_imm(b, meta, M5_HW_META_IDX_MASK);
@@ -1703,9 +1778,8 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
              * reset per-batch candidate/status bits without touching s3[7],
              * s5, or s6. */
             nir_def *dir_sub = nir_test_mask(b, meta, M5_HW_META_DIR_SUB);
-            nir_def *cl_t = rq_load(b, index, vars->closest.t);
             nir_def *cur_t_hw =
-               nir_bcsel(b, dir_sub, nir_fmul_imm(b, cl_t, M5_SUBNORMAL_T_SCALE), cl_t);
+               nir_bcsel(b, dir_sub, nir_fmul_imm(b, bound, M5_SUBNORMAL_T_SCALE), bound);
             if (site->needs_aabb) {
                cur_t_hw = nir_bcsel(b, nir_test_mask(b, meta, M5_HW_META_DIR_ZERO),
                                     nir_imm_float(b, 0.0f), cur_t_hw);
@@ -1740,41 +1814,11 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                                   ? nir_imm_int(b, 0)
                                   : nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
             nir_def *new_susp = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
-            nir_def *new_committed =
-               nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
+            nir_def *new_committed = m5_new_committed(b, site, status);
 
             nir_push_if(b, new_committed);
             {
-               struct m5_hit_vars *cl = &vars->closest;
-               rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
-               rq_store(b, index, cl->opaque, nir_imm_true(b));
-               nir_def *s10_comm_done = NULL;
-               if (site->committed_c0_full || site->committed_c0_t || site->committed_c1) {
-                  s10_comm_done = nir_iadd_imm(
-                     b, nir_iadd(b, s10_warp_done, nir_ishl_imm(b, s10_lane, 5)),
-                     HK_M5_RT_S10_COMMITTED_B);
-               }
-               if (site->committed_c0_full || site->committed_c0_t) {
-                  nir_def *c0 = m5_scs_load(
-                     b, site->committed_c0_full ? 4 : 1, s10_comm_done);
-                  nir_def *raw_t = site->committed_c0_full ? nir_channel(b, c0, 0) : c0;
-                  rq_store(b, index, cl->t, m5_scale_t_from_hw(b, raw_t, meta));
-                  if (site->committed_c0_full) {
-                     rq_store(b, index, cl->barycentrics,
-                              nir_vec2(b, nir_channel(b, c0, 1), nir_channel(b, c0, 2)));
-                     rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
-                  }
-               }
-               if (site->committed_c1) {
-                  nir_def *c1 = m5_scs_load(
-                     b, 4, nir_iadd_imm(b, s10_comm_done, 16));
-                  rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
-                  rq_store(b, index, cl->frontface,
-                           nir_test_mask(b, nir_channel(b, c1, 1),
-                                         HK_M5_RT_CAND_FRONTFACE));
-                  rq_store(b, index, cl->instance, m5_unpack_s10_inst(b, c1));
-                  rq_store(b, index, cl->leaf_tag, m5_unpack_s10_leaf_tag(b, c1));
-               }
+               m5_record_opaque(b, index, vars, site, s10_warp_done, s10_lane, dir_sub);
                if (!(site->flags_analyzed &&
                      (site->flag_bits.zeros & SpvRayFlagsTerminateOnFirstHitKHRMask))) {
                   if (site->flags_analyzed &&
@@ -1856,7 +1900,32 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                nir_iadd(b, nir_ishl_imm(b, idx, 10), nir_ishl_imm(b, s10_lane, 5));
             nir_def *c_at = nir_iadd_imm(
                b, nir_iadd(b, s10_warp, c_off), HK_M5_RT_S10_CANDS_B);
-            if (site->needs_aabb) {
+            if (site->needs_aabb && vars->cand_in_scs) {
+               nir_def *t_raw = m5_scs_load(b, 1, c_at);
+               nir_def *t = m5_scale_t_from_hw(b, t_raw, meta);
+               nir_def *accept;
+               if (site->no_nonopaque_triangles) {
+                  accept = nir_ior(
+                     b, nir_test_mask(b, meta, M5_HW_META_DIR_ZERO),
+                     nir_fge(b, bound, t));
+               } else {
+                  nir_def *cflags = m5_scs_load(b, 1, nir_iadd_imm(b, c_at, 20));
+                  nir_def *is_aabb =
+                     nir_test_mask(b, cflags, HK_M5_RT_CAND_IS_AABB);
+                  nir_def *aabb_ok = nir_ior(
+                     b, nir_test_mask(b, meta, M5_HW_META_DIR_ZERO),
+                     nir_fge(b, bound, t));
+                  nir_def *tri_ok = nir_iand(
+                     b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t, bound));
+                  accept = nir_bcsel(b, is_aabb, aabb_ok, tri_ok);
+               }
+               nir_push_if(b, accept);
+               {
+                  nir_store_var(b, p->result, nir_imm_true(b), 0x1);
+                  nir_jump(b, nir_jump_break);
+               }
+               nir_pop_if(b, NULL);
+            } else if (site->needs_aabb) {
                nir_def *c0 = m5_scs_load(b, 4, c_at);
                nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
                nir_def *cflags = nir_channel(b, c1, 1);
@@ -1867,7 +1936,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                   nir_def *tn = m5_scale_t_from_hw(b, nir_channel(b, c0, 0), meta);
                   nir_def *aabb_ok = nir_ior(
                      b, nir_test_mask(b, meta, M5_HW_META_DIR_ZERO),
-                     nir_fge(b, rq_load(b, index, vars->closest.t), tn));
+                     nir_fge(b, bound, tn));
                   nir_push_if(b, aabb_ok);
                   {
                      struct m5_hit_vars *c = &vars->candidate;
@@ -1889,7 +1958,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                      nir_def *tn = m5_scale_t_from_hw(b, nir_channel(b, c0, 0), meta);
                      nir_def *aabb_ok = nir_ior(
                         b, nir_test_mask(b, meta, M5_HW_META_DIR_ZERO),
-                        nir_fge(b, rq_load(b, index, vars->closest.t), tn));
+                        nir_fge(b, bound, tn));
                      nir_push_if(b, aabb_ok);
                      {
                         struct m5_hit_vars *c = &vars->candidate;
@@ -1910,7 +1979,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                   {
                      nir_def *t = m5_scale_t_from_hw(b, nir_channel(b, c0, 0), meta);
                      nir_def *in_iv =
-                        nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t));
+                        nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t, bound));
                      nir_push_if(b, in_iv);
                      {
                         struct m5_hit_vars *c = &vars->candidate;
@@ -1936,7 +2005,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                nir_def *t_raw = m5_scs_load(b, 1, c_at);
                nir_def *t = m5_scale_t_from_hw(b, t_raw, meta);
                nir_def *in_iv =
-                  nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t));
+                  nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t, bound));
                nir_push_if(b, in_iv);
                {
                   nir_store_var(b, p->result, nir_imm_true(b), 0x1);
@@ -1947,7 +2016,7 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                nir_def *c0 = m5_scs_load(b, 4, c_at);
                nir_def *t = m5_scale_t_from_hw(b, nir_channel(b, c0, 0), meta);
                nir_def *in_iv =
-                  nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t));
+                  nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t, bound));
                nir_push_if(b, in_iv);
                {
                   nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
@@ -2339,9 +2408,12 @@ struct m5_scs_cand_cache {
 };
 
 static uint32_t
-m5_scs_cand_fields_for_load(nir_ray_query_value val)
+m5_scs_fields_for_load(nir_ray_query_value val, bool needs_aabb)
 {
    switch (val) {
+   case nir_ray_query_value_intersection_type:
+   case nir_ray_query_value_intersection_candidate_aabb_opaque:
+      return needs_aabb ? M5_CAND_F_FF : 0;
    case nir_ray_query_value_intersection_t:
       return M5_CAND_F_T;
    case nir_ray_query_value_intersection_barycentrics:
@@ -2500,6 +2572,7 @@ lower_rq_confirm_intersection(nir_builder *b, nir_def *index,
                               const struct hk_m5_rt_hw_config *hw,
                               struct m5_scs_cand_cache *cache)
 {
+   assert(!vars->committed_in_scs);
    if (vars->cand_in_scs) {
       struct m5_hit_vars *cl = &vars->closest;
       rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
@@ -2533,45 +2606,102 @@ lower_rq_confirm_intersection(nir_builder *b, nir_def *index,
 }
 
 static void
+m5_generate_from_scs(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+                     const struct m5_rq_site *site,
+                     const struct hk_m5_rt_hw_config *hw,
+                     struct m5_scs_cand_cache *cache, nir_def *t)
+{
+   struct m5_hit_vars *cl = &vars->closest;
+   rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_AABB));
+   rq_store(b, index, cl->t, t);
+   rq_store(b, index, cl->frontface, nir_imm_false(b));
+   rq_store(b, index, cl->leaf_tag, nir_imm_int64(b, 0));
+   if (site->committed_c0_full)
+      rq_store(b, index, cl->primitive,
+               m5_scs_cand_load_prim(b, index, vars, hw, cache));
+   if (site->committed_c1) {
+      nir_def *c1 = m5_scs_cand_load_c1_vec4(b, index, vars, hw, cache);
+      rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
+      rq_store(b, index, cl->opaque,
+               nir_test_mask(b, nir_channel(b, c1, 1), HK_M5_RT_CAND_OPAQUE));
+      rq_store(b, index, cl->instance, m5_unpack_s10_inst(b, c1));
+   } else {
+      rq_store(b, index, cl->opaque,
+               nir_test_mask(b, m5_scs_cand_load_ff_word(b, index, vars, hw, cache),
+                             HK_M5_RT_CAND_OPAQUE));
+   }
+}
+
+static void
 lower_rq_generate_intersection(nir_builder *b, nir_def *index,
                                nir_intrinsic_instr *instr,
                                struct m5_rq_vars *vars,
                                const struct m5_rq_site *site,
-                               const struct hk_m5_rt_hw_config *hw)
+                               const struct hk_m5_rt_hw_config *hw,
+                               struct m5_scs_cand_cache *cache)
 {
    nir_def *t = instr->src[1].ssa;
    nir_push_if(b, nir_iand(b, nir_fge(b, t, rq_load(b, index, vars->tmin)),
-                           nir_fge(b, rq_load(b, index, vars->closest.t), t)));
+                           nir_fge(b, m5_committed_t(b, index, vars, hw, NULL), t)));
    {
-      copy_hit(b, index, &vars->closest, &vars->candidate);
-      rq_store(b, index, vars->closest.t, t);
+      /* Loads created inside this conditional do not dominate subsequent
+       * candidate reads in the original block. Reuse only incoming entries. */
+      struct m5_scs_cand_cache local = *cache;
+      assert(!vars->committed_in_scs);
+      if (vars->cand_in_scs) {
+         m5_generate_from_scs(b, index, vars, site, hw, &local, t);
+      } else {
+         copy_hit(b, index, &vars->closest, &vars->candidate);
+         rq_store(b, index, vars->closest.t, t);
+      }
       terminate_on_first_hit(b, index, vars, site, hw);
    }
    nir_pop_if(b, NULL);
 }
 
-static nir_def *
-m5_load_hit_instance(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
-                     bool committed, const struct hk_m5_rt_hw_config *hw,
-                     struct m5_scs_cand_cache *cache)
-{
-   if (!committed && vars->cand_in_scs)
-      return m5_scs_cand_load_inst(b, index, vars, hw, cache);
-   struct m5_hit_vars *hit = committed ? &vars->closest : &vars->candidate;
-   return rq_load(b, index, hit->instance);
-}
+/* Each half is immutable within a block until the next query mutation. */
+struct m5_committed_cache {
+   nir_def *c0;
+   nir_def *c1;
+};
 
 static nir_def *
 lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
               struct m5_rq_vars *vars, const struct hk_m5_rt_hw_config *hw,
-              struct m5_scs_cand_cache *cache)
+              struct m5_scs_cand_cache *cache, struct m5_committed_cache *comm)
 {
    bool committed = nir_intrinsic_committed(instr);
    bool scs_cand = !committed && vars->cand_in_scs;
    struct m5_hit_vars *hit = committed ? &vars->closest : &vars->candidate;
    unsigned column = nir_intrinsic_column(instr);
+   nir_ray_query_value val = nir_intrinsic_ray_query_value(instr);
+   nir_def *c0 = NULL, *c1 = NULL;
+   uint32_t fields = m5_scs_fields_for_load(val, false);
+   if (committed && vars->committed_in_scs) {
+      if (fields & M5_CAND_C0_FIELDS) {
+         if (!comm->c0)
+            comm->c0 = m5_committed_load(b, vars, hw, 0,
+                                         vars->site.committed_c0_full ? 4 : 1);
+         c0 = comm->c0;
+      }
+      if (fields & M5_CAND_C1_FIELDS) {
+         if (!comm->c1)
+            comm->c1 = m5_committed_load(b, vars, hw, 16, 4);
+         c1 = comm->c1;
+      }
+   }
 
-   switch (nir_intrinsic_ray_query_value(instr)) {
+   nir_def *instance = NULL;
+   if (fields & M5_CAND_F_INST) {
+      if (c1)
+         instance = m5_unpack_s10_inst(b, c1);
+      else if (scs_cand)
+         instance = m5_scs_cand_load_inst(b, index, vars, hw, cache);
+      else
+         instance = rq_load(b, index, hit->instance);
+   }
+
+   switch (val) {
    case nir_ray_query_value_flags:
       return rq_load(b, index, vars->flags);
    case nir_ray_query_value_tmin:
@@ -2581,74 +2711,94 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_world_ray_direction:
       return rq_load(b, index, vars->direction);
    case nir_ray_query_value_intersection_type: {
-      if (scs_cand)
-         return nir_imm_int(b, 0); /* triangle candidate */
+      if (scs_cand) {
+         if (!vars->site.needs_aabb)
+            return nir_imm_int(b, 0); /* triangle candidate */
+         if (vars->site.no_nonopaque_triangles)
+            return nir_imm_int(b, 1); /* AABB candidate */
+         nir_def *cflags = m5_scs_cand_load_ff_word(b, index, vars, hw, cache);
+         return nir_b2i32(b, nir_test_mask(b, cflags, HK_M5_RT_CAND_IS_AABB));
+      }
       nir_def *kind = rq_load(b, index, hit->kind);
       /* Candidates are triangle (0) or AABB (1); committed hits none (0),
        * triangle (1) or generated (2). */
       return committed ? kind : nir_iadd_imm(b, kind, -1);
    }
    case nir_ray_query_value_intersection_t:
+      if (c0)
+         return m5_committed_t(b, index, vars, hw, c0);
       if (scs_cand) {
          nir_def *t_raw = m5_scs_cand_load_t_raw(b, index, vars, hw, cache);
          return m5_scale_t_from_hw(b, t_raw, cache->meta);
       }
       return rq_load(b, index, hit->t);
    case nir_ray_query_value_intersection_primitive_index:
+      if (c0)
+         return nir_channel(b, c0, 3);
       if (scs_cand)
          return m5_scs_cand_load_prim(b, index, vars, hw, cache);
       return rq_load(b, index, hit->primitive);
    case nir_ray_query_value_intersection_geometry_index:
+      if (c1)
+         return nir_channel(b, c1, 0);
       if (scs_cand)
          return m5_scs_cand_load_geom(b, index, vars, hw, cache);
       return rq_load(b, index, hit->geometry);
    case nir_ray_query_value_intersection_barycentrics:
+      if (c0)
+         return nir_channels(b, c0, 0x6);
       if (scs_cand)
          return m5_scs_cand_load_bary(b, index, vars, hw, cache);
       return rq_load(b, index, hit->barycentrics);
    case nir_ray_query_value_intersection_front_face:
+      if (c1)
+         return nir_test_mask(b, nir_channel(b, c1, 1), HK_M5_RT_CAND_FRONTFACE);
       if (scs_cand) {
-         return nir_test_mask(b, m5_scs_cand_load_ff_word(b, index, vars, hw, cache),
-                              HK_M5_RT_CAND_FRONTFACE);
+         nir_def *cflags = m5_scs_cand_load_ff_word(b, index, vars, hw, cache);
+         nir_def *ff = nir_test_mask(b, cflags, HK_M5_RT_CAND_FRONTFACE);
+         if (vars->site.needs_aabb)
+            ff = nir_iand(b, nir_inot(b, nir_test_mask(b, cflags, HK_M5_RT_CAND_IS_AABB)), ff);
+         return ff;
       }
       return rq_load(b, index, hit->frontface);
    case nir_ray_query_value_intersection_candidate_aabb_opaque:
-      if (vars->cand_in_scs)
-         return nir_imm_false(b);
+      if (vars->cand_in_scs) {
+         if (!vars->site.needs_aabb)
+            return nir_imm_false(b);
+         nir_def *cflags = m5_scs_cand_load_ff_word(b, index, vars, hw, cache);
+         return nir_iand(b, nir_test_mask(b, cflags, HK_M5_RT_CAND_IS_AABB),
+                         nir_test_mask(b, cflags, HK_M5_RT_CAND_OPAQUE));
+      }
       return nir_iand(b, rq_load(b, index, vars->candidate.opaque),
                       nir_ieq_imm(b, rq_load(b, index, vars->candidate.kind), M5_HIT_AABB));
    case nir_ray_query_value_intersection_instance_address:
-      return m5_load_hit_instance(b, index, vars, committed, hw, cache);
+      return instance;
    case nir_ray_query_value_intersection_instance_custom_index:
-      return nir_iand_imm(b, m5_load_instance(b, m5_load_hit_instance(b, index, vars, committed, hw, cache),
-                                              M5_INST_CUSTOM_B, 1),
+      return nir_iand_imm(b, m5_load_instance(b, instance, M5_INST_CUSTOM_B, 1),
                           0xffffff);
    case nir_ray_query_value_intersection_instance_id:
-      return m5_load_instance(b, m5_load_hit_instance(b, index, vars, committed, hw, cache),
-                              M5_INST_INDEX_B, 1);
+      return m5_load_instance(b, instance, M5_INST_INDEX_B, 1);
    case nir_ray_query_value_intersection_instance_sbt_index: {
-      nir_def *instance = m5_load_hit_instance(b, index, vars, committed, hw, cache);
       return nir_iand_imm(b, m5_load_transform_entry(b, instance, M5_XFORM_SBT_B, 1, 16),
                           0xffffff);
    }
    case nir_ray_query_value_intersection_object_ray_origin: {
-      nir_def *instance = m5_load_hit_instance(b, index, vars, committed, hw, cache);
       return m5_transform_by_wto(b, instance, rq_load(b, index, vars->origin), true);
    }
    case nir_ray_query_value_intersection_object_ray_direction: {
-      nir_def *instance = m5_load_hit_instance(b, index, vars, committed, hw, cache);
       return m5_transform_by_wto(b, instance, rq_load(b, index, vars->direction), false);
    }
    case nir_ray_query_value_intersection_world_to_object:
-      return m5_wto_column(b, m5_load_hit_instance(b, index, vars, committed, hw, cache), column);
+      return m5_wto_column(b, instance, column);
    case nir_ray_query_value_intersection_object_to_world: {
-      nir_def *instance = m5_load_hit_instance(b, index, vars, committed, hw, cache);
       return m5_load_transform_entry(b, instance, 12 * column, 3, 4);
    }
    case nir_ray_query_value_intersection_triangle_vertex_positions: {
       nir_def *leaf_tag;
-      if (scs_cand) {
-         nir_def *c1 = m5_scs_cand_load_c1_vec4(b, index, vars, hw, cache);
+      if (c1) {
+         leaf_tag = m5_unpack_s10_leaf_tag(b, c1);
+      } else if (scs_cand) {
+         c1 = m5_scs_cand_load_c1_vec4(b, index, vars, hw, cache);
          leaf_tag = m5_unpack_s10_leaf_tag(b, c1);
       } else {
          leaf_tag = rq_load(b, index, hit->leaf_tag);
@@ -2732,9 +2882,8 @@ m5_site_from_usage(const struct m5_rq_usage *u)
       (u->uses_generate || u->uses_cand_aabb_opaque ||
        (!u->all_proceeds_ignore_aabb && !skip_aabbs));
    s.committed_c0_full = u->uses_comm_c0_full;
-   /* Stage-B may suspend a ray with no candidate at all, and the resume writes
-    * closest.t back as the ray maximum: without the committed t it would admit
-    * a farther triangle over the committed one. */
+   /* Stage-B can suspend without a candidate. Resume must restore the
+    * committed upper bound even for a shader reading only geometry. */
    s.committed_c0_t = u->uses_comm_c0_t || u->uses_comm_c1 || s.needs_candidates;
    s.committed_c1 = u->uses_comm_c1;
    s.flags_analyzed = u->flags_analyzed;
@@ -3408,8 +3557,8 @@ m5_deref_is_rq_intrinsic_target(const nir_src *src)
 /* Populate @overlap_ht with each ray-query variable that may have an active
  * hardware traversal interval overlapping with another query (or with another
  * element of itself, for array ray queries without a single invariant proceed
- * index). Post-traversal rq_load(committed == true) reads per-query NIR
- * variables (vars->closest.*) and does not occupy the M5 hardware intersector
+ * index). With multiple queries, post-traversal committed loads read per-query
+ * NIR variables and do not occupy the M5 hardware intersector
  * (s3/s10). Returns true if any query may overlap. */
 static bool
 m5_analyze_hw_ray_query_overlaps(nir_shader *shader,
@@ -4420,7 +4569,8 @@ m5_rq_site_for_instr(struct hash_table *site_ht, nir_intrinsic_instr *intr,
 static void
 add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
           const struct m5_rq_usage *usage, const struct hk_m5_rt_hw_config *hw,
-          bool hw_overlap, bool short_stack, unsigned *next_qid)
+          bool hw_overlap, bool single_query, bool short_stack,
+          unsigned *next_qid)
 {
    const bool use_hw = hw != NULL;
    const struct m5_rq_usage u = *usage;
@@ -4437,7 +4587,7 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
       use_hw && !needs_sw && u.num_inits > 0 && u.all_inits_eager && !is_array;
    bool cand_in_scs =
       use_hw && !needs_sw &&
-      site.needs_candidates && !site.needs_aabb &&
+      site.needs_candidates &&
       !is_array;
    const unsigned n = is_array ? glsl_get_length(var->type) : 1;
    const bool shared_sw =
@@ -4449,6 +4599,14 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
    struct m5_rq_vars *vars =
       create_rq_vars(ht, shader, var, use_hw, &site, needs_sw, eager_launch,
                      cand_in_scs, shared_sw, short_stack && needs_sw && !use_hw);
+   /* Even disjoint traversals may read both results after the second launch.
+    * Only coalescing proves the entire hit lifetime fits in one lane record.
+    * Restrict to opaque-only queries (no candidate loop) so Section 10 remains
+    * read-only from shader code without per-candidate SCS traffic in any-hit
+    * or procedural loops. */
+   vars->committed_in_scs = single_query && !needs_sw && !is_array &&
+      !site.needs_candidates &&
+      (u.uses_comm_c0_full || u.uses_comm_c1 || u.uses_comm_c0_t);
    vars->qid = ++(*next_qid);
    _mesa_hash_table_insert(ht, var, vars);
 }
@@ -4593,7 +4751,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
          const bool var_hw_overlap =
             any_hw_overlap && _mesa_hash_table_search(overlap_ht, var) != NULL;
          add_query(shader, var, ht, e->data, active_hw, var_hw_overlap,
-                   short_stack, &next_qid);
+                   total_queries == 1, short_stack, &next_qid);
          progress = true;
       }
    }
@@ -4605,7 +4763,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
             const bool var_hw_overlap =
                any_hw_overlap && _mesa_hash_table_search(overlap_ht, var) != NULL;
             add_query(shader, var, ht, e->data, active_hw, var_hw_overlap,
-                      short_stack, &next_qid);
+                      total_queries == 1, short_stack, &next_qid);
             progress = true;
          }
       }
@@ -4669,10 +4827,13 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
       assert(wi == nr_rq);
 
       struct m5_scs_cand_cache cand_cache = {0};
+      struct m5_committed_cache comm_cache = {0};
       nir_block *cache_blk = NULL;
       for (unsigned i = 0; i < nr_rq; ++i) {
          nir_intrinsic_instr *intr = items[i].intr;
          struct m5_rq_vars *vars = items[i].vars;
+         if (items[i].orig_blk != cache_blk || intr->intrinsic != nir_intrinsic_rq_load)
+            comm_cache = (struct m5_committed_cache){0};
          if (items[i].orig_blk != cache_blk ||
              intr->intrinsic == nir_intrinsic_rq_initialize ||
              intr->intrinsic == nir_intrinsic_rq_proceed ||
@@ -4683,6 +4844,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
          const bool uses_scs_cand =
             vars->cand_in_scs &&
             (intr->intrinsic == nir_intrinsic_rq_confirm_intersection ||
+             intr->intrinsic == nir_intrinsic_rq_generate_intersection ||
              (intr->intrinsic == nir_intrinsic_rq_load &&
               !nir_intrinsic_committed(intr)));
          if (uses_scs_cand && cand_cache.vars != vars) {
@@ -4699,8 +4861,9 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
                   continue;
                if (jintr->intrinsic == nir_intrinsic_rq_load &&
                    !nir_intrinsic_committed(jintr)) {
-                  mask |= m5_scs_cand_fields_for_load(
-                     nir_intrinsic_ray_query_value(jintr));
+                  mask |= m5_scs_fields_for_load(
+                     nir_intrinsic_ray_query_value(jintr),
+                     vars->site.needs_aabb);
                } else if (jintr->intrinsic == nir_intrinsic_rq_confirm_intersection) {
                   struct m5_rq_site jsite = m5_rq_site_for_instr(site_ht, jintr, vars);
                   if (jsite.committed_c0_full)
@@ -4709,6 +4872,11 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
                      mask |= M5_CAND_F_T;
                   if (jsite.committed_c1)
                      mask |= M5_CAND_C1_FIELDS;
+               } else if (jintr->intrinsic == nir_intrinsic_rq_generate_intersection) {
+                  struct m5_rq_site jsite = m5_rq_site_for_instr(site_ht, jintr, vars);
+                  if (jsite.committed_c0_full)
+                     mask |= M5_CAND_F_PRIM;
+                  mask |= jsite.committed_c1 ? M5_CAND_C1_FIELDS : M5_CAND_F_FF;
                }
             }
             cand_cache.seg_fields = mask;
@@ -4744,11 +4912,13 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
          }
          case nir_intrinsic_rq_generate_intersection: {
             struct m5_rq_site site = m5_rq_site_for_instr(site_ht, intr, vars);
-            lower_rq_generate_intersection(&b, index, intr, vars, &site, active_hw);
+            lower_rq_generate_intersection(&b, index, intr, vars, &site,
+                                           active_hw, &cand_cache);
             break;
          }
          case nir_intrinsic_rq_load:
-            def = lower_rq_load(&b, index, intr, vars, active_hw, &cand_cache);
+            def = lower_rq_load(&b, index, intr, vars, active_hw, &cand_cache,
+                                &comm_cache);
             break;
          default:
             UNREACHABLE("Unsupported ray query intrinsic");

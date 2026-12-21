@@ -584,6 +584,9 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_def *vis_fast = nir_iand(
             &b, nir_test_mask(&b, old_status, HK_M5_RT_S10_VISIBILITY_ONLY),
             term_first);
+         /* Opaque-only callers read this record after traversal ends.
+          * Preserve prior opaque hits across forced suspends unless this
+          * callback replaces them. Visibility rays consume only status. */
          nir_def *store_comm =
             nir_iand(&b, nir_load_var(&b, has_op_v), nir_inot(&b, vis_fast));
          nir_push_if(&b, store_comm);
