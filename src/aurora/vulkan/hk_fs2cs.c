@@ -991,6 +991,53 @@ hk_fs2cs_reset_agx2_compressed_meta(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+void
+hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
+                        const struct hk_shader *vs, const struct hk_shader *fs,
+                        uint64_t *read_bloom_out, uint8_t *cdm_ro_stages_out)
+{
+   const bool vs_reads =
+      vs && (vs->info.reads_images || vs->info.reads_texel_buffers);
+   const bool fs_reads =
+      fs && (fs->info.reads_images || fs->info.reads_texel_buffers);
+   const uint8_t stages =
+      (vs_reads ? HK_SYNC_CDM_RO_STAGE_VTX : 0) |
+      (fs_reads ? HK_SYNC_CDM_RO_STAGE_FRAG : 0);
+   *cdm_ro_stages_out = stages;
+   if (!stages) {
+      *read_bloom_out = 0;
+      return;
+   }
+
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   if (unlikely(!hk_sync_image_class(cmd) || cmd->in_meta ||
+                desc->buffer_active)) {
+      *read_bloom_out = UINT64_MAX;
+      return;
+   }
+
+   uint64_t gfx_bloom = 0;
+   uint32_t active_sets = desc->bound_sets_mask | desc->push_active;
+   u_foreach_bit(s, active_sets) {
+      if (desc->push_active & BITFIELD_BIT(s)) {
+         if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+            gfx_bloom = UINT64_MAX;
+            break;
+         }
+         gfx_bloom |= desc->push[s]->gfx_img_bloom;
+      } else {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set || !set->layout || set->layout->has_uab_gfx_images ||
+             __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+            gfx_bloom = UINT64_MAX;
+            break;
+         }
+         gfx_bloom |= __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+      }
+   }
+   *read_bloom_out = gfx_bloom;
+}
+
 bool
 hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
 {
@@ -1481,11 +1528,18 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const uint16_t stream_kinds =
       HK_SYNC_GFX | (needs_gfx_mem ? HK_SYNC_GFX_MEM : 0);
 
+   uint64_t read_bloom = 0;
+   uint8_t cdm_ro_stages = 0;
+   hk_fs2cs_read_img_scope(cmd, vs, fs, &read_bloom, &cdm_ro_stages);
+   if (cdm_ro_stages)
+      read_bloom |= vdm_cs->sync.read_img_bloom;
+
    struct hk_cs *open_cs = cmd->current_cs.cs;
    bool overlaps_open_cs = false;
    const bool can_coalesce =
       hk_fs2cs_cs_coalesceable(open_cs) &&
-      hk_sync_can_reuse_fs2cs_cs_ex(cmd, vdm_cs, open_cs, &overlaps_open_cs);
+      hk_sync_can_reuse_fs2cs_cs_bloom(cmd, vdm_cs, open_cs, read_bloom,
+                                       cdm_ro_stages, &overlaps_open_cs);
    struct hk_cs *target_cs = NULL;
    void *dispatch_record = NULL;
 
@@ -1551,7 +1605,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          open_cs->fs2cs_dirty_att_bloom |=
             hk_image_att_bloom_cmd(cmd, iv->vk.image);
       }
-      hk_sync_replace_render_into_cs(cmd, vdm_cs, open_cs, stream_kinds);
+      hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
+                                        read_bloom, cdm_ro_stages);
       if (unlikely(hk_fs2cs_stats_enabled()))
          p_atomic_inc(&dev->fs2cs.stats.coalesced);
    } else {
@@ -1602,7 +1657,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          cdm_cs->fs2cs_dirty_att_bloom |=
             hk_image_att_bloom_cmd(cmd, iv->vk.image);
       }
-      hk_sync_replace_render(cmd, vdm_cs, before_fills);
+      hk_sync_replace_render_ex(cmd, vdm_cs, before_fills, read_bloom,
+                                cdm_ro_stages);
    }
 
    if (unlikely(needs_lazy_site && dispatch_record)) {

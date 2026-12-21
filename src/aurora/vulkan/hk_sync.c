@@ -5615,9 +5615,69 @@ chain_fills(struct hk_cmd_buffer *cmd, const struct list_head *after,
    return first;
 }
 
+static void
+cdm_ro_img_reuse_check(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                       uint64_t read_bloom, uint8_t stage_mask,
+                       bool *blocked_out, bool *overlaps_cs_out)
+{
+   *blocked_out = false;
+   *overlaps_cs_out = false;
+   const struct hk_sync_state *st = &cmd->sync;
+   if (!st->cdm_ro_img_barrier_count || !read_bloom || !stage_mask)
+      return;
+
+   uint8_t count;
+   uint64_t mask_bloom;
+   uint16_t mask_prior;
+   struct hk_cs *mask_max_cdm;
+   if (stage_mask == HK_SYNC_CDM_RO_STAGE_FRAG) {
+      count = st->cdm_ro_img_barrier_frag_count;
+      mask_bloom = st->cdm_ro_img_barrier_frag_bloom;
+      mask_prior = st->cdm_ro_img_barrier_frag_prior;
+      mask_max_cdm = st->cdm_ro_img_barrier_frag_max_cdm;
+   } else if (stage_mask == HK_SYNC_CDM_RO_STAGE_VTX) {
+      count = st->cdm_ro_img_barrier_vtx_count;
+      mask_bloom = st->cdm_ro_img_barrier_vtx_bloom;
+      mask_prior = st->cdm_ro_img_barrier_vtx_prior;
+      mask_max_cdm = st->cdm_ro_img_barrier_vtx_max_cdm;
+   } else {
+      count = st->cdm_ro_img_barrier_count;
+      mask_bloom = st->cdm_ro_img_barrier_bloom;
+      mask_prior = st->cdm_ro_img_barrier_prior;
+      mask_max_cdm = st->cdm_ro_img_barrier_max_cdm;
+   }
+   if (!count || !(read_bloom & mask_bloom))
+      return;
+
+   if (read_bloom == UINT64_MAX) {
+      if ((mask_max_cdm && hk_sync_before(cs, mask_max_cdm)) ||
+          (cs->sync.dep[HK_SYNC_CDM].prior & mask_prior) != mask_prior) {
+         *blocked_out = true;
+         return;
+      }
+      if (mask_max_cdm == cs)
+         *overlaps_cs_out = true;
+      return;
+   }
+
+   for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
+      const struct hk_sync_cdm_ro_img_barrier *e = &st->cdm_ro_img_barriers[i];
+      if (!(e->pending_stages & stage_mask) || !(read_bloom & e->img_bloom))
+         continue;
+      if ((e->cdm_cut && hk_sync_before(cs, e->cdm_cut)) ||
+          (cs->sync.dep[HK_SYNC_CDM].prior & e->cdm_prior) != e->cdm_prior) {
+         *blocked_out = true;
+         return;
+      }
+      if (e->cdm_cut == cs)
+         *overlaps_cs_out = true;
+   }
+}
+
 void
-hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                       const struct list_head *after)
+hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
+                          const struct list_head *after, uint64_t read_bloom,
+                          uint8_t cdm_ro_stages)
 {
    struct hk_sync_state *st = &cmd->sync;
    assert(from->type == HK_CS_VDM);
@@ -5660,6 +5720,11 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       hk_sync_later(tile[HK_SYNC_VDM].cut, st->pass_att_wait);
    tile[HK_SYNC_VDM].cut =
       hk_sync_later(tile[HK_SYNC_VDM].cut, from->sync.att_barrier_fallback);
+   if (st->cdm_ro_img_barrier_count && read_bloom && cdm_ro_stages) {
+      struct hk_sync_dep cdm_def;
+      cdm_ro_img_dep_for_bloom(cmd, first, read_bloom, cdm_ro_stages, &cdm_def);
+      dep_max(&tile[HK_SYNC_CDM], &cdm_def);
+   }
    hk_sync_stream_wait(first, tile);
 }
 
@@ -5685,9 +5750,10 @@ fs2cs_dep_covered_by_cs(const struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
 }
 
 bool
-hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
-                              const struct hk_cs *from,
-                              const struct hk_cs *cs, bool *overlaps_cs_out)
+hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *from,
+                                 const struct hk_cs *cs, uint64_t read_bloom,
+                                 uint8_t cdm_ro_stages, bool *overlaps_cs_out)
 {
    const struct hk_sync_state *st = &cmd->sync;
    if (!st->in_pass || !from || !cs || from->type != HK_CS_VDM ||
@@ -5708,13 +5774,37 @@ hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
        !fs2cs_dep_covered_by_cs(from->sync.dep_ta, cs))
       return false;
 
+   /* Deferred attachment->fragment-read and attachment-only barriers live in
+    * from->sync.att_barrier_fallback rather than from->sync.dep[VDM]; reject
+    * coalescing when cs does not already wait on that VDM cut so we neither
+    * drop the RAW wait nor stall cs behind a later render. */
+   if (from->sync.att_barrier_fallback &&
+       (!cs->sync.dep[HK_SYNC_VDM].cut ||
+        cs->sync.dep[HK_SYNC_VDM].cut->sync.seq <
+           from->sync.att_barrier_fallback->sync.seq))
+      return false;
+
+   /* Deferred compute->read-only image barriers omit graphics from st->req;
+    * check only pending entries whose image bloom and stage mask overlap this
+    * pass's proven read set (or conservatively all entries when read_bloom is
+    * UINT64_MAX). Reject coalescing if any matching entry depends on a CDM
+    * stream after cs or carries prior-submission compute bits cs has not waited
+    * on, and flag overlaps_cs when cs itself produced a matching image. */
+   bool cdm_ro_blocked = false;
+   bool cdm_ro_overlaps_cs = false;
+   cdm_ro_img_reuse_check(cmd, cs, read_bloom, cdm_ro_stages, &cdm_ro_blocked,
+                          &cdm_ro_overlaps_cs);
+   if (cdm_ro_blocked)
+      return false;
+
    /* Read-only check that every earlier pass sharing a tile with this pass
     * (treated as preserving, matching hk_sync_pass_fill()) is already covered
     * by cs. Also report whether any earlier pass recorded on cs itself
     * overlaps an attachment of this pass (even with loadOp=CLEAR/DONT_CARE)
-    * so the caller can flush cs before coalescing into it. */
+    * or cs itself is the producer of a matching compute->read-only image
+    * barrier so the caller can flush cs before coalescing into it. */
    bool overlaps_cs = !st->pass_fp_exact || from->sync.alias_image_render ||
-                      cs->sync.alias_image_render;
+                      cs->sync.alias_image_render || cdm_ro_overlaps_cs;
    if (cmd->sync_pass_records.size) {
       util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
                             rec) {
@@ -5755,8 +5845,10 @@ hk_sync_can_reuse_fs2cs_cs_ex(const struct hk_cmd_buffer *cmd,
 }
 
 void
-hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                               struct hk_cs *cs, uint16_t stream_kinds)
+hk_sync_replace_render_into_cs_ex(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs *from, struct hk_cs *cs,
+                                  uint16_t stream_kinds, uint64_t read_bloom,
+                                  uint8_t cdm_ro_stages)
 {
    struct hk_sync_state *st = &cmd->sync;
    assert(from->type == HK_CS_VDM);
@@ -5781,8 +5873,15 @@ hk_sync_replace_render_into_cs(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       dep_max(&merged[sq], &from->sync.dep[sq]);
       dep_max(&merged[sq], &from->sync.dep_ta[sq]);
    }
+   merged[HK_SYNC_VDM].cut =
+      hk_sync_later(merged[HK_SYNC_VDM].cut, from->sync.att_barrier_fallback);
    if (merged[HK_SYNC_CDM].cut == cs)
       merged[HK_SYNC_CDM].cut = NULL;
+   if (st->cdm_ro_img_barrier_count && read_bloom && cdm_ro_stages) {
+      struct hk_sync_dep cdm_def;
+      cdm_ro_img_dep_for_bloom(cmd, cs, read_bloom, cdm_ro_stages, &cdm_def);
+      dep_max(&merged[HK_SYNC_CDM], &cdm_def);
+   }
    hk_sync_stream_wait(cs, merged);
 
    hk_sync_pass_footprints_done(cmd);
