@@ -123,6 +123,31 @@ path_finish(struct u_sparse_bitset *s, struct path_cursor *cursor)
    }
 }
 
+/* Refill in ascending order. Once all existing nodes are consumed,
+ * append to the rightmost node without a tree search. The caller replaces
+ * every word, including unused words in the last chunk.
+ */
+static inline struct u_sparse_bitset_node *
+path_next_node(struct u_sparse_bitset *s, struct path_cursor *cursor,
+               unsigned offset)
+{
+   struct u_sparse_bitset_node *node;
+   if (cursor->next) {
+      node = to_u_sparse_bitset_node(cursor->next);
+      cursor->next = rb_node_next(cursor->next);
+   } else {
+      node = ralloc(s->mem_ctx, struct u_sparse_bitset_node);
+      if (unlikely(!node))
+         return NULL;
+      struct rb_node *parent = cursor->last ? &cursor->last->node : NULL;
+      rb_tree_insert_at(&s->tree, parent, &node->node, false);
+   }
+
+   node->offset = offset;
+   cursor->last = node;
+   return node;
+}
+
 static inline bool
 set_increasing(struct u_sparse_bitset *s, struct path_cursor *cursor,
                unsigned w, BITSET_WORD bits)
@@ -131,19 +156,10 @@ set_increasing(struct u_sparse_bitset *s, struct path_cursor *cursor,
    const unsigned offset = v & U_SPARSE_BITSET_OFFSET_MASK;
    struct u_sparse_bitset_node *node = cursor->last;
    if (unlikely(!node || node->offset != offset)) {
-      if (cursor->next) {
-         node = to_u_sparse_bitset_node(cursor->next);
-         cursor->next = rb_node_next(cursor->next);
-         memset(node->vals, 0, sizeof(node->vals));
-      } else {
-         node = rzalloc(s->mem_ctx, struct u_sparse_bitset_node);
-         if (unlikely(!node))
-            return false;
-         struct rb_node *parent = cursor->last ? &cursor->last->node : NULL;
-         rb_tree_insert_at(&s->tree, parent, &node->node, false);
-      }
-      node->offset = offset;
-      cursor->last = node;
+      node = path_next_node(s, cursor, offset);
+      if (unlikely(!node))
+         return false;
+      memset(node->vals, 0, sizeof(node->vals));
    }
    node->vals[BITSET_BITWORD(v & U_SPARSE_BITSET_BIT_INDEX_MASK)] = bits;
    return true;
@@ -478,35 +494,19 @@ liveness_bit_test64(const uint64_t *bits, unsigned v)
    return (bits[v >> 6] & (UINT64_C(1) << (v & 63u))) != 0;
 }
 
-static void
-liveness_recycle_nodes(struct u_sparse_bitset *s, agx_block *block,
-                       struct u_sparse_bitset_node **pool, unsigned *pool_count,
-                       unsigned pool_cap)
+static bool
+liveness_from_dense64_range(struct u_sparse_bitset *s, agx_block *block,
+                            const uint64_t *src, unsigned wlo, unsigned whi,
+                            unsigned words64)
 {
-   if (!_u_sparse_bitset_is_small(s) && s->mem_ctx == block) {
-      rb_tree_foreach_safe(struct u_sparse_bitset_node, node, &s->tree, node) {
-         if (*pool_count < pool_cap) {
-            pool[(*pool_count)++] = node;
-         } else {
-            rb_tree_remove(&s->tree, &node->node);
-            ralloc_free(node);
-         }
-      }
-      rb_tree_init(&s->tree);
-   } else {
-      u_sparse_bitset_free(s);
+   struct path_cursor cursor = {0};
+   /* The dense solver always exports tree-backed sets, even for small
+    * shaders. Keep their nodes in tree order across repeated solves. */
+   path_begin(s, &cursor, block, 0);
+   if (wlo >= whi) {
+      path_finish(s, &cursor);
+      return true;
    }
-   u_sparse_bitset_init(s, 0, block);
-}
-
-static void
-liveness_from_dense64_range(struct u_sparse_bitset *s, const uint64_t *src,
-                            unsigned wlo, unsigned whi, unsigned words64,
-                            struct u_sparse_bitset_node **pool,
-                            unsigned *pool_count)
-{
-   if (wlo >= whi)
-      return;
 
    static_assert(U_SPARSE_BITSET_BITS_PER_NODE == 1024, "16 uint64_t per node");
    static_assert(sizeof(BITSET_WORD) == 4, "32-bit BITSET_WORD");
@@ -522,13 +522,11 @@ liveness_from_dense64_range(struct u_sparse_bitset *s, const uint64_t *src,
       if (!any)
          continue;
 
-      struct u_sparse_bitset_node *node;
-      if (*pool_count > 0)
-         node = pool[--(*pool_count)];
-      else
-         node = ralloc(s->mem_ctx, struct u_sparse_bitset_node);
+      struct u_sparse_bitset_node *node =
+         path_next_node(s, &cursor, c << U_SPARSE_BITSET_LOG2_BITS_PER_NODE);
+      if (unlikely(!node))
+         return false;
 
-      node->offset = c << U_SPARSE_BITSET_LOG2_BITS_PER_NODE;
 #if UTIL_ARCH_LITTLE_ENDIAN
       memcpy(node->vals, &src[base], count * sizeof(uint64_t));
       if (count < 16u)
@@ -541,8 +539,10 @@ liveness_from_dense64_range(struct u_sparse_bitset *s, const uint64_t *src,
          node->vals[2 * i + 1] = (uint32_t)(src[base + i] >> 32);
       }
 #endif
-      rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
    }
+
+   path_finish(s, &cursor);
+   return true;
 }
 
 /* Globally, liveness analysis uses a fixed-point algorithm based on a
@@ -853,19 +853,13 @@ agx_compute_liveness(agx_context *ctx)
             }
 
             memset(tmp, 0, words64 * sizeof(uint64_t));
-            struct u_sparse_bitset_node *node_pool[64];
+            bool exported = true;
             agx_foreach_block(ctx, block) {
                const unsigned b = block->index;
                const uint64_t *in_b = live_in + (size_t)b * words64;
                const uint64_t *out_b = live_out + (size_t)b * words64;
                const unsigned olo = out_min[b], ohi = out_max[b];
                const unsigned ilo = in_min[b], ihi = in_max[b];
-
-               unsigned pool_count = 0;
-               liveness_recycle_nodes(&block->live_in, block, node_pool,
-                                      &pool_count, ARRAY_SIZE(node_pool));
-               liveness_recycle_nodes(&block->live_out, block, node_pool,
-                                      &pool_count, ARRAY_SIZE(node_pool));
 
                unsigned tlo = olo, thi = ohi;
                if (olo < ohi)
@@ -893,12 +887,13 @@ agx_compute_liveness(agx_context *ctx)
                if (tlo < thi)
                   memset(tmp + tlo, 0, (thi - tlo) * sizeof(uint64_t));
 
-               liveness_from_dense64_range(&block->live_in, in_b, ilo, ihi,
-                                           words64, node_pool, &pool_count);
-               liveness_from_dense64_range(&block->live_out, out_b, olo, ohi,
-                                           words64, node_pool, &pool_count);
-               for (unsigned i = 0; i < pool_count; ++i)
-                  ralloc_free(node_pool[i]);
+               if (!liveness_from_dense64_range(&block->live_in, block, in_b,
+                                                ilo, ihi, words64) ||
+                   !liveness_from_dense64_range(&block->live_out, block, out_b,
+                                                olo, ohi, words64)) {
+                  exported = false;
+                  break;
+               }
             }
 
             /* Restore the TLS slab's all-zero invariant by clearing only the
@@ -930,6 +925,8 @@ agx_compute_liveness(agx_context *ctx)
                free(slab);
             if (block_flags != stack_flags)
                free(block_flags);
+            if (!exported)
+               goto slow_path;
             return;
          }
          if (slab_is_heap)
