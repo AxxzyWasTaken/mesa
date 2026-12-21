@@ -291,3 +291,81 @@ TEST(BgShaderSchedule, SplitMsR32ReloadKeepsTileStoreBankOnG16G)
 {
    test_split_ms_reload(AGX_CHIP_G16G);
 }
+
+/* Multi-block fragment shader where two separate blocks trigger
+ * ilp_tile_store_bank_overflows() (the first with direct 2-channel MS reloads
+ * and a live preload, the second with split 4-channel MS reloads). The cached
+ * shader-wide tile-store bank state built on the first block must continue to
+ * enforce the 16-half low bank across subsequent blocks. */
+static void
+test_multi_block_tile_store_bank_cache(enum agx_chip chip, bool background)
+{
+   tile_schedule_shader s;
+   shader_init(&s, chip, background);
+
+   agx_builder *b = s.b;
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block_add_successor(s.body, b1);
+   agx_block_add_successor(b1, b2);
+
+   b->cursor = agx_after_block(s.body);
+   agx_index coords = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index live = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_jmp_exec_none(b, b1);
+
+   b->cursor = agx_after_block(b1);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index sample_coords = agx_fadd(b, coords, agx_immediate(i));
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_texture_load_to(b, texel, sample_coords, agx_immediate(i),
+                          agx_immediate(0), agx_immediate(0), agx_zero(),
+                          agx_null(), AGX_DIM_2D_MS, AGX_LOD_MODE_AUTO_LOD,
+                          0x3, false, false);
+      agx_st_tile(b, texel, agx_immediate(1u << i), agx_null(),
+                  AGX_FORMAT_I32, 0x3, 0, false, 0);
+   }
+   agx_jmp_exec_none(b, b2);
+
+   b->cursor = agx_after_block(b2);
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, texel, coords, agx_immediate(i),
+                          agx_immediate(0), agx_immediate(0), agx_zero(),
+                          agx_null(), AGX_DIM_2D_MS, AGX_LOD_MODE_AUTO_LOD,
+                          0xf, false, false);
+      agx_instr *split = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         split->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_st_tile(b, split->dest[0], agx_immediate(1u << i), agx_null(),
+                  AGX_FORMAT_I32, 0x1, 0, false, 0);
+   }
+   agx_st_tile(b, live, agx_immediate(0xff), agx_null(),
+               AGX_FORMAT_I32, 0x1, 8, false, 0);
+   agx_stop(b);
+
+   agx_ilp_schedule(b->shader);
+   EXPECT_LE(loads_before_first_tile_store(b1), 2u);
+   EXPECT_LE(loads_before_first_tile_store(b2), 2u);
+
+   agx_ra(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+   if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3B)
+      expect_tile_stores_in_low_bank(b->shader, 9u);
+   ralloc_free(s.mem);
+}
+
+TEST(BgShaderSchedule, MultiBlockTileStoreBankCacheOnG16G)
+{
+   test_multi_block_tile_store_bank_cache(AGX_CHIP_G16G, false);
+}
+
+TEST(BgShaderSchedule, MultiBlockTileStoreBankCacheOnG17P)
+{
+   test_multi_block_tile_store_bank_cache(AGX_CHIP_G17P, false);
+}
+
+TEST(BgShaderSchedule, MultiBlockTileStoreBankCacheOnG17S)
+{
+   test_multi_block_tile_store_bank_cache(AGX_CHIP_G17S, true);
+}
