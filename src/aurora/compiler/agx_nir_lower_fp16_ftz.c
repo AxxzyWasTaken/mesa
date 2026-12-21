@@ -47,6 +47,12 @@ is_texel_fetch(nir_texop op)
 }
 
 static bool
+is_fp16_denorm_bits(uint16_t bits)
+{
+   return (bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0;
+}
+
+static bool
 is_const_without_fp16_denorm(nir_def *def)
 {
    if (nir_def_instr(def)->type != nir_instr_type_load_const)
@@ -54,8 +60,7 @@ is_const_without_fp16_denorm(nir_def *def)
 
    nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
    for (unsigned c = 0; c < lc->def.num_components; ++c) {
-      uint16_t bits = lc->value[c].u16;
-      if ((bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0)
+      if (is_fp16_denorm_bits(lc->value[c].u16))
          return false;
    }
    return true;
@@ -73,7 +78,7 @@ flush_fp16(nir_builder *b, nir_def *x)
       bool changed = false;
       for (unsigned c = 0; c < lc->def.num_components; ++c) {
          uint16_t bits = lc->value[c].u16;
-         if ((bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0) {
+         if (is_fp16_denorm_bits(bits)) {
             bits &= 0x8000u;
             changed = true;
          }
@@ -87,10 +92,35 @@ flush_fp16(nir_builder *b, nir_def *x)
 }
 
 static bool
-already_flushed(struct set *flushed, nir_def *def)
+scalar_already_flushed(struct set *flushed, nir_scalar s, unsigned depth)
 {
-   return (flushed && _mesa_set_search(flushed, def) != NULL) ||
-          is_const_without_fp16_denorm(def);
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (flushed && _mesa_set_search(flushed, s.def) != NULL)
+      return true;
+   if (nir_scalar_is_const(s))
+      return !is_fp16_denorm_bits((uint16_t)nir_scalar_as_uint(s));
+   if (depth > 0 && nir_scalar_is_alu(s) &&
+       nir_scalar_alu_op(s) == nir_op_bcsel) {
+      return scalar_already_flushed(flushed, nir_scalar_chase_alu_src(s, 1),
+                                    depth - 1) &&
+             scalar_already_flushed(flushed, nir_scalar_chase_alu_src(s, 2),
+                                    depth - 1);
+   }
+   return false;
+}
+
+static bool
+alu_src_already_flushed(struct set *flushed, const nir_alu_instr *alu,
+                        unsigned src_idx)
+{
+   const unsigned num_comp = nir_ssa_alu_instr_src_components(alu, src_idx);
+   for (unsigned c = 0; c < num_comp; ++c) {
+      nir_scalar s =
+         nir_get_scalar(alu->src[src_idx].src.ssa, alu->src[src_idx].swizzle[c]);
+      if (!scalar_already_flushed(flushed, s, 4))
+         return false;
+   }
+   return true;
 }
 
 static void
@@ -102,9 +132,28 @@ mark_flushed(struct set **flushed, nir_def *def)
 }
 
 static bool
-op_output_cannot_be_denorm_with_flushed_inputs(nir_op op)
+fmul_const_cannot_produce_fp16_denorm(const nir_alu_instr *alu,
+                                      unsigned src_idx)
 {
-   switch (op) {
+   const unsigned num_comp = alu->def.num_components;
+   for (unsigned c = 0; c < num_comp; ++c) {
+      nir_scalar s = nir_scalar_resolved(alu->src[src_idx].src.ssa,
+                                         alu->src[src_idx].swizzle[c]);
+      if (!nir_scalar_is_const(s))
+         return false;
+      const uint16_t bits = (uint16_t)nir_scalar_as_uint(s);
+      /* ±0.0 produces ±0.0 or NaN; |c| >= 1.0 (exp >= 15, including ±inf and
+       * NaN) cannot scale a flushed fp16 normal into a subnormal. */
+      if ((bits & 0x7fffu) != 0 && (bits & 0x7c00u) < 0x3c00u)
+         return false;
+   }
+   return true;
+}
+
+static bool
+op_output_cannot_be_denorm_with_flushed_inputs(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
    case nir_op_i2f16:
    case nir_op_u2f16:
    case nir_op_b2f16:
@@ -113,11 +162,19 @@ op_output_cannot_be_denorm_with_flushed_inputs(nir_op op)
    case nir_op_ftrunc:
    case nir_op_fround_even:
    case nir_op_fsign:
+   case nir_op_fsat:
+   case nir_op_fclamp_pos:
+   case nir_op_fsqrt:
+   case nir_op_frsq:
+   case nir_op_flog2:
    case nir_op_fmin:
    case nir_op_fmax:
    case nir_op_fmin_agx:
    case nir_op_fmax_agx:
       return true;
+   case nir_op_fmul:
+      return fmul_const_cannot_produce_fp16_denorm(alu, 0) ||
+             fmul_const_cannot_produce_fp16_denorm(alu, 1);
    default:
       return false;
    }
@@ -202,12 +259,19 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
          b->cursor = nir_before_instr(&alu->instr);
          nir_def *src = nir_mov_alu(b, alu->src[0], alu->def.num_components);
          nir_def *res =
-            already_flushed(*flushed, alu->src[0].src.ssa)
+            alu_src_already_flushed(*flushed, alu, 0)
                ? src
                : flush_fp16(b, src);
          mark_flushed(flushed, res);
          nir_def_replace(&alu->def, res);
          return true;
+      }
+
+      if (alu->op == nir_op_bcsel && alu->def.bit_size == 16) {
+         if (alu_src_already_flushed(*flushed, alu, 1) &&
+             alu_src_already_flushed(*flushed, alu, 2))
+            mark_flushed(flushed, &alu->def);
+         return false;
       }
 
       /* For fabs/fneg we flush the output instead of the input: one flush
@@ -220,7 +284,7 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
             if (!fp16_type(info->input_types[i],
                            nir_src_bit_size(alu->src[i].src)))
                continue;
-            if (already_flushed(*flushed, alu->src[i].src.ssa))
+            if (alu_src_already_flushed(*flushed, alu, i))
                continue;
 
             b->cursor = nir_before_instr(&alu->instr);
@@ -237,13 +301,13 @@ agx_lower_fp16_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
       if (!fp16_type(info->output_type, alu->def.bit_size))
          return progress;
 
-      if (sign_op && already_flushed(*flushed, alu->src[0].src.ssa)) {
+      if (sign_op && alu_src_already_flushed(*flushed, alu, 0)) {
          mark_flushed(flushed, &alu->def);
          return progress;
       }
 
       if (!sign_op &&
-          op_output_cannot_be_denorm_with_flushed_inputs(alu->op)) {
+          op_output_cannot_be_denorm_with_flushed_inputs(alu)) {
          mark_flushed(flushed, &alu->def);
          return progress;
       }
