@@ -347,6 +347,9 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+bool hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *vdm_cs,
+                              struct hk_cs *open_cs, bool overlaps_open_cs);
 void hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
                              const struct hk_shader *vs,
                              const struct hk_shader *fs,

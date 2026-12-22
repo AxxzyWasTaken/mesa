@@ -2156,6 +2156,8 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    if (cmd->sync.lead_ts_vdm && cmd->sync.lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
    cmd->sync.epoch++;
+   if (dep[HK_SYNC_CDM].cut && dep[HK_SYNC_CDM].cut == cmd->current_cs.cs)
+      cmd->current_cs.cs->unflushed_cut = true;
 
    /* A dependency from the transfer stage into any graphics stage orders
     * every noted transfer write as the application asked. */
@@ -2762,6 +2764,24 @@ barrier_is_color_att_only(const VkMemoryBarrier2 *b)
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
    if ((b->srcAccessMask & ~att_access) || (b->dstAccessMask & ~att_access))
       return false;
+   return true;
+}
+
+/* Whether a dependency consists of global memory barriers whose scopes hold
+ * color attachment output and its accesses alone. */
+bool
+hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info)
+{
+   if (!info || info->pNext || !info->memoryBarrierCount ||
+       !info->pMemoryBarriers || info->bufferMemoryBarrierCount ||
+       info->imageMemoryBarrierCount)
+      return false;
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      if (info->pMemoryBarriers[i].pNext ||
+          !barrier_is_color_att_only(&info->pMemoryBarriers[i]))
+         return false;
+   }
    return true;
 }
 
@@ -4163,6 +4183,7 @@ hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const unsigned sq = hk_sync_sq(cs);
    const struct hk_sync_dep dep = {.cut = cs};
 
+   cs->unflushed_cut = true;
    u_foreach_bit(d, dst_kinds)
       dep_max(&cmd->sync.req[d][sq], &dep);
    if (sq == HK_SYNC_CDM && (dst_kinds & HK_SYNC_GFX_IMG))

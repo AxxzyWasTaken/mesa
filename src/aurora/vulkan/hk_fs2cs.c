@@ -558,6 +558,53 @@ hk_fs2cs_get_bound_shaders(struct hk_cmd_buffer *cmd, struct hk_shader **vs_out,
    return hk_fs2cs_resolve_bound_shaders(cmd, NULL, NULL, vs_out, fs_out);
 }
 
+/* Order a pass that joins the open compute stream after the stream's earlier
+ * work: flush where the pass writes attachment memory an earlier pass of the
+ * stream wrote, or waits for the stream through a dependency that came
+ * without a flush. Returns whether the stream holds a deferred attachment
+ * dependency (hk_cdm_defer_att_barrier()) that this pass does not depend on;
+ * the caller then sets pending_att_flush again after the launch, unless the
+ * launch flushed the stream. */
+bool
+hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
+                         struct hk_cs *open_cs, bool overlaps_open_cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool agx2 = agx_chip_command_stream_generation(dev->dev.chip) ==
+                     AGX_CS_GENERATION_AGX2;
+   const bool alias_scope = hk_cmd_alias_scope(cmd);
+   /* The cut a deferred attachment dependency left names the whole stream,
+    * but orders only passes that share attachment memory. */
+   const bool att_deferred = open_cs->pending_att_flush &&
+                             !open_cs->unflushed_cut && !alias_scope;
+   const bool unbarriered_dep =
+      (vdm_cs->sync.dep[HK_SYNC_CDM].cut == open_cs ||
+       vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut == open_cs) &&
+      open_cs->app_dispatch_end == open_cs->current && !att_deferred;
+
+   if (overlaps_open_cs || unbarriered_dep ||
+       (open_cs->pending_att_flush && !att_deferred)) {
+      if (unlikely(open_cs->pending_indirect.size))
+         hk_flush_pending_indirect(cmd, open_cs);
+      if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
+         hk_ensure_cs_has_space(cmd, open_cs,
+                                agx2 ? AGX_CDM_BARRIER_LENGTH
+                                     : AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, open_cs, alias_scope);
+      } else {
+         open_cs->app_dispatch_end = NULL;
+         open_cs->overlap_precomp_end = NULL;
+      }
+      if (!agx2 && !alias_scope)
+         hk_cdm_note_alias_site(cmd, open_cs);
+      open_cs->pending_att_flush = false;
+      return false;
+   }
+
+   open_cs->pending_att_flush = false;
+   return att_deferred;
+}
+
 bool
 hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                         uint32_t instance_count, uint32_t first,
@@ -1570,26 +1617,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
        * this pass overlaps an attachment already written by open_cs, or when
        * an internal hk_sync_barrier() cut on open_cs bypassed
        * hk_CmdPipelineBarrier2() (leaving app_dispatch_end armed). */
-      const bool unbarriered_dep =
-         (vdm_cs->sync.dep[HK_SYNC_CDM].cut == open_cs ||
-          vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut == open_cs) &&
-         open_cs->app_dispatch_end == open_cs->current;
-      if (overlaps_open_cs || unbarriered_dep) {
-         if (unlikely(open_cs->pending_indirect.size))
-            hk_flush_pending_indirect(cmd, open_cs);
-         const bool alias_scope = hk_cmd_alias_scope(cmd);
-         if (hk_cdm_visibility_flush_needed(dev, open_cs, alias_scope)) {
-            hk_ensure_cs_has_space(cmd, open_cs,
-                                   agx2 ? AGX_CDM_BARRIER_LENGTH
-                                        : AGX3_CDM_BARRIER_SIZE);
-            hk_cdm_visibility_flush(dev, open_cs, alias_scope);
-         } else {
-            open_cs->app_dispatch_end = NULL;
-            open_cs->overlap_precomp_end = NULL;
-         }
-         if (!agx2 && !alias_scope)
-            hk_cdm_note_alias_site(cmd, open_cs);
-      }
+      const bool att_deferred =
+         hk_fs2cs_order_in_stream(cmd, vdm_cs, open_cs, overlaps_open_cs);
+      const void *const last_flush = open_cs->strong_flush_end;
 
       bool reset_ok = true;
       if (agx2 && any_agx2_compressed && fs2cs_cs->info.set_count + 1 <= 16)
@@ -1607,6 +1637,9 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
              : hk_fs2cs_dispatch_g17p(cmd, open_cs, fs2cs_cs, &root_copy,
                                       root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                       &dispatch_record));
+      /* The deferred dependency still covers the passes before this one. */
+      if (att_deferred && open_cs->strong_flush_end == last_flush)
+         open_cs->pending_att_flush = true;
       if (!dispatched) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DISPATCH);
          return false;

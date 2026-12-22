@@ -3218,6 +3218,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.visible_completion = visible_completion;
          merged.overlap_precomp_end = NULL;
          merged.app_dispatch_end = NULL;
+         merged.pending_att_flush = false;
          merged.leading_barrier_end = NULL;
          merged.alias_sites = 0;
          merged.alias_pin = NULL;

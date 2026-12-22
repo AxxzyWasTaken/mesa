@@ -1012,6 +1012,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_att_flush = false;
+         cs->unflushed_cut = false;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
@@ -1053,6 +1055,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_att_flush = false;
+         cs->unflushed_cut = false;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
          cs->fs2cs_dirty_att_bloom = 0;
@@ -1077,6 +1081,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_att_flush = false;
+      cs->unflushed_cut = false;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       cs->fs2cs_dirty_att_bloom = 0;
@@ -1205,7 +1211,9 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool ssbo_image_flush =
       cs->pending_ssbo_image_flush || cs->pending_indirect_arg_flush ||
       cs->has_unflushed_xfer_write || cs->pending_xfer_visibility_flush ||
-      cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush;
+      cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush ||
+      cs->pending_att_flush;
+   cs->pending_att_flush = false;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
    cs->pending_indirect_arg_flush = false;
@@ -1271,6 +1279,74 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    if (!alias_scope)
       hk_cdm_note_alias_site(cmd, cs);
+}
+
+/* Emit the flush of an attachment dependency that hk_cdm_defer_att_barrier()
+ * left out. */
+void
+hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs || !cs->pending_att_flush)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool alias_scope = hk_cmd_alias_scope(cmd);
+   cs->app_dispatch_end = NULL;
+   cs->overlap_precomp_end = NULL;
+   if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_visibility_flush(dev, cs, alias_scope);
+   }
+   if (!alias_scope)
+      hk_cdm_note_alias_site(cmd, cs);
+   cs->pending_att_flush = false;
+}
+
+/* Whether a dependency may leave the open compute stream without a record,
+ * to be decided by the pass or command that follows it.
+ *
+ * Where full-screen passes run as dispatches of the open stream, an
+ * application that writes one attachment after another (mip levels, layers,
+ * unrelated targets) with a global barrier from color attachment output to
+ * color attachment output between them would drain the GPU after each. Such a
+ * dependency has attachment accesses in both scopes, so only attachment
+ * accesses to the same memory are ordered by it, and every later command that
+ * can make one is checked or flushes:
+ *  - a pass joining this stream compares the exact memory of its attachments
+ *    with every earlier pass of the stream (hk_fs2cs_order_in_stream());
+ *  - any other launch that can touch an attachment flushes first
+ *    (hk_agx3_prepare_cdm_dispatch_ex());
+ *  - a render waits for the whole stream, which ends in a strong flush;
+ *  - any other dependency, which may chain from this one, flushes first
+ *    (hk_CmdPipelineBarrier2(), vkCmdSetEvent2(), vkCmdWaitEvents2()).
+ *
+ * The state another deferral or a dependency without a flush left behind
+ * keeps the flush: this one may be the only record that covers it. The same
+ * holds while memory can be reached through a second address, which the
+ * comparison of addresses cannot see. */
+bool
+hk_cdm_defer_att_barrier(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         const VkDependencyInfo *dep)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return cs && cs->stats.cmds && cs == cmd->current_cs.cs &&
+          hk_fs2cs_supported_chip(dev->dev.chip) &&
+          agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+          hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER) &&
+          (cs->sync.kind & HK_SYNC_GFX) && !cs->g18_dispatch_sealed &&
+          !cmd->current_cs.gfx && !cmd->current_cs.pre_gfx &&
+          !cmd->current_cs.post_gfx && !cmd->state.as_build_recording &&
+          !cs->as_build && !cs->unflushed_cut && !cs->imm_writes.size &&
+          !cs->pending_indirect.size && !cs->pending_ssbo_image_flush &&
+          !cs->pending_indirect_arg_flush && !cs->has_unflushed_xfer_write &&
+          !cs->pending_xfer_visibility_flush &&
+          !cs->pending_robust_index_flush && !cs->pending_indirect_vdm_flush &&
+          !cmd->copy_pending.batch.count && !cmd->tiled_upload_pending.count &&
+          (cs->current == cs->weak_barrier_end ||
+           cs->current == cs->strong_flush_end) &&
+          !hk_cmd_alias_scope(cmd) &&
+          hk_sync_dependency_is_color_att_only(dep);
 }
 
 bool
@@ -2700,6 +2776,8 @@ hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       cs->pending_indirect_vdm_flush = false;
    }
+   /* hk_fs2cs_order_in_stream() takes the flag from a pass it let through. */
+   hk_cdm_flush_deferred_att(cmd, cs);
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool pure_ssbo_xfer_can_skip =
       cs->pending_xfer_requires_global_store &&
@@ -10243,6 +10321,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->app_dispatch_end != cs->current ||
                 cs->weak_barrier_end != cs->current ||
                 cs->g18_dispatch_sealed || cs->pending_xfer_visibility_flush ||
+                cs->pending_att_flush ||
                 cs->imm_writes.size != 0 ||
                 cs->pending_indirect.size != 0 ||
                 hk_cs_has_query_access(cs) ||

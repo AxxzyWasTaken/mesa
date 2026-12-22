@@ -610,6 +610,8 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.has_unflushed_xfer_write = false;
    f->cs.pending_xfer_visibility_flush = false;
    f->cs.pending_xfer_requires_global_store = false;
+   f->cs.pending_att_flush = false;
+   f->cs.unflushed_cut = false;
    f->cs.app_dispatch_end = f->cs.current;
    f->cs.stats.cmds = 1;
    f->cs.stats.flushes = 0;
@@ -4460,6 +4462,224 @@ test_fs2cs_stream_war_and_disjoint_att_barriers(void)
    test_fs2cs_stream_war_and_disjoint_att_barriers_for_chip(AGX_CHIP_G17P, 16);
 }
 
+/* What a full-screen pass that joins the stream does around its launch
+ * (hk_fs2cs_execute_pending()). Returns whether it could overlap the launch
+ * before it. */
+static bool
+fs2cs_join(struct fixture *f, const struct hk_cs *render, bool overlaps)
+{
+   const bool deferred =
+      hk_fs2cs_order_in_stream(&f->cmd, render, &f->cs, overlaps);
+   const void *const last_flush = f->cs.strong_flush_end;
+   hk_agx3_prepare_cdm_dispatch_ex(&f->cmd, &f->cs, true, true);
+   const bool overlapped = f->cs.app_dispatch_end == f->cs.current;
+   f->cs.current = (uint8_t *)f->cs.current + (overlapped ? 48 : 64);
+   f->cs.weak_barrier_end = f->cs.current;
+   f->cs.app_dispatch_end = f->cs.current;
+   f->cs.stats.cmds++;
+   if (deferred && f->cs.strong_flush_end == last_flush)
+      f->cs.pending_att_flush = true;
+   return overlapped;
+}
+
+/* A global barrier from color attachment output to color attachment output
+ * between passes of an open compute stream orders only passes that share
+ * attachment memory. It emits nothing until such a pass, or anything else
+ * that could depend on it, follows. */
+static void
+test_fs2cs_deferred_att_barrier_for_chip(enum agx_chip chip, unsigned arch_gen)
+{
+   struct fixture f;
+   fixture_init(&f, chip, arch_gen, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 2;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   /* The render a pass replaces waits for the stream, as the barrier's cut
+    * makes it. */
+   struct hk_cs render = {.type = HK_CS_VDM};
+   render.sync.dep[HK_SYNC_CDM].cut = &f.cs;
+
+   const VkMemoryBarrier2 att_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &att_mb,
+   };
+
+#define RESET()                                                                \
+   do {                                                                        \
+      agx3_reset_cs_with_weak_barrier(&f);                                     \
+      f.cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE;                          \
+      f.cmd.state.cs.cdm_stream_has_images = true;                             \
+      memset(f.cmd.sync.req, 0, sizeof(f.cmd.sync.req));                       \
+   } while (0)
+#define DEFER()                                                                \
+   do {                                                                        \
+      hk_CmdPipelineBarrier2(cb, &att_dep);                                    \
+      assert(f.cs.pending_att_flush && !f.cs.unflushed_cut);                   \
+      assert(f.cs.stats.flushes == 0 && !f.cs.strong_flush_end);               \
+   } while (0)
+#define FLUSHED()                                                              \
+   (f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current &&        \
+    !f.cs.pending_att_flush && !f.cs.app_dispatch_end)
+
+   /* 1. Passes on other attachments overlap across any number of barriers. */
+   RESET();
+   for (unsigned i = 0; i < 5; ++i) {
+      DEFER();
+      assert(fs2cs_join(&f, &render, false));
+      assert(f.cs.pending_att_flush && f.cs.stats.flushes == 0);
+   }
+
+   /* 2. A pass on the same attachment memory flushes, also when a pass on
+    *    other memory came in between. */
+   RESET();
+   DEFER();
+   assert(!fs2cs_join(&f, &render, true));
+   assert(f.cs.stats.flushes == 1 && !f.cs.pending_att_flush);
+
+   RESET();
+   DEFER();
+   assert(fs2cs_join(&f, &render, false));
+   assert(!fs2cs_join(&f, &render, true));
+   assert(f.cs.stats.flushes == 1 && !f.cs.pending_att_flush);
+
+   /* 3. Any other launch flushes. */
+   RESET();
+   DEFER();
+   hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+   assert(FLUSHED());
+
+   /* 4. A read of the attachment in a shader flushes, and so does every
+    *    dependency that may only continue the chain: no source access, no
+    *    access at all, or other stages. */
+   const VkMemoryBarrier2 next[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(next); ++i) {
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &next[i],
+      };
+      RESET();
+      DEFER();
+      assert(fs2cs_join(&f, &render, false));
+      hk_CmdPipelineBarrier2(cb, &dep);
+      assert(FLUSHED());
+
+      /* The same dependency with no deferral before it. */
+      RESET();
+      hk_CmdPipelineBarrier2(cb, &dep);
+      assert(!f.cs.pending_att_flush);
+   }
+
+   /* 5. One dependency with a second, wider barrier is not deferred. */
+   const VkMemoryBarrier2 two[] = {att_mb, next[0]};
+   const VkDependencyInfo two_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 2,
+      .pMemoryBarriers = two,
+   };
+   RESET();
+   hk_CmdPipelineBarrier2(cb, &two_dep);
+   assert(FLUSHED());
+
+   /* 6. The end of the stream flushes for renders and later submissions. */
+   RESET();
+   DEFER();
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.pending_att_flush);
+
+   /* 7. Work another deferral left unflushed keeps the flush: this barrier
+    *    may be the first record to cover it. */
+   for (unsigned i = 0; i < 5; ++i) {
+      RESET();
+      if (i == 0)
+         f.cs.pending_ssbo_image_flush = true;
+      else if (i == 1)
+         f.cs.has_unflushed_xfer_write = true;
+      else if (i == 2)
+         f.cs.pending_xfer_visibility_flush = true;
+      else if (i == 3)
+         f.cs.pending_indirect_arg_flush = true;
+      else
+         f.cs.unflushed_cut = true;
+      hk_CmdPipelineBarrier2(cb, &att_dep);
+      assert(FLUSHED());
+   }
+
+   /* 8. A dependency of the driver's own on this stream, recorded after the
+    *    deferral, makes the next pass flush whatever it writes. */
+   RESET();
+   DEFER();
+   hk_sync_after_stream(&f.cmd, &f.cs, HK_SYNC_GFX_FRAG);
+   assert(f.cs.unflushed_cut);
+   assert(!fs2cs_join(&f, &render, false));
+   assert(f.cs.stats.flushes == 1 && !f.cs.pending_att_flush);
+
+   /* 9. A stream without full-screen passes is not deferred. */
+   RESET();
+   f.cs.sync.kind = HK_SYNC_COMPUTE;
+   hk_CmdPipelineBarrier2(cb, &att_dep);
+   assert(!f.cs.pending_att_flush);
+
+   /* 10. An ordering record kept for an earlier dependency stays: the barrier
+    *     must not let the next pass drop it. */
+   RESET();
+   f.cs.app_dispatch_end = NULL;
+   DEFER();
+   assert(!f.cs.app_dispatch_end);
+   assert(!fs2cs_join(&f, &render, false));
+
+#undef FLUSHED
+#undef DEFER
+#undef RESET
+   fixture_fini(&f);
+}
+
+static void
+test_fs2cs_deferred_att_barrier(void)
+{
+   test_fs2cs_deferred_att_barrier_for_chip(AGX_CHIP_G17S, 17);
+   test_fs2cs_deferred_att_barrier_for_chip(AGX_CHIP_G17C, 17);
+   test_fs2cs_deferred_att_barrier_for_chip(AGX_CHIP_G17P, 16);
+}
+
 /* Ray-traversal compute dispatches only read the BVH through the RT unit and
  * write coherent SSBO/global stores (unless the shader itself writes images):
  * - When no AS build/update ran since the last strong visibility flush, a
@@ -5533,6 +5753,7 @@ main(void)
    test_agx3_tiled_upload_pending_barrier_keep();
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
+   test_fs2cs_deferred_att_barrier();
    test_agx3_ray_traversal_ssbo_weak_barrier();
    test_agx3_indirect_vdm_deferred_flush();
    test_agx3_linear_image_buffer_alias_tracking();

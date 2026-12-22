@@ -362,6 +362,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    cmd->state.uses_events = true;
    perf_debug(cmd, "Set event");
+   hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
 
    assert(pDependencyInfo->sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
    hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
@@ -473,6 +474,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_copy_pending_drain(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
+   hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
    if (cmd->current_cs.gfx)
       hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
 
