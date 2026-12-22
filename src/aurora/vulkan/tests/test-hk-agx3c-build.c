@@ -8,6 +8,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1156,10 +1157,12 @@ check_failures(struct context *ctx, VkGeometryTypeKHR type,
    free_tree(&t);
 }
 
-/* The words of a nonempty image outside its nodes, given 12 for the area sum
- * of its bounds. */
+/* The words of a nonempty image outside its nodes. `inverse` holds the bits of
+ * one over the area sum of its bounds, or 0 for bounds the build refuses: those
+ * leave a header that is never hit and the metadata, but no descriptor. */
 static void
-check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id)
+check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id,
+               struct vk_aabb box, uint32_t inverse)
 {
    enum { END_SLOT = 9, LEAVES = 5, PRIMITIVES = 4, NODES = 3, DEPTH = 2 };
    const bool instances = type == INSTANCES;
@@ -1179,7 +1182,7 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
    memset(image, 0xee, bytes);
    memset(want, 0xee, sizeof(want));
    *status = NONE;
-   bounds->aabb = (struct vk_aabb){{-1, 2, 3}, {1, 4, 5}};
+   bounds->aabb = box;
    const uint32_t opaque_build_word = 0x12345678;
    *job = (struct hk_agx3_envelope_job){
       .bounds = bounds_gpu, .output_bvh = image_gpu, .end_slot = END_SLOT,
@@ -1191,16 +1194,21 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
    uint32_t *h = &want[64 / 4], *d = &want[descriptor / 4];
    const uint32_t image_lo = image_gpu, image_hi = image_gpu >> 32;
    const uint32_t pointer_table = instances ? pointers : tail;
-   const uint32_t header[32] = {
+   uint32_t header[32] = {
       instances ? 0x8300f032 : 0x2300f032, 0x08000000, size, 0,
-      0xbf800000, 0x40000000, 0x40400000, /* -1, 2, 3 */
-      0x3f800000, 0x40800000, 0x40a00000, /* 1, 4, 5 */
+      fui(box.min.x), fui(box.min.y), fui(box.min.z),
+      fui(box.max.x), fui(box.max.y), fui(box.max.z),
       tail, 0, descriptor, 0, descriptor, 0, pointer_table, 0, tail, 0,
       image_lo, image_hi, tail, 0, 1, 0, 0, 0,
       resource_id ? resource_id : 1, 0,
       instances ? 0x41d00000 : opaque_build_word, 0x01000000,
    };
-   const uint32_t inverse = 0x3daaaaab; /* 1 / 12 */
+   if (!inverse) {
+      for (uint32_t i = 4; i < 10; ++i)
+         header[i] = 0x7fc00000; /* NaN bounds */
+      header[24] = 0; /* not ready */
+      header[28] = 0; /* no ID */
+   }
    const uint32_t leaf_type = type == AABBS ? 4 : 2;
    const uint32_t blas[46] = {
       PRIMITIVES, PRIMITIVES, 0, 0, NODES, DEPTH, 1, 0, 1, 0, 0, 0, 0, 0x3f800000,
@@ -1214,9 +1222,10 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
       0x100, 0x10000, 0x10000, 0x00ff0001, 0x02000000, 5, 0x03000002, 1, 0,
       0x3f800000, 0, 0, 0, 0, 0, 0,
    };
-   memcpy(h, header, sizeof(header));
-   memcpy(d, instances ? tlas : blas, sizeof(blas));
    const struct libagx_m5_as_metadata metadata = {4096, 512};
+   memcpy(h, header, sizeof(header));
+   if (inverse)
+      memcpy(d, instances ? tlas : blas, sizeof(blas));
    memcpy(&want[size / 4], &metadata, sizeof(metadata));
 
    const struct hk_m5_envelope_args push = {
@@ -1229,12 +1238,44 @@ check_envelope(struct context *ctx, VkGeometryTypeKHR type, uint32_t resource_id
                       sizeof(push), &push);
    vkCmdDispatch(ctx->cmd, 1, 1, 1);
    submit(ctx);
-   assert(*status == 0);
+   const uint32_t want_status = inverse ? HK_AGX3_LEAF_SUCCESS : HK_AGX3_LEAF_RANGE;
+   if (*status != want_status)
+      fprintf(stderr, "envelope of (%g %g %g)-(%g %g %g): status %u, not %u\n",
+              box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z,
+              *status, want_status);
+   assert(*status == want_status);
    for (uint32_t i = 0; i < bytes / 4; ++i) {
       if (image[i] != want[i])
          fprintf(stderr, "envelope word %u: %08x, not %08x\n", i, image[i], want[i]);
       assert(image[i] == want[i]);
    }
+}
+
+static struct vk_aabb
+cube(float half)
+{
+   return (struct vk_aabb){{-half, -half, -half}, {half, half, half}};
+}
+
+/* Bounds that fit the nodes build, also where their area sum leaves the range
+ * of float32: the sum is clamped to the closest normal value. */
+static void
+check_envelope_range(struct context *ctx, VkGeometryTypeKHR type)
+{
+   const uint32_t largest = 0x00200000; /* 1 / FLT_MAX */
+   const uint32_t smallest = 0x7e800000; /* 1 / FLT_MIN */
+   const struct vk_aabb flat = {{0, -1e20f, -1e20f}, {0, 1e20f, 1e20f}};
+
+   check_envelope(ctx, type, 9, cube(1e18f), 0x01e2dadd);
+   check_envelope(ctx, type, 9, cube(5e18f), 0x00244bfa);
+   check_envelope(ctx, type, 9, cube(1e19f), largest);
+   check_envelope(ctx, type, 9, cube(1e20f), largest);
+   check_envelope(ctx, type, 9, cube(1e38f), largest);
+   check_envelope(ctx, type, 9, flat, largest);
+   check_envelope(ctx, type, 9, cube(1e-20f), smallest);
+   check_envelope(ctx, type, 9, cube(1e-30f), smallest);
+   check_envelope(ctx, type, 9, cube(FLT_MAX / 2), 0); /* from its rounded origin */
+   check_envelope(ctx, type, 9, cube(FLT_MAX), 0);
 }
 
 static float
@@ -2280,10 +2321,13 @@ main(void)
       }
    }
 
-   check_envelope(&ctx, TRIANGLES, 0);
-   check_envelope(&ctx, TRIANGLES, 9);
-   check_envelope(&ctx, AABBS, 9);
-   check_envelope(&ctx, INSTANCES, 9);
+   const struct vk_aabb box = {{-1, 2, 3}, {1, 4, 5}}; /* area sum 12 */
+   check_envelope(&ctx, TRIANGLES, 0, box, 0x3daaaaab);
+   check_envelope(&ctx, TRIANGLES, 9, box, 0x3daaaaab);
+   check_envelope(&ctx, AABBS, 9, box, 0x3daaaaab);
+   check_envelope(&ctx, INSTANCES, 9, box, 0x3daaaaab);
+   check_envelope_range(&ctx, TRIANGLES);
+   check_envelope_range(&ctx, INSTANCES);
    if (ctx.can_encode) {
       check_root_bounds(&ctx);
       check_end_to_end_native(&ctx, "TLAS 2k", INSTANCES, PLAN, 0, 2000);

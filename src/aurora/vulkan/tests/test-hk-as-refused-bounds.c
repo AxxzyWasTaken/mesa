@@ -414,9 +414,9 @@ dispatch(struct context *ctx, enum pipe pipe, const void *push, size_t size,
 }
 
 /* WIDE bounds have no encoding on some axis: measured from its rounded origin,
- * their extent is not a finite float. EITHER fits the nodes, but its surface
- * area overflows, which an envelope may refuse. */
-enum fit { FITS, WIDE, EITHER };
+ * their extent is not a finite float. All others fit, even if their surface area
+ * leaves the range of float32. */
+enum fit { FITS, WIDE };
 
 static const struct row {
    const char *name;
@@ -440,7 +440,9 @@ static const struct row {
    {"line along y, -0x1.fep127..0", {{0, -0x1.fep127f, 0}, {0, 0, 0}}, FITS},
    {"y 0..infinity, x and z 0..1", {{0, 0, 0}, {1, INFINITY, 1}}, WIDE},
    {"+-1e20 on every axis",
-    {{-1e20f, -1e20f, -1e20f}, {1e20f, 1e20f, 1e20f}}, EITHER},
+    {{-1e20f, -1e20f, -1e20f}, {1e20f, 1e20f, 1e20f}}, FITS},
+   {"+-1e-20 on every axis",
+    {{-1e-20f, -1e-20f, -1e-20f}, {1e-20f, 1e-20f, 1e-20f}}, FITS},
 };
 
 static const struct vk_aabb unit = {{-1, -1, -1}, {1, 1, 1}};
@@ -512,10 +514,9 @@ check_as(struct context *ctx, const struct as *as, enum fit fit)
                as->node_status[i]);
       }
    }
-   check(fit == EITHER || refused == (fit == WIDE), "envelope status %u",
-         as->envelope_status);
+   check(refused == (fit == WIDE), "envelope status %u", as->envelope_status);
 
-   const bool live = fit == FITS || (fit == EITHER && !refused);
+   const bool live = fit == FITS;
    const uint32_t tail = as->end_slot * 64;
    const uint32_t pointers = instances ? tail + as->leaf_bound * 64 : tail;
    const uint32_t descriptor = instances ? pointers + as->leaf_bound * 16 : tail;
@@ -1101,11 +1102,7 @@ test_refits(struct context *ctx, enum family family)
          assert(first);
 
          for (unsigned step = 0; step < 3; ++step) {
-            /* Together with a cube the lines have a volume, and an area that
-             * overflows. */
-            const enum fit fit = step != 1                            ? FITS
-                                 : clusters > 1 && r && row->fit == FITS ? EITHER
-                                                                      : row->fit;
+            const enum fit fit = step == 1 ? row->fit : FITS;
             const struct vk_aabb boxes[2] = {
                clusters > 1 || step != 1 ? unit : row->box, step == 1 ? row->box : unit,
             };

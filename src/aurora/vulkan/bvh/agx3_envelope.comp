@@ -208,21 +208,26 @@ main()
    for (uint a = 0; a < 3; ++a) {
       if (isnan(lo[a]) || isinf(lo[a]) || isnan(hi[a]) || isinf(hi[a]))
          status |= HK_AGX3_LEAF_NONFINITE;
-      if (lo[a] > hi[a] || root_overflows(lo[a], hi[a]))
+      if (lo[a] > hi[a])
          status |= HK_AGX3_LEAF_RANGE;
       if (extent[a] == 0.0) {
          hi[a] = lo[a] + max(abs(lo[a]), 1.0) * 1.52587890625e-05;
          extent[a] = hi[a] - lo[a];
       }
+      /* After the padding, which takes a plane near FLT_MAX to infinity. */
+      if (root_overflows(lo[a], hi[a]))
+         status |= HK_AGX3_LEAF_RANGE;
    }
    precise float xy = extent.x * extent.y;
    precise float xz = extent.x * extent.z;
    precise float yz = extent.y * extent.z;
    precise float area = (xy + xz) + yz;
-   uint inverse_bits = reciprocal_rte(area);
-   float inverse = uintBitsToFloat(inverse_bits);
-   if (!(area > 0.0) || isinf(area) || isinf(inverse))
-      status |= HK_AGX3_LEAF_RANGE;
+   /* The area of bounds that fit the nodes can still underflow or overflow in
+    * float32. Clamp it to the closest normal value, so that the reciprocal is
+    * finite and not zero. */
+   uint inverse_bits =
+      reciprocal_rte(clamp(area, uintBitsToFloat(0x00800000u),
+                           uintBitsToFloat(0x7f7fffffu)));
    if (status != 0) {
       DEREF(INDEX(uint32_t, args.status, id)) = status;
       if (placed) {

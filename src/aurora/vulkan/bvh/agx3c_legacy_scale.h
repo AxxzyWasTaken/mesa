@@ -128,8 +128,10 @@ reciprocal_rte(float value)
 }
 
 /* A point or axis-aligned line has zero surface area. Keep its exact bounds
- * and use a neutral scale. Clamp small positive areas so the reciprocal is
- * finite even when a nonzero area underflows in float32. */
+ * and use a neutral scale. The area of bounds that fit the nodes can still
+ * underflow or overflow in float32. Clamp it to the closest normal value, so
+ * that the reciprocal is finite and not zero. Callers refuse the bounds that do
+ * not fit. */
 uint
 m5_envelope_scale(vec3 lo, vec3 hi)
 {
@@ -142,7 +144,8 @@ m5_envelope_scale(vec3 lo, vec3 hi)
    precise float xz = extent.x * extent.z;
    precise float yz = extent.y * extent.z;
    precise float area = (xy + xz) + yz;
-   if (isnan(area) || isinf(area) || area < 0.0)
+   if (isnan(area) || area < 0.0)
       return 0x7f800000u;
-   return reciprocal_rte(max(area, uintBitsToFloat(0x00800000u)));
+   return reciprocal_rte(clamp(area, uintBitsToFloat(0x00800000u),
+                               uintBitsToFloat(0x7f7fffffu)));
 }

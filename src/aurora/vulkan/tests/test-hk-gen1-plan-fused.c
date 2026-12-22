@@ -7,11 +7,13 @@
  * updatable plans, TLAS pointer-table clearing, and error paths. The
  * multi-phase planner also runs, alone and batched, over larger and
  * irregular trees against a reference planner on the CPU, and plans by surface
- * area against the cost of the best plan.
+ * area against the cost of the best plan. The envelope of a build and of the
+ * refit that follows it are compared over bounds of every size.
  */
 
 #undef NDEBUG
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -51,6 +53,12 @@ static const uint32_t plan_fused_spv[] = {
 static const uint32_t plan_fused_pairs_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_fused_pairs.spv.h"
 };
+static const uint32_t envelope_spv[] = {
+#include "bvh/hk_agx3_gen1_envelope.spv.h"
+};
+static const uint32_t refit_top_spv[] = {
+#include "bvh/hk_agx3_refit_top.spv.h"
+};
 
 static const uint32_t plan_fused_area_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_fused_area.spv.h"
@@ -81,6 +89,7 @@ struct context {
    VkPipeline plan_batched, plan_pairs_batched;
    VkPipeline plan_fused_area, plan_fused_pairs_area;
    VkPipeline plan_collapse, plan_collapse_batched;
+   VkPipeline envelope, refit_top;
    uint8_t *map;
    uint64_t address;
    size_t used;
@@ -142,7 +151,8 @@ select_device(struct context *ctx, uint32_t *family)
 
    const VkSubgroupFeatureFlags required =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+      VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_CLUSTERED_BIT;
 
    for (uint32_t i = 0; i < count && !ctx->physical; ++i) {
       VkPhysicalDeviceSubgroupProperties subgroup = {
@@ -171,7 +181,8 @@ select_device(struct context *ctx, uint32_t *family)
           (subgroup.supportedOperations & required) != required ||
           !features.features.shaderInt16 || !features.features.shaderInt64 ||
           !f11.storageBuffer16BitAccess || !f12.storageBuffer8BitAccess ||
-          !f12.shaderInt8 || !f12.bufferDeviceAddress || !f12.scalarBlockLayout)
+          !f12.shaderInt8 || !f12.bufferDeviceAddress ||
+          !f12.scalarBlockLayout || !f12.vulkanMemoryModel)
          continue;
 
       uint32_t qcount = 0;
@@ -229,6 +240,7 @@ init(struct context *ctx)
       .shaderInt8 = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
       .scalarBlockLayout = VK_TRUE,
+      .vulkanMemoryModel = VK_TRUE,
    };
    const VkPhysicalDeviceVulkan11Features f11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -306,7 +318,9 @@ init(struct context *ctx)
    const VkPushConstantRange pc = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .offset = 0,
-      .size = sizeof(struct hk_agx3_plan_args),
+      .size = MAX3(sizeof(struct hk_agx3_plan_args),
+                   sizeof(struct hk_agx3_envelope_args),
+                   sizeof(struct hk_agx3_refit_top_args)),
    };
    const VkPipelineLayoutCreateInfo linfo = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -331,6 +345,8 @@ init(struct context *ctx)
       make_pipeline(ctx, plan_batched_spv, sizeof(plan_batched_spv));
    ctx->plan_pairs_batched =
       make_pipeline(ctx, plan_pairs_batched_spv, sizeof(plan_pairs_batched_spv));
+   ctx->envelope = make_pipeline(ctx, envelope_spv, sizeof(envelope_spv));
+   ctx->refit_top = make_pipeline(ctx, refit_top_spv, sizeof(refit_top_spv));
    return true;
 }
 
@@ -347,6 +363,8 @@ fini(struct context *ctx)
    vkDestroyPipeline(ctx->device, ctx->plan_collapse_batched, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_batched, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_pairs_batched, NULL);
+   vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_top, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkUnmapMemory(ctx->device, ctx->memory);
    vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
@@ -1568,6 +1586,172 @@ test_negative_controls(struct context *ctx)
    }
 }
 
+static void
+run_single(struct context *ctx, VkPipeline pipeline, const void *push,
+           uint32_t push_size)
+{
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   VK_OK(vkBeginCommandBuffer(ctx->cmd, &begin));
+   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      push_size, push);
+   vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* The envelope that a build writes around its nodes, and the one that a refit
+ * of the same structure writes in its single top pass. `inverse` holds the
+ * bits of one over the area sum of the bounds, or 0 for bounds that both give
+ * a header that is never hit. */
+static void
+check_envelope(struct context *ctx, VkGeometryTypeKHR type, struct vk_aabb box,
+               uint32_t inverse)
+{
+   enum { END_SLOT = 9, LEAVES = 5, PRIMITIVES = 4, JOBS = 1, DEPTH = 1 };
+   const bool instances = type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const uint32_t tail = END_SLOT * 64;
+   const uint32_t pointers = instances ? tail + LEAVES * 64 : tail;
+   const uint32_t descriptor = instances ? pointers + LEAVES * 16 : tail;
+   const uint32_t bytes = descriptor + 184 + 64;
+   const uint32_t want_status = inverse ? HK_AGX3_LEAF_SUCCESS : HK_AGX3_LEAF_RANGE;
+
+   ctx->used = 0;
+   uint64_t image_gpu, node_gpu, box_gpu, job_gpu, status_gpu, state_gpu, refit_gpu;
+   uint64_t header_gpu;
+   uint32_t *image = alloc_arena(ctx, bytes, 1024, &image_gpu);
+   struct vk_ir_node *node = alloc_arena(ctx, sizeof(*node), 64, &node_gpu);
+   struct vk_aabb *bounds = alloc_arena(ctx, sizeof(*bounds), 64, &box_gpu);
+   struct hk_agx3_envelope_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+   uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+   struct hk_agx3_retained_state *state =
+      alloc_arena(ctx, HK_AGX3_RETAINED_BYTES(JOBS, LEAVES), 64, &state_gpu);
+   struct hk_agx3_refit_state *refit = alloc_arena(ctx, sizeof(*refit), 64, &refit_gpu);
+   struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+   uint32_t built[512];
+   assert(bytes <= sizeof(built));
+
+   node->aabb = *bounds = box;
+   *job = (struct hk_agx3_envelope_job){
+      .bounds = node_gpu, .output_bvh = image_gpu, .end_slot = END_SLOT,
+      .primitive_count = PRIMITIVES, .node_count = JOBS, .depth = DEPTH,
+      .resource_id = 9, .geometry_type = type, .leaf_bound = LEAVES,
+   };
+   memset(state, 0, HK_AGX3_RETAINED_BYTES(JOBS, LEAVES));
+   *state = (struct hk_agx3_retained_state){
+      .job_count = JOBS, .end_slot = END_SLOT, .depth = DEPTH,
+      .active_leaves = PRIMITIVES, .leaf_jobs = JOBS,
+   };
+   *refit = (struct hk_agx3_refit_state){
+      .job_count = JOBS, .retained = state_gpu, .end_slot = END_SLOT,
+   };
+
+   /* An update that generates no leaves does not count them in its header. The
+    * pass ignores the count, but the driver always passes a header, and
+    * Lavapipe loads the count even so. */
+   memset(header, 0, sizeof(*header));
+
+   const struct hk_agx3_envelope_args build_args = {
+      .jobs = job_gpu, .status = status_gpu, .job_count = 1,
+      /* The header byte of a structure that can be updated, and no instance
+       * pointers to clear: what a refit writes. */
+      .reserved = 2, .refit = 1,
+   };
+   const struct hk_agx3_refit_top_args refit_args = {
+      .refit = refit_gpu, .bounds = box_gpu, .output_bvh = image_gpu,
+      .envelope_status = status_gpu, .header = header_gpu, .leaf_bound = LEAVES,
+      .resource_id = 9, .geometry_type = type,
+      .flags = HK_AGX3_REFIT_TOP_NO_LEAVES,
+   };
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      memset(image, 0xee, bytes);
+      *status = UINT32_MAX;
+      if (pass == 0)
+         run_single(ctx, ctx->envelope, &build_args, sizeof(build_args));
+      else
+         run_single(ctx, ctx->refit_top, &refit_args, sizeof(refit_args));
+      if (*status != want_status)
+         fprintf(stderr, "%s envelope of (%g %g %g)-(%g %g %g): status %u, not %u\n",
+                 pass ? "refit" : "build", box.min.x, box.min.y, box.min.z,
+                 box.max.x, box.max.y, box.max.z, *status, want_status);
+      assert(*status == want_status);
+      if (pass == 0)
+         memcpy(built, image, bytes);
+      assert(memcmp(built, image, bytes) == 0);
+   }
+
+   if (!inverse) {
+      /* NaN bounds and no readiness, but the size and offsets of the image. The
+       * descriptor counts no primitives, and the rest of it is not written. */
+      const uint32_t nan = 0x7fc00000;
+      const uint32_t want_header[32] = {
+         instances ? 0x8200f032 : 0x2200f032, 0x08000000, descriptor + 184, 0,
+         nan, nan, nan, nan, nan, nan, tail, 0, descriptor, 0, descriptor, 0,
+         pointers, 0, tail, 0, image_gpu, image_gpu >> 32, tail, 0, 0, 0, 0, 0,
+         9, 0, instances ? 0x41d00000 : 0, 0x01000000,
+      };
+      uint32_t want[ARRAY_SIZE(built)];
+      memset(want, 0xee, sizeof(want));
+      memcpy(&want[64 / 4], want_header, sizeof(want_header));
+      want[descriptor / 4] = 0;
+      for (uint32_t i = 0; i < bytes / 4; ++i) {
+         if (image[i] != want[i])
+            fprintf(stderr, "refused envelope word %u: %08x, not %08x\n", i,
+                    image[i], want[i]);
+         assert(image[i] == want[i]);
+      }
+      return;
+   }
+   /* The header is at byte 64, its bounds at byte 16 of it. */
+   assert(memcmp(&image[(64 + 16) / 4], &box.min, sizeof(box.min)) == 0);
+   if (box.min.x != box.max.x) /* a flat axis is padded */
+      assert(memcmp(&image[(64 + 28) / 4], &box.max, sizeof(box.max)) == 0);
+   if (image[descriptor / 4 + 27] != inverse)
+      fprintf(stderr, "envelope of (%g ..)-(%g ..): inverse area %08x, not %08x\n",
+              box.min.x, box.max.x, image[descriptor / 4 + 27], inverse);
+   assert(image[descriptor / 4 + 27] == inverse);
+}
+
+static struct vk_aabb
+cube(float half)
+{
+   return (struct vk_aabb){{-half, -half, -half}, {half, half, half}};
+}
+
+/* Bounds that fit the nodes build, also where their area sum leaves the range
+ * of float32: the sum is clamped to the closest normal value. */
+static void
+test_envelope(struct context *ctx, VkGeometryTypeKHR type)
+{
+   const uint32_t largest = 0x00200000; /* 1 / FLT_MAX */
+   const uint32_t smallest = 0x7e800000; /* 1 / FLT_MIN */
+   const struct vk_aabb flat = {{0, -1e20f, -1e20f}, {0, 1e20f, 1e20f}};
+   /* Padding this plane to a box overflows. */
+   const struct vk_aabb far_plane = {{FLT_MAX, -1, -1}, {FLT_MAX, 1, 1}};
+
+   check_envelope(ctx, type, (struct vk_aabb){{-1, 2, 3}, {1, 4, 5}}, 0x3daaaaab);
+   check_envelope(ctx, type, cube(1e18f), 0x01e2dadd);
+   check_envelope(ctx, type, cube(5e18f), 0x00244bfa);
+   check_envelope(ctx, type, cube(1e19f), largest);
+   check_envelope(ctx, type, cube(1e20f), largest);
+   check_envelope(ctx, type, cube(1e38f), largest);
+   check_envelope(ctx, type, flat, largest);
+   check_envelope(ctx, type, cube(1e-20f), smallest);
+   check_envelope(ctx, type, cube(1e-30f), smallest);
+   check_envelope(ctx, type, cube(FLT_MAX / 2), 0); /* from its rounded origin */
+   check_envelope(ctx, type, cube(FLT_MAX), 0);
+   check_envelope(ctx, type, far_plane, 0);
+}
+
 int
 main(void)
 {
@@ -1595,8 +1779,10 @@ main(void)
              false);
    test_reference(&ctx);
    test_negative_controls(&ctx);
+   test_envelope(&ctx, VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+   test_envelope(&ctx, VK_GEOMETRY_TYPE_INSTANCES_KHR);
 
-   printf("hk_gen1_plan_fused: all fused-vs-unfused parity, reference and error checks passed\n");
+   printf("hk_gen1_plan_fused: all fused-vs-unfused parity, reference, error and envelope checks passed\n");
    fini(&ctx);
    return 0;
 }
