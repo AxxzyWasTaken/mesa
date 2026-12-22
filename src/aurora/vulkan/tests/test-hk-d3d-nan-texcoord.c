@@ -200,6 +200,8 @@ test_fsat_and_non_sampled_untouched(void)
    nir_def *sum = nir_fadd(&b, nir_fadd(&b, &t_sat->def, &t_txf->def), &t_buf->def);
    nir_store_output(&b, sum, nir_imm_int(&b, 0));
 
+   /* The only change is that the clamps now preserve NaN. */
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
    CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
    CHECK(count_nan_sanitizers(b.shader) == 0u);
    ralloc_free(b.shader);
@@ -286,6 +288,8 @@ test_finite_clamped_3d_lut_and_single_sided_clamp_elided(void)
          emit_tex(&b, nir_texop_txl, GLSL_SAMPLER_DIM_3D, false, scaled);
       nir_store_global(&b, &tex->def, base, .align_mul = 16);
 
+      /* The only change is that the clamps now preserve NaN. */
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
       CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
       CHECK(count_nan_sanitizers(b.shader) == 0u);
       nir_validate_shader(b.shader, "after lut3d_finite_clamp");
@@ -310,6 +314,8 @@ test_finite_clamped_3d_lut_and_single_sided_clamp_elided(void)
                                     false, nir_vec2(&b, u, v));
       nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
 
+      /* The only change is that the clamps now preserve NaN. */
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
       CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
       CHECK(count_nan_sanitizers(b.shader) == 0u);
       nir_validate_shader(b.shader, "after single_sided_clamp");
@@ -351,6 +357,183 @@ test_inf_to_nan_and_both_nan_minmax_still_sanitized(void)
    ralloc_free(b.shader);
 }
 
+/* The NaN check in front of component comp of a texture coordinate, if any. */
+static bool
+coord_is_checked(nir_tex_instr *tex, unsigned comp)
+{
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_scalar s = nir_scalar_resolved(tex->src[idx].src.ssa, comp);
+   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel;
+}
+
+static unsigned
+count_clamps(nir_shader *nir)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            const nir_op op = nir_instr_as_alu(instr)->op;
+            count += op == nir_op_fmax || op == nir_op_fmax_agx ||
+                     op == nir_op_fsat || op == nir_op_fclamp_pos;
+         }
+      }
+   }
+   return count;
+}
+
+static nir_def *
+load_uv(nir_builder *b)
+{
+   nir_def *bary =
+      nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   return nir_load_interpolated_input(b, 2, 32, bary, nir_imm_int(b, 0));
+}
+
+static void
+test_components_tracked_apart_in_vector_alu(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "vector_alu");
+   nir_def *uv = load_uv(&b);
+   nir_def *mixed = nir_vec2(&b, nir_flog2(&b, nir_channel(&b, uv, 0)),
+                             nir_channel(&b, uv, 1));
+   nir_def *scaled =
+      nir_ffma(&b, mixed, nir_imm_vec2(&b, 0.5f, 0.25f), uv);
+
+   /* Only .x comes from the log. */
+   nir_tex_instr *t0 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, scaled);
+   /* The same vector swizzled in the ALU source. */
+   nir_def *swapped = nir_fneg(&b, nir_swizzle(&b, scaled, (unsigned[]){1, 0}, 2));
+   nir_tex_instr *t1 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, swapped);
+   /* A dot product reads both components. */
+   nir_def *dot = nir_fdot2(&b, scaled, uv);
+   nir_tex_instr *t2 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                                nir_vec2(&b, nir_channel(&b, uv, 0), dot));
+   nir_store_output(&b, nir_fadd(&b, nir_fadd(&b, &t0->def, &t1->def), &t2->def),
+                    nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after vector_alu");
+   CHECK(coord_is_checked(t0, 0) && !coord_is_checked(t0, 1));
+   CHECK(!coord_is_checked(t1, 0) && coord_is_checked(t1, 1));
+   CHECK(!coord_is_checked(t2, 0) && coord_is_checked(t2, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 3u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_components_tracked_apart_in_phis(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "vector_phi");
+   nir_def *uv = load_uv(&b);
+   nir_def *x = nir_channel(&b, uv, 0), *y = nir_channel(&b, uv, 1);
+
+   nir_push_if(&b, nir_flt_imm(&b, x, 0.5f));
+   nir_def *then_uv = nir_vec2(&b, x, nir_fsqrt(&b, y));
+   nir_push_else(&b, NULL);
+   nir_def *else_uv = nir_fmul_imm(&b, uv, 2.0f);
+   nir_pop_if(&b, NULL);
+   nir_tex_instr *t_if =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_if_phi(&b, then_uv, else_uv));
+
+   /* The first iteration samples a finite coordinate. Only the value from the
+    * back edge, which is visited after the texture, may be NaN in .x. */
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 2, 32);
+   nir_phi_instr_add_src(phi, preheader, uv);
+   nir_tex_instr *t_loop =
+      emit_tex(&b, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false, &phi->def);
+   nir_break_if(&b, nir_flt_imm(&b, nir_channel(&b, &t_loop->def, 0), 0.5f));
+   nir_def *next = nir_vec2(&b, nir_flog2(&b, nir_channel(&b, &phi->def, 0)),
+                            nir_fadd_imm(&b, nir_channel(&b, &phi->def, 1), 0.1f));
+   nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+   nir_pop_loop(&b, loop);
+   b.cursor = nir_before_block(nir_loop_first_block(loop));
+   nir_builder_instr_insert(&b, &phi->instr);
+   b.cursor = nir_after_impl(b.impl);
+   nir_store_output(&b, &t_if->def, nir_imm_int(&b, 0));
+   nir_validate_shader(b.shader, "before vector_phi");
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after vector_phi");
+   CHECK(!coord_is_checked(t_if, 0) && coord_is_checked(t_if, 1));
+   CHECK(coord_is_checked(t_loop, 0) && !coord_is_checked(t_loop, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 2u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_negated_infinity_is_clamped(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "neg_inf_clamp");
+   nir_def *uv = load_uv(&b);
+   /* fmax leaves +Inf, which fneg turns into -Inf. The lower bound removes it,
+    * an upper bound does not. */
+   nir_def *neg = nir_fneg(&b, nir_fmax(&b, nir_flog2(&b, uv),
+                                        nir_imm_vec2(&b, 0.0f, 0.0f)));
+   nir_def *lower = nir_fmax(&b, neg, nir_imm_vec2(&b, -8.0f, -8.0f));
+   nir_def *upper = nir_fmin(&b, neg, nir_imm_vec2(&b, 8.0f, 8.0f));
+   nir_def *coord = nir_vec2(&b, nir_channel(&b, lower, 0),
+                             nir_channel(&b, upper, 1));
+   nir_tex_instr *tex = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                                 nir_ffract(&b, coord));
+   nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after neg_inf_clamp");
+   CHECK(!coord_is_checked(tex, 0) && coord_is_checked(tex, 1));
+   ralloc_free(b.shader);
+}
+
+static void
+test_fast_math_clamp_is_kept(void)
+{
+   /* fmax(fsqrt(x), 0.0) without nir_fp_preserve_nan is fsqrt(x) to
+    * nir_opt_algebraic, and that is NaN for a negative x. A coordinate that is
+    * not checked because of the clamp needs the clamp to stay. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "fast_math_clamp");
+   nir_def *uv = load_uv(&b);
+   nir_def *x = nir_fmax(&b, nir_fsqrt(&b, nir_channel(&b, uv, 0)),
+                         nir_imm_float(&b, 0.0f));
+   CHECK(!nir_alu_instr_is_nan_preserve(nir_def_as_alu(x)));
+   nir_tex_instr *tex = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                                 nir_vec2(&b, x, nir_channel(&b, uv, 1)));
+   nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+   nir_shader *unlowered = nir_shader_clone(NULL, b.shader);
+   while (nir_opt_algebraic(unlowered))
+      ;
+   nir_opt_dce(unlowered);
+   CHECK(count_clamps(unlowered) == 0u);
+   ralloc_free(unlowered);
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after fast_math_clamp");
+   CHECK(count_nan_sanitizers(b.shader) == 0u);
+   CHECK(nir_alu_instr_is_nan_preserve(nir_def_as_alu(x)));
+   CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+   while (nir_opt_algebraic(b.shader))
+      ;
+   nir_opt_dce(b.shader);
+   CHECK(count_clamps(b.shader) == 1u);
+   ralloc_free(b.shader);
+}
+
 static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
@@ -377,6 +560,10 @@ main(void)
    test_lod_array_coords();
    test_finite_clamped_3d_lut_and_single_sided_clamp_elided();
    test_inf_to_nan_and_both_nan_minmax_still_sanitized();
+   test_components_tracked_apart_in_vector_alu();
+   test_components_tracked_apart_in_phis();
+   test_negated_infinity_is_clamped();
+   test_fast_math_clamp_is_kept();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);
