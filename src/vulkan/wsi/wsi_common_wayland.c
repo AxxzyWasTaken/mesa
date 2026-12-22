@@ -33,6 +33,9 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/types.h>
+#ifdef HAVE_LIBDRM
+#include <xf86drm.h>
+#endif
 
 #include "drm-uapi/drm_fourcc.h"
 
@@ -1673,6 +1676,17 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
       wl_event_queue_destroy(display->queue);
 }
 
+static bool
+wsi_wl_dev_matches_drm_info(const struct wsi_device *wsi, dev_t dev)
+{
+   return (wsi->drm_info.hasRender &&
+           major(dev) == wsi->drm_info.renderMajor &&
+           minor(dev) == wsi->drm_info.renderMinor) ||
+          (wsi->drm_info.hasPrimary &&
+           major(dev) == wsi->drm_info.primaryMajor &&
+           minor(dev) == wsi->drm_info.primaryMinor);
+}
+
 static VkResult
 wsi_wl_display_init(struct wsi_wayland *wsi_wl,
                     struct wsi_wl_display *display,
@@ -1764,12 +1778,7 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
                   }
 
                   if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) != 0 &&
-                     ((wsi_wl->wsi->drm_info.hasRender &&
-                     major(tranche->target_device) == wsi_wl->wsi->drm_info.renderMajor &&
-                     minor(tranche->target_device) == wsi_wl->wsi->drm_info.renderMinor) ||
-                     (wsi_wl->wsi->drm_info.hasPrimary &&
-                     major(tranche->target_device) == wsi_wl->wsi->drm_info.primaryMajor &&
-                     minor(tranche->target_device) == wsi_wl->wsi->drm_info.primaryMinor)))
+                      wsi_wl_dev_matches_drm_info(wsi_wl->wsi, tranche->target_device))
                   {
                      display->display_device_dev = tranche->target_device;
                      display->same_gpu = true;
@@ -1778,12 +1787,8 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
                }
             } else {
                display->same_gpu =
-                  (wsi_wl->wsi->drm_info.hasRender &&
-                  major(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.renderMajor &&
-                  minor(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.renderMinor) ||
-                  (wsi_wl->wsi->drm_info.hasPrimary &&
-                  major(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.primaryMajor &&
-                  minor(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.primaryMinor);
+                  wsi_wl_dev_matches_drm_info(wsi_wl->wsi,
+                                              display->dmabuf_feedback.main_device);
                display->display_device_dev = display->dmabuf_feedback.main_device;
             }
          }
@@ -2478,18 +2483,143 @@ find_modifiers(struct u_vector *formats, VkFormat vk_format, bool alpha)
    return f ? wsi_wl_format_modifiers(f, alpha) : NULL;
 }
 
+static bool
+dmabuf_feedback_is_valid(const struct dmabuf_feedback *feedback)
+{
+   /* main_device was deprecated in linux-dmabuf v6; tranches define validity. */
+   return feedback &&
+          util_dynarray_num_elements(&feedback->tranches,
+                                     struct dmabuf_feedback_tranche) > 0;
+}
+
+static bool
+dmabuf_feedback_dev_matches_display(const struct wsi_wl_display *display,
+                                    dev_t target_device)
+{
+   if (target_device == display->display_device_dev)
+      return true;
+
+   if (display->same_gpu &&
+       wsi_wl_dev_matches_drm_info(display->wsi_wl->wsi, target_device))
+      return true;
+
+#ifdef HAVE_LIBDRM
+   drmDevicePtr display_dev = NULL, target_dev = NULL;
+   bool match = false;
+   if (drmGetDeviceFromDevId(display->display_device_dev, 0, &display_dev) == 0 &&
+       drmGetDeviceFromDevId(target_device, 0, &target_dev) == 0) {
+      match = drmDevicesEqual(display_dev, target_dev);
+   }
+   drmFreeDevice(&display_dev);
+   drmFreeDevice(&target_dev);
+   return match;
+#else
+   return false;
+#endif
+}
+
+static bool
+dmabuf_feedback_sampling_has_modifier(const struct wsi_wl_display *display,
+                                      const struct dmabuf_feedback *feedback,
+                                      VkFormat vk_format, bool alpha,
+                                      uint64_t modifier)
+{
+   util_dynarray_foreach(&feedback->tranches,
+                         struct dmabuf_feedback_tranche, tranche) {
+      if (!(tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) ||
+          !dmabuf_feedback_dev_matches_display(display, tranche->target_device))
+         continue;
+
+      struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+      if (!mods)
+         continue;
+
+      uint64_t *m;
+      u_vector_foreach(m, mods) {
+         if (*m == modifier)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static void
+dmabuf_feedback_filter_mod_vec(struct u_vector *mods,
+                               const struct wsi_wl_display *display,
+                               const struct dmabuf_feedback *feedback,
+                               VkFormat vk_format, bool alpha)
+{
+   if (!mods->data)
+      return;
+
+   struct u_vector filtered;
+   if (!u_vector_init_pow2(&filtered, 4, sizeof(uint64_t)))
+      return;
+
+   uint64_t *m;
+   u_vector_foreach(m, mods) {
+      if (!dmabuf_feedback_sampling_has_modifier(display, feedback,
+                                                 vk_format, alpha, *m))
+         continue;
+      uint64_t *dst = u_vector_add(&filtered);
+      if (dst)
+         *dst = *m;
+   }
+
+   u_vector_finish(mods);
+   if (u_vector_length(&filtered) == 0) {
+      u_vector_finish(&filtered);
+      memset(mods, 0, sizeof(*mods));
+   } else {
+      *mods = filtered;
+   }
+}
+
+static void
+dmabuf_feedback_filter_v6(const struct wsi_wl_display *display,
+                          struct dmabuf_feedback *feedback)
+{
+   if (wl_proxy_get_version((struct wl_proxy *)display->wl_dmabuf) <
+          ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION ||
+       display->display_device_dev == 0)
+      return;
+
+   util_dynarray_foreach(&feedback->tranches,
+                         struct dmabuf_feedback_tranche, tranche) {
+      if (dmabuf_feedback_dev_matches_display(display, tranche->target_device))
+         continue;
+
+      if (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) {
+         /* On v6, scanout tranches targeting a different device (for example
+          * a split KMS/display device) are only usable with modifiers that our
+          * selected sampling device can also sample from. */
+         struct wsi_wl_format *f;
+         u_vector_foreach(f, &tranche->formats) {
+            dmabuf_feedback_filter_mod_vec(&f->alpha_modifiers, display,
+                                           feedback, f->vk_format, true);
+            dmabuf_feedback_filter_mod_vec(&f->opaque_modifiers, display,
+                                           feedback, f->vk_format, false);
+         }
+      } else {
+         /* Drop non-scanout tranches targeting another device. */
+         dmabuf_feedback_tranche_fini(tranche);
+         dmabuf_feedback_tranche_init(tranche);
+      }
+   }
+}
+
 static struct u_vector *
 pick_modifiers_from_surface_dmabuf_feedback(struct wsi_wl_surface *surface,
                                             VkFormat vk_format, bool alpha)
 {
-   /* If the main_device was not advertised, we don't have valid feedback */
-   if (surface->dmabuf_feedback.main_device == 0)
+   if (!dmabuf_feedback_is_valid(&surface->dmabuf_feedback))
       return NULL;
 
    util_dynarray_foreach(&surface->dmabuf_feedback.tranches,
                          struct dmabuf_feedback_tranche, tranche) {
       struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
-      if (mods)
+      if (mods && u_vector_length(mods) > 0)
          return mods;
    }
 
@@ -2507,7 +2637,7 @@ wsi_wl_collect_dmabuf_modifiers(const struct dmabuf_feedback *feedback,
    uint32_t num_lists = 0;
    bool linear_scanout_fallback = false;
 
-   if (feedback && feedback->main_device != 0) {
+   if (dmabuf_feedback_is_valid(feedback)) {
       util_dynarray_foreach(&feedback->tranches,
                             struct dmabuf_feedback_tranche, tranche) {
          struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
@@ -2662,6 +2792,9 @@ surface_dmabuf_feedback_done(void *data,
    wsi_wl_surface->dmabuf_feedback = wsi_wl_surface->pending_dmabuf_feedback;
    dmabuf_feedback_init(&wsi_wl_surface->pending_dmabuf_feedback);
 
+   dmabuf_feedback_filter_v6(wsi_wl_surface->display,
+                             &wsi_wl_surface->dmabuf_feedback);
+
    if (!chain)
       return;
 
@@ -2681,7 +2814,7 @@ surface_dmabuf_feedback_done(void *data,
       uint32_t *num_drm_modifiers_list = stack_num_mods;
       const uint64_t **drm_modifiers_list = stack_mods;
       uint32_t max_lists = 1;
-      if (wsi_wl_surface->dmabuf_feedback.main_device != 0) {
+      if (dmabuf_feedback_is_valid(&wsi_wl_surface->dmabuf_feedback)) {
          max_lists += util_dynarray_num_elements(&wsi_wl_surface->dmabuf_feedback.tranches,
                                                  struct dmabuf_feedback_tranche);
       }
@@ -4241,7 +4374,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          uint32_t max_lists = 1;
          const struct dmabuf_feedback *feedback =
             wsi_wl_surface->wl_dmabuf_feedback ? &wsi_wl_surface->dmabuf_feedback : NULL;
-         if (feedback && feedback->main_device != 0) {
+         if (dmabuf_feedback_is_valid(feedback)) {
             max_lists += util_dynarray_num_elements(&feedback->tranches,
                                                     struct dmabuf_feedback_tranche);
          }

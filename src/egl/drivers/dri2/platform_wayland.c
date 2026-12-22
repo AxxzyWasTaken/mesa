@@ -731,11 +731,106 @@ surface_dmabuf_feedback_tranche_done(
    dmabuf_feedback_tranche_init(&feedback->pending_tranche);
 }
 
+static bool
+dri2_wl_dev_matches_display(const struct dri2_egl_display *dri2_dpy,
+                            dev_t target_device)
+{
+   if (target_device == dri2_dpy->display_device_dev)
+      return true;
+
+   drmDevicePtr display_dev = NULL, target_dev = NULL;
+   bool match = false;
+   if (drmGetDeviceFromDevId(dri2_dpy->display_device_dev, 0, &display_dev) == 0 &&
+       drmGetDeviceFromDevId(target_device, 0, &target_dev) == 0) {
+      match = loader_drm_devices_match(display_dev, target_dev);
+   }
+   drmFreeDevice(&display_dev);
+   drmFreeDevice(&target_dev);
+   return match;
+}
+
+static bool
+dri2_wl_feedback_sampling_has_modifier(const struct dri2_egl_display *dri2_dpy,
+                                       const struct dmabuf_feedback *feedback,
+                                       unsigned int visual_idx,
+                                       uint64_t modifier)
+{
+   util_dynarray_foreach (&feedback->tranches,
+                          struct dmabuf_feedback_tranche, tranche) {
+      if (!(tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) ||
+          !dri2_wl_dev_matches_display(dri2_dpy, tranche->target_device))
+         continue;
+
+      if (!BITSET_TEST(tranche->formats.formats_bitmap, visual_idx))
+         continue;
+
+      uint64_t *m;
+      u_vector_foreach (m, &tranche->formats.modifiers[visual_idx]) {
+         if (*m == modifier)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static void
+dri2_wl_filter_v6_dmabuf_feedback(const struct dri2_egl_display *dri2_dpy,
+                                  struct dmabuf_feedback *feedback)
+{
+   if (wl_proxy_get_version((struct wl_proxy *)dri2_dpy->wl_dmabuf) <
+          ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION ||
+       dri2_dpy->display_device_dev == 0)
+      return;
+
+   util_dynarray_foreach (&feedback->tranches,
+                          struct dmabuf_feedback_tranche, tranche) {
+      if (dri2_wl_dev_matches_display(dri2_dpy, tranche->target_device))
+         continue;
+
+      if (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) {
+         /* On v6, scanout tranches targeting another device (such as a split
+          * KMS/display device) are only usable with modifiers that our chosen
+          * sampling device can also sample from. */
+         for (unsigned int i = 0; i < tranche->formats.num_formats; i++) {
+            if (!BITSET_TEST(tranche->formats.formats_bitmap, i))
+               continue;
+
+            struct u_vector filtered;
+            if (!u_vector_init_pow2(&filtered, 4, sizeof(uint64_t)))
+               continue;
+
+            uint64_t *m;
+            u_vector_foreach (m, &tranche->formats.modifiers[i]) {
+               if (!dri2_wl_feedback_sampling_has_modifier(dri2_dpy, feedback,
+                                                           i, *m))
+                  continue;
+               uint64_t *dst = u_vector_add(&filtered);
+               if (dst)
+                  *dst = *m;
+            }
+
+            u_vector_finish(&tranche->formats.modifiers[i]);
+            tranche->formats.modifiers[i] = filtered;
+            if (u_vector_length(&tranche->formats.modifiers[i]) == 0)
+               BITSET_CLEAR(tranche->formats.formats_bitmap, i);
+         }
+      } else {
+         /* Drop non-scanout tranches targeting another device. */
+         memset(tranche->formats.formats_bitmap, 0,
+                BITSET_WORDS(tranche->formats.num_formats) *
+                   sizeof(BITSET_WORD));
+      }
+   }
+}
+
 static void
 surface_dmabuf_feedback_done(
    void *data, struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback)
 {
    struct dri2_egl_surface *dri2_surf = data;
+   struct dri2_egl_display *dri2_dpy =
+      dri2_egl_display(dri2_surf->base.Resource.Display);
 
    /* The dma-buf feedback protocol states that surface dma-buf feedback should
     * be sent by the compositor only if its buffers are using a suboptimal pair
@@ -747,6 +842,8 @@ surface_dmabuf_feedback_done(
    dmabuf_feedback_fini(&dri2_surf->dmabuf_feedback);
    dri2_surf->dmabuf_feedback = dri2_surf->pending_dmabuf_feedback;
    dmabuf_feedback_init(&dri2_surf->pending_dmabuf_feedback);
+
+   dri2_wl_filter_v6_dmabuf_feedback(dri2_dpy, &dri2_surf->dmabuf_feedback);
 }
 
 static const struct zwp_linux_dmabuf_feedback_v1_listener
@@ -1337,7 +1434,8 @@ create_dri_image_from_dmabuf_feedback(struct dri2_egl_surface *dri2_surf,
    uint32_t flags;
 
    /* We don't have valid dma-buf feedback, so return */
-   if (dri2_surf->dmabuf_feedback.main_device == 0)
+   if (util_dynarray_num_elements(&dri2_surf->dmabuf_feedback.tranches,
+                                  struct dmabuf_feedback_tranche) == 0)
       return;
 
    /* Iterates through the dma-buf feedback to pick a new set of modifiers. The
@@ -1346,10 +1444,10 @@ create_dri_image_from_dmabuf_feedback(struct dri2_egl_surface *dri2_surf,
     * specify the target device in order to make the render device try its best
     * to allocate memory that can be directly scanned out by the KMS device. But
     * in the future this may change (newer versions of
-    * createImageWithModifiers). Also, we are safe to pick modifiers from
-    * tranches whose target device differs from the main device, as compositors
-    * do not expose (in dma-buf feedback tranches) formats/modifiers that are
-    * incompatible with the main device. */
+    * createImageWithModifiers). In v4/v5, compositors only expose modifiers
+    * compatible with main_device; in v6, surface_dmabuf_feedback_done()
+    * filters out foreign non-scanout tranches and restricts foreign scanout
+    * tranches to modifiers supported by our chosen sampling device. */
    util_dynarray_foreach (&dri2_surf->dmabuf_feedback.tranches,
                           struct dmabuf_feedback_tranche, tranche) {
       flags = use_flags;
