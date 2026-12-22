@@ -468,6 +468,19 @@ create_ok:
    bo->handle = bo->uapi_handle = gc.handle;
    bo->prime_fd = -1;
    bo->va = va;
+
+   /* GEM_CREATE maps only the BO itself. */
+   if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
+       agx_va_needs_zero_guard(dev, va) &&
+       agx_va_bind_zero_guard(dev, va, false)) {
+      /* As above, a VM that has failed refuses every bind: keep the BO. */
+      int32_t vm_err = 0;
+      if (agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0)
+         return bo;
+
+      agx_bo_free(dev, bo);
+      return NULL;
+   }
    return bo;
 }
 
