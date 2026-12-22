@@ -1663,6 +1663,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (workers > 1)
          dev->rt_compile_queue_ok = util_queue_init(
             &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
+      if (dev->rt_compile_queue_ok)
+         hk_twin_prebuild_init(dev);
    }
 
    const bool tier0_requested = hk_device_tier0_reopt_requested(
@@ -1806,6 +1808,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       dev->reopt.initialized = false;
    }
 
+   hk_twin_prebuild_finish(dev);
    if (dev->rt_compile_queue_ok)
       util_queue_destroy(&dev->rt_compile_queue);
 
