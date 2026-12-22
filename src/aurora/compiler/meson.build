@@ -1549,6 +1549,22 @@ if with_tests
     suite : ['asahi'],
   )
 
+  # Register use against outstanding loads and discards in the gen1
+  # intersector bodies as they are emitted.
+  test(
+    'agx3b_gen1_scoreboard',
+    executable(
+      'agx3b_gen1_scoreboard_test',
+      files('test/test-agx3b-gen1-scoreboard.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler, libagx3_compose],
+    ),
+    suite : ['asahi'],
+  )
+
   test(
     'agx3b_fadd_half_zero',
     executable(
