@@ -1878,6 +1878,12 @@ struct hk_sync_absorb_opts {
    /* Kernel advertises DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL, so independent
     * compute commands may run concurrently across firmware compute channels. */
    bool multi_channel_cdm;
+   /* Once the preceding command has no timestamp slot left, drop a carrier
+    * whose query is copied later in the same submission and let that copy
+    * read the preceding command's end timestamp (struct hk_stamp_redirect).
+    * The caller flushes the patched tables, and records each dropped
+    * carrier's query as pending. */
+   bool redirect_stamps;
    /* Optional per-stream mask of streams already stripped before this pass
     * (e.g. host query copies / host query resets). */
    const bool *skip_mask;
@@ -1902,6 +1908,13 @@ unsigned hk_sync_absorb_bare_stamp_carriers_ex(
    unsigned stream_count, bool *absorbed_mask,
    struct hk_sync_absorbed_ts *absorbed_ts,
    const struct hk_sync_absorb_opts *opts);
+
+/* Write the redirect tables (struct hk_stamp_redirect) of every timestamp copy
+ * in the command buffers back to memory, clearing them first if asked. Clear
+ * before each submission: an earlier one of the same command buffer may have
+ * redirected queries whose carriers are kept this time. */
+void hk_sync_write_stamp_redirects(struct hk_cmd_buffer *const *cmdbufs,
+                                   unsigned cmdbuf_count, bool clear);
 
 /* Compatibility wrapper performing single-slot untimestamped-CDM absorption. */
 unsigned hk_sync_absorb_bare_stamp_carriers(

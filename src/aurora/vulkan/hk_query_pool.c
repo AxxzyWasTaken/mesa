@@ -3679,6 +3679,40 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    return device_status == VK_SUCCESS ? status : device_status;
 }
 
+/* Allocate the table through which submission may redirect the queries of a
+ * timestamp copy (struct hk_stamp_redirect). The table belongs to the
+ * recording, so only a command buffer with one pending execution gets one;
+ * others, and copies that fail to allocate it, always read their queries. */
+static bool
+hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd,
+                        struct hk_query_pool *pool, uint32_t first_query,
+                        uint32_t count, struct hk_stamp_redirect *out,
+                        uint64_t *addr_out)
+{
+   if (pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP || !pool->handle ||
+       hk_has_available(pool) || count > HK_STAMP_REDIRECT_MAX_QUERIES ||
+       !hk_cmd_tracks_query_ranges(cmd) ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      return false;
+
+   const uint32_t size = count * sizeof(uint64_t);
+   struct agx_ptr table = hk_pool_alloc(cmd, size, sizeof(uint64_t));
+   if (!table.cpu)
+      return false;
+
+   memset(table.cpu, 0, size);
+   *out = (struct hk_stamp_redirect){
+      .table = table.cpu,
+      .handle = pool->handle,
+      .count = count,
+      .offset_B = hk_query_offset(pool, first_query),
+      .stride_B = pool->query_stride,
+   };
+   *addr_out = table.gpu;
+   return true;
+}
+
 static void
 hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
                                struct hk_query_pool *pool, uint32_t firstQuery,
@@ -3771,6 +3805,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    const uint64_t dst_span_size =
       (uint64_t)(queryCount - 1) * stride + tuple_size;
 
+   /* A redirected copy also writes the queries it reads. */
+   struct hk_stamp_redirect redirect;
+   uint64_t redirect_addr = 0;
+   const bool redirectable = hk_alloc_stamp_redirect(
+      cmd, pool, firstQuery, queryCount, &redirect, &redirect_addr);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
    if (agx_chip_native_agx3(dev->dev.chip)) {
       /* The copy reads each counter through the pool's index table. Assign
        * the counters now even if their producers have not been recorded. */
@@ -3793,9 +3835,16 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          .reports_per_query = reports,
          .flags = flags,
          .availability_shift = pool->avail_shift,
+         .redirect = redirect_addr,
       };
 
-      hk_cmd_reserve_compute_attachment(cmd, info.dst_addr, dst_span_size);
+      const struct drm_asahi_attachment spans[2] = {
+         {.pointer = info.dst_addr, .size = dst_span_size},
+         {.pointer = hk_query_report_addr(dev, pool, firstQuery),
+          .size = (uint64_t)queryCount * pool->query_stride},
+      };
+      const uint32_t span_count = redirectable ? 2 : 1;
+      hk_cmd_reserve_compute_attachments(cmd, spans, span_count);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
 
@@ -3814,8 +3863,10 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          return;
 
       cs = cmd->current_cs.cs;
-      hk_drm_attachment_set_add(&cs->compute_attachments, info.dst_addr,
-         dst_span_size);
+      for (uint32_t i = 0; i < span_count; ++i) {
+         hk_drm_attachment_set_add(&cs->compute_attachments, spans[i].pointer,
+                                   spans[i].size);
+      }
    } else {
       struct libagx_copy_query_args info = {
          .availability = hk_has_available(pool) ? pool->bo->va->addr : 0,
@@ -3829,6 +3880,7 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
          .reports_per_query = reports,
          .flags = flags,
          .availability_shift = pool->avail_shift,
+         .redirect = redirect_addr,
       };
 
       const unsigned variant = libagx_query_layout_variant(
@@ -3847,6 +3899,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    cs->stats.query_copy_dispatches++;
    cs->stats.query_copy_queries += queryCount;
    cs->stats.query_copy_counters += (uint64_t)queryCount * reports;
+   if (redirectable) {
+      if (!cs->stamp_redirects.data)
+         cs->stamp_redirects = UTIL_DYNARRAY_INIT;
+      /* On failure, the stream has a copy without a descriptor and
+       * submission leaves all of its queries alone. */
+      util_dynarray_append(&cs->stamp_redirects, redirect);
+      cmd->has_stamp_redirects = true;
+   }
 
    if (dev->host_qcopy_enabled) {
       if (hk_buffer_may_alias_qcopy_dst(dst_buffer))

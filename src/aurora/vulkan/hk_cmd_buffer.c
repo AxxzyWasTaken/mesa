@@ -2405,6 +2405,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (!list_is_linked(&cmd->dirty_link))
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
+   cmd->has_stamp_redirects = false;
    cmd->submit_flags = 0;
    p_atomic_set(&cmd->pack_gen, 0);
    /* A secondary command buffer is replayed into its primary, which then

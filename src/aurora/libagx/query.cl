@@ -13,15 +13,16 @@
 KERNEL(32)
 libagx_copy_query(global uint32_t *availability, global uint64_t *results,
                   global uint16_t *oq_index, uint64_t dst_addr,
-                  uint64_t dst_stride, uint32_t first_query,
-                  VkQueryResultFlagBits flags, uint16_t reports_per_query,
-                  uint16_t availability_shift, uint layout__5)
+                  uint64_t dst_stride, global uint64_t *redirect,
+                  uint32_t first_query, VkQueryResultFlagBits flags,
+                  uint16_t reports_per_query, uint16_t availability_shift,
+                  uint layout__5)
 {
    uint i = cl_global_id.x;
    if (layout__5 != LIBAGX_QUERY_LAYOUT_GENERAL) {
       libagx_copy_single_query(availability, results, oq_index, dst_addr,
                                dst_stride, first_query, flags, i, false,
-                               layout__5);
+                               layout__5, redirect);
       return;
    }
 
@@ -54,14 +55,15 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
 KERNEL(32)
 libagx_copy_query_g17p(global uint32_t *availability, global uint64_t *results,
                        global uint16_t *oq_index, uint64_t dst_addr,
-                       uint64_t dst_stride, uint32_t first_query,
-                       VkQueryResultFlagBits flags, uint16_t reports_per_query,
-                       uint16_t availability_shift, uint layout__5)
+                       uint64_t dst_stride, global uint64_t *redirect,
+                       uint32_t first_query, VkQueryResultFlagBits flags,
+                       uint16_t reports_per_query, uint16_t availability_shift,
+                       uint layout__5)
 {
    if (layout__5 != LIBAGX_QUERY_LAYOUT_GENERAL) {
       libagx_copy_single_query(availability, results, oq_index, dst_addr,
                                dst_stride, first_query, flags, cl_global_id.x,
-                               true, layout__5);
+                               true, layout__5, redirect);
       return;
    }
 

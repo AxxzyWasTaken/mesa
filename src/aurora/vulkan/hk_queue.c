@@ -6329,6 +6329,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    const bool bound = submit->buffer_bind_count || submit->image_bind_count ||
                       submit->image_opaque_bind_count;
 
+   hk_sync_write_stamp_redirects(
+      (struct hk_cmd_buffer *const *)original->command_buffers,
+      original->command_buffer_count, true);
+
    /* TODO: Support asynchronous sparse queue? */
    if (bound) {
 
@@ -7768,6 +7772,7 @@ check_ts_aliases:
          .multi_channel_cdm =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
+         .redirect_stamps = empty_cdm_coalesce,
          .skip_mask =
             (empty_cdm_coalesce && stripped_total) ? combined_strip_mask : NULL,
          .pre_cdm = capture_pre_cdm ? &pre_cdm : NULL,
@@ -7778,6 +7783,9 @@ check_ts_aliases:
          queue->sync_resolved.data, resolved_count, absorbed_mask, absorbed_ts,
          &absorb_opts);
       if (absorbed_cdm) {
+         hk_sync_write_stamp_redirects(
+            (struct hk_cmd_buffer *const *)original->command_buffers,
+            original->command_buffer_count, false);
          emitted_command_count -= absorbed_cdm;
          if (unlikely(anatomy)) {
             hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
@@ -7966,6 +7974,11 @@ check_ts_aliases:
          if (stripped_total && combined_strip_mask[cur_stream_idx])
             continue;
          if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
+            /* Pending until this submission retires, whichever command's
+             * timestamp slot or query copy publishes it. */
+            hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                                     cs->timestamp.end.handle,
+                                     cs->timestamp.end.offset_B);
             const unsigned n_al = hk_cs_end_alias_count(cs);
             for (unsigned a = 0; a < n_al; ++a) {
                const struct agx_timestamp_req *al = hk_cs_end_alias_get(cs, a);

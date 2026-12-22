@@ -3014,6 +3014,11 @@ struct hk_cs {
     * FULLCDMBARRIER; do not merge a following CDM stream into this one at
     * EndCommandBuffer or pack across it at submit time. */
    bool cdm_barrier_split;
+   /* The only launch of this stream is the scratch store a timestamp-only
+    * command needs in order to complete (stamp_carrier_launch_cs()). */
+   bool stamp_carrier_launch;
+   /* stats.flushes right after that launch. */
+   uint8_t stamp_carrier_flushes;
    /* Mandatory CDM stream boundary for a dormant-to-storage intra-CB splice
     * checkpoint; do not merge this stream with neighbors at EndCommandBuffer. */
    bool g17p_storage_no_merge;
@@ -3604,6 +3609,9 @@ struct hk_cs {
     * recorded for VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool calls in this
     * CDM stream (unlimited count; zero allocation on non-reset streams). */
    struct util_dynarray ts_qresets;
+   /* Timestamp copies of this stream that can take a query's value from
+    * another query (struct hk_stamp_redirect). */
+   struct util_dynarray stamp_redirects;
    /* Overflow host-published end-timestamp aliases (struct agx_timestamp_req)
     * beyond timestamp.end_aliases_inline[]. */
    struct util_dynarray timestamp_end_aliases;
@@ -3620,6 +3628,35 @@ struct hk_cs {
     * merging in hk_render_pack_runs(). */
    struct util_dynarray dbias_scissor_sites;
 };
+
+/* One vkCmdCopyQueryPoolResults of timestamp queries, with the table its
+ * launch reads (libagx_copy_single_query()). Submission may drop a
+ * timestamp-only command whose value another command's end timestamp already
+ * has, and point the table at that timestamp instead. */
+struct hk_stamp_redirect {
+   /* One source address per copied query, 0 for the query itself. */
+   uint64_t *table;
+   uint32_t handle;
+   uint32_t count;
+   uint64_t offset_B;
+   uint64_t stride_B;
+};
+
+/* Largest copy that gets a table: profilers resolve a few queries at once. */
+#define HK_STAMP_REDIRECT_MAX_QUERIES 64u
+
+/* The table entry of the query at (handle, offset_B), or NULL. */
+static inline uint64_t *
+hk_stamp_redirect_entry(const struct hk_stamp_redirect *r, uint32_t handle,
+                        uint64_t offset_B)
+{
+   if (!handle || r->handle != handle || offset_B < r->offset_B)
+      return NULL;
+   const uint64_t rel = offset_B - r->offset_B;
+   if (rel % r->stride_B || rel / r->stride_B >= r->count)
+      return NULL;
+   return &r->table[rel / r->stride_B];
+}
 
 struct hk_qcopy_dst_write {
    uint64_t lo;
@@ -3940,6 +3977,32 @@ hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
 {
    return hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) &&
           hk_cs_end_alias_count(cs) == 0;
+}
+
+/* Whether cs is a timestamp-only command that carries the scratch store it
+ * needs in order to complete. The store has no reader, so dropping the whole
+ * command loses the timestamp and nothing else. Its launch keeps cs out of
+ * hk_cs_is_bare_cdm_stamp_carrier(), whose users move the stamp without
+ * dropping the stream. */
+static inline bool
+hk_cs_is_launch_stamp_carrier(const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM &&
+          cs->stamp_carrier_launch &&
+          cs->stats.cmds == 1 &&
+          cs->imm_writes.size == 0 &&
+          !cs->query_access &&
+          !cs->query_access_untracked &&
+          cs->query_access_ranges.size == 0 &&
+          !cs->imm_write_query_untracked &&
+          cs->imm_write_query_ranges.size == 0 &&
+          !cs->query_reset_pending &&
+          !cs->timestamp.start.handle &&
+          cs->timestamp.end.handle != 0 &&
+          !cs->timestamp.end.event &&
+          !cs->cdm_barrier_split &&
+          !cs->g17p_storage_no_merge &&
+          (cs->sync.kind & ~HK_SYNC_GFX_MEM) == HK_SYNC_STAMP;
 }
 
 /* Whether the vertex program of a draw is published as an AGX3 VDM State
@@ -4441,6 +4504,16 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          memcpy(dst, b->host_qcopies.data, b->host_qcopies.size);
       else
          util_dynarray_clear(&a->host_qcopies);
+   }
+   a->stamp_carrier_launch = false;
+   if (b->stamp_redirects.size) {
+      if (!a->stamp_redirects.data)
+         a->stamp_redirects = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&a->stamp_redirects, 1,
+                                           b->stamp_redirects.size);
+      /* A copy without its descriptor keeps reading its own queries. */
+      if (dst)
+         memcpy(dst, b->stamp_redirects.data, b->stamp_redirects.size);
    }
    a->ts_qreset_overflow |= b->ts_qreset_overflow;
    a->has_host_flush |= b->has_host_flush;
@@ -5474,6 +5547,9 @@ struct hk_cmd_buffer {
 
    /* Flags passed to vkBeginCommandBuffer(). */
    VkCommandBufferUsageFlags usage_flags;
+
+   /* Whether any stream has stamp_redirects. */
+   bool has_stamp_redirects;
 
    /* CmdClearAttachments is the sole vk_meta operation affected by
     * conditional rendering. */
@@ -6950,6 +7026,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
       cs->host_qcopies = UTIL_DYNARRAY_INIT;
       cs->ts_qresets = UTIL_DYNARRAY_INIT;
+      cs->stamp_redirects = UTIL_DYNARRAY_INIT;
       cs->timestamp_end_aliases = UTIL_DYNARRAY_INIT;
       cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
@@ -7788,6 +7865,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->host_qcopies);
    util_dynarray_fini(&cs->ts_qresets);
+   util_dynarray_fini(&cs->stamp_redirects);
    util_dynarray_fini(&cs->timestamp_end_aliases);
    util_dynarray_fini(&cs->qcopy_dst_writes);
    util_dynarray_fini(&cs->pending_indirect);
@@ -7837,6 +7915,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
    hk_cs_recycle_dynarray(&cs->host_qcopies);
    hk_cs_recycle_dynarray(&cs->ts_qresets);
+   hk_cs_recycle_dynarray(&cs->stamp_redirects);
    hk_cs_recycle_dynarray(&cs->timestamp_end_aliases);
    hk_cs_recycle_dynarray(&cs->qcopy_dst_writes);
    hk_cs_recycle_dynarray(&cs->pending_indirect);
@@ -7934,6 +8013,10 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
          }
          hk_dispatch_imm_writes(cmd, cs);
       }
+
+      /* A barrier recorded after the carrier's store may order other work. */
+      if (cs->stats.flushes != cs->stamp_carrier_flushes)
+         cs->stamp_carrier_launch = false;
 
       hk_cdm_end_stream_flush(cmd, cs);
 

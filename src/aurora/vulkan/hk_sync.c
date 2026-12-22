@@ -6,6 +6,7 @@
  * described in hk_sync.h.
  */
 #include "hk_sync.h"
+#include "util/cache_ops.h"
 #include "util/u_atomic.h"
 
 #include <stdio.h>
@@ -5350,6 +5351,10 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
    hk_g17p_meta_fill_addr(cmd, slot, scratch.gpu, 4, 0);
    cmd->sync.pin_cs = pinned;
    cmd->sync.kind_override = kind;
+   if (*slot == cs && cs->stats.cmds == 1 && cs->stats.flushes <= UINT8_MAX) {
+      cs->stamp_carrier_launch = true;
+      cs->stamp_carrier_flushes = cs->stats.flushes;
+   }
 }
 
 static void
@@ -10522,13 +10527,146 @@ sync_carrier_aliases_prev(const struct hk_cs *prev_cs,
    return false;
 }
 
+/* The carrier leaves the submission with its launch, so both the barrier-only
+ * and the launch form qualify. */
 static inline bool
 sync_is_absorbable_bare_carrier(const struct hk_cs *cs,
                                 bool allow_aliased_carriers)
 {
-   return allow_aliased_carriers
-             ? hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs)
-             : hk_cs_is_bare_cdm_stamp_carrier(cs);
+   return (hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) ||
+           hk_cs_is_launch_stamp_carrier(cs)) &&
+          (allow_aliased_carriers || hk_cs_end_alias_count(cs) == 0);
+}
+
+/* Whether a timestamp that cs's command publishes lands in the slot. */
+static bool
+sync_cs_stamps_slot(const struct hk_cs *cs, const struct agx_timestamp_req *slot)
+{
+   const struct hk_sync_absorbed_ts none = {0};
+   return sync_prev_has_ts(cs, cs->timestamp.start, &none, slot->handle,
+                           slot->offset_B);
+}
+
+static bool
+sync_ranges_touch_slot(const struct util_dynarray *ranges,
+                       const struct agx_timestamp_req *slot)
+{
+   util_dynarray_foreach(ranges, struct hk_query_access_range, r) {
+      if (r->handle == slot->handle && r->start_B < slot->offset_B + UINT64_C(8) &&
+          r->end_B > slot->offset_B)
+         return true;
+   }
+   return false;
+}
+
+/* Whether every query access of cs is a copy that reads through a table, so
+ * nothing in cs writes a query or reads one past the tables. */
+static bool
+sync_cs_only_copies_queries(const struct hk_cs *cs)
+{
+   const unsigned copies =
+      util_dynarray_num_elements(&cs->stamp_redirects, struct hk_stamp_redirect);
+   return cs->type == HK_CS_CDM && copies &&
+          cs->stats.query_copy_dispatches == copies &&
+          util_dynarray_num_elements(&cs->query_access_ranges,
+                                     struct hk_query_access_range) == copies &&
+          !cs->query_access_untracked && !cs->imm_write_query_untracked &&
+          !cs->imm_write_query_ranges.size && !cs->query_reset_pending;
+}
+
+/* Give the query of a carrier about to be dropped the value of src, the end
+ * timestamp of the command at stream prev_idx, by patching the copies of that
+ * query. Succeeds only if the first stream of the submission after prev that
+ * touches the carrier's query is such a copy: the copy stores the value in the
+ * query, so everything after it reads the query as usual. That stream must
+ * also copy src, which holds it back until the kernel has published src
+ * (hk_query_stamps_conflict()), and wait for the carrier, whose place prev
+ * takes. Nothing before it may write src.
+ *
+ * Between prev and the carrier are only streams the absorption loop skipped,
+ * which count, and carriers it already dropped. Those do not: their queries
+ * differ from both (sync_carrier_aliases_prev()), or src is the one prev took
+ * over. */
+static bool
+sync_redirect_stamp(struct hk_cmd_buffer *const *cmdbufs, unsigned cmdbuf_count,
+                    unsigned prev_cb, const struct hk_cs *prev,
+                    unsigned prev_idx, const struct hk_cs *carrier,
+                    unsigned carrier_idx, const struct agx_timestamp_req *src,
+                    const struct hk_sync_resolved *resolved,
+                    uint64_t prior_base_cdm, uint32_t cdm_total,
+                    const bool *skip_mask, const bool *absorbed_mask)
+{
+   const struct agx_timestamp_req *dst = &carrier->timestamp.end;
+   if (!src->handle || !src->addr || src->event || !dst->handle ||
+       hk_cs_end_alias_count(carrier))
+      return false;
+
+   unsigned idx = prev_idx;
+   const struct list_head *node = prev->node.next;
+   for (unsigned c = prev_cb; c < cmdbuf_count; ++c) {
+      const struct list_head *head = &cmdbufs[c]->control_streams;
+      if (c != prev_cb)
+         node = head->next;
+      for (; node != head; node = node->next) {
+         const struct hk_cs *cs = list_entry(node, struct hk_cs, node);
+         ++idx;
+         if (idx == carrier_idx || absorbed_mask[idx])
+            continue;
+         if (sync_cs_stamps_slot(cs, src) || sync_cs_stamps_slot(cs, dst) ||
+             cs->query_access_untracked || cs->imm_write_query_untracked ||
+             sync_ranges_touch_slot(&cs->imm_write_query_ranges, src) ||
+             sync_ranges_touch_slot(&cs->imm_write_query_ranges, dst))
+            return false;
+
+         const bool reads_src =
+            sync_ranges_touch_slot(&cs->query_access_ranges, src);
+         if (!sync_ranges_touch_slot(&cs->query_access_ranges, dst)) {
+            if (reads_src && !sync_cs_only_copies_queries(cs))
+               return false;
+            continue;
+         }
+
+         if (!reads_src || !sync_cs_only_copies_queries(cs) ||
+             (skip_mask && skip_mask[idx]) ||
+             sync_cdm_dep_off(resolved[idx].barrier[HK_SYNC_CDM],
+                              resolved[idx].prior[HK_SYNC_CDM], prior_base_cdm,
+                              cdm_total) < resolved[carrier_idx].index)
+            return false;
+
+         util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect,
+                               r) {
+            uint64_t *entry =
+               hk_stamp_redirect_entry(r, dst->handle, dst->offset_B);
+            if (entry)
+               *entry = src->addr;
+         }
+         return true;
+      }
+   }
+   return false;
+}
+
+void
+hk_sync_write_stamp_redirects(struct hk_cmd_buffer *const *cmdbufs,
+                              unsigned cmdbuf_count, bool clear)
+{
+   bool any = false;
+   for (unsigned i = 0; i < cmdbuf_count; ++i) {
+      if (likely(!cmdbufs[i]->has_stamp_redirects))
+         continue;
+      list_for_each_entry(struct hk_cs, cs, &cmdbufs[i]->control_streams, node) {
+         util_dynarray_foreach(&cs->stamp_redirects, struct hk_stamp_redirect,
+                               r) {
+            const size_t size = r->count * sizeof(*r->table);
+            if (clear)
+               memset(r->table, 0, size);
+            util_flush_range_no_fence(r->table, size);
+            any = true;
+         }
+      }
+   }
+   if (any)
+      util_post_flush_fence();
 }
 
 unsigned
@@ -10551,6 +10689,7 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    const bool allow_aliased_carriers =
       opts ? opts->allow_aliased_carriers : false;
    const bool multi_channel_cdm = opts ? opts->multi_channel_cdm : false;
+   const bool redirect_stamps = opts ? opts->redirect_stamps : false;
    const bool *skip_mask = opts ? opts->skip_mask : NULL;
    const struct hk_sync_cdm_pre_state *pre_cdm = opts ? opts->pre_cdm : NULL;
 
@@ -10659,6 +10798,9 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    uint64_t prev_vdm_dep_abs = 0;
    uint64_t prev_cdm_abs = 0;
    struct agx_timestamp_req prev_start = {0};
+   /* The end timestamp of prev, its own or the first one it absorbed. */
+   struct agx_timestamp_req prev_end = {0};
+   unsigned prev_cb = 0;
    unsigned absorbed_count = 0;
    unsigned stream_idx = 0;
 
@@ -10729,14 +10871,17 @@ hk_sync_absorb_bare_stamp_carriers_ex(
 
          if (cs->type == HK_CS_VDM) {
             unsigned cap = 0;
-            if (allow_vdm_absorb && !cs->oq_stamp[3].handle &&
-                !cs->timestamp.end.event) {
+            const bool can_absorb = allow_vdm_absorb && !cs->oq_stamp[3].handle &&
+                                    !cs->timestamp.end.event;
+            if (can_absorb) {
                cap = (cs->timestamp.end.handle == 0 ? 1u : 0u) +
                      (render_ts_copies ? 8u : 0u);
             }
-            if (cap > 0) {
+            if (cap > 0 || (can_absorb && redirect_stamps)) {
                prev_kind = ABSORB_PREV_VDM;
                prev_idx = stream_idx;
+               prev_cb = i;
+               prev_end = cs->timestamp.end;
                prev_cs = cs;
                prev_slots_used = 0;
                prev_slots_cap = cap;
@@ -10780,8 +10925,9 @@ hk_sync_absorb_bare_stamp_carriers_ex(
             !multi_channel_cdm || prev_cdm_ord == 0 ||
             MIN2(cs_cdm_abs, prev_cdm_ord - 1) <=
                MAX2(prev_cdm_abs, q->retired_ord[HK_SYNC_CDM]);
+         const bool slot_free = prev_slots_used < prev_slots_cap;
          if (prev_kind == ABSORB_PREV_CDM &&
-             prev_slots_used < prev_slots_cap &&
+             (slot_free || redirect_stamps) &&
              sync_is_absorbable_bare_carrier(cs, allow_aliased_carriers) &&
              cs_vdm_abs <= prev_vdm_abs &&
              cs_cdm_abs <= prev_cdm_ord &&
@@ -10789,19 +10935,28 @@ hk_sync_absorb_bare_stamp_carriers_ex(
              sync->prior[HK_SYNC_CDM] <=
                 MAX2(prev_cdm_abs, q->retired_ord[HK_SYNC_CDM]) &&
              !sync_carrier_aliases_prev(prev_cs, prev_start,
-                                        &absorbed_ts[prev_idx], cs)) {
+                                        &absorbed_ts[prev_idx], cs) &&
+             (slot_free ||
+              sync_redirect_stamp(cmdbufs, cmdbuf_count, prev_cb, prev_cs,
+                                  prev_idx, cs, stream_idx, &prev_end, resolved,
+                                  prior_base[HK_SYNC_CDM], old_cdm_total,
+                                  skip_mask, absorbed_mask))) {
             map[old_cdm] = map[old_cdm - 1];
             map[old_cdm].index = new_cdm;
             sync->index = 0;
             absorbed_mask[stream_idx] = true;
-            absorbed_ts[prev_idx].ts[absorbed_ts[prev_idx].count++] =
-               (struct hk_sync_absorbed_slot){
-                  .addr = cs->timestamp.end.addr,
-                  .handle = cs->timestamp.end.handle,
-                  .offset_B = cs->timestamp.end.offset_B,
-               };
-            if (++prev_slots_used >= prev_slots_cap)
-               prev_kind = ABSORB_PREV_NONE;
+            if (slot_free) {
+               absorbed_ts[prev_idx].ts[absorbed_ts[prev_idx].count++] =
+                  (struct hk_sync_absorbed_slot){
+                     .addr = cs->timestamp.end.addr,
+                     .handle = cs->timestamp.end.handle,
+                     .offset_B = cs->timestamp.end.offset_B,
+                  };
+               if (!prev_end.handle)
+                  prev_end = cs->timestamp.end;
+               if (++prev_slots_used >= prev_slots_cap && !redirect_stamps)
+                  prev_kind = ABSORB_PREV_NONE;
+            }
             absorbed_count++;
             stream_idx++;
             continue;
@@ -10817,14 +10972,19 @@ hk_sync_absorb_bare_stamp_carriers_ex(
           *   prev's own fragment CDM wait (relies on hk_sync_stamp_scope()
           *   always adding HK_SYNC_STAMP so prior CDM stamps stay covered). */
          if (prev_kind == ABSORB_PREV_VDM &&
-             prev_slots_used < prev_slots_cap &&
+             (slot_free || redirect_stamps) &&
              sync_is_absorbable_bare_carrier(cs, allow_aliased_carriers) &&
              cs_vdm_abs > 0 && cs_vdm_abs <= prev_vdm_abs &&
              MIN2(cs_vdm_abs, prev_vdm_abs - 1) <=
                 MAX2(prev_vdm_dep_abs, q->retired_ord[HK_SYNC_VDM]) &&
              cs_cdm_abs <= MAX2(prev_cdm_abs, q->retired_ord[HK_SYNC_CDM]) &&
              !sync_carrier_aliases_prev(prev_cs, prev_start,
-                                        &absorbed_ts[prev_idx], cs)) {
+                                        &absorbed_ts[prev_idx], cs) &&
+             (slot_free ||
+              sync_redirect_stamp(cmdbufs, cmdbuf_count, prev_cb, prev_cs,
+                                  prev_idx, cs, stream_idx, &prev_end, resolved,
+                                  prior_base[HK_SYNC_CDM], old_cdm_total,
+                                  skip_mask, absorbed_mask))) {
             const uint64_t cs_cdm_prior =
                cs_cdm_abs <= prior_base[HK_SYNC_CDM] ? cs_cdm_abs : 0;
             /* Later streams whose CDM wait was co-folded into this in-submit
@@ -10846,14 +11006,18 @@ hk_sync_absorb_bare_stamp_carriers_ex(
             };
             sync->index = 0;
             absorbed_mask[stream_idx] = true;
-            absorbed_ts[prev_idx].ts[absorbed_ts[prev_idx].count++] =
-               (struct hk_sync_absorbed_slot){
-                  .addr = cs->timestamp.end.addr,
-                  .handle = cs->timestamp.end.handle,
-                  .offset_B = cs->timestamp.end.offset_B,
-               };
-            if (++prev_slots_used >= prev_slots_cap)
-               prev_kind = ABSORB_PREV_NONE;
+            if (slot_free) {
+               absorbed_ts[prev_idx].ts[absorbed_ts[prev_idx].count++] =
+                  (struct hk_sync_absorbed_slot){
+                     .addr = cs->timestamp.end.addr,
+                     .handle = cs->timestamp.end.handle,
+                     .offset_B = cs->timestamp.end.offset_B,
+                  };
+               if (!prev_end.handle)
+                  prev_end = cs->timestamp.end;
+               if (++prev_slots_used >= prev_slots_cap && !redirect_stamps)
+                  prev_kind = ABSORB_PREV_NONE;
+            }
             absorbed_count++;
             stream_idx++;
             continue;
@@ -10866,14 +11030,18 @@ hk_sync_absorb_bare_stamp_carriers_ex(
           * are emitted via hk_queue_emit_deferred_heap_reset(), which does not
           * consume absorbed_ts. Never absorb a stamp carrier onto one. */
          unsigned cap = 0;
-         if (!cs->g18_dispatch_sealed && !cs->timestamp.end.event &&
-             !hk_sync_queue_cs_is_deferrable_heap_reset(q, cs)) {
+         const bool can_absorb = !cs->g18_dispatch_sealed &&
+                                 !cs->timestamp.end.event &&
+                                 !hk_sync_queue_cs_is_deferrable_heap_reset(q, cs);
+         if (can_absorb) {
             cap = (cs->timestamp.end.handle == 0 ? 1u : 0u) +
                   (compute_ts_copies ? 8u : 0u);
          }
-         if (cap > 0) {
+         if (cap > 0 || (can_absorb && redirect_stamps)) {
             prev_kind = ABSORB_PREV_CDM;
             prev_idx = stream_idx;
+            prev_cb = i;
+            prev_end = cs->timestamp.end;
             prev_cs = cs;
             prev_slots_used = 0;
             prev_slots_cap = cap;
