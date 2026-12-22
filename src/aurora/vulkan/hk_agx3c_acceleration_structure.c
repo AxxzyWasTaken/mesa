@@ -2441,6 +2441,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
        * update scratch. */
       .has_update = dev->m5_native_as,
       .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
+      .hploc_short_search_tlas = dev->m5_native_as,
       /* Sort Morton keys one dispatch per pass, matching GEN1, so later
        * workgroups never spin on earlier ones without forward-progress
        * guarantees. */

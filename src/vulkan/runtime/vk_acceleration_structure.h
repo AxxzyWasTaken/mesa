@@ -169,6 +169,12 @@ struct vk_acceleration_structure_build_args {
     * can lose on large ones. 0 = never.
     */
    uint32_t hploc_shuffle_max_leaves;
+   /* Top-level H-PLOC builds larger than that look for a merge partner among
+    * 5 neighbours on each side instead of 16, also by subgroup shuffles. The
+    * tree differs, but its surface area cost stays within a few percent. A
+    * top level is usually rebuilt every frame, so its build time counts.
+    */
+   bool hploc_short_search_tlas;
 };
 
 struct vk_acceleration_structure_build_ops {
