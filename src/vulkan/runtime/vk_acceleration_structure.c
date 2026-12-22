@@ -272,6 +272,8 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
       if (leaf_count <= VK_PACKED64_MORTON17_MAX_LEAVES)
          state->config.build_flags |= VK_BUILD_FLAG_PACKED_64BIT_MORTON17;
    }
+   if (state->config.uniform_morton)
+      state->config.build_flags |= VK_BUILD_FLAG_UNIFORM_MORTON;
    if (state->config.late_pair_compression)
       state->config.build_flags |= VK_BUILD_FLAG_HAS_QUADS;
 

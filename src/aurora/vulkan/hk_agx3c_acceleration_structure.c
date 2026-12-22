@@ -1405,6 +1405,11 @@ hk_m5_native_build_config(VkDevice device,
          state->config.packed_u64_keys = true;
       else
          state->config.u64_keys = true;
+      /* A world is much wider than it is tall. Cells squashed to its shape put
+       * instances that are far apart on the ground next to each other in the
+       * sort, out of reach of the few neighbours H-PLOC looks at. */
+      state->config.uniform_morton =
+         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;

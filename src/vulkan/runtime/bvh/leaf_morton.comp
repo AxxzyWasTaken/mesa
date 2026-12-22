@@ -179,7 +179,7 @@ main(void)
                        from_emulated_float(max_y),
                        from_emulated_float(max_z));
       sh_bvh_min = bmin;
-      sh_bvh_extent = bmax - bmin;
+      sh_bvh_extent = morton_extent(bmax - bmin);
 
       DEREF(args.header).min_bounds[0] = min_x;
       DEREF(args.header).min_bounds[1] = min_y;

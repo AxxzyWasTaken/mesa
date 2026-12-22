@@ -528,6 +528,21 @@ vk_prefix_scan(uvec4 ballot, REF(vk_prefix_scan_partition) partitions, uint32_t 
 #define VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 false
 #endif
 
+#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_UNIFORM_MORTON) != 0)
+/* The box a Morton code's cells divide, given the size of the scene box. With
+ * one cell size per axis, a flat scene spends its first splits on the long
+ * axes, as a surface area heuristic would, instead of slicing its short one.
+ * An unbounded axis must not collapse the others to a single cell. */
+vec3
+morton_extent(vec3 extent)
+{
+   float longest = max(extent.x, max(extent.y, extent.z));
+   if ((BUILD_FLAGS & VK_BUILD_FLAG_UNIFORM_MORTON) == 0 || isinf(longest) || isnan(longest))
+      return extent;
+   return vec3(longest);
+}
+#endif
+
 #define VK_PACKED64_LEAF_MASK (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? \
                                VK_PACKED64_MORTON17_LEAF_MASK : VK_PACKED64_INVALID_LEAF)
 

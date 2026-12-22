@@ -106,6 +106,8 @@ struct vk_build_config {
    bool updateable;
    bool u64_keys;
    bool packed_u64_keys;
+   /* Give Morton codes the same cell size on every axis. */
+   bool uniform_morton;
    bool late_pair_compression;
    uint32_t build_flags;
 };
