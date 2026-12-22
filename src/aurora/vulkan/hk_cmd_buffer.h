@@ -2852,6 +2852,19 @@ struct hk_cover_draw {
    struct hk_bg_eot bg;
 };
 
+/* The images that the full-screen passes run as dispatches of a compute stream
+ * (hk_fs2cs.c) may read in their shaders. Only images that can be an attachment
+ * count: nothing else is compared with this. */
+struct hk_fs2cs_reads {
+   /* hk_sync_image_bloom() of their planes, or UINT64_MAX if a pass reads
+    * through descriptors whose images are not known. */
+   uint64_t bloom;
+   /* The images themselves, compared and never dereferenced. More than fit
+    * leave count above the size of the array, and only the bloom holds. */
+   const struct vk_image *images[16];
+   uint8_t count;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -2965,12 +2978,18 @@ struct hk_cs {
    bool pending_xfer_one_address;
    /* AGX3 CDM: a dependency from color attachment output to color attachment
     * output was recorded after work of this stream and emitted no record
-    * (hk_cdm_defer_att_barrier()). Only a later write of the same attachment
-    * memory can depend on it: a pass that joins the stream compares its
-    * attachments with those of the earlier ones (hk_fs2cs_order_in_stream()).
+    * (hk_cdm_defer_att_barrier()). Only a later write of attachment memory
+    * that an earlier pass wrote, or read in its shaders, can depend on it: a
+    * pass that joins the stream compares its attachments with those of the
+    * earlier ones and with fs2cs_reads (hk_fs2cs_order_in_stream()).
     * Anything else in the stream, the next dependency of another kind and the
     * end of the stream take the strong flush. Cleared on any strong flush. */
    bool pending_att_flush;
+   /* AGX2 CDM: an attachment dependency on images no pass of this stream wrote
+    * was recorded after passes that read images, and emitted no record
+    * (hk_cdm_record_pipeline_barrier()). A later pass that writes one of the
+    * images in fs2cs_reads depends on it. Cleared on any strong flush. */
+   bool pending_att_read_order;
    /* AGX3 CDM: later work waits for this stream through a dependency that did
     * not come with a flush of the stream: the driver's own, or one recorded
     * where no flush could be decided. Cleared on any strong flush. */
@@ -3045,6 +3064,8 @@ struct hk_cs {
    /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
     * since the last strong visibility flush (cleared on strong flush). */
    uint64_t fs2cs_dirty_att_bloom;
+   /* What those dispatches read since then. */
+   struct hk_fs2cs_reads fs2cs_reads;
 
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
@@ -4430,6 +4451,9 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_att_flush = false;
       a->unflushed_cut = true;
    }
+
+   /* What b's passes read is not merged. */
+   a->fs2cs_reads.bloom = UINT64_MAX;
 
    a->alias_sites += b->alias_sites;
    a->sparse_sites += b->sparse_sites;

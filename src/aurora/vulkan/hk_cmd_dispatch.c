@@ -942,6 +942,17 @@ hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
    return agx3_cdm_barrier_pack(&info, packed);
 }
 
+/* A strong flush orders everything after it behind the full-screen passes
+ * before it. */
+static void
+hk_cdm_forget_fs2cs_passes(struct hk_cs *cs)
+{
+   cs->fs2cs_dirty_att_bloom = 0;
+   cs->fs2cs_reads.bloom = 0;
+   cs->fs2cs_reads.count = 0;
+   cs->pending_att_read_order = false;
+}
+
 static void
 hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
                   bool pure_ssbo)
@@ -956,7 +967,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       if (cs->current == cs->strong_flush_end) {
          cs->pending_ssbo_image_flush = false;
          cs->app_dispatch_end = NULL;
-         cs->fs2cs_dirty_att_bloom = 0;
+         hk_cdm_forget_fs2cs_passes(cs);
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
@@ -990,7 +1001,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             cs->strong_flush_end = cs->current;
             cs->pending_ssbo_image_flush = false;
             cs->app_dispatch_end = NULL;
-            cs->fs2cs_dirty_att_bloom = 0;
+            hk_cdm_forget_fs2cs_passes(cs);
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
                cs->cmd->state.cs.cdm_stream_has_as_build = false;
@@ -1081,7 +1092,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->unflushed_cut = false;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
-         cs->fs2cs_dirty_att_bloom = 0;
+         hk_cdm_forget_fs2cs_passes(cs);
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1109,7 +1120,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->unflushed_cut = false;
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      cs->fs2cs_dirty_att_bloom = 0;
+      hk_cdm_forget_fs2cs_passes(cs);
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs) {
          cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -1348,12 +1359,17 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
  * Where full-screen passes run as dispatches of the open stream, an
  * application that writes one attachment after another (mip levels, layers,
  * unrelated targets) with a global barrier from color attachment output to
- * color attachment output between them would drain the GPU after each. Such a
- * dependency has attachment accesses in both scopes, so only attachment
- * accesses to the same memory are ordered by it, and every later command that
- * can make one is checked or flushes:
+ * color attachment output between them would drain the GPU after each. Its
+ * second scope holds attachment accesses alone. Its first scope holds the
+ * attachment accesses of earlier passes and, because a source stage stands for
+ * the stages before it too, the execution of their vertex and fragment
+ * shaders. So it orders a later attachment access after earlier attachment
+ * accesses to the same memory and after earlier shader reads of it, and every
+ * later command that can make one is checked or flushes:
  *  - a pass joining this stream compares the exact memory of its attachments
- *    with every earlier pass of the stream (hk_fs2cs_order_in_stream());
+ *    with every earlier pass of the stream, and the images with those that
+ *    the shaders of these passes may read (hk_fs2cs_order_in_stream()). The
+ *    shaders of such a pass write no memory (hk_fs2cs_fs_eligible());
  *  - any other launch that can touch an attachment flushes first
  *    (hk_agx3_prepare_cdm_dispatch_ex());
  *  - a render waits for the whole stream, which ends in a strong flush;
@@ -1411,6 +1427,11 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
           !open_cs->imm_writes.size &&
           hk_sync_dependency_is_disjoint_att_only(cmd, dep,
                                                   open_cs->fs2cs_dirty_att_bloom)) {
+         /* No pass of the stream wrote the images it names, but it orders
+          * the shader reads of these passes before any later attachment
+          * write, whatever the image. hk_fs2cs_order_in_stream() decides. */
+         if (open_cs->fs2cs_reads.bloom)
+            open_cs->pending_att_read_order = true;
          open_cs->app_dispatch_end = NULL;
          return false;
       }

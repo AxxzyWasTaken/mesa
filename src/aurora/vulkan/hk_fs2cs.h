@@ -355,6 +355,11 @@ void hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
                              const struct hk_shader *fs,
                              uint64_t *read_bloom_out,
                              uint8_t *cdm_ro_stages_out);
+/* Add the images the bound descriptors let a pass of these shaders read to
+ * cs->fs2cs_reads, after its dispatch was recorded in cs. */
+void hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         const struct hk_shader *vs,
+                         const struct hk_shader *fs);
 
 /* Implemented in hk_cmd_draw.c for fallback replay and VBO root refresh. */
 void hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,

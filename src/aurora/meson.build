@@ -104,6 +104,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Full-screen passes in one compute stream: a barrier from color attachment
+  # output orders what an earlier pass samples before a later pass writes it.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-fs2cs-order',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_order_device_test,
+      ],
+      # The statistics name why a pass stayed a render.
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Shaders whose Tier 1 compile was cancelled at exit get it from the next run.
   if with_shader_cache
     foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']

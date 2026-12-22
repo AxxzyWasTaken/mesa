@@ -614,6 +614,8 @@ agx3_reset_cs_with_weak_barrier(struct fixture *f)
    f->cs.pending_xfer_requires_global_store = false;
    f->cs.pending_xfer_one_address = false;
    f->cs.pending_att_flush = false;
+   f->cs.pending_att_read_order = false;
+   memset(&f->cs.fs2cs_reads, 0, sizeof(f->cs.fs2cs_reads));
    f->cs.unflushed_cut = false;
    f->cs.app_dispatch_end = f->cs.current;
    f->cs.stats.cmds = 1;
@@ -5202,6 +5204,443 @@ test_fs2cs_deferred_att_barrier(void)
    test_fs2cs_deferred_att_barrier_for_chip(AGX_CHIP_G17P, 16);
 }
 
+/* The images of the tests below, all in memory of their own. */
+struct fs2cs_images {
+   struct hk_image image[40];
+};
+
+static void
+fs2cs_images_init(struct fs2cs_images *t)
+{
+   memset(t, 0, sizeof(*t));
+   for (unsigned i = 0; i < ARRAY_SIZE(t->image); ++i) {
+      t->image[i] = (struct hk_image){
+         .vk = {
+            .base = {.type = VK_OBJECT_TYPE_IMAGE},
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
+         },
+         .plane_count = 1,
+         .planes = {{.addr = UINT64_C(0x1000000) * (i + 1)}},
+      };
+   }
+}
+
+/* What writing image descriptors leaves in a set. */
+static void
+fs2cs_set_images(struct hk_descriptor_set *set,
+                 const struct hk_image *const *images, unsigned count)
+{
+   set->gfx_img_view_bloom = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      set->gfx_img_view_bloom |= hk_sync_image_bloom(images[i]->planes[0].addr);
+      if (i < ARRAY_SIZE(set->gfx_att_imgs))
+         set->gfx_att_imgs[i] = &images[i]->vk;
+   }
+   set->gfx_att_img_count = MIN2(count, ARRAY_SIZE(set->gfx_att_imgs) + 1);
+}
+
+/* Begin a pass that writes one image. */
+static void
+fs2cs_target(struct fixture *f, const struct hk_image *target)
+{
+   const uint64_t addr = target->planes[0].addr;
+   f->cmd.sync.pass_fp_count = 0;
+   f->cmd.sync.pass_fp_exact = true;
+   hk_sync_pass_footprint_va_layout(
+      &f->cmd, &target->vk, 0, 0, 1, 64, 64, (VkRect2D){.extent = {64, 64}},
+      false, false, true,
+      (target->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0, false, addr,
+      addr + 0x10000);
+}
+
+/* A full-screen pass that writes one image and reads what is bound, if its
+ * shaders read images. No earlier pass of these tests wrote the same image.
+ * Returns whether it could overlap the pass before it. */
+static bool
+fs2cs_pass(struct fixture *f, const struct hk_cs *render,
+           const struct hk_image *target, const struct hk_shader *vs,
+           const struct hk_shader *fs)
+{
+   fs2cs_target(f, target);
+   const bool overlapped = fs2cs_join(f, render, false);
+   hk_fs2cs_note_reads(&f->cmd, &f->cs, vs, fs);
+   return overlapped;
+}
+
+/* A barrier from color attachment output to color attachment output also covers
+ * the shaders of earlier passes: a pass that writes an image one of them may
+ * read waits for it, and passes on unrelated images still overlap. */
+static void
+test_fs2cs_att_barrier_orders_reads_for_chip(enum agx_chip chip,
+                                             unsigned arch_gen)
+{
+   struct fixture f;
+   fixture_init(&f, chip, arch_gen, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 2;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   /* The render a pass replaces waits for the stream once a barrier was
+    * recorded after its work. */
+   struct hk_cs render = {.type = HK_CS_VDM};
+
+   static struct fs2cs_images t;
+   fs2cs_images_init(&t);
+   const struct hk_image *const w = &t.image[0], *const x = &t.image[1],
+                         *const y = &t.image[2], *const z = &t.image[3];
+
+   struct hk_shader *plain = calloc(1, sizeof(*plain));
+   struct hk_shader *reads = calloc(1, sizeof(*reads));
+   struct hk_descriptor_set_layout *layout = calloc(1, sizeof(*layout));
+   struct hk_descriptor_set *set = calloc(1, sizeof(*set));
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   assert(plain && reads && layout && set && push);
+   reads->info.reads_images = true;
+   struct hk_descriptor_state *desc = &f.cmd.state.gfx.descriptors;
+
+   const VkMemoryBarrier2 att_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo att_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &att_mb,
+   };
+
+/* Pass A writes X, and set 0 holds W alone. */
+#define RESET()                                                                \
+   do {                                                                        \
+      agx3_reset_cs_with_weak_barrier(&f);                                     \
+      f.cs.sync.kind = HK_SYNC_GFX;                                            \
+      render.sync.dep[HK_SYNC_CDM].cut = NULL;                                 \
+      f.cmd.state.cs.cdm_stream_has_images = true;                             \
+      memset(f.cmd.sync.req, 0, sizeof(f.cmd.sync.req));                       \
+      memset(layout, 0, sizeof(*layout));                                      \
+      memset(set, 0, sizeof(*set));                                            \
+      memset(push, 0, sizeof(*push));                                          \
+      set->layout = layout;                                                    \
+      fs2cs_set_images(set, &w, 1);                                            \
+      desc->sets[0] = set;                                                     \
+      desc->push[0] = NULL;                                                    \
+      desc->bound_sets_mask = BITFIELD_BIT(0);                                 \
+      desc->push_active = 0;                                                   \
+      desc->buffer_active = 0;                                                 \
+   } while (0)
+#define BARRIER()                                                              \
+   do {                                                                        \
+      hk_CmdPipelineBarrier2(cb, &att_dep);                                    \
+      assert(f.cs.pending_att_flush);                                          \
+      render.sync.dep[HK_SYNC_CDM].cut = &f.cs;                                \
+   } while (0)
+/* Pass C ran behind a strong flush, and the stream forgot what came before. */
+#define ORDERED(target)                                                        \
+   (!fs2cs_pass(&f, &render, target, NULL, plain) &&                           \
+    f.cs.stats.flushes == 1 && !f.cs.pending_att_flush &&                      \
+    !f.cs.fs2cs_reads.bloom && !f.cs.fs2cs_reads.count)
+#define OVERLAPS(target)                                                       \
+   (fs2cs_pass(&f, &render, target, NULL, plain) && f.cs.stats.flushes == 0 && \
+    f.cs.pending_att_flush)
+
+   /* 1. Pass B samples W and writes Z, then the barrier, then pass C writes
+    *    W. A vertex shader that reads W is ordered the same way. */
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   BARRIER();
+   assert(ORDERED(w));
+
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, reads, plain));
+   BARRIER();
+   assert(ORDERED(w));
+
+   /* 2. Pass C writes Y instead: it overlaps, and so do any number of further
+    *    passes and barriers, until one writes W. */
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   for (unsigned i = 0; i < 16; ++i) {
+      BARRIER();
+      assert(OVERLAPS(&t.image[4 + i]));
+   }
+   BARRIER();
+   assert(OVERLAPS(y));
+   BARRIER();
+   assert(ORDERED(w));
+
+   /* 3. Every pass of a chain samples one image and writes another. */
+   RESET();
+   for (unsigned i = 0; i < 8; ++i) {
+      const struct hk_image *sampled = &t.image[4 + 2 * i];
+      fs2cs_set_images(set, &sampled, 1);
+      assert(fs2cs_pass(&f, &render, &t.image[5 + 2 * i], NULL, reads));
+      assert(f.cs.stats.flushes == 0);
+      BARRIER();
+   }
+   assert(OVERLAPS(y));
+   BARRIER();
+   assert(ORDERED(&t.image[4 + 2 * 3]));
+
+   /* 4. No barrier, or shaders that read no image: nothing to order. */
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   assert(fs2cs_pass(&f, &render, w, NULL, plain) && f.cs.stats.flushes == 0);
+
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, plain, plain));
+   BARRIER();
+   assert(OVERLAPS(w));
+
+   /* 5. A strong flush between the read and the barrier orders both. */
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   hk_ensure_cs_has_space(&f.cmd, &f.cs, AGX3_CDM_BARRIER_SIZE);
+   hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+   assert(!f.cs.fs2cs_reads.bloom && !f.cs.fs2cs_reads.count);
+   f.cs.stats.flushes = 0;
+   fs2cs_pass(&f, &render, z, NULL, plain);
+   BARRIER();
+   assert(OVERLAPS(w));
+
+   /* 6. Reads through descriptors whose images are not known may be of W: a
+    *    descriptor buffer, a set that may change after it is bound, one with a
+    *    descriptor that could not be tracked, no set where one is due, and the
+    *    driver's own passes. An image no shader can read stays free. */
+   for (unsigned i = 0; i < 7; ++i) {
+      for (unsigned written = 0; written < 2; ++written) {
+         RESET();
+         fs2cs_set_images(set, &x, 1);
+         if (i == 0)
+            desc->buffer_active = BITFIELD_BIT(1);
+         else if (i == 1)
+            layout->has_uab_gfx_images = true;
+         else if (i == 2)
+            set->gfx_img_view_unsafe = true;
+         else if (i == 3)
+            set->layout = NULL;
+         else if (i == 4)
+            desc->sets[0] = NULL;
+         else if (i == 5)
+            desc->push_active = BITFIELD_BIT(1);
+         else
+            f.cmd.in_meta = true;
+         assert(fs2cs_pass(&f, &render, z, NULL, reads));
+         f.cmd.in_meta = false;
+         assert(f.cs.fs2cs_reads.bloom == UINT64_MAX);
+         BARRIER();
+         if (written == 0) {
+            assert(ORDERED(w));
+         } else {
+            struct hk_image target = *w;
+            target.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            assert(OVERLAPS(&target));
+         }
+      }
+   }
+
+   /* 7. The bloom alone decides once a set, or the passes of the stream
+    *    together, read more images than are kept: an image whose bit another
+    *    one set is ordered too. Without that many, the images decide. */
+   const uint64_t bit = hk_sync_image_bloom(w->planes[0].addr);
+   struct hk_image twin = *w;
+   do {
+      twin.planes[0].addr += UINT64_C(0x100000000);
+   } while (hk_sync_image_bloom(twin.planes[0].addr) != bit);
+
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   BARRIER();
+   assert(OVERLAPS(&twin));
+   BARRIER();
+   assert(ORDERED(w));
+
+   const struct hk_image *many[ARRAY_SIZE(set->gfx_att_imgs) + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(many); ++i)
+      many[i] = i + 1 < ARRAY_SIZE(many) ? &t.image[4 + i] : w;
+   for (unsigned i = 0; i < 2; ++i) {
+      RESET();
+      fs2cs_set_images(set, many, ARRAY_SIZE(many));
+      assert(set->gfx_att_img_count > ARRAY_SIZE(set->gfx_att_imgs));
+      assert(fs2cs_pass(&f, &render, z, NULL, reads));
+      BARRIER();
+      assert(ORDERED(i ? &twin : w));
+   }
+
+   for (unsigned i = 0; i < 2; ++i) {
+      RESET();
+      for (unsigned j = 0; j <= ARRAY_SIZE(f.cs.fs2cs_reads.images); ++j) {
+         const struct hk_image *sampled =
+            j < ARRAY_SIZE(f.cs.fs2cs_reads.images) ? &t.image[4 + j] : w;
+         fs2cs_set_images(set, &sampled, 1);
+         assert(fs2cs_pass(&f, &render, z, NULL, reads));
+      }
+      assert(f.cs.fs2cs_reads.count > ARRAY_SIZE(f.cs.fs2cs_reads.images));
+      BARRIER();
+      assert(ORDERED(i ? &twin : w));
+   }
+
+   /* 8. Push descriptors, beside a set of other images. */
+   for (unsigned i = 0; i < 3; ++i) {
+      RESET();
+      fs2cs_set_images(set, &x, 1);
+      push->gfx_img_view_bloom = bit;
+      push->gfx_att_imgs[0] = &w->vk;
+      push->gfx_att_img_count = 1;
+      push->gfx_img_view_unsafe = i == 2;
+      desc->push[1] = push;
+      desc->push_active = BITFIELD_BIT(1);
+      assert(fs2cs_pass(&f, &render, z, NULL, reads));
+      BARRIER();
+      if (i == 0)
+         assert(OVERLAPS(y));
+      else
+         assert(ORDERED(i == 1 ? w : y));
+   }
+
+   /* 9. An attachment whose memory is not known exactly may share it with an
+    *    image an earlier pass read. */
+   RESET();
+   assert(fs2cs_pass(&f, &render, z, NULL, reads));
+   BARRIER();
+   fs2cs_target(&f, y);
+   hk_sync_pass_footprint_inexact(&f.cmd);
+   assert(!fs2cs_join(&f, &render, false) && f.cs.stats.flushes == 1);
+
+   /* 10. The reads of a stream that was appended are not merged. */
+   RESET();
+   struct hk_cs tail = f.cs;
+   uint8_t tail_stream[AGX3_CDM_BARRIER_SIZE] = {0};
+   tail.start = tail_stream;
+   tail.current = tail_stream + sizeof(tail_stream);
+   tail.end = tail.current;
+   tail.weak_barrier_end = tail.current;
+   assert(hk_cs_merge_cdm_until(&f.cs, &tail, tail.current));
+   assert(f.cs.fs2cs_reads.bloom == UINT64_MAX);
+
+#undef OVERLAPS
+#undef ORDERED
+#undef BARRIER
+#undef RESET
+   free(push);
+   free(set);
+   free(layout);
+   free(reads);
+   free(plain);
+   fixture_fini(&f);
+}
+
+/* On AGX2 nothing orders consecutive passes but a flush, and an attachment
+ * dependency on images that no pass of the stream wrote gets none. It still
+ * orders what these passes read, whatever image it names. */
+static void
+test_fs2cs_disjoint_att_barrier_orders_reads_agx2(enum agx_chip chip,
+                                                  unsigned arch_gen)
+{
+   struct fixture f;
+   fixture_init(&f, chip, arch_gen, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 1;
+
+   struct hk_cs render = {.type = HK_CS_VDM};
+   static struct fs2cs_images t;
+   fs2cs_images_init(&t);
+   const struct hk_image *const w = &t.image[0], *const x = &t.image[1],
+                         *const y = &t.image[2], *const z = &t.image[3],
+                         *const other = &t.image[4];
+
+   struct hk_shader *reads = calloc(1, sizeof(*reads));
+   struct hk_descriptor_set_layout *layout = calloc(1, sizeof(*layout));
+   struct hk_descriptor_set *set = calloc(1, sizeof(*set));
+   assert(reads && layout && set);
+   reads->info.reads_images = true;
+   set->layout = layout;
+   fs2cs_set_images(set, &w, 1);
+   f.cmd.state.gfx.descriptors.sets[0] = set;
+   f.cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = hk_image_to_handle((struct hk_image *)other),
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+
+   /* Pass A writes X, pass B samples W and writes Z, then the barrier. Pass C
+    * writes W, or Y, or writes W without the barrier. */
+   for (unsigned i = 0; i < 4; ++i) {
+      struct agx_shader_info info = make_compute_shader_info(true);
+      f.cs.current = f.stream;
+      f.cs.strong_flush_end = NULL;
+      f.cs.cdm_flush_pending = false;
+      f.cs.stats.cmds = f.cs.stats.flushes = 0;
+      memset(&f.cmd.state.cs, 0, sizeof(f.cmd.state.cs));
+      f.cs.sync.kind = HK_SYNC_GFX;
+
+      emit_launch(&f, &info);
+      emit_launch(&f, &info);
+      f.cs.fs2cs_dirty_att_bloom = hk_image_att_bloom_cmd(&f.cmd, &x->vk) |
+                                   hk_image_att_bloom_cmd(&f.cmd, &z->vk);
+      hk_fs2cs_note_reads(&f.cmd, &f.cs, NULL, reads);
+      const unsigned flushes = f.cs.stats.flushes;
+
+      if (i != 2)
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep));
+      assert(!f.cmd.state.cs.cdm_barrier_pending);
+      assert(f.cs.pending_att_read_order == (i != 2));
+      if (i == 3) {
+         /* A pass on another image in between changes nothing. */
+         fs2cs_target(&f, y);
+         hk_fs2cs_order_in_stream(&f.cmd, &render, &f.cs, false);
+         emit_launch(&f, &info);
+         assert(f.cs.stats.flushes == flushes);
+      }
+      fs2cs_target(&f, i == 1 ? y : w);
+      assert(!hk_fs2cs_order_in_stream(&f.cmd, &render, &f.cs, false));
+      const bool ordered = i == 0 || i == 3;
+      assert(f.cs.stats.flushes == flushes + ordered);
+      assert(!ordered || (f.cs.current == f.cs.strong_flush_end &&
+                          !f.cs.pending_att_read_order &&
+                          !f.cs.fs2cs_reads.bloom));
+      emit_launch(&f, &info);
+
+      hk_ensure_cs_has_space(&f.cmd, &f.cs, AGX_CDM_BARRIER_LENGTH);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(!f.cs.pending_att_read_order && !f.cs.fs2cs_reads.bloom);
+   }
+
+   free(set);
+   free(layout);
+   free(reads);
+   fixture_fini(&f);
+}
+
+static void
+test_fs2cs_att_barrier_orders_reads(void)
+{
+   test_fs2cs_att_barrier_orders_reads_for_chip(AGX_CHIP_G15S, 15);
+   test_fs2cs_att_barrier_orders_reads_for_chip(AGX_CHIP_G16G, 16);
+   test_fs2cs_att_barrier_orders_reads_for_chip(AGX_CHIP_G17P, 16);
+   test_fs2cs_att_barrier_orders_reads_for_chip(AGX_CHIP_G17S, 17);
+   test_fs2cs_att_barrier_orders_reads_for_chip(AGX_CHIP_G17C, 17);
+   test_fs2cs_disjoint_att_barrier_orders_reads_agx2(AGX_CHIP_G13G, 13);
+   test_fs2cs_disjoint_att_barrier_orders_reads_agx2(AGX_CHIP_G14X, 14);
+}
+
 /* Ray-traversal compute dispatches only read the BVH through the RT unit and
  * write coherent SSBO/global stores (unless the shader itself writes images):
  * - When no AS build/update ran since the last strong visibility flush, a
@@ -7056,6 +7495,7 @@ main(void)
    test_as_build_pure_ssbo_weak_barrier();
    test_fs2cs_stream_war_and_disjoint_att_barriers();
    test_fs2cs_deferred_att_barrier();
+   test_fs2cs_att_barrier_orders_reads();
    test_agx3_ray_traversal_ssbo_weak_barrier();
    test_agx3_indirect_vdm_deferred_flush();
    test_agx3_linear_image_buffer_alias_tracking();
