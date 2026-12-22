@@ -52,16 +52,6 @@ finite(float x)
    return !isnan(x) && !isinf(x);
 }
 float
-origin_down(float x)
-{
-   uint bits = floatBitsToUint(x);
-   uint upper_bits = bits >> 16;
-   if ((bits & 0x80000000u) != 0 && (bits & 65535u) != 0)
-      ++upper_bits;
-   return uintBitsToFloat(upper_bits << 16);
-}
-
-float
 step(uint exponent)
 {
    return uintBitsToFloat(exponent << 23);

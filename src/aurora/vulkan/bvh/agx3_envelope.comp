@@ -208,7 +208,7 @@ main()
    for (uint a = 0; a < 3; ++a) {
       if (isnan(lo[a]) || isinf(lo[a]) || isnan(hi[a]) || isinf(hi[a]))
          status |= HK_AGX3_LEAF_NONFINITE;
-      if (lo[a] > hi[a])
+      if (lo[a] > hi[a] || root_overflows(lo[a], hi[a]))
          status |= HK_AGX3_LEAF_RANGE;
       if (extent[a] == 0.0) {
          hi[a] = lo[a] + max(abs(lo[a]), 1.0) * 1.52587890625e-05;

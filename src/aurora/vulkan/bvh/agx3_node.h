@@ -37,6 +37,17 @@ origin_down(float x)
    return uintBitsToFloat(upper_bits << 16);
 }
 
+/* Whether an axis has no encoding in a node. Its extent is measured from the
+ * rounded origin, which overflows for some bounds whose hi - lo does not. Of
+ * finite bounds, fit_root() refuses just these; an envelope must refuse them
+ * too, as it runs beside node encoding and cannot see what that refused. */
+bool
+root_overflows(float lo, float hi)
+{
+   precise float extent = hi - origin_down(lo);
+   return isinf(extent);
+}
+
 float
 step(uint exponent)
 {

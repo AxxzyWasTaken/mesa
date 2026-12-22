@@ -8,6 +8,28 @@ store128(uint64_t address, uvec4 value)
    DEREF(REF(uvec4)(address)) = value;
 }
 
+/* A node keeps the upper half of its origin, rounded down. */
+float
+origin_down(float x)
+{
+   uint bits = floatBitsToUint(x);
+   uint upper_bits = bits >> 16;
+   if ((bits & 0x80000000u) != 0 && (bits & 65535u) != 0)
+      ++upper_bits;
+   return uintBitsToFloat(upper_bits << 16);
+}
+
+/* Whether an axis has no encoding in a node. Its extent is measured from the
+ * rounded origin, which overflows for some bounds whose hi - lo does not. Of
+ * finite bounds, fit_root() refuses just these; an envelope must refuse them
+ * too, as it runs beside node encoding and cannot see what that refused. */
+bool
+root_overflows(float lo, float hi)
+{
+   precise float extent = hi - origin_down(lo);
+   return isinf(extent);
+}
+
 /* The reciprocal of a root node's step, 2^(exponent - 127). A finite extent
  * over 127 steps gives a root exponent of 1 to 249, so both are normal powers
  * of two, and multiplying by this is exactly dividing by the step. */
