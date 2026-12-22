@@ -546,10 +546,11 @@ fold_pixel_coord = [
 
 # Normalized device coordinates of a pixel centre, (x + 0.5) * scale + bias:
 # scale the half with the constants. x is an integer, so the addition this
-# saves was exact below 2^23.
+# saves was exact below 2^23. An infinite scale times x = 0 would be NaN.
 fold_pixel_center = [
-    (('~fadd', ('~fmul(is_used_once)',
-                ('~fadd(is_used_once)', 'a@32(is_integral)', 0.5), b), '#c'),
+    (('~fadd(nnan,ninf)', ('~fmul(is_used_once,nnan,ninf)',
+                           ('~fadd(is_used_once,nnan,ninf)',
+                            'a@32(is_integral)', 0.5), b), '#c'),
      ('fadd', ('fmul', a, b), ('fadd', ('fmul', b, 0.5), c))),
 ]
 

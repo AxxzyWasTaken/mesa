@@ -18872,6 +18872,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          ((const struct hk_instance *)dev->vk.physical->instance)
             ->drirc.misc.clamp_unorm16_unit_z_sqrt &&
          nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal,
+      .graphics_kernel = nir->info.stage == MESA_SHADER_COMPUTE &&
+                         sw_stage != MESA_SHADER_COMPUTE,
       .promote_constants = true,
       .promote_textures = true,
       /* hk_buffer_addr_format() and hk_ubo_addr_format() bound robust

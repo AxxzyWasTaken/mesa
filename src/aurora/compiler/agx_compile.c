@@ -16146,7 +16146,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                  unsigned m5_unroll_factor, unsigned *m5_unroll_widest,
                  bool shifted_index, bool *shifted_index_fired,
                  bool allow_coarse_ubo, bool fast_compile,
-                 bool clamp_unorm16_unit_z_sqrt,
+                 bool clamp_unorm16_unit_z_sqrt, bool graphics_kernel,
                  unsigned *coarse_main_instrs_out)
 {
    if (coarse_main_instrs_out)
@@ -16155,6 +16155,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
+   /* Reassociation for the FP32 pipe of M5. Not for positions, which must not
+    * differ between the shaders that compute them. */
+   const bool m5_compute_math = m5 && !g18_scans && !graphics_kernel &&
+                                nir->info.stage == MESA_SHADER_COMPUTE;
    const bool agx2_compute =
       !agx3b && !m5 && mesa_shader_stage_is_compute(nir->info.stage) &&
       !nir->info.ray_queries;
@@ -16762,7 +16766,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       pre_fuse_dirty = false;
 
    /* The scale has collected its constant factors now. */
-   if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if (m5_compute_math) {
       bool centers = false;
       NIR_PASS(centers, nir, agx_nir_fold_pixel_center);
       if (centers) {
@@ -17133,8 +17137,7 @@ pre_preamble:
    /* After the selects of trivial if-else statements exist and before
     * multiply-adds are fused.
     */
-   if (m5 && !g18_scans && !fast_compile &&
-       nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal) {
+   if (m5_compute_math && !fast_compile && !nir->info.internal) {
       bool unswitched = false;
       NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
       if (unswitched) {
@@ -17152,8 +17155,7 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_COMPUTE &&
-       !nir->info.internal) {
+   if (m5_compute_math && !nir->info.internal) {
       bool fused = false;
       NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
       NIR_PASS(fused, nir, agx_nir_share_linear_sums);
@@ -32140,7 +32142,8 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
          epilog_has_alu, preamble_newly_enabled,
          m5_unroll_factor, m5_unroll_widest, shifted_index,
          shifted_index_fired, allow_coarse_ubo, key->fast_compile,
-         key->clamp_unorm16_unit_z_sqrt, &coarse_main_instrs);
+         key->clamp_unorm16_unit_z_sqrt, key->graphics_kernel,
+         &coarse_main_instrs);
       if (post_opt_nir_out && !form_preamble) {
          *post_opt_nir_out = nir_shader_clone(NULL, nir);
          /* nir->options may point at the stack-local agx3_options until it

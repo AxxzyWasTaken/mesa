@@ -1,9 +1,11 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
 #include <cmath>
+#include <functional>
 #include <gtest/gtest.h>
 #include <vector>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/u_debug.h"
 extern "C" {
 #include "agx_compile.h"
 #include "agx_nir.h"
@@ -347,6 +349,468 @@ TEST_F(UniformMode, InsideLoop)
       if (nif)
          EXPECT_EQ(nif->cf_node.parent->type, nir_cf_node_function);
    }
+}
+
+/* Straight-line and structured programs from a fixed sequence of numbers */
+class RandomPrograms : public Fp32Pipe {
+ protected:
+   static unsigned nr_programs(unsigned def)
+   {
+      return debug_get_num_option("AGX_TEST_PROGRAMS", def);
+   }
+
+   void start(uint32_t seed)
+   {
+      ralloc_free(b.shader);
+      b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                         "random");
+      id = nir_load_local_invocation_index(&b);
+      nr_inputs = 0;
+      state = seed * 2654435761u + 12345;
+   }
+
+   unsigned random(unsigned n)
+   {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return (state >> 4) % n;
+   }
+
+   nir_def *uniform(unsigned i)
+   {
+      return nir_load_preamble(&b, 1, 32, .base = i * 2);
+   }
+
+   /* 0.25 to 1.75, or the negative of that */
+   static float value(const nir_intrinsic_instr *intr, unsigned set)
+   {
+      uint32_t h = (nir_intrinsic_base(intr) * 2654435761u) ^
+                   (set * 40503u + intr->intrinsic * 977u) * 2246822519u;
+      h ^= h >> 15;
+      h *= 2654435761u;
+      h ^= h >> 13;
+      float x = 0.25f + (h & 0xffff) / 65536.0f * 1.5f;
+      return (h & 0x10000) ? -x : x;
+   }
+
+   /* The bits of all stored values */
+   static std::vector<uint32_t> bits(const nir_shader *shader, unsigned set)
+   {
+      nir_shader *s = nir_shader_clone(NULL, shader);
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            nir_builder c = nir_builder_at(nir_before_instr(instr));
+            if (intr->intrinsic == nir_intrinsic_load_shared ||
+                intr->intrinsic == nir_intrinsic_load_preamble)
+               nir_def_rewrite_uses(&intr->def,
+                                    nir_imm_float(&c, value(intr, set)));
+         }
+      }
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, s, nir_opt_constant_folding);
+         NIR_PASS(progress, s, nir_opt_dead_cf);
+         NIR_PASS(progress, s, nir_opt_copy_prop);
+         NIR_PASS(progress, s, nir_opt_dce);
+      } while (progress);
+
+      std::vector<uint32_t> out;
+      nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_shared)
+               continue;
+            EXPECT_TRUE(nir_src_is_const(intr->src[0]));
+            if (nir_src_is_const(intr->src[0]))
+               out.push_back(nir_src_as_uint(intr->src[0]));
+         }
+      }
+      ralloc_free(s);
+      return out;
+   }
+
+   struct real {
+      double x;
+      double error; /* bound for what rounding a constant can change */
+   };
+
+   /* All stored values of a program without branches, without rounding any
+    * operation. Only the constants are FP32.
+    */
+   static std::vector<real> reals(nir_shader *shader, unsigned set)
+   {
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_index_ssa_defs(impl);
+      std::vector<real> v(impl->ssa_alloc), out;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_load_const) {
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               double x = lc->def.bit_size == 32 ? lc->value[0].f32
+                                                 : lc->value[0].b;
+               v[lc->def.index] = {x, fabs(x) * 0x1p-23};
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_store_shared)
+                  out.push_back(v[intr->src[0].ssa->index]);
+               else if (intr->intrinsic == nir_intrinsic_load_shared ||
+                        intr->intrinsic == nir_intrinsic_load_preamble)
+                  v[intr->def.index] = {value(intr, set), 0.0};
+            } else {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               real s[3] = {}, r = {};
+               for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                  s[i] = v[alu->src[i].src.ssa->index];
+               const real product = {
+                  s[0].x * s[1].x,
+                  fabs(s[0].x) * s[1].error + fabs(s[1].x) * s[0].error +
+                     s[0].error * s[1].error,
+               };
+               switch (alu->op) {
+               case nir_op_mov:
+                  r = s[0];
+                  break;
+               case nir_op_fneg:
+                  r = {-s[0].x, s[0].error};
+                  break;
+               case nir_op_fadd:
+                  r = {s[0].x + s[1].x, s[0].error + s[1].error};
+                  break;
+               case nir_op_fmul:
+                  r = product;
+                  break;
+               case nir_op_ffma:
+                  r = {product.x + s[2].x, product.error + s[2].error};
+                  break;
+               case nir_op_flt:
+                  r.x = s[0].x < s[1].x;
+                  break;
+               case nir_op_fge:
+                  r.x = s[0].x >= s[1].x;
+                  break;
+               case nir_op_fneu:
+                  r.x = s[0].x != s[1].x;
+                  break;
+               case nir_op_inot:
+                  r.x = !s[0].x;
+                  break;
+               case nir_op_bcsel:
+                  r = s[0].x ? s[1] : s[2];
+                  break;
+               default:
+                  ADD_FAILURE() << nir_op_infos[alu->op].name;
+               }
+               r.error += fabs(r.x) * 0x1p-50;
+               v[alu->def.index] = r;
+            }
+         }
+      }
+      return out;
+   }
+
+   static bool same_reals(nir_shader *x, nir_shader *y)
+   {
+      for (unsigned set = 1; set < 6; ++set) {
+         std::vector<real> p = reals(x, set), q = reals(y, set);
+         if (p.size() != q.size())
+            return false;
+         for (unsigned i = 0; i < p.size(); ++i) {
+            if (std::isfinite(p[i].x) &&
+                !(fabs(p[i].x - q[i].x) <= 2 * (p[i].error + q[i].error)))
+               return false;
+         }
+      }
+      return true;
+   }
+
+   /* Dot products, filters, smoothsteps and the like, mixed at random */
+   void arithmetic()
+   {
+      const float constants[] = {3.0f, -2.0f, 0.5f, 1.0f, 0.077f, 0.7152f};
+      std::vector<nir_def *> v;
+      for (unsigned i = 0; i < 5; ++i)
+         v.push_back(input());
+      for (unsigned i = 0; i < 3; ++i)
+         v.push_back(uniform(i));
+
+      nir_def *matrix[3][3], *normal[3], *centre[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         for (unsigned j = 0; j < 3; ++j)
+            matrix[i][j] = uniform(3 + 3 * i + j);
+         normal[i] = v[random(5)];
+         centre[i] = v[random(5)];
+      }
+
+      auto pick = [&]() {
+         unsigned last = random(2) ? v.size() : MIN2(v.size(), 6);
+         nir_def *def = v[v.size() - 1 - random(last)];
+         return random(5) == 0 ? nir_fneg(&b, def) : def;
+      };
+      auto constant = [&]() {
+         return nir_imm_float(&b, constants[random(ARRAY_SIZE(constants))]);
+      };
+      auto linear = [&](nir_def *x) {
+         return nir_ffma(&b, x, nir_imm_float(&b, -2.0f),
+                         nir_imm_float(&b, 3.0f));
+      };
+
+      const bool simple = random(4) == 0;
+      nir_def *sum[3] = {v[0], v[1], v[2]}, *colour[4] = {};
+      const unsigned n = 6 + random(24);
+      for (unsigned i = 0; i < n; ++i) {
+         nir_def *x = pick(), *y = pick(), *z = pick(), *d = NULL;
+         switch (random(simple ? 7 : 13)) {
+         case 0:
+         case 1:
+            d = nir_fmul(&b, x, y);
+            break;
+         case 2:
+            d = nir_fadd(&b, x, y);
+            break;
+         case 3:
+         case 4:
+            d = nir_ffma(&b, x, y, z);
+            break;
+         case 5: {
+            nir_def *scale = constant();
+            d = nir_ffma(&b, x, scale, constant());
+            break;
+         }
+         case 6: /* tap of a filter */
+            d = nir_bcsel(&b, nir_flt(&b, x, y), nir_fadd(&b, z, sum[0]),
+                          sum[0]);
+            break;
+         case 7: /* gated weight */
+            d = nir_bcsel(&b, nir_flt(&b, x, y), nir_imm_float(&b, 0.077f),
+                          nir_imm_float(&b, 0.0f));
+            d = nir_fmul(&b, d, nir_fmul(&b, z, linear(x)));
+            break;
+         case 8: /* weight with a common factor */
+            d = nir_fmul(&b, sum[1], linear(x));
+            if (random(2))
+               d = nir_fneg(&b, d);
+            d = nir_fmul(&b, d, random(2) ? linear(y) : y);
+            break;
+         case 9: /* product that several sums hold */
+            d = nir_ffma(&b, sum[2], uniform(1), nir_fmul(&b, x, y));
+            break;
+         case 10: /* 1 - dot */
+            d = nir_fneg(&b, nir_ffma(&b, y, z, nir_fmul(&b, x, z)));
+            d = nir_fadd(&b, random(2) ? x : nir_imm_float(&b, 1.0f), d);
+            break;
+         case 11: { /* distance to a plane */
+            const bool subtract = random(2);
+            for (unsigned c = 3; c-- > 0;) {
+               nir_def *ray = nir_ffma(&b, matrix[c][1], y, matrix[c][2]);
+               ray = nir_ffma(&b, matrix[c][0], x, ray);
+               nir_def *q = subtract
+                               ? nir_ffma(&b, ray, z, nir_fneg(&b, centre[c]))
+                               : nir_fmul(&b, ray, z);
+               d = d ? nir_ffma(&b, q, normal[c], d)
+                     : nir_fmul(&b, q, normal[c]);
+            }
+            break;
+         }
+         default: { /* sums of a colour and its luminance */
+            nir_def *luminance = nir_fmul(&b, uniform(0), x);
+            luminance = nir_ffma(&b, uniform(1), y, luminance);
+            luminance = nir_ffma(&b, uniform(2), z, luminance);
+            nir_def *tap[4] = {x, y, z, luminance}, *weight = pick();
+            for (unsigned c = 0; c < 4; ++c) {
+               colour[c] = colour[c] ? nir_ffma(&b, weight, tap[c], colour[c])
+                                     : nir_fmul(&b, weight, tap[c]);
+            }
+            d = colour[3];
+            break;
+         }
+         }
+         v.push_back(d);
+         if (random(3) == 0)
+            sum[random(3)] = d;
+      }
+      for (nir_def *def : colour) {
+         if (def)
+            output(def);
+      }
+      for (unsigned i = 0; i < 4; ++i)
+         output(v[v.size() - 1 - random(MIN2(v.size(), 8))]);
+   }
+
+   uint32_t state;
+};
+
+/* The passes in the order of the compiler, each alone and all together */
+TEST_F(RandomPrograms, Arithmetic)
+{
+   const struct {
+      const char *name;
+      bool (*run)(nir_shader *);
+   } passes[] = {
+      {"fuse_sum_addend", agx_nir_fuse_sum_addend},
+      {"share_linear_sums", agx_nir_share_linear_sums},
+   };
+   const unsigned all = ARRAY_SIZE(passes);
+   unsigned hits[ARRAY_SIZE(passes) + 1] = {};
+
+   for (unsigned t = 0; t < nr_programs(2000); ++t) {
+      start(t);
+      arithmetic();
+      for (bool late : {false, true}) {
+         nir_shader *before = nir_shader_clone(NULL, b.shader);
+         nir_opt_cse(before);
+         if (late)
+            nir_opt_algebraic_late(before);
+         nir_opt_dce(before);
+
+         for (unsigned p = 0; p <= all; ++p) {
+            nir_shader *after = nir_shader_clone(NULL, before);
+            bool progress = false;
+            for (unsigned i = 0; i < all; ++i) {
+               if (p == all || p == i)
+                  progress |= passes[i].run(after);
+            }
+            nir_validate_shader(after, "after");
+            hits[p] += progress;
+            EXPECT_TRUE(!progress || same_reals(before, after))
+               << (p == all ? "all" : passes[p].name) << ", program " << t
+               << (late ? ", late" : "");
+            ralloc_free(after);
+         }
+         ralloc_free(before);
+      }
+   }
+   for (unsigned p = 0; p < all; ++p)
+      EXPECT_GT(hits[p], 0u) << passes[p].name;
+}
+
+/* Nested branches around two modes, with stores. Not a bit may change. */
+TEST_F(RandomPrograms, UniformMode)
+{
+   unsigned hits = 0;
+   for (unsigned t = 0; t < nr_programs(300); ++t) {
+      start(t);
+      const bool late_modes = random(2);
+      nir_def *modes[2];
+      for (unsigned i = 0; i < 2; ++i)
+         modes[i] = nir_flt_imm(&b, uniform(i), 0.1);
+      auto pick_mode = [&](unsigned i) {
+         if (late_modes && random(4) == 0)
+            return nir_flt_imm(&b, uniform(i), 0.1);
+         return random(4) ? modes[i] : nir_inot(&b, modes[i]);
+      };
+
+      std::vector<nir_def *> v;
+      for (unsigned i = 0; i < 4; ++i)
+         v.push_back(input());
+
+      std::function<void(unsigned)> generate = [&](unsigned depth) {
+         const unsigned n = 4 + random(10);
+         for (unsigned i = 0; i < n; ++i) {
+            nir_def *x[3];
+            for (nir_def *&d : x)
+               d = v[v.size() - 1 - random(MIN2(v.size(), 9))];
+
+            const unsigned kind = random(9);
+            if (kind < 5) {
+               nir_def *p = nir_ffma(&b, x[0], x[1], nir_fmul(&b, x[2], x[0]));
+               nir_def *q = nir_fadd(&b, nir_fmul(&b, x[1], x[2]),
+                                     nir_fadd(&b, x[0], x[2]));
+               nir_def *mode = pick_mode(random(5) == 0);
+               v.push_back(nir_fsat(&b, nir_bcsel(&b, mode, p, q)));
+            } else if (kind == 5) {
+               output(x[0]);
+            } else if (kind == 6) {
+               v.push_back(input());
+            } else if (depth < 3) {
+               nir_def *cond = kind == 7 ? pick_mode(random(3) == 0)
+                                         : nir_flt(&b, x[0], x[1]);
+               const size_t outside = v.size();
+               nir_push_if(&b, cond);
+               generate(depth + 1);
+               nir_def *p = v.back();
+               v.resize(outside);
+               nir_push_else(&b, NULL);
+               if (random(2))
+                  generate(depth + 1);
+               nir_def *q = v.back();
+               v.resize(outside);
+               nir_pop_if(&b, NULL);
+               v.push_back(nir_if_phi(&b, p, q));
+            }
+         }
+      };
+      generate(0);
+      generate(0);
+      output(v.back());
+      output(v[v.size() - 2]);
+      nir_opt_dce(b.shader);
+
+      nir_shader *before = nir_shader_clone(NULL, b.shader);
+      if (agx_nir_unswitch_uniform_mode(b.shader)) {
+         hits++;
+         nir_validate_shader(b.shader, "after");
+         for (unsigned set = 1; set < 9; ++set)
+            EXPECT_EQ(bits(before, set), bits(b.shader, set))
+               << "program " << t;
+      }
+      ralloc_free(before);
+   }
+   EXPECT_GT(hits, 0u);
+}
+
+/* A vertex shader in front of a geometry shader is a compute kernel. Its
+ * position must not depend on what only compute shaders do.
+ */
+TEST_F(Fp32Pipe, GraphicsKernel)
+{
+   for (bool graphics_kernel : {false, true}) {
+      nir_builder c = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "graphics-kernel");
+      c.shader->info.internal = false;
+      c.shader->info.workgroup_size[0] = 32;
+      nir_def *address = nir_iadd(
+         &c, nir_load_preamble(&c, 1, 64, .base = 0),
+         nir_u2u64(&c, nir_imul_imm(&c, nir_load_local_invocation_index(&c),
+                                    32)));
+      nir_def *x = nir_load_global(&c, 3, 32, address, .align_mul = 16);
+      nir_def *y = nir_load_global(&c, 3, 32, nir_iadd_imm(&c, address, 16),
+                                   .align_mul = 16);
+      nir_store_global(&c, nir_fsub_imm(&c, 1.0, nir_fdot(&c, x, y)), address,
+                       .align_mul = 16);
+      agx_preprocess_nir_m5_defer_idiv_chip(c.shader, AGX_CHIP_G17C);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
+      key.no_preamble = true;
+      key.reserved_preamble = 4;
+      key.graphics_kernel = graphics_kernel;
+
+      struct agx_shader_part part = {};
+      nir_shader *optimized = NULL;
+      ASSERT_TRUE(agx_compile_shader_nir_capture_ex(c.shader, &key, &part, NULL,
+                                                    &optimized));
+      ASSERT_NE(optimized, nullptr);
+      EXPECT_EQ(fp32(optimized), graphics_kernel ? 4u : 3u);
+      free(part.binary);
+      ralloc_free(optimized);
+      ralloc_free(c.shader);
+   }
+}
+
+/* (x + 0.5) * scale - 1 is infinite for x = 0 and an infinite scale. */
+TEST_F(Fp32Pipe, PixelCenterInfinity)
+{
+   b.fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+   nir_def *x = nir_fadd_imm(&b, nir_u2f32(&b, id), 0.5);
+   output(nir_fadd_imm(&b, nir_fmul(&b, x, input()), -1.0));
+   EXPECT_FALSE(agx_nir_fold_pixel_center(b.shader));
 }
 
 TEST_F(Fp32Pipe, PixelCenter)
