@@ -12584,6 +12584,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    /* Count instructions and register-allocator spill/fill placement. */
    ctx->out->spill_base_B = ctx->spill_base_B;
    ctx->out->ra_spill_ops = 0;
+   ctx->out->loop_ra_spill_ops = 0;
    ctx->out->innermost_loop_ra_spill_ops = 0;
    ctx->out->device_loads = 0;
    ctx->out->shared_loads = 0;
@@ -12597,13 +12598,15 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
 
    unsigned nr_blocks = 0;
    bool *in_innermost_loop = NULL;
+   bool *in_loop = NULL;
    if (ctx->loop_count > 0 && ctx->out->ra_spill_bytes > 0) {
       agx_foreach_block(ctx, block)
          nr_blocks = MAX2(nr_blocks, block->index + 1);
       in_innermost_loop =
          nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
+      in_loop = nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
    }
-   if (in_innermost_loop) {
+   if (in_innermost_loop && in_loop) {
       unsigned *loop_last = rzalloc_array(ctx, unsigned, nr_blocks);
       bool *has_loop_backedge = rzalloc_array(ctx, bool, nr_blocks);
       if (loop_last && has_loop_backedge) {
@@ -12636,6 +12639,12 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
             }
             next_header = h;
          }
+         unsigned loop_end = 0;
+         for (unsigned b = 0; b < nr_blocks; ++b) {
+            if (has_loop_backedge[b])
+               loop_end = MAX2(loop_end, loop_last[b] + 1);
+            in_loop[b] = b < loop_end;
+         }
       }
       ralloc_free(loop_last);
       ralloc_free(has_loop_backedge);
@@ -12645,6 +12654,8 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       const bool innermost =
          in_innermost_loop && block->index < nr_blocks &&
          in_innermost_loop[block->index];
+      const bool looped =
+         in_loop && block->index < nr_blocks && in_loop[block->index];
       agx_foreach_instr_in_block(block, I) {
          stats->instrs++;
          stats->texture_operations += I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -12665,6 +12676,8 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
             if (off.type == AGX_INDEX_IMMEDIATE &&
                 off.value >= ctx->spill_base_B) {
                ctx->out->ra_spill_ops++;
+               if (looped)
+                  ctx->out->loop_ra_spill_ops++;
                if (innermost)
                   ctx->out->innermost_loop_ra_spill_ops++;
             }
@@ -12672,6 +12685,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       }
    }
    ralloc_free(in_innermost_loop);
+   ralloc_free(in_loop);
 
    /* The UVS relocation list, when there is one, follows the main program. */
    const unsigned end = ctx->out->agx3_uvs_reloc_count
@@ -28172,6 +28186,34 @@ agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
 }
 
 bool
+agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
+                                    const struct agx_shader_info *trial)
+{
+   if (!current || !trial)
+      return false;
+
+   const unsigned current_gprs = agx_info_gprs(current);
+   const unsigned trial_gprs = agx_info_gprs(trial);
+   if (current_gprs <= AGX_M5_RT_DEFAULT_REGISTER_BUDGET || !trial_gprs)
+      return false;
+
+   return agx_occupancy_for_register_count(trial_gprs).max_threads >
+             agx_occupancy_for_register_count(current_gprs).max_threads &&
+          trial->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS &&
+          trial->ra_spill_ops <= trial->stats.instrs / 64u &&
+          trial->ra_spill_bytes <= AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B &&
+          trial->spill_base_B <= current->spill_base_B &&
+          trial->stats.texture_operations <=
+             current->stats.texture_operations &&
+          trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
+          trial->shared_loads <= current->shared_loads &&
+          trial->device_loads <=
+             current->device_loads + current->device_loads / 16u &&
+          trial->stats.native <=
+             current->stats.native + current->stats.native / 16u;
+}
+
+bool
 agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                    const struct agx_shader_info *trial)
 {
@@ -29048,6 +29090,52 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                memcpy(buf, refusal, strlen(refusal) + 1);
             break;
          }
+      }
+   }
+
+   /* A kernel that climbed past the default budget may still do better with far
+    * more threads if its allocator spills stay out of loops. One that spills in
+    * loops even now is unlikely to, so skip its trial. */
+   if (compiled && retry_rt_budgets && m5_main &&
+       selected_budget > rt_default_budget &&
+       out->nr_gprs > rt_default_budget &&
+       out->loop_ra_spill_ops < AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS) {
+      struct util_dynarray trial = {0};
+      bool ok = true;
+      if (prefix) {
+         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+         ok = data != NULL;
+         if (ok)
+            memcpy(data, binary->data, prefix);
+      }
+      char refusal[AGX_REFUSAL_SIZE];
+      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      struct agx_shader_info info = initial_out;
+      struct agx_shader_key trial_key = initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      unsigned trial_hoist_dist = 0;
+      ok = ok && agx_compile_function_nir_ex(
+         nir, impl, &trial_key, &trial, &info, &offset, 0,
+         AGX_SAMPLED_CAP_DENSE, AGX_M5_RT_STRAIGHT_SPILL_BUDGET,
+         opt_select_shifted_half, &shifted, 0, false,
+         AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, 0, 0, 0,
+         &trial_hoist_dist, NULL, &snap, NULL);
+      if (ok && agx_m5_rt_straight_spill_worthwhile(out, &info)) {
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+         hoist_max_dist = trial_hoist_dist;
+         selected_budget = AGX_M5_RT_STRAIGHT_SPILL_BUDGET;
+      } else {
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
       }
    }
 

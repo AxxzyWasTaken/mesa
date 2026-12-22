@@ -389,6 +389,7 @@ struct agx_shader_info {
     * explicit scratch below spill_base_B and non-spill TPS reservations). */
    uint32_t spill_base_B;
    uint32_t ra_spill_ops;
+   uint32_t loop_ra_spill_ops;
    uint32_t innermost_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
