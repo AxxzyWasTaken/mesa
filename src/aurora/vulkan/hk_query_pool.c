@@ -760,8 +760,16 @@ hk_queue_query_available_write(struct hk_cmd_buffer *cmd,
     * graphics or compute work behind it, while query commands, timestamps,
     * and events still order after it (hk_sync.h). */
    const uint16_t saved_kind = cmd->sync.kind_override;
-   if (after_gfx)
+   if (after_gfx) {
+      /* An open post-graphics stream may be older than a reset of this query,
+       * which would then erase the write. End it if anything was recorded
+       * after it: the write goes to a new stream, after that work. */
+      if (cmd->current_cs.post_gfx &&
+          hk_sync_post_gfx_precedes_src(cmd, cmd->current_cs.post_gfx,
+                                        HK_SYNC_QUERY_SCOPE))
+         hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
       cmd->sync.kind_override = HK_SYNC_STAMP;
+   }
    hk_queue_write(cmd, hk_query_available_addr(pool, query), value, after_gfx);
    cmd->sync.kind_override = saved_kind;
    if (!pool->handle || vk_command_buffer_has_error(&cmd->vk))
@@ -1805,17 +1813,17 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 
       /* The counters are written by the geometry helpers in the
        * pre-graphics stream of the render that draws. The general compute
-       * stream is not ordered after that stream: it stays open across
-       * render begins and need not wait on later pre-graphics work. On HAL300
-       * (M5 and G18G), publish availability after the helpers in the same
-       * pre-graphics stream, or after the graphics work when the current
-       * render has no such stream (or there is no current render). */
-      if (agx_chip_hal300_path(dev->dev.chip)) {
-         if (cmd->current_cs.gfx && cmd->current_cs.pre_gfx)
-            pre_gfx = true;
-         else
-            graphics = true;
-      }
+       * stream is not ordered after that stream: opened by work recorded
+       * before the render, it stays open across the render and runs ahead of
+       * the helpers. Publish availability after the helpers in the same
+       * pre-graphics stream. Publish it after the graphics work when there is
+       * no such stream, or when the render pass was split: the helpers of
+       * its earlier renders are in streams of their own. */
+      if (cmd->current_cs.pre_gfx && cmd->current_cs.gfx &&
+          cmd->current_cs.gfx == cmd->sync.pass_vdm)
+         pre_gfx = true;
+      else
+         graphics = true;
       break;
    }
 
@@ -1880,7 +1888,7 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       /* Renders of one queue may finish out of order: a query that spans
        * renders keeps the store, which waits on every render before it.
        * Only native AGX3 occlusion pools have a bound availability buffer
-       * (pool->handle, see hk_CreateQueryPool()); M5 transform feedback
+       * (pool->handle, see hk_CreateQueryPool()); transform feedback
        * queries publish after their pre-graphics helpers. */
       if (overlapped) {
          const uint64_t address = hk_query_available_addr(pool, query);

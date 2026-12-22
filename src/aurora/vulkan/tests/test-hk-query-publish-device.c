@@ -11,11 +11,17 @@
  * store has memory scope, on the chips whose strong flush has such a form.
  * Record every kind of query and an event through the API, and look at the
  * record that ends the stream at the moment the store is recorded.
+ *
+ * The flush only covers the stream it is in: also check that the store of a
+ * transform feedback query is in the stream of the geometry helpers that
+ * write its counters, or in one that waits for their render. And if a query
+ * is reset and used again, check that the reset is between the two stores.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_event.h"
 #include "hk_query_pool.h"
+#include "libagx_shaders.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -43,6 +49,14 @@ static uint64_t watch_lo, watch_hi;
 static unsigned stores, unpublished;
 static const char *case_name;
 
+/* The stream of the last watched store, and the last render and the last
+ * compute stream it waits for. A wait covers all streams of a kind before. */
+static const struct hk_cs *store_cs;
+static uint32_t store_after[HK_SYNC_NUM_SQ];
+
+/* The number of the stream of the first watched store. */
+static uint32_t first_store_seq;
+
 /* The last parameters uploaded, which name the targets of a batch of stores
  * (hk_dispatch_imm_writes()). */
 static struct {
@@ -67,8 +81,14 @@ memory_scope_form(void)
 static void
 check_store(const struct hk_cs *cs)
 {
-   stores++;
    CHECK(cs && cs->type == HK_CS_CDM);
+   if (!stores++)
+      first_store_seq = cs->sync.seq;
+   store_cs = cs;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      const struct hk_cs *cut = cs->sync.dep[sq].cut;
+      store_after[sq] = cut ? cut->sync.seq : 0;
+   }
 
    uint8_t want[AGX3_CDM_BARRIER_SIZE], plain[AGX3_CDM_BARRIER_SIZE];
    uint32_t have;
@@ -166,6 +186,8 @@ begin(const char *name)
 {
    case_name = name;
    stores = unpublished = 0;
+   store_cs = NULL;
+   memset(store_after, 0, sizeof(store_after));
    VkCommandBuffer cb;
    const VkCommandBufferAllocateInfo cai = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -182,15 +204,21 @@ begin(const char *name)
 }
 
 static void
-end(VkCommandBuffer cb, unsigned expected)
+finish(VkCommandBuffer cb, unsigned expected)
 {
-   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
    const bool ok = stores == expected && !unpublished;
    printf("%s %-24s %u stores, %u not visible to the host\n",
           ok ? "ok  " : "FAIL", case_name, stores, unpublished);
    failed |= !ok;
    watch_lo = watch_hi = 0;
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+}
+
+static void
+end(VkCommandBuffer cb, unsigned expected)
+{
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   finish(cb, expected);
 }
 
 static VkQueryPool
@@ -280,8 +308,7 @@ check_multiview_statistics(void)
    PROC(DestroyQueryPool)(device, q, NULL);
 }
 
-/* Transform feedback outside a render: in the compute stream, or after the
- * graphics work. */
+/* Transform feedback outside a render: after the graphics work. */
 static void
 check_transform_feedback(void)
 {
@@ -296,26 +323,162 @@ check_transform_feedback(void)
    PROC(DestroyQueryPool)(device, q, NULL);
 }
 
-/* Transform feedback that ends inside its render on HAL300: in the stream of
- * the geometry helpers, before the render. */
+/* Record a draw with a geometry helper: the helper writes the counters ahead
+ * of the render, and the render is not empty. */
 static void
-check_transform_feedback_pre_gfx(void)
+draw_with_helper(struct hk_cmd_buffer *cmd)
 {
-   if (!agx_chip_hal300_path(dev->dev.chip))
-      return;
+   CHECK(hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.gfx, false));
+   libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, watch_hi, 1);
+   cmd->current_cs.gfx->stats.cmds++;
+   CHECK(cmd->current_cs.pre_gfx);
+}
 
-   VkCommandBuffer cb = begin("transform feedback, pre");
+enum xfb_case {
+   /* Compute work recorded before the render leaves its stream open. */
+   XFB_COMPUTE_FIRST = 1 << 0,
+   /* The render pass is split between two draws of the query. */
+   XFB_SPLIT_PASS = 1 << 1,
+   /* The query begins and ends outside the render pass. */
+   XFB_END_OUTSIDE = 1 << 2,
+};
+
+/* A transform feedback query whose counters are written by the geometry
+ * helpers of a render. The availability store must follow all of them: the
+ * host may read the counters as soon as it sees the store. */
+static void
+check_transform_feedback_order(const char *name, unsigned flags)
+{
+   VkCommandBuffer cb = begin(name);
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
    VkQueryPool q = query_pool(VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, 0);
+   if (flags & XFB_COMPUTE_FIRST) {
+      work(cb);
+      CHECK(cmd->current_cs.cs);
+   }
+   const struct hk_cs *compute = cmd->current_cs.cs;
+
+   if (flags & XFB_END_OUTSIDE)
+      PROC(CmdBeginQueryIndexedEXT)(cb, q, 0, 0, 0);
    begin_rendering(cb, 0);
-   PROC(CmdBeginQueryIndexedEXT)(cb, q, 0, 0, 0);
-   /* The streams a draw with a geometry helper would open. */
-   CHECK(hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.gfx, false));
-   CHECK(hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true));
-   PROC(CmdEndQueryIndexedEXT)(cb, q, 0, 0);
-   CHECK(stores == 1);
+   if (!(flags & XFB_END_OUTSIDE))
+      PROC(CmdBeginQueryIndexedEXT)(cb, q, 0, 0, 0);
+
+   const unsigned renders = flags & XFB_SPLIT_PASS ? 2 : 1;
+   const struct hk_cs *helpers[2];
+   uint32_t helpers_seq[2], render_seq[2];
+   for (unsigned i = 0; i < renders; ++i) {
+      if (i)
+         hk_cmd_buffer_end_graphics(cmd);
+      CHECK(!cmd->current_cs.pre_gfx);
+      draw_with_helper(cmd);
+      helpers[i] = cmd->current_cs.pre_gfx;
+      helpers_seq[i] = helpers[i]->sync.seq;
+      render_seq[i] = cmd->current_cs.gfx->sync.seq;
+   }
+
+   if (!(flags & XFB_END_OUTSIDE))
+      PROC(CmdEndQueryIndexedEXT)(cb, q, 0, 0);
    PROC(CmdEndRendering)(cb);
-   end(cb, 1);
+   if (flags & XFB_END_OUTSIDE)
+      PROC(CmdEndQueryIndexedEXT)(cb, q, 0, 0);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   /* In the stream of the helpers, or in one that waits for it or for its
+    * render, which waits for it. */
+   for (unsigned i = 0; i < renders; ++i) {
+      if (store_cs == helpers[i] ||
+          store_after[HK_SYNC_CDM] >= helpers_seq[i] ||
+          store_after[HK_SYNC_VDM] >= render_seq[i])
+         continue;
+      fprintf(stderr, "  %s: available in %s, not ordered after render %u\n",
+              name,
+              store_cs == compute ? "the compute stream before the render"
+              : store_cs == helpers[renders - 1]
+                 ? "the stream of the last helpers"
+                 : "another stream",
+              i);
+      failed = true;
+   }
+   finish(cb, 1);
+   PROC(DestroyQueryPool)(device, q, NULL);
+}
+
+enum reuse_case {
+   /* The first use of the query is around a render, not empty. */
+   REUSE_AFTER_RENDER = 1 << 0,
+   /* Another query of the pool is reset and used. */
+   REUSE_OTHER_QUERY = 1 << 1,
+   /* The second use is in a render, not empty. */
+   REUSE_IN_RENDER = 1 << 2,
+};
+
+/* A query reset and used again in one command buffer. Its second store must
+ * follow the reset: erased by it, the query never becomes available, and
+ * whoever waits for it hangs. The first store must precede the reset: the
+ * query would be available before its second use ends. */
+static void
+check_reset_reuse(VkQueryType type, unsigned flags)
+{
+   const bool xfb = type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+   char name[64];
+   snprintf(name, sizeof(name), "%s%s, reset%s%s", xfb ? "feedback" : "stats",
+            flags & REUSE_AFTER_RENDER ? ", render" : "",
+            flags & REUSE_OTHER_QUERY ? ", other" : "",
+            flags & REUSE_IN_RENDER ? ", render" : "");
+   VkCommandBuffer cb = begin(name);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   VkQueryPool q = query_pool(
+      type,
+      xfb ? 0 : VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
+   PROC(CmdResetQueryPool)(cb, q, 0, 4);
+
+   const struct hk_cs *reset = NULL;
+   uint32_t reset_seq = 0, reset_after = 0;
+   for (unsigned use = 0; use < 2; ++use) {
+      const uint32_t query = use && (flags & REUSE_OTHER_QUERY) ? 1 : 0;
+      if (use) {
+         PROC(CmdResetQueryPool)(cb, q, query, 1);
+         reset = cmd->current_cs.cs;
+         CHECK(reset);
+         const struct hk_cs *cut = reset->sync.dep[HK_SYNC_CDM].cut;
+         reset_seq = reset->sync.seq;
+         reset_after = cut ? cut->sync.seq : 0;
+      }
+
+      if (use && (flags & REUSE_IN_RENDER))
+         begin_rendering(cb, 0);
+      if (xfb)
+         PROC(CmdBeginQueryIndexedEXT)(cb, q, query, 0, 0);
+      else
+         PROC(CmdBeginQuery)(cb, q, query, 0);
+
+      if (use && (flags & REUSE_IN_RENDER)) {
+         draw_with_helper(cmd);
+      } else if (!use && (flags & REUSE_AFTER_RENDER)) {
+         begin_rendering(cb, 0);
+         draw_with_helper(cmd);
+         PROC(CmdEndRendering)(cb);
+      }
+
+      if (xfb)
+         PROC(CmdEndQueryIndexedEXT)(cb, q, query, 0);
+      else
+         PROC(CmdEndQuery)(cb, q, query);
+      if (use && (flags & REUSE_IN_RENDER))
+         PROC(CmdEndRendering)(cb);
+   }
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   if (store_cs != reset && store_after[HK_SYNC_CDM] < reset_seq) {
+      fprintf(stderr, "  %s: the reset may erase the second store\n", name);
+      failed = true;
+   }
+   if (!(flags & REUSE_OTHER_QUERY) && first_store_seq > reset_after) {
+      fprintf(stderr, "  %s: the first store may follow the reset\n", name);
+      failed = true;
+   }
+   finish(cb, 2);
    PROC(DestroyQueryPool)(device, q, NULL);
 }
 
@@ -518,7 +681,24 @@ main(void)
    check_graphics_statistics();
    check_multiview_statistics();
    check_transform_feedback();
-   check_transform_feedback_pre_gfx();
+   check_transform_feedback_order("feedback", 0);
+   check_transform_feedback_order("compute, feedback", XFB_COMPUTE_FIRST);
+   check_transform_feedback_order("compute, feedback, end",
+                                  XFB_COMPUTE_FIRST | XFB_END_OUTSIDE);
+   check_transform_feedback_order("feedback, split pass", XFB_SPLIT_PASS);
+   check_transform_feedback_order("compute, split pass",
+                                  XFB_COMPUTE_FIRST | XFB_SPLIT_PASS);
+   const VkQueryType reused[] = {
+      VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT,
+      VK_QUERY_TYPE_PIPELINE_STATISTICS,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(reused); ++i) {
+      check_reset_reuse(reused[i], 0);
+      check_reset_reuse(reused[i], REUSE_OTHER_QUERY);
+      check_reset_reuse(reused[i], REUSE_AFTER_RENDER);
+      check_reset_reuse(reused[i], REUSE_AFTER_RENDER | REUSE_OTHER_QUERY);
+      check_reset_reuse(reused[i], REUSE_AFTER_RENDER | REUSE_IN_RENDER);
+   }
    if (has_as)
       check_acceleration_structure_size();
    check_event();
