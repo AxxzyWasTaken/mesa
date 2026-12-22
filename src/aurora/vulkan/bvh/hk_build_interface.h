@@ -174,19 +174,29 @@ TYPE(hk_agx3_retained_job, 4);
 
 /* Written by the prepare phase in encode scratch, read by refit encoding. */
 struct hk_agx3_refit_state {
-   /* Refit encoding dispatch (VkDispatchIndirectCommand, workgroups of
-    * HK_AGX3_NODE_JOBS_PER_GROUP jobs). */
+   /* Refit encoding, in workgroups of HK_AGX3_NODE_JOBS_PER_GROUP jobs. The
+    * encoder bounds its workgroup index by the first word; an indirect launch
+    * takes its size from HK_AGX3_REFIT_GRID_ENCODE. */
    uint32_t dispatch[3];
    uint32_t job_count;
    /* Retained jobs this update encodes from. */
    uint64_t retained;
-   /* Refit propagation dispatch, one thread per job. */
-   uint32_t propagate[3];
    uint32_t end_slot;
+   uint32_t padding;
 };
 
-#define HK_AGX3_REFIT_PROPAGATE_DISPATCH 24u /* bytes into hk_agx3_refit_state */
 #define HK_AGX3_REFIT_GROUP_SIZE 64u
+#define HK_AGX3_REFIT_ENCODE_GROUP_SIZE (8u * HK_AGX3_NODE_JOBS_PER_GROUP)
+/* The refit dispatches the GPU sizes, each the launch geometry an
+ * indirect-local compute launch consumes as it is: six words, the global
+ * thread counts and then the workgroup size. Prepare writes one for encoding,
+ * one for propagation and one per level after the node statuses in encode
+ * scratch; the direct encoder's grid pass writes its own. */
+#define HK_AGX3_REFIT_GRID_BYTES 24u
+#define HK_AGX3_REFIT_GRID_ENCODE 0u
+#define HK_AGX3_REFIT_GRID_PROPAGATE 1u
+#define HK_AGX3_REFIT_GRID_LEVEL 2u
+#define HK_AGX3_REFIT_GRID_COUNT (HK_AGX3_REFIT_GRID_LEVEL + HK_AGX3_REFIT_LEVELS)
 /* Single-workgroup fused inner-level + envelope pass (bvh/agx3_refit.comp). */
 #define HK_AGX3_REFIT_TOP_GROUP_SIZE 256u
 #define HK_AGX3_REFIT_TOP_KEEP_RETAINED 1u
@@ -255,9 +265,9 @@ struct hk_agx3_refit_args {
     * plan job's first child offset or position, then its retained id, in
     * the node statuses, which node encoding has finished with. */
    REF(uint32_t) status;
-   /* Prepare: the level dispatches (VkDispatchIndirectCommands, workgroups
-    * of HK_AGX3_REFIT_GROUP_SIZE / 8 jobs) to write. */
-   VOID_REF levels;
+   /* Prepare: the HK_AGX3_REFIT_GRID_COUNT launch geometries to write, or
+    * zero when the update dispatches nothing indirectly. */
+   VOID_REF grids;
    /* Prepare and propagate: the levels the update encodes by level; inner:
     * the level to encode. */
    uint32_t level;
@@ -519,7 +529,8 @@ TYPE(hk_agx3_refit_direct_task, 8);
 struct hk_agx3_refit_direct_grid_args {
    REF(hk_agx3_refit_direct_task) tasks;
    REF(uint32_t) group_ends;
-   VOID_REF dispatch;
+   /* The batch's launch geometry (HK_AGX3_REFIT_GRID_BYTES) to write. */
+   VOID_REF grid;
    uint32_t count;
    uint32_t padding;
 };

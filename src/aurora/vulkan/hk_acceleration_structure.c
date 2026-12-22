@@ -30,6 +30,7 @@
 #include "util/hash_table.h"
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "hk_gen1_rt_indirect_contract.h"
+#include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/libagx/gen1_as.h"
 #include "util/u_debug.h"
@@ -869,6 +870,13 @@ static_assert(HK_AGX3_GEN1_AABB_RECORD_B == HK_AGX3_AS_SLOT_B,
 static_assert(HK_AGX3_GEN1_IMAGE_ALIGN == 16384, "GEN1 image alignment");
 static_assert(HK_AGX3_GEN1_NODE_GROUP_LANES == 8 * HK_AGX3_NODE_JOBS_PER_GROUP,
               "GEN1 encoder workgroup");
+static_assert(HK_AGX3_REFIT_GRID_BYTES == AGX3_G17P_INDIRECT_GEOMETRY_SIZE &&
+              HK_AGX3_REFIT_GRID_COUNT * HK_AGX3_REFIT_GRID_BYTES == 18 * 24 &&
+              HK_AGX3_REFIT_ENCODE_GROUP_SIZE == HK_AGX3_GEN1_NODE_GROUP_LANES,
+              "GEN1 refit launch geometries, sized in hk_agx3_as_layout.h");
+static_assert(sizeof(struct hk_agx3_refit_state) == 32 &&
+              sizeof(struct hk_agx3_refit_state) <= HK_AGX3_GEN1_PLAN_TAIL_B,
+              "GEN1 refit state fits the plan state it replaces");
 static_assert(sizeof(struct hk_agx3_refit_args) == 152 &&
               sizeof(struct hk_agx3_refit_args) % 8 == 0,
               "GEN1 refit task ABI");
@@ -2511,8 +2519,8 @@ hk_agx3_fill_refit_args(struct hk_cmd_buffer *cmd, struct hk_device *dev,
                          state->build_info->dstAccelerationStructure,
       .slot_bias = hk_gen1_as_slot_bias(dev, dst),
       .status = encode + layout.node_status,
-      .levels = (prepare && layout.node_bound && !fused_all)
-                   ? encode + layout.refit_levels : 0,
+      .grids = (prepare && layout.node_bound && !fused_all)
+                  ? encode + layout.refit_grids : 0,
       .level = level,
       .no_leaves = prepare && hk_agx3_refit_skips_leaves(dev, state),
    };
@@ -2531,6 +2539,15 @@ hk_agx3_fill_refit_args(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    }
    *threads_out = count;
    return true;
+}
+
+/* The launch geometry prepare wrote at `index` (HK_AGX3_REFIT_GRID_*). */
+static uint64_t
+hk_agx3_refit_grid_addr(const struct hk_agx3_as_layout *layout, uint64_t encode,
+                        unsigned index)
+{
+   assert(index < HK_AGX3_REFIT_GRID_COUNT);
+   return encode + layout->refit_grids + index * HK_AGX3_REFIT_GRID_BYTES;
 }
 
 /* Run refit phase `phase`; `level` is hk_agx3_refit_args.level. */
@@ -2572,17 +2589,18 @@ hk_agx3_refit_phase(VkCommandBuffer commandBuffer,
    vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    vk_common_CmdPushConstants(commandBuffer, pipeline_layout,
       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
-   if (phase == HK_AGX3_REFIT_PROPAGATE)
-      hk_cmd_dispatch_indirect_addr(commandBuffer, args.refit +
-                                    HK_AGX3_REFIT_PROPAGATE_DISPATCH);
-   else if (phase == HK_AGX3_REFIT_INNER) {
+   if (phase == HK_AGX3_REFIT_PROPAGATE || phase == HK_AGX3_REFIT_INNER) {
       struct hk_agx3_as_layout layout;
       hk_gen1_as_layout_init(state->leaf_node_count, &layout);
       const uint64_t scratch = state->build_info->scratchData.deviceAddress;
       const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                         sizeof(struct vk_ir_header), UINT64_C(8));
-      hk_cmd_dispatch_indirect_addr(commandBuffer, encode + layout.refit_levels +
-                                    level * 12);
+      hk_cmd_dispatch_indirect_local_addr(
+         commandBuffer,
+         hk_agx3_refit_grid_addr(&layout, encode,
+                                 phase == HK_AGX3_REFIT_INNER
+                                    ? HK_AGX3_REFIT_GRID_LEVEL + level
+                                    : HK_AGX3_REFIT_GRID_PROPAGATE));
    } else
       hk_cmd_dispatch_unaligned(commandBuffer, count, 1, 1);
 }
@@ -3094,7 +3112,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    bool any_batch_direct_grid = false;
    struct agx_ptr direct_upload[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
    uint64_t direct_ends_gpu[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
-   uint64_t direct_dispatch_gpu[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   uint64_t direct_grid_gpu[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
 
    for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
       batch_direct[m] =
@@ -3108,9 +3126,9 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       const uint64_t direct_geoms_bytes =
          direct_total_geoms[m] * sizeof(struct vk_bvh_geometry_data);
       const uint64_t direct_ends_bytes = (uint64_t)direct_count[m] * sizeof(uint32_t);
-      const uint64_t direct_dispatch_off =
+      const uint64_t direct_grid_off =
          ALIGN_POT(direct_tasks_bytes + direct_geoms_bytes + direct_ends_bytes, UINT64_C(16));
-      const uint64_t direct_upload_bytes = direct_dispatch_off + 16u;
+      const uint64_t direct_upload_bytes = direct_grid_off + HK_AGX3_REFIT_GRID_BYTES;
       if (direct_total_groups[m] > max_wg_x || direct_upload_bytes > UINT32_MAX) {
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto out;
@@ -3130,7 +3148,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                       direct_geoms_bytes);
       const uint64_t geoms_gpu_base = direct_upload[m].gpu + direct_tasks_bytes;
       direct_ends_gpu[m] = geoms_gpu_base + direct_geoms_bytes;
-      direct_dispatch_gpu[m] = direct_upload[m].gpu + direct_dispatch_off;
+      direct_grid_gpu[m] = direct_upload[m].gpu + direct_grid_off;
       uint32_t t_idx = 0;
       uint32_t g_idx = 0;
       uint32_t cursor = 0;
@@ -3199,7 +3217,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             const struct hk_agx3_refit_direct_grid_args grid_args = {
                .tasks = direct_upload[m].gpu,
                .group_ends = direct_ends_gpu[m],
-               .dispatch = direct_dispatch_gpu[m],
+               .grid = direct_grid_gpu[m],
                .count = direct_count[m],
             };
             vk_common_CmdPushConstants(commandBuffer, grid_layout,
@@ -3362,8 +3380,8 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             }
          }
       }
-      /* Synchronize indirect dispatch commands when either unfused updates or
-       * the exact batched direct-refit grid pass wrote indirect args. */
+      /* Synchronize launch geometries when either unfused updates' prepare or
+       * the exact batched direct-refit grid pass wrote them. */
       const bool need_indirect = any_unfused || any_batch_direct_grid;
       vk_common_CmdPipelineBarrier(
          commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -3483,7 +3501,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             bound_encode = SINGLE_ENCODE_COUNT;
             vk_common_CmdPushConstants(commandBuffer, direct_layout,
                VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            hk_cmd_dispatch_indirect_addr(commandBuffer, direct_dispatch_gpu[m]);
+            hk_cmd_dispatch_indirect_local_addr(commandBuffer, direct_grid_gpu[m]);
          }
       }
       for (uint32_t i = 0; i < build_count; ++i) {
@@ -3570,7 +3588,9 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                commandBuffer,
                hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
          else
-            hk_cmd_dispatch_indirect_addr(commandBuffer, encode + layout.state);
+            hk_cmd_dispatch_indirect_local_addr(
+               commandBuffer,
+               hk_agx3_refit_grid_addr(&layout, encode, HK_AGX3_REFIT_GRID_ENCODE));
       }
    }
    vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

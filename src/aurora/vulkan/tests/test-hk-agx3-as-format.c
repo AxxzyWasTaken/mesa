@@ -312,10 +312,15 @@ check_layout(enum hk_agx3_as_format format, uint32_t leaves,
    /* The plan writes the indirect encode dispatch after its state. */
    assert(l->node_status == l->state + 48);
    assert(l->envelope_status == l->node_status + nodes * 4);
-   const uint64_t refit_levels = (l->envelope_status + 4 + 7) & ~7u;
-   assert(l->refit_levels == refit_levels);
-   assert(l->encode_bytes == refit_levels +
-          (format == HK_AGX3_AS_FORMAT_GEN1 ? 16 * 12 : 0));
+   const uint64_t refit_grids = (l->envelope_status + 4 + 7) & ~7u;
+   assert(l->refit_grids == refit_grids);
+   /* Encode, propagate and HK_AGX3_REFIT_LEVELS level launches, each a
+    * six-word geometry. */
+   static_assert(HK_AGX3_REFIT_GRID_BYTES == 24 && HK_AGX3_REFIT_GRID_ENCODE == 0 &&
+                 HK_AGX3_REFIT_GRID_PROPAGATE == 1 && HK_AGX3_REFIT_GRID_LEVEL == 2 &&
+                 HK_AGX3_REFIT_GRID_COUNT == 18, "refit launch geometries");
+   assert(l->encode_bytes == refit_grids +
+          (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0));
    assert(l->as_bytes == slots * HK_AGX3_AS_SLOT_B + 184 +
           (format == HK_AGX3_AS_FORMAT_M5 ? 16 : 0) +
                             (align == 16384 ? 0 : align - 1));

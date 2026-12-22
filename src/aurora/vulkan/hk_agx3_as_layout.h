@@ -12,9 +12,8 @@
  * All offsets are relative to the first byte after vk_ir_header. */
 struct hk_agx3_as_layout {
    uint32_t nodes, jobs, envelope, state, node_status, envelope_status;
-   /* An update's dispatches of inner jobs, one per level (see
-    * HK_AGX3_REFIT_LEVELS). */
-   uint32_t refit_levels;
+   /* An update's indirect launch geometries (see HK_AGX3_REFIT_GRID_COUNT). */
+   uint32_t refit_grids;
    uint32_t encode_bytes, node_bound, slot_bound;
    uint64_t as_bytes;
 };
@@ -45,17 +44,18 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
    const uint64_t state = envelope + 48;
    /* GEN1 keeps the indirect encode arguments after the plan state. */
    const uint64_t status = state + hk_agx3_as_plan_tail(format);
-   const uint64_t refit_levels = (status + nodes * 4 + 4 + 7) & ~UINT64_C(7);
-   /* GEN1's current refit uses per-level dispatches. The M5 backend keeps
-    * its independent IR-topology refit and needs no level-dispatch tail. */
-   const uint64_t end = refit_levels +
-      (format == HK_AGX3_AS_FORMAT_GEN1 ? 16 * 12 : 0);
+   const uint64_t refit_grids = (status + nodes * 4 + 4 + 7) & ~UINT64_C(7);
+   /* GEN1's refit launches its encode, propagate and level passes from
+    * 24-byte geometries that prepare writes here. The M5 backend keeps its
+    * independent IR-topology refit and needs no such tail. */
+   const uint64_t end = refit_grids +
+      (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0);
    if (nodes > UINT32_MAX / 8 || slots > UINT32_MAX || end > UINT32_MAX)
       return false;
    *out = (struct hk_agx3_as_layout){
       .nodes = 0, .jobs = jobs, .envelope = envelope, .state = state,
       .node_status = status, .envelope_status = status + nodes * 4,
-      .refit_levels = refit_levels,
+      .refit_grids = refit_grids,
       .encode_bytes = end, .node_bound = nodes, .slot_bound = slots,
       .as_bytes = slots * HK_AGX3_AS_SLOT_B + 184 + metadata +
                   (alignment == HK_AGX3_GEN1_IMAGE_ALIGN ? 0 : alignment - 1),
