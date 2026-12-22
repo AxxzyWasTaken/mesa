@@ -3622,12 +3622,53 @@ m5_deref_is_rq_intrinsic_target(const nir_src *src)
           src == &nir_instr_as_intrinsic(u)->src[0];
 }
 
+/* The index of the query whose hardware interval @instr begins, uses or ends,
+ * or -1. */
+static int
+m5_hw_rq_index(nir_instr *instr, struct hash_table *var_idx_ht)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return -1;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_rq_initialize &&
+       !m5_rq_intr_uses_hw(intr))
+      return -1;
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = d ? nir_deref_instr_get_variable(d) : NULL;
+   struct hash_entry *e = var ? _mesa_hash_table_search(var_idx_ht, var) : NULL;
+   return e ? (int)(uintptr_t)e->data - 1 : -1;
+}
+
+/* Whether the rq_* operation @instr starts its query variable afresh.
+ * Initializing one element of an array says nothing about the others, unless it
+ * is the only one that proceeds. */
+static bool
+m5_instr_replaces_query(nir_instr *instr, bool is_array,
+                        const nir_def *single_idx)
+{
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_rq_initialize)
+      return false;
+   if (!is_array)
+      return true;
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   return single_idx && d->deref_type == nir_deref_type_array &&
+          d->arr.index.ssa == single_idx;
+}
+
 /* Populate @overlap_ht with each ray-query variable that may have an active
  * hardware traversal interval overlapping with another query (or with another
  * element of itself, for array ray queries without a single invariant proceed
  * index). With multiple queries, post-traversal committed loads read per-query
  * NIR variables and do not occupy the M5 hardware intersector
- * (s3/s10). Returns true if any query may overlap. */
+ * (s3/s10). Returns true if any query may overlap.
+ *
+ * A query holds the intersector from its launch to its last hardware use.
+ * rq_initialize only records the ray and rq_proceed launches it, so a query
+ * that has been initialized but has not proceeded holds nothing. (An eager
+ * launch at rq_initialize has no other query operation before its rq_proceed.)
+ * The intersector state and hw_owner are per lane, so paths of a single lane
+ * are all that matter. */
 static bool
 m5_analyze_hw_ray_query_overlaps(nir_shader *shader,
                                  struct hash_table *overlap_ht)
@@ -3753,6 +3794,7 @@ m5_analyze_hw_ray_query_overlaps(nir_shader *shader,
       BITSET_WORD *live_out = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
       BITSET_WORD *live = rzalloc_array(mem_ctx, BITSET_WORD, words);
 
+      /* Backward: queries with a hardware use still to come. */
       bool changed;
       do {
          changed = false;
@@ -3764,27 +3806,14 @@ m5_analyze_hw_ray_query_overlaps(nir_shader *shader,
             }
             __bitset_copy(live_out + block->index * words, live, words);
             nir_foreach_instr_reverse(instr, block) {
-               if (instr->type != nir_instr_type_intrinsic)
+               int q = m5_hw_rq_index(instr, var_idx_ht);
+               if (q < 0)
                   continue;
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic != nir_intrinsic_rq_initialize &&
-                   !m5_rq_intr_uses_hw(intr))
-                  continue;
-               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-               nir_variable *var = d ? nir_deref_instr_get_variable(d) : NULL;
-               struct hash_entry *e =
-                  var ? _mesa_hash_table_search(var_idx_ht, var) : NULL;
-               if (!e)
-                  continue;
-               unsigned q = (unsigned)(uintptr_t)e->data - 1u;
-               if (intr->intrinsic == nir_intrinsic_rq_initialize) {
-                  if (!is_array[q] ||
-                      (single_idx[q] && d->deref_type == nir_deref_type_array &&
-                       d->arr.index.ssa == single_idx[q]))
-                     BITSET_CLEAR(live, q);
-               } else {
+               if (m5_instr_replaces_query(instr, is_array[q], single_idx[q]))
+                  BITSET_CLEAR(live, q);
+               else if (nir_instr_as_intrinsic(instr)->intrinsic !=
+                        nir_intrinsic_rq_initialize)
                   BITSET_SET(live, q);
-               }
             }
             BITSET_WORD *lin = live_in + block->index * words;
             if (!bitset_words_equal(live, lin, words)) {
@@ -3794,40 +3823,68 @@ m5_analyze_hw_ray_query_overlaps(nir_shader *shader,
          }
       } while (changed);
 
-      unsigned entry_bits = 0;
-      BITSET_WORD *entry_live = live_in + nir_start_block(impl)->index * words;
-      for (unsigned w = 0; w < words; ++w)
-         entry_bits += util_bitcount(entry_live[w]);
-      if (entry_bits > 1)
-         __bitset_or(overlaps, overlaps, entry_live, words);
+      /* Forward: queries that may have launched since their initialize. The
+       * last pass changes nothing, so it leaves the final state in front of
+       * each operation in launched_at. */
+      unsigned nr_ops = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            nr_ops += m5_hw_rq_index(instr, var_idx_ht) >= 0;
+      }
+      BITSET_WORD *launched_in =
+         rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+      BITSET_WORD *launched_at =
+         rzalloc_array(mem_ctx, BITSET_WORD, nr_ops * words);
+      BITSET_WORD *launched = rzalloc_array(mem_ctx, BITSET_WORD, words);
+      do {
+         changed = false;
+         unsigned op = 0;
+         nir_foreach_block(block, impl) {
+            __bitset_copy(launched, launched_in + block->index * words, words);
+            nir_foreach_instr(instr, block) {
+               int q = m5_hw_rq_index(instr, var_idx_ht);
+               if (q < 0)
+                  continue;
+               __bitset_copy(launched_at + op++ * words, launched, words);
+               if (m5_instr_replaces_query(instr, is_array[q], single_idx[q]))
+                  BITSET_CLEAR(launched, q);
+               else if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                        nir_intrinsic_rq_proceed)
+                  BITSET_SET(launched, q);
+            }
+            for (unsigned si = 0; si < 2; ++si) {
+               nir_block *succ = block->successors[si];
+               if (!succ || succ == impl->end_block)
+                  continue;
+               BITSET_WORD *sin = launched_in + succ->index * words;
+               for (unsigned w = 0; w < words; ++w) {
+                  if (launched[w] & ~sin[w]) {
+                     sin[w] |= launched[w];
+                     changed = true;
+                  }
+               }
+            }
+         }
+      } while (changed);
 
+      unsigned op = nr_ops;
       nir_foreach_block_reverse(block, impl) {
          __bitset_copy(live, live_out + block->index * words, words);
          nir_foreach_instr_reverse(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
+            int q = m5_hw_rq_index(instr, var_idx_ht);
+            if (q < 0)
                continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_rq_initialize &&
-                !m5_rq_intr_uses_hw(intr))
-               continue;
-            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-            nir_variable *var = d ? nir_deref_instr_get_variable(d) : NULL;
-            struct hash_entry *e =
-               var ? _mesa_hash_table_search(var_idx_ht, var) : NULL;
-            if (!e)
-               continue;
-            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
-            if (intr->intrinsic == nir_intrinsic_rq_initialize) {
-               if (!is_array[q] ||
-                   (single_idx[q] && d->deref_type == nir_deref_type_array &&
-                    d->arr.index.ssa == single_idx[q]))
+            const BITSET_WORD *held = launched_at + --op * words;
+            if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_rq_initialize) {
+               if (m5_instr_replaces_query(instr, is_array[q], single_idx[q]))
                   BITSET_CLEAR(live, q);
-            } else {
-               BITSET_SET(live, q);
+               continue;
             }
+            BITSET_SET(live, q);
             bool any_other = false;
             for (unsigned w = 0; w < words; ++w) {
-               BITSET_WORD others = live[w];
+               BITSET_WORD others = live[w] & held[w];
                if (w == BITSET_BITWORD(q))
                   others &= ~BITSET_BIT(q);
                if (others) {
@@ -3839,6 +3896,7 @@ m5_analyze_hw_ray_query_overlaps(nir_shader *shader,
                BITSET_SET(overlaps, q);
          }
       }
+      assert(op == 0);
    }
 
    bool any_overlap = false;

@@ -618,6 +618,14 @@ store_committed_t(nir_builder *b, nir_def *rq, unsigned slot)
                     .align_mul = 4);
 }
 
+static void
+store_proceed(nir_builder *b, nir_def *rq, unsigned slot)
+{
+   nir_store_global(b, nir_b2i32(b, nir_rq_proceed(b, 1, rq)),
+                    nir_imm_int64(b, 0x200000000ull + 4 * slot),
+                    .align_mul = 4);
+}
+
 static nir_def *
 opaque_condition(nir_builder *b, unsigned slot)
 {
@@ -627,15 +635,18 @@ opaque_condition(nir_builder *b, unsigned slot)
 }
 
 /* Two scalar queries around a loop: they share a state only when no value of
- * one can be read after the other's initialize, back edge included. */
+ * one can be read after the other's initialize, back edge included. They need
+ * the software traversal only when one launches while the other is suspended:
+ * a query that is initialized but has not proceeded holds no hardware. */
 static bool
 check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
 {
    static const char *const names[] = {
       "live across loop", "live across back edge", "disjoint in loop",
-      "read after second initialize",
+      "read after second initialize", "suspended across loop",
+      "suspended across back edge",
    };
-   const bool hw_overlap = which == 0 || which == 1;
+   const bool hw_overlap = which == 4 || which == 5;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_loop_liveness");
    b.shader->info.workgroup_size[0] = 32;
@@ -646,15 +657,18 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
    nir_def *q1 = new_query(&b, "q1");
    nir_def *q2 = new_query(&b, "q2");
 
-   if (which == 0)
+   if (which == 0 || which == 4)
       init(&b, q1, as);
-   if (which == 1)
+   if (which == 4)
+      store_proceed(&b, q1, 2);
+   if (which == 1 || which == 5)
       init(&b, q2, as);
    nir_loop *loop = nir_push_loop(&b);
    {
       nir_break_if(&b, opaque_condition(&b, 0));
       switch (which) {
       case 0:
+      case 4:
          init(&b, q2, as);
          proceed_all(&b, q2);
          store_committed_t(&b, q2, 0);
@@ -683,10 +697,16 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
          store_committed_t(&b, q2, 1);
          store_committed_t(&b, q1, 0);
          break;
+      case 5:
+         init(&b, q1, as);
+         proceed_all(&b, q1);
+         store_committed_t(&b, q1, 0);
+         store_proceed(&b, q2, 1);
+         break;
       }
    }
    nir_pop_loop(&b, loop);
-   if (which == 0) {
+   if (which == 0 || which == 4) {
       proceed_all(&b, q1);
       store_committed_t(&b, q1, 1);
    }
@@ -704,11 +724,84 @@ check_loop_liveness(const struct hk_m5_rt_hw_config *hw, unsigned which)
    }
    nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(b.shader))
       stacks += var->name && strstr(var->name, "_stack") != NULL;
-   CHECK(launches == 2);
+   CHECK(launches == (which == 4 ? 3u : 2u));
    if (stacks != (hw_overlap ? 2u : 0u)) {
       fprintf(stderr, "%s: %u software stacks\n", names[which], stacks);
       return false;
    }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* Four queries initialized together, with every result read at the end. When
+ * they traverse one after another only one ever holds the intersector, so none
+ * needs a software traversal, its 384-byte stack or an owner check. When each
+ * odd query traverses inside its neighbour's loop, all of them do. */
+static bool
+check_initialized_early(const struct hk_m5_rt_hw_config *hw, bool nested)
+{
+   static const char *const names[] = {"q0", "q1", "q2", "q3"};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5_rq_initialized_early");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q[ARRAY_SIZE(names)];
+   for (unsigned i = 0; i < ARRAY_SIZE(names); ++i)
+      q[i] = new_query(&b, names[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(names); ++i)
+      init(&b, q[i], as);
+   for (unsigned i = 0; i < ARRAY_SIZE(names); i += 2) {
+      if (nested) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q[i])));
+         proceed_all(&b, q[i + 1]);
+         nir_pop_loop(&b, loop);
+      } else {
+         proceed_all(&b, q[i]);
+         proceed_all(&b, q[i + 1]);
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(names); ++i)
+      store_committed_t(&b, q[i], i);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after early initialize lowering");
+   unsigned launches = 0, stacks = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         launches += instr->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(instr)->intrinsic ==
+                        nir_intrinsic_intersect_ray_agx;
+      }
+   }
+   nir_foreach_function_temp_variable(var, b.impl)
+      stacks += var->name && strstr(var->name, "_stack") != NULL;
+   CHECK(launches == ARRAY_SIZE(names));
+   CHECK(stacks == (nested ? ARRAY_SIZE(names) : 0));
+
+   b.shader->info.ray_queries = 0;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .reserved_preamble = 40,
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   printf("four queries initialized early (%s): %u bytes, %u regs, "
+          "%u spill ops, %u B scratch\n",
+          nested ? "nested" : "sequential", out.info.binary_size,
+          out.info.nr_gprs, out.info.ra_spill_ops, out.info.scratch_size);
+   if (!nested)
+      CHECK(out.info.scratch_size == 0 && out.info.ra_spill_ops == 0);
+   else
+      CHECK(out.info.scratch_size >= ARRAY_SIZE(names) * 384);
+   free(out.binary);
    ralloc_free(b.shader);
    return true;
 }
@@ -4626,6 +4719,7 @@ check_hw_single_proceed_array(const struct hk_m5_rt_hw_config *hw,
    if (with_overlap) {
       q_other = new_query(&b, "q_other");
       init(&b, q_other, as);
+      store_proceed(&b, q_other, 1);
    }
 
    nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
@@ -4713,11 +4807,15 @@ check_hw_per_query_overlap(const struct hk_m5_rt_hw_config *hw)
    nir_def *q2 = new_query(&b, "q2");
    nir_def *q3 = new_query(&b, "q3");
 
-   /* q1 and q2 overlap on HW. */
+   /* q1 and q2 overlap on HW: q2 traverses while q1 is suspended. */
    init(&b, q1, as);
    init(&b, q2, as);
-   proceed_all(&b, q1);
-   proceed_all(&b, q2);
+   nir_loop *q1_loop = nir_push_loop(&b);
+   {
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q1)));
+      proceed_all(&b, q2);
+   }
+   nir_pop_loop(&b, q1_loop);
    nir_def *t1 = nir_rq_load(&b, 1, 32, q1, .committed = true,
                              .ray_query_value = nir_ray_query_value_intersection_t);
    nir_def *t2 = nir_rq_load(&b, 1, 32, q2, .committed = true,
@@ -4848,6 +4946,9 @@ main(void)
              check_coalesced_opaque(&hw) &&
              check_loop_liveness(&hw, 0) && check_loop_liveness(&hw, 1) &&
              check_loop_liveness(&hw, 2) && check_loop_liveness(&hw, 3) &&
+             check_loop_liveness(&hw, 4) && check_loop_liveness(&hw, 5) &&
+             check_initialized_early(&hw, false) &&
+             check_initialized_early(&hw, true) &&
              check_candidate_elision(&hw, 0) && check_candidate_elision(&hw, 1) &&
              check_candidate_elision(&hw, 2) && check_candidate_elision(&hw, 3) &&
              check_candidate_elision(&hw, 4) &&
