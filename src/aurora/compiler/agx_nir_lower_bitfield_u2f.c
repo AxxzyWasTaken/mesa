@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include <math.h>
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
 #include "agx_nir.h"
@@ -15,8 +16,13 @@
  * exactly: the exponent makes bit s of the mantissa weigh 1. Subtracting
  * 2^(23 - s) is exact too, so u2f32(v) becomes an and, an or and an add,
  * and an fadd of a constant that reads the conversion takes the bias into
- * its constant when that stays exact. The result is bit-identical on every
+ * its constant when that stays exact. A multiply or fused multiply-add by
+ * constants takes it the same way. The result is bit-identical on every
  * generation, so the pass runs on all of them.
+ *
+ * What is left of the bias must stay where it is: distributing it over a later
+ * multiply-add rounds 2^(23 - s) * k before the large terms cancel. So these
+ * adds are marked exact.
  *
  * Cost model: the rewrite trades a bitfield extract and an int-to-float
  * conversion for bitwise ops and an FP add. Measured on G17P only, where
@@ -160,6 +166,88 @@ only_constant_add(nir_def *def, unsigned *src)
    return nir_scalar_is_const(c) ? add : NULL;
 }
 
+/* a - b, if that is a float (or zero) that no denorm flush changes */
+static bool
+exact_sub(double a, double b, float *out)
+{
+   const double d = a - b;
+   const double bv = a - d, av = d + bv;
+   *out = (float)d;
+   return (a - av) + (bv - b) == 0 && (double)*out == d &&
+          (d == 0 || isnormal(*out));
+}
+
+/* Whether every integer in [0, max] plus a is a float */
+static bool
+sums_are_exact(uint32_t max, double a)
+{
+   double unit = 1;
+   while (unit > 0x1p-24 && a / unit != trunc(a / unit))
+      unit /= 2;
+
+   return a / unit == trunc(a / unit) && (max + fabs(a)) / unit <= 0x1p24;
+}
+
+/*
+ * Given v = biased - bias, exactly, fold the bias into a multiply or fused
+ * multiply-add of v:
+ *
+ *    fma(v, k, c) = fma(biased, k, c - bias * k)
+ *
+ * Both round the same real number once if the new constant is exact.
+ */
+static bool
+fold_bias_into_mul(nir_builder *b, nir_src *use, nir_def *v, nir_def *biased,
+                   float bias)
+{
+   if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *mul = nir_instr_as_alu(nir_src_use_instr(use));
+   if ((mul->op != nir_op_fmul && mul->op != nir_op_ffma) ||
+       mul->def.num_components != 1 || mul->def.bit_size != 32)
+      return false;
+
+   const unsigned s =
+      (nir_alu_src *)container_of(use, nir_alu_src, src) - mul->src;
+   if (s > 1 || mul->src[1 - s].src.ssa == v)
+      return false;
+
+   nir_scalar out = nir_get_scalar(&mul->def, 0);
+   nir_scalar k = nir_scalar_chase_alu_src(out, 1 - s);
+   if (!nir_scalar_is_const(k) || !isnormal((float)nir_scalar_as_float(k)))
+      return false;
+
+   double c = 0;
+   if (mul->op == nir_op_ffma) {
+      nir_scalar add = nir_scalar_chase_alu_src(out, 2);
+      if (!nir_scalar_is_const(add))
+         return false;
+      c = nir_scalar_as_float(add);
+   }
+
+   /* 0 * -k is -0, but the biased form gives +0. */
+   if (c == 0 && nir_scalar_as_float(k) < 0 &&
+       (mul->fp_math_ctrl & nir_fp_preserve_signed_zero))
+      return false;
+
+   float folded;
+   if (!isfinite(c) ||
+       !exact_sub(c, (double)bias * nir_scalar_as_float(k), &folded))
+      return false;
+
+   b->cursor = nir_before_instr(&mul->instr);
+   nir_def *fma =
+      nir_ffma(b, biased, nir_mov_scalar(b, k), nir_imm_float(b, folded));
+   nir_def_as_alu(fma)->fp_math_ctrl = mul->fp_math_ctrl | nir_fp_exact;
+   nir_def_rewrite_uses(&mul->def, fma);
+
+   /* The caller may be about to visit mul, so leave it to dead code removal. */
+   nir_src_rewrite(use, nir_imm_float(b, 0));
+   mul->src[s].swizzle[0] = 0;
+   return true;
+}
+
 struct bitfield_u2f_ctx {
    struct hash_table *ranges;
    bool keep_u8_bytes;
@@ -195,16 +283,11 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    const float bias = (float)(1u << (23 - f.shift));
    unsigned s = 0;
    nir_alu_instr *add = only_constant_add(&alu->def, &s);
-   double folded = 0;
+   float folded = 0;
    if (add) {
       nir_scalar c = nir_scalar_chase_alu_src(nir_get_scalar(&add->def, 0),
                                               1 - s);
-      /* Fold only an exact c - bias: TwoSum's error term is zero, and the
-       * difference is a float. */
-      const double k = nir_scalar_as_float(c), nb = -(double)bias;
-      folded = k + nb;
-      const double bv = folded - k, av = folded - bv;
-      if ((k - av) + (nb - bv) != 0 || (double)(float)folded != folded)
+      if (!exact_sub(nir_scalar_as_float(c), bias, &folded))
          add = NULL;
    }
 
@@ -219,11 +302,27 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       b->cursor = nir_before_instr(&add->instr);
       nir_src_rewrite(&add->src[s].src, biased);
       add->src[s].swizzle[0] = 0;
-      nir_src_rewrite(&add->src[1 - s].src, nir_imm_float(b, (float)folded));
+      nir_src_rewrite(&add->src[1 - s].src, nir_imm_float(b, folded));
       add->src[1 - s].swizzle[0] = 0;
+      add->fp_math_ctrl |= nir_fp_exact;
+
+      if (sums_are_exact(f.mask >> f.shift, (double)folded + bias)) {
+         nir_foreach_use_including_if_safe(use, &add->def)
+            fold_bias_into_mul(b, use, &add->def, biased, -folded);
+      }
       nir_instr_remove(&alu->instr);
    } else {
-      nir_def_replace(&alu->def, nir_fadd_imm(b, biased, -bias));
+      nir_foreach_use_including_if_safe(use, &alu->def)
+         fold_bias_into_mul(b, use, &alu->def, biased, bias);
+
+      if (nir_def_is_unused(&alu->def)) {
+         nir_instr_remove(&alu->instr);
+      } else {
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def *v = nir_fadd_imm(b, biased, -bias);
+         nir_def_as_alu(v)->fp_math_ctrl |= nir_fp_exact;
+         nir_def_replace(&alu->def, v);
+      }
    }
    return true;
 }

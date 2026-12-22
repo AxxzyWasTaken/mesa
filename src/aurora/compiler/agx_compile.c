@@ -16989,6 +16989,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       bool fma_reassoc = false;
       NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
       if (fma_reassoc) {
+         /* Fold products of constants now, before the preamble hides them from
+          * agx_nir_lower_bitfield_u2f(). */
+         NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);

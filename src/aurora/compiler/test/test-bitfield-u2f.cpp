@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -54,6 +55,9 @@ evaluate(nir_scalar v, nir_def *input, uint32_t x)
    case nir_op_u2f32: return as_uint((float)src(0));
    case nir_op_fadd: return as_uint(as_float(src(0)) + as_float(src(1)));
    case nir_op_fmul: return as_uint(as_float(src(0)) * as_float(src(1)));
+   case nir_op_ffma:
+      return as_uint(
+         fmaf(as_float(src(0)), as_float(src(1)), as_float(src(2))));
    default: ADD_FAILURE() << "unexpected opcode"; return 0;
    }
 }
@@ -495,6 +499,79 @@ TEST(BitfieldU2F, BoundedUnsignedLayer)
             }
          }
       }
+   }
+}
+
+/* A field converted, scaled and offset in a loop, as in a color conversion. The
+ * loop pass must not distribute the bias when that rounds. */
+TEST(BitfieldU2F, LoopReassociationStaysExact)
+{
+   const struct {
+      const char *name;
+      unsigned shift, bits;
+      float k, c;
+      bool separate_add; /* (v + c) * k instead of v * k + c */
+      bool folds;        /* no fadd is left in the loop */
+   } cases[] = {
+      {"byte", 0, 8, 1.402f, -128.0f * 1.402f, false, false},
+      {"byte, offset first", 0, 8, 1.402f, -128.0f, true, false},
+      {"10 bits", 0, 10, 1.402f, -512.0f * 1.402f, false, false},
+      {"byte 1", 8, 8, 1.402f, -128.0f * 1.402f, false, false},
+      {"unorm", 0, 8, 1.0f / 255.0f, 0.0f, false, true},
+      {"negative scale", 0, 8, -1.402f, 0.0f, false, true},
+      {"tiled lighting", 0, 8, 1.0f / 256.0f, 0.5f / 256.0f, false, true},
+      {"tiled lighting, offset first", 0, 8, 1.0f / 256.0f, 0.5f, true, true},
+      {"rounded sum", 0, 8, 1.0f / 256.0f, 0.1f, true, false},
+   };
+   for (const auto &t : cases) {
+      SCOPED_TRACE(t.name);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "loop");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(
+         phi, nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node)), zero);
+      nir_def *x = &phi->def;
+      nir_def *v =
+         nir_u2f32(&b, nir_ubitfield_extract_imm(&b, x, t.shift, t.bits));
+      nir_def *res;
+      if (t.separate_add)
+         res = nir_fmul_imm(&b, nir_fadd_imm(&b, v, t.c), t.k);
+      else if (t.c == 0)
+         res = nir_fmul_imm(&b, v, t.k);
+      else
+         res = nir_ffma(&b, v, nir_imm_float(&b, t.k), nir_imm_float(&b, t.c));
+      nir_intrinsic_instr *store =
+         nir_store_agx(&b, res, base, x, .format = PIPE_FORMAT_R32_FLOAT);
+      nir_def *next = nir_iadd_imm(&b, x, 1);
+      nir_break_if(&b, nir_ige_imm(&b, next, 1 << 20));
+      nir_phi_instr_add_src(phi, nir_loop_last_block(loop), next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &phi->instr);
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "before");
+
+      EXPECT_TRUE(agx_nir_lower_bitfield_u2f(b.shader, false));
+      agx_nir_reassociate_loop_invariant_fma(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after");
+      EXPECT_EQ(count(b.shader, nir_op_u2f32), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fadd), t.folds ? 0u : 1u);
+
+      unsigned wrong = 0;
+      for (uint32_t i = 0; i < (1u << t.bits); ++i) {
+         const float f = (float)i;
+         const float want =
+            t.separate_add ? (f + t.c) * t.k : fmaf(f, t.k, t.c);
+         const float got = as_float(evaluate(
+            nir_get_scalar(store->src[0].ssa, 0), &phi->def, i << t.shift));
+         wrong += got != want;
+      }
+      EXPECT_EQ(wrong, 0u);
+      ralloc_free(b.shader);
    }
 }
 
