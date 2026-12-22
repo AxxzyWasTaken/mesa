@@ -12,7 +12,7 @@
  * All offsets are relative to the first byte after vk_ir_header. */
 struct hk_agx3_as_layout {
    uint32_t nodes, jobs, envelope, state, node_status, envelope_status;
-   /* An update's dispatches of inner jobs, one per depth (see
+   /* An update's dispatches of inner jobs, one per level (see
     * HK_AGX3_REFIT_LEVELS). */
    uint32_t refit_levels;
    uint32_t encode_bytes, node_bound, slot_bound;

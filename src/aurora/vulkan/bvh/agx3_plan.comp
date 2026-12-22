@@ -785,15 +785,15 @@ classify_fused(uint id)
             }
          }
       }
-      if (active_node) {
+      if (active_node)
          selected = id == root || leaf_count <= 8u || depth % 3u == 0u;
-         if (!selected && allow_update) {
-            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
-            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
-         }
-      } else if (allow_update) {
+   }
+   if (allow_update && id < args.node_bound) {
+      /* Saving the jobs for updates goes up the tree to find their levels: it
+       * needs the parent of every node, and to know the ones without a job. */
+      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).parent = s_parent[id];
+      if (!selected)
          DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
-      }
    }
    uvec4 sel_ballot = subgroupBallot(selected);
    uint sel_count = subgroupBallotBitCount(sel_ballot);
@@ -818,12 +818,9 @@ classify_fused(uint id)
    if (allow_update) {
 #ifdef HK_AGX3_PLAN_PAIRS
       uint pf = s_job[id];
-      uint out_depth = depth |
+      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
          ((pf & HK_AGX3_FUSED_PAIR) != 0u ? HK_AGX3_PLAN_PAIR : 0u) |
          ((pf & HK_AGX3_FUSED_PAIR_OPAQUE) != 0u ? HK_AGX3_PLAN_PAIR_OPAQUE : 0u);
-      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = out_depth;
-#else
-      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
 #endif
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = job;
    }
@@ -1254,7 +1251,6 @@ void
 classify(uint id)
 {
    uint root = root_index();
-   bool allow_update = (args.build_flags & 1u) != 0u;
    bool valid = is_internal(id);
    bool selected = false, leaf0 = false, leaf1 = false;
    uint depth = 0u, levels = 0u;
@@ -1283,9 +1279,9 @@ classify(uint id)
       if (active_node && id != root && !inner &&
           DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count <= 8u)
          active_node = false;
-      /* The depth selects inner nodes. That of the others is only kept for an
-       * update; below, their parent counts them into the tree's depth. */
-      if (active_node && (inner || allow_update)) {
+      /* The depth selects inner nodes. The others all get a job; below, their
+       * parent counts them into the tree's depth. */
+      if (active_node && inner) {
          uint cursor = id;
          while (cursor != root) {
             if (depth++ >= args.node_bound) {
@@ -1331,9 +1327,9 @@ classify(uint id)
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
-   /* The links end here: leave the node's own depth and job. */
+   /* The links end here: leave the node's own pair flags and job. */
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
-      (allow_update ? depth : 0u) | (links.x & HK_AGX3_LINK_PAIR_FLAGS);
+      links.x & HK_AGX3_LINK_PAIR_FLAGS;
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job =
       selected ? job : 0xffffffffu;
    if (selected) {
@@ -1346,8 +1342,6 @@ classify(uint id)
       if (!(c == 0 ? leaf0 : leaf1))
          continue;
       uint leaf = links[c] & HK_AGX3_LINK_INDEX;
-      if (allow_update)
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, leaf)).depth = depth + 1u;
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, leaf)).job = job;
       assign_job(job, leaf, 1u);
       ++job;
