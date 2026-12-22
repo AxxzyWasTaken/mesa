@@ -39,7 +39,8 @@ struct hk_query_pool {
 
    /* Queries that renders count (hk_query_counted_by_render()): the queue and
     * timeline point of the latest submission that ended each query, point 0
-    * if none since the last host reset. */
+    * if none since the last host reset. Read them through
+    * hk_oq_latest_submit(). */
    struct hk_oq_submit {
       struct hk_queue *queue;
       uint64_t point;
