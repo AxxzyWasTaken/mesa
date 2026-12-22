@@ -12,6 +12,7 @@
 #include "hk_agx3_as_layout.h"
 #include "hk_agx3c_acceleration_structure.h"
 #include "hk_device.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "aurora/compiler/agx_compile.h"
@@ -1186,8 +1187,10 @@ check_m5_plan_spirv_and_compile(void)
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct hk_instance instance = {0};
       struct hk_physical_device pdev = {0};
       pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+      pdev.vk.instance = &instance.vk;
       pdev.dev.chip = chips[c];
       const struct vk_pipeline_robustness_state rs = {
          .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,

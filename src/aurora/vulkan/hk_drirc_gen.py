@@ -97,6 +97,10 @@ def declare_options():
           "Tighter bounds are not implemented: a draw that needs them fails "
           "its command buffer",
           c_name="identity_depth_bounds"),
+        B("hk_force_nan_preserve_min_max", False,
+          "Treat FMin/FMax/FClamp like NMin/NMax/NClamp, which return the "
+          "other operand for a NaN",
+          c_name="force_nan_preserve_min_max"),
     ]
 
     debug_options = []

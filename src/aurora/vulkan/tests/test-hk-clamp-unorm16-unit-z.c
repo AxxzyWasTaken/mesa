@@ -306,8 +306,9 @@ check_drirc_option(const char *app_name, bool expect_clamp)
    };
    hk_parse_dri_options(&instance.drirc, &params);
    CHECK(instance.drirc.misc.clamp_unorm16_unit_z_sqrt == expect_clamp);
-   /* The same application rule sets both. */
+   /* The same application rule sets all of them. */
    CHECK(instance.drirc.misc.identity_depth_bounds == expect_clamp);
+   CHECK(instance.drirc.misc.force_nan_preserve_min_max == expect_clamp);
    driDestroyOptionCache(&instance.drirc.options);
    driDestroyOptionInfo(&instance.drirc.available_options);
 }

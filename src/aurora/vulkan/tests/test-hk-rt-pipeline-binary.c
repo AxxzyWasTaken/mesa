@@ -13,6 +13,7 @@
 #include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
@@ -215,7 +216,7 @@ static const uint32_t raygen[] = {
    (1 << 16) | SpvOpFunctionEnd,
 };
 
-static struct vk_instance instance;
+static struct hk_instance instance;
 static struct hk_device dev;
 static struct hk_physical_device pdev;
 static VkDevice device;
@@ -918,14 +919,14 @@ int
 main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
-   vk_object_base_init(NULL, &instance.base, VK_OBJECT_TYPE_INSTANCE);
-   instance.base.client_visible = true;
-   list_inithead(&instance.debug_utils.callbacks);
-   list_inithead(&instance.debug_report.callbacks);
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
    vk_object_base_init(&dev.vk, &dev.vk.base, VK_OBJECT_TYPE_DEVICE);
    vk_object_base_init(NULL, &pdev.vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
-   instance.app_info.api_version = VK_API_VERSION_1_4;
-   pdev.vk.instance = &instance;
+   instance.vk.app_info.api_version = VK_API_VERSION_1_4;
+   pdev.vk.instance = &instance.vk;
    dev.vk.physical = &pdev.vk;
    dev.dev.chip = AGX_CHIP_G17P;
    dev.vk.alloc = *vk_default_allocator();

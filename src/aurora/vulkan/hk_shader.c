@@ -271,6 +271,8 @@ hk_fs_structure_key_bits(void)
  *  - bit 32: hk_d3d_nearest_mip (changes LOD query code in descriptor lowering)
  *  - bit 33: hk_clamp_unorm16_unit_z_sqrt (clamps unorm16 unit-Z fsqrt in CS)
  *  - bit 34: hk_d3d_clamp_float_rt (RTZ float RT stores in FS epilog / FS2CS)
+ *  - bit 35: hk_d3d_nan_texcoord (keeps NaN texture coordinates)
+ *  - bit 36: hk_force_nan_preserve_min_max (FMin/FMax/FClamp drop NaN)
  */
 static uint64_t
 hk_drirc_key_bits(const struct hk_physical_device *pdev)
@@ -281,7 +283,8 @@ hk_drirc_key_bits(const struct hk_physical_device *pdev)
    return ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 32) |
           ((uint64_t)instance->drirc.misc.clamp_unorm16_unit_z_sqrt << 33) |
           ((uint64_t)instance->drirc.misc.d3d_clamp_float_rt << 34) |
-          ((uint64_t)instance->drirc.misc.d3d_nan_texcoord << 35);
+          ((uint64_t)instance->drirc.misc.d3d_nan_texcoord << 35) |
+          ((uint64_t)instance->drirc.misc.force_nan_preserve_min_max << 36);
 }
 
 uint64_t
@@ -359,7 +362,8 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
                      mesa_shader_stage stage,
                      const struct vk_pipeline_robustness_state *rs)
 {
-   const enum agx_chip chip = ((struct hk_physical_device *)vk_pdev)->dev.chip;
+   struct hk_physical_device *pdev = (struct hk_physical_device *)vk_pdev;
+   const enum agx_chip chip = pdev->dev.chip;
    const bool large_const_store =
       (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 ||
        agx_chip_agx3_path(chip)) &&
@@ -381,6 +385,8 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .min_ubo_alignment = HK_MIN_UBO_OFFSET_ALIGNMENT,
       .large_constant_store_threshold_bytes =
          large_const_store ? AGX_SCRATCH_ARRAY_THRESHOLD_B : 0,
+      .workarounds.force_nan_preserve_min_max =
+         hk_physical_device_instance(pdev)->drirc.misc.force_nan_preserve_min_max,
    };
 }
 
