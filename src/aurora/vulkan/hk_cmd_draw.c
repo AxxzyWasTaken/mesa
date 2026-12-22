@@ -29914,6 +29914,21 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buff
    hk_CmdDrawMeshTasksIndirectCount2EXT(commandBuffer, &info);
 }
 
+static inline bool
+hk_try_defer_fs2cs(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
+                   uint32_t instance_count, uint32_t first,
+                   int32_t vertex_offset, uint32_t first_instance)
+{
+   return unlikely(!HK_TEST_INDIRECTS &&
+                   instance_count == 1 && count >= 3 && count <= 6 &&
+                   cmd->current_cs.gfx &&
+                   cmd->current_cs.gfx->stats.cmds == 0 &&
+                   hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
+                   hk_fs2cs_try_defer_draw(cmd, indexed, count, instance_count,
+                                           first, vertex_offset,
+                                           first_instance));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
            uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
@@ -29922,14 +29937,8 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 
    if (unlikely(cmd->state.fs2cs.pending)) {
       hk_fs2cs_flush_pending_slow(cmd);
-   } else if (unlikely(!HK_TEST_INDIRECTS &&
-                       instanceCount == 1 && vertexCount >= 3 &&
-                       vertexCount <= 6 && cmd->current_cs.gfx &&
-                       cmd->current_cs.gfx->stats.cmds == 0 &&
-                       hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
-                       hk_fs2cs_try_defer_draw(cmd, false, vertexCount,
-                                               instanceCount, firstVertex, 0,
-                                               firstInstance))) {
+   } else if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
+                                 firstVertex, 0, firstInstance)) {
       return;
    }
 
@@ -29969,6 +29978,11 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (!drawCount || !instanceCount)
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (drawCount == 1 && !cmd->state.fs2cs.pending &&
+       hk_try_defer_fs2cs(cmd, false, pVertexInfo->vertexCount, instanceCount,
+                          pVertexInfo->firstVertex, 0, firstInstance))
+      return;
 
    for (uint32_t i = 0; i < drawCount;) {
       uint32_t done = 1;
@@ -30052,15 +30066,8 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
 
    if (unlikely(cmd->state.fs2cs.pending)) {
       hk_fs2cs_flush_pending_slow(cmd);
-   } else if (unlikely(!HK_TEST_INDIRECTS &&
-                       instanceCount == 1 && indexCount >= 3 &&
-                       indexCount <= 6 && cmd->current_cs.gfx &&
-                       cmd->current_cs.gfx->stats.cmds == 0 &&
-                       hk_fs2cs_supported_chip(hk_cmd_buffer_device(cmd)->dev.chip) &&
-                       hk_fs2cs_try_defer_draw(cmd, true, indexCount,
-                                               instanceCount, firstIndex,
-                                               vertexOffset,
-                                               firstInstance))) {
+   } else if (hk_try_defer_fs2cs(cmd, true, indexCount, instanceCount,
+                                 firstIndex, vertexOffset, firstInstance)) {
       return;
    }
 
@@ -30088,6 +30095,16 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (!drawCount || !instanceCount)
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (drawCount == 1 && !cmd->state.fs2cs.pending) {
+      const int32_t vertex_offset =
+         pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
+      if (hk_try_defer_fs2cs(cmd, true, pIndexInfo->indexCount, instanceCount,
+                             pIndexInfo->firstIndex, vertex_offset,
+                             firstInstance))
+         return;
+   }
+
    const struct hk_agx3_direct_draw_fast *fast =
       &cmd->state.gfx.direct_draw_fast;
 
