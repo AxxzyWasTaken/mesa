@@ -6168,22 +6168,185 @@ TEST(NativeForms, M5MeshPaddedTopLevelBarrierStaysUnmasked)
    ralloc_free(b.shader);
 }
 
-TEST(NativeForms, M5MeshPaddedNestedBarrierRefusesWithoutMutation)
+/* Barriers inside control flow that wait for the whole workgroup, and ones
+ * that wait for no more than the SIMD group. */
+struct m5_nested_barriers {
+   unsigned workgroup, simd_group;
+};
+
+static struct m5_nested_barriers
+m5_count_nested_barriers(nir_shader *s)
 {
-   nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_MESH,&agx_nir_options,"padded nested barrier refusal");
-   b.shader->info.workgroup_size[0]=b.shader->info.workgroup_size[1]=b.shader->info.workgroup_size[2]=1;
-   b.shader->info.mesh.max_vertices_out=3;b.shader->info.mesh.max_primitives_out=1;
-   b.shader->info.mesh.primitive_type=MESA_PRIM_TRIANGLES;b.shader->info.shared_size=4;
-   b.shader->info.outputs_written=VARYING_BIT_POS|VARYING_BIT_PRIMITIVE_INDICES;
-   b.shader->info.per_primitive_outputs=VARYING_BIT_PRIMITIVE_INDICES;
-   nir_set_vertex_and_primitive_count(&b,nir_imm_int(&b,3),nir_imm_int(&b,1),nir_imm_int(&b,0));
-   nir_push_if(&b,nir_ieq_imm(&b,nir_load_local_invocation_index(&b),0));
-   nir_barrier(&b,.execution_scope=SCOPE_WORKGROUP,.memory_scope=SCOPE_WORKGROUP,
-      .memory_semantics=NIR_MEMORY_ACQ_REL,.memory_modes=nir_var_mem_shared);
-   nir_pop_if(&b,NULL);
-   EXPECT_FALSE(agx_nir_lower_m5_mesh_triangle_probe(b.shader));
-   EXPECT_EQ(b.shader->info.shared_size,4u);EXPECT_EQ(b.shader->info.workgroup_size[0],1u);
-   ralloc_free(b.shader);
+   struct m5_nested_barriers n = {};
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      if (block->cf_node.parent->type == nir_cf_node_function)
+         continue;
+      nir_foreach_instr(in, block) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+         if (i->intrinsic != nir_intrinsic_barrier)
+            continue;
+         if (nir_intrinsic_execution_scope(i) >= SCOPE_WORKGROUP)
+            n.workgroup++;
+         else
+            n.simd_group++;
+      }
+   }
+   return n;
+}
+
+enum m5_barrier_shape {
+   M5_BARRIER_IN_IF,
+   M5_BARRIER_AFTER_RETURN,
+   M5_BARRIER_IN_LOOP,
+   M5_BARRIER_SHAPES,
+};
+
+/* s = 0; barrier(); on a path that every invocation takes. */
+static void
+m5_emit_nested_barrier(nir_builder *b, enum m5_barrier_shape shape,
+                       nir_def *n, nir_variable_mode modes)
+{
+   auto body = [&]() {
+      nir_store_shared(b, nir_imm_int(b, 0), nir_imm_int(b, 0), .align_mul = 4);
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+   };
+   switch (shape) {
+   case M5_BARRIER_IN_IF:
+      nir_push_if(b, nir_ine_imm(b, n, 0));
+      body();
+      nir_pop_if(b, NULL);
+      break;
+   case M5_BARRIER_AFTER_RETURN:
+      /* Also what hk_m5_task_predicate() puts in front of every task. */
+      nir_push_if(b, nir_ieq_imm(b, n, 0));
+      nir_jump(b, nir_jump_halt);
+      nir_pop_if(b, NULL);
+      body();
+      break;
+   default: {
+      nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_store_var(b, i, nir_imm_int(b, 0), 1);
+      nir_push_loop(b);
+      nir_break_if(b, nir_uge(b, nir_load_var(b, i), n));
+      body();
+      nir_store_var(b, i, nir_iadd_imm(b, nir_load_var(b, i), 1), 1);
+      nir_pop_loop(b, NULL);
+      break;
+   }
+   }
+}
+
+static void
+m5_expect_compiles(nir_shader *s)
+{
+   agx_preprocess_nir_m5(s);
+   agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.no_preamble = true;
+   agx_shader_part part = {};
+   bool compiled = agx_compile_shader_nir(s, &key, &part);
+   EXPECT_TRUE(compiled) << agx_last_compile_refusal();
+   if (compiled)
+      free(part.binary);
+}
+
+/* The lanes that pad a small workgroup skip the API body and never reach a
+ * barrier inside its control flow. Such a barrier must be accepted, and must
+ * order only the one SIMD group that the workgroup is, not wait for lanes
+ * that do not come. */
+TEST(NativeForms, M5TaskPaddedNestedBarrierWaitsForNoPaddingLane)
+{
+   for (unsigned threads : {1u, 2u, 3u, 32u}) {
+      for (unsigned shape = 0; shape < M5_BARRIER_SHAPES; ++shape) {
+         for (nir_variable_mode modes :
+              {nir_var_mem_shared,
+               (nir_variable_mode)(nir_var_mem_shared | nir_var_mem_ssbo |
+                                   nir_var_image)}) {
+            SCOPED_TRACE(testing::Message() << threads << " invocations, shape "
+                                            << shape << ", modes " << modes);
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TASK,
+               &agx_nir_options, "task nested barrier");
+            b.shader->info.workgroup_size[0] = threads;
+            b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+            b.shader->info.shared_size = 4;
+            nir_def *n = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000000));
+            m5_emit_nested_barrier(&b, (enum m5_barrier_shape)shape, n, modes);
+            nir_def *groups =
+               nir_iadd_imm(&b, nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                                .align_mul = 4), 1);
+            nir_launch_mesh_workgroups(&b,
+               nir_vec3(&b, groups, nir_imm_int(&b, 1), nir_imm_int(&b, 1)));
+            NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+
+            bool lowered = agx_nir_lower_m5_task(b.shader, 0, false);
+            EXPECT_TRUE(lowered);
+            if (lowered) {
+               nir_validate_shader(b.shader, "task nested barrier");
+               const struct m5_nested_barriers nested =
+                  m5_count_nested_barriers(b.shader);
+               EXPECT_EQ(nested.workgroup, threads < 3 ? 0u : 1u);
+               EXPECT_EQ(nested.simd_group, threads < 3 ? 1u : 0u);
+               m5_expect_compiles(b.shader);
+            }
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
+TEST(NativeForms, M5MeshPaddedNestedBarrierWaitsForNoPaddingLane)
+{
+   /* 1x1x1024 takes the same path without padding: its barriers still order
+    * several SIMD groups. */
+   for (unsigned threads : {1u, 2u, 3u, 16u, 1024u}) {
+      for (unsigned shape : {M5_BARRIER_IN_IF, M5_BARRIER_IN_LOOP}) {
+         SCOPED_TRACE(testing::Message() << threads << " invocations, shape "
+                                         << shape);
+         const unsigned vertices = threads == 16 ? 32 : 3;
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
+            &agx_nir_options, "mesh nested barrier");
+         b.shader->info.workgroup_size[0] = threads == 1024 ? 1 : threads;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = threads == 1024 ? 1024 : 1;
+         b.shader->info.mesh.max_vertices_out = vertices;
+         b.shader->info.mesh.max_primitives_out = 1;
+         b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+         b.shader->info.shared_size = 4;
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written =
+            VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+         b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+         nir_def *n = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x2000000));
+         m5_emit_nested_barrier(&b, (enum m5_barrier_shape)shape, n,
+                                nir_var_mem_shared);
+         nir_def *token = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0),
+                                          .align_mul = 4);
+         nir_set_vertex_and_primitive_count(&b,
+            nir_iadd_imm(&b, nir_iand_imm(&b, token, 0), 3), nir_imm_int(&b, 1),
+            nir_imm_int(&b, 0));
+         NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+
+         bool lowered = agx_nir_lower_m5_mesh_triangle_probe(b.shader);
+         EXPECT_TRUE(lowered);
+         if (lowered) {
+            const bool padded = threads < vertices;
+            EXPECT_EQ(b.shader->info.workgroup_size[0],
+                      padded ? vertices : threads);
+            nir_validate_shader(b.shader, "mesh nested barrier");
+            const struct m5_nested_barriers nested =
+               m5_count_nested_barriers(b.shader);
+            EXPECT_EQ(nested.workgroup, padded ? 0u : 1u);
+            EXPECT_EQ(nested.simd_group, padded ? 1u : 0u);
+            m5_expect_compiles(b.shader);
+         }
+         ralloc_free(b.shader);
+      }
+   }
 }
 
 TEST(NativeForms, M5MeshPrimitiveDeclarationsRespectWrittenMask)

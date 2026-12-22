@@ -2289,7 +2289,8 @@ sm_cf_list_has_escaping_jump(struct exec_list *cf_list, bool in_loop)
 /* agx_nir_lower_m5_mesh() pads a mesh workgroup smaller than its native output
  * batch, and agx_nir_lower_m5_task() a task workgroup below the native
  * minimum, with lanes that skip the API body but must still pass its execution
- * barriers. Both only take those barriers at the top level of main. */
+ * barriers. Both split the body around the barriers at the top level of main,
+ * so leave those there. */
 static bool
 sm_workgroup_may_be_padded(const nir_shader *nir)
 {

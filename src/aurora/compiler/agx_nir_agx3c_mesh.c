@@ -8,37 +8,41 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* An execution barrier is admitted in a padded workgroup only at the top
- * level of main, where every physical lane can pass it. */
-static bool
-m5_padded_barrier_ok(const nir_block *block, const nir_intrinsic_instr *i)
-{
-   return nir_intrinsic_execution_scope(i) == SCOPE_NONE ||
-          block->cf_node.parent->type == nir_cf_node_function;
-}
-
 /* Run the API body of a padded workgroup under its exact invocation mask
  * (local index < threads). Top-level execution barriers split the body and
  * stay outside the masked segments, so every physical lane passes them, as
  * Apple passes barriers with all lanes enabled; values that cross a barrier
- * are only consumed by the API lanes. */
+ * are only consumed by the API lanes.
+ *
+ * The padding lanes cannot reach a barrier inside control flow (also one
+ * after an early return), so it must not wait for the whole workgroup. It
+ * need not: a padded workgroup is one SIMD group of at most 32 lanes. Narrow
+ * the barrier to that scope, like agx_nir_narrow_single_subgroup_barriers()
+ * and the Gen1 mesh lowering, so that it only orders memory. */
 static void
 m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
 {
+   assert(threads < 32);
    nir_intrinsic_instr **barriers = NULL;
    unsigned count = 0;
    nir_foreach_block(block, entry) {
-      if (block->cf_node.parent->type != nir_cf_node_function)
-         continue;
+      const bool top_level = block->cf_node.parent->type == nir_cf_node_function;
       nir_foreach_instr(in, block) {
          if (in->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
-         if (i->intrinsic == nir_intrinsic_barrier &&
-             nir_intrinsic_execution_scope(i) != SCOPE_NONE) {
+         if (i->intrinsic != nir_intrinsic_barrier ||
+             nir_intrinsic_execution_scope(i) == SCOPE_NONE)
+            continue;
+         if (top_level) {
             barriers = realloc(barriers, (count + 1) * sizeof(*barriers));
             barriers[count++] = i;
+            continue;
          }
+         if (nir_intrinsic_execution_scope(i) == SCOPE_WORKGROUP)
+            nir_intrinsic_set_execution_scope(i, SCOPE_SUBGROUP);
+         if (nir_intrinsic_memory_scope(i) == SCOPE_WORKGROUP)
+            nir_intrinsic_set_memory_scope(i, SCOPE_SUBGROUP);
       }
    }
    nir_cursor start = nir_before_cf_list(&entry->body);
@@ -1128,13 +1132,6 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             nir_intrinsic_instr *i=nir_instr_as_intrinsic(in);
             switch(i->intrinsic) {
             case nir_intrinsic_set_vertex_and_primitive_count:counts=true;break;
-            case nir_intrinsic_barrier:
-               /* Padding moves the API body under its exact active mask;
-                * see m5_mask_padded_body. */
-               if (physical_threads != threads &&
-                   !m5_padded_barrier_ok(block, i))
-                  return false;
-               break;
             case nir_intrinsic_store_per_vertex_output: {
                if (!nir_src_is_const(i->src[2]))
                   return false;
@@ -1239,7 +1236,8 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             entry_barrier = true;
          }
       }
-      m5_mask_padded_body(entry, threads);
+      if (physical_threads != threads)
+         m5_mask_padded_body(entry, threads);
       if (entry_barrier) {
          nir_builder b=nir_builder_at(nir_before_impl(entry));
          nir_mesh_payload_entry_barrier_agx(&b);
@@ -1793,12 +1791,6 @@ agx_nir_lower_m5_task(nir_shader *s, unsigned max_payload_B, bool grid_record)
                if (!max_payload_B)
                   return false;
                payload_access = true;
-               break;
-            case nir_intrinsic_barrier:
-               /* As for padded mesh workgroups. */
-               if (physical_threads != threads &&
-                   !m5_padded_barrier_ok(block, i))
-                  return false;
                break;
             default:
                break;
