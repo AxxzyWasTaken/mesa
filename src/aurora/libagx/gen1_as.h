@@ -77,13 +77,6 @@ libagx_gen1_as_serial_size(const struct libagx_gen1_as_metadata *metadata,
 }
 
 static inline uint64_t
-libagx_gen1_as_image_bytes(uint64_t header_size)
-{
-   /* Empty-AS construction writes a zero size with NaN bounds. */
-   return header_size ? header_size : LIBAGX_GEN1_AS_EMPTY_BYTES;
-}
-
-static inline uint64_t
 libagx_gen1_as_relocate_word(uint64_t value, uint64_t word,
                            uint64_t header_size, uint64_t destination,
                            uint32_t destination_id)

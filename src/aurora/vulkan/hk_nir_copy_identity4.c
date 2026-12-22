@@ -237,24 +237,6 @@ match_push_eq(nir_scalar s, uint16_t expected_off)
    return match_push_any(s, &off, NULL) && off == expected_off;
 }
 
-static bool
-match_mul_push_eq(nir_scalar s, uint16_t expected_off, nir_scalar *other_out)
-{
-   s = chase_movs(s);
-   if (!alu(s, nir_op_imul))
-      return false;
-   nir_scalar a = arg(s, 0), b = arg(s, 1);
-   if (match_push_eq(b, expected_off)) {
-      *other_out = a;
-      return true;
-   }
-   if (match_push_eq(a, expected_off)) {
-      *other_out = b;
-      return true;
-   }
-   return false;
-}
-
 enum im2col_param_id {
    IM2COL_BORDER_WIDTH,
    IM2COL_BORDER_HEIGHT,

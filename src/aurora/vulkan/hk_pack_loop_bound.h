@@ -187,16 +187,6 @@ hk_pack_eval_ops_dispatch(const struct hk_pack_loop_op *ops, uint8_t count,
 }
 
 static inline bool
-hk_pack_eval_ops(const struct hk_pack_loop_op *ops, uint8_t count,
-                 uint8_t max_ops,
-                 const uint64_t params[HK_PACK_LOOP_PARAM_COUNT],
-                 uint64_t *val_out)
-{
-   return hk_pack_eval_ops_dispatch(ops, count, max_ops, params, NULL, 0, NULL,
-                                    val_out);
-}
-
-static inline bool
 hk_pack_eval_loop_bound_dispatch(const struct hk_pack_loop_bound *lb,
                                  const uint64_t params[HK_PACK_LOOP_PARAM_COUNT],
                                  const void *push_data, uint32_t push_size,
