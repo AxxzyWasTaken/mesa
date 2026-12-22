@@ -23732,6 +23732,11 @@ hk_conservative_emit_vertex(nir_builder *b,
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *one = nir_imm_int(b, 1);
 
+   /* A flat output has the value of the provoking vertex of the input triangle
+    * at every vertex emitted for it. Input assembly puts that vertex first or
+    * last. */
+   nir_def *provoking_last = nir_i2b(b, nir_load_provoking_last(b));
+
    u_foreach_bit64(loc, outputs) {
       unsigned adjusted_loc = loc;
       nir_def *offset = zero;
@@ -23754,13 +23759,15 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
+      nir_def *flat =
+         nir_bcsel(b, provoking_last, in_vals[loc][2], in_vals[loc][0]);
       nir_def *val;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
       } else if (loc == VARYING_SLOT_LAYER || loc == VARYING_SLOT_VIEWPORT ||
                  loc == VARYING_SLOT_PRIMITIVE_ID ||
                  nir_alu_type_get_type_size(type) != 32) {
-         val = in_vals[loc][0];
+         val = flat;
       } else {
          nir_def *interp =
             nir_fadd(b,
@@ -23769,7 +23776,7 @@ hk_conservative_emit_vertex(nir_builder *b,
                      nir_fmul(b, in_vals[loc][2], k2));
          nir_def *is_flat = nir_ine_imm(
             b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
-         val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
+         val = nir_bcsel(b, is_flat, flat, interp);
       }
 
       for (unsigned c = 0; c < comps; ++c) {

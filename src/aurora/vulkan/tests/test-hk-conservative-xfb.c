@@ -1357,6 +1357,78 @@ test_statistics(void)
    }
 }
 
+/* Vertices of which no three are on a line. */
+static void
+circle_vertices(struct sim_vertex *verts, unsigned count)
+{
+   memset(verts, 0, count * sizeof(*verts));
+   for (unsigned v = 0; v < count; ++v) {
+      const float angle = 2.0f * (float)M_PI * v / count;
+      verts[v].pos[0] = 0.8f * cosf(angle);
+      verts[v].pos[1] = 0.8f * sinf(angle);
+      verts[v].pos[3] = 1.0f;
+      for (unsigned c = 0; c < 4; ++c)
+         verts[v].var[c] = 10.0f * v + c;
+   }
+}
+
+/* Issue #3677: every triangle that is emitted for an input triangle has the
+ * flat inputs of its provoking vertex. */
+static void
+test_provoking_vertex(void)
+{
+   struct sim_vertex verts[18];
+   circle_vertices(verts, ARRAY_SIZE(verts));
+
+   /* The provoking vertex of triangle i is step * i + provoking[mode]. */
+   static const struct {
+      VkPrimitiveTopology topology;
+      unsigned count, step, provoking[2];
+   } cases[] = {
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 9, 3, {0, 2}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 5, 1, {0, 2}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 5, 1, {1, 2}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, 18, 6, {0, 4}},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, 10, 2, {0, 4}},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned test = 0; test < 2 * 2; ++test) {
+         const bool last = test % 2, xfb = test / 2;
+         struct sim_draw draw = {
+            .topology = cases[i].topology,
+            .verts = verts,
+            .count = cases[i].count,
+            .instances = 1,
+            .vs = captured_stage,
+            .conservative = true,
+            .provoking_last = last,
+            .capture = xfb,
+            .flat = ~UINT64_C(0),
+         };
+         draw.vs.xfb = xfb;
+         struct sim_result *r = &result[0];
+         sim_run_draw(&draw, r);
+
+         /* Neighbouring triangles have different provoking vertices. */
+         unsigned prims = 0;
+         for (unsigned t = 0; t < r->tris; ++t) {
+            const float *var = r->tri[t][0].var;
+            for (unsigned v = 1; v < 3; ++v)
+               CHECK(!memcmp(r->tri[t][v].var, var, sizeof(verts[0].var)));
+            if (t && !memcmp(r->tri[t - 1][0].var, var, sizeof(verts[0].var)))
+               continue;
+
+            const unsigned vertex =
+               cases[i].step * prims++ + cases[i].provoking[last];
+            CHECK(vertex < cases[i].count);
+            CHECK(!memcmp(var, verts[vertex].var, sizeof(verts[0].var)));
+         }
+         CHECK(prims == 3 && r->tris > prims);
+      }
+   }
+}
+
 /* PerVertexKHR inputs read the vertices of the input triangle, which the
  * capture stage saves, through the indices that the dilated ones carry. */
 static void
@@ -1548,6 +1620,7 @@ main(int argc, char **argv)
       test_capture();
       test_cull_distance();
       test_statistics();
+      test_provoking_vertex();
       test_per_vertex();
       sim_fini();
       tested++;

@@ -100,6 +100,7 @@ gs_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
       return true;
    }
    case nir_intrinsic_load_geometry_param_buffer_poly:
+   case nir_intrinsic_load_provoking_last:
       def[0] = 0;
       return true;
    case nir_intrinsic_load_global:

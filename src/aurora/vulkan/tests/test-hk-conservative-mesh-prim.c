@@ -134,6 +134,7 @@ struct cons_run {
 
 /* The outputs that the fragment shader does not read as smooth. */
 static uint64_t flat_mask = UINT64_MAX;
+static bool provoking_last;
 
 /* flat_mask of a fragment shader that reads gl_ClipDistance. */
 #define CLIP_READ (~(VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1))
@@ -176,6 +177,9 @@ cons_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
    }
    case nir_intrinsic_load_geometry_param_buffer_poly:
       def[0] = 0;
+      return true;
+   case nir_intrinsic_load_provoking_last:
+      def[0] = provoking_last;
       return true;
    case nir_intrinsic_load_global: {
       const uint64_t addr = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
@@ -300,10 +304,12 @@ test_conservative_clip_distance(void)
 {
    nir_shader *s = conservative_gs();
    for (unsigned shape = 0; shape < TRI_SHAPES; ++shape) {
-      for (unsigned test = 0; test < 3 * 2; ++test) {
+      for (unsigned test = 0; test < 3 * 2 * 2; ++test) {
          const unsigned first = test % 3;
-         const bool read = test / 3;
+         const bool read = (test / 3) % 2;
+         provoking_last = test / 6;
          struct cons_run run = conservative_triangle(shape, first);
+         const struct cons_vertex *flat = &run.in[provoking_last ? 2 : 0];
          flat_mask = read ? CLIP_READ : UINT64_MAX;
          conservative_run(s, &run);
          flat_mask = UINT64_MAX;
@@ -320,14 +326,14 @@ test_conservative_clip_distance(void)
 
             /* Anything that the fragment shader does not read stays flat. */
             if (shape != TRI_UNCHANGED) {
-               CHECK(!memcmp(out->var, run.in[0].var, sizeof(out->var)));
-               CHECK(read ||
-                     !memcmp(out->dist, run.in[0].dist, sizeof(out->dist)));
+               CHECK(!memcmp(out->var, flat->var, sizeof(out->var)));
+               CHECK(read || !memcmp(out->dist, flat->dist, sizeof(out->dist)));
             }
          }
          CHECK(!read || (negative && positive));
       }
    }
+   provoking_last = false;
    ralloc_free(s);
 }
 
