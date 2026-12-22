@@ -17130,6 +17130,19 @@ pre_preamble:
       }
    }
 
+   /* After the selects of trivial if-else statements exist and before
+    * multiply-adds are fused.
+    */
+   if (m5 && !g18_scans && !fast_compile &&
+       nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal) {
+      bool unswitched = false;
+      NIR_PASS(unswitched, nir, agx_nir_unswitch_uniform_mode);
+      if (unswitched) {
+         pre_fuse_dirty = true;
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* We need to lower fmin/fmax again after nir_opt_algebraic_late due to f2fmp
     * wackiness. This is usually a no-op but is required for correctness in
     * GLES.

@@ -28,6 +28,11 @@ class Fp32Pipe : public testing::Test {
                              .align_mul = 4);
    }
 
+   nir_def *mode()
+   {
+      return nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+   }
+
    void output(nir_def *def)
    {
       nir_store_shared(&b, def, id, .base = 128, .write_mask = 1,
@@ -238,6 +243,110 @@ TEST_F(LinearSums, Precise)
 {
    filter(5, ~0u, true);
    check(agx_nir_share_linear_sums, false, 0);
+}
+
+/* position = mode ? row * z + (a + b) : (row + a + b) * z */
+class UniformMode : public Fp32Pipe {
+ protected:
+   nir_def *position(nir_def *cond)
+   {
+      nir_def *z = input(), *x = input(), *y = input(), *r = input();
+      nir_def *a = nir_ffma(&b, r, z, nir_ffma(&b, x, y, r));
+      nir_def *p = nir_fmul(&b, nir_ffma(&b, y, z, x), z);
+      return nir_bcsel(&b, cond, a, p);
+   }
+
+   unsigned arms()
+   {
+      unsigned n = 0;
+      nir_foreach_block(block, b.impl)
+         n += nir_block_get_following_if(block) != NULL;
+      return n;
+   }
+};
+
+TEST_F(UniformMode, Selects)
+{
+   nir_def *cond = mode();
+   nir_def *sum = position(cond);
+   for (unsigned i = 0; i < 15; ++i)
+      sum = nir_fmax(&b, sum, position(cond));
+   output(sum);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(arms(), 1u);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+   EXPECT_EQ(fp32(b.shader), 16u * 4);
+}
+
+TEST_F(UniformMode, SelectsInsideBranch)
+{
+   nir_def *other = nir_imm_float(&b, 2.0);
+   nir_push_if(&b, nir_flt(&b, input(), nir_imm_float(&b, 0.5f)));
+   nir_def *cond = mode();
+   nir_def *sum = position(cond);
+   for (unsigned i = 0; i < 15; ++i)
+      sum = nir_fmax(&b, sum, position(cond));
+   nir_pop_if(&b, NULL);
+   output(nir_if_phi(&b, sum, other));
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+}
+
+TEST_F(UniformMode, Branches)
+{
+   nir_def *cond = mode();
+   nir_def *sum = input();
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *x = input();
+      nir_push_if(&b, cond);
+      nir_def *p = nir_fmul(&b, x, sum);
+      nir_push_else(&b, NULL);
+      nir_def *q = nir_fadd(&b, x, sum);
+      nir_pop_if(&b, NULL);
+      sum = nir_if_phi(&b, p, q);
+   }
+   output(sum);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(arms(), 1u);
+}
+
+TEST_F(UniformMode, NotWorthACopy)
+{
+   nir_def *cond = mode();
+   output(nir_fmax(&b, position(cond), position(cond)));
+   check(agx_nir_unswitch_uniform_mode, false, 0);
+}
+
+TEST_F(UniformMode, Divergent)
+{
+   nir_def *cond = nir_flt(&b, input(), nir_imm_float(&b, 0.5f));
+   nir_def *sum = position(cond);
+   for (unsigned i = 0; i < 15; ++i)
+      sum = nir_fmax(&b, sum, position(cond));
+   output(sum);
+   check(agx_nir_unswitch_uniform_mode, false, 0);
+}
+
+TEST_F(UniformMode, InsideLoop)
+{
+   nir_def *cond = mode();
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *sum = position(cond);
+   for (unsigned i = 0; i < 15; ++i)
+      sum = nir_fmax(&b, sum, position(cond));
+   output(sum);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+   nir_validate_shader(b.shader, "before");
+   EXPECT_TRUE(agx_nir_unswitch_uniform_mode(b.shader));
+   nir_validate_shader(b.shader, "after");
+
+   /* The choice is made in front of the loop. */
+   nir_foreach_block(block, b.impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif)
+         EXPECT_EQ(nif->cf_node.parent->type, nir_cf_node_function);
+   }
 }
 
 TEST_F(Fp32Pipe, PixelCenter)
