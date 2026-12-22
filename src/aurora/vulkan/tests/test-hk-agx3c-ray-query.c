@@ -400,6 +400,68 @@ check_disjoint_hw_traversal(const struct hk_m5_rt_hw_config *hw)
    return true;
 }
 
+/* The SCS load an address is computed from in the given block. With a needle,
+ * only that load counts. */
+static bool
+def_uses_scs_load(nir_def *def, const nir_block *block, const nir_def *needle)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      return instr->block == block && (!needle || needle == def) &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_scs_indexed_agx;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (def_uses_scs_load(alu->src[i].src.ssa, block, needle))
+         return true;
+   }
+   return false;
+}
+
+/* The leaf and the instance flags must issue together. The instance pointer is
+ * therefore the first of the four SCS reads in the entry block (the scheduler
+ * keeps them in order), and no global load waits for a later SCS read. */
+static bool
+check_tri_loads_issue_together(nir_shader *nir)
+{
+   nir_block *start = nir_start_block(nir_shader_get_entrypoint(nir));
+   nir_def *first_scs = NULL;
+   unsigned scs_loads = 0;
+   nir_foreach_instr(instr, start) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx)
+         continue;
+      if (!first_scs)
+         first_scs = &intr->def;
+      ++scs_loads;
+   }
+   CHECK(scs_loads == 4);
+
+   unsigned loads = 0, from_first = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global)
+            continue;
+         ++loads;
+         CHECK(block != start);
+         CHECK(!def_uses_scs_load(intr->src[0].ssa, block, NULL));
+         from_first += def_uses_scs_load(intr->src[0].ssa, start, first_scs);
+      }
+   }
+   /* Four leaf quarters and the instance flags; only the flags need s6. */
+   CHECK(loads == 5);
+   CHECK(from_first == 1);
+   return true;
+}
+
 static bool
 check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
 {
@@ -407,6 +469,8 @@ check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
    nir_validate_shader(nir, name);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
+   if (!strncmp(name, "tri", 3))
+      CHECK(check_tri_loads_issue_together(nir));
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {

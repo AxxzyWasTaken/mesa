@@ -100,16 +100,23 @@ rt_s6_base(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
    return nir_iadd_imm(b, nir_ishl_imm(b, tid, 3), rt->driver_end);
 }
 
-/* Load the 64-bit instance pointer for the active leaf. On split-SCS hardware
+/* Load the s6 slots of a ray: one 64-bit instance pointer, or two on split-SCS
+ * hardware. The address depends only on the ray index. */
+static nir_def *
+rt_load_s6(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
+{
+   return rt_scs_load(b, rt->split_scs ? 4 : 2, rt_s6_base(b, tid, rt));
+}
+
+/* Select the 64-bit instance pointer for the active leaf. On split-SCS hardware
  * (AGX3D / G18G), hardware alternates between two 8-byte slots in s6[tid]
  * whenever a callback commits via action 0 (freezing the committed slot and
  * writing subsequent instances to the other slot with bit 48 set on slot 1). */
 static nir_def *
-rt_load_inst_ptr(nir_builder *b, nir_def *tid, nir_def *old_status,
-                 const struct hk_m5_rt *rt, nir_def **active_slot1_out)
+rt_select_inst_ptr(nir_builder *b, nir_def *s6_all, nir_def *old_status,
+                   const struct hk_m5_rt *rt, nir_def **active_slot1_out)
 {
    if (rt->split_scs) {
-      nir_def *s6_all = rt_scs_load(b, 4, rt_s6_base(b, tid, rt));
       nir_def *saved_slot1 =
          nir_test_mask(b, old_status, HK_M5_RT_S10_S6_SAVED_SLOT1);
       nir_def *s6_0_nz = nir_ine_imm(
@@ -133,7 +140,7 @@ rt_load_inst_ptr(nir_builder *b, nir_def *tid, nir_def *old_status,
    }
    if (active_slot1_out)
       *active_slot1_out = nir_imm_false(b);
-   return rt_scs_load(b, 2, rt_s6_base(b, tid, rt));
+   return s6_all;
 }
 
 static void
@@ -381,6 +388,12 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_def *s10_lane = nir_iand_imm(&b, tid, 31u);
    nir_def *s10_hdr = rt_s10_hdr_addr(&b, s10_warp, s10_lane);
 
+   /* Read the instance pointer first. The scheduler keeps SCS reads in order,
+    * so it overlaps the leaf address and header reads, and the instance flags
+    * load below issues with the leaf loads instead of one SCS round after them.
+    * Every leaf visit waits for those flags before its first triangle test. */
+   nir_def *s6 = rt_load_s6(&b, tid, rt);
+
    nir_def *leaf_lo =
       rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
                                   nir_ishl_imm(&b, slane, 2)));
@@ -436,8 +449,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    {
       /* Issue all four 16-byte loads of the 64-byte leaf cache line up front
        * (without ACCESS_CAN_REORDER so AIR does not sink them past the opacity
-       * branch) alongside the s6 instance pointer and flags so latency overlaps
-       * the shear-basis setup. */
+       * branch) alongside the instance flags so latency overlaps the
+       * shear-basis setup. */
       nir_def *d[16];
       for (unsigned q = 0; q < 4; ++q) {
          nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
@@ -448,7 +461,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
       nir_def *active_slot1 = NULL;
       nir_def *inst_w =
-         rt_load_inst_ptr(&b, tid, old_status, rt, &active_slot1);
+         rt_select_inst_ptr(&b, s6, old_status, rt, &active_slot1);
       if (active_slot1_v)
          nir_store_var(&b, active_slot1_v, active_slot1, 1);
       nir_def *inst_va = nir_pack_64_2x32(&b, inst_w);
@@ -849,7 +862,8 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
       nir_def *hi = nir_vec3(&b, d[4], d[5], d[6]);
       nir_def *geom_word = d[7];
 
-      nir_def *inst_w = rt_load_inst_ptr(&b, tid, old_status, rt, NULL);
+      nir_def *inst_w = rt_select_inst_ptr(&b, rt_load_s6(&b, tid, rt),
+                                           old_status, rt, NULL);
       nir_def *inst_va = nir_pack_64_2x32(&b, inst_w);
       nir_def *has_inst = nir_ine_imm(&b, inst_va, 0);
       nir_def *zero_iflags = nir_imm_int(&b, 0);
