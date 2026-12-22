@@ -87,6 +87,23 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Shaders whose Tier 1 compile was cancelled at exit get it from the next run.
+  if with_shader_cache
+    foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+      test(
+        'hk-' + chip + '-tier1-recovery',
+        prog_python,
+        args : [
+          files('../gallium/drivers/aurora/tests/run-shim.py'),
+          libasahi_noop_drm_shim, hk_tier1_recovery_test,
+        ],
+        env : ['ASAHI_SHIM_CHIP=' + chip],
+        suite : ['asahi'],
+        timeout : 120,
+      )
+    endforeach
+  endif
+
   # Shader-object binaries: an exported binary imports and exports again
   # unchanged; one whose root prefix or root metadata was edited and resealed
   # is refused. All tested chips carry the trimmed root prefix.

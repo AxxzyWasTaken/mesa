@@ -19875,6 +19875,7 @@ static void hk_tier1_reopt_cancel_and_destroy(struct hk_device *dev,
                                               struct hk_api_shader *obj);
 static bool hk_twin_prebuild_release(struct hk_device *dev,
                                      struct hk_api_shader *obj);
+static void hk_tier1_source_unref(struct hk_tier1_source *src);
 
 void
 hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
@@ -19891,6 +19892,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 
    if (obj->tier1_reopt)
       hk_tier1_reopt_cancel_and_destroy(dev, obj);
+   hk_tier1_source_unref(obj->tier1_source);
 
    const bool owns_payload = obj->binary_cache_entry == NULL;
    const uint32_t owned_mask =
@@ -20579,14 +20581,15 @@ hk_fs_sample_source_destroy(struct hk_fs_sample_source *src)
    free(src);
 }
 
-nir_shader *
-hk_deserialize_nested_nir_with_options(
-   void *mem_ctx, const void *data, size_t size, mesa_shader_stage stage,
-   const nir_shader_compiler_options *options)
+/* The nir_serialize() bytes that hk_pack_nested_nir_bytes() packed, NULL if
+ * they are damaged. The caller frees *uncompressed when done with them. */
+static const void *
+hk_unpack_nested_nir_bytes(const void *data, size_t size,
+                           mesa_shader_stage stage, size_t *raw_size,
+                           void **uncompressed)
 {
-   void *uncompressed = NULL;
-   const void *nir_data = data;
-   size_t nir_size = size;
+   *uncompressed = NULL;
+   *raw_size = size;
 
 #ifdef HAVE_COMPRESSION
    if (size >= sizeof(struct hk_nested_nir_header)) {
@@ -20601,19 +20604,35 @@ hk_deserialize_nested_nir_with_options(
              util_hash_crc32(comp, comp_size) != hdr.crc32)
             return NULL;
 
-         uncompressed = malloc(hdr.raw_size);
-         if (!uncompressed)
+         *uncompressed = malloc(hdr.raw_size);
+         if (!*uncompressed)
             return NULL;
-         if (!util_compress_inflate(comp, comp_size, uncompressed,
+         if (!util_compress_inflate(comp, comp_size, *uncompressed,
                                     hdr.raw_size)) {
-            free(uncompressed);
+            free(*uncompressed);
+            *uncompressed = NULL;
             return NULL;
          }
-         nir_data = uncompressed;
-         nir_size = hdr.raw_size;
+         *raw_size = hdr.raw_size;
+         return *uncompressed;
       }
    }
 #endif
+
+   return data;
+}
+
+nir_shader *
+hk_deserialize_nested_nir_with_options(
+   void *mem_ctx, const void *data, size_t size, mesa_shader_stage stage,
+   const nir_shader_compiler_options *options)
+{
+   void *uncompressed;
+   size_t nir_size;
+   const void *nir_data =
+      hk_unpack_nested_nir_bytes(data, size, stage, &nir_size, &uncompressed);
+   if (!nir_data)
+      return NULL;
 
    struct blob_reader reader;
    blob_reader_init(&reader, nir_data, nir_size);
@@ -20893,30 +20912,40 @@ hk_fs_sample_variant_store(struct hk_device *dev,
    blob_finish(&blob);
 }
 
-struct hk_tier1_reopt {
-   simple_mtx_t lock;
+/* What Tier 1 compiles from. A Tier 0 shader keeps it until its Tier 1 twin
+ * is published, and a binary or cache entry made before then carries it. A
+ * program can exit while the job is still queued: whoever loads the shader
+ * next can then queue it again (hk_tier1_recover()). Immutable. */
+struct hk_tier1_source {
    int32_t refcount;
-   bool cancelled;
-   struct hk_device *dev;
-   struct hk_api_shader *orig_obj;
-   struct util_queue_fence fence;
-   void *nir_data;
+   void *nir;
    size_t nir_size;
-   mesa_shader_stage nir_stage;
    const nir_shader_compiler_options *nir_options;
-   mesa_shader_stage stage;
-   mesa_shader_stage sw_stage;
    VkShaderCreateFlagsEXT flags;
    struct vk_pipeline_robustness_state robustness;
    bool has_robustness;
    union hk_key key;
    bool has_key;
    enum hk_feature_key features;
+   uint32_t hash_hints;
    uint32_t set_layout_count;
    uint8_t static_set_mask;
-   struct hk_pack_loop_bound pack_loop_bound;
    bool has_input_attachments;
    bool g17p_collapsed_sample_shading;
+};
+
+struct hk_tier1_reopt {
+   /* Also guards orig_obj->tier1_source and the store to its tier1_twin. */
+   simple_mtx_t lock;
+   int32_t refcount;
+   bool cancelled;
+   bool recovered;
+   struct hk_device *dev;
+   struct hk_api_shader *orig_obj;
+   struct util_queue_fence fence;
+   struct hk_tier1_source *source;
+   mesa_shader_stage stage;
+   struct hk_pack_loop_bound pack_loop_bound;
    bool border_emulating;
    bool minmax_emulating;
    uint32_t min_lod_candidate_mask;
@@ -20931,11 +20960,46 @@ struct hk_tier1_reopt {
    size_t job_size;
 };
 
+/* Takes nir, packed by hk_pack_nested_nir_bytes(). */
+static struct hk_tier1_source *
+hk_tier1_source_create(const struct hk_tier1_source *inputs, void *nir,
+                       size_t nir_size)
+{
+   struct hk_tier1_source *src = nir ? malloc(sizeof(*src)) : NULL;
+   if (!src) {
+      free(nir);
+      return NULL;
+   }
+
+   *src = *inputs;
+   src->refcount = 1;
+   src->nir = nir;
+   src->nir_size = nir_size;
+   return src;
+}
+
+static struct hk_tier1_source *
+hk_tier1_source_ref(struct hk_tier1_source *src)
+{
+   if (src)
+      p_atomic_inc(&src->refcount);
+   return src;
+}
+
+static void
+hk_tier1_source_unref(struct hk_tier1_source *src)
+{
+   if (src && p_atomic_dec_zero(&src->refcount)) {
+      free(src->nir);
+      free(src);
+   }
+}
+
 static void
 hk_tier1_reopt_unref(struct hk_tier1_reopt *reopt)
 {
    if (p_atomic_dec_zero(&reopt->refcount)) {
-      free(reopt->nir_data);
+      hk_tier1_source_unref(reopt->source);
       util_queue_fence_destroy(&reopt->fence);
       simple_mtx_destroy(&reopt->lock);
       free(reopt);
@@ -20948,18 +21012,16 @@ hk_tier1_reopt_cancel_and_destroy(struct hk_device *dev,
 {
    struct hk_tier1_reopt *reopt = obj->tier1_reopt;
    struct hk_api_shader *opt = NULL;
-   void *nir_data = NULL;
 
    simple_mtx_lock(&reopt->lock);
    reopt->cancelled = true;
-   nir_data = reopt->nir_data;
-   reopt->nir_data = NULL;
-   reopt->nir_size = 0;
+   struct hk_tier1_source *source = reopt->source;
+   reopt->source = NULL;
    opt = __atomic_load_n(&obj->tier1_twin, __ATOMIC_RELAXED);
    __atomic_store_n(&obj->tier1_twin, NULL, __ATOMIC_RELAXED);
    simple_mtx_unlock(&reopt->lock);
 
-   free(nir_data);
+   hk_tier1_source_unref(source);
    if (opt)
       hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
    hk_tier1_reopt_unref(reopt);
@@ -21099,10 +21161,45 @@ hk_tier1_variant_cache_key(struct hk_device *dev, const nir_shader *nir,
    return ok;
 }
 
+/* Whether this device compiles src to the Tier 1 shader that key names. A
+ * binary can come from a device with other features enabled, and the bytes of
+ * one that an application stored can be damaged: do not compile those, and do
+ * not store the result for others to load. */
+static bool
+hk_tier1_source_matches(struct hk_device *dev,
+                        const struct hk_tier1_source *src,
+                        mesa_shader_stage stage, const cache_key key)
+{
+   void *uncompressed;
+   size_t size;
+   const void *nir = hk_unpack_nested_nir_bytes(src->nir, src->nir_size, stage,
+                                                &size, &uncompressed);
+   cache_key actual;
+   const bool match =
+      nir && hk_tier1_variant_cache_key_bytes(
+                dev, nir, size, src->flags,
+                src->has_robustness ? &src->robustness : NULL,
+                src->has_key ? &src->key : NULL, src->features,
+                src->hash_hints, stage, src->set_layout_count,
+                src->static_set_mask, src->has_input_attachments,
+                src->g17p_collapsed_sample_shading, actual) &&
+      !memcmp(actual, key, sizeof(actual));
+   free(uncompressed);
+   return match;
+}
+
+/* Stands for a Tier 1 shader that the compiler refused. Its Tier 0 shader is
+ * the best there is, so loading that one does not try again. */
+static const uint8_t hk_tier1_refused_entry = 0;
+
+/* *refused, unless NULL, tells a refusal from a miss. */
 static bool
 hk_tier1_variant_load(struct hk_device *dev, struct hk_shader *shader,
-                      const cache_key key)
+                      const cache_key key, bool *refused)
 {
+   if (refused)
+      *refused = false;
+
    struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
    if (!cache)
       return false;
@@ -21111,6 +21208,13 @@ hk_tier1_variant_load(struct hk_device *dev, struct hk_shader *shader,
    void *data = disk_cache_get(cache, key, &size);
    if (!data)
       return false;
+
+   if (size == sizeof(hk_tier1_refused_entry)) {
+      if (refused)
+         *refused = true;
+      free(data);
+      return false;
+   }
 
    struct blob_reader blob;
    blob_reader_init(&blob, data, size);
@@ -21150,6 +21254,9 @@ hk_tier1_variant_load(struct hk_device *dev, struct hk_shader *shader,
    if (!ok) {
       hk_shader_destroy(dev, shader, true);
       memset(shader, 0, sizeof(*shader));
+      /* As vk_pipeline_cache does: the disk cache keeps the entry it has, so
+       * a damaged one would hide its replacement from every later run. */
+      disk_cache_remove(cache, key);
    }
    return ok;
 }
@@ -21183,45 +21290,38 @@ hk_tier1_variant_store(struct hk_device *dev, const struct hk_shader *shader,
    blob_finish(&blob);
 }
 
+/* The compiler refused Tier 1 for a shader that has Tier 0. Remember it. */
 static void
-hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
+hk_tier1_reopt_refused(struct hk_tier1_reopt *reopt)
 {
-   struct hk_tier1_reopt *reopt = job;
-   struct hk_device *dev = reopt->dev;
+   struct disk_cache *cache = hk_device_physical(reopt->dev)->vk.disk_cache;
+   if (reopt->has_cache_key && cache) {
+      disk_cache_put(cache, reopt->cache_key, &hk_tier1_refused_entry,
+                     sizeof(hk_tier1_refused_entry), NULL);
+   }
 
-   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
-      return;
-
-   mtx_lock(&dev->reopt.pause_mtx);
-   while (dev->reopt.pause_count > 0 &&
-          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
-      cnd_wait(&dev->reopt.pause_cnd, &dev->reopt.pause_mtx);
-   mtx_unlock(&dev->reopt.pause_mtx);
-
-   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
-      return;
-
-   /* Once a shader needs its LOD-bias twin, nothing runs its unbiased code. */
-   if (!reopt->lod_bias_emulating &&
-       (hk_physical_device_lod_bias_mask(hk_device_physical(dev)) &
-        reopt->lod_bias_trigger_mask))
-      return;
-
+   struct hk_tier1_source *source = NULL;
    simple_mtx_lock(&reopt->lock);
-   const bool cancelled = reopt->cancelled;
-   void *nir_data = cancelled ? NULL : reopt->nir_data;
-   const size_t nir_size = cancelled ? 0 : reopt->nir_size;
-   if (!cancelled) {
-      reopt->nir_data = NULL;
-      reopt->nir_size = 0;
+   if (!reopt->cancelled) {
+      source = reopt->orig_obj->tier1_source;
+      reopt->orig_obj->tier1_source = NULL;
    }
    simple_mtx_unlock(&reopt->lock);
-   if (cancelled || !nir_data)
+   hk_tier1_source_unref(source);
+}
+
+static void
+hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
+                       const struct hk_tier1_source *src)
+{
+   struct hk_device *dev = reopt->dev;
+
+   if (reopt->recovered &&
+       !hk_tier1_source_matches(dev, src, reopt->stage, reopt->cache_key))
       return;
 
    nir_shader *nir = hk_deserialize_nested_nir_with_options(
-      NULL, nir_data, nir_size, reopt->nir_stage, reopt->nir_options);
-   free(nir_data);
+      NULL, src->nir, src->nir_size, reopt->stage, src->nir_options);
    if (!nir)
       return;
 
@@ -21247,20 +21347,22 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    struct hk_shader *shader = hk_only_variant(opt);
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
-   if (reopt->sw_stage == MESA_SHADER_FRAGMENT &&
+   if (reopt->stage == MESA_SHADER_FRAGMENT &&
        hk_fs2cs_supported_chip(dev->dev.chip) &&
        hk_fs2cs_fs_eligible(nir, NULL)) {
       hk_serialize_nested_nir(nir, &fs2cs_nir, &fs2cs_nir_size);
    }
    VkResult res = hk_compile_nir(
-      dev, NULL, nir, reopt->flags,
-      reopt->has_robustness ? &reopt->robustness : NULL,
-      reopt->has_key ? &reopt->key : NULL, reopt->features, shader,
-      reopt->sw_stage, true, NULL, reopt->set_layout_count,
-      reopt->static_set_mask);
+      dev, NULL, nir, src->flags,
+      src->has_robustness ? &src->robustness : NULL,
+      src->has_key ? &src->key : NULL, src->features, shader, reopt->stage,
+      true, NULL, src->set_layout_count, src->static_set_mask);
    if (res != VK_SUCCESS) {
       free(fs2cs_nir);
       hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
+      /* Not when out of memory, which can be different next time. */
+      if (res == VK_ERROR_UNKNOWN)
+         hk_tier1_reopt_refused(reopt);
       return;
    }
 
@@ -21275,11 +21377,11 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    if (hk_shader_uses_storage_images(shader))
       opt->any_variant_uses_storage_images = true;
    opt->variant_flags_valid = true;
-   if (reopt->sw_stage == MESA_SHADER_COMPUTE && reopt->pack_loop_bound.valid)
+   if (reopt->stage == MESA_SHADER_COMPUTE && reopt->pack_loop_bound.valid)
       shader->pack_loop_bound = reopt->pack_loop_bound;
-   if (reopt->sw_stage == MESA_SHADER_FRAGMENT) {
-      shader->info.fs.has_input_attachments |= reopt->has_input_attachments;
-      if (reopt->g17p_collapsed_sample_shading)
+   if (reopt->stage == MESA_SHADER_FRAGMENT) {
+      shader->info.fs.has_input_attachments |= src->has_input_attachments;
+      if (src->g17p_collapsed_sample_shading)
          shader->info.fs.uses_sample_shading = true;
       hk_first_fan_variant_sync(shader);
    }
@@ -21297,6 +21399,7 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
    if (reopt->has_cache_key)
       hk_tier1_variant_store(dev, shader, reopt->cache_key);
 
+   struct hk_tier1_source *done = NULL;
    simple_mtx_lock(&reopt->lock);
    if (!reopt->cancelled &&
        !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
@@ -21317,29 +21420,265 @@ hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
                           __ATOMIC_RELEASE);
       __atomic_store_n(&orig->tier1_twin, opt, __ATOMIC_RELEASE);
       opt = NULL;
+      done = orig->tier1_source;
+      orig->tier1_source = NULL;
    }
    simple_mtx_unlock(&reopt->lock);
 
+   hk_tier1_source_unref(done);
    if (opt)
       hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
+}
+
+static void
+hk_tier1_reopt_run(struct hk_tier1_reopt *reopt)
+{
+   /* Once a shader needs its LOD-bias twin, nothing runs its unbiased code. */
+   if (!reopt->lod_bias_emulating &&
+       (hk_physical_device_lod_bias_mask(hk_device_physical(reopt->dev)) &
+        reopt->lod_bias_trigger_mask))
+      return;
+
+   /* The shader can be destroyed at any time, which drops reopt->source. */
+   simple_mtx_lock(&reopt->lock);
+   struct hk_tier1_source *src = hk_tier1_source_ref(reopt->source);
+   simple_mtx_unlock(&reopt->lock);
+
+   if (src)
+      hk_tier1_reopt_compile(reopt, src);
+   hk_tier1_source_unref(src);
+}
+
+static void
+hk_tier1_reopt_execute(void *job, void *gdata, int thread_index)
+{
+   struct hk_tier1_reopt *reopt = job;
+   struct hk_device *dev = reopt->dev;
+
+   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
+      return;
+
+   mtx_lock(&dev->reopt.pause_mtx);
+   while (dev->reopt.pause_count > 0 &&
+          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
+      cnd_wait(&dev->reopt.pause_cnd, &dev->reopt.pause_mtx);
+   mtx_unlock(&dev->reopt.pause_mtx);
+
+   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
+      return;
+
+   hk_tier1_reopt_run(reopt);
+}
+
+static void
+hk_tier1_reopt_release(struct hk_device *dev, bool recovered, size_t job_size)
+{
+   if (recovered) {
+      hk_reopt_release(&dev->reopt.recover_jobs, &dev->reopt.recover_bytes,
+                       job_size);
+   } else {
+      hk_reopt_release(&dev->reopt.pending_jobs, &dev->reopt.pending_bytes,
+                       job_size);
+   }
 }
 
 static void
 hk_tier1_reopt_cleanup(void *job, void *gdata, int thread_index)
 {
    struct hk_tier1_reopt *reopt = job;
-   void *nir_data = NULL;
 
    simple_mtx_lock(&reopt->lock);
-   nir_data = reopt->nir_data;
-   reopt->nir_data = NULL;
-   reopt->nir_size = 0;
+   struct hk_tier1_source *source = reopt->source;
+   reopt->source = NULL;
    simple_mtx_unlock(&reopt->lock);
 
-   free(nir_data);
-   hk_reopt_release(&reopt->dev->reopt.pending_jobs,
-                    &reopt->dev->reopt.pending_bytes, reopt->job_size);
+   hk_tier1_source_unref(source);
+   hk_tier1_reopt_release(reopt->dev, reopt->recovered, reopt->job_size);
    hk_tier1_reopt_unref(reopt);
+}
+
+/* Build the Tier 1 twin of obj from its tier1_source. All other metadata of
+ * obj is final, and job_size is reserved in the budget. */
+static void
+hk_tier1_reopt_start(struct hk_device *dev, struct hk_api_shader *obj,
+                     size_t job_size, bool recovered)
+{
+   struct hk_tier1_reopt *reopt = calloc(1, sizeof(*reopt));
+   if (!reopt) {
+      hk_tier1_reopt_release(dev, recovered, job_size);
+      return;
+   }
+
+   simple_mtx_init(&reopt->lock, mtx_plain);
+   reopt->refcount = 2;
+   reopt->recovered = recovered;
+   reopt->dev = dev;
+   reopt->orig_obj = obj;
+   util_queue_fence_init(&reopt->fence);
+   reopt->source = hk_tier1_source_ref(obj->tier1_source);
+   reopt->stage = obj->vk.stage;
+   reopt->pack_loop_bound = hk_only_variant(obj)->pack_loop_bound;
+   reopt->border_emulating = obj->border_emulating;
+   reopt->minmax_emulating = obj->minmax_emulating;
+   reopt->min_lod_candidate_mask = obj->min_lod_candidate_mask;
+   reopt->min_lod_emulated_mask = obj->min_lod_emulated_mask;
+   reopt->sparse_bda_guarded = obj->sparse_bda_guarded;
+   reopt->lod_bias_emulating = obj->lod_bias_emulating;
+   reopt->lod_bias_trigger_mask = obj->lod_bias_trigger_mask;
+   reopt->long_texel_lowered = obj->long_texel_lowered;
+   reopt->clip_m1_1 = obj->clip_m1_1;
+   reopt->has_cache_key = obj->has_tier1_cache_key;
+   if (reopt->has_cache_key)
+      memcpy(reopt->cache_key, obj->tier1_cache_key, sizeof(cache_key));
+   reopt->job_size = job_size;
+
+   obj->tier1_reopt = reopt;
+   hk_api_shader_update_fast_bind(obj);
+
+   if (dev->reopt.initialized) {
+      obj->vk.variable_binary_size = true;
+      util_queue_add_job(recovered ? &dev->reopt.recover_queue
+                                   : &dev->reopt.queue,
+                         reopt, &reopt->fence, hk_tier1_reopt_execute,
+                         hk_tier1_reopt_cleanup, job_size);
+   } else {
+      hk_tier1_reopt_run(reopt);
+      hk_tier1_reopt_cleanup(reopt, NULL, 0);
+   }
+}
+
+/* obj was loaded in Tier 0, and the disk cache does not have its Tier 1: the
+ * program that compiled it exited first, or the entry was evicted. Queue the
+ * job again. The caller has a complete shader either way, so this neither
+ * fails nor, outside of a replay, compiles anything on the calling thread:
+ * loading a binary and VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED
+ * both rely on that. */
+static void
+hk_tier1_recover(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   if (!obj->tier1_source)
+      return;
+
+   /* What does not fit is left for the next run. */
+   const size_t job_size =
+      obj->tier1_source->nir_size + sizeof(struct hk_tier1_reopt);
+   if (hk_reopt_try_reserve(&dev->reopt.recover_jobs, &dev->reopt.recover_bytes,
+                            job_size, HK_REOPT_MAX_PENDING_JOBS,
+                            HK_REOPT_MAX_PENDING_BYTES))
+      hk_tier1_reopt_start(dev, obj, job_size, true);
+}
+
+/* NIR options are not serialized: these are the ones for what is. */
+static const nir_shader_compiler_options *
+hk_tier1_source_nir_options(struct hk_device *dev,
+                            const struct hk_tier1_source *src,
+                            mesa_shader_stage stage)
+{
+   return hk_get_nir_options(dev->vk.physical, stage,
+                             src->has_robustness ? &src->robustness
+                                                 : &vk_robustness_disabled);
+}
+
+enum hk_tier1_source_bits {
+   HK_TIER1_SOURCE_ROBUSTNESS = BITFIELD_BIT(0),
+   HK_TIER1_SOURCE_KEY = BITFIELD_BIT(1),
+   HK_TIER1_SOURCE_INPUT_ATTACHMENTS = BITFIELD_BIT(2),
+   HK_TIER1_SOURCE_COLLAPSED_SAMPLE_SHADING = BITFIELD_BIT(3),
+   /* The NIR is the fs2cs_nir of the Tier 0 shader, stored before it. */
+   HK_TIER1_SOURCE_NIR_IS_FS2CS = BITFIELD_BIT(4),
+   HK_TIER1_SOURCE_ALL_BITS = BITFIELD_MASK(5),
+};
+
+static void
+hk_tier1_source_serialize(struct hk_device *dev, struct blob *blob,
+                          const struct hk_tier1_source *src,
+                          const struct hk_api_shader *obj)
+{
+   if (!src || src->nir_size > UINT32_MAX ||
+       src->nir_options != hk_tier1_source_nir_options(dev, src, obj->vk.stage)) {
+      blob_write_uint32(blob, 0);
+      return;
+   }
+
+   const struct hk_shader *tier0 = &obj->variants[0];
+   const bool is_fs2cs = tier0->fs2cs_nir &&
+                         tier0->fs2cs_nir_size == src->nir_size &&
+                         !memcmp(tier0->fs2cs_nir, src->nir, src->nir_size);
+   blob_write_uint32(blob, src->nir_size);
+   blob_write_uint8(
+      blob,
+      (src->has_robustness ? HK_TIER1_SOURCE_ROBUSTNESS : 0) |
+         (src->has_key ? HK_TIER1_SOURCE_KEY : 0) |
+         (src->has_input_attachments ? HK_TIER1_SOURCE_INPUT_ATTACHMENTS : 0) |
+         (src->g17p_collapsed_sample_shading
+             ? HK_TIER1_SOURCE_COLLAPSED_SAMPLE_SHADING : 0) |
+         (is_fs2cs ? HK_TIER1_SOURCE_NIR_IS_FS2CS : 0));
+   blob_write_uint32(blob, src->flags);
+   if (src->has_robustness)
+      blob_write_bytes(blob, &src->robustness, sizeof(src->robustness));
+   if (src->has_key)
+      blob_write_bytes(blob, &src->key, sizeof(src->key));
+   blob_write_uint32(blob, src->features);
+   blob_write_uint32(blob, src->hash_hints);
+   blob_write_uint32(blob, src->set_layout_count);
+   blob_write_uint8(blob, src->static_set_mask);
+   if (!is_fs2cs)
+      blob_write_bytes(blob, src->nir, src->nir_size);
+}
+
+/* Any byte can be where a binary has a bool, but only 0 and 1 are one. */
+static bool
+hk_is_bool(const bool *b)
+{
+   return *(const uint8_t *)b <= 1;
+}
+
+/* Read the inputs into *src, whose nir then points into blob or obj, or is
+ * NULL if the binary has none that are valid. */
+static void
+hk_tier1_source_deserialize(struct hk_device *dev, struct blob_reader *blob,
+                            const struct hk_api_shader *obj,
+                            struct hk_tier1_source *src)
+{
+   memset(src, 0, sizeof(*src));
+   const uint32_t nir_size = blob_read_uint32(blob);
+   if (!nir_size)
+      return;
+
+   const uint8_t bits = blob_read_uint8(blob);
+   src->has_robustness = bits & HK_TIER1_SOURCE_ROBUSTNESS;
+   src->has_key = bits & HK_TIER1_SOURCE_KEY;
+   src->has_input_attachments = bits & HK_TIER1_SOURCE_INPUT_ATTACHMENTS;
+   src->g17p_collapsed_sample_shading =
+      bits & HK_TIER1_SOURCE_COLLAPSED_SAMPLE_SHADING;
+   src->flags = blob_read_uint32(blob);
+   if (src->has_robustness)
+      blob_copy_bytes(blob, &src->robustness, sizeof(src->robustness));
+   if (src->has_key)
+      blob_copy_bytes(blob, &src->key, sizeof(src->key));
+   src->features = blob_read_uint32(blob);
+   src->hash_hints = blob_read_uint32(blob);
+   src->set_layout_count = blob_read_uint32(blob);
+   src->static_set_mask = blob_read_uint8(blob);
+
+   const struct hk_shader *tier0 = &obj->variants[0];
+   const void *nir;
+   if (bits & HK_TIER1_SOURCE_NIR_IS_FS2CS)
+      nir = tier0->fs2cs_nir_size == nir_size ? tier0->fs2cs_nir : NULL;
+   else
+      nir = blob_read_bytes(blob, nir_size);
+   if (blob->overrun || !nir || (bits & ~HK_TIER1_SOURCE_ALL_BITS) ||
+       !hk_is_bool(&src->robustness.null_uniform_buffer_descriptor) ||
+       !hk_is_bool(&src->robustness.null_storage_buffer_descriptor) ||
+       !hk_is_bool(&src->robustness.shader_64bit_indexing) ||
+       (obj->vk.stage == MESA_SHADER_FRAGMENT &&
+        (!hk_is_bool(&src->key.fs.zs_self_dep) ||
+         !hk_is_bool(&src->key.fs.force_sample_shading))))
+      return;
+
+   src->nir = (void *)nir;
+   src->nir_size = nir_size;
+   src->nir_options = hk_tier1_source_nir_options(dev, src, obj->vk.stage);
 }
 
 bool
@@ -25345,7 +25684,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
    } else {
       struct hk_shader *shader = hk_only_variant(obj);
-      struct hk_tier1_reopt *pending_reopt = NULL;
 
       void *fs2cs_nir = NULL;
       size_t fs2cs_nir_size = 0;
@@ -25416,7 +25754,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                info->robustness, key, features, info->hash_hints, sw_stage,
                info->set_layout_count, static_set_mask, has_ia,
                g17p_collapsed_sample_shading, tier1_key);
-            if (has_tier1_key && hk_tier1_variant_load(dev, shader, tier1_key)) {
+            if (has_tier1_key &&
+                hk_tier1_variant_load(dev, shader, tier1_key, NULL)) {
                ralloc_free(nir);
                result = VK_SUCCESS;
                loaded_tier1 = true;
@@ -25467,6 +25806,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                tier1_nir_options);
             free(tier1_nir_data);
             tier1_nir_data = NULL;
+            reopt_job_size = 0;
             if (tier1_nir) {
                hk_shader_destroy(dev, shader, true);
                memset(shader, 0, sizeof(*shader));
@@ -25480,55 +25820,30 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             obj->has_tier1_cache_key = has_tier1_key;
             if (has_tier1_key)
                memcpy(obj->tier1_cache_key, tier1_key, sizeof(cache_key));
-            struct hk_tier1_reopt *reopt = calloc(1, sizeof(*reopt));
-            if (reopt) {
-               simple_mtx_init(&reopt->lock, mtx_plain);
-               reopt->refcount = 2;
-               reopt->dev = dev;
-               reopt->orig_obj = obj;
-               util_queue_fence_init(&reopt->fence);
-               reopt->nir_data = tier1_nir_data;
-               reopt->nir_size = tier1_nir_size;
-               reopt->nir_stage = tier1_nir_stage;
-               reopt->nir_options = tier1_nir_options;
-               tier1_nir_data = NULL;
-               reopt->stage = info->stage;
-               reopt->sw_stage = sw_stage;
-               reopt->flags = info->flags;
-               if (info->robustness) {
-                  reopt->robustness = *info->robustness;
-                  reopt->has_robustness = true;
-               }
-               if (key) {
-                  reopt->key = *key;
-                  reopt->has_key = true;
-               }
-               reopt->features = features;
-               reopt->set_layout_count = info->set_layout_count;
-               reopt->static_set_mask = static_set_mask;
-               reopt->pack_loop_bound = local_pack_lb;
-               reopt->has_input_attachments = has_ia;
-               reopt->g17p_collapsed_sample_shading =
-                  g17p_collapsed_sample_shading;
-               reopt->border_emulating = obj->border_emulating;
-               reopt->minmax_emulating = obj->minmax_emulating;
-               reopt->min_lod_candidate_mask = obj->min_lod_candidate_mask;
-               reopt->min_lod_emulated_mask = obj->min_lod_emulated_mask;
-               reopt->sparse_bda_guarded = obj->sparse_bda_guarded;
-               reopt->lod_bias_emulating = obj->lod_bias_emulating;
-               reopt->lod_bias_trigger_mask = obj->lod_bias_trigger_mask;
-               reopt->long_texel_lowered = obj->long_texel_lowered;
-               reopt->clip_m1_1 = obj->clip_m1_1;
-               reopt->has_cache_key = has_tier1_key;
-               if (has_tier1_key)
-                  memcpy(reopt->cache_key, tier1_key, sizeof(cache_key));
-               reopt->job_size = reopt_job_size;
-               pending_reopt = reopt;
-            } else {
-               free(tier1_nir_data);
-               tier1_nir_data = NULL;
+            assert(sw_stage == info->stage && tier1_nir_stage == info->stage);
+            struct hk_tier1_source inputs = {
+               .nir_options = tier1_nir_options,
+               .flags = info->flags,
+               .has_robustness = info->robustness != NULL,
+               .has_key = key != NULL,
+               .features = features,
+               .hash_hints = info->hash_hints,
+               .set_layout_count = info->set_layout_count,
+               .static_set_mask = static_set_mask,
+               .has_input_attachments = has_ia,
+               .g17p_collapsed_sample_shading = g17p_collapsed_sample_shading,
+            };
+            if (info->robustness)
+               inputs.robustness = *info->robustness;
+            if (key)
+               inputs.key = *key;
+            obj->tier1_source =
+               hk_tier1_source_create(&inputs, tier1_nir_data, tier1_nir_size);
+            tier1_nir_data = NULL;
+            if (!obj->tier1_source) {
                hk_reopt_release(&dev->reopt.pending_jobs,
                                 &dev->reopt.pending_bytes, reopt_job_size);
+               reopt_job_size = 0;
             }
          }
       } else if (!loaded_tier1) {
@@ -25675,15 +25990,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             lr_nir = NULL;
          }
       }
-      if (pending_reopt) {
+      if (reopt_job_size) {
          /* Enqueue only after obj has all metadata finalized. */
          if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
             shader->info.fs.uses_sample_shading = true;
-         obj->vk.variable_binary_size = true;
-         obj->tier1_reopt = pending_reopt;
-         util_queue_add_job(&dev->reopt.queue, pending_reopt,
-                            &pending_reopt->fence, hk_tier1_reopt_execute,
-                            hk_tier1_reopt_cleanup, pending_reopt->job_size);
+         hk_tier1_reopt_start(dev, obj, reopt_job_size, false);
       }
    }
    ralloc_free(lr_nir);
@@ -30432,8 +30743,10 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
    obj->cover_no_physical = blob_read_uint8(blob) == 1;
    cache_key tier1_key;
+   struct hk_tier1_source tier1_inputs;
    if (has_tier1_cache_key) {
       blob_copy_bytes(blob, tier1_key, sizeof(tier1_key));
+      hk_tier1_source_deserialize(dev, blob, obj, &tier1_inputs);
       if (blob->overrun) {
          hk_api_shader_destroy(&dev->vk, &obj->vk,
                                need_promote ? NULL : pAllocator);
@@ -30476,12 +30789,16 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       return VK_SUCCESS;
    }
 
+   bool recover_tier1 = false;
    if (has_tier1_cache_key) {
       bool upgraded = false;
-      if (!vk_validate_shader_binaries() && dev->reopt.enabled &&
-          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
+      if (!vk_validate_shader_binaries() &&
+          (dev->reopt.replay ||
+           (dev->reopt.enabled &&
+            !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)))) {
          struct hk_shader tier1_shader = {0};
-         if (hk_tier1_variant_load(dev, &tier1_shader, tier1_key)) {
+         bool refused;
+         if (hk_tier1_variant_load(dev, &tier1_shader, tier1_key, &refused)) {
             if (obj->variants[0].fs2cs_nir &&
                 !tier1_shader.info.fs.has_input_attachments &&
                 !tier1_shader.info.writes_external_memory &&
@@ -30506,15 +30823,24 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                hk_shader_uses_storage_images(&obj->variants[0]);
             obj->variant_flags_valid = true;
             upgraded = true;
+         } else {
+            recover_tier1 = !refused;
+            if (refused)
+               tier1_inputs.nir = NULL;
          }
       }
       if (!upgraded) {
-         /* An early snapshot has the lookup key but no reopt NIR or
-          * compile inputs. Preserve the key for a future import.
+         /* Preserve the key and the source for a future import, also when
+          * this device does not use them.
           */
          obj->is_tier0 = true;
          obj->has_tier1_cache_key = true;
          memcpy(obj->tier1_cache_key, tier1_key, sizeof(obj->tier1_cache_key));
+         if (tier1_inputs.nir) {
+            obj->tier1_source = hk_tier1_source_create(
+               &tier1_inputs, mem_dup(tier1_inputs.nir, tier1_inputs.nir_size),
+               tier1_inputs.nir_size);
+         }
       }
    }
 
@@ -30529,6 +30855,10 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
 
    hk_api_shader_update_fast_bind(obj);
+
+   /* Last: the job reads obj from another thread. */
+   if (recover_tier1)
+      hk_tier1_recover(dev, obj);
 
    *shader_out = &obj->vk;
    return VK_SUCCESS;
@@ -31363,27 +31693,20 @@ hk_write_compute_pair_producer(struct blob *blob,
    return !blob->out_of_memory;
 }
 
+/* Serialize obj with the code of its Tier 1 twin if that is not NULL, else
+ * with what the twin is compiled from. */
 static bool
-hk_api_shader_serialize(struct vk_device *vk_dev,
-                        const struct vk_shader *vk_shader, struct blob *blob)
+hk_api_shader_serialize_tier(struct vk_device *vk_dev,
+                             struct hk_api_shader *obj,
+                             struct hk_api_shader *tier1,
+                             const struct hk_tier1_source *tier1_source,
+                             struct blob *blob)
 {
-   struct hk_api_shader *obj =
-      container_of(vk_shader, struct hk_api_shader, vk);
+   const struct vk_shader *vk_shader = &obj->vk;
 
-   /* An import serializes as its record, which imports it again. */
-   const struct hk_agx_import_data *import = obj->variants[0].agx_import;
-   if (import) {
-      blob_write_bytes(blob, import->record, import->size);
-      return !blob->out_of_memory;
-   }
-
-   /* Pair with hk_tier1_reopt_execute(). The caller holds the original
-    * shader alive, and only its destruction can detach and free the twin.
-    * Snapshot once for all variant flags and payloads. Keep API-level
-    * sources (e.g. mesh and feedback-loop twins) on the original object.
+   /* Keep API-level sources (e.g. mesh and feedback-loop twins) on the
+    * original object.
     */
-   struct hk_api_shader *tier1 =
-      __atomic_load_n(&obj->tier1_twin, __ATOMIC_ACQUIRE);
    struct hk_api_shader *binary = tier1 ? tier1 : obj;
    const struct hk_fs_sample_source *src = binary->sample_source;
    bool mono = false;
@@ -31673,10 +31996,47 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    }
 
    blob_write_uint8(blob, obj->cover_no_physical);
-   if (has_tier1_key)
+   if (has_tier1_key) {
       blob_write_bytes(blob, obj->tier1_cache_key,
                        sizeof(obj->tier1_cache_key));
+      hk_tier1_source_serialize(container_of(vk_dev, struct hk_device, vk),
+                                blob, tier1_source, obj);
+   }
    return !blob->out_of_memory;
+}
+
+static bool
+hk_api_shader_serialize(struct vk_device *vk_dev,
+                        const struct vk_shader *vk_shader, struct blob *blob)
+{
+   struct hk_api_shader *obj =
+      container_of(vk_shader, struct hk_api_shader, vk);
+
+   /* An import serializes as its record, which imports it again. */
+   const struct hk_agx_import_data *import = obj->variants[0].agx_import;
+   if (import) {
+      blob_write_bytes(blob, import->record, import->size);
+      return !blob->out_of_memory;
+   }
+
+   /* Pair with hk_tier1_reopt_compile(), which replaces the source with the
+    * twin. The caller holds the original shader alive, and only its
+    * destruction can detach and free the twin. Snapshot once for all variant
+    * flags and payloads.
+    */
+   struct hk_tier1_reopt *reopt = obj->tier1_reopt;
+   if (reopt)
+      simple_mtx_lock(&reopt->lock);
+   struct hk_api_shader *tier1 =
+      __atomic_load_n(&obj->tier1_twin, __ATOMIC_ACQUIRE);
+   struct hk_tier1_source *source = hk_tier1_source_ref(obj->tier1_source);
+   if (reopt)
+      simple_mtx_unlock(&reopt->lock);
+
+   const bool ok =
+      hk_api_shader_serialize_tier(vk_dev, obj, tier1, source, blob);
+   hk_tier1_source_unref(source);
+   return ok;
 }
 
 /* Hash the generated program after lowering vertex fetches, mapped outputs,

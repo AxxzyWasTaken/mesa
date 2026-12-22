@@ -387,6 +387,16 @@ struct hk_device {
       uint32_t stopping;
       uint32_t pending_jobs;
       uint64_t pending_bytes;
+      /* The same for shaders loaded in Tier 0, see hk_tier1_recover(). There
+       * can be hundreds as soon as a program starts. New shaders must not wait
+       * behind them: once pending_jobs is at its limit, the application's
+       * thread compiles Tier 1. */
+      struct util_queue recover_queue;
+      uint32_t recover_jobs;
+      uint64_t recover_bytes;
+      /* A replay without the queue, which exits as soon as it has created its
+       * pipelines: build a missing Tier 1 while loading the shader. */
+      bool replay;
       mtx_t pause_mtx;
       cnd_t pause_cnd;
       uint32_t pause_count;
