@@ -277,10 +277,14 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment
-    * renders on HAL300 (and on HAL200 with two render pairs, below). */
+    * renders on HAL300 (and on HAL200 with two render pairs, below). A Classic
+    * kernel refuses MESH_OUTPUT renders while it reports no bound on the mesh
+    * workgroups in flight (M3 Max); an SKSM kernel takes them either way. */
    if (info.hal_generation < 300) {
-      f |= DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |
-           DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
+      f |= DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD;
+      if (info.sched_tier != DRM_AURORA_TIER_CLASSIC ||
+          info.max_mesh_workgroups)
+         f |= DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT;
       if (info.max_tile_buffer_bytes >= 49152)
          f |= DRM_ASAHI_FEATURE_TILE_BUFFER_48K;
    }

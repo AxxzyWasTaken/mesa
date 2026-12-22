@@ -981,6 +981,39 @@ test_flags_and_features(void)
    }
    m.info.sched_tier = 0;
 
+   /* A Classic kernel takes MESH_OUTPUT renders only with a bound on the mesh
+    * workgroups in flight; an SKSM one also without (M4 Max). The bound does
+    * not decide AS builds. */
+   const struct {
+      uint32_t gpu_generation, hal_generation, sched_tier, max_mesh_workgroups;
+      bool mesh_output;
+   } mesh_cases[] = {
+      {15, 100, DRM_AURORA_TIER_CLASSIC, 0, false},
+      {15, 100, DRM_AURORA_TIER_CLASSIC, 128, true},
+      {15, 100, DRM_AURORA_TIER_CLASSIC, 1024, true},
+      {16, 200, DRM_AURORA_TIER_CLASSIC, 0, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC, 1024, true},
+      {16, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, true},
+      {16, 200, DRM_AURORA_TIER_SKSM_HAL200, 256, true},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL300, 0, true},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(mesh_cases); i++) {
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = mesh_cases[i].gpu_generation;
+      m.info.hal_generation = mesh_cases[i].hal_generation;
+      m.info.sched_tier = mesh_cases[i].sched_tier;
+      m.info.max_mesh_workgroups = mesh_cases[i].max_mesh_workgroups;
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT) ==
+             mesh_cases[i].mesh_output);
+      assert(params.features & DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD);
+      assert(params.max_mesh_workgroups == mesh_cases[i].max_mesh_workgroups);
+   }
+   m.info.sched_tier = 0;
+   m.info.max_mesh_workgroups = 0;
+
    /* HAL200 asks for whole-attachment renders only from a kernel with exact
     * render prefixes and attachment lists (two render pairs), to narrow
     * prefixes; Classic never does. */
