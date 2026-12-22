@@ -801,6 +801,8 @@ struct hk_m5_envelope_args {
 struct hk_agx3_plan_node {
    uint32_t parent;
    uint32_t leaf_count; /* saturated at nine */
+   /* Between phases 0 and 2 the multi-phase GEN1 planner keeps an internal
+    * node's child links in these two words (see agx3_plan.comp). */
    uint32_t depth;
    uint32_t job;
 };
@@ -860,7 +862,7 @@ struct hk_agx3_plan_args {
     * native record (see hk_agx3_shared_edge); triangle geometry only. */
    uint32_t pairs;
    /* Nonzero when all triangle geometries in the build share the same
-    * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting count_leaves() skip per-triangle
+    * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting the planner skip per-triangle
     * opacity reads. */
    uint32_t homogeneous_opacity;
 };

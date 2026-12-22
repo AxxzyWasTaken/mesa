@@ -1076,7 +1076,8 @@ hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
       return HK_AGX3_PLAN_FUSED_GROUP_SIZE;
    if (phase == 4)
       return 1;
-   if (phase == 1)
+   /* Phases 1 and 2 run over the internal nodes. */
+   if (phase == 1 || phase == 2)
       return args->node_bound > args->leaf_bound
                 ? args->node_bound - args->leaf_bound : 1;
    return args->node_bound;
