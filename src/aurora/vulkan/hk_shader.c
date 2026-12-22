@@ -14658,11 +14658,21 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
           * so agx_nir_lower_gen1_ray_query() specializes per-site candidate
           * needs and hit-field loads instead of merging disjoint sites. */
          NIR_PASS(_, nir, nir_opt_ray_queries);
-         const struct agx_gen1_ray_query_layout layout =
-            hk_gen1_ray_query_layout(dev, nir, next_stage_mask);
-         if(!agx_nir_lower_gen1_ray_query(nir,&layout)) {
-            mesa_loge("Gen1 native ray query: unsupported shape or operation");
-            return;
+         /* It cleans up only after queries it drops itself. The variables of
+          * queries that went with dead control flow are still here. */
+         NIR_PASS(_, nir, nir_remove_dead_variables,
+                  nir_var_function_temp | nir_var_shader_temp, NULL);
+
+         /* info.ray_queries was counted before all that. The lowering refuses
+          * a shader that has no query left. */
+         if (hk_nir_has_ray_query(nir)) {
+            const struct agx_gen1_ray_query_layout layout =
+               hk_gen1_ray_query_layout(dev, nir, next_stage_mask);
+            if (!agx_nir_lower_gen1_ray_query(nir, &layout)) {
+               mesa_loge(
+                  "Gen1 native ray query: unsupported shape or operation");
+               return;
+            }
          }
       } else if (dev->m5_native_as) {
          /* Drop unread queries, but leave disjoint-range coalescing to

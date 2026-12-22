@@ -151,6 +151,30 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     suite : ['asahi'],
   )
 
+  # Pipelines whose ray queries the optimizer removes, all or none of them, on
+  # kernels that admit the native queries of G15, G16G and G17P. M5 (G17S) has
+  # another lowering.
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-dead-ray-query',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_dead_ray_query,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_RENDER_RAY_QUERY=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A Wayland surface is supported exactly when it has a format to list: the
   # compositor setups of KWin compositing in software, on the M3 Pro identity
   # where vkcube crashed on one.
