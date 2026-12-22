@@ -2142,6 +2142,8 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
                .geometry_type = geometry_type,
                .build_flags = hk_m5_plan_encode_flags(
                   geometry_type, state->leaf_node_count, flags),
+               .homogeneous_opacity =
+                  hk_m5_plan_homogeneous_opacity(state->build_info),
             },
             .node_status = encode + layout.node_status,
             .envelope_status = encode + layout.envelope_status,

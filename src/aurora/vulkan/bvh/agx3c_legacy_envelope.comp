@@ -133,59 +133,40 @@ main()
       DEREF(INDEX(uint32_t, args.status, id)) = status;
       return;
    }
-   uint64_t h = job.output_bvh + 64ul;
-   for (uint i = 0; i < 32; ++i)
-      store32(h + uint64_t(i) * 4ul, 0);
-   store64(h, (instances ? 0x080000008000f032ul : 0x080000002000f032ul) |
-               (3ul << 24));
-   store64(h + 8ul, size);
-   for (uint a = 0; a < 3; ++a) {
-      store32(h + 16ul + uint64_t(a) * 4ul, floatBitsToUint(lo[a]));
-      store32(h + 28ul + uint64_t(a) * 4ul, floatBitsToUint(hi[a]));
-   }
-   for (uint i = 40; i <= 88; i += 8) {
-      uint64_t offset = tail;
-      if (instances)
-         offset = (i == 48 || i == 56) ? descriptor_offset :
-                  i == 64 ? pointer_offset : transform_offset;
-      store64(h + uint64_t(i), i == 80 ? job.output_bvh : offset);
-   }
-   store32(h + 96ul, 1);
-   store32(h + 112ul, job.resource_id != 0 ? job.resource_id : 1);
-   store32(h + 120ul, instances ? 0x41d00000u : job.opaque_build_word);
-   store32(h + 124ul, 0x01000000);
+   m5_write_header(job.output_bvh, instances, size, lo, hi, transform_offset,
+                   descriptor_offset, instances ? pointer_offset : tail,
+                   job.resource_id,
+                   instances ? 0x41d00000u : job.opaque_build_word);
 
-   uint descriptor[46] =
-      uint[46](job.primitive_count, job.primitive_count, 0, 0, job.node_count,
-               job.depth, 1, 0, 1, 0, 0, 0, 0, 0x3f800000, 0, 0, 2, 1, 0, 0, 2,
-               10, 0, 0, 0, 0, 0, inverse_bits, 0x01000000, 0x01000000,
-               0x00000101, 0x00010000, 0x00010000, 0x00ff0001, 0x02000000,
-               0x01000005, 0x03000000, 1, 0, 0x3f800000, 0, 0, 0, 0, 0, 0);
-   if (aabbs) {
-      /* Descriptor words 16 and 20 select the native geometry class: 4 = AABB,
-       * 8 = instance, 0/2/10 = triangle. Remaining words keep the triangle
-       * template (not independently verified for AABB descriptors).
-       */
-      descriptor[16] = 4;
-      descriptor[20] = 4;
-   }
+   /* Descriptor words 16 and 20 select the native geometry class: 4 = AABB,
+    * 8 = instance, 0/2/10 = triangle. The other words of an AABB descriptor
+    * keep the triangle template (not independently verified). */
+   uint prims = job.primitive_count, nodes = job.node_count, depth = job.depth;
+   uint geometry_class = instances ? 8u : aabbs ? 4u : 2u;
+   uint64_t d = job.output_bvh + descriptor_offset;
    if (instances) {
-      const uint template_words[46] = uint[46](
-         0,0,0,0,0,0,0,0,1,0,0,0,0,0x3f800000,0,0,
-         8,0,0,0,8,18,0,6,1,1,1,0,0x01000000,0,0x100,0x10000,
-         0x10000,0x00ff0001,0x02000000,5,0x03000002,1,0,0x3f800000,
-         0,0,0,0,0,0);
-      for (uint i = 0; i < 46; ++i)
-         descriptor[i] = template_words[i];
-      descriptor[0] = job.primitive_count;
-      descriptor[3] = job.primitive_count;
-      descriptor[4] = job.node_count;
-      descriptor[5] = job.depth;
-      descriptor[7] = job.primitive_count;
-      descriptor[27] = inverse_bits;
+      store128(d, uvec4(prims, 0u, 0u, prims));
+      store128(d + 16ul, uvec4(nodes, depth, 0u, prims));
+      store128(d + 64ul, uvec4(geometry_class, 0u, 0u, 0u));
+      store128(d + 80ul, uvec4(geometry_class, 18u, 0u, 6u));
+      store128(d + 96ul, uvec4(1u, 1u, 1u, inverse_bits));
+      store128(d + 112ul, uvec4(0x01000000u, 0u, 0x00000100u, 0x00010000u));
+      store128(d + 128ul, uvec4(0x00010000u, 0x00ff0001u, 0x02000000u, 5u));
+      store128(d + 144ul, uvec4(0x03000002u, 1u, 0u, 0x3f800000u));
+   } else {
+      store128(d, uvec4(prims, prims, 0u, 0u));
+      store128(d + 16ul, uvec4(nodes, depth, 1u, 0u));
+      store128(d + 64ul, uvec4(geometry_class, 1u, 0u, 0u));
+      store128(d + 80ul, uvec4(geometry_class, 10u, 0u, 0u));
+      store128(d + 96ul, uvec4(0u, 0u, 0u, inverse_bits));
+      store128(d + 112ul, uvec4(0x01000000u, 0x01000000u, 0x00000101u, 0x00010000u));
+      store128(d + 128ul, uvec4(0x00010000u, 0x00ff0001u, 0x02000000u, 0x01000005u));
+      store128(d + 144ul, uvec4(0x03000000u, 1u, 0u, 0x3f800000u));
    }
-   for (uint i = 0; i < 46; ++i)
-      store32(job.output_bvh + descriptor_offset + uint64_t(i) * 4ul, descriptor[i]);
+   store128(d + 32ul, uvec4(1u, 0u, 0u, 0u));
+   store128(d + 48ul, uvec4(0u, 0x3f800000u, 0u, 0u));
+   store128(d + 160ul, uvec4(0u));
+   store64(d + 176ul, 0ul);
    publish_metadata(job, size, id);
    DEREF(INDEX(uint32_t, args.status, id)) = 0;
 }

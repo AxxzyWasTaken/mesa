@@ -167,6 +167,25 @@ hk_m5_plan_is_fused(uint32_t node_bound, uint32_t fused_max_nodes, bool pairs)
    return !pairs && node_bound <= fused_max_nodes;
 }
 
+/* Whether every geometry of a build has the same opacity, so that no triangle
+ * leaf can mix opaque and non-opaque records and the planner need not look. */
+static inline bool
+hk_m5_plan_homogeneous_opacity(
+   const VkAccelerationStructureBuildGeometryInfoKHR *info)
+{
+   VkGeometryFlagsKHR first = 0;
+   for (uint32_t i = 0; i < info->geometryCount; ++i) {
+      const VkGeometryFlagsKHR flags =
+         info->pGeometries ? info->pGeometries[i].flags
+                           : info->ppGeometries[i]->flags;
+      if (i == 0)
+         first = flags;
+      else if ((flags ^ first) & VK_GEOMETRY_OPAQUE_BIT_KHR)
+         return false;
+   }
+   return true;
+}
+
 /* Schedule each build independently. Round i of all schedules shares one
  * barrier. Updatable and PREFER_FAST_BUILD plans use the fixed parallel
  * binary-collapse schedule, as do large TLASes. Other static builds run

@@ -25,6 +25,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 
 #include "hk_build_interface.h"
+#include "agx3c_legacy_scale.h"
 #include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(uvec3, 4);
@@ -145,12 +146,6 @@ store96(uint64_t address, uvec3 value)
    DEREF(REF(uvec3)(address)) = value;
 }
 
-void
-store128(uint64_t address, uvec4 value)
-{
-   DEREF(REF(uvec4)(address)) = value;
-}
-
 uvec3
 quantize_vertex(vec3 value, vec3 base, vec3 inv_step)
 {
@@ -216,8 +211,9 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
          word |= (t << 16) | (1u << 20);
       for (uint a = 0; a < 3; ++a) {
          float s = step(exponent[a]);
-         uint qlo = uint(clamp(floor((lo[a] - base[a]) / s), 0.0, 127.0));
-         uint qhi = uint(clamp(ceil((hi[a] - base[a]) / s), 0.0, 127.0));
+         float inv_s = m5_root_inv_step(exponent[a]);
+         uint qlo = uint(clamp(floor((lo[a] - base[a]) * inv_s), 0.0, 127.0));
+         uint qhi = uint(clamp(ceil((hi[a] - base[a]) * inv_s), 0.0, 127.0));
          precise float rlo = base[a] + float(qlo) * s;
          precise float rhi = base[a] + float(qhi) * s;
          while (rlo > lo[a] && qlo > 0u) {

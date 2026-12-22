@@ -855,6 +855,44 @@ check_m5_direct_refit_batches(void)
 }
 
 static void
+check_m5_plan_opacity_hint(void)
+{
+   const VkGeometryFlagsKHR opaque = VK_GEOMETRY_OPAQUE_BIT_KHR;
+   const VkGeometryFlagsKHR once =
+      VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+   const struct {
+      VkGeometryFlagsKHR flags[3];
+      uint32_t count;
+      bool homogeneous;
+   } cases[] = {
+      {{0}, 0, true},
+      {{opaque}, 1, true},
+      {{opaque, opaque, opaque}, 3, true},
+      {{0, once, 0}, 3, true},
+      {{opaque, opaque | once, opaque}, 3, true},
+      {{opaque, opaque, 0}, 3, false},
+      {{0, opaque, 0}, 3, false},
+      {{opaque, once}, 2, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      VkAccelerationStructureGeometryKHR geometries[3] = {0};
+      const VkAccelerationStructureGeometryKHR *pointers[3];
+      for (unsigned g = 0; g < 3; g++) {
+         geometries[g].flags = cases[i].flags[g];
+         pointers[g] = &geometries[g];
+      }
+      VkAccelerationStructureBuildGeometryInfoKHR info = {
+         .geometryCount = cases[i].count,
+         .pGeometries = geometries,
+      };
+      assert(hk_m5_plan_homogeneous_opacity(&info) == cases[i].homogeneous);
+      info.pGeometries = NULL;
+      info.ppGeometries = pointers;
+      assert(hk_m5_plan_homogeneous_opacity(&info) == cases[i].homogeneous);
+   }
+}
+
+static void
 check_m5_plan_schedule(void)
 {
    const VkBuildAccelerationStructureFlagsKHR upd =
@@ -1115,6 +1153,7 @@ main(void)
 {
    check_m5_retained_arrivals();
    check_m5_direct_refit_batches();
+   check_m5_plan_opacity_hint();
    check_m5_plan_schedule();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {

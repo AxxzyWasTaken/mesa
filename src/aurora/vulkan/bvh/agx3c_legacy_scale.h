@@ -2,6 +2,44 @@
  * SPDX-License-Identifier: MIT
  */
 
+void
+store128(uint64_t address, uvec4 value)
+{
+   DEREF(REF(uvec4)(address)) = value;
+}
+
+/* The reciprocal of a root node's step, 2^(exponent - 127). A finite extent
+ * over 127 steps gives a root exponent of 1 to 249, so both are normal powers
+ * of two, and multiplying by this is exactly dividing by the step. */
+float
+m5_root_inv_step(uint exponent)
+{
+   return uintBitsToFloat((254u - exponent) << 23);
+}
+
+/* The 128-byte header at +64 of a nonempty image, each word written once.
+ * Offsets are from the image; tables that a structure does not have point at
+ * its descriptor. */
+void
+m5_write_header(uint64_t image, bool instances, uint64_t size, vec3 lo, vec3 hi,
+                uint64_t transforms, uint64_t descriptor, uint64_t pointers,
+                uint resource_id, uint opaque_build_word)
+{
+   uint64_t h = image + 64ul;
+   uvec3 lo_bits = floatBitsToUint(lo), hi_bits = floatBitsToUint(hi);
+   uvec2 t = unpackUint2x32(transforms), d = unpackUint2x32(descriptor);
+   store128(h, uvec4(instances ? 0x8300f032u : 0x2300f032u, 0x08000000u,
+                     unpackUint2x32(size)));
+   store128(h + 16ul, uvec4(lo_bits, hi_bits.x));
+   store128(h + 32ul, uvec4(hi_bits.yz, t));
+   store128(h + 48ul, uvec4(d, d));
+   store128(h + 64ul, uvec4(unpackUint2x32(pointers), t));
+   store128(h + 80ul, uvec4(unpackUint2x32(image), t));
+   store128(h + 96ul, uvec4(1u, 0u, 0u, 0u));
+   store128(h + 112ul, uvec4(resource_id != 0u ? resource_id : 1u, 0u,
+                             opaque_build_word, 0x01000000u));
+}
+
 /* Use the reciprocal estimate only to locate an integer quotient. Its exact
  * 48-bit product/remainder gives round-to-nearest-even without shader f64 or
  * a general 64-bit division. A float/FMA refinement alone was insufficient
