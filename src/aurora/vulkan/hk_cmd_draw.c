@@ -26303,7 +26303,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const enum agx_chip chip = dev->dev.chip;
    const bool is_native_agx3 = agx_chip_native_agx3(chip);
    const bool is_hal300 = agx_chip_hal300_path(chip);
-   const bool needs_bind_tail_on_vdm_update = false;
    if ((!is_native_agx3 && !is_hal300) || cmd->in_meta || dev->frame_anatomy ||
        agx_is_indirect(draw.b) || needs_idx_robust || geom || tess || adj ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] || gfx->shaders[MESA_SHADER_MESH] ||
@@ -26346,42 +26345,10 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        hk_fast_link_vs_uvs_stale(cmd, sw_vs))
       return;
 
-   uint32_t draw_state_offset = 0;
    if (is_native_agx3) {
       if (!cs->g17p_bind_tail.valid ||
           !hk_g17p_draw_primitive_supported(gfx->topology))
          return;
-      if (needs_bind_tail_on_vdm_update) {
-         const struct hk_g17p_prepared_bind_tail *prepared =
-            &gfx->g17p_bind_tail;
-         const unsigned scissor_bytes =
-            prepared->viewport_count * AGX_SCISSOR_LENGTH;
-         const unsigned depth_bias_bytes =
-            prepared->viewport_count * AGX_DEPTH_BIAS_LENGTH;
-         const bool same_tail =
-            prepared->valid && prepared->fs_record_in_tail_valid &&
-            prepared->viewport_count > 0 &&
-            prepared->tail.length > 0 &&
-            prepared->tail.length <= sizeof(prepared->tail.bytes) &&
-            cs->scissor.size == cs->g17p_bind_tail.scissor_size &&
-            cs->depth_bias.size == cs->g17p_bind_tail.depth_bias_size &&
-            cs->g17p_bind_tail.viewport_count == prepared->viewport_count &&
-            cs->scissor.size >= scissor_bytes &&
-            cs->depth_bias.size >= depth_bias_bytes &&
-            !memcmp((const uint8_t *)cs->scissor.data + cs->scissor.size -
-                       scissor_bytes,
-                    prepared->scissors, scissor_bytes) &&
-            !memcmp((const uint8_t *)cs->depth_bias.data + cs->depth_bias.size -
-                       depth_bias_bytes,
-                    prepared->depth_bias, depth_bias_bytes);
-         /* Reuse only the selector already published by the ordinary draw. */
-         if (!same_tail || !cs->g17p_draw_state.offset ||
-             cs->g17p_draw_state.scissor_size != cs->scissor.size ||
-             cs->g17p_draw_state.depth_bias_size != cs->depth_bias.size ||
-             cs->g17p_draw_state.viewport_count != prepared->viewport_count)
-            return;
-         draw_state_offset = cs->g17p_draw_state.offset;
-      }
    } else {
       if (!cs->m5_ppp_emitted_valid)
          return;
@@ -26566,7 +26533,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->long_texel_free_stages = gfx->long_texel_free_stages;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
-   fast->draw_state_offset = draw_state_offset;
    fast->draw_header_word = draw_header_word;
    fast->index_buffer = gfx->index.buffer;
    fast->index_size = draw.index_size;
@@ -26576,7 +26542,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->topology = (uint8_t)gfx->topology;
    fast->indexed = draw.indexed;
    fast->is_native_agx3 = is_native_agx3;
-   fast->needs_bind_tail_on_vdm_update = needs_bind_tail_on_vdm_update;
    fast->root_growth_ok = root_growth_ok;
    fast->uses_blend_constant = hk_cmd_uses_blend_constant(cmd);
    fast->uses_base_param = uses_base_param;
@@ -26673,18 +26638,8 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
    }
 
    uint8_t *out = *out_p;
-   size_t extra_vdm_bytes =
+   const size_t extra_vdm_bytes =
       AGX_VDM_STATE_UPDATE_LENGTH + AGX_VDM_PPP_STATE_CORE_LENGTH;
-   if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-      if (unlikely(!prepared->valid || !prepared->fs_record_in_tail_valid ||
-                   !prepared->tail.length ||
-                   prepared->tail.length > sizeof(prepared->tail.bytes) ||
-                   !fast->draw_state_offset ||
-                   cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
-                   cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size))
-         return false;
-      extra_vdm_bytes += prepared->tail.length + sizeof(uint32_t);
-   }
    if (unlikely(!hk_cs_space_fits(
           (size_t)((uint8_t *)cs->end - out),
           draw_bytes + extra_vdm_bytes, AGX_VDM_STREAM_LINK_LENGTH)))
@@ -26733,9 +26688,6 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
 
    const bool vs_changed = vs_prog != fast->last_vs_program;
    const bool fs_changed = fs_prog != cur_fs_prog;
-   if (unlikely(fast->needs_bind_tail_on_vdm_update && fs_changed))
-      return false;
-
    if (fs_changed) {
       if (fast->is_native_agx3) {
          if (unlikely(!hk_g17p_emit_fs_ppp_update(cmd, cs, &out, fs_prog)))
@@ -26758,12 +26710,6 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
       memcpy(cs->agx3_vdm_vs_emitted, vdm, sizeof(vdm));
       cs->agx3_vdm_vs_emitted_len = AGX_VDM_STATE_UPDATE_LENGTH;
       cs->agx3_vdm_vs_emitted_valid = true;
-      if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-         memcpy(out, prepared->tail.bytes, prepared->tail.length);
-         out += prepared->tail.length;
-         memcpy(out, &fast->draw_state_offset, sizeof(fast->draw_state_offset));
-         out += sizeof(fast->draw_state_offset);
-      }
       fast->vs_template_stale = true;
       fast->last_vs_program = vs_prog;
    }
@@ -27295,13 +27241,6 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       memcpy(cs->agx3_vdm_vs_emitted, vdm, sizeof(vdm));
       cs->agx3_vdm_vs_emitted_len = AGX_VDM_STATE_UPDATE_LENGTH;
       cs->agx3_vdm_vs_emitted_valid = true;
-      if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-         struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
-         memcpy(out, prepared->tail.bytes, prepared->tail.length);
-         out += prepared->tail.length;
-         memcpy(out, &fast->draw_state_offset, sizeof(fast->draw_state_offset));
-         out += sizeof(fast->draw_state_offset);
-      }
       *out_p = out;
    }
 
@@ -27625,16 +27564,6 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       extra_vdm_bytes = AGX_VDM_STATE_UPDATE_LENGTH +
                         (desc_rebind_allowed ? AGX_VDM_PPP_STATE_CORE_LENGTH
                                              : 0u);
-      if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
-         if (unlikely(!prepared->valid || !prepared->fs_record_in_tail_valid ||
-                      !prepared->tail.length ||
-                      prepared->tail.length > sizeof(prepared->tail.bytes) ||
-                      !fast->draw_state_offset ||
-                      cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
-                      cs->depth_bias.size != cs->g17p_bind_tail.depth_bias_size))
-            return false;
-         extra_vdm_bytes += prepared->tail.length + sizeof(uint32_t);
-      }
    }
    if (unlikely(need_blend_fs))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;

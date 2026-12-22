@@ -1871,7 +1871,6 @@ struct hk_agx3_direct_draw_fast {
    uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
    uint32_t bind_tail_compact;
-   uint32_t draw_state_offset;
    const struct hk_g17p_gfx_loader *loader;
    const struct hk_g17p_gfx_loader *arm_loader;
    const struct hk_g17p_inline_push_loader *inline_push_loader;
@@ -1945,7 +1944,6 @@ struct hk_agx3_direct_draw_fast {
    bool is_agx3d;
    bool desc_rebind_ready;
    bool vs_template_stale;
-   bool needs_bind_tail_on_vdm_update;
    bool cached_cmd_mem;
    bool vs_has_general_root;
    bool push_bypass_ready;
