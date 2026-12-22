@@ -4224,8 +4224,6 @@ hk_park_ray_query_vars(nir_shader *nir, bool park)
    nir_progress(true, impl, nir_metadata_all);
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_partial_scratch_promo,
-                           "HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
                            "HK_M5_RT_SCRATCH_STATS", false)
 
@@ -4410,10 +4408,9 @@ hk_compile_ray_tracing_stages(
 
       const uint32_t stage_hit_fields = hk_rt_stage_scan_hit_fields(nir, true);
 
-      if ((agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
-           agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D ||
-           hk_gen1_rt_chip(&dev->dev)) &&
-          debug_get_option_hk_m5_rt_partial_scratch_promo()) {
+      if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
+          agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D ||
+          hk_gen1_rt_chip(&dev->dev)) {
          hk_rt_clamp_temp_array_derefs(nir);
       }
 
@@ -4845,8 +4842,7 @@ hk_rt_finalize_kernel_nir(struct hk_device *dev, nir_shader *shader,
                     max_depth, pre_scratch, shader->scratch_size,
                     shader->constant_data_size, stage_bcsel_exp);
          }
-      } else if (!continuation &&
-                 debug_get_option_hk_m5_rt_partial_scratch_promo()) {
+      } else if (!continuation) {
          if (hk_nir_promote_disjoint_scratch(shader))
             hk_rt_optimize_nir(shader);
       } else if (log_scratch_stats) {
