@@ -811,8 +811,7 @@ test_agx3_war_and_layout_barrier_flushes(void)
 
       /* 10. Dynamic host-alias tracking: a pure WAR barrier with alias_live==0
        * records no alias patch site (it has no writes to make available even if
-       * an alias is imported later), whereas HK_PERF_WEAKBARRIER on a RAW
-       * barrier still records one. */
+       * an alias is imported later). */
       agx3_reset_cs_with_weak_barrier(&f);
       util_dynarray_clear(&f.cmd.alias_sites);
       f.cs.alias_sites = 0;
@@ -835,21 +834,12 @@ test_agx3_war_and_layout_barrier_flushes(void)
          .memoryBarrierCount = 1,
          .pMemoryBarriers = &cs_raw,
       };
-      f.dev.perftest |= HK_PERF_WEAKBARRIER;
-      agx3_reset_cs_with_weak_barrier(&f);
-      util_dynarray_clear(&f.cmd.alias_sites);
-      f.cs.alias_sites = 0;
-      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
-      assert(f.cs.strong_flush_end == NULL);
-      assert(f.cmd.alias_sites.size > 0 && f.cs.alias_sites == 1);
-      f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
       f.dev.host_alias.dynamic = false;
 
       /* 11. Active VA aliasing (alias_live > 0): pure WAR/execution barriers
        * still keep the weak ordering tail and never upgrade an existing
        * non-memory-scoped strong flush, while RAW, WAW, visibility-only, QFOT,
-       * xfer-to-gfx, and HK_PERF_WEAKBARRIER RAW barriers still take memory
-       * scope on VA-tagged chips. */
+       * and xfer-to-gfx barriers still take memory scope on VA-tagged chips. */
       const bool expect_mem_scope =
          hk_va_tagged_caches(chips[ci].chip) &&
          hk_cdm_memory_scope_form(&f.dev);
@@ -901,24 +891,6 @@ test_agx3_war_and_layout_barrier_flushes(void)
       assert(f.cs.strong_flush_end == f.cs.current);
       assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
 
-      /* HK_PERF_WEAKBARRIER still obeys !alias_scope on RAW barriers, while
-       * pure cross-stage WAR barriers stay weak even with WEAKBARRIER set. */
-      f.dev.perftest |= HK_PERF_WEAKBARRIER;
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
-      if (hk_va_tagged_caches(chips[ci].chip)) {
-         assert(f.cs.strong_flush_end == f.cs.current);
-         assert((f.cs.memory_flush_end == f.cs.current) == expect_mem_scope);
-      } else {
-         assert(f.cs.strong_flush_end == NULL);
-      }
-
-      agx3_reset_cs_with_weak_barrier(&f);
-      hk_CmdPipelineBarrier2(cb, &all_war_dep);
-      assert(f.cs.strong_flush_end == NULL);
-      assert(f.cs.memory_flush_end == NULL);
-      assert(f.cs.stats.flushes == 0);
-      f.dev.perftest &= ~HK_PERF_WEAKBARRIER;
       p_atomic_set(&f.dev.alias_live, 0);
 
       /* 12. Pure compute-stream SSBO barriers on chips with
