@@ -1573,6 +1573,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_shader_clock', executable('hk_shader_clock_test',
+    files('tests/test-hk-shader-clock.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_constant_data_store', executable('hk_constant_data_store_test',
     files('tests/test-hk-constant-data-store.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2316,6 +2322,15 @@ if with_tests
   g17p_vulkan_gpl_fast_link = executable(
     'g17p-vulkan-gpl-fast-link',
     files('tests/agx3b_vulkan_gpl_fast_link.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_identity_depth_bounds = executable(
+    'hk-vulkan-identity-depth-bounds',
+    files('tests/hk_vulkan_identity_depth_bounds.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],

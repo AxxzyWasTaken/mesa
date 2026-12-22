@@ -147,6 +147,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     endforeach
   endforeach
 
+  # depthBounds as DOOM: The Dark Ages gets it: bounds [0, 1] draw, and bounds
+  # that need a test fail the command buffer.
+  foreach chip : ['g17s', 'g17p', 'g13g']
+    test(
+      'hk-' + chip + '-identity-depth-bounds',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_identity_depth_bounds,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'DRIRC_CONFIGDIR=' + meson.current_source_dir() / 'vulkan',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Creating a compute pipeline returns for an Unroll-hinted loop whose body
   # ends in its only exit: nir_opt_loop peels it once per round, and the dead
   # loop left behind the exit must not be peeled again forever.

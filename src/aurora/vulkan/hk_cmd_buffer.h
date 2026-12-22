@@ -129,7 +129,7 @@ struct hk_g17p_bind_tail_dyn_state {
    bool depth_bias_exact;
    bool depth_test_enable;
    bool depth_write_enable;
-   bool depth_bounds_test_enable;
+   bool depth_bounds_test_active;
    bool stencil_test_enable;
 };
 
@@ -7700,7 +7700,7 @@ hk_bound_fs(struct hk_cmd_buffer *cmd)
           dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
           dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
           dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS,
-          dyn->ds.depth.bounds_test.enable, dyn->ds.stencil.test_enable,
+          hk_depth_bounds_test_active(&dyn->ds), dyn->ds.stencil.test_enable,
           hk_stencil_face_writes(&dyn->ds.stencil.front) ||
              hk_stencil_face_writes(&dyn->ds.stencil.back),
           dyn->ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS &&

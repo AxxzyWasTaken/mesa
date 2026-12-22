@@ -7,6 +7,7 @@
 #define HK_EARLY_REJECT_H
 
 #include <stdbool.h>
+#include "hk_depth_bounds.h"
 #include "vk_graphics_state.h"
 
 /* Stencil is written only with the stencil test enabled, a nonzero write mask
@@ -31,7 +32,7 @@ hk_g17p_ds_allows_read_only_early_reject(
    const struct vk_depth_stencil_state *ds, bool depth_attachment,
    bool stencil_attachment)
 {
-   if (ds->depth.bounds_test.enable)
+   if (hk_depth_bounds_test_active(ds))
       return false;
 
    /* Depth is written only with the depth test enabled (Vulkan 1.4, "Depth
@@ -76,7 +77,9 @@ hk_g17p_static_no_early_reject(const struct vk_graphics_pipeline_state *state)
 
    if (!BITSET_TEST(state->dynamic,
                     MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE) &&
-       ds->depth.bounds_test.enable)
+       !BITSET_TEST(state->dynamic,
+                    MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS) &&
+       hk_depth_bounds_test_active(ds))
       return true;
 
    if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) &&

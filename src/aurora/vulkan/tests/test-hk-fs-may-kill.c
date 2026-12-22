@@ -2137,6 +2137,79 @@ check_buffered_draws(struct hk_cmd_buffer *cmd)
    hk_api_shader_destroy(&dev->vk, &vs->vk, &dev->vk.alloc);
 }
 
+/* Bounds that cover [0, 1] must leave the pass's depth/stencil tracking, and
+ * so its load and store, exactly as without the test. */
+static void
+check_identity_depth_bounds(struct hk_device *dev)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   CHECK(cmd && cs);
+   cmd->vk.base.device = &dev->vk;
+   struct hk_rendering_state *r = &cmd->state.gfx.render;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkImageAspectFlags z = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const VkImageAspectFlags s = VK_IMAGE_ASPECT_STENCIL_BIT;
+   r->active_depth = r->active_stencil = true;
+   r->depth_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->stencil_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->g17p_zls_elide_mask = z | s;
+
+   /* Every depth test, write, compare and stencil state. */
+   for (unsigned bits = 0; bits < (1u << 4); ++bits) {
+      dyn->ds.depth.test_enable = bits & 1;
+      dyn->ds.depth.write_enable = bits & 2;
+      dyn->ds.depth.compare_op =
+         bits & 4 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_GREATER;
+      dyn->ds.stencil.test_enable = bits & 8;
+
+      VkImageAspectFlags touched[3], written[3];
+      struct hk_g17p_bind_tail_dyn_state snap[3];
+      memset(snap, 0, sizeof(snap));
+      for (unsigned i = 0; i < 3; ++i) {
+         dyn->ds.depth.bounds_test.enable = i > 0;
+         dyn->ds.depth.bounds_test.min = i == 2 ? 0.125f : 0.0f;
+         dyn->ds.depth.bounds_test.max = 1.0f;
+         CHECK(hk_draw_needs_depth_bounds_test(r, dyn) == (i == 2));
+         r->g17p_zls_touched = r->g17p_zls_written = 0;
+         hk_g17p_note_depth_use(cmd);
+         touched[i] = r->g17p_zls_touched;
+         written[i] = r->g17p_zls_written;
+         hk_g17p_bind_tail_dyn_capture(dyn, &snap[i]);
+      }
+      CHECK(touched[0] == touched[1] && written[0] == written[1]);
+      CHECK(touched[2] == (touched[0] | z) && written[2] == written[0]);
+      CHECK(!memcmp(&snap[0], &snap[1], sizeof(snap[0])));
+      CHECK(memcmp(&snap[0], &snap[2], sizeof(snap[0])));
+   }
+
+   /* A pass whose only depth use is [0, 1] bounds loads and stores no depth. */
+   dyn->ds.depth.test_enable = dyn->ds.stencil.test_enable = false;
+   dyn->ds.depth.bounds_test.min = 0.0f;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   list_inithead(&cmd->control_streams);
+   list_addtail(&cs->node, &cmd->control_streams);
+   r->zls_first_cs = cs;
+   cs->type = HK_CS_VDM;
+   cs->cr.depth.buffer = 0x10000;
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = cfg.z_store = true;
+   }
+   hk_g17p_zls_elide(cmd, r->g17p_zls_elide_mask & ~r->g17p_zls_touched);
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   CHECK(!zls.z_load && !zls.z_store && !cs->cr.depth.buffer);
+
+   /* Without a depth attachment the test passes whatever the bounds. */
+   dyn->ds.depth.bounds_test.min = 0.5f;
+   CHECK(hk_draw_needs_depth_bounds_test(r, dyn));
+   r->active_depth = false;
+   CHECK(!hk_draw_needs_depth_bounds_test(r, dyn));
+
+   free(cs);
+   free(cmd);
+}
+
 static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
@@ -2159,6 +2232,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    dev->dev = pdev->dev;
    cmd->vk.base.device = &dev->vk;
    check_later_stream_draw(cmd);
+   check_identity_depth_bounds(dev);
    if (agx_chip_agx3_path(chip)) {
       for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
          check_depth_only_variant(dev, cmd, mode);

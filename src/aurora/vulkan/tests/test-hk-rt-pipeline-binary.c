@@ -17,6 +17,7 @@
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
 #include "nir.h"
+#include "nir_builder.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_instance.h"
@@ -48,6 +49,7 @@ static nir_shader *tracked_nir[64];
 static VkResult backend_result = VK_SUCCESS;
 static unsigned fail_translation;
 static unsigned reject_expansions, expansion_checks;
+static bool stages_read_clock;
 
 bool __real_hk_rt_inlining_fits(nir_shader *, uint32_t);
 bool __wrap_hk_rt_inlining_fits(nir_shader *, uint32_t);
@@ -96,6 +98,12 @@ __wrap_vk_pipeline_shader_stage_to_nir(
          }
       }
       CHECK(i < ARRAY_SIZE(tracked_nir));
+      if (stages_read_clock) {
+         nir_builder b = nir_builder_at(
+            nir_before_impl(nir_shader_get_entrypoint(*out)));
+         nir_store_global(&b, nir_shader_clock(&b, SCOPE_SUBGROUP),
+                          nir_imm_int64(&b, 0x10000), .align_mul = 8);
+      }
    }
    return result;
 }
@@ -140,6 +148,9 @@ __wrap_hk_compile_shader(struct hk_device *dev,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
       __atomic_add_fetch(&off_thread, 1, __ATOMIC_RELAXED);
    }
+   /* The backend refuses a clock read, whichever stage it came from. */
+   if (stages_read_clock)
+      CHECK(!hk_nir_lower_shader_clock(info->nir));
    ralloc_free(info->nir);
    if (call == fail_backend)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1020,6 +1031,7 @@ main(int argc, char **argv)
       SpvExecutionModelClosestHitKHR,    SpvExecutionModelAnyHitKHR,
       SpvExecutionModelIntersectionKHR,  SpvExecutionModelCallableKHR,
    };
+   stages_read_clock = true;
    for (unsigned st = 0; st < ARRAY_SIZE(stages); ++st) {
       uint32_t code[ARRAY_SIZE(raygen)];
       memcpy(code, raygen, sizeof(code));
