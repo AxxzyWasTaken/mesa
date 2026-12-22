@@ -42,16 +42,10 @@ jobs:
           'ubicloud-standard-30-arm' ||
           github.repository == 'aurora-silicon/mesa' &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
-    # fc44 reuses the asahi.yml CI image (build deps preinstalled).
-    container: ${{ inputs.fedora == '45' && 'registry.fedoraproject.org/fedora:45' || 'ghcr.io/aurora-silicon/mesa-ci:fedora44' }}
+    # The images of ci-image.yml, with the build dependencies installed.
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora${{ inputs.fedora }}
     timeout-minutes: 90
     steps:
-      - name: Install build dependencies
-        if: inputs.fedora == '45'
-        run: |
-          dnf -y install dnf-plugins-core git ccache clang libglvnd-egl zstd tar
-          dnf -y builddep mesa
-
       - name: Check out
         uses: actions/checkout@v4
         with:
