@@ -14369,8 +14369,27 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
           batch->tilebuffer_layout.spilled[rt]) {
          key.op[rt] = AGX_BG_EOT_NONE;
       } else if (store) {
-         /* TODO: Suppress stores to discarded render targets */
-         key.op[rt] = AGX_EOT_STORE;
+         /* Suppress final EOT DRAM stores to discarded/invalidated colour
+          * attachments (not in batch->resolve), while keeping partial_render
+          * stores intact for attachments modified in this batch (drawn or
+          * cleared) so mid-frame tile spills and fbfetch preserve live
+          * tilebuffer contents. Untouched or colour-masked MRT attachments
+          * were never modified in the tilebuffer, so neither final nor partial
+          * EOT needs to store them (avoiding a duplicate EOT build). Keep
+          * direct MSAA resolves storing so the resolve destination is still
+          * written when the MSAA source is invalidated, and keep HAL300 on its
+          * captured-ABI store contract.
+          */
+         const uint32_t rt_bit = PIPE_CLEAR_COLOR0 << rt;
+         const bool modified = (batch->draw | batch->clear) & rt_bit;
+         if (agx_chip_hal300_path(dev->chip) || (batch->resolve & rt_bit) ||
+             (partial_render && modified) ||
+             (rt == 0 && batch->key.resolve &&
+              ((batch->load | batch->clear | batch->draw) & PIPE_CLEAR_COLOR0))) {
+            key.op[rt] = AGX_EOT_STORE;
+         } else {
+            key.op[rt] = AGX_BG_EOT_NONE;
+         }
       } else if (batch->tilebuffer_layout.spilled[rt] && partial_render) {
          /* Partial render programs exist only to store/load the tilebuffer to
           * main memory. When render targets are already spilled to main memory,
@@ -22152,11 +22171,35 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
        vp->translate[1] + abs_sy < (float)batch->key.height)
       return;
 
+   bool subrect = false;
+   struct pipe_scissor_state sub_box = {0};
    if (rs->scissor) {
-      const struct pipe_scissor_state *ss = &ctx->scissor[0];
-      if (ss->minx > 0 || ss->miny > 0 || ss->maxx < batch->key.width ||
-          ss->maxy < batch->key.height)
-         return;
+      unsigned minx, miny, maxx, maxy;
+      agx_get_scissor_extents(vp, &ctx->scissor[0], &batch->key, &minx, &miny,
+                              &maxx, &maxy);
+      if (minx > 0 || miny > 0 || maxx < batch->key.width ||
+          maxy < batch->key.height) {
+         /* Sub-rect scissor reload elision is safe when the clipped box aligns
+          * to 32x32 hardware REGION_CLIP tiles (which also covers all four
+          * 16x16 utiles per tile) and the batch does not process empty tiles.
+          * Subsequent draws escaping sub_box or later clears restore
+          * batch->load via batch->elided_load_mask.
+          */
+         if (minx >= maxx || miny >= maxy || maxx > 16384 || maxy > 16384 ||
+             (minx % 32) != 0 || (miny % 32) != 0 ||
+             ((maxx % 32) != 0 && maxx != batch->key.width) ||
+             ((maxy % 32) != 0 && maxy != batch->key.height) ||
+             batch->clear != 0 || batch->key.resolve)
+            return;
+
+         subrect = true;
+         sub_box = (struct pipe_scissor_state){
+            .minx = minx,
+            .miny = miny,
+            .maxx = maxx,
+            .maxy = maxy,
+         };
+      }
    }
 
    const unsigned nr_samples = util_framebuffer_get_num_samples(&batch->key);
@@ -22246,9 +22289,40 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       }
    }
 
+   const uint32_t cleared = batch->load & elide;
    batch->load &= ~elide;
+   if (subrect) {
+      batch->elided_load_mask = cleared;
+      batch->elided_tile_box = sub_box;
+   }
    if (elide & PIPE_CLEAR_COLOR0)
       batch->g17p_resolve_reload = false;
+}
+
+static void
+agx_check_elided_tile_box(struct agx_context *ctx, struct agx_batch *batch)
+{
+   if (likely(!batch->elided_load_mask))
+      return;
+
+   const struct agx_uncompiled_shader *vs =
+      ctx->stage[MESA_SHADER_VERTEX].shader;
+   if (!ctx->rast || !ctx->rast->base.scissor || ctx->gs || ctx->in_tess ||
+       (vs && vs->info.writes_viewport)) {
+      batch->load |= batch->elided_load_mask;
+      batch->elided_load_mask = 0;
+      return;
+   }
+
+   unsigned minx, miny, maxx, maxy;
+   agx_get_scissor_extents(&ctx->viewport[0], &ctx->scissor[0], &batch->key,
+                           &minx, &miny, &maxx, &maxy);
+   const struct pipe_scissor_state *box = &batch->elided_tile_box;
+   if (minx >= maxx || miny >= maxy || minx < box->minx || miny < box->miny ||
+       maxx > box->maxx || maxy > box->maxy) {
+      batch->load |= batch->elided_load_mask;
+      batch->elided_load_mask = 0;
+   }
 }
 
 /* Native AGX3 direct draws that change nothing but vertex constant buffers
@@ -22471,6 +22545,7 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
     * batch of many replays keeps the first draw's count and is submitted with
     * DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
    agx_batch_note_draw_prims(batch, info, draw);
+   agx_check_elided_tile_box(ctx, batch);
    agx_batch_record_barriers(batch);
    batch->draws++;
 
@@ -23299,6 +23374,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    if (first_draw)
       agx_try_elide_color_reload(ctx, batch, info, indirect, draws);
+   else
+      agx_check_elided_tile_box(ctx, batch);
 
    agx_batch_record_barriers(batch);
    batch->draws++;

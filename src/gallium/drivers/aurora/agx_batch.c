@@ -589,6 +589,8 @@ agx_batch_init(struct agx_context *ctx,
    batch->load = 0;
    batch->resolve = 0;
    batch->feedback = 0;
+   batch->elided_load_mask = 0;
+   memset(&batch->elided_tile_box, 0, sizeof(batch->elided_tile_box));
    memset(batch->uploaded_clear_color, 0, sizeof(batch->uploaded_clear_color));
    memset(batch->clear_color, 0, sizeof(batch->clear_color));
    batch->zero_sink = 0;
