@@ -3574,8 +3574,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_as_build_pending_drain(cmd);
 
-   if (cmd->sync.in_pass)
+   if (cmd->sync.in_pass) {
       hk_fs2cs_flush_pending(cmd);
+      if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask))
+         hk_m5_materialize_deferred_colors(cmd, NULL);
+   }
 
    /* Queued buffer copies stay open across a dependency between transfers
     * (hk_cmd_meta.c); any other dependency may name them. */

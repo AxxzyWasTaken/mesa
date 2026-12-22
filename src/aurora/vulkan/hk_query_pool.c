@@ -817,6 +817,9 @@ hk_flush_oq_merges(struct hk_cmd_buffer *cmd)
    const uint32_t kind_override = cmd->sync.kind_override;
 
    /* The counters arrive when the render finishes. */
+   if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
+                cmd->state.gfx.render.deferred_color_mask))
+      hk_m5_materialize_deferred_colors(cmd, NULL);
    cmd->sync.kind_override = HK_SYNC_ALL;
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
@@ -3593,6 +3596,9 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
     * hk_query_command_cs attaches dependencies to the consumer stream. */
    if (agx_chip_is_admitted(dev->dev.chip) &&
        (flags & VK_QUERY_RESULT_WAIT_BIT)) {
+      if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
+                   cmd->state.gfx.render.deferred_color_mask))
+         hk_m5_materialize_deferred_colors(cmd, NULL);
       hk_cmd_buffer_end_graphics(cmd);
       hk_cmd_buffer_end_compute(cmd);
    } else if (host_qcopy_candidate && !cmd->sync.pin_cs &&

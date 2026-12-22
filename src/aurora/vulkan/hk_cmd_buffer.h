@@ -1397,6 +1397,11 @@ struct hk_rendering_state {
     * attachments remain in tile memory for EOT/ZLS while draws, clears, and
     * depth/stencil tests treat them as unbound. */
    uint8_t active_color_mask;
+   /* Colour attachment slots bound by a continued render pass that differ from
+    * the resident stream and are speculatively deferred while unwritten. Any
+    * draw/clear/split that touches them materializes the pass into a fresh
+    * stream via hk_m5_materialize_deferred_colors(). */
+   uint8_t deferred_color_mask;
    bool active_depth;
    bool active_stencil;
    struct hk_attachment depth_att;
@@ -2328,6 +2333,8 @@ struct hk_graphics_state {
       bool reads_tib;
    } fast_link_fs;
 
+   /* Saved VkRenderingInfo for a pass-merge continuation with speculative
+    * deferred colour attachments (guarded by render.deferred_color_mask). */
    /* Exact immutable eMRT descriptor-table upload used by every fragment
     * program in one spilled render configuration. */
    struct {
@@ -5221,6 +5228,59 @@ struct hk_cmd_buffer {
       struct hk_graphics_state gfx;
    } state;
 
+   /* Saved continuation state when colour attachments are speculatively
+    * deferred (render.deferred_color_mask != 0). Guarded by
+    * render.deferred_color_mask so command buffer resets skip zeroing it.
+    * When materialization happens before any draw is recorded in the
+    * continuation (draws_since == 0), the snapshot restores prev_cs and any
+    * pending deferred clears exactly as EndRendering left them. */
+   struct hk_m5_deferred_color_state {
+      uint32_t draws_before;
+      VkRenderingInfo info;
+      VkRenderingAttachmentInfo color_atts[HK_MAX_RTS];
+      bool has_depth;
+      VkRenderingAttachmentInfo depth_att;
+      bool has_stencil;
+      VkRenderingAttachmentInfo stencil_att;
+
+      void *saved_resume_current;
+      void *saved_after_current;
+      void *saved_end;
+      struct hk_render_registers saved_cr;
+      struct hk_cover_draw saved_cover_draw;
+      uint8_t saved_anatomy_covered;
+      const char *saved_anatomy_cover_miss;
+      uint8_t saved_render_pack_elided;
+      bool saved_render_pack_has_full_programs;
+      VkImageAspectFlags saved_render_pack_zls_elided_store;
+      VkImageAspectFlags saved_render_pack_zls_elided_load;
+      VkImageAspectFlags saved_render_pack_zls_elided_aspects;
+      bool saved_g17p_pass_ends;
+      bool saved_m5_continued_pass;
+      bool saved_m5_ordered;
+      bool saved_m5_non_local_src;
+      bool saved_m5_color_att_src;
+      bool saved_m5_att_available;
+      VkPipelineStageFlags2 saved_m5_att_local_avail_stages;
+      struct hk_pass_merge_chain saved_m5_chain;
+      bool saved_m5_layout_proof;
+      uint64_t saved_m5_ordered_att_bloom;
+      uint64_t saved_m5_ordered_alias_gen;
+      uint8_t saved_m5_ordered_att_img_count;
+      const struct vk_image *saved_m5_ordered_att_imgs[HK_MAX_RTS + 2];
+      bool saved_m5_ordered_needs_att_split;
+      bool saved_g17p_bind_tail_valid;
+      uint32_t saved_ts_start;
+      uint32_t saved_ts_end;
+      uint32_t saved_ts_vtx_end;
+      unsigned saved_end_alias_count;
+      struct hk_sync_stream saved_sync;
+      struct hk_cs *saved_last_non_exact_gfx_vdm;
+      uint32_t saved_oq_begin_render_seq;
+      uint8_t saved_deferred_clear_count;
+      struct hk_deferred_clear saved_deferred_clear[HK_MAX_DEFERRED_CLEARS];
+   } m5_deferred_color;
+
    struct {
       struct hk_uploader main, usc, root, vdm, streams;
    } uploader;
@@ -8013,6 +8073,9 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
        unlikely(cmd->current_cs.pre_gfx->g17p_mesh_skip_pending.count))
       hk_flush_g17p_mesh_skip_pending(cmd, cmd->current_cs.pre_gfx);
 
+   assert(final_end || !cmd->used_gfx ||
+          cmd->state.gfx.render.deferred_color_mask == 0);
+
    struct hk_cs *cs = cmd->current_cs.gfx;
 
    if (cs && cs->stats.cmds == 0 && hk_optimize_empty_vdm(cmd))
@@ -8150,6 +8213,8 @@ bool hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
  * break its memory equivalence (reason names the command). */
 void hk_m5_pass_merge_end_ordered(struct hk_cmd_buffer *cmd,
                                   const char *reason);
+void hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
+                                       struct hk_robust_index_batch *batch);
 
 /* Graphics descriptor updates while an ordered continuation is open, and
  * bookkeeping of the images graphics push descriptors reference. */

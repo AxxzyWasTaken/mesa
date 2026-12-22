@@ -39,8 +39,11 @@ hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd)
    if (!render)
       return;
 
-   /* Any later stream or sync record flushed oq_pending_render into post_gfx,
-    * so nothing depends on this render. Without COMPUTE_NO_QUERY_ACCESS, a
+   /* Any later stream or non-pass-merge sync record flushed oq_pending_render
+    * into post_gfx, so no later stream depends on this render. Pipeline
+    * barriers recorded while a pass-merge candidate is open may leave
+    * oq_pending_render staged on the candidate, so without
+    * COMPUTE_NO_QUERY_ACCESS, a
     * tail requirement naming this render would stall a following compute
     * command on the host waiting for render retirement; verify none names it.
     * With COMPUTE_NO_QUERY_ACCESS, only query-accessing computes wait on the

@@ -598,6 +598,7 @@ struct hk_pass_merge_pass_desc {
 
 struct hk_pass_merge_subset_result {
    uint8_t active_color_mask;
+   uint8_t deferred_color_mask;
    bool active_depth;
    bool active_stencil;
    bool is_subset;
@@ -792,6 +793,25 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
             prev->width, prev->height, allow_subset, &active, &out->is_subset,
             &out->color_eot_changed, &out->any_resolve);
          if (why) {
+            /* Speculative unwritten-color continuation: if Pass 2 binds a
+             * different colour attachment with LOAD/NONE loadOp and STORE/NONE
+             * storeOp (no resolve, no feedback, non-aliasable), leave it
+             * inactive in the continued stream and materialize Pass 2 lazily
+             * only if a draw or clear actually writes that slot. */
+            if (allow_subset && n->iview &&
+                (!strcmp(why, "view") || !strcmp(why, "presence")) &&
+                (n->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                 n->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+                (n->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+                 n->store_op == VK_ATTACHMENT_STORE_OP_NONE) &&
+                n->resolve_mode == VK_RESOLVE_MODE_NONE && n->flags == 0 &&
+                !n->feedback_loop && !n->aliasable &&
+                n->layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
+                n->samples == prev->samples) {
+               out->deferred_color_mask |= (uint8_t)(1u << i);
+               out->is_subset = true;
+               continue;
+            }
             out->slot = "color";
             return why;
          }
@@ -802,6 +822,19 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
 
    if (!out->active_color_mask && !out->active_depth && !out->active_stencil)
       return "no active attachments";
+
+   if (out->deferred_color_mask &&
+       (out->active_color_mask != 0 ||
+        (out->active_depth &&
+         prev->depth.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
+        (out->active_stencil &&
+         prev->stencil.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
+        (next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+        out->color_added || out->color_eot_changed || out->zls_changed ||
+        out->any_resolve)) {
+      out->slot = "color";
+      return "view";
+   }
 
    return NULL;
 }

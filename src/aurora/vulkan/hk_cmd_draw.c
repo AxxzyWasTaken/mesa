@@ -5999,12 +5999,201 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
    return NULL;
 }
 
+static void hk_begin_rendering(VkCommandBuffer commandBuffer,
+                               const VkRenderingInfo *pRenderingInfo);
+static void hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
+                                        struct hk_robust_index_batch *batch);
+
+void
+hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
+                                  struct hk_robust_index_batch *batch)
+{
+   if (likely(!cmd->used_gfx || cmd->state.gfx.render.deferred_color_mask == 0))
+      return;
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const uint8_t deferred_mask = gfx->render.deferred_color_mask;
+   struct hk_m5_deferred_color_state dc = cmd->m5_deferred_color;
+   dc.info.pColorAttachments =
+      dc.info.colorAttachmentCount ? dc.color_atts : NULL;
+   dc.info.pDepthAttachment = dc.has_depth ? &dc.depth_att : NULL;
+   dc.info.pStencilAttachment = dc.has_stencil ? &dc.stencil_att : NULL;
+
+   if (batch)
+      hk_flush_robust_index_batch(cmd, batch);
+
+   struct hk_cs *prev_cs = cmd->current_cs.gfx;
+   const bool had_next_draws = prev_cs && prev_cs->stats.cmds > dc.draws_before;
+   if (had_next_draws) {
+      for (uint32_t i = 0; i < dc.info.colorAttachmentCount; ++i) {
+         if (!(deferred_mask & BITFIELD_BIT(i)) &&
+             dc.color_atts[i].imageView != VK_NULL_HANDLE &&
+             dc.color_atts[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+            dc.color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      }
+      if (dc.has_depth && dc.depth_att.imageView != VK_NULL_HANDLE &&
+          dc.depth_att.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+         dc.depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      if (dc.has_stencil && dc.stencil_att.imageView != VK_NULL_HANDLE &&
+          dc.stencil_att.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+         dc.stencil_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   }
+
+   gfx->render.deferred_color_mask = 0;
+   cmd->state.m5_ordered_split = false;
+
+   hk_frame_anatomy_note(hk_cmd_buffer_device(cmd),
+                         "pass-merge split: deferred-color draws_since=%u",
+                         prev_cs ? (prev_cs->stats.cmds - dc.draws_before) : 0);
+   perf_debug(cmd, "Materializing deferred colour attachments in fresh stream");
+
+   const bool can_restore_prev =
+      !had_next_draws && prev_cs &&
+      prev_cs->current == dc.saved_resume_current &&
+      prev_cs->end == dc.saved_end &&
+      prev_cs->timestamp.start.handle == dc.saved_ts_start &&
+      prev_cs->timestamp.end.handle == dc.saved_ts_end &&
+      prev_cs->timestamp.vtx_end.handle == dc.saved_ts_vtx_end &&
+      hk_cs_end_alias_count(prev_cs) == dc.saved_end_alias_count &&
+      !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
+      !cmd->uses_heap && !cmd->sync.in_pass_marker_cs;
+
+   const VkRenderingInfo *begin_info = &dc.info;
+   VkRenderingInfo taken_info;
+   VkRenderingAttachmentInfo taken_color[HK_MAX_RTS], taken_depth, taken_stencil;
+
+   if (can_restore_prev) {
+      /* Nothing was recorded into prev_cs after the speculative continuation
+       * reopened it: restore prev_cs, its EndRendering elisions, and any
+       * pending deferred clears exactly as EndRendering left them, without
+       * adding a broad HK_SYNC_ALL wait, then begin the second pass normally. */
+      prev_cs->current = dc.saved_after_current;
+      prev_cs->cr = dc.saved_cr;
+      prev_cs->cover_draw = dc.saved_cover_draw;
+      prev_cs->anatomy_covered = dc.saved_anatomy_covered;
+      prev_cs->anatomy_cover_miss = dc.saved_anatomy_cover_miss;
+      prev_cs->render_pack_elided = dc.saved_render_pack_elided;
+      prev_cs->render_pack_has_full_programs =
+         dc.saved_render_pack_has_full_programs;
+      prev_cs->render_pack_zls_elided_store =
+         dc.saved_render_pack_zls_elided_store;
+      prev_cs->render_pack_zls_elided_load =
+         dc.saved_render_pack_zls_elided_load;
+      prev_cs->render_pack_zls_elided_aspects =
+         dc.saved_render_pack_zls_elided_aspects;
+      prev_cs->g17p_pass_ends = dc.saved_g17p_pass_ends;
+      prev_cs->m5_continued_pass = dc.saved_m5_continued_pass;
+      prev_cs->m5_ordered = dc.saved_m5_ordered;
+      prev_cs->m5_non_local_src = dc.saved_m5_non_local_src;
+      prev_cs->m5_color_att_src = dc.saved_m5_color_att_src;
+      prev_cs->m5_att_available = dc.saved_m5_att_available;
+      prev_cs->m5_att_local_avail_stages = dc.saved_m5_att_local_avail_stages;
+      prev_cs->m5_chain = dc.saved_m5_chain;
+      prev_cs->m5_layout_proof = dc.saved_m5_layout_proof;
+      prev_cs->m5_ordered_att_bloom = dc.saved_m5_ordered_att_bloom;
+      prev_cs->m5_ordered_alias_gen = dc.saved_m5_ordered_alias_gen;
+      prev_cs->m5_ordered_att_img_count = dc.saved_m5_ordered_att_img_count;
+      memcpy(prev_cs->m5_ordered_att_imgs, dc.saved_m5_ordered_att_imgs,
+             sizeof(prev_cs->m5_ordered_att_imgs));
+      prev_cs->m5_ordered_needs_att_split = dc.saved_m5_ordered_needs_att_split;
+      prev_cs->g17p_bind_tail.valid = dc.saved_g17p_bind_tail_valid;
+
+      hk_sync_undo_merge_rendering(cmd, prev_cs, &dc.saved_sync,
+                                   dc.saved_last_non_exact_gfx_vdm);
+      cmd->current_cs.gfx = NULL;
+      cmd->state.m5_g17p_storage_merged = false;
+      gfx->render.kept_local_read_barrier = false;
+      hk_agx3_direct_draw_fast_drop(gfx);
+      gfx->occlusion.begin_render_seq = dc.saved_oq_begin_render_seq;
+
+      if (dc.saved_deferred_clear_count) {
+         cmd->state.deferred_clear_count = dc.saved_deferred_clear_count;
+         memcpy(cmd->state.deferred_clear, dc.saved_deferred_clear,
+                dc.saved_deferred_clear_count *
+                   sizeof(cmd->state.deferred_clear[0]));
+      }
+
+      if (unlikely(cmd->state.oq_pending_render))
+         hk_flush_oq_pending(cmd);
+
+      cmd->pass_merge.valid = false;
+      cmd->suspended_pass.valid = false;
+
+      if (cmd->state.deferred_clear_count) {
+         begin_info = hk_take_deferred_clears(
+            cmd, &dc.info, &taken_info, taken_color, &taken_depth,
+            &taken_stencil);
+         hk_flush_deferred_clears_for_render(cmd, begin_info);
+      }
+   } else {
+      if (unlikely(cmd->state.oq_pending_render))
+         hk_flush_oq_pending(cmd);
+
+      if (hk_cmd_buffer_end_graphics(cmd))
+         hk_sync_after_stream(cmd, prev_cs, HK_SYNC_ALL);
+      hk_sync_end_rendering(cmd, false);
+      cmd->pass_merge.valid = false;
+      cmd->suspended_pass.valid = false;
+   }
+
+   const struct vk_color_attachment_location_state saved_cal =
+      cmd->vk.dynamic_graphics_state.cal;
+   hk_begin_rendering(hk_cmd_buffer_to_handle(cmd), begin_info);
+   cmd->vk.dynamic_graphics_state.cal = saved_cal;
+   gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   gfx->dirty = ~0u;
+}
+
+static bool
+hk_draw_needs_deferred_color_materialize(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const uint8_t mask = gfx->render.deferred_color_mask;
+   if (likely(!mask) || cmd->in_meta)
+      return false;
+
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   if (dyn->rs.rasterizer_discard_enable)
+      return false;
+
+   const struct hk_shader *fs = hk_bound_fs(cmd);
+   if (!fs)
+      return false;
+
+   if (gfx->shaders_use_storage_images || gfx->shaders_write_memory ||
+       dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
+       dyn->cb.logic_op_enable || fs->info.fs.has_input_attachments ||
+       fs->b.info.reads_tib)
+      return true;
+
+   u_foreach_bit(i, mask) {
+      if (i >= HK_MAX_RTS)
+         return true;
+      if (!(dyn->cb.color_write_enables & BITFIELD_BIT(i)))
+         continue;
+      if ((dyn->cb.attachments[i].write_mask & 0xfu) == 0)
+         continue;
+      const uint8_t loc = dyn->cal.color_map[i];
+      if (loc >= HK_MAX_RTS)
+         continue;
+      if (hk_fs2cs_rt_written(&fs->info.fs.epilog_key, loc))
+         return true;
+   }
+   return false;
+}
+
 void
 hk_m5_pass_merge_end_ordered(struct hk_cmd_buffer *cmd, const char *reason)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (likely(!cs || !cs->m5_ordered))
       return;
+
+   if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
+      hk_m5_materialize_deferred_colors(cmd, NULL);
+      return;
+   }
 
    hk_frame_anatomy_note(hk_cmd_buffer_device(cmd),
                          "pass-merge split: ordered, %s", reason);
@@ -6022,6 +6211,12 @@ hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd)
    if (likely(!cmd->state.m5_g17p_storage_merged || !cs ||
               !cmd->state.gfx.shaders_use_storage_images))
       return false;
+
+   if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
+      hk_m5_materialize_deferred_colors(cmd, NULL);
+      hk_g17p_note_depth_use(cmd);
+      return true;
+   }
 
    perf_debug(cmd,
               "Splitting merged render continuation before g17p storage shader");
@@ -6252,15 +6447,60 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
             ordered_att_bloom |= cs->m5_ordered_att_bloom;
       }
    }
+   const uint8_t deferred_color_mask = subset.deferred_color_mask;
+   struct hk_pass_merge_pass_desc next_desc_ordered = next_desc;
+   if (deferred_color_mask) {
+      if (cs->stats.cmds == 0) {
+         hk_frame_anatomy_note(dev, "pass-merge end: deferred-color clear-only");
+         return false;
+      }
+      if (info->pNext != NULL || info->colorAttachmentCount > HK_MAX_RTS ||
+          (info->pDepthAttachment && info->pDepthAttachment->pNext != NULL) ||
+          (info->pStencilAttachment && info->pStencilAttachment->pNext != NULL)) {
+         hk_frame_anatomy_note(dev, "pass-merge end: deferred-color state");
+         return false;
+      }
+      for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+         if (info->pColorAttachments[i].pNext != NULL) {
+            hk_frame_anatomy_note(dev, "pass-merge end: deferred-color pNext");
+            return false;
+         }
+      }
+      u_foreach_bit(i, deferred_color_mask) {
+         if (i >= info->colorAttachmentCount) {
+            hk_frame_anatomy_note(dev, "pass-merge end: deferred-color range");
+            return false;
+         }
+         const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+         if (att->imageView == VK_NULL_HANDLE) {
+            hk_frame_anatomy_note(dev, "pass-merge end: deferred-color null");
+            return false;
+         }
+         VK_FROM_HANDLE(hk_image_view, iview, att->imageView);
+         if (!iview || !iview->vk.image) {
+            hk_frame_anatomy_note(dev, "pass-merge end: deferred-color view");
+            return false;
+         }
+         const struct vk_image *image = iview->vk.image;
+         if ((image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+             hk_m5_image_is_attachment(prev, image) ||
+             hk_m5_image_aliases_attachment(prev, image)) {
+            hk_frame_anatomy_note(dev, "pass-merge end: deferred-color aliases");
+            return false;
+         }
+         next_desc_ordered.color[i] = (struct hk_pass_merge_att_desc){0};
+      }
+   }
+
    bool layout_proof =
       hk_pass_merge_resident_excludes_descriptors(dev->dev.chip, &prev_desc);
    if (ordered) {
       why = any_resolve
                ? "resolve"
-               : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, prev, cs,
-                                       att_available, ordered_att_imgs,
-                                       ordered_att_img_count, ordered_att_bloom,
-                                       &layout_proof);
+               : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc_ordered,
+                                       prev, cs, att_available,
+                                       ordered_att_imgs, ordered_att_img_count,
+                                       ordered_att_bloom, &layout_proof);
       if (why) {
          hk_frame_anatomy_note(dev, "pass-merge end: ordered, %s", why);
          return false;
@@ -6399,6 +6639,69 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (deferred_color_mask) {
+      struct hk_m5_deferred_color_state *dc = &cmd->m5_deferred_color;
+      dc->draws_before = cs->stats.cmds;
+      dc->info = *info;
+      dc->info.pNext = NULL;
+      memcpy(dc->color_atts, info->pColorAttachments,
+             info->colorAttachmentCount * sizeof(dc->color_atts[0]));
+      dc->info.pColorAttachments = dc->color_atts;
+      dc->has_depth = info->pDepthAttachment != NULL;
+      if (dc->has_depth)
+         dc->depth_att = *info->pDepthAttachment;
+      dc->info.pDepthAttachment = dc->has_depth ? &dc->depth_att : NULL;
+      dc->has_stencil = info->pStencilAttachment != NULL;
+      if (dc->has_stencil)
+         dc->stencil_att = *info->pStencilAttachment;
+      dc->info.pStencilAttachment = dc->has_stencil ? &dc->stencil_att : NULL;
+
+      dc->saved_resume_current = m->resume_current;
+      dc->saved_after_current = m->after_current;
+      dc->saved_end = cs->end;
+      dc->saved_cr = cs->cr;
+      dc->saved_cover_draw = cs->cover_draw;
+      dc->saved_anatomy_covered = cs->anatomy_covered;
+      dc->saved_anatomy_cover_miss = cs->anatomy_cover_miss;
+      dc->saved_render_pack_elided = cs->render_pack_elided;
+      dc->saved_render_pack_has_full_programs =
+         cs->render_pack_has_full_programs;
+      dc->saved_render_pack_zls_elided_store = cs->render_pack_zls_elided_store;
+      dc->saved_render_pack_zls_elided_load = cs->render_pack_zls_elided_load;
+      dc->saved_render_pack_zls_elided_aspects =
+         cs->render_pack_zls_elided_aspects;
+      dc->saved_g17p_pass_ends = cs->g17p_pass_ends;
+      dc->saved_m5_continued_pass = cs->m5_continued_pass;
+      dc->saved_m5_ordered = cs->m5_ordered;
+      dc->saved_m5_non_local_src = cs->m5_non_local_src;
+      dc->saved_m5_color_att_src = cs->m5_color_att_src;
+      dc->saved_m5_att_available = cs->m5_att_available;
+      dc->saved_m5_att_local_avail_stages = cs->m5_att_local_avail_stages;
+      dc->saved_m5_chain = cs->m5_chain;
+      dc->saved_m5_layout_proof = cs->m5_layout_proof;
+      dc->saved_m5_ordered_att_bloom = cs->m5_ordered_att_bloom;
+      dc->saved_m5_ordered_alias_gen = cs->m5_ordered_alias_gen;
+      dc->saved_m5_ordered_att_img_count = cs->m5_ordered_att_img_count;
+      memcpy(dc->saved_m5_ordered_att_imgs, cs->m5_ordered_att_imgs,
+             sizeof(dc->saved_m5_ordered_att_imgs));
+      dc->saved_m5_ordered_needs_att_split = cs->m5_ordered_needs_att_split;
+      dc->saved_g17p_bind_tail_valid = cs->g17p_bind_tail.valid;
+      dc->saved_ts_start = cs->timestamp.start.handle;
+      dc->saved_ts_end = cs->timestamp.end.handle;
+      dc->saved_ts_vtx_end = cs->timestamp.vtx_end.handle;
+      dc->saved_end_alias_count = hk_cs_end_alias_count(cs);
+      dc->saved_sync = cs->sync;
+      dc->saved_last_non_exact_gfx_vdm = cmd->sync.last_non_exact_gfx_vdm;
+      dc->saved_oq_begin_render_seq =
+         cmd->used_gfx ? cmd->state.gfx.occlusion.begin_render_seq : UINT32_MAX;
+      dc->saved_deferred_clear_count = cmd->state.deferred_clear_count;
+      if (dc->saved_deferred_clear_count) {
+         memcpy(dc->saved_deferred_clear, cmd->state.deferred_clear,
+                dc->saved_deferred_clear_count *
+                   sizeof(dc->saved_deferred_clear[0]));
+      }
+   }
+
    /* Commit: consume owned deferred clears now that every check passed. */
    if (cmd->state.deferred_clear_count) {
       assert(allow_owned_deferred_clear &&
@@ -6458,10 +6761,24 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
-   hk_render_sync_atts(render, info, render->cr.layers, true);
+   if (deferred_color_mask) {
+      VkRenderingInfo sync_info = *info;
+      VkRenderingAttachmentInfo sync_colors[HK_MAX_RTS];
+      memcpy(sync_colors, info->pColorAttachments,
+             info->colorAttachmentCount * sizeof(sync_colors[0]));
+      u_foreach_bit(i, deferred_color_mask)
+         sync_colors[i].imageView = VK_NULL_HANDLE;
+      sync_info.pColorAttachments = sync_colors;
+      hk_render_sync_atts(render, &sync_info, render->cr.layers, true);
+
+
+   } else {
+      hk_render_sync_atts(render, info, render->cr.layers, true);
+   }
    render->flags = info->flags;
    render->resumed_in_cb = false;
    render->active_color_mask = subset.active_color_mask;
+   render->deferred_color_mask = deferred_color_mask;
    render->active_depth = subset.active_depth;
    render->active_stencil = subset.active_stencil;
 
@@ -6906,11 +7223,12 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    }
 
    hk_frame_anatomy_note(
-      dev, "pass-merge continue: %ux%u draws_before=%u%s%s%s%s",
+      dev, "pass-merge continue: %ux%u draws_before=%u%s%s%s%s%s",
       render->cr.width, render->cr.height, cs->stats.cmds,
       ordered ? " ordered" : "", subset.is_subset ? " subset" : "",
       color_added ? " color-added" : "",
-      need_boundary_color_clear ? " boundary-clear" : "");
+      need_boundary_color_clear ? " boundary-clear" : "",
+      deferred_color_mask ? " deferred-color" : "");
    perf_debug(cmd, "Continuing the previous render pass instance");
 
    if (need_boundary_color_clear) {
@@ -9296,6 +9614,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+   render->deferred_color_mask = 0;
 
    /* Nothing more is drawn in this pass: the load-op clears of a pass that
     * ends empty may fill depth layers (struct hk_zclear_state). */
@@ -24340,6 +24659,11 @@ static void
 hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
                          struct hk_robust_index_batch *batch)
 {
+   if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
+      hk_m5_materialize_deferred_colors(cmd, batch);
+      hk_g17p_note_depth_use(cmd);
+      return;
+   }
    if (batch)
       hk_flush_robust_index_batch(cmd, batch);
    hk_cmd_buffer_end_graphics(cmd);
@@ -24545,6 +24869,17 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       return NULL;
    }
 
+   if (unlikely(gfx->render.deferred_color_mask != 0) &&
+       hk_draw_needs_deferred_color_materialize(cmd)) {
+      hk_m5_materialize_deferred_colors(cmd, batch);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+      /* Callers run hk_g17p_note_depth_use() before hk_flush_gfx_state();
+       * re-record it on the freshly materialized render state so ZLS load/store
+       * elision sees this draw's depth/stencil accesses. */
+      hk_g17p_note_depth_use(cmd);
+   }
+
    if (unlikely(gfx->occlusion.pending_pool) &&
        !hk_ensure_occlusion_query_for_draw(cmd))
       return NULL;
@@ -24561,6 +24896,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          if (batch)
             hk_flush_robust_index_batch(cmd, batch);
          hk_m5_pass_merge_end_ordered(cmd, hazard);
+         hk_g17p_note_depth_use(cmd);
       }
    }
 
@@ -26117,6 +26453,10 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->uses_base_param = uses_base_param;
    fast->last_base_vertex = draw.indexed ? draw.index_bias : draw.start;
    fast->last_base_instance = draw.start_instance;
+   if (unlikely(gfx->render.deferred_color_mask &&
+                hk_draw_needs_deferred_color_materialize(cmd)))
+      return;
+
    desc->fast_sets_dirty = 0;
    fast->arm_state = HK_AGX3_ARM_UNUSED;
    fast->valid = true;

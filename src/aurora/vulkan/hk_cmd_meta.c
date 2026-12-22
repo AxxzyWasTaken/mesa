@@ -11443,6 +11443,18 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_fs2cs_flush_pending(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
+      const uint8_t dmask = cmd->state.gfx.render.deferred_color_mask;
+      for (uint32_t i = 0; i < attachmentCount; ++i) {
+         if ((pAttachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) &&
+             pAttachments[i].colorAttachment < HK_MAX_RTS &&
+             (dmask & BITFIELD_BIT(pAttachments[i].colorAttachment))) {
+            hk_m5_materialize_deferred_colors(cmd, NULL);
+            break;
+         }
+      }
+   }
+
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct vk_meta_rendering_info render_info;
    hk_meta_init_render(cmd, &render_info);
@@ -12218,6 +12230,8 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    }
 
    if (cmd->sync.in_pass || cmd->current_cs.gfx) {
+      if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask))
+         hk_m5_materialize_deferred_colors(cmd, NULL);
       /* Inside an active render pass: coalesce into post_gfx without splitting
        * the render pass or blocking suspend/resume. Record transfer history
        * and any requested non-render source dependencies on post_gfx.

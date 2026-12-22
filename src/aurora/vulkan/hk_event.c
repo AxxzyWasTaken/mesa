@@ -517,8 +517,11 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
     * work) for post-wait draws. */
    if (eventCount && cmd->sync.in_pass &&
        (cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
-        cmd->current_cs.post_gfx))
+        cmd->current_cs.post_gfx)) {
+      if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask))
+         hk_m5_materialize_deferred_colors(cmd, NULL);
       hk_cmd_buffer_end_graphics(cmd);
+   }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;

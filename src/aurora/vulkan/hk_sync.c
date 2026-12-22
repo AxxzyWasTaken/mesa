@@ -2147,7 +2147,10 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
    if (!src_kinds || !dst_kinds)
       return;
 
-   if (unlikely(cmd->state.oq_pending_render))
+   if (unlikely(cmd->state.oq_pending_render) &&
+       ((src_kinds & HK_SYNC_STAMP) ||
+        !(cmd->pass_merge.valid &&
+          cmd->state.oq_pending_render == cmd->pass_merge.cs)))
       hk_flush_oq_pending(cmd);
    if (cmd->sync.lead_ts_vdm && cmd->sync.lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
@@ -2252,7 +2255,10 @@ hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
    if (!src_kinds || !dst_kinds)
       return;
 
-   if (unlikely(cmd->state.oq_pending_render))
+   if (unlikely(cmd->state.oq_pending_render) &&
+       ((src_kinds & HK_SYNC_STAMP) ||
+        !(cmd->pass_merge.valid &&
+          cmd->state.oq_pending_render == cmd->pass_merge.cs)))
       hk_flush_oq_pending(cmd);
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
@@ -3209,7 +3215,13 @@ void
 hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info, bool image_class)
 {
-   if (unlikely(cmd->state.oq_pending_render))
+   /* Pipeline barriers do not name HK_SYNC_STAMP in their first scope, so
+    * keep inline occlusion availability staged on a continuable render pass
+    * across the barrier; any later query command, non-merged stream, or
+    * command buffer end flushes or stamps it. */
+   if (unlikely(cmd->state.oq_pending_render) &&
+       !(cmd->pass_merge.valid &&
+         cmd->state.oq_pending_render == cmd->pass_merge.cs))
       hk_flush_oq_pending(cmd);
    if (cmd->sync.lead_ts_vdm && cmd->sync.lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
@@ -7638,6 +7650,38 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->pass_att_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = cs;
    st->suspended_last = NULL;
+}
+
+void
+hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             const struct hk_sync_stream *saved_sync,
+                             struct hk_cs *saved_last_non_exact_gfx_vdm)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   const bool usc_still_elided = cs->sync.usc_inval_elided;
+   cs->sync = *saved_sync;
+   if (!usc_still_elided)
+      cs->sync.usc_inval_elided = false;
+
+   st->last_non_exact_gfx_vdm = saved_last_non_exact_gfx_vdm;
+   st->pass_fp_count = 0;
+   st->pass_fp_exact = false;
+   memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
+   st->pass_tile_wait_frag = NULL;
+   st->pass_att_wait = NULL;
+   st->pass_tile_first = st->pass_tile_last = NULL;
+   if (unlikely(st->pass_req_mask)) {
+      memset(st->pass_req, 0, sizeof(st->pass_req));
+      st->pass_req_mask = 0;
+   }
+   st->pass_cdm_img_bloom = 0;
+   st->in_pass = false;
+   st->pass_vdm = NULL;
+   st->in_pass_marker_cs = NULL;
+   st->resume_pending = false;
+   st->heap_pass = false;
+   flush_pass_heap_slot(st);
+   st->epoch++;
 }
 
 void
