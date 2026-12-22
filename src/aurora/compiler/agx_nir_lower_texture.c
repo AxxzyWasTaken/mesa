@@ -3496,6 +3496,17 @@ agx_nir_lower_rectangle_lod(nir_shader *s)
                               nir_metadata_control_flow, NULL);
 }
 
+/* Integer fetches, whose offset is plain coordinate addition. */
+static bool
+lower_agx3_fetch_offset(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   const nir_tex_instr *tex = nir_instr_as_tex(instr);
+   return tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
+}
+
 bool
 agx_nir_lower_g17p_texture_early(nir_shader *s, bool support_lod_bias,
                                  bool sampler_has_lod_bias)
@@ -3504,11 +3515,16 @@ agx_nir_lower_g17p_texture_early(nir_shader *s, bool support_lod_bias,
    const unsigned runtime_offset_modes =
       g17p_3d_runtime_offset_modes(s);
 
-   /* HAL200's texture_load has no witnessed integer-offset form.  A txf
-    * offset is defined as integer coordinate addition, so lower it before
-    * descriptor binding instead of admitting an unencodable backend source. */
+   /* The AGX3 texture_load has no witnessed integer-offset form. A fetch
+    * offset, single or multisampled, is defined as integer coordinate
+    * addition, so lower it before descriptor binding instead of admitting an
+    * unencodable backend source. The robustness checks added later compare the
+    * coordinate alone, so it must include the offset by then.
+    * (.lower_txf_offset leaves multisampled fetches alone.) */
    NIR_PASS(progress, s, nir_lower_tex,
-            &(nir_lower_tex_options){.lower_txf_offset = true});
+            &(nir_lower_tex_options){
+               .lower_offset_filter = lower_agx3_fetch_offset,
+            });
    if (runtime_offset_modes & G17P_PROJECTED_3D_RUNTIME_OFFSET) {
       NIR_PASS(progress, s, nir_shader_instructions_pass,
                lower_g17p_projected_3d_runtime_offset,

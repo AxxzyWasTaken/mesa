@@ -27,6 +27,7 @@ extern "C" {
 #include "agx_nir_agx3c_mesh.h"
 #include "agx3_mesh_core.h"
 #include "agx_mesh_abi.h"
+#include <set>
 #include <gtest/gtest.h>
 #include <vector>
 #include <csignal>
@@ -10094,6 +10095,133 @@ TEST(NativeForms, M5TaskAndMeshMultisampleFetchLowerAndCompile)
          EXPECT_FALSE(part.info.uses_sampler_heap);
          EXPECT_TRUE(part.info.agx3_staging_known);
          EXPECT_GT(part.info.agx3_staging_halfs, 0u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* HLSL's Texture2DMS.Load(location, sample, offset) becomes a multisampled
+ * fetch with a constant texel offset. The AGX3 fetch has no offset field. */
+static nir_tex_instr *
+build_ms_fetch_with_offset(nir_builder *b, nir_def *coord, bool is_array)
+{
+   nir_def *handle = agx_test_bindless_image_agx(b, nir_imm_int(b, 64), 0);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 4);
+   tex->op = nir_texop_txf_ms;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+   tex->is_array = is_array;
+   tex->dest_type = nir_type_uint32;
+   tex->coord_components = is_array ? 3 : 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_imm_int(b, 2));
+   tex->src[3] =
+      nir_tex_src_for_ssa(nir_tex_src_offset, nir_imm_ivec2(b, 7, -1));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_store_global(b, &tex->def, nir_imm_int64(b, 0x2000000),
+                    .write_mask = 15, .align_mul = 16);
+   return tex;
+}
+
+static bool
+lower_agx3_texture_early(nir_shader *s, enum agx_chip chip)
+{
+   return agx_chip_is_agx3d(chip)
+             ? agx_nir_lower_agx3d_texture_early(s, false, false)
+             : agx_nir_lower_g17p_texture_early(s, false, false);
+}
+
+/* The offset moves X and Y, not the array layer, and it does so before the
+ * bounds checks, which must compare the texel that is read. */
+TEST(NativeForms, Agx3MultisampleFetchOffsetMovesCoordinate)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (bool is_array : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " array=" << is_array);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx3 ms fetch offset");
+         nir_def *coord = is_array ? nir_imm_ivec3(&b, 3, 5, 6)
+                                   : nir_imm_ivec2(&b, 3, 5);
+         nir_tex_instr *tex = build_ms_fetch_with_offset(&b, coord, is_array);
+
+         EXPECT_TRUE(lower_agx3_texture_early(b.shader, chip));
+         nir_opt_constant_folding(b.shader);
+         nir_validate_shader(b.shader, "agx3 ms fetch offset, early");
+
+         EXPECT_LT(nir_tex_instr_src_index(tex, nir_tex_src_offset), 0);
+         const int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         ASSERT_GE(idx, 0);
+         ASSERT_TRUE(nir_src_is_const(tex->src[idx].src));
+         EXPECT_EQ(nir_src_comp_as_int(tex->src[idx].src, 0), 10);
+         EXPECT_EQ(nir_src_comp_as_int(tex->src[idx].src, 1), 4);
+         if (is_array) {
+            EXPECT_EQ(nir_src_comp_as_int(tex->src[idx].src, 2), 6);
+         }
+
+         /* Only Gen9 checks X and Y in the shader. */
+         if (agx_chip_descriptor_generation(chip) == 9) {
+            agx_nir_lower_texture_with_buffer_metadata(
+               b.shader, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
+            nir_opt_constant_folding(b.shader);
+            std::set<uint64_t> checked;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  nir_scalar value = nir_scalar_resolved(
+                     alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+                  if (alu->op == nir_op_uge && nir_scalar_is_const(value))
+                     checked.insert(nir_scalar_as_uint(value));
+               }
+            }
+            /* The sample, X, Y and, for an array, the layer. */
+            EXPECT_EQ(checked, is_array ? (std::set<uint64_t>{2, 4, 6, 10})
+                                        : (std::set<uint64_t>{2, 4, 10}));
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(NativeForms, Agx3MultisampleFetchOffsetCompiles)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+                              AGX_CHIP_G17C, AGX_CHIP_G17S}) {
+      for (bool is_array : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " array=" << is_array);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "agx3 ms fetch offset");
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         build_ms_fetch_with_offset(
+            &b, nir_trim_vector(&b, gid, is_array ? 3 : 2), is_array);
+
+         const bool m5 =
+            agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3C;
+         lower_agx3_texture_early(b.shader, chip);
+         agx_nir_lower_texture_with_buffer_metadata(
+            b.shader, agx_chip_descriptor_generation(chip), false, 0, false);
+         ASSERT_TRUE(m5 ? agx_nir_lower_g17g_indexed_reads(b.shader)
+                        : agx_nir_lower_g17p_indexed_samplers(b.shader, true));
+         m5_lower_descriptor_set_to_preamble(b.shader);
+         if (m5)
+            agx_preprocess_nir_m5(b.shader);
+         else
+            agx_preprocess_nir_g17p(b.shader);
+
+         struct agx_shader_key key = {};
+         key.dev.chip = chip;
+         key.dev.encoding = agx_chip_isa_encoding(chip);
+         key.reserved_preamble = 16;
+         key.no_preamble = true;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_TRUE(part.info.uses_txf);
          free(part.binary);
          ralloc_free(b.shader);
       }
