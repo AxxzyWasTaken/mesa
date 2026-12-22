@@ -2097,7 +2097,8 @@ test_agx3_defer_xfer_visibility_flush(void)
  * with dynamic host-alias tracking and alias_live == 0, ending such a stream
  * must not record a dynamic alias patch site (which would otherwise disqualify
  * consecutive query-reset command buffers from submit-time packing). Ordinary
- * compute streams and mixed streams keep dynamic alias tracking unchanged. */
+ * compute streams and mixed streams keep dynamic alias tracking unchanged, and
+ * pack with memory scope in the packet's copy of their sites. */
 static void
 test_g17p_query_reset_skips_alias_site(void)
 {
@@ -2120,7 +2121,7 @@ test_g17p_query_reset_skips_alias_site(void)
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
    assert(f.cs.alias_sites == 0);
    assert(f.cmd.alias_sites.size == 0);
-   assert(hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   assert(hk_pack_stream_copy_eligible(&f.cs));
    fixture_fini(&f);
 
    /* 2. Pure query-reset stream with alias_live == 1 still skips memory scope. */
@@ -2139,7 +2140,7 @@ test_g17p_query_reset_skips_alias_site(void)
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
    assert(f.cs.alias_sites == 0);
    assert(f.cs.memory_flush_end == NULL);
-   assert(hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   assert(hk_pack_stream_copy_eligible(&f.cs));
    fixture_fini(&f);
 
    /* 3. Ordinary compute stream on G17P still records an alias patch site. */
@@ -2153,7 +2154,7 @@ test_g17p_query_reset_skips_alias_site(void)
    hk_cdm_cache_flush(&f.dev, &f.cs);
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
    assert(f.cs.alias_sites == 1);
-   assert(!hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   assert(hk_pack_stream_copy_eligible(&f.cs));
    fixture_fini(&f);
 
    /* 4. Mixed stream (1 query reset + 1 user dispatch) still records alias site. */
@@ -2170,7 +2171,7 @@ test_g17p_query_reset_skips_alias_site(void)
    hk_cdm_cache_flush(&f.dev, &f.cs);
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
    assert(f.cs.alias_sites == 1);
-   assert(!hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   assert(hk_pack_stream_copy_eligible(&f.cs));
    fixture_fini(&f);
 }
 

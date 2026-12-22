@@ -136,7 +136,8 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
     * (hk_cdm_note_alias_site()), so on a single-dispatch stream every alias
     * site is on the trailing barrier.  When hk_pack_runs() fuses a pair it
     * holds host_alias.patch_lock, discards both original tails, and emits a
-    * fresh fused dispatch + hk_cdm_visibility_flush(..., hk_cdm_alias_scope()). */
+    * fresh fused dispatch, whose boundary decides its memory scope as it does
+    * for a copied stream. */
    return cs && cs->type == HK_CS_CDM && cs->compute_pair &&
           cs->stats.cmds == 1 && cs->stats.calls == 1 &&
           cs->pack_dispatches == 1 && !cs->stream_linked &&
@@ -182,16 +183,60 @@ hk_pack_member_static_work(const struct hk_cs *cs, bool query_reset)
 }
 
 bool
-hk_pack_stream_copy_eligible(const struct hk_cs *cs, bool alias_scope)
+hk_pack_stream_copy_eligible(const struct hk_cs *cs)
 {
    if (!cs->alias_sites)
       return true;
 
-   /* A packet's copy cannot be patched on a later alias activation. Also
-    * check the recording owner: alias_live can rise before the patcher has
-    * acquired the exclusive lock and strengthened this stream. */
+   /* Nothing patches a packet once it is built, so its copy of every site has
+    * to be written with it (hk_pack_scope_alias_sites()). That takes each site
+    * the stream counts to be in the recording's list and inside the bytes that
+    * are copied. */
    const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
-   return alias_scope && owner && p_atomic_read(&owner->alias_patched);
+   if (!owner || cs->stream_linked)
+      return false;
+
+   const uint8_t *start = cs->start, *end = cs->current;
+   uint32_t found = 0;
+   util_dynarray_foreach(&owner->alias_sites, const struct hk_alias_site, site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      found += word >= start && word < end;
+   }
+   return found == cs->alias_sites;
+}
+
+void
+hk_pack_scope_alias_sites(struct hk_cs *packet, void *copy,
+                          const struct hk_cs *item, const void *item_end)
+{
+   if (!item->alias_sites)
+      return;
+
+   const struct hk_cmd_buffer *owner = item->stream_owner ?: item->cmd;
+   const uint8_t *start = item->start, *end = item_end;
+   uint8_t *dst = copy;
+
+   /* The merge folds an opening barrier into the record before the copy. */
+   const size_t copied = (uint8_t *)packet->current - dst;
+   const size_t skip = (size_t)(end - start) - copied;
+   assert(skip == 0 || skip == AGX3_CDM_BARRIER_SIZE);
+   const uint8_t *tail = (uint8_t *)packet->current - AGX3_CDM_BARRIER_SIZE;
+
+   util_dynarray_foreach(&owner->alias_sites, const struct hk_alias_site, site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      if (word < start || word >= end)
+         continue;
+
+      const size_t offset = word - start;
+      uint8_t *to = offset < skip ? dst - AGX3_CDM_BARRIER_SIZE
+                                  : dst + (offset - skip);
+      if (to != tail)
+         agx3_cmdstream_store_le32(to, site->value);
+   }
+
+   /* The packet has no site left that a patch would have to reach. */
+   assert(packet->alias_sites >= item->alias_sites);
+   packet->alias_sites -= item->alias_sites;
 }
 
 const struct hk_cs *
@@ -215,13 +260,6 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
 
    const struct hk_cs *cs =
       list_first_entry(&cmd->control_streams, struct hk_cs, node);
-   /* Compute pair fusion can replace a whole dispatch and its trailing
-    * barrier without copying either. The emission path checks again if
-    * fusion does not take place. */
-   if (!hk_pack_stream_copy_eligible(cs, hk_cdm_alias_scope(dev)) &&
-       !hk_compute_pair_stream_eligible(cs))
-      return NULL;
-
    const bool query_reset = hk_pack_is_query_reset_stream(cs);
    const unsigned kinds = cs->sync.kind & ~HK_SYNC_GFX_MEM;
    if (cs->type != HK_CS_CDM || !kinds ||
@@ -295,6 +333,22 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
             return NULL;
       }
    }
+
+   /* Leave unpatched recordings with many alias patch sites unpacked so
+    * packing does not trade one saved command for dozens of memory-wide
+    * flushes. Once patched, its barriers are already strong so skip the cap. */
+   if (cs->alias_sites > HK_PACK_MAX_UNPATCHED_ALIAS_SITES) {
+      const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
+      if (!owner || !p_atomic_read(&owner->alias_patched))
+         return NULL;
+   }
+
+   /* Last, since it reads the recording's patch sites. Compute pair fusion can
+    * replace a whole dispatch and its trailing barrier without copying either.
+    * The emission path checks again if fusion does not take place. */
+   if (!hk_pack_stream_copy_eligible(cs) &&
+       !hk_compute_pair_stream_eligible(cs))
+      return NULL;
 
    return cs;
 }

@@ -2937,8 +2937,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           * commands recorded before it (hk_cdm_alias_scope()), or through
           * another device's, process's or API's mapping of the same pages,
           * which Vulkan orders after this work only at a submission
-          * boundary. Submit packing keeps the scope only at a packet's end
-          * while no resource may alias. The end of a G17P command already
+          * boundary. Submit packing keeps the scope at a packet's end, and
+          * between two members unless both use only the memory's own address
+          * (hk_pack_runs()). The end of a G17P command already
           * publishes its writes to every address (bt xsub with the second
           * address created while the writer runs reads exact), so G17P
           * streams end with their own records. */

@@ -169,6 +169,34 @@ member(const struct hk_cmd_buffer *c, bool atomics)
    return hk_pack_run_member(device(), c, terminate, atomics);
 }
 
+/* Records, as the driver encodes them on G16G: a launch's ordering barrier, the
+ * strong flush, and the strong flush with memory scope. */
+#define ORDER_WORD  0x60000160u
+#define STRONG_WORD 0x60001560u
+#define SCOPED_WORD 0x600215feu
+
+static uint32_t
+word_at(const void *stream, size_t offset)
+{
+   return agx3_cmdstream_load_le32((const uint8_t *)stream + offset);
+}
+
+/* Lists the record at `offset` of the stream as a patch site of `owner`, as
+ * hk_cdm_note_alias_site() does. */
+static void
+note_site(struct hk_cmd_buffer *owner, struct hk_cs *s, size_t offset,
+          uint32_t word)
+{
+   uint8_t *at = (uint8_t *)s->start + offset;
+   agx3_cmdstream_store_le32(at, word);
+   const struct hk_alias_site site = {(uint32_t *)at, SCOPED_WORD};
+   util_dynarray_append(&owner->alias_sites, site);
+   s->alias_sites++;
+}
+
+/* A stream with patch sites may be copied when all of them can be found, since
+ * the copy is written as if an alias existed. Whether one does, and whether the
+ * recording was patched already, no longer matters. */
 static void
 test_alias_stream_copy(void)
 {
@@ -176,18 +204,153 @@ test_alias_stream_copy(void)
    struct hk_cmd_buffer *packet = plain(2);
    struct hk_cs *pre = first_cs(packet);
    pre->cmd = packet;
+   T("a stream without patch sites is copied",
+     hk_pack_stream_copy_eligible(pre));
+
    pre->stream_owner = owner;
    pre->alias_sites = 1;
+   T("a counted site that no recording lists refuses the copy",
+     !hk_pack_stream_copy_eligible(pre) && !member(packet, false));
+   pre->alias_sites = 0;
 
-   T("a render packet's borrowed CDM stream cannot be copied without alias scope",
-     !hk_pack_stream_copy_eligible(pre, false) && !member(packet, false));
-   T("alias scope alone does not make unpatched recorded words safe to copy",
-     !hk_pack_stream_copy_eligible(pre, true));
+   note_site(owner, pre, 24, ORDER_WORD);
+   note_site(owner, pre, 60, ORDER_WORD);
+   T("a borrowed stream's sites are found in the original recording",
+     hk_pack_stream_copy_eligible(pre) && member(packet, false) == pre);
+   pre->stream_owner = NULL;
+   T("not in the borrower's",
+     !hk_pack_stream_copy_eligible(pre) && !member(packet, false));
+   pre->stream_owner = owner;
+
    p_atomic_set(&owner->alias_patched, 1);
-   T("alias-scoped copies use the original recording's patch status",
-     hk_pack_stream_copy_eligible(pre, true));
-   T("a patchable stream still needs alias scope after patching",
-     !hk_pack_stream_copy_eligible(pre, false));
+   T("a patched recording is copied too", member(packet, false) == pre);
+   p_atomic_set(&owner->alias_patched, 0);
+
+   /* Another stream of the same recording has sites of its own. */
+   struct hk_cs *other = first_cs(plain(1));
+   note_site(owner, other, 60, ORDER_WORD);
+   T("sites of other streams do not count",
+     hk_pack_stream_copy_eligible(pre) && member(packet, false) == pre);
+   pre->alias_sites++;
+   T("nor do they stand in for a missing one",
+     !hk_pack_stream_copy_eligible(pre) && !member(packet, false));
+   pre->alias_sites--;
+
+   pre->stream_linked = true;
+   T("a linked stream's sites may be in another chunk",
+     !hk_pack_stream_copy_eligible(pre));
+   pre->stream_linked = false;
+
+   /* Unpatched streams past HK_PACK_MAX_UNPATCHED_ALIAS_SITES stay unpacked;
+    * once patched, the cap is skipped. */
+   struct hk_cmd_buffer *cap_owner = new_cmd();
+   struct hk_cmd_buffer *cap_cb = plain(HK_PACK_MAX_UNPATCHED_ALIAS_SITES + 2);
+   struct hk_cs *cap_cs = first_cs(cap_cb);
+   cap_cs->cmd = cap_cb;
+   cap_cs->stream_owner = cap_owner;
+   for (unsigned i = 0; i < HK_PACK_MAX_UNPATCHED_ALIAS_SITES; ++i)
+      note_site(cap_owner, cap_cs, i * 4, ORDER_WORD);
+   T("unpatched stream at the alias-site cap still packs",
+     member(cap_cb, false) == cap_cs);
+   note_site(cap_owner, cap_cs, HK_PACK_MAX_UNPATCHED_ALIAS_SITES * 4,
+             ORDER_WORD);
+   T("unpatched stream above the alias-site cap stays unpacked",
+     hk_pack_stream_copy_eligible(cap_cs) && !member(cap_cb, false));
+   p_atomic_set(&cap_owner->alias_patched, 1);
+   T("patched stream above the alias-site cap packs again",
+     member(cap_cb, false) == cap_cs);
+   util_dynarray_fini(&cap_owner->alias_sites);
+
+   util_dynarray_fini(&owner->alias_sites);
+}
+
+/* Copies a stream behind 32 bytes of packet, as hk_cs_merge_cdm_until() does:
+ * without its first `skip` bytes, which replaced the packet's last record. */
+static uint8_t *
+copy_stream(struct hk_cs *packet, uint8_t *bytes, const struct hk_cs *s,
+            size_t size, size_t skip)
+{
+   memset(bytes, 0x77, 32);
+   *packet = (struct hk_cs){
+      .type = HK_CS_CDM,
+      .start = bytes,
+      .current = bytes + 32 + size - skip,
+      .alias_sites = 3 + s->alias_sites,
+   };
+   memcpy(bytes + 32, (const uint8_t *)s->start + skip, size - skip);
+   if (skip)
+      memcpy(bytes + 32 - skip, s->start, skip);
+   return bytes + 32;
+}
+
+/* The copies of patch sites get memory scope; the recording, every other byte
+ * and the copy's last record, which the member boundary decides, stay. */
+static void
+test_alias_site_copy(void)
+{
+   const size_t size = 64;
+   struct hk_cmd_buffer *cmd = plain(3);
+   struct hk_cs *s = first_cs(cmd);
+   s->cmd = cmd;
+   memset(s->start, 0x11, size);
+   note_site(cmd, s, 20, ORDER_WORD);
+   note_site(cmd, s, 40, STRONG_WORD);
+   note_site(cmd, s, size - 4, ORDER_WORD);
+   struct hk_cs *other = first_cs(plain(1));
+   note_site(cmd, other, 8, ORDER_WORD);
+
+   uint8_t source[64], bytes[128], want[128];
+   memcpy(source, s->start, size);
+   const void *end = (const uint8_t *)s->start + size;
+
+   struct hk_cs packet;
+   uint8_t *copy = copy_stream(&packet, bytes, s, size, 0);
+   memcpy(want, bytes, 32 + size);
+   agx3_cmdstream_store_le32(want + 32 + 20, SCOPED_WORD);
+   agx3_cmdstream_store_le32(want + 32 + 40, SCOPED_WORD);
+   hk_pack_scope_alias_sites(&packet, copy, s, end);
+   T("weak and strong sites get memory scope in the copy, nothing else changes",
+     !memcmp(bytes, want, 32 + size));
+   T("the copy's last record is left to the boundary",
+     word_at(copy, size - 4) == ORDER_WORD);
+   T("the recording keeps its records and its sites",
+     !memcmp(source, s->start, size) && s->alias_sites == 3 &&
+        cmd->alias_sites.size == 4 * sizeof(struct hk_alias_site));
+   T("the packet counts no copied site", packet.alias_sites == 3);
+
+   /* An alias that appears now patches the recording; its copy is the same. */
+   util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, site)
+      agx3_cmdstream_store_le32((uint8_t *)site->word, site->value);
+   copy = copy_stream(&packet, bytes, s, size, 0);
+   hk_pack_scope_alias_sites(&packet, copy, s, end);
+   agx3_cmdstream_store_le32(want + 32 + size - 4, SCOPED_WORD);
+   T("a patched recording gives the same copy, but for its patched end",
+     !memcmp(bytes, want, 32 + size));
+
+   /* A folded opening barrier moves what follows it, and is a site itself
+    * here. */
+   memcpy(s->start, source, size);
+   note_site(cmd, s, 0, STRONG_WORD);
+   copy = copy_stream(&packet, bytes, s, size, AGX3_CDM_BARRIER_SIZE);
+   hk_pack_scope_alias_sites(&packet, copy, s, end);
+   T("a folded site is written in the record that absorbed it",
+     word_at(copy - AGX3_CDM_BARRIER_SIZE, 0) == SCOPED_WORD);
+   T("sites behind it are found where they moved",
+     word_at(copy, 16) == SCOPED_WORD && word_at(copy, 36) == SCOPED_WORD &&
+        word_at(copy, 20) == 0x11111111u && word_at(copy, 40) == 0x11111111u &&
+        word_at(copy, size - 8) == ORDER_WORD);
+
+   /* No sites: the bytes are the recording's. */
+   struct hk_cs *none = first_cs(plain(1));
+   memset(none->start, 0x22, size);
+   copy = copy_stream(&packet, bytes, none, size, 0);
+   memcpy(want, bytes, 32 + size);
+   hk_pack_scope_alias_sites(&packet, copy, none,
+                             (const uint8_t *)none->start + size);
+   T("a stream without sites is copied as recorded",
+     !memcmp(bytes, want, 32 + size) && packet.alias_sites == 3);
+
+   util_dynarray_fini(&cmd->alias_sites);
 }
 
 static void
@@ -3182,6 +3345,7 @@ main(int argc, char **argv)
    }
    test_boundary();
    test_alias_stream_copy();
+   test_alias_site_copy();
    test_rejections();
    test_m5_tails();
    test_m5_window();

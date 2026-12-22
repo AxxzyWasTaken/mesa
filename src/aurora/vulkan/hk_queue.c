@@ -9236,6 +9236,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
  *   stays as recorded unless alias scope became active after recording on a
  *   part with a memory-scoped flush, in which case it is upgraded in place.
  *
+ * On a device where memory could get a second address later
+ * (host_alias.dynamic), the recordings hold patch sites that are written when
+ * that happens, also after the submission. A packet's bytes are out of reach
+ * by then, so its copies of the sites and its boundaries get the memory scope
+ * as the packet is built (hk_pack_scope_alias_sites(), hk_pack_runs()). A
+ * packet may therefore be submitted again from the cache, or start after an
+ * alias appeared, whichever the scope was when it was built.
+ *
  * Work in a packet waits for whatever any member waited for, and work after
  * it waits for the whole packet. On the compute subqueue that adds no
  * ordering (M5 runs one queue's compute commands in order, the G16 kernel
@@ -14007,7 +14015,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
 
             if (!fused) {
-               if (!hk_pack_stream_copy_eligible(item, hk_cdm_alias_scope(dev))) {
+               if (!hk_pack_stream_copy_eligible(item)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
@@ -14029,11 +14037,13 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   return false;
                }
                const size_t unique = cs->compute_resources.size;
+               void *copy = cs->current;
                if (!hk_cs_merge_cdm_until(cs, item, emit_end)) {
                   hk_packed_runs_free(dev, out);
                   memset(out, 0, sizeof(*out));
                   return false;
                }
+               hk_pack_scope_alias_sites(cs, copy, item, emit_end);
                hk_pack_dedup_resources(&cs->compute_resources, unique);
             }
 
@@ -14056,8 +14066,27 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             const bool eff_last = next_idx == UINT32_MAX;
 
+            /* A resource created or bound after this submission may give memory
+             * a second address before the packet runs, and nothing patches the
+             * packet then (hk_pack_scope_alias_sites()). So the record between
+             * two members, and the packet's last one, take the memory scope
+             * that patching the recordings would have given them.
+             *
+             * Two members with complete footprints are the exception and keep
+             * the decision below. Each is one dispatch that reaches memory only
+             * through storage buffer descriptors without binding flags, written
+             * before it was recorded, of buffers that have no address of their
+             * own and whose memory is neither shareable nor imported
+             * (hk_buffer::storage_backing_handle). Both therefore use the
+             * memory's own address, whatever comes later. The boundary to
+             * the first member that may use another address flushes with memory
+             * scope for all of them. Query resets write only the driver's
+             * memory and pack only with each other. */
+            const bool late_alias =
+               dev->host_alias.dynamic && !members[idx].query_reset;
+
             if (eff_last) {
-               if (visible_completion) {
+               if (visible_completion || late_alias) {
                   hk_cdm_visibility_flush(dev, cs, true);
                } else if (hk_cdm_memory_scope_form(dev) &&
                           hk_cdm_alias_scope(dev) &&
@@ -14078,10 +14107,11 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                const bool mandatory_strong =
                   bridged_barrier ||
                   (!visible_completion && cs->current == cs->memory_flush_end) ||
-                  (!cur_fp.known && cs->current == cs->strong_flush_end);
+                  (!cur_fp.known &&
+                   (late_alias || cs->current == cs->strong_flush_end));
                if (mandatory_strong) {
                   hk_pack_hazard_record(&hazard, &cur_fp, true);
-                  if (visible_completion &&
+                  if (visible_completion && !late_alias &&
                       cs->current == cs->memory_flush_end &&
                       cs->current == cs->strong_flush_end) {
                      uint8_t *word =
@@ -14091,7 +14121,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                  ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
                      cs->memory_flush_end = NULL;
                   }
-                  hk_cdm_visibility_flush(dev, cs, false);
+                  hk_cdm_visibility_flush(dev, cs, late_alias);
                } else {
                   hk_pack_hazard_record(&hazard, &cur_fp, false);
 
@@ -14167,7 +14197,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                   } else if (action == HK_PACK_BOUNDARY_KEEP_WEAK) {
                      flushes_elided++;
                   } else {
-                     if (visible_completion &&
+                     const bool memory = late_alias && !next_fp.known;
+                     if (visible_completion && !memory &&
                          cs->current == cs->memory_flush_end &&
                          cs->current == cs->strong_flush_end) {
                         uint8_t *word =
@@ -14177,7 +14208,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                     ~AGX3_CDM_BARRIER_FLUSH_MEMORY);
                         cs->memory_flush_end = NULL;
                      }
-                     hk_cdm_visibility_flush(dev, cs, false);
+                     hk_cdm_visibility_flush(dev, cs, memory);
                   }
                }
             }

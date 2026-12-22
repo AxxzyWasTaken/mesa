@@ -66,6 +66,16 @@ struct hk_sync_queue;
 #define HK_PACK_OBS_BACKOFF_NS (UINT64_C(150) * 1000000)
 #define HK_PACK_OBS_SLOTS 8u
 #define HK_PACK_CDM_TERMINATE_MAX 8u
+/* Cap unpatched alias patch sites per command buffer admitted to submit
+ * packing. Packing upgrades each ordering-only barrier in the packet copy to
+ * a memory-wide cache flush while saving at most one GPU command per command
+ * buffer. Measured on M3 Pro with VK_KHR_external_memory_fd enabled, packing
+ * wins through 8-12 sites/CB (chain242 -87.9%, multi-tail -66.4%, multi 40x7
+ * -44.2% warm, 32x8 -35.5%, 20x12 -12.4%) and flips to a regression at 16+
+ * sites/CB (16x16 +7.8%, 8x32 +15.3%, 4x64 +17.4%, 2x128 +11.1%). Once the
+ * recording has already been patched (alias_patched != 0), its barriers are
+ * already memory-scoped and this cap no longer applies. */
+#define HK_PACK_MAX_UNPATCHED_ALIAS_SITES 8u
 
 struct hk_pack_obs_entry {
    uint64_t hash;
@@ -217,9 +227,27 @@ bool hk_pack_admits_strong_tail(enum hk_pack_boundary boundary);
  * participate as producer or consumer in submit-time compute pair fusion. */
 bool hk_compute_pair_stream_eligible(const struct hk_cs *cs);
 
-/* Whether copying bytes to a submission-owned stream preserves alias scope.
- * Call under the shared alias patch lock when dynamic aliasing is enabled. */
-bool hk_pack_stream_copy_eligible(const struct hk_cs *cs, bool alias_scope);
+/* Whether a packet may hold a copy of the stream's bytes: every patch site the
+ * stream counts (struct hk_alias_site) can be found, so that
+ * hk_pack_scope_alias_sites() can write the copy of each. */
+bool hk_pack_stream_copy_eligible(const struct hk_cs *cs);
+
+/* Gives the patch sites of `item` memory scope in the packet's copy of its
+ * bytes up to `item_end`, which hk_cs_merge_cdm_until() just appended at
+ * `copy`. With host_alias.dynamic a resource created or bound after the
+ * submission may still give memory a second address before the GPU runs it (a
+ * submission can wait for a semaphore the host signals later).
+ * hk_device_patch_alias_sites() then writes the sites of the recordings, but
+ * no longer reaches a packet, so the packet is built as if that had happened.
+ * The recording is only read: it keeps its lighter records, and its sites stay
+ * patchable for submissions that do not pack it.
+ *
+ * A site on the copy's last record is left as it is: that record is the member
+ * boundary, whose scope hk_pack_runs() decides with the next member in view.
+ * Call under the shared alias patch lock, for an eligible stream
+ * (hk_pack_stream_copy_eligible()). */
+void hk_pack_scope_alias_sites(struct hk_cs *packet, void *copy,
+                               const struct hk_cs *item, const void *item_end);
 
 /* The single compute stream of `cmd` that a packet may pack, or NULL. */
 const struct hk_cs *hk_pack_run_member(const struct hk_device *dev,
