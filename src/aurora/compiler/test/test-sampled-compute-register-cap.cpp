@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <gtest/gtest.h>
+#include <vector>
 #include "agx_builder.h"
 #include "agx_test.h"
 extern "C" {
@@ -1760,45 +1761,56 @@ TEST(M5ComputeRegisterRetry, RtFixedFrameRematAcceptance)
    EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
 }
 
-/* End-to-end M5 RT compute shader with a nonzero fixed NIR payload scratch
- * frame plus rematerializable constants live across traversal: remat_cap lifts
- * the shader into a higher occupancy tier while keeping the fixed scratch base
- * identical and register-allocator spills at zero. */
-TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
+/* An M5 ray tracing compute shader with a fixed 512 B scratch frame that needs
+ * its registers. nr_loaded values are loaded from memory before the ray query
+ * loop and used in it, so they have to stay in registers or be spilled.
+ * nr_packed words are each unpacked into two fields that are stored before the
+ * loop and again after it. Carrying the word across the loop and unpacking it
+ * again takes half the registers of carrying the fields. */
+static nir_shader *
+build_fixed_scratch_rt(unsigned nr_loaded, unsigned nr_packed)
 {
-   glsl_type_singleton_init_or_ref();
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 rt fixed scratch remat lift");
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 rt fixed scratch");
    b.shader->info.workgroup_size[0] = 32;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
    b.shader->scratch_size = 512;
 
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 6)),
+   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 12)),
                                 0x100000ull);
-   nir_def *cond = nir_ieq_imm(
-      &b, nir_load_global(&b, 1, 32, base, .align_mul = 4), 0);
-   nir_def *trip = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4),
-                                   .align_mul = 4);
+   auto load = [&](unsigned offset_B) {
+      return nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, offset_B),
+                             .align_mul = 4);
+   };
+   nir_def *trip = load(4);
 
-   /* Mandatory fixed 512 B dynamically-indexed NIR scratch frame. */
+   /* The frame is indexed dynamically, so it has to stay in memory. */
    nir_def *dyn_idx = nir_ishl_imm(&b, nir_iand_imm(&b, gid, 0x7f), 2);
+   auto scratch_offset = [&](unsigned i) {
+      return nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
+   };
    for (unsigned i = 0; i < 8; ++i) {
-      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 8 + i * 4),
-                                   .align_mul = 4);
-      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
-      nir_store_scratch(&b, v, off, .align_mul = 4, .write_mask = 1);
+      nir_store_scratch(&b, load(8 + i * 4), scratch_offset(i), .align_mul = 4,
+                        .write_mask = 1);
    }
 
-   /* 12 rematerializable pre-loop uniform selects carried across the traversal
-    * loop; rematerializing them past the loop saves 24 halves. */
-   nir_def *sels[12];
-   for (unsigned i = 0; i < 12; ++i) {
-      nir_def *u_a = nir_load_preamble(&b, 1, 32, .base = (int)(16 + 2 * i));
-      nir_def *u_b = nir_load_preamble(&b, 1, 32, .base = (int)(48 + 2 * i));
-      sels[i] = nir_bcsel(&b, cond, u_a, u_b);
+   /* The stores are 16 B apart, so that they are not merged. */
+   std::vector<nir_def *> lo, hi;
+   auto store_fields = [&](unsigned i, unsigned offset_B) {
+      nir_store_global(&b, nir_vec2(&b, lo[i], hi[i]),
+                       nir_iadd_imm(&b, base, offset_B + i * 16),
+                       .write_mask = 3, .align_mul = 4);
+   };
+   for (unsigned i = 0; i < nr_packed; ++i) {
+      nir_def *word = load(64 + i * 4);
+      lo.push_back(nir_iand_imm(&b, nir_ushr_imm(&b, word, 4), 0xfff));
+      hi.push_back(nir_iand_imm(&b, nir_ushr_imm(&b, word, 18), 0xfff));
+      store_fields(i, 1024);
    }
+
+   std::vector<nir_def *> loaded;
+   for (unsigned i = 0; i < nr_loaded; ++i)
+      loaded.push_back(load(512 + i * 4));
 
    nir_variable *acc_var =
       nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
@@ -1810,22 +1822,7 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
    nir_push_loop(&b);
    {
       nir_def *iv = nir_load_var(&b, i_var);
-      nir_push_if(&b, nir_uge(&b, iv, trip));
-      nir_jump(&b, nir_jump_break);
-      nir_pop_if(&b, NULL);
-
-      /* 68 non-rematerializable 32-bit values (136 halves) live across
-       * traversal + 12 selects (24 halves) + loop/query state push raw demand
-       * into (160, 184] halves (576 threads) unless sels are rematerialized
-       * outside the loop to reach <= 160 halves (640 threads) with 0 RA
-       * spills. */
-      nir_def *live[68];
-      nir_def *x = nir_iadd(&b, nir_load_var(&b, acc_var), iv);
-      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k) {
-         x = nir_ixor(&b, nir_imul_imm(&b, x, 0x9e3779b1u + 2u * k),
-                      nir_imm_int(&b, 0x10001u + k));
-         live[k] = x;
-      }
+      nir_break_if(&b, nir_uge(&b, iv, trip));
 
       nir_enter_query_agx(&b);
       nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
@@ -1833,26 +1830,33 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
                             nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
                             nir_imm_int(&b, 0), iv);
 
-      nir_def *s = nir_load_var(&b, acc_var);
-      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
-         s = nir_iadd(&b, s, live[k]);
-      nir_store_var(&b, acc_var, s, 1);
+      nir_def *acc = nir_load_var(&b, acc_var);
+      for (nir_def *value : loaded)
+         acc = nir_iadd(&b, nir_imul_imm(&b, acc, 3), value);
+      nir_store_var(&b, acc_var, acc, 1);
       nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
    }
    nir_pop_loop(&b, NULL);
 
    nir_def *sum = nir_load_var(&b, acc_var);
-   for (unsigned i = 0; i < 12; ++i)
-      sum = nir_iadd(&b, nir_imul_imm(&b, sum, 3), sels[i]);
    for (unsigned i = 0; i < 8; ++i) {
-      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
-      sum = nir_iadd(&b, sum, nir_load_scratch(&b, 1, 32, off, .align_mul = 4));
+      sum = nir_iadd(&b, sum,
+                     nir_load_scratch(&b, 1, 32, scratch_offset(i),
+                                      .align_mul = 4));
    }
-   sum = nir_bcsel(&b, cond, sum, nir_inot(&b, sum));
+   for (unsigned i = 0; i < nr_packed; ++i)
+      store_fields(i, 2048);
    nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
 
    agx_preprocess_nir(b.shader);
+   return b.shader;
+}
 
+/* Compile it with the retries, or with only the first attempt. */
+static void
+compile_fixed_scratch_rt(unsigned nr_loaded, unsigned nr_packed, bool retries,
+                         struct agx_shader_info *info)
+{
    struct agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    key.dev.chip = AGX_CHIP_G17C;
@@ -1860,25 +1864,68 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
    key.max_scratch_B = 4096;
    key.no_preamble = true;
    key.reserved_preamble = 16;
+   key.fast_compile = !retries;
 
-   /* The budget and rematerialization retries must lift the fixed-frame RT
-    * shader from the 184h (576t) tier to <= 160h (640t). */
+   nir_shader *nir = build_fixed_scratch_rt(nr_loaded, nr_packed);
    struct agx_shader_part part = {};
-   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
       << agx_last_compile_refusal();
-   EXPECT_TRUE(part.info.uses_ray_traversal);
-   EXPECT_EQ(part.info.spill_base_B, 512u);
-   EXPECT_EQ(part.info.ra_spill_ops, 0u);
-   EXPECT_EQ(part.info.ra_spill_bytes, 0u);
-   EXPECT_LE(part.info.nr_gprs, 160u);
-   EXPECT_GE(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
-             640u);
-
+   *info = part.info;
+   EXPECT_TRUE(info->uses_ray_traversal);
+   EXPECT_EQ(info->spill_base_B, 512u);
    free(part.binary);
-   ralloc_free(b.shader);
+   ralloc_free(nir);
+}
+
+/* Rematerialization lifts a shader with a fixed scratch frame into a higher
+ * occupancy tier, and leaves the register allocator nothing to spill.
+ *
+ * With 16 packed words a larger budget is not worth its lost threads, and only
+ * the occupancy loop gets rid of the spills. With 20 the budget first climbs to
+ * 184 halves (576 threads), and the late budget steps or the occupancy loop
+ * bring it back down. */
+TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
+{
+   glsl_type_singleton_init_or_ref();
+   for (unsigned nr_packed : {16u, 20u}) {
+      SCOPED_TRACE(::testing::Message() << "packed=" << nr_packed);
+      struct agx_shader_info first = {}, retried = {};
+      ASSERT_NO_FATAL_FAILURE(
+         compile_fixed_scratch_rt(40, nr_packed, false, &first));
+      ASSERT_NO_FATAL_FAILURE(
+         compile_fixed_scratch_rt(40, nr_packed, true, &retried));
+
+      /* Without spills here, the retries have nothing to do and the shader
+       * needs new sizes. */
+      ASSERT_GT(first.ra_spill_ops, 0u);
+      ASSERT_GT(first.nr_gprs, 144u);
+
+      EXPECT_EQ(retried.ra_spill_ops, 0u);
+      EXPECT_EQ(retried.ra_spill_bytes, 0u);
+      EXPECT_LE(retried.nr_gprs, 144u);
+      EXPECT_GE(agx_occupancy_for_register_count(retried.nr_gprs).max_threads,
+                704u);
+   }
    glsl_type_singleton_decref();
 }
 
+/* With nothing to rematerialize, a larger budget is what avoids the spills. */
+TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtBudgetClimb)
+{
+   glsl_type_singleton_init_or_ref();
+   struct agx_shader_info first = {}, retried = {};
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(74, 0, false, &first));
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(74, 0, true, &retried));
+
+   ASSERT_GT(first.ra_spill_ops, 0u);
+   ASSERT_LE(first.nr_gprs, 160u);
+
+   EXPECT_EQ(retried.ra_spill_ops, 0u);
+   EXPECT_EQ(retried.ra_spill_bytes, 0u);
+   EXPECT_GT(retried.nr_gprs, 160u);
+   EXPECT_LE(retried.nr_gprs, 208u);
+   glsl_type_singleton_decref();
+}
 
 TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
 {
