@@ -1396,7 +1396,7 @@ hk_m5_native_build_config(VkDevice device,
     * so no build here takes the fused leaf+Morton path that 64-bit keys rule
     * out. When the leaf count fits in 16-bit indices (<= 65534, reserving
     * 0xFFFF for VK_BVH_INVALID_NODE), pack the Morton code and leaf index
-    * into 8 bytes. This keeps workgroup sort storage at 8 KiB. The runtime
+    * into 8 bytes. This keeps workgroup sort storage at 16 KiB. The runtime
     * can use an extra Morton bit per axis when the leaf index fits in 13 bits.
     * Larger TLAS builds use the 12-byte 21-bit/axis key64_id_pair path. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
@@ -2433,7 +2433,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       /* Borealis's BVH node formats do not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = 2,
+      .morton_sort_kvs_per_thread = dev->m5_native_as ? 4 : 2,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
