@@ -1354,10 +1354,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
    dev->host_qreset_stats =
       dev->host_qreset_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
-   dev->lead_ts_detach_enabled = true;
    dev->ts_alias_pack_enabled =
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
-   dev->empty_cdm_coalesce_enabled = true;
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    simple_mtx_init(&dev->host_seq.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);

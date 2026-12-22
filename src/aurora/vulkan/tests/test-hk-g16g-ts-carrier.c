@@ -139,7 +139,6 @@ init_test_dev(struct hk_device *dev, enum agx_chip chip)
    simple_mtx_init(&dev->bg_eot.lock, mtx_plain);
    dev->dev.shader_base = UINT64_C(0x10000000000);
    dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   dev->lead_ts_detach_enabled = true;
    dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
    dev->ts_alias_pack_enabled =
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
