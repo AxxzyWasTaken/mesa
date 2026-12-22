@@ -211,10 +211,15 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
    uint bounds[6];
    for (uint i = 0; i < 6; ++i)
       bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
+   /* An ALLOW_UPDATE TLAS retains instances of a BLAS with no nodes to enter:
+    * its readiness word at +160 is zero. Mask 0 keeps traversal out of it
+    * until an update of the TLAS finds it live. */
+   uint blas_ready = DEREF(REF(uint32_t)(blas + 160ul));
+   uint inst_mask = blas_ready != 0u ? custom_and_mask >> 24 : 0u;
    uvec2 blas_words = unpackUint2x32(blas);
    uvec2 relative = unpackUint2x32(transform - record_offset);
    store128(record, uvec4(26u, DEREF(REF(uint32_t)(blas + 176ul)), sbt >> 24,
-                          custom_and_mask >> 24));
+                          inst_mask));
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
