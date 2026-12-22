@@ -25653,6 +25653,27 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   I->dest[0].size == AGX_SIZE_16, I->saturate,
                   agx3_post_ra_hint(reg),
                   encoded_wait, bytes, &len);
+            } else if (reg.abs && enc == AGX_ISA_ENCODING_AGX3C) {
+               /* sat(|x| + k), which is what clamp(|x|, 0, 1) becomes once
+                * the absolute value folds into the saturate. The modifiers,
+                * the saturate and all eight waits are independent fields of
+                * the long f32add. */
+               const struct agx3_falu_runtime runtime = {
+                  .cache = {reg.cache},
+                  .discard = {reg.discard},
+                  .dest_cache = I->dest[0].cache,
+                  .wait_mask = wait,
+               };
+               uint8_t long_bytes[AGX3_FALU_MOD_MAX_LENGTH];
+               uint8_t long_len = 0;
+               if (wait > UINT8_MAX || imm.value > UINT8_MAX ||
+                   !agx3_falu_add_imm_m5(I->dest[0].value, reg.value,
+                                         (uint8_t)imm.value, reg.abs, reg.neg,
+                                         I->saturate, &runtime, long_bytes,
+                                         &long_len) ||
+                   !agx3_append(emission, long_bytes, long_len))
+                  AGX3_REFUSE(I);
+               continue;
             } else if (reg.abs) {
                encoded = agx3_alu_fadd_abs_minifloat(
                   enc, I->dest[0].value, reg.value, imm.value,

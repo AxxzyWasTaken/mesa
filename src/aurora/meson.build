@@ -245,6 +245,27 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Pipelines whose shaders clamp an absolute value to [0, 1].
+  foreach chip : ['g16g', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-abs-clamp',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_abs_clamp,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Draws of mesh shaders with ray queries, on kernels that admit both: what
   # hk_gen1_mesh_query cannot see without a device.
   foreach chip : ['g16g-mesh', 'g17p']

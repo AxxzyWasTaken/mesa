@@ -13657,3 +13657,166 @@ TEST(NativeForms, Agx3SrsqrtLegalizationAndG17GComputeCompile)
       }
    }
 }
+
+/* Clamps and saturates of an absolute value, compiled as a compute and as a
+ * fragment shader for G16G, G17S and G18G. clamp(|x|, 0, 1) is one native
+ * f32add on each of them, sat(|x| + -0.0); G18G refused it (#3671). The other
+ * forms are the ones that reach the packer next to it: a constant or a
+ * register added or multiplied in, the value read as a half, as a uniform, or
+ * computed in the constant program. */
+TEST(AGX3NativeFormRegressions, SaturatedAbsoluteValuesCompileOnEveryAgx3)
+{
+   enum { FULL, WIDENED_HALF, HALF, UNIFORM, CONSTANT_PROGRAM, NUM_SOURCES };
+   static const char *const sources[] = {"full", "widened half", "half",
+                                         "uniform", "constant program"};
+   static const char *const forms[] = {
+      "clamp(|x|)",    "nclamp(|x|)",     "nclamp(-|x|)",
+      "sat(|x| + .5)", "sat(1 - |x|)",    "sat(|x| * 2)",
+      "sat(-|x| * -2)", "sat(|x| + y)",   "sat(y - |x|)",
+      "sat(|x| * y)",  "sat(|x| * y + .5)", "sat(1 - |x| * y)",
+      "sat(|x| * 2 + y)", "sat(y * 2 - |x|)",
+   };
+   const struct {
+      enum agx_chip chip;
+      const agx3_table *table;
+      signed (*length)(const uint8_t *, size_t, const char **);
+   } targets[] = {
+      {AGX_CHIP_G16G, &agx3b_table, agx3b_instr_length},
+      {AGX_CHIP_G17S, &agx3c_table, agx3c_instr_length},
+      {AGX_CHIP_G18G, &agx3d_table, agx3d_instr_length},
+   };
+
+   for (const auto &t : targets) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+         for (unsigned source = 0; source < NUM_SOURCES; ++source) {
+            for (unsigned form = 0; form < ARRAY_SIZE(forms); ++form) {
+               SCOPED_TRACE(testing::Message()
+                            << agx_chip_name(t.chip) << " "
+                            << _mesa_shader_stage_to_string(stage) << " "
+                            << sources[source] << " " << forms[form]);
+               nir_builder b = nir_builder_init_simple_shader(
+                  stage, &agx_nir_options, "saturated_abs");
+               nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+               nir_def *index = nir_imm_int(&b, 0);
+               if (stage == MESA_SHADER_COMPUTE) {
+                  b.shader->info.workgroup_size[0] = 32;
+                  b.shader->info.workgroup_size[1] = 1;
+                  b.shader->info.workgroup_size[2] = 1;
+                  index = nir_channel(
+                     &b, nir_load_global_invocation_id(&b, 32), 0);
+               }
+
+               const bool half = source == HALF || source == WIDENED_HALF;
+               nir_def *in[2];
+               for (unsigned i = 0; i < 2; ++i) {
+                  in[i] = _nir_build_load_agx(
+                     &b, 1, half ? 16 : 32, base, nir_iadd_imm(&b, index, i),
+                     {.access = ACCESS_CAN_REORDER, .base = half ? 1 : 2,
+                      .format = half ? PIPE_FORMAT_R16_UINT
+                                     : PIPE_FORMAT_R32_UINT});
+                  if (source == WIDENED_HALF)
+                     in[i] = nir_f2f32(&b, in[i]);
+               }
+               nir_def *x = in[0], *y = in[1];
+               if (source == UNIFORM || source == CONSTANT_PROGRAM)
+                  x = nir_load_preamble(&b, 1, 32, .base = 8);
+
+               const unsigned bits = x->bit_size;
+               auto k = [&](double value) {
+                  return nir_imm_floatN_t(&b, value, bits);
+               };
+               auto clamp = [&](nir_def *value, unsigned math) {
+                  b.fp_math_ctrl = math;
+                  value = nir_fclamp(&b, value, k(0.0), k(1.0));
+                  b.fp_math_ctrl = 0;
+                  return value;
+               };
+               const unsigned nclamp =
+                  nir_fp_preserve_nan | nir_fp_preserve_inf;
+               nir_def *a = nir_fabs(&b, x), *r = NULL;
+               switch (form) {
+               case 0: r = clamp(a, nir_fp_preserve_inf); break;
+               case 1: r = clamp(a, nclamp); break;
+               case 2: r = clamp(nir_fneg(&b, a), nclamp); break;
+               case 3: r = nir_fsat(&b, nir_fadd(&b, a, k(0.5))); break;
+               case 4: r = nir_fsat(&b, nir_fsub(&b, k(1.0), a)); break;
+               case 5: r = nir_fsat(&b, nir_fmul(&b, a, k(2.0))); break;
+               case 6:
+                  r = nir_fsat(&b, nir_fmul(&b, nir_fneg(&b, a), k(-2.0)));
+                  break;
+               case 7: r = nir_fsat(&b, nir_fadd(&b, a, y)); break;
+               case 8: r = nir_fsat(&b, nir_fsub(&b, y, a)); break;
+               case 9: r = nir_fsat(&b, nir_fmul(&b, a, y)); break;
+               case 10: r = nir_fsat(&b, nir_ffma(&b, a, y, k(0.5))); break;
+               case 11:
+                  r = nir_fsat(&b, nir_ffma(&b, nir_fneg(&b, a), y, k(1.0)));
+                  break;
+               case 12: r = nir_fsat(&b, nir_ffma(&b, a, k(2.0), y)); break;
+               case 13:
+                  r = nir_fsat(&b, nir_ffma(&b, y, k(2.0), nir_fneg(&b, a)));
+                  break;
+               }
+               /* A later use of x, as in the shader that found this. */
+               nir_def *later = nir_fmul(&b, x, y);
+               if (bits == 16) {
+                  r = nir_f2f32(&b, r);
+                  later = nir_f2f32(&b, later);
+               }
+
+               agx_shader_key key = {};
+               agx_device_key_set_target(&key.dev, t.chip);
+               key.reserved_preamble = 16;
+               key.no_preamble = source != CONSTANT_PROGRAM;
+               if (stage == MESA_SHADER_COMPUTE) {
+                  _nir_build_store_agx(
+                     &b, nir_vec2(&b, r, later), base, index,
+                     {.access = ACCESS_COHERENT, .base = 2,
+                      .format = PIPE_FORMAT_R32_UINT});
+               } else {
+                  nir_store_local_pixel_agx(
+                     &b,
+                     nir_vec4(&b, r, later, nir_imm_float(&b, 0.0f),
+                              nir_imm_float(&b, 1.0f)),
+                     nir_imm_intN_t(&b, 0xff, 16), nir_undef(&b, 2, 16), 0,
+                     0xf, PIPE_FORMAT_R8_UNORM);
+                  b.shader->info.outputs_written =
+                     BITFIELD64_BIT(FRAG_RESULT_DATA0);
+                  key.fs.nr_samples = 1;
+               }
+
+               if (key.dev.encoding == AGX_ISA_ENCODING_AGX3B)
+                  agx_preprocess_nir_g17p(b.shader);
+               else
+                  agx_preprocess_nir_m5_chip(b.shader, t.chip);
+               agx_shader_part part = {};
+               const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+               EXPECT_TRUE(ok) << agx3_last_pack_refusal();
+
+               if (ok && source == FULL && form < 2) {
+                  const uint8_t *code = (const uint8_t *)part.binary;
+                  unsigned native = 0;
+                  for (unsigned off = 0; off < part.info.main_size;) {
+                     const int len = t.length(
+                        code + off, part.info.main_size - off, NULL);
+                     ASSERT_GT(len, 0) << "at " << off;
+                     uint64_t f[AGX3_MAX_FIELDS] = {};
+                     if (agx3_decode(t.table, code + off, len, AGX3_MN_f32add,
+                                     f) >= 0 && f[14]) {
+                        const bool second = f[42] == 1;
+                        EXPECT_EQ(f[second ? 30 : 47], 1u);
+                        EXPECT_EQ(f[second ? 31 : 48], 0u);
+                        EXPECT_EQ(f[second ? 34 : 17], 0x80u);
+                        ++native;
+                     }
+                     off += len;
+                  }
+                  EXPECT_EQ(native, 1u);
+               }
+               free(part.binary);
+               ralloc_free(b.shader);
+            }
+         }
+      }
+   }
+}

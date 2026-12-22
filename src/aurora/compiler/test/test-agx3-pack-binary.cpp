@@ -28995,3 +28995,107 @@ TEST_F(AGX3PackBinary, G18GTextureAndImageWriteHonorHeapUniformBase)
    ASSERT_FALSE(write40.empty());
    EXPECT_NE(write0, write40);
 }
+
+/* sat(|x| + k) and sat(-|x| + k). The first with k = -0.0 is clamp(|x|, 0, 1)
+ * once the optimizer has folded the absolute value into the saturate; G18G
+ * refused it (#3671). Every modifier, lifetime hint and wait has to reach the
+ * instruction, and the agx3d transcode has to keep them. */
+TEST_F(AGX3PackBinary, SaturatedAbsoluteMinifloatAddPacksOnEveryAgx3)
+{
+   const struct {
+      enum agx_chip chip;
+      const agx3_table *table;
+      signed (*length)(const uint8_t *, size_t, const char **);
+      unsigned slots;
+   } targets[] = {
+      {AGX_CHIP_G16G, &agx3b_table, agx3b_instr_length, 6},
+      {AGX_CHIP_G17S, &agx3c_table, agx3c_instr_length, 8},
+      {AGX_CHIP_G18G, &agx3d_table, agx3d_instr_length, 8},
+   };
+   enum { NONE, CACHE, DISCARD, NUM_HINTS };
+
+   for (const auto &t : targets) {
+      agx_device_key_set_target(&key.dev, t.chip);
+      for (unsigned loads = 0; loads <= t.slots; ++loads) {
+         for (unsigned k : {0x80u, 0x00u, 0x30u, 0xb0u}) {
+            for (unsigned bits = 0; bits < 8 * NUM_HINTS; ++bits) {
+               const bool neg = bits & 1, swap = bits & 2;
+               const bool dest_cache = bits & 4;
+               const unsigned hint = bits / 8;
+               SCOPED_TRACE(testing::Message()
+                            << agx_chip_name(t.chip) << " loads " << loads
+                            << " k " << k << " neg " << neg << " swap " << swap
+                            << " dest cache " << dest_cache << " hint "
+                            << hint);
+
+               agx_builder *b = builder(key.dev.encoding);
+               b->shader->stage = MESA_SHADER_COMPUTE;
+               b->shader->nir = rzalloc(b->shader, nir_shader);
+               b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+               for (unsigned n = 0; n < loads; ++n)
+                  agx_device_load_to(b, agx_register(8 + 4 * n, AGX_SIZE_32),
+                                     agx_uniform(16, AGX_SIZE_64),
+                                     agx_immediate(n), AGX_FORMAT_I32, 1, 0,
+                                     false);
+               const unsigned reg = loads ? 8 + 4 * (loads - 1) : 8;
+               agx_index x = agx_abs(agx_register(reg, AGX_SIZE_32));
+               x.neg = neg;
+               x.cache = hint == CACHE;
+               x.discard = hint == DISCARD;
+               agx_index dest = agx_register(2, AGX_SIZE_32);
+               dest.cache = dest_cache;
+               agx_instr *add =
+                  agx_fadd_to(b, dest, swap ? agx_immediate(k) : x,
+                              swap ? x : agx_immediate(k));
+               add->saturate = true;
+               agx_stop(b);
+
+               struct util_dynarray bin;
+               util_dynarray_init(&bin, mem_ctx);
+               ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+                  << agx3_last_pack_refusal();
+               if (key.dev.emit_agx3d) {
+                  const char *why = nullptr;
+                  unsigned at = 0;
+                  ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+                     << why << " at " << at;
+               }
+
+               const uint8_t *code = (const uint8_t *)bin.data;
+               unsigned found = 0;
+               for (unsigned off = 0; off < bin.size;) {
+                  const int len =
+                     t.length(code + off, bin.size - off, nullptr);
+                  ASSERT_GT(len, 0) << "at " << off;
+                  uint64_t f[AGX3_MAX_FIELDS] = {};
+                  if (agx3_decode(t.table, code + off, len, AGX3_MN_f32add,
+                                  f) >= 0) {
+                     ++found;
+                     /* The register is the second source or the third; the
+                      * minifloat is the other. */
+                     const bool second = f[42] == 1;
+                     ASSERT_EQ(f[second ? 25 : 42], 2u);
+                     ASSERT_EQ(f[second ? 42 : 25], 1u);
+                     EXPECT_EQ(f[2], 2u);
+                     EXPECT_EQ(f[second ? 18 : 35], reg);
+                     EXPECT_EQ(f[second ? 34 : 17], k);
+                     EXPECT_EQ(f[second ? 30 : 47], 1u);
+                     EXPECT_EQ(f[second ? 31 : 48], neg);
+                     EXPECT_EQ(f[14], 1u);
+                     EXPECT_EQ(f[11], dest_cache);
+                     EXPECT_EQ(f[second ? 27 : 44], hint == CACHE);
+                     EXPECT_EQ(f[second ? 29 : 46], hint == DISCARD);
+                     unsigned waits = 0;
+                     for (unsigned slot = 0; slot < t.slots; ++slot)
+                        waits |= (unsigned)f[52 + slot] << slot;
+                     EXPECT_EQ(waits, loads ? 1u << (loads - 1) : 0u);
+                  }
+                  off += len;
+               }
+               EXPECT_EQ(found, 1u);
+               util_dynarray_fini(&bin);
+            }
+         }
+      }
+   }
+}

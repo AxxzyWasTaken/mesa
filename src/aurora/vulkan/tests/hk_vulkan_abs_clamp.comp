@@ -1,0 +1,19 @@
+#version 460
+/* FORM picks a clamp of an absolute value to [0, 1]. x is used again after it,
+ * so the clamp cannot take over the load's register.
+ */
+#extension GL_GOOGLE_include_directive : require
+#include "hk_vulkan_abs_clamp.glsl"
+
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 0, std430) readonly buffer In { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Out { float o[]; };
+
+void
+main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   float v = x[i];
+   o[i] = clamped(v);
+   o[i + 16u] = v * 3.0;
+}
