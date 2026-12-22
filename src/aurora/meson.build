@@ -128,6 +128,21 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A query that a render counts reads as available only once its submission
+  # completed; one that compute work counts, as soon as the GPU marks it.
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-query-final',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_query_final_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Which shaders creating a pipeline and recording a draw compile, on which
   # thread: creation compiles each shader once, a draw compiles nothing, and the
   # inline-blend program of its fragment shader is compiled in the background.

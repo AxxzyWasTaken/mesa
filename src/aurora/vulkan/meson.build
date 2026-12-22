@@ -1164,7 +1164,15 @@ libhk = static_library(
 hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
-  # Runs on a device under the no-op DRM shim (src/aurora/meson.build).
+  # These run on a device under the no-op DRM shim (src/aurora/meson.build).
+  hk_query_final_device_test = executable('hk_query_final_device_test',
+    files('tests/test-hk-query-final-device.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=drmSyncobjTimelineWait', '-Wl,--wrap=drmSyncobjEventfd',
+      '-Wl,--wrap=ppoll'])
   hk_agx_import_device_test = executable('hk_agx_import_device_test',
     files('tests/test-hk-agx-import-device.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

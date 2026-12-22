@@ -795,7 +795,8 @@ endif
 dep_libdrm_amdgpu = null_dep
 dep_libdrm_intel = null_dep
 
-_drm_ver = '2.4.109'
+# Borealis uses drmSyncobjEventfd().
+_drm_ver = with_aurora_vk ? '2.4.116' : '2.4.109'
 
 _libdrm_checks = {
   'intel': {

@@ -5542,7 +5542,8 @@ struct hk_cmd_buffer {
    /* True if any sync_pass_records entry has a CDM `last` stream. */
    bool sync_pass_has_cdm;
 
-   /* struct hk_oq_end for every occlusion query this command buffer ends. */
+   /* struct hk_oq_end for every query this command buffer ends whose pool
+    * tracks submissions (hk_query_pool::oq_submit). */
    struct util_dynarray oq_ends;
 
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
