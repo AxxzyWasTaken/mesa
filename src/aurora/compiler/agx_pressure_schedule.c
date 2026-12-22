@@ -9114,8 +9114,13 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                         if (!first_use)
                            continue;
 
-                        agx_builder b =
-                           agx_init_builder(ctx, agx_before_instr(first_use));
+                        /* Nothing may separate the instructions past the logical
+                         * end. If one of them reads v first, put the clone, and
+                         * the operands cloned before it, ahead of all of them. */
+                        agx_builder b = agx_init_builder(
+                           ctx, instr_after_logical_end(first_use)
+                                   ? agx_after_block_logical(U)
+                                   : agx_before_instr(first_use));
                         agx_index clone_dst = agx_temp_like(ctx, orig->dest[0]);
                         agx_instr *clone =
                            remat_clone_instr(&b, orig, clone_dst, ~0u, agx_null());
