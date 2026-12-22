@@ -12846,15 +12846,18 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    struct agx_cycle_estimate cycles = agx_estimate_cycles(ctx);
    uint32_t old_preamble_inst = stats->preamble_inst;
 
+   /* The count the shader is launched with. ctx->max_reg is the last index. */
+   const unsigned nr_gprs = ctx->out->nr_gprs;
+
    *stats = (struct agx2_stats){
       .alu = cycles.alu,
       .fscib = cycles.f_scib,
       .ic = cycles.ic,
       .code_size = binary->size,
-      .gprs = ctx->max_reg,
+      .gprs = nr_gprs,
       .uniforms = ctx->out->push_count,
       .scratch = ctx->scratch_size_B,
-      .threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads,
+      .threads = agx_occupancy_for_register_count(nr_gprs).max_threads,
       .loops = ctx->loop_count,
       .preamble_inst = old_preamble_inst,
       .loop_immediates = ctx->loop_immediates,

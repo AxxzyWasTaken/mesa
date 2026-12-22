@@ -976,6 +976,7 @@ if with_tests
          'test/test-guard-alu.cpp',
          'test/test-ra-early-kill.cpp',
          'test/test-ra-uniform-phi.cpp',
+         'test/test-register-stats.cpp',
          'test/test-rt-register-pressure.cpp',
          'test/test-sampled-compute-register-cap.cpp',
          'test/test-trial-pack-gate.cpp',
