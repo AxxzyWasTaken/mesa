@@ -985,6 +985,11 @@ typedef struct {
    uint8_t agx3_break_joins;
    unsigned agx3_joined_breaks;
    unsigned agx3_refused_breaks;
+   /* For tests: pack every attempt from its first instruction instead of
+    * copying what earlier ones emitted, and how many instructions all
+    * attempts emitted themselves (agx3_pack_program()). */
+   bool agx3_pack_unshared;
+   unsigned agx3_packed_instrs;
    unsigned agx3_g18g_read_staging_end;
    unsigned agx3_g18g_output_staging_span;
    bool agx3_staging_known;

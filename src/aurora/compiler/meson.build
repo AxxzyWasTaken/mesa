@@ -908,6 +908,7 @@ if with_tests
       files(
          'test/test-compact-constants.cpp',
          'test/test-agx3-pack-binary.cpp',
+         'test/test-agx3-pack-sharing.cpp',
          'test/test-lower-math.cpp',
          'test/test-agx3c-first-pass-legalize.cpp',
          'test/test-minifloat.cpp',
