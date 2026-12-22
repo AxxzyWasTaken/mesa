@@ -28520,9 +28520,8 @@ agx_assert_preoptimized_epilog_invariants(const nir_shader *nir)
 static bool
 agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
 {
-   /* Verified on AGX3C (M5) and AGX3D (G18G) silicon; keep AGX3B (M4) on
-    * software RTNE until verified on M4 hardware. */
-   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+   /* AGX2 has no bf16 destination type. */
+   if (!agx_isa_is_agx3(key->dev.encoding))
       return false;
    /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
     * software RTNE when the shader asks for FP32 denorm preservation. */
@@ -32112,14 +32111,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
 
    if (is_agx3) {
       if (agx3_native_f2bf(nir, key)) {
-         /* AGX3C (M5 and G18G) executes f32 -> bf16 directly via f32add with
+         /* AGX3 executes f32 -> bf16 directly via f32add with
           * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
           * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
           * low half). */
          NIR_PASS(_, nir, agx_nir_lower_bf2f);
       } else if (!pre_preamble_optimized) {
-         /* AGX3B or FP32 DenormPreserve: f2bf rounds to nearest even
-          * in software; the shared lowering handles exact bf2f widening. */
+         /* FP32 DenormPreserve: f2bf rounds to nearest even in software;
+          * the shared lowering handles exact bf2f widening. */
          NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
       }
 
