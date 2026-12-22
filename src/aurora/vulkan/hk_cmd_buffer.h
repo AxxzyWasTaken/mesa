@@ -296,7 +296,7 @@ struct hk_root_descriptor_table {
          uint32_t line_stipple_recip;  /* factor==1 ? 0 : ceil(2^32 / factor) */
          /* Viewport transform and flags for native mesh OutputLinesEXT stipple. */
          float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
-         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
+         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: wide */
          uint32_t _pad_line_stipple;
 
          /* Secondary poly_vertex_params pointer for chained conservative
@@ -9598,4 +9598,15 @@ hk_primitive_msaa_enable(enum agx_object_type object_type,
 {
    return (object_type == AGX_OBJECT_TYPE_LINE && bresenham_line) ||
           conservative_rast;
+}
+
+/* Whether the hardware treats a Bresenham line as wider than 1 pixel.
+ * agx_pack_line_width() sends the width in 1/16 px steps (1.0 px -> 15), and
+ * the hardware switches from the diamond-exit rule to the column-center rule
+ * at the first packed step above 1.0 px; see libagx_line_stipple_col_exits().
+ */
+static inline bool
+hk_line_is_wide(float width)
+{
+   return agx_pack_line_width(width) > 15;
 }

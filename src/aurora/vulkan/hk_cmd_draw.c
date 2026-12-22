@@ -11593,7 +11593,6 @@ hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
    const VkViewport *vp = &dyn->vp.viewports[0];
    const float vp_scale_x = vp->width * 0.5f;
    const float vp_scale_y = vp->height * 0.5f;
-   const int rounded_width = MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
 
    return (struct libagx_line_stipple_setup_args){
       .out_table_ptr = cmd->state.gfx.descriptors.root.draw.line_stipple_buf,
@@ -11602,7 +11601,7 @@ hk_line_stipple_setup_args(struct hk_cmd_buffer *cmd, uint64_t vertex_params,
       .gp = geometry_params,
       .flags = (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
                (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
-               ((rounded_width & 1) == 0 ? 32u : 0u),
+               (hk_line_is_wide(dyn->rs.line.width) ? 32u : 0u),
       .orig_mode = MESA_PRIM_LINES,
       .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
       .vp_scale_x = fui(vp_scale_x),
@@ -21947,11 +21946,10 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const float vp_scale_y = vp->height * 0.5f;
       const float vp_trans_x = vp->x + vp_scale_x;
       const float vp_trans_y = vp->y + vp_scale_y;
-      const int rounded_width = MAX2((int)floorf(dyn->rs.line.width + 0.5f), 1);
       const uint32_t ls_flags =
          (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 1u : 0u) |
          (dyn->vp.depth_clip_negative_one_to_one ? 2u : 0u) |
-         (((rounded_width & 1) == 0) ? 4u : 0u);
+         (hk_line_is_wide(dyn->rs.line.width) ? 4u : 0u);
 
       desc->root.draw.line_stipple_buf = slot.gpu;
       desc->root.draw.line_stipple_params = params;

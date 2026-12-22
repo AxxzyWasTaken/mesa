@@ -5,6 +5,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/u_math.h"
+#include "libagx.h"
 #include <string.h>
 #define M5_REFUSE() return false
 
@@ -590,42 +591,6 @@ nir_line_stipple_clip_plane(nir_builder *b, nir_def *a, nir_def *bv,
    *t1 = nir_bcsel(b, neg, nir_fmin(b, *t1, t), *t1);
 }
 
-static nir_def *
-nir_line_stipple_exits_diamond(nir_builder *b, nir_def *x0, nir_def *y0,
-                               nir_def *x1, nir_def *y1, nir_def *cx,
-                               nir_def *cy)
-{
-   nir_def *half = nir_imm_float(b, 0.5f);
-   nir_def *in1 = nir_flt(
-      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x1, cx)),
-                  nir_fabs(b, nir_fsub(b, y1, cy))),
-      half);
-   nir_def *in0 = nir_flt(
-      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x0, cx)),
-                  nir_fabs(b, nir_fsub(b, y0, cy))),
-      half);
-
-   nir_def *dx = nir_fsub(b, x1, x0);
-   nir_def *dy = nir_fsub(b, y1, y0);
-   nir_def *rx = nir_fsub(b, x0, cx);
-   nir_def *ry = nir_fsub(b, y0, cy);
-
-   nir_def *t0 = nir_imm_float(b, 0.0f);
-   nir_def *t1 = nir_imm_float(b, 1.0f);
-   nir_def *p_xy = nir_fadd(b, rx, ry);
-   nir_def *d_xy = nir_fadd(b, dx, dy);
-   nir_def *p_my = nir_fsub(b, rx, ry);
-   nir_def *d_my = nir_fsub(b, dx, dy);
-
-   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_xy), nir_fneg(b, d_xy), &t0, &t1);
-   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_my), nir_fneg(b, d_my), &t0, &t1);
-   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_my), d_my, &t0, &t1);
-   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_xy), d_xy, &t0, &t1);
-
-   nir_def *crosses = nir_flt(b, t0, t1);
-   return nir_iand(b, nir_inot(b, in1), nir_ior(b, in0, crosses));
-}
-
 nir_def *
 agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
                                  uint16_t root_B, bool z_already_0_1)
@@ -686,27 +651,11 @@ agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
    nir_def *u1 = nir_bcsel(b, is_y_major, y1, x1);
    nir_def *v1 = nir_bcsel(b, is_y_major, x1, y1);
 
-   nir_def *even_w = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
-   nir_def *half = nir_imm_float(b, 0.5f);
-   v0 = nir_bcsel(b, even_w, nir_fsub(b, v0, half), v0);
-   v1 = nir_bcsel(b, even_w, nir_fsub(b, v1, half), v1);
-
+   nir_def *wide = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
    nir_def *dir = nir_bcsel(b, nir_flt(b, u0, u1), nir_imm_int(b, 1),
                             nir_imm_int(b, -1));
    nir_def *i0 = nir_f2i32(b, nir_ffloor(b, u0));
-   nir_def *cu = nir_fadd(b, nir_i2f32(b, i0), half);
-   nir_def *du = nir_fsub(b, u1, u0);
-   nir_def *v_mid = nir_fadd(b, v0,
-                             nir_fmul(b, nir_fsub(b, v1, v0),
-                                      nir_fdiv(b, nir_fsub(b, cu, u0), du)));
-   nir_def *j_mid = nir_f2i32(b, nir_ffloor(b, v_mid));
-
-   nir_def *exits = nir_imm_false(b);
-   for (int dj = -1; dj <= 1; ++dj) {
-      nir_def *cv = nir_fadd(b, nir_i2f32(b, nir_iadd_imm(b, j_mid, dj)), half);
-      exits = nir_ior(b, exits,
-                      nir_line_stipple_exits_diamond(b, u0, v0, u1, v1, cu, cv));
-   }
+   nir_def *exits = libagx_line_stipple_col_exits(b, u0, v0, u1, v1, i0, wide);
 
    nir_def *start_coord = nir_bcsel(b, exits, i0, nir_iadd(b, i0, dir));
    return nir_vec2(b, start_coord, nir_b2i32(b, is_y_major));
