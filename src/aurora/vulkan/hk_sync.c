@@ -2404,9 +2404,9 @@ static bool
 hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
 {
    bool bumped = false;
-   if (!mem->image_va_binds_all_aliased && mem->image_va_binds.next) {
-      list_for_each_entry(struct hk_image, other, &mem->image_va_binds,
-                          va_bind_link) {
+   if (!mem->image_va_binds_all_aliased) {
+      rb_tree_foreach(struct hk_image, other, &mem->image_va_binds,
+                      va_bind_node.node) {
          if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
             __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
             bumped = true;
@@ -2427,10 +2427,6 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    const bool eligible = hk_image_va_bind_eligible(image, mem, &lo, &hi);
 
    simple_mtx_lock(&dev->image_va_binds_lock);
-   if (!mem->image_va_binds.next)
-      list_inithead(&mem->image_va_binds);
-   if (!mem->buffer_va_binds.next)
-      list_inithead(&mem->buffer_va_binds);
 
    bool bumped = false;
    bool poison_all = false;
@@ -2440,20 +2436,23 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
          poison_all = true;
       }
       if (image->va_bind_mem) {
-         list_del(&image->va_bind_link);
+         uinterval_tree_remove(&image->va_bind_mem->image_va_binds,
+                               &image->va_bind_node);
          image->va_bind_mem = NULL;
       }
       image->va_bind_tracked = false;
       __atomic_store_n(&image->has_va_alias, 1, __ATOMIC_RELEASE);
    } else {
       if (image->va_bind_mem) {
-         list_del(&image->va_bind_link);
+         uinterval_tree_remove(&image->va_bind_mem->image_va_binds,
+                               &image->va_bind_node);
          image->va_bind_mem = NULL;
       }
+      const struct uinterval units = hk_va_bind_units(lo, hi);
       bool overlaps = mem->image_va_binds_all_aliased;
       if (!overlaps) {
-         list_for_each_entry(struct hk_image, other, &mem->image_va_binds,
-                             va_bind_link) {
+         uinterval_tree_foreach(struct hk_image, other, units,
+                                &mem->image_va_binds, va_bind_node) {
             if (other->va_bind_lo < hi && lo < other->va_bind_hi) {
                overlaps = true;
                if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
@@ -2463,8 +2462,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
             }
          }
          if (!overlaps) {
-            list_for_each_entry(struct hk_buffer, buf, &mem->buffer_va_binds,
-                                va_bind_link) {
+            uinterval_tree_foreach(struct hk_buffer, buf, units,
+                                   &mem->buffer_va_binds, va_bind_node) {
                if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
                   overlaps = true;
                   bumped = true;
@@ -2479,7 +2478,8 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       image->va_bind_tracked = true;
       __atomic_store_n(&image->has_va_alias, overlaps ? 1 : 0,
                        __ATOMIC_RELEASE);
-      list_addtail(&image->va_bind_link, &mem->image_va_binds);
+      image->va_bind_node.interval = units;
+      uinterval_tree_insert(&mem->image_va_binds, &image->va_bind_node);
       p_atomic_set(&mem->has_image_va_binds, true);
    }
 
@@ -2504,13 +2504,10 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_buffer_va_bind_eligible(buffer, mem, offset, &lo, &hi);
 
    simple_mtx_lock(&dev->image_va_binds_lock);
-   if (!mem->image_va_binds.next)
-      list_inithead(&mem->image_va_binds);
-   if (!mem->buffer_va_binds.next)
-      list_inithead(&mem->buffer_va_binds);
 
    if (buffer->va_bind_mem) {
-      list_del(&buffer->va_bind_link);
+      uinterval_tree_remove(&buffer->va_bind_mem->buffer_va_binds,
+                            &buffer->va_bind_node);
       buffer->va_bind_mem = NULL;
    }
 
@@ -2525,8 +2522,9 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    } else if (mem->image_va_binds_all_aliased) {
       buffer->va_bind_tracked = false;
    } else {
-      list_for_each_entry(struct hk_image, img, &mem->image_va_binds,
-                          va_bind_link) {
+      const struct uinterval units = hk_va_bind_units(lo, hi);
+      uinterval_tree_foreach(struct hk_image, img, units, &mem->image_va_binds,
+                             va_bind_node) {
          if (img->va_bind_lo < hi && lo < img->va_bind_hi) {
             if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
                __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
@@ -2538,7 +2536,8 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
       buffer->va_bind_hi = hi;
       buffer->va_bind_mem = mem;
       buffer->va_bind_tracked = true;
-      list_addtail(&buffer->va_bind_link, &mem->buffer_va_binds);
+      buffer->va_bind_node.interval = units;
+      uinterval_tree_insert(&mem->buffer_va_binds, &buffer->va_bind_node);
       p_atomic_set(&mem->has_buffer_va_binds, true);
    }
 
@@ -2559,7 +2558,8 @@ hk_sync_note_buffer_destroy(struct hk_device *dev, struct hk_buffer *buffer)
 
    simple_mtx_lock(&dev->image_va_binds_lock);
    if (buffer->va_bind_mem) {
-      list_del(&buffer->va_bind_link);
+      uinterval_tree_remove(&buffer->va_bind_mem->buffer_va_binds,
+                            &buffer->va_bind_node);
       buffer->va_bind_mem = NULL;
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
@@ -2596,7 +2596,8 @@ hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image)
    simple_mtx_lock(&dev->image_va_binds_lock);
    const bool was_bound = image->va_bind_mem != NULL;
    if (was_bound) {
-      list_del(&image->va_bind_link);
+      uinterval_tree_remove(&image->va_bind_mem->image_va_binds,
+                            &image->va_bind_node);
       image->va_bind_mem = NULL;
    }
    if (was_bound) {
@@ -2617,21 +2618,16 @@ hk_sync_note_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
 
    simple_mtx_lock(&dev->image_va_binds_lock);
    bool bumped = false;
-   if (mem->image_va_binds.next) {
-      list_for_each_entry_safe(struct hk_image, img, &mem->image_va_binds,
-                               va_bind_link) {
-         list_del(&img->va_bind_link);
-         img->va_bind_mem = NULL;
-         bumped = true;
-      }
+   rb_tree_foreach(struct hk_image, img, &mem->image_va_binds,
+                   va_bind_node.node) {
+      img->va_bind_mem = NULL;
+      bumped = true;
    }
-   if (mem->buffer_va_binds.next) {
-      list_for_each_entry_safe(struct hk_buffer, buf, &mem->buffer_va_binds,
-                               va_bind_link) {
-         list_del(&buf->va_bind_link);
-         buf->va_bind_mem = NULL;
-      }
-   }
+   rb_tree_foreach(struct hk_buffer, buf, &mem->buffer_va_binds,
+                   va_bind_node.node)
+      buf->va_bind_mem = NULL;
+   rb_tree_init(&mem->image_va_binds);
+   rb_tree_init(&mem->buffer_va_binds);
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);

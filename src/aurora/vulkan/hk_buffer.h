@@ -73,9 +73,9 @@ struct hk_buffer {
    struct hk_sparse_va_table sparse_va_table;
 
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
-    * for exact ALIAS_BIT image att_bloom (hk_sync.c). List linkage and
+    * for exact ALIAS_BIT image att_bloom (hk_sync.c). Tree linkage and
     * va_bind_mem are protected by hk_device::image_va_binds_lock. */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
