@@ -21241,15 +21241,6 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
    if (fs)
       fs = hk_linked_shader_source((struct hk_shader *)fs, linked_fs);
 
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
-   const bool depth_write = hk_render_has_active_depth(&gfx->render) &&
-                            dyn->ds.depth.test_enable &&
-                            dyn->ds.depth.write_enable;
-   const bool order_mrt = !cmd->in_meta && !tag_write_disable &&
-                          hk_mrt_needs_ordered_punch_through(
-                             dev->dev.chip, gfx->render.tilebuffer.nr_samples,
-                             gfx->render.color_att_count, depth_write);
    const bool promote_pt_for_full_quads =
       agx_chip_native_agx3(dev->dev.chip) &&
       gfx->render.tilebuffer.nr_samples == 1 && fs &&
@@ -21264,8 +21255,8 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
    gfx->effective_fragment_pass_type = hk_partial_mrt_hsr_select_pass_type(
       linked_pass, linked_fs->partial_mrt_opaque_eligible, tag_write_disable,
       hk_rast_discard(cmd), cmd->in_clear_attachments,
-      promote_pt_for_full_quads || order_mrt, color_written,
-      preserved_color_mask, &cs->opaque_color_written);
+      promote_pt_for_full_quads, color_written, preserved_color_mask,
+      &cs->opaque_color_written);
 
    if (gfx->render.color_att_count == 0 && !hk_rast_discard(cmd) &&
        !tag_write_disable &&

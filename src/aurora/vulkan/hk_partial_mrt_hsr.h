@@ -47,21 +47,6 @@ hk_partial_mrt_classify_clear_value(enum pipe_format fmt,
 }
 
 /*
- * On AGX3 a single-sample MRT punch-through draw without depth writes
- * can lose earlier colours where the fragment shader discards. Keep those
- * draws ordered even if every attachment has a colour export (including
- * epilog clear-fill). The export mask describes attachments, not which
- * samples survive the discard.
- */
-static inline bool
-hk_mrt_needs_ordered_punch_through(enum agx_chip chip, unsigned samples,
-                                   unsigned color_count, bool depth_write)
-{
-   return agx_chip_isa(chip) == AGX_ISA_AGX3 && samples == 1 &&
-          color_count > 1 && !depth_write;
-}
-
-/*
  * Select the effective hardware pass type (AGX_PASS_TYPE_*) for a graphics
  * draw and advance the render stream's pending opaque colour-attachment write
  * mask (`*opaque_color_written`).
@@ -79,6 +64,21 @@ hk_mrt_needs_ordered_punch_through(enum agx_chip chip, unsigned samples,
  * every untouched attachment is LOAD_OP_DONT_CARE with no prior writes, so
  * promoting the draw to OPAQUE / PUNCH_THROUGH is safe even across hardware
  * partial renders (SPM).
+ *
+ * PUNCH_THROUGH also relies on the shader testing depth/stencil with or after
+ * its last kill. A fragment that tests live and is discarded afterwards has
+ * already dropped the opaque draws and background behind it, and reads back as
+ * zero. The shader parts guarantee that order for any number of attachments:
+ *
+ * - An ordinary discard shader tests in its final coverage update.
+ * - The read-only early-reject prolog tests first, so agx_nir_fs_prolog() marks
+ *   it as reading the tilebuffer.
+ * - A shader with early fragment tests that kills in the epilog (via main-shader
+ *   discard or alpha-to-coverage) forces a translucent pass in
+ *   agx_nir_fs_epilog_native().
+ *
+ * agx_fast_link() makes the last two TRANSLUCENT_PUNCH_THROUGH, and neither is
+ * eligible for the partial-MRT promotion below.
  *
  * `force_translucent` (for vkCmdClearAttachments meta clears) commits the clear
  * immediately to tile memory and clears `*opaque_color_written`.

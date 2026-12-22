@@ -1555,9 +1555,15 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * running our own tests, unless the fragment shader forced early tests.
     */
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
-   if (key->link.already_ran_zs && b->shader->info.fs.uses_discard)
+   if (key->link.already_ran_zs && b->shader->info.fs.uses_discard) {
       NIR_PASS(_, b->shader, nir_shader_intrinsics_pass,
                lower_sample_mask_kill_only, nir_metadata_control_flow, NULL);
+      /* The main shader ran Z/S tests before this epilog kill (for instance a
+       * forced-early shader with alpha-to-coverage and no main-shader discard).
+       * Keep the draw ordered so HSR cannot drop pixels behind killed samples. */
+      force_translucent = true;
+      non_unwritten_translucent = true;
+   }
 
    non_unwritten_translucent |= b->shader->info.fs.uses_fbfetch_output;
    b->shader->info.io_lowered = true;
