@@ -89,6 +89,7 @@ bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_pair_record_loads(struct nir_shader *shader);
 bool agx_nir_fold_coord_mode(struct nir_shader *shader);
 bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
+bool agx_nir_fuse_sum_addend(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,

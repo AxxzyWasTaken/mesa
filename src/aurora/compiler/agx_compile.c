@@ -17126,6 +17126,16 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
+   if (m5 && !g18_scans && nir->info.stage == MESA_SHADER_COMPUTE &&
+       !nir->info.internal) {
+      bool fused = false;
+      NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
+      if (fused) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
    /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
