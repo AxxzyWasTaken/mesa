@@ -91,6 +91,12 @@ def declare_options():
           "are decoded from 16-bit unsigned integers via u * (2/65535) - 1, "
           "avoiding NaN from quantization overshoot on unit-length XY vectors",
           c_name="clamp_unorm16_unit_z_sqrt"),
+        B("hk_identity_depth_bounds", False,
+          "Report the depthBounds feature for applications that require it "
+          "but only use bounds covering [0, 1], which pass every sample. "
+          "Tighter bounds are not implemented: a draw that needs them fails "
+          "its command buffer",
+          c_name="identity_depth_bounds"),
     ]
 
     debug_options = []

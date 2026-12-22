@@ -2289,6 +2289,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  hk_vulkan_identity_depth_bounds = executable(
+    'hk-vulkan-identity-depth-bounds',
+    files('tests/hk_vulkan_identity_depth_bounds.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   brl_vulkan_inline_blend_async = executable(
     'brl-vulkan-inline-blend-async',
     files('tests/brl_vulkan_inline_blend_async.c'),

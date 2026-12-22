@@ -4184,6 +4184,16 @@ hk_g17p_zls_portion_loads(const VkRenderingAttachmentInfo *att, bool resuming)
           (resuming || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
 }
 
+/* Whether a draw needs the depth bounds test, which no chip implements yet.
+ * Without a depth attachment the test passes. */
+static inline bool
+hk_draw_needs_depth_bounds_test(const struct hk_rendering_state *render,
+                                const struct vk_dynamic_graphics_state *dyn)
+{
+   return hk_depth_bounds_test_active(&dyn->ds) &&
+          hk_render_has_active_depth(render);
+}
+
 static inline void
 hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
 {
@@ -4194,16 +4204,17 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
       &cmd->vk.dynamic_graphics_state;
    const bool has_z = hk_render_has_active_depth(render);
    const bool has_s = hk_render_has_active_stencil(render);
-   /* Depth is read or written only when depthTestEnable or depthBoundsTestEnable
-    * is set (Vulkan 1.4, "Depth Test": depth writes are disabled whenever
-    * depthTestEnable is VK_FALSE). A depth test with COMPARE_OP_ALWAYS and
-    * depthWriteEnable == VK_FALSE always passes without reading or writing
-    * the depth buffer. Likewise, a stencil test with COMPARE_OP_ALWAYS on both
-    * faces and no modifying stencil ops neither rejects nor modifies stencil. */
+   /* Depth is read or written only by the depth test or by a depth bounds test
+    * that can fail (Vulkan 1.4, "Depth Test": depth writes are disabled
+    * whenever depthTestEnable is VK_FALSE). A depth test with
+    * COMPARE_OP_ALWAYS and depthWriteEnable == VK_FALSE always passes without
+    * reading or writing the depth buffer. Likewise, a stencil test with
+    * COMPARE_OP_ALWAYS on both faces and no modifying stencil ops neither
+    * rejects nor modifies stencil. */
    const bool depth_writes =
       has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable;
    const bool depth_reads =
-      has_z && (dyn->ds.depth.bounds_test.enable ||
+      has_z && (hk_depth_bounds_test_active(&dyn->ds) ||
                 (dyn->ds.depth.test_enable &&
                  dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS));
    if (depth_reads || depth_writes)
@@ -4610,7 +4621,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    HK_COVER_REJECT_IF(render->depth_att.iview &&
                       ((dyn->ds.depth.test_enable &&
                         dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS) ||
-                       dyn->ds.depth.bounds_test.enable), "depth");
+                       hk_depth_bounds_test_active(&dyn->ds)), "depth");
    HK_COVER_REJECT_IF(render->stencil_att.iview && dyn->ds.stencil.test_enable &&
                       (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
                        dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS),
@@ -4697,7 +4708,7 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
        dyn->ds.depth.test_enable &&
        dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
-       dyn->ds.depth.write_enable && !dyn->ds.depth.bounds_test.enable)
+       dyn->ds.depth.write_enable && !hk_depth_bounds_test_active(&dyn->ds))
       render->depth_covered = true;
 }
 
@@ -16436,7 +16447,7 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
    out->depth_bias_exact = dyn->rs.depth_bias.exact;
    out->depth_test_enable = dyn->ds.depth.test_enable;
    out->depth_write_enable = dyn->ds.depth.write_enable;
-   out->depth_bounds_test_enable = dyn->ds.depth.bounds_test.enable;
+   out->depth_bounds_test_active = hk_depth_bounds_test_active(&dyn->ds);
    out->stencil_test_enable = dyn->ds.stencil.test_enable;
 }
 
@@ -16585,7 +16596,8 @@ hk_g17p_bind_tail_dyn_matches_slow(
        snap->depth_test_enable != dyn->ds.depth.test_enable ||
        snap->depth_write_enable != dyn->ds.depth.write_enable ||
        snap->depth_compare_op != dyn->ds.depth.compare_op ||
-       snap->depth_bounds_test_enable != dyn->ds.depth.bounds_test.enable ||
+       snap->depth_bounds_test_active !=
+          hk_depth_bounds_test_active(&dyn->ds) ||
        snap->stencil_test_enable != dyn->ds.stencil.test_enable ||
        snap->domain_origin != dyn->ts.domain_origin ||
        snap->rasterization_samples != dyn->ms.rasterization_samples ||
@@ -16670,7 +16682,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct hk_rendering_state *render = &gfx->render;
 
-   if (dyn->ds.depth.bounds_test.enable ||
+   if (hk_draw_needs_depth_bounds_test(render, dyn) ||
        (fs->b.info.has_preamble && !fs->b.info.agx3_preamble_staging_known))
       return false;
 
@@ -18995,7 +19007,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
                 render->tilebuffer.max_bytes_per_tile &&
              (!has_zs_attachment || plain_ms_zs))) ||
           fragment_pass > AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
-          (!discard && (dyn->ds.depth.bounds_test.enable ||
+          (!discard && (hk_draw_needs_depth_bounds_test(render, dyn) ||
           !bounded_viewport || !bounded_depth_range)))) {
          hk_m5_ppp_profile_error(cmd, hw_vs, fs, linked, vertex_layout, psiz,
                                  bounded_viewport, color_varying, depth_format);
@@ -21557,6 +21569,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
        IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
        IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
        IS_DIRTY(CB_LOGIC_OP) || IS_DIRTY(CB_LOGIC_OP_ENABLE) ||
@@ -21565,6 +21578,16 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        IS_DIRTY(CB_BLEND_EQUATIONS) || IS_DIRTY(CB_BLEND_ADVANCED) ||
        IS_DIRTY(COLOR_ATTACHMENT_MAP) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION) || hk_root_dirty(desc)) {
+      /* Only an application given the depthBounds feature by
+       * hk_identity_depth_bounds can get here with bounds that need a test.
+       * Fail the command buffer instead of drawing without it. */
+      if (unlikely(hk_draw_needs_depth_bounds_test(render, dyn))) {
+         mesa_loge("depth bounds [%g, %g] need a depth bounds test, which is "
+                   "not implemented", dyn->ds.depth.bounds_test.min,
+                   dyn->ds.depth.bounds_test.max);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+
       /* The main shader must not run tests if another linked part will. */
       bool nontrivial_force_early =
          fs && (fs->b.info.early_fragment_tests &&
@@ -21663,6 +21686,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+       IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
        IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
        IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION));
