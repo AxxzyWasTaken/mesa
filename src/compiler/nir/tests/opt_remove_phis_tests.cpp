@@ -141,7 +141,7 @@ TEST_F(nir_opt_remove_phis_test, skip_convergent_to_divergent_refinement)
    nir_jump(b, nir_jump_break);
    nir_pop_if(b, brk);
 
-   nir_def *ub = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0));
+   nir_def *ub = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0), (gl_access_qualifier)0, 4, 0, 0, 4);
    nir_block *latch = nir_cursor_current_block(b->cursor);
    nir_phi_instr_add_src(phi_u, latch, ub);
    nir_phi_instr_add_src(phi_d, latch, ub);
@@ -253,7 +253,7 @@ TEST_F(nir_opt_remove_phis_test, skip_if_merge_1def_without_divergence)
    nir_def *addr = nir_undef(b, 1, 64);
 
    nir_if *nif = nir_push_if(b, cond);
-   nir_def *uval = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0));
+   nir_def *uval = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0), (gl_access_qualifier)0, 4, 0, 0, 4);
    nir_block *then_blk = nir_cursor_current_block(b->cursor);
    nir_push_else(b, nif);
    nir_block *else_blk = nir_cursor_current_block(b->cursor);
