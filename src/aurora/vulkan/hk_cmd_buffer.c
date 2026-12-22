@@ -3932,8 +3932,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_dependency_is_compute_stream_ssbo_ex(pDependencyInfo,
                                               ssbo_barrier_flags);
    const bool weak_only =
-      HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak ||
-      disjoint_fs2cs_att_only;
+      no_cache_flush || pure_ssbo_weak || disjoint_fs2cs_att_only;
    const bool weak_scope_ok =
       disjoint_fs2cs_att_only
          ? true
@@ -3941,11 +3940,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER |
                           (fs2cs_stream ? HK_SYNC_GFX : 0))) &&
             dst_kinds && !xfer_forgets_to_gfx)
-      : pure_ssbo_weak
-         ? ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE))
-         : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-            dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
-            !hk_sync_xfer_pending(&cmd->sync));
+         : ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
@@ -3964,13 +3959,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * flush when the barrier is execution-only/WAR, a pure compute-stream
        * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
        * accesses or buffer-only barrier with no live linear shader images, and
-       * no VA aliasing), or when testing ordering-only compute barriers. Pure
-       * execution/WAR barriers have no write availability or read visibility
-       * accesses even under VA aliasing, so they need neither memory scope now
-       * nor a later alias patch site. */
+       * no VA aliasing). Pure execution/WAR barriers have no write availability
+       * or read visibility accesses even under VA aliasing, so they need
+       * neither memory scope now nor a later alias patch site. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (pure_ssbo_weak && !no_cache_flush && !HK_PERF(dev, WEAKBARRIER) &&
+      if (pure_ssbo_weak && !no_cache_flush &&
           cs->current == cs->weak_barrier_end) {
          cs->pending_ssbo_barrier_end = cs->current;
          cs->pending_ssbo_image_flush = true;
