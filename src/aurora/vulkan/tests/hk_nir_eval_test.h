@@ -49,6 +49,8 @@ struct hk_eval_env {
    unsigned num_ssa;
    /* Optional: evaluate an intrinsic for the test, or return false. */
    bool (*intrinsic)(struct hk_eval_env *env, nir_intrinsic_instr *intr);
+   /* Evaluate a texture instruction; there is no default. */
+   void (*tex)(struct hk_eval_env *env, nir_tex_instr *tex);
    void *data;
 };
 
@@ -478,6 +480,10 @@ hk_eval_block(struct hk_eval_env *env, nir_block *block, nir_block **prev_block)
       }
       case nir_instr_type_alu:
          hk_eval_alu(env, nir_instr_as_alu(instr));
+         break;
+      case nir_instr_type_tex:
+         HK_EVAL_CHECK(env->tex);
+         env->tex(env, nir_instr_as_tex(instr));
          break;
       case nir_instr_type_deref: {
          nir_deref_instr *d = nir_instr_as_deref(instr);

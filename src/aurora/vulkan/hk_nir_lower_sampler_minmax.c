@@ -804,13 +804,16 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
    if (is_agx2) {
       hw_word = nir_load_global_constant(b, 2, 32, sw_addr, .align_mul = 8,
                                          .access = ACCESS_CAN_SPECULATE);
-      point_sampler_handle = nir_bindless_sampler_agx(
-         b, sampler_desc_offs_B, nir_u2u16(b, sampler_idx_u32),
-         .desc_set = sampler_set);
-      point_clamp_0_handle = nir_bindless_sampler_agx(
-         b, sampler_desc_offs_B,
-         nir_u2u16(b, nir_iand_imm(b, clamp_0_i32, HK_BORDER_IS_INT_BIT - 1)),
-         .desc_set = sampler_set);
+
+      /* Name the point samplers by heap index alone. agx_nir_opt_preamble()
+       * may bind a bindless_sampler_agx from its descriptor offset and drop the
+       * index, and that word is the original, possibly linear, state here. A
+       * linear tap at a texel centre still returns that texel, but a cube tap
+       * that crosses a face edge lands off centre on the adjacent face and
+       * would blend its neighbours. */
+      point_sampler_handle = nir_u2u16(b, sampler_idx_u32);
+      point_clamp_0_handle =
+         nir_u2u16(b, nir_iand_imm(b, clamp_0_i32, HK_BORDER_IS_INT_BIT - 1));
    } else {
       hw_word = load_sampler_heap_word64(
          b, sampler_idx_u32, agx_chip_sampler_heap_element_size(chip));
