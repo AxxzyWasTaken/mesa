@@ -3828,10 +3828,15 @@ agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias)
  * group them as flat even under GL_SMOOTH) -- forget the stale link-time
  * qualifiers so agx_nir_lower_uvs uses draw-time uvs_index uniforms instead
  * of baking mismatched UVS offsets into the producer.
+ *
+ * Clip and cull distances are absent from it too when the fragment shader does
+ * not read them, and it never has them flat (inputs_flat_shaded).
  */
 static void
 agx_forget_shade_model_qualifiers(nir_shader *nir)
 {
+   agx_nir_link_unread_distances(nir, 0);
+
    const uint64_t front_color_slots = VARYING_BIT_COL0 | VARYING_BIT_COL1;
    const uint64_t back_color_slots = VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
 
@@ -5893,6 +5898,11 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                   nir_var_shader_in | nir_var_shader_out,
                   ~(so->info.inputs_flat_shaded | texcoord), false);
       }
+
+      /* A vertex stage linked with this shader does not know whether it reads
+       * a distance flat or not at all, and GLSL has no flat ones. Both sides
+       * count them as smooth (agx_forget_shade_model_qualifiers()). */
+      so->info.inputs_flat_shaded &= ~AGX_DISTANCE_SLOTS;
    } else if (nir->info.stage == MESA_SHADER_VERTEX ||
               nir->info.stage == MESA_SHADER_TESS_EVAL) {
       so->info.has_edgeflags = nir->info.outputs_written & VARYING_BIT_EDGE;
