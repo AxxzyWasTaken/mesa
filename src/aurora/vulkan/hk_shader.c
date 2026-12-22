@@ -2251,12 +2251,6 @@ m5_offset_add_no_wrap_ex(nir_shader *nir, struct hash_table *ranges,
 }
 
 static bool
-m5_offset_add_no_wrap(nir_scalar term, uint32_t k, unsigned depth)
-{
-   return m5_offset_add_no_wrap_ex(NULL, NULL, term, k, depth);
-}
-
-static bool
 lower_aligned_uadd_sat_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
    struct hash_table *ranges = data;

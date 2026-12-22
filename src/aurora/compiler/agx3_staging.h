@@ -79,8 +79,9 @@ agx3_staging_range_reserved(unsigned start, unsigned span,
    return (reserved_halves & mask) != 0;
 }
 
-/* As agx3_staging_plan(), but take a free range at or above `avoid_end`
- * first: the start of the file belongs to a later fixed-location operand. */
+/* As agx3_staging_plan_reserved(), but take a free range at or above
+ * `avoid_end` first: the start of the file belongs to a later fixed-location
+ * operand. */
 static inline bool agx3_staging_plan_reserved(
    const struct agx3_staging_banks *banks, unsigned span, unsigned alignment,
    unsigned limit, uint64_t reserved_halves, uint16_t *base, uint16_t *waits);
@@ -107,15 +108,6 @@ agx3_staging_plan_above_reserved(const struct agx3_staging_banks *banks,
    }
    return agx3_staging_plan_reserved(banks, span, alignment, limit,
                                      reserved_halves, base, waits);
-}
-
-static inline bool
-agx3_staging_plan_above(const struct agx3_staging_banks *banks, unsigned span,
-                        unsigned alignment, unsigned limit,
-                        unsigned avoid_end, uint16_t *base, uint16_t *waits)
-{
-   return agx3_staging_plan_above_reserved(banks, span, alignment, limit,
-                                           avoid_end, 0, base, waits);
 }
 
 /* Plan an aligned allocation without changing any lifetime. Prefer a free
@@ -149,15 +141,6 @@ agx3_staging_plan_reserved(const struct agx3_staging_banks *banks,
       }
    }
    return best_count != 17;
-}
-
-static inline bool
-agx3_staging_plan(const struct agx3_staging_banks *banks, unsigned span,
-                  unsigned alignment, unsigned limit, uint16_t *base,
-                  uint16_t *waits)
-{
-   return agx3_staging_plan_reserved(banks, span, alignment, limit, 0, base,
-                                     waits);
 }
 
 /* What emission knows about the generations in flight: the outstanding

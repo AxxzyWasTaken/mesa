@@ -625,17 +625,6 @@ agx3_plain_immediate(agx_index x)
           !x.discard;
 }
 
-/* A uniform comparand of the general select: a 16-bit half or an aligned
- * 32-bit word below the select's 8-bit uniform field, no modifiers. */
-static bool
-agx3_plain_uniform(agx_index x)
-{
-   return x.type == AGX_INDEX_UNIFORM && !x.memory && !x.abs && !x.neg &&
-          !x.kill && !x.cache && !x.discard && x.value < 256 &&
-          (x.size == AGX_SIZE_16 ||
-           (x.size == AGX_SIZE_32 && !(x.value & 1)));
-}
-
 /* A slot-1 uniform comparand of the general select: its field holds half
  * indices beyond 255 (corpus witness f53 = 382). */
 static bool

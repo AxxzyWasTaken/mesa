@@ -3725,16 +3725,6 @@ hk_cs_end_alias_get(const struct hk_cs *cs, unsigned idx)
    return &ov[idx - cs->timestamp.end_alias_inline_count];
 }
 
-static inline void
-hk_cs_end_aliases_clear(struct hk_cs *cs)
-{
-   if (!cs)
-      return;
-   cs->timestamp.end_alias_inline_count = 0;
-   if (cs->timestamp_end_aliases.data)
-      util_dynarray_clear(&cs->timestamp_end_aliases);
-}
-
 static inline bool
 hk_cs_end_alias_add(struct hk_cs *cs, struct agx_timestamp_req req)
 {
@@ -9405,8 +9395,6 @@ bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                      const struct agx_draw *draw,
                                      enum agx_primitive topology,
                                      uint32_t *alloc_B);
-
-struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
 
 bool hk_attachmentless_render(const struct hk_cs *cs);
 

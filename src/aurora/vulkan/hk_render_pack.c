@@ -45,7 +45,7 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
        a->color_count > HK_RENDER_PACK_COLORS)
       return "geometry";
    /* The in-buffer continuation keeps multiview passes apart too
-    * (hk_m5_pass_merge_candidate()). */
+    * (hk_m5_pass_merge_refusal()). */
    if (a->view_mask)
       return "multiview";
 

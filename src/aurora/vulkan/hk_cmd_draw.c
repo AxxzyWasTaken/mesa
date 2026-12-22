@@ -5518,12 +5518,6 @@ hk_m5_pass_merge_refusal(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
    return hk_m5_pass_merge_refusal_ex(cmd, cs, false, false);
 }
 
-static bool
-hk_m5_pass_merge_candidate(struct hk_cmd_buffer *cmd, const struct hk_cs *cs)
-{
-   return !hk_m5_pass_merge_refusal(cmd, cs);
-}
-
 static bool hk_m5_image_is_attachment(const struct hk_rendering_state *render,
                                       const struct vk_image *image);
 static bool hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
@@ -5751,7 +5745,7 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
  *  - the first instance's stream wrote no memory but its attachments: no
  *    graphics program in it writes external memory (storage buffers and
  *    images, atomics, transform feedback), and it has no pre/post-graphics
- *    streams (hk_m5_pass_merge_candidate()). The second instance's vertex
+ *    streams (hk_m5_pass_merge_refusal()). The second instance's vertex
  *    work, which the tile pass runs before the first instance's fragment
  *    work, then reads what it would have read after it;
  *  - the second instance writes no memory but its attachments either, so
@@ -5841,24 +5835,6 @@ hk_m5_pass_desc_from_render(struct hk_pass_merge_pass_desc *out,
       hk_m5_att_desc_from_render(&out->color[i], &render->color_att[i]);
    hk_m5_att_desc_from_render(&out->depth, &render->depth_att);
    hk_m5_att_desc_from_render(&out->stencil, &render->stencil_att);
-}
-
-static const char *
-hk_m5_attachment_continues(const VkRenderingAttachmentInfo *info,
-                           const struct hk_attachment *att,
-                           unsigned expected_samples, bool is_color,
-                           bool allow_store_drop, bool prev_whole,
-                           uint32_t prev_width, uint32_t prev_height,
-                           bool *eot_changed, bool *resolving)
-{
-   struct hk_pass_merge_att_desc prev_d, next_d;
-   hk_m5_att_desc_from_render(&prev_d, att);
-   hk_m5_att_desc_from_info(&next_d, info);
-   bool active = false, is_subset = false;
-   return hk_pass_merge_slot_continues(&next_d, &prev_d, expected_samples,
-                                       is_color, allow_store_drop, prev_whole,
-                                       prev_width, prev_height, false, &active,
-                                       &is_subset, eot_changed, resolving);
 }
 
 static void
