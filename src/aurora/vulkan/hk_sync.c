@@ -5323,8 +5323,8 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
     * scratch pool allocation per stamp. Elsewhere the carrier keeps the
     * launch: on G15S the barrier-only command never completes
     * (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND). */
-   if (agx_chip_has_record(dev->dev.chip,
-                           AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+   if (hk_queue_ts_carrier_allowed(&dev->dev) &&
+       agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
        cs->current && cs->end &&
        (size_t)(cs->end - cs->current) >= AGX3_CDM_BARRIER_SIZE) {
       const struct agx3_cdm_barrier_info barrier = {

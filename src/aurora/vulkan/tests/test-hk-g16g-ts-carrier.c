@@ -32,6 +32,7 @@
 #include "aurora/lib/agx_bg_eot.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/vulkan/hk_cmd_buffer.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_queue.h"
@@ -241,6 +242,22 @@ test_chip_capability_matrix(void)
    init_test_dev(&g18, AGX_CHIP_G18G);
    CHECK(g18.ts_alias_pack_enabled);
    CHECK(hk_render_pack_overflow_stamps_ok(&g18));
+
+   CHECK(hk_queue_ts_carrier_allowed(&g18.dev));
+   CHECK(hk_cdm_host_flush_needed(&g18));
+   g18.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   CHECK(!hk_queue_ts_carrier_allowed(&g18.dev));
+   CHECK(!hk_queue_ts_alias_pack_supported(&g18.dev, true));
+   CHECK(!hk_render_pack_overflow_stamps_ok(&g18));
+   CHECK(hk_cdm_host_flush_needed(&g18));
+
+   /* Same advertised features, different submission contract. */
+   struct agx_aurora_v2_state aurora = {0};
+   g18.dev.aurora_v2 = &aurora;
+   CHECK(hk_queue_ts_carrier_allowed(&g18.dev));
+   CHECK(hk_queue_ts_alias_pack_supported(&g18.dev, true));
+   CHECK(hk_render_pack_overflow_stamps_ok(&g18));
+   CHECK(hk_cdm_host_flush_needed(&g18));
 }
 
 static void

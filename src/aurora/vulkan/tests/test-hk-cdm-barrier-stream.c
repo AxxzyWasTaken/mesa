@@ -1241,6 +1241,42 @@ destroy_all_control_streams(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* A waiting query copy to a storage buffer must run after the kernel
+ * publishes the start timestamp at command retirement. Disabling the fixed
+ * carrier must not let the final merge undo the WAIT_BIT split. */
+static void
+test_g18g_timestamp_query_copy_split(void)
+{
+   struct fixture f;
+   uint8_t a[0x1000], b[0x1000];
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   list_inithead(&cmd->control_streams);
+   cmd->current_cs.cs = NULL;
+
+   hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                           (struct agx_timestamp_req){.handle = 1, .addr = 0x10000});
+   struct hk_cs *producer = alloc_g18g_cdm_cs(cmd, a, sizeof(a), 64, 1);
+   cmd->current_cs.cs = producer;
+   hk_sync_stream_created(cmd, producer, &cmd->current_cs.cs, true);
+   assert(producer->timestamp.start.handle == 1);
+
+   /* CmdCopyQueryPoolResults with WAIT ends compute before acquiring the
+    * query stream. Model the copy launch with the same recording hooks. */
+   hk_cmd_buffer_end_compute(cmd);
+   struct hk_cs *copy = alloc_g18g_cdm_cs(cmd, b, sizeof(b), 64, 1);
+   cmd->current_cs.cs = copy;
+   hk_sync_stream_created(cmd, copy, &cmd->current_cs.cs, true);
+   assert(hk_query_command_cs(cmd) == copy);
+   hk_cmd_buffer_end_compute(cmd);
+   hk_cmd_buffer_merge_control_streams(cmd);
+   assert(list_length(&cmd->control_streams) == 2);
+
+   destroy_all_control_streams(cmd);
+   fixture_fini(&f);
+}
+
 /* Final stream-list test: hk_cmd_buffer_merge_control_streams() merges
  * ordinary adjacent G18G compute streams up to HK_G18_BATCH_LAUNCHES, while
  * preserving mandatory boundaries from HOST-access barriers and
@@ -5475,6 +5511,7 @@ main(void)
    test_full_word_and_overrides();
    test_stream_open_limits();
    test_g18g_merge_control_streams_preserves_barrier_splits();
+   test_g18g_timestamp_query_copy_split();
    test_g18g_inpass_and_render_pack_barriers();
    test_g18g_app_dispatch_barrier_elision_guards();
    test_g18g_cdm_barrier_alias_scope_upgrade();

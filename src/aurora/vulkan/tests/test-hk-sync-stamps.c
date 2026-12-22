@@ -2074,6 +2074,24 @@ test_leading_stamp_rides_first_stream(void)
    }
 }
 
+/* The next dispatch can reuse an open compute stream. The top stamp must
+ * be consumed before the dispatch, even if a standalone stamp needs a launch. */
+static void
+test_g18g_reused_compute_stamps(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd(AGX_CHIP_G18G, false);
+   hk_cmd_buffer_device(cmd)->dev.params.features |=
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+   struct hk_cs *cs = dispatch(cmd);
+   stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+   struct hk_cs *timed = dispatch(cmd);
+   stamp(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 1);
+
+   T("G18G: reused compute stream retains the timestamp bracket",
+     timed == cs && same_req(timed->timestamp.start, query(0)) &&
+     is_end(timed, 1));
+}
+
 /* Regression test: a compute workload bracketed by leading and trailing
  * ALL_COMMANDS timestamps with interleaved graphics+compute barriers
  * (vkd3d-proton EndQuery(0) -> Dispatch -> Barrier -> Dispatch -> Barrier ->
@@ -4171,6 +4189,7 @@ main(void)
    test_pass_merge_end_stamp();
    test_timestamp_resets_order_query_work_only();
    test_leading_stamp_rides_first_stream();
+   test_g18g_reused_compute_stamps();
    test_leading_stamp_compute_bracket_and_barriers();
    test_leading_stamp_heavy_render_ta_split();
    test_absorb_bare_cdm_stamp_carriers();
