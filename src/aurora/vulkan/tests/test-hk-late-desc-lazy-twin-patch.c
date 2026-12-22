@@ -25,7 +25,9 @@
  *  6. A patched graphics program loads what the recorded one did, into the
  *     same uniforms: the ray query block of vertex and fragment shaders with
  *     Gen1 native ray queries, the texture and sampler heap pointers, and the
- *     draw parameters. So do fragment programs with spilled render targets.
+ *     draw parameters. The uniforms of the epilog, the table of spilled render
+ *     targets and the blend constants, follow those of the twin instead, which
+ *     can have more than the recorded shader.
  *  7. A vertex shader with ray queries that needs all twenty uniform ranges
  *     of a launch records and patches.
  */
@@ -154,18 +156,58 @@ bool __wrap_hk_agx3_g17p_graphics_program_template_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 
-bool
-__wrap_hk_agx3_g17p_graphics_program_template_generate(
+bool __real_hk_agx3_g17g_basic_graphics_program_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
-   struct agx3_g17p_graphics_program_template *program)
+   struct hk_agx3_g17p_graphics_program *program);
+bool __wrap_hk_agx3_g17g_basic_graphics_program_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program);
+bool __real_hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+bool __wrap_hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program);
+
+static void
+capture_ranges(const struct hk_agx3_g17p_graphics_program_desc *desc)
 {
    struct captured_ranges *c = &captured[desc->fragment];
    CHECK(desc->uniform_range_count <= ARRAY_SIZE(c->ranges));
    c->count = desc->uniform_range_count;
    c->independent = desc->patchable;
    memcpy(c->ranges, desc->uniform_ranges, c->count * sizeof(c->ranges[0]));
+}
+
+bool
+__wrap_hk_agx3_g17p_graphics_program_template_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   capture_ranges(desc);
    return __real_hk_agx3_g17p_graphics_program_template_generate(chip, desc,
                                                                  program);
+}
+
+/* G18G records its programs with the template and patches in twins' programs
+ * with the basic generator. */
+bool
+__wrap_hk_agx3_g17g_basic_graphics_program_generate(
+   enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program)
+{
+   capture_ranges(desc);
+   return __real_hk_agx3_g17g_basic_graphics_program_generate(chip, desc,
+                                                              program);
+}
+
+bool
+__wrap_hk_agx3_g18g_graphics_program_template_generate(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct agx3_g17p_graphics_program_template *program)
+{
+   capture_ranges(desc);
+   return __real_hk_agx3_g18g_graphics_program_template_generate(desc, program);
 }
 
 static struct hk_descriptor_set_layout *
@@ -2199,6 +2241,19 @@ find_range(const struct captured_ranges *c, uint64_t address)
    return NULL;
 }
 
+static void
+check_disjoint_ranges(const struct captured_ranges *c)
+{
+   for (unsigned i = 0; i < c->count; ++i) {
+      const struct agx3_ioto_uniform_range *a = &c->ranges[i];
+      for (unsigned j = 0; j < i; ++j) {
+         const struct agx3_ioto_uniform_range *b = &c->ranges[j];
+         CHECK(a->start_halfs + a->size_halfs <= b->start_halfs ||
+               b->start_halfs + b->size_halfs <= a->start_halfs);
+      }
+   }
+}
+
 /* The twin's program must load `address` into the uniforms that the recorded
  * program loaded it into, and no range may overwrite another. */
 static void
@@ -2220,27 +2275,18 @@ check_twin_loads(const struct captured_ranges *recorded,
               r->size_halfs);
       abort();
    }
-   for (unsigned i = 0; i < twin->count; ++i) {
-      const struct agx3_ioto_uniform_range *a = &twin->ranges[i];
-      for (unsigned j = 0; j < i; ++j) {
-         const struct agx3_ioto_uniform_range *b = &twin->ranges[j];
-         CHECK(a->start_halfs + a->size_halfs <= b->start_halfs ||
-               b->start_halfs + b->size_halfs <= a->start_halfs);
-      }
-   }
+   check_disjoint_ranges(twin);
 }
 
-/* Draw with late-bound descriptors, then need the emulating twins at submit.
- * With spilled_rt, the fragment program also has a native spill table;
- * otherwise both stages have ray queries. */
+/* Draw with late-bound descriptors and ray queries in both stages, then need
+ * the emulating twins at submit. */
 static void
-test_agx3_graphics_twin_uniforms(enum agx_chip chip, bool spilled_rt)
+test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
-   if (!spilled_rt)
-      enable_gen1_ray_queries(f);
+   enable_gen1_ray_queries(f);
 
    struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
       &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
@@ -2248,27 +2294,22 @@ test_agx3_graphics_twin_uniforms(enum agx_chip chip, bool spilled_rt)
 
    p_atomic_set(&f->pdev.border_emulation, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
-   nir_shader *vs_nir = build_sampled_2d_vertex_shader();
-   nir_shader *fs_nir = build_sampled_2d_fragment_shader();
-   if (!spilled_rt) {
-      add_ray_query(vs_nir);
-      add_ray_query(fs_nir);
-   }
    struct hk_api_shader *vs_api =
-      compile_stage(&f->dev, MESA_SHADER_VERTEX, vs_nir, 1, layouts);
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    add_ray_query(build_sampled_2d_vertex_shader()), 1, layouts);
    struct hk_api_shader *fs_api =
-      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
+                    add_ray_query(build_sampled_2d_fragment_shader()), 1,
+                    layouts);
    CHECK(vs_api->late_desc_lazy_twin && vs_api->border_source);
    CHECK(fs_api->late_desc_lazy_twin && fs_api->border_source);
 
    struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
    struct hk_shader *fs = hk_fs_variant(fs_api, 1);
-   CHECK(hw_vs->info.agx3_gen1_fragment_rq == !spilled_rt);
-   CHECK(fs->info.agx3_gen1_fragment_rq == !spilled_rt);
+   CHECK(hw_vs->info.agx3_gen1_fragment_rq);
+   CHECK(fs->info.agx3_gen1_fragment_rq);
    struct hk_fast_link_key_vs vs_key = {.prolog = {.hw = true}};
    struct hk_fast_link_key_fs fs_key = make_rgba8_fs_link_key(fs);
-   if (spilled_rt)
-      fs_key.epilog.emrt_heap_base = 40;
    struct hk_linked_shader *linked_vs =
       hk_get_fast_linked(&f->dev, hw_vs, &vs_key);
    struct hk_linked_shader *linked_fs =
@@ -2297,22 +2338,9 @@ test_agx3_graphics_twin_uniforms(enum agx_chip chip, bool spilled_rt)
    CHECK(gfx->root != 0);
    hk_root_mark_clean(&gfx->descriptors);
 
-   struct hk_image_view *rt = calloc(1, sizeof(*rt));
-   CHECK(rt);
    memset(captured, 0, sizeof(captured));
-   if (spilled_rt) {
-      rt->planes[0].emrt_pbe_valid = true;
-      rt->planes[0].emrt_read_heap_index = 1;
-      gfx->render.color_att_count = 1;
-      gfx->render.color_att[0].iview = rt;
-      gfx->render.tilebuffer.spilled[0] = true;
-      CHECK(hk_g17p_graphics_uniform_ranges(&f->cmd, fs, linked_fs, gfx->root,
-                                            captured[1].ranges,
-                                            &captured[1].count, NULL));
-   } else {
-      CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
-      CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
-   }
+   CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    const struct captured_ranges recorded_vs = captured[0];
    const struct captured_ranges recorded_fs = captured[1];
@@ -2328,16 +2356,12 @@ test_agx3_graphics_twin_uniforms(enum agx_chip chip, bool spilled_rt)
    const struct agx_ppp_hal200_fragment_fields fs_fields = {
       .stage_program = f->dev.dev.shader_base + 0x10000,
    };
-   if (!spilled_rt) {
-      hk_cmd_note_vs_lazy_twin_site(&f->cmd, &f->gfx_cs,
-                                    HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec,
-                                    &vdm_key);
-   }
-   hk_cmd_note_fs_lazy_twin_site(
-      &f->cmd, &f->gfx_cs,
-      agx_chip_hal300_path(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
-                                 : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
-      fs_rec, &fs_fields);
+   hk_cmd_note_vs_lazy_twin_site(&f->cmd, &f->gfx_cs,
+                                 HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec,
+                                 &vdm_key);
+   hk_cmd_note_fs_lazy_twin_site(&f->cmd, &f->gfx_cs,
+                                 HK_LAZY_TWIN_SITE_HAL200_PPP_FS, fs_rec,
+                                 &fs_fields);
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
@@ -2349,31 +2373,273 @@ test_agx3_graphics_twin_uniforms(enum agx_chip chip, bool spilled_rt)
    CHECK(f->cmd.uploader.main.offset == main_offset);
 
    const uint64_t heaps = f->dev.rodata.indexed_heap_pointers;
-   if (spilled_rt) {
-      check_twin_loads(&recorded_fs, &captured[1], "spill table",
-                       gfx->g17p_spilled_rt_descs.pointer);
-      check_twin_loads(&recorded_fs, &captured[1], "fragment heap pointers",
-                       heaps);
-   } else {
-      /* Each stage has a block of its own, in halves 0..167. */
-      const struct agx3_ioto_uniform_range *vs_rq = &recorded_vs.ranges[0];
-      const struct agx3_ioto_uniform_range *fs_rq = &recorded_fs.ranges[0];
-      CHECK(vs_rq->start_halfs == 0 && vs_rq->size_halfs == 168);
-      CHECK(fs_rq->start_halfs == 0 && fs_rq->size_halfs == 168);
-      CHECK(vs_rq->address != fs_rq->address);
-      check_twin_loads(&recorded_vs, &captured[0], "vertex ray query block",
-                       vs_rq->address);
-      check_twin_loads(&recorded_fs, &captured[1], "fragment ray query block",
-                       fs_rq->address);
-      check_twin_loads(&recorded_vs, &captured[0], "vertex heap pointers",
-                       heaps);
-      check_twin_loads(&recorded_fs, &captured[1], "fragment heap pointers",
-                       heaps);
-      check_twin_loads(&recorded_vs, &captured[0], "draw parameters",
-                       gfx->draw_params);
+   /* Each stage has a block of its own, in halves 0..167. */
+   const struct agx3_ioto_uniform_range *vs_rq = &recorded_vs.ranges[0];
+   const struct agx3_ioto_uniform_range *fs_rq = &recorded_fs.ranges[0];
+   CHECK(vs_rq->start_halfs == 0 && vs_rq->size_halfs == 168);
+   CHECK(fs_rq->start_halfs == 0 && fs_rq->size_halfs == 168);
+   CHECK(vs_rq->address != fs_rq->address);
+   check_twin_loads(&recorded_vs, &captured[0], "vertex ray query block",
+                    vs_rq->address);
+   check_twin_loads(&recorded_fs, &captured[1], "fragment ray query block",
+                    fs_rq->address);
+   check_twin_loads(&recorded_vs, &captured[0], "vertex heap pointers", heaps);
+   check_twin_loads(&recorded_fs, &captured[1], "fragment heap pointers",
+                    heaps);
+   check_twin_loads(&recorded_vs, &captured[0], "draw parameters",
+                    gfx->draw_params);
+   fprintf(stderr, "chip %u graphics ray query uniforms survive the twin patch "
+                   "OK\n", chip);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* Write the shader's colour to `count` render targets. */
+static void
+broadcast_colour(nir_shader *nir, unsigned count)
+{
+   nir_def *colour = final_store(nir)->src[1].ssa;
+   nir_builder b =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+   for (unsigned rt = 1; rt < count; ++rt) {
+      nir_variable *out =
+         nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "col");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, colour, 0xf);
    }
-   fprintf(stderr, "chip %u %s uniforms survive the twin patch OK\n", chip,
-           spilled_rt ? "spilled render target" : "graphics ray query");
+}
+
+/* Give the main shader constants in uniforms. M5 refuses an inline program that
+ * puts constants in uniforms the main shader does not have. One that writes
+ * spilled targets would, unless the main shader has constants of its own: then
+ * it uses only those. */
+static nir_shader *
+use_uniform_constants(nir_shader *nir)
+{
+   nir_intrinsic_instr *store = final_store(nir);
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+   nir_def *colour = store->src[1].ssa;
+   for (unsigned i = 0; i < 4; ++i)
+      colour = nir_fadd_imm(&b, nir_fmul_imm(&b, colour, 0.7f), 0.3f);
+   nir_src_rewrite(&store->src[1], colour);
+   return nir;
+}
+
+/* The tilebuffer layout that a pass with RGBA32F targets gets. */
+static struct agx_tilebuffer_layout
+rgba32f_tilebuffer(enum agx_chip chip, unsigned count, unsigned samples)
+{
+   enum pipe_format formats[HK_MAX_RTS];
+   for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt)
+      formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+
+   if (agx_chip_is_agx3d(chip)) {
+      return agx_build_tilebuffer_layout_resident(formats, count, samples,
+                                                  false, 48, 98304, 2048, 0);
+   }
+   if (agx_chip_hal300_path(chip)) {
+      return agx_build_tilebuffer_layout_resident(
+         formats, count, samples, false, AGX_MAX_RENDER_TARGETS * 16, 65536,
+         2048, 0);
+   }
+   return agx_build_tilebuffer_layout_with_limits_resident(
+      formats, count, samples, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+      AGX_NATIVE_TILE_BUFFER_BYTES, 2048, 0);
+}
+
+enum epilog_uniforms {
+   /* The blend constants alone. */
+   EPILOG_BLEND_CONSTANTS,
+   /* The table of spilled render targets, and the blend constants. */
+   EPILOG_SPILL_TABLE,
+   /* The table in a program that has its epilog inline, as M5 needs for eight
+    * shaded samples of six targets. It takes halves 8..11, which every fragment
+    * shader leaves free. */
+   EPILOG_INLINE_SPILL_TABLE,
+};
+
+/* The program must load `address`, which only its epilog reads, into uniforms
+ * that its main shader does not have. */
+static void
+check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
+                      const struct captured_ranges *loads, const char *name,
+                      uint64_t address, unsigned size_halfs)
+{
+   const struct agx_shader_info *info = &fs->b.info;
+   const bool in_gap = fs->info.fs.m5_inline_sample_shading;
+   const struct agx3_ioto_uniform_range *r = find_range(loads, address);
+   CHECK(r && r->size_halfs == size_halfs);
+   /* What the main shader reads is not recorded on M5 and later, so there the
+    * size of its uniforms alone has to do. */
+   CHECK(info->agx3_uniform_halfs_valid || agx_chip_hal300_path(chip));
+   /* Halves 8..11 are free only if the root pointer follows them. */
+   CHECK(!in_gap || fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT);
+
+   unsigned read = 0;
+   for (unsigned half = r->start_halfs; half < r->start_halfs + size_halfs;
+        ++half)
+      read += (info->agx3_uniform_halfs[half / 64] >> (half % 64)) & 1;
+
+   if ((in_gap ? r->start_halfs != 8 : r->start_halfs < info->push_count) ||
+       read) {
+      fprintf(stderr,
+              "FAIL: chip %u: the %s in halves %u..%u overlap the uniforms "
+              "0..%u of the main shader, known to read %u of them\n",
+              chip, name, r->start_halfs, r->start_halfs + size_halfs - 1,
+              info->push_count - 1, read);
+      abort();
+   }
+   check_disjoint_ranges(loads);
+}
+
+/* Draw a late-bound texture to RGBA32F targets with an epilog that has uniforms
+ * of its own, then need the emulating twin at submit. */
+static void
+test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
+{
+   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE;
+   const bool spills = mode != EPILOG_BLEND_CONSTANTS;
+   const unsigned rt_count = inline_samples ? 6 : spills ? 8 : 1;
+   /* M5 and later spill eight such targets only if they are multisampled. */
+   const unsigned samples = inline_samples                          ? 8
+                            : spills && agx_chip_hal300_path(chip) ? 4
+                                                                    : 1;
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir = build_sampled_2d_fragment_shader();
+   if (inline_samples)
+      use_uniform_constants(fs_nir)->info.fs.uses_sample_shading = true;
+   broadcast_colour(fs_nir, rt_count);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   CHECK(fs_api->late_desc_lazy_twin && fs_api->border_source);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, samples) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(fs_api, samples);
+   CHECK(fs->info.fs.m5_inline_sample_shading == inline_samples);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+   gfx->render.tilebuffer = rgba32f_tilebuffer(chip, rt_count, samples);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.color_att_count = rt_count;
+   gfx->render.active_color_mask = BITFIELD_MASK(rt_count);
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
+   dyn->ms.rasterization_samples = samples;
+   dyn->ms.sample_mask = BITFIELD_MASK(samples);
+   dyn->cb.attachment_count = rt_count;
+   dyn->cb.color_write_enables = BITFIELD_MASK(rt_count);
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
+      dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
+   for (unsigned i = 0; i < rt_count; ++i) {
+      gfx->render.color_att[i].iview = rt;
+      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
+         /* An inline epilog has no blend constants. */
+         .blend_enable = !inline_samples,
+         .src_color_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .src_alpha_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+      };
+   }
+
+   /* Record the fragment program as a draw does. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   struct hk_fast_link_key_fs fs_key;
+   CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs,
+                                  &vs_api->variants[HK_VS_VARIANT_HW], &fs_key,
+                                  true));
+   CHECK(fs_key.epilog.native_spills == spills);
+   struct hk_linked_shader *linked_fs =
+      hk_get_fast_linked(&f->dev, fs, &fs_key);
+   CHECK(linked_fs);
+   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
+   gfx->fast_link_fs.key = fs_key;
+   gfx->fast_link_fs.valid = true;
+   gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
+   gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+
+   memset(captured, 0, sizeof(captured));
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   const struct captured_ranges recorded = captured[1];
+
+   uint8_t fs_rec[32] = {0};
+   const struct agx_ppp_hal200_fragment_fields fs_fields = {
+      .stage_program = f->dev.dev.shader_base + 0x10000,
+   };
+   hk_cmd_note_fs_lazy_twin_site(
+      &f->cmd, &f->gfx_cs,
+      agx_chip_hal300_path(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
+                                 : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+      fs_rec, &fs_fields);
+
+   memset(captured, 0, sizeof(captured));
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+
+   struct hk_api_shader *twin_api = hk_border_twin(&f->dev, fs_api);
+   CHECK(twin_api);
+   const struct hk_shader *twin = hk_fs_variant(twin_api, samples);
+   const uint64_t blend =
+      gfx->root + hk_root_descriptor_offset(draw.blend_constant);
+   const uint64_t table = gfx->g17p_spilled_rt_descs.pointer;
+   const uint64_t first = spills ? table : blend;
+   CHECK(find_range(&recorded, first) && find_range(&captured[1], first));
+   fprintf(stderr,
+           "chip %u, %u targets with %u samples: epilog uniforms from %u, "
+           "main shader 0..%u; twin from %u, main shader 0..%u\n",
+           chip, rt_count, samples, find_range(&recorded, first)->start_halfs,
+           fs->b.info.push_count - 1,
+           find_range(&captured[1], first)->start_halfs,
+           twin->b.info.push_count - 1);
+
+   check_twin_loads(&recorded, &captured[1], "fragment heap pointers",
+                    f->dev.rodata.indexed_heap_pointers);
+   if (spills) {
+      check_epilog_uniforms(chip, fs, &recorded, "spill table", table, 4);
+      check_epilog_uniforms(chip, twin, &captured[1], "spill table", table, 4);
+   }
+   if (!inline_samples) {
+      check_epilog_uniforms(chip, fs, &recorded, "blend constants", blend, 8);
+      check_epilog_uniforms(chip, twin, &captured[1], "blend constants", blend,
+                            8);
+   }
 
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
@@ -3888,11 +4154,17 @@ main(void)
    test_graphics_vs_fs_patching(AGX_CHIP_G17P);
    test_graphics_vs_fs_patching(AGX_CHIP_G17S);
    test_graphics_vs_fs_patching(AGX_CHIP_G18G);
-   test_agx3_graphics_twin_uniforms(AGX_CHIP_G16G, false);
-   test_agx3_graphics_twin_uniforms(AGX_CHIP_G17P, false);
-   test_agx3_graphics_twin_uniforms(AGX_CHIP_G16G, true);
-   test_agx3_graphics_twin_uniforms(AGX_CHIP_G17P, true);
-   test_agx3_graphics_twin_uniforms(AGX_CHIP_G17S, true);
+   test_agx3_ray_query_twin_uniforms(AGX_CHIP_G16G);
+   test_agx3_ray_query_twin_uniforms(AGX_CHIP_G17P);
+   for (enum epilog_uniforms mode = EPILOG_BLEND_CONSTANTS;
+        mode <= EPILOG_SPILL_TABLE; ++mode) {
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G15G, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, mode);
+      test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
+   }
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
    test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);

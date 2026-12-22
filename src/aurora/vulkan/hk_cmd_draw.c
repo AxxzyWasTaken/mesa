@@ -19478,6 +19478,44 @@ hk_g17p_relocated_blend_constant_base(const struct hk_shader *fs,
    return true;
 }
 
+/* Place the uniforms that only the epilog reads, the table of spilled render
+ * targets and the blend constants, where the main shader has none. That depends
+ * on the main shader: a link key recorded with one shader needs this again
+ * before it links another, such as an emulation twin. */
+static bool
+hk_fs_place_epilog_uniforms(const struct hk_device *dev,
+                            const struct hk_shader *fs,
+                            bool uses_blend_constant,
+                            struct agx_fs_epilog_key *key)
+{
+   key->emrt_heap_base = 0;
+   key->blend_constant_base = 0;
+
+   if (key->native_spills) {
+      uint16_t base;
+      if (!hk_g17p_relocated_blend_constant_base(fs, &base) ||
+          ALIGN_POT(base, 4) > 512 - 12)
+         return false;
+      key->emrt_heap_base = ALIGN_POT(base, 4);
+      key->blend_constant_base = key->emrt_heap_base + 4;
+      /* The M5 image-write encoder accepts the low 256 uniform halves. The
+       * resource heaps occupy 0..7 and the root starts at 12; the mandatory
+       * inline program can use the reserved 8..11 gap for its spill heap. */
+      if (fs->info.fs.m5_inline_sample_shading &&
+          !fs->info.agx3_gen1_fragment_rq &&
+          fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT)
+         key->emrt_heap_base = 8;
+      return true;
+   }
+
+   if (agx_chip_agx3_path(dev->dev.chip) && uses_blend_constant &&
+       (fs->info.agx3_combined_sampler_valid ||
+        fs->info.agx3_indexed_sampler_valid))
+      return hk_g17p_relocated_blend_constant_base(fs,
+                                                   &key->blend_constant_base);
+   return true;
+}
+
 /* The link key and the main part's test selector must agree on this. */
 static bool
 hk_fs_epilog_discards(const struct hk_shader *fs,
@@ -20160,31 +20198,10 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->epilog.native_spills =
       agx_chip_agx3_path(dev->dev.chip) &&
       agx_tilebuffer_spills(in->tib);
-   if (key->epilog.native_spills) {
-      if (agx_chip_is_agx3d(dev->dev.chip))
-         key->epilog.native_spill_generation = 10;
-      uint16_t base;
-      if (!hk_g17p_relocated_blend_constant_base(fs, &base) ||
-          ALIGN_POT(base, 4) > 512 - 12)
-         return false;
-      key->epilog.emrt_heap_base = ALIGN_POT(base, 4);
-      key->epilog.blend_constant_base = key->epilog.emrt_heap_base + 4;
-      /* The M5 image-write encoder accepts the low 256 uniform halves. The
-       * resource heaps occupy 0..7 and the root starts at 12; the mandatory
-       * inline program can use the reserved 8..11 gap for its spill heap. */
-      if (fs->info.fs.m5_inline_sample_shading &&
-          !fs->info.agx3_gen1_fragment_rq &&
-          fs->info.agx3_root_uniform == AGX_ABI_FUNI_ROOT)
-         key->epilog.emrt_heap_base = 8;
-   }
-
-   if (!key->epilog.native_spills &&
-       agx_chip_agx3_path(dev->dev.chip) &&
-       hk_uses_blend_constant(&dyn->cb) &&
-       (fs->info.agx3_combined_sampler_valid ||
-        fs->info.agx3_indexed_sampler_valid) &&
-       !hk_g17p_relocated_blend_constant_base(
-          fs, &key->epilog.blend_constant_base))
+   if (key->epilog.native_spills && agx_chip_is_agx3d(dev->dev.chip))
+      key->epilog.native_spill_generation = 10;
+   if (!hk_fs_place_epilog_uniforms(dev, fs, hk_uses_blend_constant(&dyn->cb),
+                                    &key->epilog))
       return false;
 
    const bool epilog_a2c_needs_rt0 =
@@ -20514,7 +20531,7 @@ hk_fs_color_written(const struct hk_fast_link_key_fs *key,
    return mask;
 }
 
-static bool
+bool
 hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
                          struct hk_shader *hw_vs,
                          struct hk_fast_link_key_fs *key, bool report_errors)
@@ -33613,7 +33630,13 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    if (site->fs.first_fan && twin_fs->first_fan_variant)
       twin_fs = twin_fs->first_fan_variant;
 
+   /* The twin can have more uniforms than the recorded shader, so those of the
+    * epilog move behind them. */
    struct hk_fast_link_key_fs fs_key = site->fs.link_key;
+   if (!hk_fs_place_epilog_uniforms(dev, twin_fs, site->fs.uses_blend_constant,
+                                    &fs_key.epilog))
+      return false;
+
    struct hk_linked_shader *linked_fs = hk_get_fast_linked_slow(
       dev, twin_fs, &fs_key, 0, false, false, HK_FS_MONO_QUEUE);
    if (!linked_fs || !linked_fs->b.bo || !linked_fs->b.bo->va)

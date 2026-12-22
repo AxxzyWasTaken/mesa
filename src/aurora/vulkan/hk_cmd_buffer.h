@@ -6074,6 +6074,10 @@ bool hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
                                    struct hk_api_shader *vs_twin,
                                    struct hk_api_shader *fs_twin,
                                    struct hk_lazy_twin_staged_patch *out);
+bool hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
+                              struct hk_shader *hw_vs,
+                              struct hk_fast_link_key_fs *key,
+                              bool report_errors);
 bool hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                                       struct hk_lazy_twin_patch_alloc *alloc,
                                       const struct hk_lazy_twin_site *site,
