@@ -1457,6 +1457,50 @@ intrinsic_at_top_level(nir_function_impl *impl, nir_intrinsic_op op)
    return false;
 }
 
+/* Barriers inside control flow that wait for the whole workgroup. Lanes that
+ * pad a small workgroup never reach them. */
+static unsigned
+count_nested_workgroup_waits(nir_function_impl *impl)
+{
+   unsigned n = 0;
+   nir_foreach_block(block, impl) {
+      if (block->cf_node.parent->type == nir_cf_node_function)
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier &&
+             nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr)) >=
+                SCOPE_WORKGROUP)
+            n++;
+      }
+   }
+   return n;
+}
+
+/* Every chip that a driver runs on. */
+#define foreach_driven_chip(chip)                                              \
+   for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip)               \
+      if (agx_chip_info(chip)->path != AGX_CHIP_PATH_NONE)
+
+static void
+compile_for_chip(nir_shader *nir, enum agx_chip chip)
+{
+   struct agx_shader_key key = {0};
+   agx_device_key_set_target(&key.dev, chip);
+   const struct target_spec t = {
+      agx_chip_info(chip)->name, chip, key.dev.encoding
+   };
+   preprocess_for_target(nir, &t);
+
+   struct agx_shader_part out = {0};
+   if (!agx_compile_shader_nir(nir, &key, &out)) {
+      fprintf(stderr, "%s does not compile for %s\n", nir->info.name, t.name);
+      abort();
+   }
+   CHECK(out.info.binary_size > 0);
+   free(out.binary);
+}
+
 /* The M5 mesh lowering reads the shape of the API body, so a mesh shader with
  * enough FP64 math to outline must still lower. */
 
@@ -1504,18 +1548,21 @@ store_m5_test_triangle(nir_builder *b, nir_def *lane, nir_def *depth)
       .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES, .num_slots = 1});
 }
 
-/* A triangle written on both sides of a top-level barrier. A workgroup smaller
- * than the native output batch is padded and keeps its barriers at the top
- * level; a full one is not padded and is still outlined. */
+/* A triangle written on both sides of a top-level barrier. The outliner moves
+ * the barrier into its loop whatever the workgroup size. Both mesh lowerings
+ * pad a workgroup smaller than its vertex count, at most 32, with lanes that
+ * skip the loop, so there the barrier must not wait for them. */
 static void
-test_outline_m5_mesh_barrier(const nir_shader *lib, unsigned threads)
+test_outline_mesh_barrier(const nir_shader *lib, unsigned threads,
+                          unsigned vertices)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "outline_m5_mesh_barrier");
+      MESA_SHADER_MESH, &agx_nir_options, "outline_mesh_barrier %u/%u", threads,
+      vertices);
    b.shader->info.workgroup_size[0] = threads;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
-   b.shader->info.mesh.max_vertices_out = 3;
+   b.shader->info.mesh.max_vertices_out = vertices;
    b.shader->info.mesh.max_primitives_out = 1;
    b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
    b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
@@ -1540,22 +1587,68 @@ test_outline_m5_mesh_barrier(const nir_shader *lib, unsigned threads)
    store_m5_test_triangle(&b, vertex, nir_f2f32(&b, x));
 
    CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
-   CHECK(intrinsic_at_top_level(b.impl, nir_intrinsic_barrier) ==
-         (threads < 32));
-   CHECK(agx_nir_lower_m5_mesh_triangle_probe(b.shader));
-   nir_validate_shader(b.shader, "outline_m5_mesh_barrier lowered");
+   CHECK(has_outlined_sm_loop(b.shader));
+   CHECK(count_nested_workgroup_waits(b.impl) == 1);
+
+   foreach_driven_chip(chip) {
+      const bool m5 = agx_chip_info(chip)->path == AGX_CHIP_PATH_HAL300;
+      if (!m5 && !agx_chip_gen1_mesh(chip))
+         continue;
+
+      nir_shader *nir = nir_shader_clone(NULL, b.shader);
+      if (m5) {
+         CHECK(agx_nir_lower_m5_mesh_triangle_probe(nir));
+      } else {
+         struct agx_m5_mesh_varyings varyings;
+         CHECK(agx_gen1_mesh_gather_varyings(nir, &varyings, 0));
+         CHECK(agx_nir_lower_gen1_mesh(nir, &varyings));
+      }
+      CHECK(count_nested_workgroup_waits(nir_shader_get_entrypoint(nir)) ==
+            (threads < vertices ? 0 : 1));
+      nir_validate_shader(nir, "outline_mesh_barrier lowered");
+      compile_for_chip(nir, chip);
+      ralloc_free(nir);
+   }
    ralloc_free(b.shader);
 }
 
-/* A task that writes its payload on both sides of a top-level barrier. The M5
- * object lowering pads a workgroup smaller than three lanes, and its padding
- * lanes must reach the barrier too, so the barrier has to stay at the top
- * level. A larger workgroup is not padded and is still outlined. */
+/* Turn a task into a compute kernel, as chips without a native task stage run
+ * it (hk_g17p_lower_task_kernel()). */
+static bool
+lower_task_to_kernel(nir_builder *b, nir_intrinsic_instr *intr,
+                     UNUSED void *data)
+{
+   const uint64_t entry = 0x3000000;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_barrier:
+      nir_intrinsic_set_memory_modes(intr, nir_var_mem_global);
+      return true;
+   case nir_intrinsic_store_task_payload:
+      nir_store_global(b, intr->src[0].ssa,
+                       nir_iadd_imm(b, nir_u2u64(b, intr->src[1].ssa), entry),
+                       .write_mask = 1, .align_mul = 4);
+      break;
+   case nir_intrinsic_launch_mesh_workgroups:
+      nir_store_global(b, intr->src[0].ssa, nir_imm_int64(b, entry + 16),
+                       .write_mask = 0x7, .align_mul = 16);
+      break;
+   default:
+      return false;
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* A task that writes its payload on both sides of a top-level barrier. The
+ * outliner moves the barrier into its loop whatever the workgroup size. The M5
+ * object lowering pads a workgroup smaller than three lanes with lanes that
+ * skip the loop, so there the barrier must not wait for them. */
 static void
-test_outline_m5_task_barrier(const nir_shader *lib, unsigned threads)
+test_outline_task_barrier(const nir_shader *lib, unsigned threads)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "outline_m5_task_barrier");
+      MESA_SHADER_TASK, &agx_nir_options, "outline_task_barrier %u", threads);
    b.shader->info.workgroup_size[0] = threads;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.task_payload_size = 16;
@@ -1580,10 +1673,25 @@ test_outline_m5_task_barrier(const nir_shader *lib, unsigned threads)
                               .base = 0, .range = 16);
 
    CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
-   CHECK(intrinsic_at_top_level(b.impl, nir_intrinsic_barrier) ==
-         (threads < 3));
-   CHECK(agx_nir_lower_m5_task(b.shader, 16384, false));
-   nir_validate_shader(b.shader, "outline_m5_task_barrier lowered");
+   CHECK(has_outlined_sm_loop(b.shader));
+   CHECK(count_nested_workgroup_waits(b.impl) == 1);
+
+   foreach_driven_chip(chip) {
+      nir_shader *nir = nir_shader_clone(NULL, b.shader);
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      if (agx_chip_info(chip)->path == AGX_CHIP_PATH_HAL300) {
+         CHECK(agx_nir_lower_m5_task(nir, 16384, false));
+         CHECK(count_nested_workgroup_waits(impl) == (threads < 3 ? 0 : 1));
+      } else {
+         nir_shader_intrinsics_pass(nir, lower_task_to_kernel,
+                                    nir_metadata_control_flow, NULL);
+         nir->info.stage = MESA_SHADER_COMPUTE;
+         memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+      }
+      nir_validate_shader(nir, "outline_task_barrier lowered");
+      compile_for_chip(nir, chip);
+      ralloc_free(nir);
+   }
    ralloc_free(b.shader);
 }
 
@@ -1616,12 +1724,16 @@ main(void)
    test_outline_fragment_barycentric_handles(lib, targets, ARRAY_SIZE(targets));
    test_outline_midstate_deref(lib);
    test_outline_m5_empty_mesh(lib);
-   test_outline_m5_mesh_barrier(lib, 1);
-   test_outline_m5_mesh_barrier(lib, 31);
-   test_outline_m5_mesh_barrier(lib, 32);
-   test_outline_m5_task_barrier(lib, 1);
-   test_outline_m5_task_barrier(lib, 2);
-   test_outline_m5_task_barrier(lib, 3);
+   test_outline_mesh_barrier(lib, 1, 3);
+   test_outline_mesh_barrier(lib, 2, 3);
+   test_outline_mesh_barrier(lib, 4, 3);
+   test_outline_mesh_barrier(lib, 16, 32);
+   test_outline_mesh_barrier(lib, 31, 32);
+   test_outline_mesh_barrier(lib, 32, 32);
+   test_outline_task_barrier(lib, 1);
+   test_outline_task_barrier(lib, 2);
+   test_outline_task_barrier(lib, 3);
+   test_outline_task_barrier(lib, 16);
 
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);
