@@ -12578,7 +12578,7 @@ hk_deferred_clear_vdm_in_use(const struct hk_cmd_buffer *cmd,
    return false;
 }
 
-static void
+void
 hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs)
 {
    if (!vdm_cs || hk_deferred_clear_vdm_in_use(cmd, vdm_cs))
@@ -13814,13 +13814,27 @@ hk_deferred_clear_layout_use(VkImageLayout layout, VkImageAspectFlags aspect)
  * must also be recorded as a fill before the pass, and *overwrite is set when
  * the attachment already specifies LOAD_OP_CLEAR so its own clear value must
  * be preserved while dropping the dead earlier clear. */
+static uint64_t
+hk_deferred_clear_lazy_bloom(struct hk_cmd_buffer *cmd,
+                             const struct hk_image *image)
+{
+   if (!image || !image->va_bind_tracked ||
+       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+      return UINT64_MAX;
+   const uint64_t bloom = hk_image_att_bloom_cmd(cmd, &image->vk);
+   return bloom ? bloom : UINT64_MAX;
+}
+
 static struct hk_deferred_clear *
 hk_deferred_clear_for(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                       const VkRenderingAttachmentInfo *att,
-                      VkImageAspectFlags aspect, bool *fill, bool *overwrite)
+                      VkImageAspectFlags aspect, bool *fill, bool *overwrite,
+                      bool *lazy_ok)
 {
    *fill = false;
    *overwrite = false;
+   if (lazy_ok)
+      *lazy_ok = false;
    if (!att || !att->imageView)
       return NULL;
 
@@ -13829,10 +13843,15 @@ hk_deferred_clear_for(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    if (use == HK_DEFERRED_CLEAR_UNUSED)
       return NULL;
 
+   const bool layout_allows_lazy =
+      use == HK_DEFERRED_CLEAR_LOAD ||
+      att->imageLayout == VK_IMAGE_LAYOUT_GENERAL;
+
    /* An input-attachment feedback flag reads the attachment in the pass. */
    const VkRenderingAttachmentFlagsInfoKHR *flags =
       vk_find_struct_const(att->pNext, RENDERING_ATTACHMENT_FLAGS_INFO_KHR);
-   if (flags && flags->flags)
+   const bool has_feedback_flags = flags && flags->flags;
+   if (has_feedback_flags)
       use = HK_DEFERRED_CLEAR_LOAD_AND_FILL;
 
    VK_FROM_HANDLE(hk_image_view, view, att->imageView);
@@ -13852,13 +13871,21 @@ hk_deferred_clear_for(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* If an earlier barrier exposed or WAW-ordered this deferred clear to
     * non-attachment stages (e.g. a shader reading an aliasing VkBuffer on the
     * same VkDeviceMemory), keep the clear committed to DRAM before this pass
-    * instead of dropping it or absorbing it with fill=false. */
+    * instead of dropping it eagerly. A non-aliasing kept clear-only VDM may
+    * still be dropped lazily at hk_CmdEndRendering2KHR() once the pass ends
+    * without non-attachment descriptor reads of this image. */
    if (e->non_att_visible)
       use = HK_DEFERRED_CLEAR_LOAD_AND_FILL;
 
+   const bool can_lazy =
+      lazy_ok != NULL && layout_allows_lazy && !has_feedback_flags &&
+      e->vdm_cs != NULL && !e->vdm_cs->timestamp.start.handle &&
+      !e->vdm_cs->timestamp.end.handle && !e->vdm_cs->timestamp.vtx_end.handle;
+
    const bool load_overwrite =
       att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-      use == HK_DEFERRED_CLEAR_LOAD;
+      (use == HK_DEFERRED_CLEAR_LOAD ||
+       (can_lazy && use == HK_DEFERRED_CLEAR_LOAD_AND_FILL));
 
    const VkFormat expected_fmt =
       (aspect == VK_IMAGE_ASPECT_COLOR_BIT && e->format != VK_FORMAT_UNDEFINED)
@@ -13883,6 +13910,8 @@ hk_deferred_clear_for(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
    *fill = use == HK_DEFERRED_CLEAR_LOAD_AND_FILL;
    *overwrite = load_overwrite;
+   if (lazy_ok)
+      *lazy_ok = *fill && can_lazy;
    if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
       hk_frame_anatomy_note(
          hk_cmd_buffer_device(cmd),
@@ -13926,32 +13955,47 @@ hk_rendering_att_aliases_deferred(const VkRenderingAttachmentInfo *att,
 }
 
 const VkRenderingInfo *
-hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                        VkRenderingInfo *copy,
-                        VkRenderingAttachmentInfo *color,
-                        VkRenderingAttachmentInfo *depth,
-                        VkRenderingAttachmentInfo *stencil)
+hk_take_deferred_clears_ex(struct hk_cmd_buffer *cmd,
+                           const VkRenderingInfo *info, VkRenderingInfo *copy,
+                           VkRenderingAttachmentInfo *color,
+                           VkRenderingAttachmentInfo *depth,
+                           VkRenderingAttachmentInfo *stencil,
+                           struct hk_lazy_clear_vdm_list *lazy_out)
 {
+   if (lazy_out)
+      memset(lazy_out, 0, sizeof(*lazy_out));
+
    if (cmd->in_meta || (info->flags & VK_RENDERING_RESUMING_BIT) ||
        info->viewMask || info->layerCount != 1 ||
        info->colorAttachmentCount > HK_MAX_RTS)
       return info;
 
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool pass_lazy_ok =
+      lazy_out != NULL && dev != NULL &&
+      cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      !(info->flags & (VK_RENDERING_SUSPENDING_BIT |
+                       VK_RENDERING_RESUMING_BIT |
+                       VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
+      hk_sync_image_class(cmd);
+
    struct hk_deferred_clear *col[HK_MAX_RTS] = {NULL};
    bool col_fill[HK_MAX_RTS] = {false}, z_fill = false, s_fill = false;
    bool col_overwrite[HK_MAX_RTS] = {false}, z_overwrite = false,
         s_overwrite = false;
+   bool col_lazy[HK_MAX_RTS] = {false}, z_lazy = false, s_lazy = false;
    for (unsigned i = 0; i < info->colorAttachmentCount; ++i) {
       col[i] = hk_deferred_clear_for(cmd, info, &info->pColorAttachments[i],
                                      VK_IMAGE_ASPECT_COLOR_BIT, &col_fill[i],
-                                     &col_overwrite[i]);
+                                     &col_overwrite[i],
+                                     pass_lazy_ok ? &col_lazy[i] : NULL);
    }
    struct hk_deferred_clear *z = hk_deferred_clear_for(
       cmd, info, info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT, &z_fill,
-      &z_overwrite);
+      &z_overwrite, pass_lazy_ok ? &z_lazy : NULL);
    struct hk_deferred_clear *s = hk_deferred_clear_for(
       cmd, info, info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT, &s_fill,
-      &s_overwrite);
+      &s_overwrite, pass_lazy_ok ? &s_lazy : NULL);
 
    /* A depth/stencil clear is taken only if every aspect it cleared is. */
    struct hk_deferred_clear *zs[2] = {z, s};
@@ -13994,27 +14038,71 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       copy->pStencilAttachment = stencil;
    }
 
-   /* Drop the taken clears that need no fill; the caller records the rest
-    * before the pass. Any clear-only VDM render whose attachments were all
-    * absorbed without needing a memory fill is dropped here as well. */
-   struct hk_cs *dropped_vdm[HK_MAX_DEFERRED_CLEARS];
-   unsigned dropped_vdm_count = 0;
-   unsigned kept = 0;
-   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+   const uint64_t alias_gen =
+      pass_lazy_ok
+         ? __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST)
+         : 0;
+
+   /* Classify every deferred clear entry:
+    * - DC_DROP_NOW: absorbed cleanly with no memory fill needed.
+    * - DC_LAZY: kept clear-only VDM absorbed under GENERAL or a non-attachment
+    *   barrier on a non-aliasable optimal image; kept in control_streams until
+    *   hk_CmdEndRendering2KHR() proves the pass never read it via descriptors.
+    * - DC_KEEP: remains in deferred_clear[] for the caller to flush. */
+   enum { DC_KEEP = 0, DC_DROP_NOW = 1, DC_LAZY = 2 };
+   const unsigned count = cmd->state.deferred_clear_count;
+   uint8_t action[HK_MAX_DEFERRED_CLEARS] = {0};
+   uint64_t entry_bloom[HK_MAX_DEFERRED_CLEARS] = {0};
+   VkImageAspectFlags entry_zls_store[HK_MAX_DEFERRED_CLEARS] = {0};
+   bool entry_any_store[HK_MAX_DEFERRED_CLEARS] = {false};
+
+   for (unsigned i = 0; i < count; ++i) {
       struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
       bool taken = e == z || e == s;
       bool fill = (e == z && z_fill) || (e == s && s_fill);
-      for (unsigned j = 0; j < info->colorAttachmentCount; ++j) {
-         taken |= e == col[j];
-         fill |= e == col[j] && col_fill[j];
+      bool lazy = pass_lazy_ok && e->vdm_cs != NULL;
+      VkImageAspectFlags zls_store = 0;
+      bool any_store = false;
+
+      if (e == z) {
+         if (z_fill && !z_lazy)
+            lazy = false;
+         if (info->pDepthAttachment &&
+             info->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+            zls_store |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            any_store = true;
+         }
       }
-      if (taken && !fill) {
-         for (unsigned j = 0; j < info->colorAttachmentCount && !fill; ++j) {
-            fill |= hk_rendering_att_aliases_deferred(
+      if (e == s) {
+         if (s_fill && !s_lazy)
+            lazy = false;
+         if (info->pStencilAttachment &&
+             info->pStencilAttachment->storeOp ==
+                VK_ATTACHMENT_STORE_OP_STORE) {
+            zls_store |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            any_store = true;
+         }
+      }
+      for (unsigned j = 0; j < info->colorAttachmentCount; ++j) {
+         if (e == col[j]) {
+            taken = true;
+            fill |= col_fill[j];
+            if (col_fill[j] && !col_lazy[j])
+               lazy = false;
+            if (info->pColorAttachments[j].storeOp ==
+                VK_ATTACHMENT_STORE_OP_STORE)
+               any_store = true;
+         }
+      }
+
+      if (taken && (!fill || lazy)) {
+         bool aliased = false;
+         for (unsigned j = 0; j < info->colorAttachmentCount && !aliased; ++j) {
+            aliased |= hk_rendering_att_aliases_deferred(
                &info->pColorAttachments[j], e, col[j] == e);
          }
-         if (!fill) {
-            fill |= hk_rendering_att_aliases_deferred(
+         if (!aliased) {
+            aliased |= hk_rendering_att_aliases_deferred(
                info->pDepthAttachment, e,
                z == e || (e->aspects == VK_IMAGE_ASPECT_STENCIL_BIT &&
                           info->pDepthAttachment &&
@@ -14025,8 +14113,8 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                                 ->vk.image,
                              struct hk_image, vk) == e->image));
          }
-         if (!fill) {
-            fill |= hk_rendering_att_aliases_deferred(
+         if (!aliased) {
+            aliased |= hk_rendering_att_aliases_deferred(
                info->pStencilAttachment, e,
                s == e || (e->aspects == VK_IMAGE_ASPECT_DEPTH_BIT &&
                           info->pStencilAttachment &&
@@ -14037,19 +14125,118 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                                 ->vk.image,
                              struct hk_image, vk) == e->image));
          }
+         if (aliased) {
+            fill = true;
+            lazy = false;
+         }
       }
-      if (!taken || fill) {
-         cmd->state.deferred_clear[kept++] = *e;
-      } else if (e->vdm_cs) {
+
+      entry_zls_store[i] = zls_store;
+      entry_any_store[i] = any_store;
+
+      if (taken && !fill) {
+         action[i] = DC_DROP_NOW;
+      } else if (taken && lazy) {
+         const uint64_t bloom = hk_deferred_clear_lazy_bloom(cmd, e->image);
+         if (bloom != UINT64_MAX) {
+            action[i] = DC_LAZY;
+            entry_bloom[i] = bloom;
+         }
+      }
+   }
+
+   /* A kept clear-only VDM cannot be dropped lazily if any sibling entry
+    * sharing that same VDM stream remains in deferred_clear[]. */
+   for (unsigned i = 0; i < count; ++i) {
+      if (action[i] != DC_KEEP || !cmd->state.deferred_clear[i].vdm_cs)
+         continue;
+      struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+      for (unsigned j = 0; j < count; ++j) {
+         if (action[j] == DC_LAZY && cmd->state.deferred_clear[j].vdm_cs == vdm)
+            action[j] = DC_KEEP;
+      }
+   }
+
+   /* Collect unique lazy VDM streams; demote any VDM that would overflow the
+    * fixed-size lazy list back to DC_KEEP. */
+   if (pass_lazy_ok) {
+      lazy_out->alias_gen = alias_gen;
+      for (unsigned i = 0; i < count; ++i) {
+         if (action[i] != DC_LAZY)
+            continue;
+         struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
          bool seen = false;
-         for (unsigned k = 0; k < dropped_vdm_count; ++k)
-            seen |= dropped_vdm[k] == e->vdm_cs;
-         if (!seen)
-            dropped_vdm[dropped_vdm_count++] = e->vdm_cs;
+         for (unsigned k = 0; k < lazy_out->count; ++k)
+            seen |= lazy_out->vdms[k] == vdm;
+         if (!seen) {
+            if (lazy_out->count >= ARRAY_SIZE(lazy_out->vdms)) {
+               for (unsigned j = i; j < count; ++j) {
+                  if (action[j] == DC_LAZY &&
+                      cmd->state.deferred_clear[j].vdm_cs == vdm)
+                     action[j] = DC_KEEP;
+               }
+               continue;
+            }
+            lazy_out->vdms[lazy_out->count++] = vdm;
+         }
+         lazy_out->bloom |= entry_bloom[i];
+         lazy_out->zls_store_aspects |= entry_zls_store[i];
+         lazy_out->any_store |= entry_any_store[i];
+      }
+      /* If a DC_DROP_NOW entry shares a VDM with a DC_LAZY entry, defer
+       * dropping that VDM to EndRendering and include its store requirements. */
+      for (unsigned i = 0; i < count; ++i) {
+         if (action[i] != DC_DROP_NOW || !cmd->state.deferred_clear[i].vdm_cs)
+            continue;
+         struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+         for (unsigned k = 0; k < lazy_out->count; ++k) {
+            if (lazy_out->vdms[k] == vdm) {
+               lazy_out->zls_store_aspects |= entry_zls_store[i];
+               lazy_out->any_store |= entry_any_store[i];
+               break;
+            }
+         }
+      }
+   }
+
+   /* Drop the taken clears that need no fill; remove DC_LAZY entries from
+    * deferred_clear[] while keeping their VDM streams alive until
+    * hk_CmdEndRendering2KHR(). */
+   struct hk_cs *dropped_vdm[HK_MAX_DEFERRED_CLEARS];
+   unsigned dropped_vdm_count = 0;
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (action[i] == DC_KEEP) {
+         cmd->state.deferred_clear[kept++] = *e;
+      } else if (action[i] == DC_DROP_NOW && e->vdm_cs) {
+         bool in_lazy = false;
+         if (lazy_out) {
+            for (unsigned k = 0; k < lazy_out->count; ++k)
+               in_lazy |= lazy_out->vdms[k] == e->vdm_cs;
+         }
+         if (!in_lazy) {
+            bool seen = false;
+            for (unsigned k = 0; k < dropped_vdm_count; ++k)
+               seen |= dropped_vdm[k] == e->vdm_cs;
+            if (!seen)
+               dropped_vdm[dropped_vdm_count++] = e->vdm_cs;
+         }
       }
    }
    cmd->state.deferred_clear_count = kept;
    for (unsigned i = 0; i < dropped_vdm_count; ++i)
       hk_drop_deferred_clear_vdm(cmd, dropped_vdm[i]);
    return copy;
+}
+
+const VkRenderingInfo *
+hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                        VkRenderingInfo *copy,
+                        VkRenderingAttachmentInfo *color,
+                        VkRenderingAttachmentInfo *depth,
+                        VkRenderingAttachmentInfo *stencil)
+{
+   return hk_take_deferred_clears_ex(cmd, info, copy, color, depth, stencil,
+                                     NULL);
 }

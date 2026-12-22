@@ -1495,6 +1495,21 @@ struct hk_rendering_state {
    uint8_t bg_live_mask;
    uint16_t bg_clear_fill_rt;
 
+   /* Kept clear-only VDM streams whose attachments were absorbed under
+    * VK_IMAGE_LAYOUT_GENERAL or non-attachment barriers and may be dropped
+    * at hk_CmdEndRendering2KHR() if the pass never reads them outside their
+    * attachment bindings. */
+   struct hk_cs *lazy_clear_pass_cs;
+   uint32_t lazy_clear_pass_next_seq;
+   struct hk_lazy_clear_vdm_list {
+      struct hk_cs *vdms[HK_MAX_RTS + 1];
+      uint8_t count;
+      uint64_t bloom;
+      uint64_t alias_gen;
+      VkImageAspectFlags zls_store_aspects;
+      bool any_store;
+   } lazy_clears;
+
    /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
     * before color_att and initialize color_att[0..color_att_count-1] via
     * hk_attachment_init(). Readers must never access color_att[i] for
@@ -6676,6 +6691,15 @@ void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     VkImageAspectFlags aspects, const VkClearValue *value,
                     uint32_t range_count, const VkImageSubresourceRange *ranges);
+void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
+                                struct hk_cs *vdm_cs);
+const VkRenderingInfo *
+hk_take_deferred_clears_ex(struct hk_cmd_buffer *cmd,
+                           const VkRenderingInfo *info, VkRenderingInfo *copy,
+                           VkRenderingAttachmentInfo *color,
+                           VkRenderingAttachmentInfo *depth,
+                           VkRenderingAttachmentInfo *stencil,
+                           struct hk_lazy_clear_vdm_list *lazy_out);
 const VkRenderingInfo *
 hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                         VkRenderingInfo *copy,
@@ -8131,6 +8155,10 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
    if (cmd->used_gfx) {
       hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
       cmd->state.gfx.render.kept_local_read_barrier = false;
+      if (!final_end) {
+         cmd->state.gfx.render.lazy_clears.count = 0;
+         cmd->state.gfx.render.lazy_clear_pass_cs = NULL;
+      }
    }
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
@@ -8656,7 +8684,8 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->sync.read_img_desc_gen = desc->non_dynbuf_generation + 1;
       }
    }
-   if (cmd->state.gfx.render.color_att_count == 0 &&
+   if ((cmd->state.gfx.render.color_att_count == 0 ||
+        cmd->state.gfx.render.lazy_clears.count > 0) &&
        cs->m5_read_img_view_bloom != UINT64_MAX &&
        (pre_raster_complex ||
         (hw_vs && hw_vs->info.reads_images) ||

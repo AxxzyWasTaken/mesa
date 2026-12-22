@@ -3023,6 +3023,310 @@ test_disjoint_multi_clear_accumulation(void)
    util_dynarray_fini(&cmd.render_pack_undef_alias_images);
 }
 
+static void
+test_lazy_general_deferred_clear_vdm(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.dev.chip = AGX_CHIP_G17P;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+
+   struct hk_device_memory local_mem = {0};
+
+   /* Non-aliased tracked optimal D32S8 image and RGBA8 color image. */
+   struct hk_image zs_img = make_clear_test_image(
+      &local_mem, 0x20000000ULL, 0x2000000ULL, 2408, 1506,
+      VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      0, 1, 1);
+   zs_img.plane_count = 2;
+   zs_img.planes[1].mem = &local_mem;
+   zs_img.planes[1].addr = 0x22000000ULL;
+   zs_img.planes[1].layout.size_B = 0x400000ULL;
+   zs_img.va_bind_tracked = true;
+   zs_img.has_va_alias = 0;
+
+   struct hk_image_view z_view = make_clear_test_view(
+      &zs_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0);
+   struct hk_image_view s_view = make_clear_test_view(
+      &zs_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0);
+
+   struct hk_image rt_img = make_clear_test_image(
+      &local_mem, 0x30000000ULL, 0x2000000ULL, 2408, 1506,
+      VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, 1,
+      1);
+   rt_img.va_bind_tracked = true;
+   rt_img.has_va_alias = 0;
+   struct hk_image_view rt_view = make_clear_test_view(
+      &rt_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   const uint64_t zs_bloom = hk_image_att_bloom(&zs_img.vk);
+   assert(zs_bloom != 0 && zs_bloom != UINT64_MAX);
+
+   /* 1. Positive: kept clear-only VDM under GENERAL + non_att_visible=true is
+    * removed from deferred_clear[] and handed to lazy_out while VDM stays live
+    * in control_streams until EndRendering. */
+   {
+      hk_sync_reset(&cmd);
+      struct hk_cs *vdm = record_render(&cmd);
+
+      cmd.state.deferred_clear_count = 1;
+      cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &zs_img,
+         .aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .value = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+         .from_gfx = true,
+         .non_att_visible = true,
+         .vdm_cs = vdm,
+      };
+
+      VkRenderingAttachmentInfo z_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&z_view),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.offset = {0, 0}, .extent = {2408, 1506}},
+         .layerCount = 1,
+         .pDepthAttachment = &z_att,
+         .pStencilAttachment = &s_att,
+      };
+      VkRenderingInfo copy;
+      VkRenderingAttachmentInfo copy_col[HK_MAX_RTS], copy_z, copy_s;
+      struct hk_lazy_clear_vdm_list lazy;
+      const VkRenderingInfo *taken = hk_take_deferred_clears_ex(
+         &cmd, &rp, &copy, copy_col, &copy_z, &copy_s, &lazy);
+      assert(taken == &copy);
+      assert(copy.pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      assert(copy.pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      assert(copy.pDepthAttachment->clearValue.depthStencil.depth == 1.0f);
+      assert(copy.pStencilAttachment->clearValue.depthStencil.stencil == 7);
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(lazy.count == 1 && lazy.vdms[0] == vdm);
+      assert(lazy.bloom == zs_bloom);
+      assert(lazy.zls_store_aspects ==
+             (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+      assert(lazy.any_store);
+      assert(list_length(&cmd.control_streams) == 1);
+
+      /* 2. LOAD_OP_CLEAR overwrite under GENERAL preserves Pass 2 clear value
+       * and queues VDM for lazy drop. */
+      cmd.state.deferred_clear_count = 1;
+      cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &zs_img,
+         .aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .value = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+         .from_gfx = true,
+         .non_att_visible = true,
+         .vdm_cs = vdm,
+      };
+      z_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      z_att.clearValue.depthStencil.depth = 0.25f;
+      s_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      s_att.clearValue.depthStencil.stencil = 3;
+      taken = hk_take_deferred_clears_ex(&cmd, &rp, &copy, copy_col, &copy_z,
+                                         &copy_s, &lazy);
+      assert(taken == &copy);
+      assert(copy.pDepthAttachment->clearValue.depthStencil.depth == 0.25f);
+      assert(copy.pStencilAttachment->clearValue.depthStencil.stencil == 3);
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(lazy.count == 1 && lazy.vdms[0] == vdm);
+
+      /* 3. Negative: ALIAS_BIT, has_va_alias, untracked, feedback-loop layout,
+       * feedback flags, secondary CB, and timestamped VDM all stay DC_KEEP. */
+      z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      s_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      for (unsigned neg = 0; neg < 7; ++neg) {
+         zs_img.vk.create_flags = (neg == 0) ? VK_IMAGE_CREATE_ALIAS_BIT : 0;
+         zs_img.has_va_alias = (neg == 1) ? 1u : 0u;
+         zs_img.va_bind_tracked = (neg != 2);
+         z_att.imageLayout =
+            (neg == 3) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                       : VK_IMAGE_LAYOUT_GENERAL;
+         VkRenderingAttachmentFlagsInfoKHR fb_flags = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+            .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT,
+         };
+         z_att.pNext = (neg == 4) ? &fb_flags : NULL;
+         rp.flags =
+            (neg == 5) ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT
+                       : 0;
+         vdm->timestamp.end.handle = (neg == 6) ? 1u : 0u;
+
+         cmd.state.deferred_clear_count = 1;
+         cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+            .image = &zs_img,
+            .aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+            .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+            .value = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+            .from_gfx = true,
+            .non_att_visible = true,
+            .vdm_cs = vdm,
+         };
+         taken = hk_take_deferred_clears_ex(&cmd, &rp, &copy, copy_col, &copy_z,
+                                            &copy_s, &lazy);
+         assert(taken == &copy);
+         assert(lazy.count == 0);
+         assert(cmd.state.deferred_clear_count == 1);
+      }
+      zs_img.vk.create_flags = 0;
+      zs_img.has_va_alias = 0;
+      zs_img.va_bind_tracked = true;
+      z_att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      z_att.pNext = NULL;
+      rp.flags = 0;
+      vdm->timestamp.end.handle = 0;
+
+      /* 4. Negative: sibling entry sharing the same vdm_cs not absorbed by
+       * Pass 2 demotes the lazy entry back to DC_KEEP. */
+      cmd.state.deferred_clear_count = 2;
+      cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &zs_img,
+         .aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .value = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+         .from_gfx = true,
+         .non_att_visible = true,
+         .vdm_cs = vdm,
+      };
+      cmd.state.deferred_clear[1] = (struct hk_deferred_clear){
+         .image = &rt_img,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .from_gfx = true,
+         .vdm_cs = vdm,
+      };
+      taken = hk_take_deferred_clears_ex(&cmd, &rp, &copy, copy_col, &copy_z,
+                                         &copy_s, &lazy);
+      assert(taken == &copy);
+      assert(lazy.count == 0);
+      assert(cmd.state.deferred_clear_count == 2);
+
+      /* 5. Shared vdm_cs where RT0 is DC_DROP_NOW (strict COLOR_ATTACHMENT)
+       * and Z/S is DC_LAZY (GENERAL): VDM must NOT be dropped eagerly; stays
+       * alive in lazy_out with combined store flags. */
+      VkRenderingAttachmentInfo rt_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&rt_view),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      rp.colorAttachmentCount = 1;
+      rp.pColorAttachments = &rt_att;
+      z_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      s_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      taken = hk_take_deferred_clears_ex(&cmd, &rp, &copy, copy_col, &copy_z,
+                                         &copy_s, &lazy);
+      assert(taken == &copy);
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(lazy.count == 1 && lazy.vdms[0] == vdm);
+      assert(lazy.any_store);
+      assert(list_length(&cmd.control_streams) == 1);
+
+      list_del(&vdm->node);
+      hk_cs_destroy(vdm);
+   }
+
+   /* 6. hk_sync_forget_stream() preserves transitive cross-engine deps
+    * (CDM -> V1 -> V2 and st->req[HK_SYNC_GFX]) when V1 is forgotten. */
+   {
+      hk_sync_reset(&cmd);
+      struct hk_cs *cdm = hk_cs_create(&cmd, true);
+      assert(cdm);
+      list_addtail(&cdm->node, &cmd.control_streams);
+      hk_sync_stream_created(&cmd, cdm, &cmd.current_cs.cs, true);
+      cmd.current_cs.cs = NULL;
+      hk_sync_barrier(&cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+
+      struct hk_cs *v1 = record_render(&cmd);
+      assert(v1->sync.dep[HK_SYNC_CDM].cut == cdm);
+
+      hk_sync_barrier(&cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+
+      struct hk_cs *v2 = record_render(&cmd);
+      hk_sync_vertex_exec(&cmd, v2);
+      assert(v2->sync.dep[HK_SYNC_VDM].cut == v1);
+      assert(v2->sync.dep_ta[HK_SYNC_VDM].cut == v1);
+      v2->sync.dep[HK_SYNC_CDM].cut = NULL;
+      v2->sync.dep_ta[HK_SYNC_CDM].cut = NULL;
+
+      /* Also test a pending barrier in st->req pointing to v1. */
+      const unsigned compute_idx = util_logbase2(HK_SYNC_COMPUTE);
+      hk_sync_barrier(&cmd, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+      cmd.sync.req[compute_idx][HK_SYNC_VDM].cut = v1;
+      cmd.sync.req[compute_idx][HK_SYNC_CDM].cut = NULL;
+
+      /* Forgetting v1 alone must propagate v1->sync.dep[CDM] transitively
+       * into v2->sync.dep, v2->sync.dep_ta, and st->req. */
+      hk_sync_forget_stream(&cmd, v1);
+      list_del(&v1->node);
+      hk_cs_destroy(v1);
+
+      assert(v2->sync.dep[HK_SYNC_VDM].cut == NULL);
+      assert(v2->sync.dep[HK_SYNC_CDM].cut == cdm);
+      assert(v2->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+      assert(v2->sync.dep_ta[HK_SYNC_CDM].cut == cdm);
+      assert(cmd.sync.req[compute_idx][HK_SYNC_VDM].cut == NULL);
+      assert(cmd.sync.req[compute_idx][HK_SYNC_CDM].cut == cdm);
+
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+   }
+
+   list_for_each_entry_safe(struct hk_cs, cs, &pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
 int
 main(void)
 {
@@ -3037,5 +3341,6 @@ main(void)
    test_pass_merge_clear_only_vdm_integration();
    test_local_att_narrowing_and_chaining();
    test_disjoint_multi_clear_accumulation();
+   test_lazy_general_deferred_clear_vdm();
    return 0;
 }
