@@ -43,7 +43,7 @@ struct fake_code_bo {
 };
 
 /* The background compile allocates from its own thread. */
-static struct fake_code_bo fake_code_storage[256];
+static struct fake_code_bo fake_code_storage[512];
 static uint32_t fake_code_next;
 
 static struct agx_bo *
@@ -172,6 +172,25 @@ same_code(const struct hk_linked_shader *a, const struct hk_linked_shader *b)
           !memcmp(a->b.bo->_map, b->b.bo->_map, a->b.size);
 }
 
+struct mono_queue_gate {
+   mtx_t lock;
+   cnd_t cond;
+   bool started;
+   bool release;
+};
+
+static void
+mono_queue_gate_run(void *data, void *gdata, int thread_index)
+{
+   struct mono_queue_gate *gate = data;
+   mtx_lock(&gate->lock);
+   gate->started = true;
+   cnd_broadcast(&gate->cond);
+   while (!gate->release)
+      cnd_wait(&gate->cond, &gate->lock);
+   mtx_unlock(&gate->lock);
+}
+
 static void
 check_blend(struct hk_device *dev, bool blend)
 {
@@ -222,6 +241,53 @@ check_blend(struct hk_device *dev, bool blend)
       if (drawn)
          CHECK(hk_get_fast_linked(dev, hk_fs_variant(api, 1), &key));
       hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   }
+
+   /* Once Tier 1 supersedes a Tier 0 shader, a draw does not queue an
+    * inline-blend compile, and one already in the queue returns early while
+    * leaving the split variant intact. */
+   api = compile_fs(dev);
+   fs = hk_fs_variant(api, 1);
+   prelink(dev, api, blend);
+   split = only_variant(fs);
+   __atomic_store_n(&fs->tier1_superseded, true, __ATOMIC_RELEASE);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   CHECK(!split->mono_on_draw && !split->mono_job);
+   CHECK(only_variant(fs) == split && num_retired(fs) == 0);
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+
+   {
+      struct mono_queue_gate gate = { 0 };
+      CHECK(mtx_init(&gate.lock, mtx_plain) == thrd_success);
+      CHECK(cnd_init(&gate.cond) == thrd_success);
+      struct util_queue_fence gate_fence;
+      util_queue_fence_init(&gate_fence);
+      util_queue_add_job(&dev->fs_mono_queue, &gate, &gate_fence,
+                         mono_queue_gate_run, NULL, 0);
+      mtx_lock(&gate.lock);
+      while (!gate.started)
+         cnd_wait(&gate.cond, &gate.lock);
+      mtx_unlock(&gate.lock);
+
+      api = compile_fs(dev);
+      fs = hk_fs_variant(api, 1);
+      prelink(dev, api, blend);
+      split = only_variant(fs);
+      CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+      CHECK(!split->mono_on_draw && split->mono_job);
+
+      __atomic_store_n(&fs->tier1_superseded, true, __ATOMIC_RELEASE);
+      mtx_lock(&gate.lock);
+      gate.release = true;
+      cnd_broadcast(&gate.cond);
+      mtx_unlock(&gate.lock);
+
+      util_queue_finish(&dev->fs_mono_queue);
+      CHECK(only_variant(fs) == split && num_retired(fs) == 0);
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      util_queue_fence_destroy(&gate_fence);
+      cnd_destroy(&gate.cond);
+      mtx_destroy(&gate.lock);
    }
 }
 
