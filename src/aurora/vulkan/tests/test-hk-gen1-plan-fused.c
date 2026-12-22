@@ -525,7 +525,8 @@ static uint32_t
 phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
 {
    if (phase == 4)
-      return 1;
+      return args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                ? args->leaf_bound : 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE &&
        !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
@@ -705,6 +706,23 @@ alloc_plan_output(struct context *ctx, const struct hk_agx3_as_layout *layout,
    args->output_bvh = out->output_bvh_gpu;
 }
 
+/* Planning leaves the structure to node encoding and the envelope but for the
+ * instance pointer table of a TLAS, which it clears: all of it, and nothing
+ * around it. A plan that failed does not know where the table is. */
+static void
+check_output_bvh(const struct plan_output *out, uint32_t leaf_count,
+                 VkGeometryTypeKHR geom_type)
+{
+   size_t begin = 0, end = 0;
+   if (geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR && !out->state->error) {
+      begin = ((size_t)out->state->next_slot + leaf_count) * 64u;
+      end = begin + (size_t)leaf_count * 16u;
+   }
+   assert(end <= out->output_bvh_bytes);
+   for (size_t i = 0; i < out->output_bvh_bytes; ++i)
+      assert(out->output_bvh[i] == (i >= begin && i < end ? 0 : 0xee));
+}
+
 static void
 test_case(struct context *ctx, uint32_t leaf_count, uint32_t geom_type,
           bool pairs, bool allow_update, bool mixed_opacity,
@@ -801,13 +819,8 @@ test_case(struct context *ctx, uint32_t leaf_count, uint32_t geom_type,
       }
    }
 
-   /* Fused TLAS planning cooperatively zeroes the instance pointer table. */
-   if (geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
-      const uint64_t ptrs =
-         (uint64_t)fused_out.state->next_slot * 64u + (uint64_t)leaf_count * 64u;
-      for (uint32_t i = 0; i < leaf_count * 16u; ++i)
-         assert(fused_out.output_bvh[ptrs + i] == 0);
-   }
+   check_output_bvh(&ref_out, leaf_count, geom_type);
+   check_output_bvh(&fused_out, leaf_count, geom_type);
 
    free(ref_seen);
    free(got_seen);
@@ -1260,6 +1273,7 @@ check_plan(const struct tree *tree, const struct plan_output *out,
    assert(out->envelope->depth == walk.levels);
    assert(out->envelope->end_slot == out->state->next_slot);
    assert(out->envelope->primitive_count == tree->info.leaves);
+   check_output_bvh(out, tree->info.leaves, tree->info.geometry_type);
    for (uint32_t n = 0; n < node_bound && nodes_valid; ++n)
       assert(walk.node_seen[n] || out->nodes[n].job == UINT32_MAX);
    if (reference_by_area(&tree->info) && tree->info.bounds != BOUNDS_UNDEFINED) {
@@ -1385,6 +1399,7 @@ test_reference(struct context *ctx)
          check_plan(&tree, &out, args.node_bound, cases[i].allow_update);
          memset(out.nodes, 0xcc, args.node_bound * sizeof(*out.nodes));
          memset(out.jobs, 0xdd, args.node_bound * sizeof(*out.jobs));
+         memset(out.output_bvh, 0xee, out.output_bvh_bytes);
       }
       run_plan(ctx, false, cases[i].pairs, &args);
       check_plan(&tree, &out, args.node_bound, true);
@@ -1412,6 +1427,37 @@ test_reference(struct context *ctx)
             check_plan(&trees[t], &outs[t], batch[t].node_bound, true);
             free_tree(&trees[t]);
          }
+      }
+   }
+}
+
+/* Above 384 instances the multi-phase planner clears the pointer table in its
+ * last phase. Node encoding follows without another pass over the table, so
+ * every entry has to be clear by then: the memory starts out filled. */
+static void
+test_unfused_instance_pointers(struct context *ctx)
+{
+   static const uint32_t sizes[] = {385, 1000, 4096};
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      for (unsigned fault = 0; fault < 2; ++fault) {
+         ctx->used = 0;
+         struct tree tree;
+         struct hk_agx3_plan_args args;
+         struct plan_output out;
+         make_tree(ctx, &tree, &(struct tree_case){.leaves = sizes[i],
+                      .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                      .shape = SHAPE_RANDOM}, &out, &args);
+         assert(args.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
+         assert(phase_threads(&args, 4) == sizes[i]);
+         if (fault) {
+            struct vk_ir_box_node *box =
+               (struct vk_ir_box_node *)(tree.ir + args.root_offset);
+            box[tree.internal_count - 1].children[0] += 16;
+         }
+         run_plan(ctx, false, false, &args);
+         assert(!out.state->error == !fault);
+         check_output_bvh(&out, sizes[i], VK_GEOMETRY_TYPE_INSTANCES_KHR);
+         free_tree(&tree);
       }
    }
 }
@@ -1778,6 +1824,7 @@ main(void)
    test_case(&ctx, 384, VK_GEOMETRY_TYPE_INSTANCES_KHR, false, true, false,
              false);
    test_reference(&ctx);
+   test_unfused_instance_pointers(&ctx);
    test_negative_controls(&ctx);
    test_envelope(&ctx, VK_GEOMETRY_TYPE_TRIANGLES_KHR);
    test_envelope(&ctx, VK_GEOMETRY_TYPE_INSTANCES_KHR);

@@ -762,7 +762,7 @@ struct hk_agx3_envelope_args {
    uint32_t build_flags;
    uint32_t node_bound;
    uint32_t keep_retained;
-   /* A refit: the prepare phase cleared the instance pointers already. */
+   /* Nonzero if the instance pointers are clear already: planning does that. */
    uint32_t refit;
 };
 
