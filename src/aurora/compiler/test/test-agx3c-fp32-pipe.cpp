@@ -377,7 +377,7 @@ class RandomPrograms : public Fp32Pipe {
       return (state >> 4) % n;
    }
 
-   nir_def *uniform(unsigned i)
+   nir_def *uniform(int i)
    {
       return nir_load_preamble(&b, 1, 32, .base = i * 2);
    }
