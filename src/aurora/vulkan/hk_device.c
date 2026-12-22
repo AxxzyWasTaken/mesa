@@ -1630,7 +1630,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * large NIR and the caller can prepare another while the queue drains.
     * Never invoke application allocation callbacks from these threads.
     * Only spin up the pool on chips that compile per-raygen kernels when
-    * VK_KHR_ray_tracing_pipeline is enabled; default scales by system RAM
+    * VK_KHR_ray_tracing_pipeline is enabled; the count scales by system RAM
     * (10/8/4/2/1 workers for >=96/48/24/12/<12 GiB) so high-memory Macs
     * compile multi-raygen pipelines fast without exhausting RAM on 16 GiB
     * machines. */
@@ -1638,24 +1638,19 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        agx_chip_is_admitted(dev->dev.chip) &&
        !agx_chip_is_agx3d(dev->dev.chip) &&
        dev->vk.alloc.pfnAllocation == vk_default_allocator()->pfnAllocation) {
-      const int64_t rt_threads_opt =
-         debug_get_num_option("HK_RT_COMPILE_THREADS", -1);
-      unsigned default_workers = 1;
+      unsigned workers = 1;
       uint64_t total_ram_B = 0;
       if (os_get_total_physical_memory(&total_ram_B)) {
          if (total_ram_B >= (96ull << 30))
-            default_workers = 10;
+            workers = 10;
          else if (total_ram_B >= (48ull << 30))
-            default_workers = 8;
+            workers = 8;
          else if (total_ram_B >= (24ull << 30))
-            default_workers = 4;
+            workers = 4;
          else if (total_ram_B >= (12ull << 30))
-            default_workers = 2;
+            workers = 2;
       }
-      const unsigned req_workers =
-         rt_threads_opt < 0 ? default_workers
-                            : (unsigned)CLAMP(rt_threads_opt, 0, 16);
-      const unsigned workers = MIN2(util_get_cpu_caps()->nr_cpus, req_workers);
+      workers = MIN2(util_get_cpu_caps()->nr_cpus, workers);
       if (workers > 1)
          dev->rt_compile_queue_ok = util_queue_init(
             &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
