@@ -8476,9 +8476,8 @@ void hk_agx3_multi_draw_ioto_finish(struct hk_cmd_buffer *cmd,
                                     uint64_t draw_params, uint64_t draw_id_ptr);
 
 void hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                                 uint16_t draw_id, struct agx_draw draw,
-                                 bool needs_idx_robust, bool geom, bool tess,
-                                 bool adj);
+                                 struct agx_draw draw, bool needs_idx_robust,
+                                 bool geom, bool tess, bool adj);
 
 bool hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,

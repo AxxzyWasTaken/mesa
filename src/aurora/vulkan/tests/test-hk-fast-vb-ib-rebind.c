@@ -15,6 +15,8 @@
  *   5. Vertex-pulling VS (attribs_read == 0) zero-upload no-op.
  *   6. Declines (FS / general-root VS HK_ROOT_READS_VERTEX_INPUT, legacy
  *      unaligned VB transition) and atomic rollback on main-uploader exhaustion.
+ *   7. vkCmdDrawMulti[Indexed]EXT emits the stream of one vkCmdDraw[Indexed]
+ *      per element.
  */
 
 #undef NDEBUG
@@ -25,6 +27,7 @@
 
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_helpers.h"
+#include "aurora/lib/agx_vdm_hal200_direct_draw_core.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -732,10 +735,92 @@ test_vb_rebinds_and_rollback(void)
    printf("PASS test_vb_rebinds_and_rollback\n");
 }
 
+static void
+test_multi_draw(enum agx_chip chip, bool indexed, bool shared_offset,
+                bool restart_record)
+{
+   /* VkMultiDrawInfoEXT is a prefix of VkMultiDrawIndexedInfoEXT. The padding
+    * makes the stride differ from either; one element is empty. */
+   static const struct {
+      VkMultiDrawIndexedInfoEXT info;
+      uint32_t pad;
+   } el[] = {
+      {{0, 9, 0}, ~0u},  {{6, 0, 9}, ~0u},     {{3, 6, -4}, ~0u},
+      {{0, 3, 0}, ~0u},  {{12, 9, 1000}, ~0u}, {{509, 3, 7}, ~0u},
+   };
+   const int32_t offset = -11;
+   const struct hk_addr_range ib = {.addr = UINT64_C(0x5110000002),
+                                    .range = 1024};
+   static struct test_fixture f[2];
+
+   for (unsigned multi = 0; multi < 2; ++multi) {
+      fixture_init(&f[multi]);
+      f[multi].pdev.dev.chip = chip;
+      f[multi].dev.dev.chip = chip;
+      struct hk_cs *cs = &f[multi].cs;
+      /* An empty stream could defer the draw to FS2CS. */
+      cs->stats.cmds = 1;
+      cs->g17p_primitive_bound = 0;
+      arm_fast_for_test(&f[multi], AGX_INDEX_SIZE_U16, ib,
+                        agx_chip_native_agx3(chip));
+
+      struct hk_agx3_direct_draw_fast *fast =
+         &f[multi].cmd.state.gfx.direct_draw_fast;
+      fast->indexed = indexed;
+      fast->emit_restart_record = restart_record;
+      if (!indexed)
+         fast->draw_header_word = (AGX_VDM_HAL200_DIRECT_DRAW_OPCODE << 16) |
+                                  (AGX_PRIMITIVE_TRIANGLES << 8);
+
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f[multi].cmd);
+      if (multi && indexed) {
+         hk_CmdDrawMultiIndexedEXT(cb, ARRAY_SIZE(el), &el[0].info, 2, 5,
+                                   sizeof(el[0]),
+                                   shared_offset ? &offset : NULL);
+      } else if (multi) {
+         hk_CmdDrawMultiEXT(cb, ARRAY_SIZE(el),
+                            (const VkMultiDrawInfoEXT *)&el[0].info, 2, 5,
+                            sizeof(el[0]));
+      } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(el); ++i) {
+            const VkMultiDrawIndexedInfoEXT d = el[i].info;
+            if (indexed)
+               hk_CmdDrawIndexed(cb, d.indexCount, 2, d.firstIndex,
+                                 shared_offset ? offset : d.vertexOffset, 5);
+            else
+               hk_CmdDraw(cb, d.indexCount, 2, d.firstIndex, 5);
+         }
+      }
+
+      CHECK(fast->valid && fast->arm_state == HK_AGX3_ARM_USED);
+      CHECK(cs->stats.calls == ARRAY_SIZE(el) - 1);
+      CHECK(cs->stats.cmds == ARRAY_SIZE(el));
+   }
+
+   const size_t size_B = (uint8_t *)f[0].cs.current - f[0].vdm_buf;
+   CHECK(size_B > 0);
+   CHECK((size_t)((uint8_t *)f[1].cs.current - f[1].vdm_buf) == size_B);
+   CHECK(memcmp(f[0].vdm_buf, f[1].vdm_buf, size_B) == 0);
+   CHECK(f[0].cs.g17p_primitive_bound == f[1].cs.g17p_primitive_bound);
+
+   fixture_fini(&f[0]);
+   fixture_fini(&f[1]);
+}
+
 int
 main(void)
 {
    test_ib_rebinds();
    test_vb_rebinds_and_rollback();
+
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      test_multi_draw(chips[c], false, false, false);
+      test_multi_draw(chips[c], true, false, false);
+      test_multi_draw(chips[c], true, true, false);
+      if (agx_chip_native_agx3(chips[c]))
+         test_multi_draw(chips[c], true, false, true);
+   }
    return 0;
 }

@@ -315,6 +315,34 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Direct multi-draws write their Index Lists on the CPU, so the static stream
+  # checks of HAL200 and M5 see every one of them.
+  foreach chip : ['g17p', 't6041', 'g17s-kernel']
+    test(
+      'hk-' + chip + '-direct-multi-stream',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        g17p_vulkan_indirect_multi,
+        '--shim',
+        '--direct-only',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_MESA_DEBUG=verify',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ] + (chip == 'g17s-kernel'
+           ? ['ASAHI_SHIM_M5_EXPECT_VALID=1']
+           : [
+               'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+               'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+             ]),
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Static G17P VDM stream validation on the CPU-encoded non-indexed multi-draw
   # indirect cases (bind-tail elision, dynamic relocs, and VDM chunk rollover).
   # Indexed robust-batch slots are written by libagx_draw_robust_index_batch on

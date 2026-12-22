@@ -26287,9 +26287,8 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
  * constants and dynamic UBO offsets always fall back to hk_draw_impl(). */
 ATTRIBUTE_NOINLINE void
 hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                             uint16_t draw_id, struct agx_draw draw,
-                             bool needs_idx_robust, bool geom, bool tess,
-                             bool adj)
+                             struct agx_draw draw, bool needs_idx_robust,
+                             bool geom, bool tess, bool adj)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -26306,8 +26305,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool is_hal300 = agx_chip_hal300_path(chip);
    const bool needs_bind_tail_on_vdm_update = false;
    if ((!is_native_agx3 && !is_hal300) || cmd->in_meta || dev->frame_anatomy ||
-       draw_id != 0 || agx_is_indirect(draw.b) || needs_idx_robust ||
-       geom || tess || adj ||
+       agx_is_indirect(draw.b) || needs_idx_robust || geom || tess || adj ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] || gfx->shaders[MESA_SHADER_MESH] ||
        gfx->render.view_mask || hk_attachmentless_render(cs) ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
@@ -27837,11 +27835,17 @@ fail_ppp_rollback:
    return false;
 }
 
-static inline void
-hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                                uint8_t *out, uint32_t count0, uint32_t count1)
+/* What a cached draw's record may take, its restart State Update included. */
+#define HK_AGX3_FAST_DRAW_MAX_B         32
+#define HK_AGX3_FAST_DRAW_INDEXED_MAX_B 48
+
+/* Shared by the single and the multi-draw emitters. Always inlined: a second
+ * caller must not cost vkCmdDraw() a function call per draw. */
+static ALWAYS_INLINE void
+hk_agx3_fast_direct_draw_note_primitives(struct hk_cmd_buffer *cmd,
+                                         struct hk_cs *cs, uint32_t count0,
+                                         uint32_t count1)
 {
-   cs->current = out;
    if (unlikely(cs->g17p_primitive_bound <= 4)) {
       struct agx_draw tmp = {.b = agx_3d(count0, count1, 1)};
       const uint64_t bound = hk_draw_primitive_bound(cmd, &tmp);
@@ -27850,15 +27854,91 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             ? UINT64_MAX
             : cs->g17p_primitive_bound + bound;
    }
-   cs->stats.calls++;
-   cs->stats.cmds++;
-   cmd->state.gfx.direct_draw_fast.arm_state = HK_AGX3_ARM_USED;
-   if (unlikely(hk_attachmentless_render(cs)))
-      hk_note_attachmentless_draws(cmd, cs, 1);
-   hk_upload_stat(cmd, draws, 1);
 }
 
-static __attribute__((hot)) bool
+static ALWAYS_INLINE void
+hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                uint8_t *out, uint32_t draws)
+{
+   cs->current = out;
+   cs->stats.calls += draws;
+   cs->stats.cmds += draws;
+   cmd->state.gfx.direct_draw_fast.arm_state = HK_AGX3_ARM_USED;
+   if (unlikely(hk_attachmentless_render(cs)))
+      hk_note_attachmentless_draws(cmd, cs, draws);
+   hk_upload_stat(cmd, draws, draws);
+}
+
+static ALWAYS_INLINE uint8_t *
+hk_agx3_fast_direct_draw_record(const struct hk_agx3_direct_draw_fast *fast,
+                                enum agx_chip record_chip, uint8_t *out,
+                                uint32_t vertexCount, uint32_t instanceCount,
+                                uint32_t firstVertex)
+{
+   if (fast->is_native_agx3) {
+      const uint32_t w[4] = {
+         fast->draw_header_word,
+         vertexCount,
+         instanceCount,
+         firstVertex,
+      };
+      memcpy(out, w, sizeof(w));
+      return out + sizeof(w);
+   }
+
+   const struct agx_draw draw = {
+      .b = agx_3d(vertexCount, instanceCount, 1),
+      .start = firstVertex,
+   };
+   return (uint8_t *)agx_vdm_draw((uint32_t *)out, record_chip, draw,
+                                  (enum agx_primitive)fast->topology, 0);
+}
+
+/* The draw's index range must lie inside the cached index buffer. */
+static ALWAYS_INLINE uint8_t *
+hk_agx3_fast_direct_draw_indexed_record(
+   const struct hk_agx3_direct_draw_fast *fast, enum agx_chip record_chip,
+   struct hk_cs *cs, bool emit_restart, uint8_t *out, uint32_t indexCount,
+   uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset)
+{
+   const struct hk_addr_range ib_buf = fast->index_buffer;
+   if (fast->is_native_agx3) {
+      const uint64_t offset_B =
+         (uint64_t)firstIndex * agx_index_size_to_B(fast->index_size);
+      const uint64_t ib = ib_buf.addr + offset_B;
+      const uint64_t rem_B = ib_buf.range - offset_B;
+      const uint64_t max_dwords_B = (uint64_t)UINT32_MAX * 4;
+      const uint64_t dwords =
+         rem_B >= max_dwords_B ? (uint64_t)UINT32_MAX
+                               : (rem_B + (ib & 3) + 3) >> 2;
+      /* Store into the stream directly: this runs for every draw, and a staged
+       * copy of the record measured slower. */
+      uint32_t *w = (uint32_t *)out;
+      if (emit_restart) {
+         *w++ = UINT32_C(0x40000001);
+         *w++ = fast->restart_index;
+         cs->restart_index = fast->restart_index;
+         cs->restart_index_set = true;
+      }
+      *w++ = fast->draw_header_word | (uint32_t)((ib >> 32) & 0xff);
+      *w++ = (uint32_t)ib;
+      *w++ = indexCount;
+      *w++ = instanceCount;
+      *w++ = (uint32_t)vertexOffset;
+      *w++ = (uint32_t)((dwords > UINT32_MAX ? UINT32_MAX : dwords) - 1);
+      *w++ = (uint32_t)((ib >> 40) & 0xff);
+      return (uint8_t *)w;
+   }
+
+   const struct agx_draw draw = agx_draw_indexed(
+      indexCount, instanceCount, firstIndex, vertexOffset, 0, ib_buf.addr,
+      ib_buf.range, fast->index_size, fast->restart_enable);
+   return (uint8_t *)agx_vdm_draw((uint32_t *)out, record_chip, draw,
+                                  (enum agx_primitive)fast->topology,
+                                  fast->restart_index);
+}
+
+static ALWAYS_INLINE bool
 hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
                              uint32_t instanceCount, uint32_t firstVertex,
                              uint32_t firstInstance)
@@ -27869,31 +27949,16 @@ hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
    struct hk_agx3_direct_draw_fast *fast = &cmd->state.gfx.direct_draw_fast;
    uint8_t *out;
    if (!hk_agx3_fast_direct_draw_begin(cmd, false, firstVertex, firstInstance,
-                                       32, &out))
+                                       HK_AGX3_FAST_DRAW_MAX_B, &out))
       return false;
 
-   if (fast->is_native_agx3) {
-      uint32_t w[4] = {
-         fast->draw_header_word,
-         vertexCount,
-         instanceCount,
-         firstVertex,
-      };
-      memcpy(out, w, sizeof(w));
-      out += sizeof(w);
-   } else {
-      struct agx_draw draw = {
-         .b = agx_3d(vertexCount, instanceCount, 1),
-         .start = firstVertex,
-      };
-      out = (uint8_t *)agx_vdm_draw(
-         (uint32_t *)out,
-         agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip),
-         draw, (enum agx_primitive)fast->topology, 0);
-   }
-
-   hk_agx3_fast_direct_draw_finish(cmd, fast->cs, out, vertexCount,
-                                   instanceCount);
+   out = hk_agx3_fast_direct_draw_record(
+      fast,
+      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip), out,
+      vertexCount, instanceCount, firstVertex);
+   hk_agx3_fast_direct_draw_note_primitives(cmd, fast->cs, vertexCount,
+                                            instanceCount);
+   hk_agx3_fast_direct_draw_finish(cmd, fast->cs, out, 1);
    return true;
 }
 
@@ -27945,7 +28010,6 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
    if (unlikely(cs != fast->cs))
       return false;
 
-   struct agx_draw m5_draw = {0};
    uint32_t new_restart_index = fast->restart_index;
    bool emit_restart = fast->emit_restart_record;
    if (fast->is_native_agx3) {
@@ -27966,20 +28030,22 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
                    (!cs->restart_index_set ||
                     cs->restart_index != fast->restart_index)))
          return false;
-      m5_draw = agx_draw_indexed(indexCount, instanceCount, firstIndex,
-                                 vertexOffset, 0, ib_buf.addr, ib_buf.range,
-                                 new_index_size, fast->restart_enable);
-      if (unlikely(ib_changed &&
-                   !agx_vdm_draw_supported(
-                      agx_vdm_index_list_record_chip(
-                         hk_cmd_buffer_device(cmd)->dev.chip),
-                      m5_draw, (enum agx_primitive)fast->topology)))
-         return false;
+      if (unlikely(ib_changed)) {
+         const struct agx_draw draw = agx_draw_indexed(
+            indexCount, instanceCount, firstIndex, vertexOffset, 0,
+            ib_buf.addr, ib_buf.range, new_index_size, fast->restart_enable);
+         if (!agx_vdm_draw_supported(
+                agx_vdm_index_list_record_chip(
+                   hk_cmd_buffer_device(cmd)->dev.chip),
+                draw, (enum agx_primitive)fast->topology))
+            return false;
+      }
    }
 
    uint8_t *out;
    if (!hk_agx3_fast_direct_draw_begin(cmd, true, (uint32_t)vertexOffset,
-                                       firstInstance, 48, &out))
+                                       firstInstance,
+                                       HK_AGX3_FAST_DRAW_INDEXED_MAX_B, &out))
       return false;
 
    if (unlikely(ib_changed))
@@ -27996,41 +28062,105 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (fast->is_native_agx3) {
-      const uint64_t ib = ib_buf.addr + offset_B;
-      const uint64_t rem_B = range_B - offset_B;
-      const uint64_t max_dwords_B = (uint64_t)UINT32_MAX * 4;
-      const uint64_t dwords =
-         rem_B >= max_dwords_B ? (uint64_t)UINT32_MAX
-                               : (rem_B + (ib & 3) + 3) >> 2;
-      uint32_t w[9];
-      unsigned n = 0;
-      if (unlikely(emit_restart)) {
-         w[n++] = UINT32_C(0x40000001);
-         w[n++] = fast->restart_index;
-         cs->restart_index = fast->restart_index;
-         cs->restart_index_set = true;
-      }
-      w[n++] = fast->draw_header_word | (uint32_t)((ib >> 32) & 0xff);
-      w[n++] = (uint32_t)ib;
-      w[n++] = indexCount;
-      w[n++] = instanceCount;
-      w[n++] = (uint32_t)vertexOffset;
-      w[n++] = (uint32_t)((dwords > UINT32_MAX ? UINT32_MAX : dwords) - 1);
-      w[n++] = (uint32_t)((ib >> 40) & 0xff);
-      memcpy(out, w, n * sizeof(uint32_t));
-      out += n * sizeof(uint32_t);
-   } else {
-      m5_draw.restart = fast->restart_enable;
-      out = (uint8_t *)agx_vdm_draw(
-         (uint32_t *)out,
-         agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip),
-         m5_draw, (enum agx_primitive)fast->topology, fast->restart_index);
+   out = hk_agx3_fast_direct_draw_indexed_record(
+      fast,
+      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip), cs,
+      emit_restart, out, indexCount, instanceCount, firstIndex, vertexOffset);
+   hk_agx3_fast_direct_draw_note_primitives(cmd, cs, indexCount,
+                                            instanceCount);
+   hk_agx3_fast_direct_draw_finish(cmd, cs, out, 1);
+   return true;
+}
+
+/* Once one element of a multi-draw went out through the cached emitter, the
+ * stream holds the state every later element needs, and nothing can change it
+ * between two elements: what is left of each is its Index List. The two
+ * functions below emit those records up to the first element that needs more
+ * (new draw parameters, an index range outside the binding, or a new chunk),
+ * which the caller sends through the single-draw path. They return the number
+ * of elements they consumed, empty ones included. */
+static __attribute__((hot)) uint32_t
+hk_agx3_fast_multi_draw_rest(struct hk_cmd_buffer *cmd, const uint8_t *info,
+                             uint32_t count, uint32_t stride,
+                             uint32_t instanceCount)
+{
+   const struct hk_agx3_direct_draw_fast *fast =
+      &cmd->state.gfx.direct_draw_fast;
+   const enum agx_chip record_chip =
+      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip);
+   struct hk_cs *cs = fast->cs;
+   uint8_t *out = cs->current;
+   uint32_t draws = 0, i;
+
+   for (i = 0; i < count; ++i, info += stride) {
+      const VkMultiDrawInfoEXT *el = (const void *)info;
+      if (!el->vertexCount)
+         continue;
+
+      if (unlikely((fast->uses_base_param &&
+                    el->firstVertex != fast->last_base_vertex) ||
+                   !hk_cs_space_fits((size_t)((uint8_t *)cs->end - out),
+                                     HK_AGX3_FAST_DRAW_MAX_B,
+                                     AGX_VDM_STREAM_LINK_LENGTH)))
+         break;
+
+      out = hk_agx3_fast_direct_draw_record(fast, record_chip, out,
+                                            el->vertexCount, instanceCount,
+                                            el->firstVertex);
+      hk_agx3_fast_direct_draw_note_primitives(cmd, cs, el->vertexCount,
+                                               instanceCount);
+      draws++;
    }
 
-   hk_agx3_fast_direct_draw_finish(cmd, fast->cs, out, indexCount,
-                                   instanceCount);
-   return true;
+   if (draws)
+      hk_agx3_fast_direct_draw_finish(cmd, cs, out, draws);
+   return i;
+}
+
+static __attribute__((hot)) uint32_t
+hk_agx3_fast_multi_draw_indexed_rest(struct hk_cmd_buffer *cmd,
+                                     const uint8_t *info, uint32_t count,
+                                     uint32_t stride, uint32_t instanceCount,
+                                     const int32_t *pVertexOffset)
+{
+   const struct hk_agx3_direct_draw_fast *fast =
+      &cmd->state.gfx.direct_draw_fast;
+   const enum agx_chip record_chip =
+      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip);
+   const unsigned index_size_B = agx_index_size_to_B(fast->index_size);
+   const uint64_t range_B = fast->index_buffer.range;
+   struct hk_cs *cs = fast->cs;
+   uint8_t *out = cs->current;
+   uint32_t draws = 0, i;
+
+   for (i = 0; i < count; ++i, info += stride) {
+      const VkMultiDrawIndexedInfoEXT *el = (const void *)info;
+      if (!el->indexCount)
+         continue;
+
+      const int32_t vertex_offset =
+         pVertexOffset ? *pVertexOffset : el->vertexOffset;
+      const uint64_t offset_B = (uint64_t)el->firstIndex * index_size_B;
+      const uint64_t count_B = (uint64_t)el->indexCount * index_size_B;
+      if (unlikely(offset_B >= range_B || count_B > range_B - offset_B ||
+                   (fast->uses_base_param &&
+                    (uint32_t)vertex_offset != fast->last_base_vertex) ||
+                   !hk_cs_space_fits((size_t)((uint8_t *)cs->end - out),
+                                     HK_AGX3_FAST_DRAW_INDEXED_MAX_B,
+                                     AGX_VDM_STREAM_LINK_LENGTH)))
+         break;
+
+      out = hk_agx3_fast_direct_draw_indexed_record(
+         fast, record_chip, cs, fast->emit_restart_record, out, el->indexCount,
+         instanceCount, el->firstIndex, vertex_offset);
+      hk_agx3_fast_direct_draw_note_primitives(cmd, cs, el->indexCount,
+                                               instanceCount);
+      draws++;
+   }
+
+   if (draws)
+      hk_agx3_fast_direct_draw_finish(cmd, cs, out, draws);
+   return i;
 }
 
 static bool
@@ -28582,13 +28712,15 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       }
       cs->stats.cmds++;
 
-      if (draw_id == 0 && !agx_is_indirect(draw.b) &&
+      /* Any element of a multi-draw may arm: a vertex shader that reads the
+       * draw index is refused, and no other state depends on it. */
+      if (!agx_is_indirect(draw.b) &&
           cmd->state.gfx.linked[MESA_SHADER_VERTEX] !=
              cmd->state.gfx.direct_draw_fast.unsupported_linked_vs &&
           hk_agx3_direct_draw_fast_should_arm(
              &cmd->state.gfx.direct_draw_fast))
-         hk_agx3_arm_direct_draw_fast(cmd, cs, draw_id, draw, needs_idx_robust,
-                                      geom, tess, adj);
+         hk_agx3_arm_direct_draw_fast(cmd, cs, draw, needs_idx_robust, geom,
+                                      tess, adj);
    }
 }
 
@@ -29799,17 +29931,32 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   for (unsigned i = 0; i < drawCount; ++i) {
-      if (pVertexInfo->vertexCount) {
-         struct agx_draw draw = {
-            .b = agx_3d(pVertexInfo->vertexCount, instanceCount, 1),
-            .start = pVertexInfo->firstVertex,
-            .start_instance = firstInstance,
-         };
+   for (uint32_t i = 0; i < drawCount;) {
+      uint32_t done = 1;
 
-         hk_draw(cmd, i, draw);
+      if (pVertexInfo->vertexCount) {
+         hk_fs2cs_flush_pending(cmd);
+         hk_fs2cs_end_deferred_cdm(cmd);
+
+         if (likely(!HK_TEST_INDIRECTS &&
+                    hk_agx3_try_fast_direct_draw(
+                       cmd, pVertexInfo->vertexCount, instanceCount,
+                       pVertexInfo->firstVertex, firstInstance))) {
+            done += hk_agx3_fast_multi_draw_rest(
+               cmd, (const uint8_t *)pVertexInfo + stride, drawCount - i - 1,
+               stride, instanceCount);
+         } else {
+            const struct agx_draw draw = {
+               .b = agx_3d(pVertexInfo->vertexCount, instanceCount, 1),
+               .start = pVertexInfo->firstVertex,
+               .start_instance = firstInstance,
+            };
+            hk_draw(cmd, i, draw);
+         }
       }
-      pVertexInfo = ((void *)pVertexInfo) + stride;
+
+      i += done;
+      pVertexInfo = ((void *)pVertexInfo) + (size_t)done * stride;
    }
 }
 
@@ -29902,19 +30049,34 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (!drawCount || !instanceCount)
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const struct hk_agx3_direct_draw_fast *fast =
+      &cmd->state.gfx.direct_draw_fast;
 
-   for (unsigned i = 0; i < drawCount; ++i) {
+   for (uint32_t i = 0; i < drawCount;) {
+      uint32_t done = 1;
+
       if (pIndexInfo->indexCount || (HK_TEST_INDIRECTS && i == 0)) {
          hk_fs2cs_flush_pending(cmd);
          hk_fs2cs_end_deferred_cdm(cmd);
          const int32_t vertex_offset =
             pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
 
-         hk_draw_indexed(commandBuffer, i, pIndexInfo->indexCount, instanceCount,
-                         pIndexInfo->firstIndex, vertex_offset, firstInstance);
+         if (!HK_TEST_INDIRECTS && fast->valid && fast->indexed &&
+             hk_agx3_try_fast_direct_draw_indexed(
+                cmd, pIndexInfo->indexCount, instanceCount,
+                pIndexInfo->firstIndex, vertex_offset, firstInstance)) {
+            done += hk_agx3_fast_multi_draw_indexed_rest(
+               cmd, (const uint8_t *)pIndexInfo + stride, drawCount - i - 1,
+               stride, instanceCount, pVertexOffset);
+         } else {
+            hk_draw_indexed(commandBuffer, i, pIndexInfo->indexCount,
+                            instanceCount, pIndexInfo->firstIndex,
+                            vertex_offset, firstInstance);
+         }
       }
 
-      pIndexInfo = ((void *)pIndexInfo) + stride;
+      i += done;
+      pIndexInfo = ((void *)pIndexInfo) + (size_t)done * stride;
    }
 }
 

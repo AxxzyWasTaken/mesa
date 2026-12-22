@@ -2727,21 +2727,21 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
       gfx->index.size, true);
 
    /* Must not arm before the stream holds the active restart index. */
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(!fast->valid);
 
    cs->restart_index_set = true;
    cs->restart_index = 0x1234;
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(!fast->valid);
 
    cs->restart_index = UINT16_MAX;
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(!fast->valid);
    vk_dynamic_graphics_state_clear_dirty(dyn);
 
-   hk_agx3_arm_direct_draw_fast(cmd, cs, 0, draw, false, false, false, false);
+   hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(fast->valid && fast->indexed && !fast->emit_restart_record &&
          !fast->needs_bind_tail_on_vdm_update);
    CHECK(fast->push_bypass_ready);

@@ -12,6 +12,10 @@
  *   - Non-standard strides, empty draws (empty_draw_jump), edge counts 0..3,
  *     and 2048-draw loops that cross multiple 64 KiB VDM chunks and trigger
  *     Ioto arena growth.
+ *   - vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT, alone and mixed with
+ *     vkCmdDraw, with every vertex shader above, a shared vertex offset, empty
+ *     draws and index ranges past the end of the binding. --direct-only runs
+ *     just these.
  *
  * Pass --shim under asahi_noop_drm_shim to validate command streams without
  * GPU readback; omit --shim on hardware to verify every rendered pixel.
@@ -324,6 +328,50 @@ record_draws(VkCommandBuffer cmd, void *opaque)
    }
 }
 
+struct direct_ctx {
+   VkPipeline pipe;
+   VkBuffer index_buf;
+   /* VkMultiDrawInfoEXT is a prefix of VkMultiDrawIndexedInfoEXT. */
+   const VkMultiDrawIndexedInfoEXT *info;
+   uint32_t draw_count;
+   uint32_t draws_per_call;
+   uint32_t first_instance; /* of the first call, one more for each later one */
+   const int32_t *vertex_offset;
+   unsigned repeat;
+   bool indexed;
+   bool mixed; /* the last draw of a call is a vkCmdDraw */
+   PFN_vkCmdDrawMultiEXT draw_multi;
+   PFN_vkCmdDrawMultiIndexedEXT draw_multi_indexed;
+};
+
+static void
+record_direct(VkCommandBuffer cmd, void *opaque)
+{
+   const struct direct_ctx *c = opaque;
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipe);
+   if (c->indexed)
+      vkCmdBindIndexBuffer(cmd, c->index_buf, 0, VK_INDEX_TYPE_UINT32);
+
+   for (unsigned r = 0; r < c->repeat; ++r) {
+      uint32_t instance = c->first_instance;
+      for (uint32_t d = 0; d < c->draw_count; d += c->draws_per_call) {
+         const VkMultiDrawIndexedInfoEXT *info = &c->info[d];
+         const uint32_t n = c->draws_per_call - (c->mixed ? 1 : 0);
+         if (c->indexed) {
+            c->draw_multi_indexed(cmd, n, info, 1, instance, sizeof(*info),
+                                  c->vertex_offset);
+         } else {
+            c->draw_multi(cmd, n, (const VkMultiDrawInfoEXT *)info, 1,
+                          instance, sizeof(*info));
+         }
+         if (c->mixed)
+            vkCmdDraw(cmd, info[n].indexCount, 1, info[n].firstIndex,
+                      instance);
+         instance++;
+      }
+   }
+}
+
 static void
 verify_plain_center(const char *label, const uint32_t *px, bool drawn)
 {
@@ -338,9 +386,10 @@ verify_plain_center(const char *label, const uint32_t *px, bool drawn)
 }
 
 static void
-verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
-              uint32_t inst_base, uint32_t vtx_mod, uint32_t empty_mod,
-              uint32_t tag)
+verify_pixels_step(const char *label, const uint32_t *px,
+                   uint32_t active_draws, uint32_t inst_base,
+                   uint32_t inst_step, uint32_t vtx_mod, uint32_t empty_mod,
+                   uint32_t tag)
 {
    for (uint32_t d = 0; d < IMG_W * IMG_H; ++d) {
       const uint32_t *got = px + 4 * d;
@@ -348,7 +397,7 @@ verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
       uint32_t exp[4] = {0, 0, 0, 0};
       if (drawn) {
          exp[0] = d;
-         exp[1] = inst_base + d;
+         exp[1] = inst_base + d * inst_step;
          exp[2] = d % vtx_mod;
          exp[3] = tag;
       }
@@ -361,6 +410,15 @@ verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
          exit(1);
       }
    }
+}
+
+static void
+verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
+              uint32_t inst_base, uint32_t vtx_mod, uint32_t empty_mod,
+              uint32_t tag)
+{
+   verify_pixels_step(label, px, active_draws, inst_base, 1, vtx_mod,
+                      empty_mod, tag);
 }
 
 /* Reuse the same recording while the GPU-visible count moves across chunk
@@ -385,7 +443,7 @@ verify_count_replay(VkQueue queue, VkCommandBuffer cmd, uint32_t *count,
 
 static void
 run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
-          bool shim, bool non_indexed_only)
+          bool shim, bool non_indexed_only, bool direct_only)
 {
    /* The static stream check follows VDM links, but the no-op shim cannot
     * execute the compute kernel that fills their targets for GPU-built
@@ -401,8 +459,13 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       .queueCount = 1,
       .pQueuePriorities = &prio,
    };
+   VkPhysicalDeviceMultiDrawFeaturesEXT multi_draw = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT,
+      .multiDraw = VK_TRUE,
+   };
    VkPhysicalDeviceVulkan12Features vk12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &multi_draw,
       .drawIndirectCount = VK_TRUE,
    };
    VkPhysicalDeviceVulkan11Features vk11 = {
@@ -421,6 +484,9 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       .pNext = &vk11,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = 1,
+      .ppEnabledExtensionNames =
+         (const char *[]){VK_EXT_MULTI_DRAW_EXTENSION_NAME},
       .pEnabledFeatures = &feats,
    };
    VkDevice dev = VK_NULL_HANDLE;
@@ -521,6 +587,8 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       make_shader(dev, vs_plain_spv, sizeof(vs_plain_spv));
    VkShaderModule sm_base =
       make_shader(dev, vs_base_param_spv, sizeof(vs_base_param_spv));
+   VkShaderModule sm_vertex_index =
+      make_shader(dev, vs_vertex_index_spv, sizeof(vs_vertex_index_spv));
    VkShaderModule sm_draw_id =
       make_shader(dev, vs_draw_id_spv, sizeof(vs_draw_id_spv));
    VkShaderModule sm_fs =
@@ -530,6 +598,9 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
                                          VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
    VkPipeline pipe_base = make_pipeline(dev, rp, pl, sm_base, sm_fs,
                                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   VkPipeline pipe_vertex_index =
+      make_pipeline(dev, rp, pl, sm_vertex_index, sm_fs,
+                    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
    VkPipeline pipe_draw_id = make_pipeline(dev, rp, pl, sm_draw_id, sm_fs,
                                            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
@@ -566,6 +637,119 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       create_host_buf(dev, &mp, sizeof(uint32_t),
                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
    *(uint32_t *)count_buf.map = INDIRECT_COUNT_ACTUAL;
+
+   /* 0. Direct multi-draws. The vertex index picks the pixel, except where
+    *    the shader needs the draw index or the base instance for it. */
+   {
+      struct host_buf ramp_buf =
+         create_host_buf(dev, &mp, 3 * DRAW_COUNT * sizeof(uint32_t),
+                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+      uint32_t *ramp = ramp_buf.map;
+      for (uint32_t i = 0; i < 3 * DRAW_COUNT; ++i)
+         ramp[i] = i + 3;
+
+      VkMultiDrawIndexedInfoEXT *info =
+         calloc(2 * DRAW_COUNT, sizeof(*info));
+      struct direct_ctx ctx = {
+         .pipe = pipe_vertex_index,
+         .index_buf = idx_buf.buf,
+         .info = info,
+         .draw_count = DRAW_COUNT,
+         .draws_per_call = DRAW_COUNT,
+         .repeat = 3, /* past the end of a 64 KiB VDM chunk */
+         .draw_multi = (PFN_vkCmdDrawMultiEXT)vkGetDeviceProcAddr(
+            dev, "vkCmdDrawMultiEXT"),
+         .draw_multi_indexed =
+            (PFN_vkCmdDrawMultiIndexedEXT)vkGetDeviceProcAddr(
+               dev, "vkCmdDrawMultiIndexedEXT"),
+      };
+
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * d, .indexCount = d % 37u ? 3 : 0};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi", readback.map, DRAW_COUNT, 300u, 7u, 37u, 4u);
+
+      ctx.draws_per_call = 4;
+      ctx.mixed = true;
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi and draw", readback.map, DRAW_COUNT, 300u, 7u,
+                       37u, 4u);
+      ctx.draws_per_call = DRAW_COUNT;
+      ctx.mixed = false;
+
+      /* Robust access reads the three indices past the end of the buffer as
+       * zero, so they add a degenerate triangle. */
+      const bool overread = robust_buffer_access && !direct_only;
+      ctx.indexed = true;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .indexCount = d % 31u == 0 ? 0 : overread && d % 97u == 0 ? 6 : 3,
+            .vertexOffset = (int32_t)(3 * d),
+         };
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi indexed", readback.map, DRAW_COUNT, 300u, 7u,
+                       31u, 4u);
+
+      const int32_t shared_offset = -3;
+      ctx.index_buf = ramp_buf.buf;
+      ctx.vertex_offset = &shared_offset;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * d, .indexCount = 3, .vertexOffset = 1 << 20};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi indexed shared offset", readback.map, DRAW_COUNT,
+                       300u, 7u, 0u, 4u);
+      ctx.indexed = false;
+
+      /* Both draws of a call cover the same pixel with other draw parameters:
+       * the second one has to win. */
+      ctx.pipe = pipe_base;
+      ctx.repeat = 1;
+      ctx.draw_count = 2 * DRAW_COUNT;
+      ctx.draws_per_call = 2;
+      ctx.first_instance = 100;
+      for (uint32_t d = 0; d < 2 * DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * (d & 1 ? d / 2 % 11u : 12u), .indexCount = 3};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi base_param", readback.map, DRAW_COUNT, 100u, 11u,
+                       0u, 2u);
+
+      ctx.pipe = pipe_draw_id;
+      ctx.draw_count = DRAW_COUNT;
+      ctx.draws_per_call = DRAW_COUNT;
+      ctx.first_instance = 200;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * (d % 5u), .indexCount = 3};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels_step("multi draw_id", readback.map, DRAW_COUNT, 200u, 0,
+                            5u, 0u, 3u);
+
+      free(info);
+      destroy_host_buf(dev, &ramp_buf);
+   }
+
+   if (direct_only)
+      goto out;
 
    /* Allocate one indirect buffer large enough for stride=36 * DRAW_COUNT. */
    struct host_buf ind_buf =
@@ -799,15 +983,18 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
    }
 
    destroy_host_buf(dev, &ind_buf);
+out:
    destroy_host_buf(dev, &count_buf);
    destroy_host_buf(dev, &readback);
    destroy_host_buf(dev, &idx_buf);
    vkDestroyCommandPool(dev, pool, NULL);
    vkDestroyPipeline(dev, pipe_draw_id, NULL);
+   vkDestroyPipeline(dev, pipe_vertex_index, NULL);
    vkDestroyPipeline(dev, pipe_base, NULL);
    vkDestroyPipeline(dev, pipe_plain, NULL);
    vkDestroyShaderModule(dev, sm_fs, NULL);
    vkDestroyShaderModule(dev, sm_draw_id, NULL);
+   vkDestroyShaderModule(dev, sm_vertex_index, NULL);
    vkDestroyShaderModule(dev, sm_base, NULL);
    vkDestroyShaderModule(dev, sm_plain, NULL);
    vkDestroyPipelineLayout(dev, pl, NULL);
@@ -824,11 +1011,14 @@ main(int argc, char **argv)
 {
    bool shim = false;
    bool non_indexed_only = false;
+   bool direct_only = false;
    for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--shim"))
          shim = true;
       else if (!strcmp(argv[i], "--non-indexed-only"))
          non_indexed_only = true;
+      else if (!strcmp(argv[i], "--direct-only"))
+         direct_only = true;
    }
 
    VkApplicationInfo app = {
@@ -871,8 +1061,8 @@ main(int argc, char **argv)
       return 1;
    }
 
-   run_suite(pdev, qf, true, shim, non_indexed_only);
-   run_suite(pdev, qf, false, shim, non_indexed_only);
+   run_suite(pdev, qf, true, shim, non_indexed_only, direct_only);
+   run_suite(pdev, qf, false, shim, non_indexed_only, direct_only);
 
    vkDestroyInstance(inst, NULL);
    printf("PASS g17p_vulkan_indirect_multi (%s)\n", shim ? "shim" : "hw");
