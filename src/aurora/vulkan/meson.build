@@ -3230,6 +3230,19 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
+  hk_conservative_xfb_test = executable('hk_conservative_xfb_test',
+    files('tests/test-hk-conservative-xfb.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap'])
+  foreach chip : ['g13g', 'g16g', 'g17p']
+    test('hk_conservative_xfb_' + chip, hk_conservative_xfb_test,
+      args : [chip], timeout : 60, suite : ['asahi'])
+  endforeach
   test('hk_tess_adj_direct_overflow', executable('hk_tess_adj_direct_overflow_test',
     files('tests/test-hk-tess-adj-direct-overflow.c'),
     hk_entrypoints[0],

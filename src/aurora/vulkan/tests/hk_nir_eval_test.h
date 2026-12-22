@@ -245,16 +245,24 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
                                                       : ((uint32_t)s0 != (uint32_t)s1);
             break;
          case nir_op_ilt:
-            r = (int32_t)(uint32_t)s0 < (int32_t)(uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? ((int64_t)s0 < (int64_t)s1)
+                   : ((int32_t)(uint32_t)s0 < (int32_t)(uint32_t)s1);
             break;
          case nir_op_ige:
-            r = (int32_t)(uint32_t)s0 >= (int32_t)(uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? ((int64_t)s0 >= (int64_t)s1)
+                   : ((int32_t)(uint32_t)s0 >= (int32_t)(uint32_t)s1);
             break;
          case nir_op_ult:
-            r = (uint32_t)s0 < (uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? (s0 < s1)
+                   : ((uint32_t)s0 < (uint32_t)s1);
             break;
          case nir_op_uge:
-            r = (uint32_t)s0 >= (uint32_t)s1;
+            r = (alu->src[0].src.ssa->bit_size == 64)
+                   ? (s0 >= s1)
+                   : ((uint32_t)s0 >= (uint32_t)s1);
             break;
          case nir_op_imin:
             r = (uint32_t)MIN2((int32_t)(uint32_t)s0, (int32_t)(uint32_t)s1);
@@ -273,6 +281,13 @@ hk_eval_alu(struct hk_eval_env *env, const nir_alu_instr *alu)
             break;
          case nir_op_b2i32:
             r = (s0 & 1) ? 1u : 0u;
+            break;
+         case nir_op_usub_sat:
+            HK_EVAL_CHECK(bs == 32);
+            r = (uint32_t)s0 > (uint32_t)s1 ? (uint32_t)s0 - (uint32_t)s1 : 0;
+            break;
+         case nir_op_bit_count:
+            r = __builtin_popcountll(s0);
             break;
          case nir_op_find_lsb: {
             uint32_t v = (uint32_t)s0;

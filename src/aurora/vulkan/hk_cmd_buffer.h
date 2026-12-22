@@ -300,7 +300,7 @@ struct hk_root_descriptor_table {
          uint32_t _pad_line_stipple;
 
          /* Secondary poly_vertex_params pointer for chained conservative
-          * rasterization (user GS rast_sw or compute mesh -> conservative GS). */
+          * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
 
          /* Vertex attribute base addresses, indexed by compacted slot. */
@@ -2380,9 +2380,10 @@ struct hk_graphics_state {
 
    bool generate_primitive_id;
 
-   /* Chained conservative overestimate passthrough GS for user triangle GS
-    * (and compute mesh shaders). When non-NULL, hk_bound_hw_vs() returns its
-    * rasterization variant and pre-graphics feeds it via conservative_stage2_*. */
+   /* Chained conservative overestimate passthrough GS for user triangle GS,
+    * transform feedback passthroughs and compute mesh shaders. When non-NULL,
+    * hk_bound_hw_vs() returns its rasterization variant and pre-graphics feeds
+    * it via conservative_stage2_*. */
    struct hk_api_shader *conservative_gs;
    uint64_t conservative_stage1_vp;
    uint64_t conservative_stage1_gp;

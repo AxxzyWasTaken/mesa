@@ -12005,8 +12005,9 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          u_decomposed_prims_for_vertices(mode2, draw1.b.count[0]);
    }
 
-   /* Stage 1 rast_sw runs with the user GS root (vp1/gp1) plus conservative_vp
-    * pointing at vp2, writing un-dilated GS outputs (and XFB) into vp2. */
+   /* Stage 1 rast_sw runs with the root of the first GS (vp1/gp1) plus
+    * conservative_vp pointing at vp2, writing its un-dilated outputs into vp2
+    * and its XFB. */
    gfx->root = stage1_root;
    cs = hk_refresh_pre_gfx_cs(cmd, cs);
    if (!cs)
@@ -12049,13 +12050,13 @@ hk_launch_conservative_stage2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 static struct agx_draw
-hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                               struct agx_draw draw)
+hk_launch_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                          struct agx_draw draw)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
-   struct hk_api_shader *user_gs = gfx->shaders[MESA_SHADER_GEOMETRY];
-   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(user_gs);
+   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
 
    const uint64_t stage2_root = gfx->root;
    const uint64_t saved_vp = desc->root.draw.vertex_params;
@@ -12068,7 +12069,7 @@ hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    desc->root.draw.geometry_params = gfx->conservative_stage1_gp;
    desc->root.draw.vertex_outputs = hk_bound_sw_vs_before_gs(gfx)->b.info.outputs;
    desc->root.draw.conservative_vp = gfx->conservative_stage2_vp.gpu;
-   desc->root.draw.api_gs = 1;
+   desc->root.draw.api_gs = !gs->is_passthrough || gfx->folded_gs;
    const uint64_t stage1_root =
       hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (!stage1_root) {
@@ -12084,9 +12085,8 @@ hk_launch_user_gs_conservative(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct agx_draw draw1 = hk_launch_gs_prerast(cmd, cs, draw, false);
    struct agx_draw draw2 = hk_launch_conservative_stage2(
-      cmd, cs, rast_sw, draw1,
-      user_gs->variants[HK_GS_VARIANT_RAST].info.gs.mode, stage1_root,
-      stage2_root);
+      cmd, cs, rast_sw, draw1, gs->variants[HK_GS_VARIANT_RAST].info.gs.mode,
+      stage1_root, stage2_root);
 
    desc->root.draw.vertex_params = saved_vp;
    desc->root.draw.geometry_params = saved_gp;
@@ -23726,34 +23726,15 @@ hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
-/* The value to emit for one clip or cull distance. An emitted vertex can lie
- * outside the input triangle, where the interpolated distance can have a sign
- * that the triangle has nowhere. */
+/* The clip distance to emit. An emitted vertex can lie outside the input
+ * triangle, where the interpolated distance can have a sign that the triangle
+ * has nowhere. */
 static nir_def *
-hk_conservative_distance(nir_builder *b,
-                         const struct poly_passthrough_gs_key *key,
-                         unsigned index, nir_def *const in[3], nir_def *interp,
-                         nir_def *is_flat)
+hk_conservative_clip_distance(nir_builder *b, nir_def *const in[3],
+                              nir_def *interp)
 {
-   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
-   if (index >= key->clip_distance_array_size) {
-      if (!b->shader->info.cull_distance_array_size)
-         return interp;
-
-      /* With transform feedback the test runs on each emitted triangle. The
-       * largest input value is negative exactly when all three are, so each of
-       * them gets the result of the input triangle. A fragment shader that
-       * reads the slot needs the interpolated value of a triangle that stays.
-       * A NaN is not >= 0, as in hk_conservative_culled(). */
-      nir_def *hi = nir_fmax(b, nir_fmax(b, in[0], in[1]), in[2]);
-      b->fp_math_ctrl |= nir_fp_preserve_nan;
-      nir_def *kept = nir_fge_imm(b, hi, 0.0f);
-      b->fp_math_ctrl = fp_math_ctrl;
-      nir_def *read = nir_iand(b, nir_inot(b, is_flat), kept);
-      return nir_bcsel(b, read, interp, hi);
-   }
-
    /* A NaN is on neither side of the plane and has to reach the clipper. */
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl |= nir_fp_preserve_nan;
    nir_def *inside = nir_imm_true(b), *outside = nir_imm_true(b);
    for (unsigned v = 0; v < 3; ++v) {
@@ -23806,8 +23787,7 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
-      nir_def *is_flat =
-         nir_ine_imm(b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
+      nir_def *interp = NULL;
       nir_def *val;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
@@ -23816,25 +23796,28 @@ hk_conservative_emit_vertex(nir_builder *b,
                  nir_alu_type_get_type_size(type) != 32) {
          val = in_vals[loc][0];
       } else {
-         nir_def *interp = nir_fadd(
+         interp = nir_fadd(
             b,
             nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
                      nir_fmul(b, in_vals[loc][1], k1)),
             nir_fmul(b, in_vals[loc][2], k2));
-         /* The clipper needs the distance at each emitted vertex. A fragment
-          * shader that does not read the slot counts it as flat. */
-         val = distance ? interp
-                        : nir_bcsel(b, is_flat, in_vals[loc][0], interp);
+         nir_def *is_flat = nir_ine_imm(
+            b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
+         val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
       }
 
       for (unsigned c = 0; c < comps; ++c) {
          nir_def *out = nir_channel(b, val, c);
-         if (distance) {
+         /* The clipper needs the distance at each emitted vertex. A fragment
+          * shader that does not read the slot counts it as flat. The cull
+          * distances after them are only read. */
+         if (distance &&
+             (loc - adjusted_loc) * 4 + c < key->clip_distance_array_size) {
             nir_def *in[3];
             for (unsigned v = 0; v < 3; ++v)
                in[v] = nir_channel(b, in_vals[loc][v], c);
-            out = hk_conservative_distance(b, key, (loc - adjusted_loc) * 4 + c,
-                                           in, out, is_flat);
+            out =
+               hk_conservative_clip_distance(b, in, nir_channel(b, interp, c));
          }
          nir_store_output(b, out, offset,
                           .io_semantics = sem, .src_type = type, .component = c);
@@ -23953,6 +23936,8 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    nir_shader *s = b->shader;
    const struct poly_passthrough_gs_key *key = key_;
    assert(u_reduced_prim(key->prim) == MESA_PRIM_TRIANGLES);
+   assert(!key->xfb_info.output_count &&
+          "transform feedback captures the triangle before it is dilated");
 
    uint64_t outputs =
       key->outputs & ~(VARYING_BIT_BOUNDING_BOX0 | VARYING_BIT_BOUNDING_BOX1);
@@ -23967,11 +23952,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    s->info.clip_distance_array_size = key->clip_distance_array_size;
    /* Cull distances apply to the input triangle, not to each triangle of its
     * dilated polygon, so test them here and leave none to the rasterized
-    * vertices. Transform feedback comes before culling and must still capture
-    * the triangle; keep the per-triangle test after it. */
-   const bool cull =
-      key->cull_distance_array_size && !key->xfb_info.output_count;
-   s->info.cull_distance_array_size = cull ? 0 : key->cull_distance_array_size;
+    * vertices. */
+   const bool cull = key->cull_distance_array_size != 0;
+   s->info.cull_distance_array_size = 0;
    s->info.stage = MESA_SHADER_GEOMETRY;
    s->info.gs.input_primitive = key->prim;
    s->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
@@ -23980,13 +23963,6 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    s->info.gs.invocations = 1;
    s->info.gs.active_stream_mask = 1;
    s->info.internal = false;
-
-   if (key->xfb_info.output_count) {
-      size_t size = nir_xfb_info_size(key->xfb_info.output_count);
-      s->xfb_info = ralloc_memdup(s, &key->xfb_info, size);
-      s->info.has_transform_feedback_varyings = true;
-      memcpy(s->info.xfb_stride, key->xfb_stride, sizeof(key->xfb_stride));
-   }
 
    unsigned step = key->prim == MESA_PRIM_TRIANGLES_ADJACENCY ? 2 : 1;
    nir_def *zero = nir_imm_int(b, 0);
@@ -24648,6 +24624,66 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
 }
 
+/* Set or clear the conservative geometry shader chained after the bound
+ * geometry shader. */
+static void
+hk_set_conservative_gs(struct hk_graphics_state *gfx,
+                       struct hk_api_shader *cons)
+{
+   if (gfx->conservative_gs == cons)
+      return;
+
+   gfx->conservative_gs = cons;
+   gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+   gfx->dirty |= HK_DIRTY_VARYINGS;
+}
+
+/* The conservative geometry shader to chain after `gs`. It reads the triangles
+ * that the compute raster variant of `gs` writes. */
+static struct hk_api_shader *
+hk_conservative_gs_after(struct hk_cmd_buffer *cmd, struct hk_api_shader *gs,
+                         uint64_t per_vertex)
+{
+   struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
+   assert(rast_sw->compiled);
+   size_t key_size = poly_passthrough_gs_key_size(0);
+   struct poly_passthrough_gs_key *key = alloca(key_size);
+   *key = (struct poly_passthrough_gs_key){
+      .prim = MESA_PRIM_TRIANGLES,
+      .outputs = rast_sw->b.info.outputs & ~per_vertex,
+      .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
+      .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
+   };
+   for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
+      unsigned num_comps = 0;
+      switch (i) {
+      case VARYING_SLOT_TESS_LEVEL_OUTER:
+      case VARYING_SLOT_TESS_LEVEL_INNER:
+      case VARYING_SLOT_BOUNDING_BOX1:
+         num_comps = 4;
+         break;
+      default:
+         num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
+         break;
+      }
+      key->output_components[i] = num_comps ?: 4;
+      key->output_types[i] = nir_type_uint32;
+   }
+
+   VkResult result;
+   struct hk_api_shader *cons = hk_meta_shader(
+      hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
+   if (!cons)
+      vk_command_buffer_set_error(&cmd->vk, result);
+   return cons;
+}
+
 static void
 hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -24670,69 +24706,17 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* If there's an application geometry shader, bind or clear the chained
     * conservative overestimate passthrough GS without replacing the user GS. */
    if (gs && !gs->is_passthrough) {
-      const bool user_gs_cons = hk_conservative_rast_user_gs_active(cmd);
-      if (!user_gs_cons) {
-         if (gfx->conservative_gs != NULL) {
-            gfx->conservative_gs = NULL;
-            gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-            gfx->dirty |= HK_DIRTY_VARYINGS;
-         }
-         return;
+      struct hk_api_shader *cons = NULL;
+      if (hk_conservative_rast_user_gs_active(cmd)) {
+         cons = hk_conservative_gs_after(
+            cmd, gs,
+            hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+               ->info.fs.per_vertex_inputs);
+         if (!cons)
+            return;
       }
-
-      const uint64_t per_vertex =
-         hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-            ->info.fs.per_vertex_inputs;
-      struct hk_shader *rast_sw = hk_rast_sw_gs_variant(gs);
-      size_t key_size = poly_passthrough_gs_key_size(0);
-      struct poly_passthrough_gs_key *key = alloca(key_size);
-      *key = (struct poly_passthrough_gs_key){
-         .prim = MESA_PRIM_TRIANGLES,
-         .outputs = rast_sw->b.info.outputs & ~per_vertex,
-         .clip_distance_array_size = rast_sw->info.clip_distance_array_size,
-         .cull_distance_array_size = rast_sw->info.cull_distance_array_size,
-         .vertex_indices = per_vertex != 0,
-         .barycentrics =
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-            (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
-                ? 2
-                : 0),
-      };
-      for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
-         unsigned num_comps = 0;
-         switch (i) {
-         case VARYING_SLOT_TESS_LEVEL_OUTER:
-         case VARYING_SLOT_TESS_LEVEL_INNER:
-         case VARYING_SLOT_BOUNDING_BOX1:
-            num_comps = 4;
-            break;
-         default:
-            num_comps = nir_slot_num_components(i, MESA_SHADER_VERTEX);
-            break;
-         }
-         key->output_components[i] = num_comps ?: 4;
-         key->output_types[i] = nir_type_uint32;
-      }
-
-      VkResult result;
-      struct hk_api_shader *cons = hk_meta_shader(
-         hk_cmd_buffer_device(cmd), HK_META_GS_CONSERVATIVE, key, &result);
-      if (!cons) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
-      }
-      if (gfx->conservative_gs != cons) {
-         gfx->conservative_gs = cons;
-         gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-         gfx->dirty |= HK_DIRTY_VARYINGS;
-      }
+      hk_set_conservative_gs(gfx, cons);
       return;
-   }
-
-   if (gfx->conservative_gs != NULL) {
-      gfx->conservative_gs = NULL;
-      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
-      gfx->dirty |= HK_DIRTY_VARYINGS;
    }
 
    /* Determine if we need a geometry shader to emulate XFB, stippled Bresenham
@@ -24786,6 +24770,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
+      hk_set_conservative_gs(gfx, NULL);
       if (gs != NULL) {
          assert(gs->is_passthrough);
          const bool folded_gs = gfx->folded_gs;
@@ -24794,6 +24779,13 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       }
       return;
    }
+
+   /* Transform feedback captures the primitive that the last vertex stage
+    * writes, so a plain passthrough captures it and the dilation follows in a
+    * chained stage, as after an application geometry shader. That stage also
+    * serves the per-vertex inputs, from the vertices the capture saves. */
+   const bool capture_first = conservative && xfb_outputs;
+   const uint64_t gs_per_vertex = capture_first ? 0 : per_vertex;
 
    /* Else, we need to bind a passthrough GS */
    size_t key_size = poly_passthrough_gs_key_size(xfb_outputs);
@@ -24804,10 +24796,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       .outputs = last_sw->b.info.outputs,
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
-      .vertex_indices = per_vertex != 0,
+      .vertex_indices = gs_per_vertex != 0,
       .barycentrics =
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
-         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT) ? 2 : 0),
+         (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (gs_per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT)
+             ? 2
+             : 0),
    };
 
    /* Nothing interpolates what the fragment shader reads per vertex: leave
@@ -24849,7 +24843,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    VkResult result;
    gs = hk_meta_shader(dev,
-                       conservative   ? HK_META_GS_CONSERVATIVE
+                       capture_first  ? HK_META_GS_NATIVE
+                       : conservative ? HK_META_GS_CONSERVATIVE
                        : line_stipple ? HK_META_GS_LINE_STIPPLE
                                       : HK_META_GS_NATIVE,
                        key, &result);
@@ -24857,9 +24852,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+   struct hk_api_shader *cons = NULL;
+   if (capture_first) {
+      cons = hk_conservative_gs_after(cmd, gs, per_vertex);
+      if (!cons)
+         return;
+   }
    const bool folded_gs = gfx->folded_gs;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
    gfx->folded_gs = folded_gs;
+   hk_set_conservative_gs(gfx, cons);
 }
 
 static void
@@ -28724,7 +28726,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (geom) {
          if (cmd->state.gfx.conservative_gs)
-            draw = hk_launch_user_gs_conservative(cmd, ccs, draw);
+            draw = hk_launch_gs_conservative(cmd, ccs, draw);
          else
             draw = hk_launch_gs_prerast(cmd, ccs, draw, gs_batch);
       }
