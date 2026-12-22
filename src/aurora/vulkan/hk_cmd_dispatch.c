@@ -901,7 +901,8 @@ hk_cdm_visibility_flush_needed(const struct hk_device *dev,
       return false;
    if (cs->current != cs->strong_flush_end)
       return true;
-   return hk_cdm_flush_has_memory_scope(dev, memory) &&
+   return hk_cdm_flush_has_memory_scope(
+             dev, memory || cs->pending_xfer_one_address) &&
           cs->current != cs->memory_flush_end;
 }
 
@@ -995,6 +996,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
    case AGX_CS_GENERATION_G15:
    case AGX_CS_GENERATION_HAL200:
    case AGX_CS_GENERATION_HAL300: {
+      /* A plain flush clears the deferred one-address transfer state below,
+       * so give it memory scope whenever a one-address barrier was waiting
+       * for one (e.g. vkCmdResetQueryPool between copies on G16/G17P). */
+      memory |= cs->pending_xfer_one_address;
       const bool memory_scope = hk_cdm_flush_has_memory_scope(dev, memory);
 
       /* A strong flush already ends the stream: every launch has one in its
@@ -1012,6 +1017,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
          if (cs == cs->cmd->current_cs.cs) {
@@ -1055,6 +1061,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
          cs->pending_xfer_requires_global_store = false;
+         cs->pending_xfer_one_address = false;
          cs->pending_att_flush = false;
          cs->unflushed_cut = false;
          cs->app_dispatch_end = NULL;
@@ -1081,6 +1088,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_one_address = false;
       cs->pending_att_flush = false;
       cs->unflushed_cut = false;
       cs->app_dispatch_end = NULL;
@@ -1230,6 +1238,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->pending_robust_index_flush = false;
    cs->pending_indirect_vdm_flush = false;
    cs->pending_xfer_requires_global_store = false;
+   cs->pending_xfer_one_address = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       hk_cdm_cache_flush(dev, cs);
@@ -2759,8 +2768,9 @@ hk_agx3_shader_is_pure_ssbo_for_xfer(const struct hk_cmd_buffer *cmd,
 }
 
 void
-hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                                bool needs_flush, bool writes_images)
+hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           bool needs_flush, bool writes_images,
+                           bool one_address)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool flush_robust =
@@ -2793,12 +2803,13 @@ hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) &&
       !cmd->state.cs.cdm_stream_has_images;
    const bool xfer_can_skip =
-      (cmd->state.xfer_upload_recording &&
-       (!cs->pending_xfer_requires_global_store ||
-        cmd->state.xfer_global_store_recording)) ||
-      (cs->pending_xfer_requires_global_store &&
-       cmd->state.xfer_global_store_recording && !writes_images) ||
-      pure_ssbo_xfer_can_skip;
+      (one_address || !cs->pending_xfer_one_address) &&
+      ((cmd->state.xfer_upload_recording &&
+        (!cs->pending_xfer_requires_global_store ||
+         cmd->state.xfer_global_store_recording)) ||
+       (cs->pending_xfer_requires_global_store &&
+        cmd->state.xfer_global_store_recording && !writes_images) ||
+       pure_ssbo_xfer_can_skip);
    const bool flush_xfer =
       cs->pending_xfer_visibility_flush && !xfer_can_skip;
    if (flush_xfer ||
@@ -2814,6 +2825,7 @@ hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->pending_indirect_arg_flush = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_one_address = false;
    }
    /* A transfer launch enters prepare() after hk_cmd_buffer_get_cs_general()
     * set has_unflushed_xfer_write. If the pre-launch flush above ran to flush
@@ -2827,6 +2839,17 @@ hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (writes_images && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
    cs->pending_ssbo_barrier_end = NULL;
+
+   /* What precedes a memory-scoped flush is visible at every address. */
+   if (one_address && cs->current == cs->memory_flush_end)
+      cs->one_address_cmds = cs->stats.cmds;
+}
+
+void
+hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                bool needs_flush, bool writes_images)
+{
+   hk_agx3_prepare_cdm_launch(cmd, cs, needs_flush, writes_images, false);
 }
 
 void
@@ -3210,6 +3233,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->has_unflushed_xfer_write = false;
       cs->pending_xfer_visibility_flush = false;
       cs->pending_xfer_requires_global_store = false;
+      cs->pending_xfer_one_address = false;
       if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;
          cmd->state.cs.cdm_stream_has_as_build = false;
@@ -3556,6 +3580,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->m5_matrix_ops = true;
    }
    const bool internal = s->info.stage != MESA_SHADER_COMPUTE;
+   const bool one_address = !internal && hk_cmd_xfer_one_address(cmd);
    if (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size)
       goto refused;
    if (!internal) {
@@ -3701,7 +3726,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked);
       const bool writes_images =
          internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
-      hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
+      hk_agx3_prepare_cdm_launch(cmd, cs, needs_flush, writes_images,
+                                 one_address);
    }
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -3890,7 +3916,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    cs->m5_native_rq |= s->b.info.uses_ray_traversal;
-   cs->stats.cmds++;
+   hk_cdm_count_launch(cs, one_address);
    return;
 refused:
    mesa_loge_once("M5 compute launch exceeds the current resource profile");
@@ -4762,6 +4788,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    const bool internal_graphics = s->info.stage != MESA_SHADER_COMPUTE;
+   const bool one_address = !internal_graphics && hk_cmd_xfer_one_address(cmd);
    if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
       bool valid = !internal_graphics || dev->gen1_native_graphics_rq;
       const bool rq_compact =
@@ -5237,11 +5264,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       const bool xfer_needs_flush =
          cs->pending_xfer_visibility_flush &&
          !hk_agx3_shader_is_pure_ssbo_for_xfer(cmd, s, linked);
-      hk_agx3_prepare_cdm_dispatch_ex(
+      hk_agx3_prepare_cdm_launch(
          cmd, cs,
          indirect_needs_flush || xfer_needs_flush || internal_graphics ||
             hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked),
-         internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
+         internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s),
+         one_address);
    }
 
    if (batch_indirect) {
@@ -5555,7 +5583,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
    cs->overlap_precomp_end = overlap_meta ? cs->current : NULL;
-   cs->stats.cmds++;
+   hk_cdm_count_launch(cs, one_address);
 }
 
 bool

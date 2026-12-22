@@ -11250,7 +11250,9 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       uint64_t address =
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      const bool was_one_address = cmd->state.xfer_one_address_recording;
       cmd->state.xfer_upload_recording = true;
+      cmd->state.xfer_one_address_recording = hk_buffer_has_one_address(buffer);
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       if (size)
@@ -11286,6 +11288,7 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       cmd->state.xfer_upload_recording = was_xfer_upload;
+      cmd->state.xfer_one_address_recording = was_one_address;
       if (size && cmd->current_cs.cs) {
          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
                                    address, size);
@@ -11734,7 +11737,11 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = true;
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   /* hk_copy_buffer_queue() takes only buffers with one address. */
+   const bool was_one_address = cmd->state.xfer_one_address_recording;
+   cmd->state.xfer_one_address_recording = true;
    hk_copy_batch_flush(cmd, &pending.batch);
+   cmd->state.xfer_one_address_recording = was_one_address;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
@@ -11826,23 +11833,10 @@ hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
    hk_copy_batch_add(cmd, &p->batch, src, dst, size);
 }
 
-/* The buffer's bytes have one GPU address in this device: the buffer is
- * bound to memory of this device alone and is addressed through it. The
- * queue's conflict check (hk_copy_batch_conflicts()) compares addresses, so
- * it holds only between such buffers. Not so for a sparse buffer or a
- * capture/replay address, which map the memory a second time at an address
- * of the buffer's own, nor for memory that is imported or can be exported
- * (fd, dma-buf, host pointer): two imports of the same pages have different
- * addresses. hk_BindBufferMemory2() sets storage_backing_handle for exactly
- * the first kind. */
-static bool
-hk_copy_buffer_has_one_address(const struct hk_buffer *buffer)
-{
-   return !buffer->va && buffer->storage_backing_handle;
-}
-
 /* Queue the copy instead of dispatching it, if it is one small region
- * between ordinary buffers outside any other operation. A call with several
+ * between ordinary buffers outside any other operation. The queue's conflict
+ * check (hk_copy_batch_conflicts()) compares addresses, so it holds only
+ * between buffers whose bytes have one GPU address. A call with several
  * regions keeps the region coalescing and the large-copy path of
  * hk_xfer_copybuffer2(). */
 static bool
@@ -11855,8 +11849,8 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
    if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        cmd->state.deferred_clear_count || info->regionCount != 1 ||
        info->pRegions[0].size > HK_COPY_QUEUE_MAX_SIZE ||
-       !hk_copy_buffer_has_one_address(src_buffer) ||
-       !hk_copy_buffer_has_one_address(dst_buffer) ||
+       !hk_buffer_has_one_address(src_buffer) ||
+       !hk_buffer_has_one_address(dst_buffer) ||
        !hk_copy_regions_alloc(cmd))
       return false;
 
@@ -11914,7 +11908,11 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    }
    hk_xfer_begin_buffer(cmd, info->dstBuffer, lo, hi);
    cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
+   const bool was_one_address = cmd->state.xfer_one_address_recording;
+   cmd->state.xfer_one_address_recording =
+      hk_buffer_has_one_address(src_buf) && hk_buffer_has_one_address(dst_buf);
    hk_xfer_copybuffer2(commandBuffer, info);
+   cmd->state.xfer_one_address_recording = was_one_address;
    hk_sync_xfer_end(cmd);
    if (qcap.active) {
       for (uint32_t r = 0; r < info->regionCount; ++r) {

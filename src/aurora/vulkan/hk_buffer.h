@@ -193,6 +193,20 @@ hk_buffer_address(const struct hk_buffer *buffer, uint64_t offset,
    return vk_buffer_address(&buffer->vk, offset);
 }
 
+/* The buffer's bytes have one GPU address in this device: the buffer is
+ * bound to memory of this device alone and is addressed through it. Not so
+ * for a sparse buffer or a capture/replay address, which map the memory a
+ * second time at an address of the buffer's own, nor for memory that is
+ * imported or can be exported (fd, dma-buf, host pointer): two imports of the
+ * same pages have different addresses. hk_BindBufferMemory2() sets
+ * storage_backing_handle for exactly the first kind. Any two such buffers
+ * that share memory reach it through the same address. */
+static inline bool
+hk_buffer_has_one_address(const struct hk_buffer *buffer)
+{
+   return buffer && !buffer->va && buffer->storage_backing_handle;
+}
+
 static inline uint64_t
 hk_buffer_address_rw(const struct hk_buffer *buffer, uint64_t offset)
 {

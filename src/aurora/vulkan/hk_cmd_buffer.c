@@ -3942,6 +3942,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             dst_kinds && !xfer_forgets_to_gfx)
          : ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE));
    const bool weak_alias_ok = !alias_scope || no_cache_flush;
+   /* Copies and fills that reach their memory through its only address see
+    * each other's writes without memory scope, whatever else is mapped at a
+    * second one. That holds for a dependency whose scopes are all transfers
+    * and a stream in which nothing else awaits a memory-scoped flush. */
+   const bool one_address_xfer =
+      cs && cs->one_address_cmds == cs->stats.cmds &&
+      hk_copy_pending_barrier_keeps(pDependencyInfo);
    if (defer_att) {
       /* No record and no change to what the next launch may overlap: the next
        * pass, launch or dependency decides (hk_cdm_defer_att_barrier()). */
@@ -4031,7 +4038,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          cs->pending_xfer_visibility_flush = true;
    } else if (cs && cs->has_unflushed_xfer_write &&
               !cmd->state.cs.cdm_stream_has_images &&
-              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !alias_scope &&
+              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+              (!alias_scope || one_address_xfer) &&
               !HK_PERF(dev, FULLCDMBARRIER) &&
               hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
               !cmd->state.as_build_recording && !cs->as_build &&
@@ -4046,14 +4054,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * coherent global-store transfers and pure-SSBO compute consumers see
        * ordered, coherent memory while arming pending_xfer_requires_global_store
        * so PBE, image, texel, RT, indirect-arg, or stream-end consumers
-       * materialize the strong cache flush. */
+       * materialize the strong cache flush. Where memory may have a second
+       * address, only transfers that use no other address stay deferred
+       * (pending_xfer_one_address): everything else, and the end of the
+       * stream, takes the memory-scoped flush. The record is then no patch
+       * site, which would turn it into that flush at submission. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          cs->pending_xfer_visibility_flush = true;
          cs->pending_xfer_requires_global_store = true;
+         cs->pending_xfer_one_address |= alias_scope;
       }
-      hk_cdm_note_alias_site(cmd, cs);
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&

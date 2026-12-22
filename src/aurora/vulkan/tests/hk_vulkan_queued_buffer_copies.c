@@ -20,7 +20,12 @@
  * separate calls, as separate calls with 25 transfer barriers, and as one
  * call of 115 regions, and 2500 copies of 64 bytes to 64 KiB with mixed
  * alignments as separate calls and as one call, and the bandwidth of a few
- * regions of 1 to 16 MiB, aligned and not, as one call or separate calls.
+ * regions of 1 to 16 MiB, aligned and not, as one call or separate calls,
+ * and 600 copies that each read the previous one's output.
+ * --alias binds the start of buffer 1 to a sparse buffer as well, which gives
+ * that memory a second GPU address for the whole run, and adds a case that
+ * orders copies and fills through one address against copies through the
+ * other. It exits with 77 where the device has no sparse residency buffers.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -42,10 +47,15 @@ static VkCommandPool pool;
 static bool record_only;
 static float timestamp_period;
 
-static VkBuffer bufs[NBUF];
+/* The sparse buffer of --alias: the first ALIAS_SIZE bytes of buffer 1. */
+#define ALIAS NBUF
+#define ALIAS_SIZE (1u << 20)
+
+static VkBuffer bufs[NBUF + 1];
 static VkDeviceMemory mems[NBUF];
+static uint32_t mem_type;
 static uint8_t *maps[NBUF];
-static uint8_t *ref[NBUF];
+static uint8_t *ref[NBUF + 1];
 
 static uint32_t rng = 0x12345678;
 static uint32_t
@@ -71,6 +81,7 @@ memory(VkMemoryRequirements req, VkMemoryPropertyFlags flags)
       .allocationSize = req.size, .memoryTypeIndex = i };
    VkDeviceMemory mem;
    CHECK(vkAllocateMemory(dev, &ai, NULL, &mem));
+   mem_type = i;
    return mem;
 }
 
@@ -90,6 +101,33 @@ make_buffers(void)
       CHECK(vkMapMemory(dev, mems[b], 0, VK_WHOLE_SIZE, 0, (void **)&maps[b]));
       ref[b] = malloc(BUF_SIZE);
    }
+}
+
+static bool
+make_alias(void)
+{
+   VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+               VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      .size = ALIAS_SIZE,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+   CHECK(vkCreateBuffer(dev, &ci, NULL, &bufs[ALIAS]));
+   ref[ALIAS] = ref[1];
+   if (record_only)
+      return true;
+
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, bufs[ALIAS], &req);
+   if (!(req.memoryTypeBits & (1u << mem_type)) || req.size != ALIAS_SIZE)
+      return false;
+   VkSparseMemoryBind bind = { .size = ALIAS_SIZE, .memory = mems[1] };
+   VkSparseBufferMemoryBindInfo buffer_bind = { .buffer = bufs[ALIAS],
+      .bindCount = 1, .pBinds = &bind };
+   VkBindSparseInfo bi = { .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+      .bufferBindCount = 1, .pBufferBinds = &buffer_bind };
+   CHECK(vkQueueBindSparse(queue, 1, &bi, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   return true;
 }
 
 static void
@@ -411,6 +449,78 @@ case_mixed_commands(void)
    return finish(cb, "fills and updates between copies");
 }
 
+/* Memory with two addresses: buffer 1 and the sparse buffer. Every copy here
+ * depends on the one before it. */
+static unsigned
+case_alias(void)
+{
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned k = 0; k < ALIAS_SIZE / 32768; ++k) {
+      const uint64_t x = 32768ull * k, out = 4096ull * k;
+      /* Read the bytes through the second address, change them through the
+       * first and read them through the second again. */
+      copy(cb, ALIAS, x, 2, out, 416);
+      xfer_barrier(cb);
+      copy(cb, 0, 512 * k, 1, x, 416);
+      xfer_barrier(cb);
+      copy(cb, ALIAS, x, 2, out + 512, 624);
+      xfer_barrier(cb);
+      /* The other way around. */
+      copy(cb, 0, 65536 + 512 * k, ALIAS, x + 96, 304);
+      xfer_barrier(cb);
+      copy(cb, 1, x, 2, out + 1536, 624);
+      xfer_barrier(cb);
+      /* A chain through the first address, whose end the second reads. */
+      for (unsigned j = 0; j < 4; ++j) {
+         copy(cb, 1, x + 1024 * j, 1, x + 1024 * (j + 1), 416);
+         xfer_barrier(cb);
+      }
+      copy(cb, ALIAS, x + 4096, 2, out + 2560, 416);
+      xfer_barrier(cb);
+      /* A fill through the first address, read through both. */
+      const uint32_t value = 0x01020304u * (k + 1);
+      vkCmdFillBuffer(cb, bufs[1], x + 4096, 256, value);
+      for (unsigned i = 0; i < 256; i += 4)
+         memcpy(ref[1] + x + 4096 + i, &value, 4);
+      xfer_barrier(cb);
+      copy(cb, 1, x + 4096, 1, x + 8192, 300);
+      xfer_barrier(cb);
+      copy(cb, ALIAS, x + 4096, 2, out + 3072, 256);
+      copy(cb, ALIAS, x + 8192, 2, out + 3584, 300);
+      xfer_barrier(cb);
+   }
+   return finish(cb, "copies and fills through two addresses of one memory");
+}
+
+/* Query pool reset (plain CDM flush on G16/G17P) between a deferred
+ * one-address transfer barrier and a read through the second address. */
+static unsigned
+case_alias_query_reset(void)
+{
+   VkQueryPool qp;
+   VkQueryPoolCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+   CHECK(vkCreateQueryPool(dev, &qci, NULL, &qp));
+
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned k = 0; k < ALIAS_SIZE / 32768; ++k) {
+      const uint64_t x = 32768ull * k, out = 4096ull * k;
+      copy(cb, ALIAS, x, 2, out, 416);
+      xfer_barrier(cb);
+      copy(cb, 0, 512 * k, 1, x, 416);
+      xfer_barrier(cb);
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      copy(cb, ALIAS, x, 2, out + 512, 416);
+      xfer_barrier(cb);
+   }
+   const unsigned fail = finish(
+      cb, "query pool reset between transfer barrier and aliased copy");
+   vkDestroyQueryPool(dev, qp, NULL);
+   return fail;
+}
+
 /* A call with several regions is dispatched at once: the copies queued
  * before it have to be dispatched first, and the ones after it start a new
  * batch. */
@@ -632,16 +742,33 @@ bench(void)
       }
       printf("BENCH %-24s best of 20: %8.1f us\n", names[mode], best);
    }
+
+   /* No two of these can share a dispatch. */
+   double best = 1e30;
+   for (unsigned rep = 0; rep < 20; ++rep) {
+      VkCommandBuffer cb = begin();
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0);
+      for (unsigned i = 0; i < 600; ++i) {
+         copy(cb, 1, 2048 * i, 1, 2048 * (i + 1), 416);
+         xfer_barrier(cb);
+      }
+      const double us = submit_timed(cb, qp);
+      if (us < best)
+         best = us;
+   }
+   printf("BENCH %-24s best of 20: %8.1f us\n", "600 dependent copies", best);
    vkDestroyQueryPool(dev, qp, NULL);
 }
 
 int
 main(int argc, char **argv)
 {
-   bool do_bench = false;
+   bool do_bench = false, alias = false;
    for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--record-only")) record_only = true;
       else if (!strcmp(argv[i], "--bench")) do_bench = true;
+      else if (!strcmp(argv[i], "--alias")) alias = true;
       else return 2;
    }
    if (record_only && do_bench) return 2;
@@ -659,6 +786,22 @@ main(int argc, char **argv)
    vkGetPhysicalDeviceProperties(physical, &props);
    timestamp_period = props.limits.timestampPeriod;
 
+   VkPhysicalDeviceFeatures features = {0};
+   if (alias) {
+      VkPhysicalDeviceFeatures supported;
+      vkGetPhysicalDeviceFeatures(physical, &supported);
+      VkQueueFamilyProperties family;
+      count = 1;
+      vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, &family);
+      if (!supported.sparseBinding || !supported.sparseResidencyBuffer ||
+          !(family.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) {
+         printf("SKIP: no sparse residency buffers\n");
+         return 77;
+      }
+      features.sparseBinding = VK_TRUE;
+      features.sparseResidencyBuffer = VK_TRUE;
+   }
+
    float priority = 1;
    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority };
@@ -666,7 +809,8 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .synchronization2 = VK_TRUE };
    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
+      .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+      .pEnabledFeatures = &features };
    CHECK(vkCreateDevice(physical, &dci, NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &queue);
    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -675,6 +819,10 @@ main(int argc, char **argv)
            record_only ? "record only, no GPU submit" : "GPU readback");
 
    make_buffers();
+   if (alias && !make_alias()) {
+      printf("SKIP: buffer 1's memory cannot back a sparse buffer\n");
+      return 77;
+   }
    unsigned failures = 0;
    failures += case_scattered(0, "115 scattered 416-byte copies, no barrier");
    failures += case_scattered(4, "115 scattered 416-byte copies, barrier every 4");
@@ -691,6 +839,10 @@ main(int argc, char **argv)
    failures += case_conflict_after(600, false, "600 copies, then reads of them");
    failures += case_conflict_after(600, true, "600 copies, then overwrites of them");
    failures += case_large();
+   if (alias) {
+      failures += case_alias();
+      failures += case_alias_query_reset();
+   }
    if (do_bench)
       bench();
 
