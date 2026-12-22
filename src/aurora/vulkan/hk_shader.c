@@ -19143,12 +19143,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             backend_key.g17p_uniform_dma = false;
       }
    }
+   /* Only a compile of the inline-blend program right after this one can use
+    * the clone; a later one starts from the serialized NIR. */
    nir_shader *post_opt_mono = NULL;
    if (!compiled)
       compiled = agx_compile_shader_nir_capture_ex(
          nir, &backend_key, &shader->b,
          capture_g17p_preopt_mono ? &mono_blob : NULL,
-         (capture_g17p_preopt_mono && backend_key.no_preamble)
+         (capture_g17p_preopt_mono && backend_key.no_preamble &&
+          dev->fs_mono_at_creation)
             ? &post_opt_mono
             : NULL);
 
@@ -28384,11 +28387,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
 
-   /* Native AGX3, M5, and G18G link a fragment shader with its epilog into one
-    * program, a full compile, and a vertex prolog is compiled on its first use.
+   /* A fragment epilog and a vertex prolog are compiled on their first use.
     * Do both now rather than at the first draw on the recording thread: for the
     * state a complete pipeline fixes, or for the most common state when
-    * compiling shader objects. */
+    * compiling shader objects. The program that native AGX3, M5, and G18G
+    * build from a fragment shader and its epilog is a full compile, which the
+    * first draw starts in the background (hk_get_fast_linked_locked_fs()). */
    if (agx_chip_agx3_path(dev->dev.chip)) {
       struct hk_api_shader *api[MESA_SHADER_MESH + 1] = {NULL};
       for (uint32_t i = 0; i < shader_count; i++) {
@@ -31914,7 +31918,7 @@ hk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
       pPipelines);
 
    /* Prelink any freshly promoted emulation twins on this pipeline-creation
-    * thread so G17P/M5 inline-blend programs do not compile on the draw path. */
+    * thread so their prologs and epilogs do not compile on the draw path. */
    for (uint32_t i = 0; i < createInfoCount; ++i)
       hk_prelink_promoted_graphics_pipeline(dev, &pCreateInfos[i], pPipelines[i]);
 

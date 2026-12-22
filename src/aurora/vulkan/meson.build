@@ -1588,6 +1588,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+  test('hk_fs_mono_prelink', executable('hk_fs_mono_prelink_test',
+    files('tests/test-hk-fs-mono-prelink.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
   test('hk_m5_mesh_sw_reparent', executable('hk_m5_mesh_sw_reparent_test',
     files('tests/test-hk-m5-mesh-sw-reparent.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2084,7 +2092,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_sample_variant_cache = executable(
     'vulkan-sample-variant-cache',
     files('tests/vulkan_sample_variant_cache.c'),
     include_directories : [inc_include],
@@ -2093,7 +2101,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_border_emulation_cache = executable(
     'vulkan-border-emulation-cache',
     files('tests/vulkan_border_emulation_cache.c'),
     include_directories : [inc_include],
@@ -2102,7 +2110,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_min_lod_emulation_cache = executable(
     'vulkan-min-lod-emulation-cache',
     files('tests/vulkan_min_lod_emulation_cache.c'),
     include_directories : [inc_include],
@@ -2111,7 +2119,7 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  executable(
+  vulkan_emulation_pipeline_cache = executable(
     'vulkan-emulation-pipeline-cache',
     files('tests/vulkan_emulation_pipeline_cache.c'),
     include_directories : [inc_include],

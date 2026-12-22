@@ -15238,9 +15238,20 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
    simple_mtx_unlock(&shader->linked.lock);
 }
 
-/* Compile the key's inline-blend program in the background. The split
- * variant was just published for the key, so no later lookup queues it
- * again. */
+/* Who compiles a key's inline-blend program when no cache holds it. Until it
+ * is there, the key draws with the split program. */
+enum hk_fs_mono_compile {
+   /* The caller, before it returns. */
+   HK_FS_MONO_NOW,
+   /* The background queue: a draw uses the key. */
+   HK_FS_MONO_QUEUE,
+   /* The background queue, once a draw uses the key. */
+   HK_FS_MONO_ON_DRAW,
+};
+
+/* Compile the key's inline-blend program in the background. The caller has
+ * just published the split variant for the key, or cleared its mono_on_draw,
+ * so no later lookup queues it again. */
 static void
 hk_fs_mono_queue_compile(struct hk_device *dev, struct hk_shader *shader,
                          struct hk_linked_shader *split, bool uniform_blend)
@@ -15296,7 +15307,7 @@ static struct hk_linked_shader *
 hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                              struct hk_fast_link_key_fs *key,
                              uint32_t key_hash, bool promote_fast,
-                             bool defer_mono)
+                             enum hk_fs_mono_compile mono_compile)
 {
    if (key->pure_noop && dev->null_fs) {
       struct hk_shader *null_fs =
@@ -15408,20 +15419,24 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    /* Inline blend: try one monolithic fragment program first;
     * any refusal falls through to the split link below, unchanged.
     *
-    * A draw takes the program only from the cache. If it must be compiled,
-    * the draw links the split program and the compile is queued
-    * (hk_fs_mono_queue_compile()); its program replaces the split one for
-    * later lookups. Pre-linking at pipeline creation compiles it here. M5
-    * inline sample shading has no split program, so its draws compile it. */
+    * Draws and pipeline creation take the program only from the cache. If it
+    * must be compiled, they link the split program, and the first draw that
+    * uses it queues the compile (hk_fs_mono_queue_compile()); its program
+    * replaces the split one for later lookups. It is a second backend compile
+    * of the whole fragment shader, so pipelines that never draw do without.
+    * Only a replay compiles it at creation (hk_device::fs_mono_at_creation).
+    * M5 inline sample shading has no split program, so its callers always
+    * compile it here. */
    const bool uniform_blend = hk_fs_mono_uniform_blend(dev, shader, key);
-   bool queue_mono = false;
+   bool defer_mono = false;
    if (hk_fs_mono_eligible(dev, shader, key, uniform_blend) && !prolog) {
-      const bool defer = defer_mono && dev->fs_mono_queue_ok &&
+      const bool defer = mono_compile != HK_FS_MONO_NOW &&
+                         dev->fs_mono_queue_ok &&
                          !shader->info.fs.m5_inline_sample_shading;
       struct hk_g16_host_prog host;
       struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
          dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host,
-         defer ? &queue_mono : NULL);
+         defer ? &defer_mono : NULL);
       struct hk_linked_shader *mono_linked =
          mono ? hk_fs_mono_link(dev, shader, key, mono, uniform_blend, &host)
               : NULL;
@@ -15500,10 +15515,11 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
 
    /* The job replaces the variant in the table, and the shader drains the
     * jobs of the variants it finds there. */
+   linked->mono_on_draw = defer_mono && mono_compile == HK_FS_MONO_ON_DRAW;
    if (hk_shader_fast_link_publish_locked_hashed(shader, linked, key,
                                                  sizeof(*key), key_hash,
                                                  promote_fast) &&
-       queue_mono)
+       defer_mono && !linked->mono_on_draw)
       hk_fs_mono_queue_compile(dev, shader, linked, uniform_blend);
    return linked;
 }
@@ -15511,7 +15527,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
 static __attribute__((noinline)) struct hk_linked_shader *
 hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
                         void *key, uint32_t key_hash, bool key_hash_valid,
-                        bool promote_fast, bool defer_mono)
+                        bool promote_fast, enum hk_fs_mono_compile mono_compile)
 {
    const size_t key_size = hk_fast_link_key_size(shader->info.stage);
    if (!key_hash_valid)
@@ -15532,13 +15548,19 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
       linked = ent->data;
       if (promote_fast)
          hk_shader_fast_link_promote_locked(shader, linked);
+      if (linked->mono_on_draw && mono_compile == HK_FS_MONO_QUEUE) {
+         linked->mono_on_draw = false;
+         hk_fs_mono_queue_compile(
+            dev, shader, linked,
+            hk_fs_mono_uniform_blend(dev, shader, &linked->fast_key.fs));
+      }
    } else {
       if (shader->info.stage == MESA_SHADER_VERTEX)
          linked = hk_get_fast_linked_locked_vs(dev, shader, key, key_hash,
                                                promote_fast);
       else if (shader->info.stage == MESA_SHADER_FRAGMENT)
          linked = hk_get_fast_linked_locked_fs(dev, shader, key, key_hash,
-                                               promote_fast, defer_mono);
+                                               promote_fast, mono_compile);
       else
          UNREACHABLE("invalid stage");
    }
@@ -15565,9 +15587,9 @@ hk_prelink_fast_linked(struct hk_device *dev, struct hk_shader *shader,
                                                   &key_hash, &key_hash_valid))
       return;
 
-   /* Pipeline creation is the place to compile: no draw waits on it. */
-   (void)hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                 false, false);
+   (void)hk_get_fast_linked_slow(
+      dev, shader, key, key_hash, key_hash_valid, false,
+      dev->fs_mono_at_creation ? HK_FS_MONO_NOW : HK_FS_MONO_ON_DRAW);
 }
 
 /*
@@ -15587,7 +15609,7 @@ hk_get_fast_linked(struct hk_device *dev, struct hk_shader *shader, void *key)
       return linked;
 
    return hk_get_fast_linked_slow(dev, shader, key, key_hash, key_hash_valid,
-                                  true, true);
+                                  true, HK_FS_MONO_QUEUE);
 }
 
 static __attribute__((hot)) bool
@@ -15652,7 +15674,7 @@ hk_update_fast_linked(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
       if (unlikely(!new)) {
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
          new = hk_get_fast_linked_slow(dev, shader, key, key_hash,
-                                       key_hash_valid, true, true);
+                                       key_hash_valid, true, HK_FS_MONO_QUEUE);
          if (!new) {
             mesa_loge("failed to compile or link required %s shader parts",
                       _mesa_shader_stage_to_string(stage));
@@ -20467,7 +20489,7 @@ hk_fill_fast_link_key_fs(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
 }
 
 /* Link a fragment shader for the given state now, so the first draw with that
- * state finds the linked program instead of compiling at draw time. */
+ * state finds a linked program instead of compiling its epilog. */
 static void
 hk_prelink_fragment(struct hk_device *dev, struct hk_api_shader *fs_api,
                     const struct hk_shader *hw_vs,
@@ -33413,8 +33435,8 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
                   ? hk_only_linked_for_fs(dev, twin_vs, site->vs.uvs_flat,
                                           site->vs.uvs_linear)
                   : twin_vs->only_linked)
-            : hk_get_fast_linked_slow(dev, twin_vs, &vs_key, 0,
-                                      false, false, true);
+            : hk_get_fast_linked_slow(dev, twin_vs, &vs_key, 0, false,
+                                      false, HK_FS_MONO_QUEUE);
       if (!linked_vs || !linked_vs->b.bo || !linked_vs->b.bo->va)
          return false;
 
@@ -33524,7 +33546,7 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
 
    struct hk_fast_link_key_fs fs_key = site->fs.link_key;
    struct hk_linked_shader *linked_fs = hk_get_fast_linked_slow(
-      dev, twin_fs, &fs_key, 0, false, false, true);
+      dev, twin_fs, &fs_key, 0, false, false, HK_FS_MONO_QUEUE);
    if (!linked_fs || !linked_fs->b.bo || !linked_fs->b.bo->va)
       return false;
 

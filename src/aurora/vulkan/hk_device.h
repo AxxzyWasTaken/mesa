@@ -548,6 +548,11 @@ struct hk_device {
    struct util_queue fs_mono_queue;
    bool fs_mono_queue_ok;
 
+   /* Pipeline creation compiles the inline-blend program itself instead of
+    * leaving it to the first draw: a replay warms the disk cache and never
+    * draws (hk_device_is_replay(), BRL_PRELINK=fragment). */
+   bool fs_mono_at_creation;
+
    /* Shared by simultaneous pipeline builds. Only used for independent
     * backends within one multi-raygen pipeline. */
    struct util_queue rt_compile_queue;
@@ -1184,18 +1189,26 @@ hk_is_fossilize_name(const char *name)
                    !strcasecmp(name, "fossilize-replay"));
 }
 
+/* Whether the process creates pipelines to fill the shader cache. Replay can
+ * retain the game's application info. */
+static inline bool
+hk_device_is_replay(const struct vk_app_info *app, const char *process)
+{
+   return hk_is_fossilize_name(process) ||
+          hk_is_fossilize_name(app->app_name) ||
+          hk_is_fossilize_name(app->engine_name);
+}
+
 static inline bool
 hk_device_tier0_reopt_requested(const struct vk_app_info *app,
                                 const char *process)
 {
-   /* Replay can retain the game's application info. Compile Tier 1 up front
-    * so the pipeline cache gets the optimized binary even if teardown cancels
-    * queued work. An explicit HK_TIER0_REOPT still takes precedence.
+   /* In a replay, compile Tier 1 up front so the pipeline cache gets the
+    * optimized binary even if teardown cancels queued work. An explicit
+    * HK_TIER0_REOPT still takes precedence.
     */
-   const bool replay = hk_is_fossilize_name(process) ||
-                       hk_is_fossilize_name(app->app_name) ||
-                       hk_is_fossilize_name(app->engine_name);
-   return debug_get_bool_option("HK_TIER0_REOPT", !replay);
+   return debug_get_bool_option("HK_TIER0_REOPT",
+                                !hk_device_is_replay(app, process));
 }
 
 /* Whether a device may use Tier 0 fast-compile mode and background Tier 1

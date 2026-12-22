@@ -13,12 +13,15 @@
  * from two Vulkan instances in turn: create the pipeline, then a sampler with
  * a custom border colour, then record a draw that samples across the border,
  * counting the shaders compiled while recording (vulkan_compile_count.h) and
- * reading back the image. The first recording must build a twin, and the
- * second must compile nothing and render the same image, with the custom
+ * reading back the image. The first run must compile the pipeline's two
+ * shaders once each when it creates it, and exactly the twin when it records.
+ * The second must compile nothing and render the same image, with the custom
  * border colour around the texture. Recording times are printed for
  * information only.
  *
- * Usage: vulkan-border-emulation-cache   Exit status 0 = pass.
+ * Usage: vulkan-border-emulation-cache [--shim]
+ * --shim: nothing is executed, check only the counts, not the image.
+ * Exit status 0 = pass.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdbool.h>
@@ -103,12 +106,13 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from,
 }
 
 /* One instance: pipeline first, then the custom-border sampler, then the draw.
- * Returns the recording time, the number of shaders compiled while recording,
- * the number of shaders compiled for a non-sampling pipeline (which must hit
- * the cache across the border_emulation 0 -> 1 flip), a hash of the image and
- * the centre and corner pixels. */
+ * Returns the recording time, the number of shaders this thread compiled while
+ * recording, for a non-sampling pipeline (which must hit the cache across the
+ * border_emulation 0 -> 1 flip) and for the sampling pipeline, a hash of the
+ * image and the centre and corner pixels. */
 static void run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles,
-                uint64_t *hash, uint32_t *centre, uint32_t *corner) {
+                unsigned *pipe_compiles, uint64_t *hash, uint32_t *centre,
+                uint32_t *corner) {
   VkInstance inst;
   CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -152,6 +156,8 @@ static void run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
   VkShaderModule fs = module(border_emulation_cache_frag,
                              sizeof(border_emulation_cache_frag));
   const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+  struct compile_count pipe_count;
+  compile_count_begin(&pipe_count);
   VkPipeline pipe;
   CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -185,6 +191,7 @@ static void run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
           .pAttachments = &(VkPipelineColorBlendAttachmentState){
               .colorWriteMask = 0xf}},
       .layout = pl}, NULL, &pipe));
+  *pipe_compiles = compile_count_own(&pipe_count);
 
   /* A pipeline whose stages do not sample any texture: its binary does not
    * depend on border_emulation and must stay cached across the 0 -> 1 flip. */
@@ -209,7 +216,7 @@ static void run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
           .rasterizerDiscardEnable = VK_TRUE,
           .lineWidth = 1},
       .layout = pl}, NULL, &nosamp_pipe));
-  *nosamp_compiles = compile_count_end(&nosamp_count);
+  *nosamp_compiles = compile_count_own(&nosamp_count);
   vkDestroyPipeline(dev, nosamp_pipe, NULL);
 
   /* Only now the program's first custom-border sampler. */
@@ -330,7 +337,7 @@ static void run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
                              .imageExtent = {W, H, 1}});
   CHECK(vkEndCommandBuffer(cb));
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  *compiles = compile_count_end(&count);
+  *compiles = compile_count_own(&count);
   *record_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
 
   VkFence fence;
@@ -385,7 +392,8 @@ static bool near(uint32_t px, float r, float g, float b) {
   return true;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  const bool shim = argc > 1 && !strcmp(argv[1], "--shim");
   char dir[] = "/tmp/hk-border-emulation-cache-XXXXXX";
   if (!mkdtemp(dir)) {
     perror("mkdtemp");
@@ -398,31 +406,41 @@ int main(void) {
   double first, second;
   unsigned first_compiles, second_compiles;
   unsigned first_nosamp, second_nosamp;
+  unsigned first_pipe, second_pipe;
   uint64_t h0, h1;
   uint32_t centre, corner;
-  run(&first, &first_compiles, &first_nosamp, &h0, &centre, &corner);
-  run(&second, &second_compiles, &second_nosamp, &h1, &centre, &corner);
-  printf("recording with the emulating twin built: %u compiles, %.2f ms (nosamp %u); "
-         "emulating from the start: %u compiles, %.2f ms (nosamp %u)\n",
-         first_compiles, first, first_nosamp, second_compiles, second, second_nosamp);
+  run(&first, &first_compiles, &first_nosamp, &first_pipe, &h0, &centre,
+      &corner);
+  run(&second, &second_compiles, &second_nosamp, &second_pipe, &h1, &centre,
+      &corner);
+  printf("recording with the emulating twin built: %u compiles, %.2f ms (nosamp "
+         "%u, creation %u); emulating from the start: %u compiles, %.2f ms "
+         "(nosamp %u, creation %u)\n", first_compiles, first, first_nosamp,
+         first_pipe, second_compiles, second, second_nosamp, second_pipe);
 
   char cmd[96];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
   if (system(cmd) != 0)
     fprintf(stderr, "could not remove %s\n", dir);
 
-  if (!near(centre, 0.2f, 0.6f, 0.3f) || !near(corner, 0.9f, 0.1f, 0.8f)) {
+  if (!shim && (!near(centre, 0.2f, 0.6f, 0.3f) || !near(corner, 0.9f, 0.1f, 0.8f))) {
     fprintf(stderr, "FAIL: centre %08x, corner %08x: not the texture and the "
             "custom border colour\n", centre, corner);
     return 1;
   }
-  if (h0 != h1) {
+  if (!shim && h0 != h1) {
     fprintf(stderr, "FAIL: the second run renders differently\n");
     return 1;
   }
-  if (first_compiles == 0) {
-    fprintf(stderr, "FAIL: the first recording compiled nothing, so the draw "
-            "no longer builds a twin and this test checks nothing\n");
+  if (first_pipe != COMPILE_COUNT_VS_FS || second_pipe != 0) {
+    fprintf(stderr, "FAIL: creating the pipeline compiled %u shaders in the "
+            "first run, not %u, and %u in the second, not 0\n", first_pipe,
+            COMPILE_COUNT_VS_FS, second_pipe);
+    return 1;
+  }
+  if (first_compiles != 1) {
+    fprintf(stderr, "FAIL: the first recording compiled %u shaders, not just "
+            "the emulating twin\n", first_compiles);
     return 1;
   }
   if (second_compiles != 0) {
@@ -430,15 +448,10 @@ int main(void) {
             "built an emulating twin again\n", second_compiles);
     return 1;
   }
-  if (first_nosamp == 0) {
-    fprintf(stderr, "FAIL: the first run compiled nothing for the non-sampling "
-            "pipeline\n");
-    return 1;
-  }
-  if (second_nosamp != 0) {
-    fprintf(stderr, "FAIL: the second run recompiled %u shaders for the "
-            "non-sampling pipeline across the border_emulation flip\n",
-            second_nosamp);
+  if (first_nosamp != 1 || second_nosamp != 0) {
+    fprintf(stderr, "FAIL: creating the non-sampling pipeline compiled %u "
+            "shaders in the first run, not 1, and %u across the emulation "
+            "flip, not 0\n", first_nosamp, second_nosamp);
     return 1;
   }
   printf("PASS\n");

@@ -116,7 +116,8 @@ static const struct debug_named_value hk_perf_options[] = {
  */
 static const struct debug_named_value hk_prelink_options[] = {
    {"fragment", HK_PERF_PRELINKFS,
-    "Prelink static fragment state on pipeline cache hits during replay"},
+    "Prelink static fragment state, inline-blend programs included, at "
+    "pipeline creation and on pipeline cache hits, for replay"},
    {"unusedr8", HK_PERF_PRELINKR8,
     "Also prelink masked unused color slots with R8 UNORM during replay"},
    DEBUG_NAMED_VALUE_END
@@ -1625,6 +1626,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       &dev->fs_mono_queue, "hk_fs_mono", 64, mono_threads,
       UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
       NULL);
+   dev->fs_mono_at_creation =
+      HK_PERF(dev, PRELINKFS) ||
+      hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
 
    /* Limit the backlog to one ready shader. Each worker may hold a very
     * large NIR and the caller can prepare another while the queue drains.

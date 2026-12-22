@@ -1496,6 +1496,10 @@ struct hk_linked_shader {
     * (hk_fs_mono_queue_compile()), or NULL. */
    struct hk_fs_mono_job *mono_job;
 
+   /* Linked at pipeline creation without its inline-blend program: the first
+    * draw that uses this variant queues the compile. Under linked.lock. */
+   bool mono_on_draw;
+
    /* A specialized fragment executable may own a different constant program
     * and uniform layout. Its launch source lives as long as this executable. */
    struct hk_shader *variant_source;
