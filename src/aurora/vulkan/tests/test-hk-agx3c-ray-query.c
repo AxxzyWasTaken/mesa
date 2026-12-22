@@ -4549,7 +4549,8 @@ check_instance_transform_loads(const struct hk_m5_rt_hw_config *hw)
    CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
    nir_validate_shader(b.shader, "after instance transform loads lowering");
 
-   unsigned vec4_wto_loads = 0;
+   unsigned vec4_wto_loads = 0, transform_offset_loads = 0;
+   unsigned inline_sbt_loads = 0;
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -4559,8 +4560,25 @@ check_instance_transform_loads(const struct hk_m5_rt_hw_config *hw)
              intr->def.num_components == 4 &&
              nir_intrinsic_align_mul(intr) == 16)
             vec4_wto_loads++;
+         if (intr->intrinsic != nir_intrinsic_load_global)
+            continue;
+         nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
+         if (!nir_scalar_is_alu(addr) ||
+             nir_scalar_alu_op(addr) != nir_op_iadd)
+            continue;
+         nir_scalar offset = nir_scalar_chase_alu_src(addr, 1);
+         if (!nir_scalar_is_const(offset))
+            continue;
+         transform_offset_loads += nir_scalar_as_uint(offset) == 104 &&
+                                   intr->def.num_components == 2;
+         inline_sbt_loads += nir_scalar_as_uint(offset) == 112 &&
+                             intr->def.num_components == 1;
       }
    }
+   /* The SBT word comes straight from the instance record. Only
+    * object-to-world follows the offset to the transform entry. */
+   CHECK(inline_sbt_loads == 1);
+   CHECK(transform_offset_loads == 1);
    /* 3 vec4 loads from WTO (CSE'd between object_ray_origin and direction) +
     * 1 vec4 AS root bounds load = >= 3 aligned vec4 loads. */
    CHECK(vec4_wto_loads >= 3);

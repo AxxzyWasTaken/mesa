@@ -327,7 +327,9 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
     * 128-byte instance record. */
    store128(record + 96ul, uvec4(custom_and_mask & 0xffffffu, index,
                                  relative.x, relative.y));
-   store128(record + 112ul, uvec4(0u));
+   /* The SBT word again, inline: any-hit and closest-hit dispatch read it for
+    * every candidate and hit, without following the transform offset. */
+   store128(record + 112ul, uvec4(sbt, 0u, 0u, 0u));
    /* The transform, then the instance's SBT word at 48 and the application's
     * reference at LIBAGX_M5_AS_TRANSFORM_REFERENCE_B (56). */
    uint64_t transform_address = output_bvh + transform;
