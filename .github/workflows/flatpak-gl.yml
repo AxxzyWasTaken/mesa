@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Mesa commit on aurora-wip or rtb-1 (empty = every pinned commit without a payload)
+        description: Mesa commit on aurora-wip, rtb-1 or release/* (empty = every pinned commit without a payload)
         required: false
         type: string
   schedule:
@@ -36,6 +36,9 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github
+      - name: Test the planner
+        if: github.event_name == 'pull_request'
+        run: python3 .github/flatpak-gl/test_plan.py
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}

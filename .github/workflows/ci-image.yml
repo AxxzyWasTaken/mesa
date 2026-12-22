@@ -1,7 +1,8 @@
 name: ci-image
 
-# Builds and publishes the pre-baked Fedora 44 Arm64 container image from
-# .github/ci/Containerfile.mesa so Mesa CI skips dnf builddep on every run.
+# Builds and publishes the pre-baked Fedora Arm64 container images from
+# .github/ci/Containerfile.mesa so Mesa CI skips dnf builddep on every run:
+# fedora44 for asahi.yml and fc44 overlays, fedora45 for fc45 overlays.
 
 on:
   push:
@@ -28,6 +29,16 @@ concurrency:
 
 jobs:
   build-push:
+    name: build-push (${{ matrix.tag }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Without a base image, the one the Containerfile pins.
+          - tag: fedora44
+          - tag: fedora45
+            suffix: -fedora45
+            fedora: 45@sha256:074216df519cc535eb1e659be3c9a3f9286f5d178c87bc28f2e366de364261aa
     # Keep fork PRs on GitHub-hosted Arm runners, with the same native tests.
     runs-on: >-
       ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' &&
@@ -42,7 +53,9 @@ jobs:
     timeout-minutes: 30
     env:
       IMAGE: ghcr.io/aurora-silicon/mesa-ci
-      TAG: fedora44
+      TAG: ${{ matrix.tag }}
+      FEDORA: ${{ matrix.fedora }}
+      SUFFIX: ${{ matrix.suffix }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -53,10 +66,11 @@ jobs:
         run: |
           docker build \
             --file .github/ci/Containerfile.mesa \
+            ${FEDORA:+--build-arg "FEDORA=$FEDORA"} \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
             --tag "${IMAGE}:${TAG}" \
-            --tag "${IMAGE}:sha-${GITHUB_SHA::12}" \
+            --tag "${IMAGE}:sha-${GITHUB_SHA::12}${SUFFIX}" \
             .
 
       - name: Smoke test image
@@ -70,6 +84,7 @@ jobs:
             ldconfig -p | grep -q 'libEGL\.so\.1'
             zstd --version
             zstdmt --version
+            tar --version
           '
 
       - name: Push image to GHCR
@@ -79,4 +94,4 @@ jobs:
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker push "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:sha-${GITHUB_SHA::12}"
+          docker push "${IMAGE}:sha-${GITHUB_SHA::12}${SUFFIX}"

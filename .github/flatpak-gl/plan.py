@@ -11,6 +11,7 @@ The video driver in the payload is the newest libva-v4l2-request-avd that the
 distributions pin for their own systems. A payload with another one is rebuilt.
 """
 import argparse
+import functools
 import json
 import os
 import re
@@ -21,9 +22,10 @@ import urllib.request
 
 ORG = 'aurora-silicon'
 IMAGE = f'{ORG}/mesa-ci'
-# Only commits on these branches are built: GitHub also serves commits of
-# forks under this repository's name.
+# Only commits on these branches and on release/* are built: GitHub also serves
+# commits of forks under this repository's name.
 BRANCHES = ('aurora-wip', 'rtb-1')
+RELEASES = 'refs/heads/release/'
 PINS = {
     'alarm-aurora': 'packages/aurora-flatpak-gl/PKGBUILD',
     'debian-aurora': 'sources.json',
@@ -72,6 +74,18 @@ def compare(base, head, repo='mesa'):
         raise
 
 
+def newer(shipped, commit):
+    """Whether commit is a later pin than shipped. Release branches carry
+    commits of their own, so a pin that moves to or from one has diverged: then
+    the commit date decides."""
+    status = compare(shipped, commit)
+    if status == 'diverged':
+        old, new = (api(f'mesa/commits/{c}')['commit']['committer']['date']
+                    for c in (shipped, commit))
+        return new > old
+    return status == 'ahead'
+
+
 def pin_at(repo, ref):
     path = PINS[repo]
     try:
@@ -94,14 +108,22 @@ def pinned_commits():
                 continue
             commit = pin_at(repo, pr['head']['sha'])
             # Skip old pins: branches cut before the last bump, retired releases.
-            if commit and commit not in found and compare(shipped, commit) == 'ahead':
+            if commit and commit not in found and newer(shipped, commit):
                 found.append(commit)
         commits += [c for c in found if c and c not in commits]
     return commits
 
 
+@functools.cache
+def release_heads():
+    """The tips of the release/* branches."""
+    return tuple(ref['object']['sha'] for ref in api('mesa/git/matching-refs/heads/release/')
+                 if ref['ref'].startswith(RELEASES))
+
+
 def on_our_branch(commit):
-    return any(compare(branch, commit) in ('behind', 'identical') for branch in BRANCHES)
+    return any(compare(tip, commit) in ('behind', 'identical')
+               for tip in (*BRANCHES, *release_heads()))
 
 
 def libva_pin():
@@ -151,7 +173,7 @@ def main():
         if not SHA.fullmatch(args.commit):
             parser.error('--commit needs a full 40-character commit')
         if not on_our_branch(args.commit):
-            parser.error(f'{args.commit} is not on {" or ".join(BRANCHES)}')
+            parser.error(f'{args.commit} is not on {", ".join(BRANCHES)} or release/*')
         wanted = [args.commit]
     else:
         wanted = pinned_commits()
