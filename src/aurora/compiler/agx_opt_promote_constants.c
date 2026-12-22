@@ -37,6 +37,12 @@ struct constant_info {
 
    /* True if the constant was promoted to a uniform */
    bool promoted;
+
+   /* True if some use can only be promoted by the ordinary round */
+   bool ordinary_only;
+
+   /* True if the constant leaves the last slots to the late round */
+   bool can_wait;
 };
 
 /*
@@ -69,6 +75,9 @@ priority_compare(const void *A_, const void *B_)
    uint64_t pb = constant_priority(*B);
    if (pa != pb)
       return pb > pa ? 1 : -1;
+
+   if ((*A)->can_wait != (*B)->can_wait)
+      return (*A)->can_wait ? 1 : -1;
 
    /* Break ties by first use. The array is gathered from a hash table whose
     * iteration order depends on the host's pointer width and qsort is not
@@ -1429,6 +1438,48 @@ agx3b_tied_minmax_apply_uniforms(const agx_context *ctx, agx_instr *I,
    return true;
 }
 
+/* The late round runs last but sees some of the hottest constants: the sign
+ * masks, zeros and ones that legalization materializes at every use, loops
+ * included. If the ordinary round has more constants than fit, it fills the
+ * uniform file down to constants used once outside any loop, which leaves those
+ * no slot. Keep single-use constants that the late round could promote as well
+ * out of the last few slots. The late round still promotes them, after anything
+ * hotter, if there is room; otherwise they cost one move each. */
+#define LATE_ROUND_RESERVE_16 8
+
+static bool
+has_late_round(const agx_context *ctx)
+{
+   return (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+          !ctx->is_preamble && !ctx->key->g17p_rodata_hint &&
+          !(agx_compiler_debug & AGX_DBG_NOOPT);
+}
+
+static bool
+late_round_takes_use(agx_context *ctx, const agx_instr *I, unsigned s,
+                     unsigned uniform, bool block_in_loop)
+{
+   const unsigned uniforms[4] = {uniform, uniform, uniform, uniform};
+   return late_agx3_float_use(ctx, I, s, uniform, I->src[s].size,
+                              block_in_loop) ||
+          (I->op == AGX_OPCODE_FCMPSEL &&
+           agx3b_fcmpsel_late_mask_encodes(ctx, I, 1u << s, uniforms,
+                                           block_in_loop, NULL));
+}
+
+/* The late round has no form for the constants this instruction reads. */
+static void
+mark_ordinary_only(struct const_table *constants, const agx_instr *I,
+                   const BITSET_WORD *is_immediate, const int32_t *ssa_to_entry)
+{
+   agx_foreach_ssa_src(I, s) {
+      const uint32_t v = I->src[s].value;
+      if (BITSET_TEST(is_immediate, v) && ssa_to_entry[v] >= 0)
+         constants->entries[ssa_to_entry[v]].ordinary_only = true;
+   }
+}
+
 static void
 pass(agx_context *ctx, bool late_m5_float)
 {
@@ -1547,8 +1598,9 @@ pass(agx_context *ctx, bool late_m5_float)
             }
          } else {
             unsigned multiplier;
-            if (agx3_constant_mad_pair(ctx, I, is_immediate, probe_uniform,
-                                       &multiplier) ||
+            const bool mad_pair = agx3_constant_mad_pair(
+               ctx, I, is_immediate, probe_uniform, &multiplier);
+            if (mad_pair ||
                 m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
                                      block_in_loop, &multiplier)) {
                record_ssa_use(&constants, ssa_to_entry, values,
@@ -1556,6 +1608,8 @@ pass(agx_context *ctx, bool late_m5_float)
                               weight);
                record_ssa_use(&constants, ssa_to_entry, values, I->src[2].value,
                               I->src[2].size, weight);
+               if (mad_pair)
+                  mark_ordinary_only(&constants, I, is_immediate, ssa_to_entry);
                continue;
             }
             if (agx3b_isel_record_uses(ctx, I, is_immediate, values,
@@ -1580,13 +1634,18 @@ pass(agx_context *ctx, bool late_m5_float)
                      record_ssa_use(&constants, ssa_to_entry, values,
                                     I->src[s].value, I->src[s].size, weight);
                   }
+                  mark_ordinary_only(&constants, I, is_immediate, ssa_to_entry);
                   continue;
                }
             }
             if (m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
                                        ssa_to_entry, probe_uniform, weight,
-                                       &constants))
+                                       &constants)) {
+               /* The late round only does this in loops. */
+               if (!block_in_loop)
+                  mark_ordinary_only(&constants, I, is_immediate, ssa_to_entry);
                continue;
+            }
             if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
                                               ssa_to_entry, probe_uniform,
                                               max_uniforms, block_in_loop,
@@ -1603,6 +1662,9 @@ pass(agx_context *ctx, bool late_m5_float)
                                                 block_in_loop)) {
                   record_ssa_use(&constants, ssa_to_entry, values, v, sz,
                                  weight);
+                  constants.entries[ssa_to_entry[v]].ordinary_only |=
+                     !late_round_takes_use(ctx, I, s, probe_uniform,
+                                           block_in_loop);
                } else if (agx3_effective_float_const(ctx, I, s, val,
                                                      block_in_loop, &val, &sz,
                                                      &clear_mod) &&
@@ -1627,6 +1689,18 @@ pass(agx_context *ctx, bool late_m5_float)
 
    for (unsigned i = 0; i < flat_count; ++i)
       flat[i] = &constants.entries[i];
+
+   if (!late_m5_float && has_late_round(ctx)) {
+      unsigned size_16 = 0;
+      for (unsigned i = 0; i < flat_count; ++i)
+         size_16 += flat[i]->align_16;
+
+      if (push_before + size_16 > max_uniforms) {
+         for (unsigned i = 0; i < flat_count; ++i)
+            flat[i]->can_wait =
+               flat[i]->weighted_uses == 1 && !flat[i]->ordinary_only;
+      }
+   }
 
    /* Select constants. Even when we can promote everything, sorting keeps hot
     * constants in lower uniforms, required by some instructions.
@@ -1697,7 +1771,8 @@ pass(agx_context *ctx, bool late_m5_float)
       unsigned prev_count = ctx->out->push_count;
       unsigned uniform = ALIGN_POT(prev_count, range_align);
       unsigned new_count = uniform + info->align_16;
-      if (new_count > max_uniforms)
+      if (new_count >
+          max_uniforms - (info->can_wait ? LATE_ROUND_RESERVE_16 : 0))
          continue;
 
       /* Set the base for the first constant. This avoids uploading an extra
@@ -2014,10 +2089,7 @@ void
 agx_opt_promote_m5_float_constants(agx_context *ctx)
 {
    const struct agx_rodata *rodata = &ctx->out->rodata;
-   if (ctx->is_preamble ||
-       (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
-        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
-       ctx->key->g17p_rodata_hint ||
+   if (!has_late_round(ctx) ||
        (rodata->size_16 &&
         ctx->out->push_count != rodata->base_uniform + rodata->size_16) ||
        !shader_has_mov_imm(ctx))

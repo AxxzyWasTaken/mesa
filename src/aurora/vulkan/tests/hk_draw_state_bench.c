@@ -26,6 +26,9 @@
  *   stencil-ref      the stencil reference, which the bind tail holds
  *   viewport         the viewport
  *   indexed          nothing, vkCmdDrawIndexed
+ *   count            nothing, 256 draws per vkCmdDrawIndexedIndirectCount
+ *   count-base       the same with a vertex shader that reads
+ *                    gl_BaseInstance, so every record needs a vertex program
  *
  * Each round records `draws` draws; the result is the fastest and the median
  * round. Compare two drivers by alternating runs of this program.
@@ -67,6 +70,8 @@ enum scenario {
    STENCIL_REF,
    VIEWPORT,
    INDEXED,
+   COUNT,
+   COUNT_BASE,
    SCENARIOS,
 };
 
@@ -74,6 +79,7 @@ static const char *names[SCENARIOS] = {
    "plain",          "multi",          "multi-indexed",  "multi-push",
    "base-instance",  "restart-enable", "blend-constants",
    "push-constants", "stencil-ref",    "viewport",       "indexed",
+   "count",          "count-base",
 };
 
 static VkDevice dev;
@@ -290,9 +296,14 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT,
       .multiDraw = VK_TRUE,
    };
+   VkPhysicalDeviceVulkan12Features features12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &multi_draw,
+      .drawIndirectCount = VK_TRUE,
+   };
    VkPhysicalDeviceVulkan13Features features13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .pNext = &multi_draw,
+      .pNext = &features12,
       .dynamicRendering = VK_TRUE,
    };
    const float priority = 1.0f;
@@ -355,6 +366,24 @@ main(int argc, char **argv)
    CHECK(vkMapMemory(dev, index_memory, 0, VK_WHOLE_SIZE, 0, (void **)&indices));
    for (unsigned i = 0; i < 2048; ++i)
       indices[i] = i & 3;
+
+   /* MULTI_DRAWS commands, then the count: only the GPU reads them. */
+   const VkBufferCreateInfo indirect_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = MULTI_DRAWS * sizeof(VkDrawIndexedIndirectCommand) + 4,
+      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+   };
+   VkBuffer indirect_buffer;
+   VkDeviceMemory indirect_memory;
+   CHECK(vkCreateBuffer(dev, &indirect_info, NULL, &indirect_buffer));
+   vkGetBufferMemoryRequirements(dev, indirect_buffer, &reqs);
+   const VkMemoryAllocateInfo indirect_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = memory_type(reqs.memoryTypeBits, 0),
+   };
+   CHECK(vkAllocateMemory(dev, &indirect_alloc, NULL, &indirect_memory));
+   CHECK(vkBindBufferMemory(dev, indirect_buffer, indirect_memory, 0));
 
    const VkPushConstantRange push_range = {
       .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
@@ -433,7 +462,8 @@ main(int argc, char **argv)
          CHECK(vkBeginCommandBuffer(cmd, &begin));
          vkCmdBeginRendering(cmd, &rendering);
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                           s == BASE_INSTANCE ? base_instance : plain);
+                           s == BASE_INSTANCE || s == COUNT_BASE ? base_instance
+                                                                : plain);
          const VkViewport viewport = {0, 0, SIZE - 1, SIZE, 0.0f, 1.0f};
          const float constants[4] = {0.5f, 0.5f, 0.5f, 0.5f};
          const float offset[4] = {0};
@@ -450,6 +480,16 @@ main(int argc, char **argv)
 
          const uint64_t start = now_ns();
          for (unsigned d = 0; d < draws; ++d) {
+            if (s == COUNT || s == COUNT_BASE) {
+               const unsigned n =
+                  draws - d < MULTI_DRAWS ? draws - d : MULTI_DRAWS;
+               vkCmdDrawIndexedIndirectCount(
+                  cmd, indirect_buffer, 0, indirect_buffer,
+                  MULTI_DRAWS * sizeof(VkDrawIndexedIndirectCommand), n,
+                  sizeof(VkDrawIndexedIndirectCommand));
+               d += n - 1;
+               continue;
+            }
             if (s == MULTI || s == MULTI_INDEXED || s == MULTI_PUSH) {
                const unsigned batch = s == MULTI_PUSH ? 4 : MULTI_DRAWS;
                const unsigned n = draws - d < batch ? draws - d : batch;

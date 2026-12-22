@@ -11114,6 +11114,81 @@ test_m5_fs2cs_compute_coalesce_for_chip(enum agx_chip chip)
       hk_sync_end_rendering(cmd, false);
    }
 
+   /* 1b2. The same for passes on subresources of one image, which is all that
+    *      stands between a deferred attachment dependency and its flush: a
+    *      pass that joined the stream earlier is compared by the bytes of its
+    *      data and of its metadata, not by mip level or layer, and anything
+    *      whose bytes are not known counts as an overlap. */
+   {
+      struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      const int img = 1;
+      const VkRect2D area = {.extent = {64, 64}};
+      const struct {
+         const char *name;
+         uint32_t level, layer;
+         uint64_t sub[2], meta[2];
+         bool exact, overlaps, join;
+      } passes[] = {
+         {"first mip", 0, 0, {0x100000, 0x110000}, {0x170000, 0x170800},
+          true, false, true},
+         {"next mip", 1, 0, {0x110000, 0x114000}, {0x170800, 0x170a00},
+          true, false, true},
+         {"other layer", 0, 1, {0x120000, 0x130000}, {0x171000, 0x171800},
+          true, false, true},
+         {"mip of a pass that joined", 1, 0, {0x110000, 0x114000},
+          {0x170800, 0x170a00}, true, true, false},
+         {"mip that shares only metadata", 2, 0, {0x114000, 0x115000},
+          {0x170980, 0x170b00}, true, true, false},
+         {"mip that shares only data", 3, 0, {0x113f80, 0x115000},
+          {0x170b00, 0x170b80}, true, true, false},
+         {"mip of unknown bytes", 4, 0, {0, 0}, {0, 0}, true, true, false},
+         {"image of unknown address", 5, 0, {0, 0}, {0, 0}, false, true,
+          false},
+      };
+      struct hk_cs *cs = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(passes); ++i) {
+         hk_sync_begin_rendering(cmd, false);
+         hk_sync_pass_footprint_va_spans(
+            cmd, &img, passes[i].level, passes[i].layer, passes[i].layer + 1,
+            64, 64, area, false, false, passes[i].exact, true, false, 0x100000,
+            0x180000, passes[i].sub[0], passes[i].sub[1], passes[i].meta[0],
+            passes[i].meta[1]);
+         hk_sync_pass_footprints_done(cmd);
+         struct hk_cs *vdm = test_alloc(sizeof(*vdm));
+         vdm->type = HK_CS_VDM;
+         list_addtail(&vdm->node, &cmd->control_streams);
+         cmd->current_cs.gfx = vdm;
+         hk_sync_stream_created(cmd, vdm, &cmd->current_cs.gfx, false);
+         if (!cs) {
+            const struct list_head *before = cmd->control_streams.prev;
+            cmd->sync.kind_override = HK_SYNC_GFX;
+            cs = add(cmd, true);
+            cmd->sync.kind_override = 0;
+            cmd->current_cs.cs = cs;
+            cs->stats.cmds = 1;
+            hk_sync_pass_fill(cmd, &img, passes[i].level, passes[i].layer,
+                              passes[i].layer + 1);
+            hk_sync_replace_render(cmd, vdm, before);
+         } else {
+            bool overlaps = !passes[i].overlaps;
+            T(passes[i].name,
+              hk_sync_can_reuse_fs2cs_cs_ex(cmd, vdm, cs, &overlaps) &&
+                 overlaps == passes[i].overlaps);
+            if (passes[i].join) {
+               hk_sync_pass_fill(cmd, &img, passes[i].level, passes[i].layer,
+                                 passes[i].layer + 1);
+               hk_sync_replace_render_into_cs(cmd, vdm, cs, HK_SYNC_GFX);
+            }
+         }
+         if (!passes[i].join)
+            hk_sync_forget_stream(cmd, vdm);
+         list_del(&vdm->node);
+         cmd->current_cs.gfx = NULL;
+         hk_sync_end_rendering(cmd, false);
+      }
+   }
+
    /* 1c. Leading TOP_OF_PIPE start timestamp on an FS2CS render transfers
     *     onto the replacement CDM stream (clearing from->timestamp.start so
     *     hk_sync_forget_stream() does not re-pend it), and a following FS2CS
@@ -12025,7 +12100,7 @@ test_alias_bit_exact_va_bloom(void)
       struct hk_device_memory mem = {0};
       mem.bo = &bo;
       mem.vk.size = bo.size;
-      list_inithead(&mem.image_va_binds);
+      rb_tree_init(&mem.image_va_binds);
 
       struct hk_image img_a = {0}, img_b = {0};
       img_a.vk.base.type = VK_OBJECT_TYPE_IMAGE;
@@ -12219,7 +12294,7 @@ test_alias_bit_exact_va_bloom(void)
       ext_mem.bo = &bo;
       ext_mem.vk.size = bo.size;
       ext_mem.alias_import = true;
-      list_inithead(&ext_mem.image_va_binds);
+      rb_tree_init(&ext_mem.image_va_binds);
 
       struct hk_image img_ext = {0};
       img_ext.vk.base.type = VK_OBJECT_TYPE_IMAGE;
@@ -12263,8 +12338,8 @@ test_alias_bit_exact_va_bloom(void)
          struct hk_device_memory mem_ov = {0};
          mem_ov.bo = &bo;
          mem_ov.vk.size = bo.size;
-         list_inithead(&mem_ov.image_va_binds);
-         list_inithead(&mem_ov.buffer_va_binds);
+         rb_tree_init(&mem_ov.image_va_binds);
+         rb_tree_init(&mem_ov.buffer_va_binds);
 
          struct hk_buffer buf = {0};
          buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
@@ -12384,8 +12459,8 @@ test_alias_bit_exact_va_bloom(void)
          struct hk_device_memory mem_t2 = {0};
          mem_t2.bo = &bo;
          mem_t2.vk.size = bo.size;
-         list_inithead(&mem_t2.image_va_binds);
-         list_inithead(&mem_t2.buffer_va_binds);
+         rb_tree_init(&mem_t2.image_va_binds);
+         rb_tree_init(&mem_t2.buffer_va_binds);
 
          struct hk_buffer buf = {0};
          buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
@@ -12441,8 +12516,8 @@ test_alias_bit_exact_va_bloom(void)
          struct hk_device_memory mem_life = {0};
          mem_life.bo = &bo;
          mem_life.vk.size = bo.size;
-         list_inithead(&mem_life.image_va_binds);
-         list_inithead(&mem_life.buffer_va_binds);
+         rb_tree_init(&mem_life.image_va_binds);
+         rb_tree_init(&mem_life.buffer_va_binds);
 
          struct hk_buffer buf_life = {0};
          buf_life.vk.base.type = VK_OBJECT_TYPE_BUFFER;
@@ -12530,8 +12605,8 @@ test_alias_bit_exact_va_bloom(void)
          struct hk_device_memory mem_sp_rec = {0};
          mem_sp_rec.bo = &bo;
          mem_sp_rec.vk.size = bo.size;
-         list_inithead(&mem_sp_rec.image_va_binds);
-         list_inithead(&mem_sp_rec.buffer_va_binds);
+         rb_tree_init(&mem_sp_rec.image_va_binds);
+         rb_tree_init(&mem_sp_rec.buffer_va_binds);
 
          struct hk_image img_sp_rec = {0};
          img_sp_rec.vk.base.type = VK_OBJECT_TYPE_IMAGE;
@@ -12825,8 +12900,8 @@ test_hal200_vdm_bloom_and_ta_fast_copy(void)
       struct hk_device_memory mem = {0};
       mem.bo = &bo;
       mem.vk.size = bo.size;
-      list_inithead(&mem.image_va_binds);
-      list_inithead(&mem.buffer_va_binds);
+      rb_tree_init(&mem.image_va_binds);
+      rb_tree_init(&mem.buffer_va_binds);
 
       struct hk_image img_plain = {0};
       img_plain.vk.base.type = VK_OBJECT_TYPE_IMAGE;
@@ -12877,8 +12952,8 @@ test_hal200_vdm_bloom_and_ta_fast_copy(void)
       struct hk_device_memory mem2 = {0};
       mem2.bo = &bo;
       mem2.vk.size = bo.size;
-      list_inithead(&mem2.image_va_binds);
-      list_inithead(&mem2.buffer_va_binds);
+      rb_tree_init(&mem2.image_va_binds);
+      rb_tree_init(&mem2.buffer_va_binds);
 
       struct hk_image img_memfree = {0};
       img_memfree.vk.base.type = VK_OBJECT_TYPE_IMAGE;
@@ -12908,8 +12983,8 @@ test_hal200_vdm_bloom_and_ta_fast_copy(void)
       struct hk_device_memory mem3 = {0};
       mem3.bo = &bo;
       mem3.vk.size = bo.size;
-      list_inithead(&mem3.image_va_binds);
-      list_inithead(&mem3.buffer_va_binds);
+      rb_tree_init(&mem3.image_va_binds);
+      rb_tree_init(&mem3.buffer_va_binds);
 
       struct hk_image img_late = {0};
       img_late.vk.base.type = VK_OBJECT_TYPE_IMAGE;
@@ -12946,6 +13021,103 @@ test_hal200_vdm_bloom_and_ta_fast_copy(void)
 
       hk_sync_note_buffer_destroy(dev, &buf_ov);
       hk_sync_note_image_destroy(dev, &img_late);
+      simple_mtx_destroy(&dev->image_va_binds_lock);
+   }
+
+   /* Bind tracking against a brute-force model: byte-exact neighbours, ranges
+    * within one 16 byte unit, rebinds, destroys and offsets past 32 GiB. */
+   {
+      struct hk_device *dev = test_alloc(sizeof(*dev));
+      dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
+
+      struct agx_va va = {.addr = 0x60000000ULL, .size_B = 1ULL << 40};
+      struct agx_bo bo = {.size = 1ULL << 40, .va = &va};
+      struct hk_device_memory mem = {0};
+      mem.bo = &bo;
+      mem.vk.size = bo.size;
+
+      enum { N = 48 };
+      static struct hk_image img[N];
+      static struct hk_buffer buf[N];
+      struct {
+         uint64_t lo, hi;
+         bool live, alias;
+      } mi[N] = {0}, mb[N] = {0};
+      uint32_t rng = 1;
+      uint64_t gen = 0;
+      bool ok = true;
+#define RND(n) (((rng = rng * 1664525u + 1013904223u) >> 8) % (n))
+      for (unsigned step = 0; step < 20000; ++step) {
+         const unsigned k = RND(N);
+         const unsigned op = RND(4);
+         const uint64_t far = RND(4) ? 0 : 40ULL << 30;
+         const uint64_t lo = far + RND(4096);
+         const unsigned max_size = RND(3) ? 40 : 600;
+         const uint64_t size = 1 + RND(max_size);
+         const uint64_t hi = lo + size;
+         bool bump = false;
+         if (op == 0) {
+            hk_sync_note_image_destroy(dev, &img[k]);
+            bump = mi[k].live;
+            mi[k].live = false;
+         } else if (op == 1) {
+            hk_sync_note_buffer_destroy(dev, &buf[k]);
+            mb[k].live = false;
+         } else {
+            const bool is_image = op == 2;
+            if (is_image)
+               mi[k].live = false;
+            else
+               mb[k].live = false;
+            bool hit = false, image_hit = false;
+            for (unsigned i = 0; i < N; ++i) {
+               if (mi[i].live && mi[i].lo < hi && lo < mi[i].hi) {
+                  bump |= !mi[i].alias;
+                  mi[i].alias = true;
+                  hit = image_hit = true;
+               }
+            }
+            for (unsigned i = 0; is_image && i < N; ++i)
+               hit |= mb[i].live && mb[i].lo < hi && lo < mb[i].hi;
+            if (is_image) {
+               bump |= hit && !image_hit;
+               mi[k].lo = lo;
+               mi[k].hi = hi;
+               mi[k].live = true;
+               mi[k].alias = hit;
+               img[k].vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+               img[k].vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+               img[k].plane_count = 1;
+               img[k].planes[0].mem = &mem;
+               img[k].planes[0].bo_offset_B = lo;
+               img[k].planes[0].layout.size_B = size;
+               img[k].planes[0].addr = va.addr + lo;
+               hk_sync_note_image_bind(dev, &img[k], &mem);
+            } else {
+               mb[k].lo = lo;
+               mb[k].hi = hi;
+               mb[k].live = true;
+               buf[k].vk.size = size;
+               hk_sync_note_buffer_va_bind(dev, &buf[k], &mem, lo);
+            }
+         }
+         gen += bump;
+         ok &= dev->image_va_alias_gen == gen;
+         for (unsigned i = 0; i < N; ++i) {
+            ok &= mi[i].live == (img[i].va_bind_mem != NULL);
+            ok &= !mi[i].live || mi[i].alias == !!img[i].has_va_alias;
+            ok &= mb[i].live == (buf[i].va_bind_mem != NULL);
+         }
+      }
+#undef RND
+      T("bind overlap tracking matches a brute-force model", ok);
+
+      hk_sync_note_memory_free(dev, &mem);
+      bool detached = true;
+      for (unsigned i = 0; i < N; ++i)
+         detached &= !img[i].va_bind_mem && !buf[i].va_bind_mem;
+      T("memory free detaches every tracked bind", detached);
       simple_mtx_destroy(&dev->image_va_binds_lock);
    }
 

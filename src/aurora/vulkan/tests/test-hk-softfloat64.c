@@ -1547,6 +1547,46 @@ test_outline_m5_mesh_barrier(const nir_shader *lib, unsigned threads)
    ralloc_free(b.shader);
 }
 
+/* A task that writes its payload on both sides of a top-level barrier. The M5
+ * object lowering pads a workgroup smaller than three lanes, and its padding
+ * lanes must reach the barrier too, so the barrier has to stay at the top
+ * level. A larger workgroup is not padded and is still outlined. */
+static void
+test_outline_m5_task_barrier(const nir_shader *lib, unsigned threads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TASK, &agx_nir_options, "outline_m5_task_barrier");
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.task_payload_size = 16;
+   b.shader->info.io_lowered = true;
+
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 1; i < 7; ++i) {
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8 * i)));
+      if (i == 3) {
+         nir_store_task_payload(&b, nir_f2f32(&b, x), nir_imm_int(&b, 0),
+                                .base = 0, .write_mask = 1, .align_mul = 4);
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_task_payload);
+      }
+   }
+   nir_store_task_payload(&b, nir_f2f32(&b, x), nir_imm_int(&b, 4),
+                          .base = 0, .write_mask = 1, .align_mul = 4);
+   nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1),
+                              .base = 0, .range = 16);
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(intrinsic_at_top_level(b.impl, nir_intrinsic_barrier) ==
+         (threads < 3));
+   CHECK(agx_nir_lower_m5_task(b.shader, 16384, false));
+   nir_validate_shader(b.shader, "outline_m5_task_barrier lowered");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1579,6 +1619,9 @@ main(void)
    test_outline_m5_mesh_barrier(lib, 1);
    test_outline_m5_mesh_barrier(lib, 31);
    test_outline_m5_mesh_barrier(lib, 32);
+   test_outline_m5_task_barrier(lib, 1);
+   test_outline_m5_task_barrier(lib, 2);
+   test_outline_m5_task_barrier(lib, 3);
 
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);

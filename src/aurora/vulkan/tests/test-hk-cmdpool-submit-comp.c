@@ -22,6 +22,8 @@
 #include "hk_entrypoints.h"
 #include "hk_agx3b_compression.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
+#include "hk_shader.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
@@ -2497,6 +2499,195 @@ test_fs2cs_entry_point_flushes(void)
       abort();
 }
 
+static void
+test_fs2cs_multi_draw_deferral(void)
+{
+   unsigned failures = 0;
+#define CHECK_MD(cond, msg)                                                    \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL [fs2cs-multi-draw]: %s\n", msg);              \
+         failures++;                                                           \
+      }                                                                        \
+   } while (0)
+
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G18G,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct hk_instance inst;
+      struct hk_physical_device pdev;
+      struct hk_device dev;
+      init_mock_device(&inst, &pdev, &dev, chips[ci], false);
+
+      struct hk_cmd_pool pool;
+      init_mock_pool(&pool, &dev);
+      vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+      list_inithead(&pool.vk.command_buffers);
+      list_inithead(&pool.vk.free_command_buffers[0]);
+      list_inithead(&pool.vk.free_command_buffers[1]);
+
+      struct vk_command_buffer *vk_cb = NULL;
+      VkResult res = hk_cmd_buffer_ops.create(&pool.vk,
+                                              VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                              &vk_cb);
+      CHECK_MD(res == VK_SUCCESS && vk_cb != NULL, "create command buffer");
+      struct hk_cmd_buffer *cmd = container_of(vk_cb, struct hk_cmd_buffer, vk);
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+
+      VkCommandBufferBeginInfo begin_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      CHECK_MD(hk_BeginCommandBuffer(cb, &begin_info) == VK_SUCCESS,
+               "begin command buffer");
+
+      struct hk_cs vdm_cs = {0};
+      vdm_cs.type = HK_CS_VDM;
+      vdm_cs.g17p_pass_begins = true;
+      vdm_cs.sync.seq = 1;
+
+      struct hk_image img = {0};
+      img.vk.image_type = VK_IMAGE_TYPE_2D;
+      img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      img.vk.extent = (VkExtent3D){64, 64, 1};
+      img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      img.plane_count = 1;
+      img.planes[0].layout.compressed = false;
+      img.planes[0].layout.tiling = AIL_TILING_GPU;
+
+      struct hk_image_view iview = {0};
+      iview.vk.image = &img.vk;
+      iview.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      iview.plane_count = 1;
+
+      struct hk_api_shader *vs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+      struct hk_api_shader *fs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+      CHECK_MD(vs_api && fs_api, "alloc dummy shaders");
+
+      int dummy_nir = 0;
+      vs_api->vk.stage = MESA_SHADER_VERTEX;
+      vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir = &dummy_nir;
+      fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+      fs_api->variants[0].fs2cs_nir = &dummy_nir;
+      fs_api->variants[0].b.info.nr_gprs = 16;
+      fs_api->variants[0].info.fs.epilog_key.loc_written = 0x1;
+
+      cmd->sync.in_pass = true;
+      cmd->sync.pass_vdm = &vdm_cs;
+      cmd->current_cs.gfx = &vdm_cs;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+      struct hk_rendering_state *render = &cmd->state.gfx.render;
+      render->layer_count = 1;
+      render->tilebuffer.nr_samples = 1;
+      render->color_att_count = 1;
+      render->area = (VkRect2D){{0, 0}, {64, 64}};
+      render->color_att[0].iview = &iview;
+      render->color_att[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      render->color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+      struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+      dyn->rs.conservative_mode =
+         VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      dyn->vp.viewport_count = 1;
+      dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+      dyn->vp.scissor_count = 1;
+      dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+      dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+      dyn->ms.sample_mask = 1;
+      dyn->cb.color_write_enables = 0x1;
+      dyn->cal.color_map[0] = 0;
+      dyn->cb.attachments[0].write_mask = 0xf;
+
+      /* 1. Single-draw vkCmdDrawMultiEXT defers to FS2CS. */
+      const VkMultiDrawInfoEXT one_vtx = {.firstVertex = 5, .vertexCount = 3};
+      cmd->state.fs2cs.pending = false;
+      hk_CmdDrawMultiEXT(cb, 1, &one_vtx, 1, 7, sizeof(one_vtx));
+      CHECK_MD(cmd->state.fs2cs.pending && !cmd->state.fs2cs.indexed &&
+                  cmd->state.fs2cs.count == 3 && cmd->state.fs2cs.first == 5 &&
+                  cmd->state.fs2cs.vertex_offset == 0 &&
+                  cmd->state.fs2cs.first_instance == 7 &&
+                  vdm_cs.stats.cmds == 0,
+               "hk_CmdDrawMultiEXT(drawCount=1) defers eligible fullscreen draw");
+
+      /* 2. Single-draw vkCmdDrawMultiIndexedEXT defers with per-draw vertexOffset. */
+      const VkMultiDrawIndexedInfoEXT one_idx = {
+         .firstIndex = 2,
+         .indexCount = 6,
+         .vertexOffset = -4,
+      };
+      cmd->state.fs2cs.pending = false;
+      hk_CmdDrawMultiIndexedEXT(cb, 1, &one_idx, 1, 9, sizeof(one_idx), NULL);
+      CHECK_MD(cmd->state.fs2cs.pending && cmd->state.fs2cs.indexed &&
+                  cmd->state.fs2cs.count == 6 && cmd->state.fs2cs.first == 2 &&
+                  cmd->state.fs2cs.vertex_offset == -4 &&
+                  cmd->state.fs2cs.first_instance == 9 &&
+                  vdm_cs.stats.cmds == 0,
+               "hk_CmdDrawMultiIndexedEXT(drawCount=1, pVertexOffset=NULL) defers");
+
+      /* 3. Explicit pVertexOffset overrides pIndexInfo->vertexOffset. */
+      const int32_t override_voff = 13;
+      cmd->state.fs2cs.pending = false;
+      hk_CmdDrawMultiIndexedEXT(cb, 1, &one_idx, 1, 11, sizeof(one_idx),
+                                &override_voff);
+      CHECK_MD(cmd->state.fs2cs.pending && cmd->state.fs2cs.indexed &&
+                  cmd->state.fs2cs.count == 6 && cmd->state.fs2cs.first == 2 &&
+                  cmd->state.fs2cs.vertex_offset == 13 &&
+                  cmd->state.fs2cs.first_instance == 11 &&
+                  vdm_cs.stats.cmds == 0,
+               "hk_CmdDrawMultiIndexedEXT(drawCount=1, pVertexOffset!=NULL) uses override");
+
+      /* 4. Zero-vertex single-draw multi-draw preserves an already-pending draw. */
+      const VkMultiDrawInfoEXT zero_vtx = {.firstVertex = 0, .vertexCount = 0};
+      hk_CmdDrawMultiEXT(cb, 1, &zero_vtx, 1, 0, sizeof(zero_vtx));
+      CHECK_MD(cmd->state.fs2cs.pending && cmd->state.fs2cs.vertex_offset == 13,
+               "hk_CmdDrawMultiEXT(drawCount=1, vertexCount=0) preserves pending FS2CS");
+
+      /* 5. Second real draw via DrawMultiEXT flushes pending FS2CS instead of
+       *    deferring again. */
+      uint8_t scratch_buf[256] = {0};
+      cmd->uploader.main.map = scratch_buf;
+      cmd->uploader.main.base = 0x100000ull;
+      cmd->uploader.main.capacity = sizeof(scratch_buf);
+      cmd->uploader.main.offset = 0;
+      wrap_fs2cs_flush_intercept = true;
+      wrap_fs2cs_flush_calls = 0;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = NULL;
+      hk_CmdDrawMultiEXT(cb, 1, &one_vtx, 1, 0, sizeof(one_vtx));
+      wrap_fs2cs_flush_intercept = false;
+      CHECK_MD(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending,
+               "second hk_CmdDrawMultiEXT(drawCount=1) flushes pending FS2CS");
+      cmd->uploader.main.map = NULL;
+      cmd->uploader.main.base = 0;
+      cmd->uploader.main.capacity = 0;
+      cmd->uploader.main.offset = 0;
+
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = NULL;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+      cmd->current_cs.gfx = NULL;
+      cmd->sync.pass_vdm = NULL;
+      cmd->sync.in_pass = false;
+      free(fs_api);
+      free(vs_api);
+      hk_cmd_buffer_ops.destroy(vk_cb);
+      vk_object_base_finish(&pool.vk.base);
+      finish_mock_device(&dev);
+   }
+
+#undef CHECK_MD
+   if (failures != 0)
+      abort();
+}
+
 int
 main(void)
 {
@@ -2508,6 +2699,7 @@ main(void)
    test_reset_command_pool_and_pristine_skip();
    test_secondary_cmd_buffer_lifecycle();
    test_fs2cs_entry_point_flushes();
+   test_fs2cs_multi_draw_deferral();
    test_dirty_cmds_pool_reset_and_destroy();
    test_cmd_pending_pooling();
    test_compression_admission();
