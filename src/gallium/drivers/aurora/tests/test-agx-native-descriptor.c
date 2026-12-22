@@ -1540,10 +1540,12 @@ test_gen9_compressed_depth_array(void)
 static void
 test_dmabuf_modifier_external_only(void)
 {
-   /* AGX2 has in-place decompression, so no modifier is external-only.
-    * AGX3 keeps GPU_TILED_COMPRESSED external-only (imported from Vulkan to
-    * sample), while INTERCHANGE stays renderable for compositor scanout FBOs
-    * (protected against BO reallocation by agx_decompress() / batch reject). */
+   /* AGX2 has in-place decompression for all formats, so no modifier is
+    * external-only. Gen9 (AGX3B) has in-place libagx_agx3_decompress for
+    * agx_g17p_compression_color_format() colour formats (external_only = false)
+    * and keeps unsupported formats external-only. Gen10 keeps
+    * GPU_TILED_COMPRESSED external-only. INTERCHANGE stays renderable on all
+    * generations for compositor scanout FBOs. */
    static const enum agx_descriptor_generation gens[] = {
       AGX_DESCRIPTOR_GENERATION_7,
       AGX_DESCRIPTOR_GENERATION_8,
@@ -1551,15 +1553,36 @@ test_dmabuf_modifier_external_only(void)
       AGX_DESCRIPTOR_GENERATION_10,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(gens); ++i) {
-      const bool agx3 = agx_gallium_descriptor_generation_is_agx3(gens[i]);
+      const bool agx2 = agx_gallium_descriptor_generation_is_agx2(gens[i]);
+      const bool gen9 = gens[i] == AGX_DESCRIPTOR_GENERATION_9;
+
+      /* Gen9-supported colour formats are renderable on AGX2 and Gen9,
+       * external-only on Gen10. */
       CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) == agx3);
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_B8G8R8A8_UNORM) == (!agx2 && !gen9));
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_R10G10B10A2_UNORM) == (!agx2 && !gen9));
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_R16G16B16A16_FLOAT) == (!agx2 && !gen9));
+
+      /* Formats outside agx_g17p_compression_color_format() stay external-only
+       * on both Gen9 and Gen10. */
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_R32G32B32A32_FLOAT) == !agx2);
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_Z32_FLOAT) == !agx2);
+
       CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED));
+         gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED, PIPE_FORMAT_B8G8R8A8_UNORM));
       CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_APPLE_INTERCHANGE));
-      CHECK(!agx_gallium_dmabuf_modifier_external_only(gens[i],
-                                                       DRM_FORMAT_MOD_LINEAR));
+         gens[i], DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM));
+      CHECK(!agx_gallium_dmabuf_modifier_external_only(
+         gens[i], DRM_FORMAT_MOD_LINEAR, PIPE_FORMAT_B8G8R8A8_UNORM));
    }
 }
 

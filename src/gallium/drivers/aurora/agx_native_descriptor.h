@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "aurora/lib/agx3b_compression.h"
 #include "aurora/lib/agx_native_descriptor.h"
 #include "drm-uapi/drm_fourcc.h"
 
@@ -128,17 +129,17 @@ agx_gallium_native_pbe_supported(enum agx_descriptor_generation generation)
    return agx_native_pbe_hardware_supported(generation);
 }
 
-/* Whether Gallium may write any compressed image, shared ones included.
+/* Whether Gallium supports the unrestricted AGX2 shared compression path
+ * (including Interchange tiling, depth/stencil, and the AGX2 24+24-byte
+ * libagx_decompress ABI).
  *
- * Gallium decompresses a shared compressed image in place when a feedback
- * loop samples it (agx_decompress_inplace()). That kernel takes the AGX2
- * 24+24-byte descriptor pair and has no AGX3 build, so only AGX2 qualifies.
- * On AGX3 the compressed PBE itself is encoded (Gen9 GPU-tiled 2D and 2x/4x
- * multisample 2D, see agx_gallium_pack_native_pbe()); G17P compresses its
- * private images within agx_g17p_compression_color_format() and reallocates
- * them uncompressed via agx_decompress() if a framebuffer spills them or a
- * feedback loop/shader image binds them, while imported compressed images
- * stay sample-only (external) there.
+ * Gen9 (AGX3B: G15/G16/G17P) supports in-place decompression via
+ * libagx_agx3_decompress for single-sample 2D AIL_TILING_GPU colour images
+ * (admitted through agx_g17p_shared_compression_allowed() and marked
+ * renderable in agx_gallium_dmabuf_modifier_external_only()), while private
+ * Gen9 images and Gen10 images still reallocate uncompressed via
+ * agx_decompress() when spilled or bound as shader images, and Gen10 keeps
+ * imported GPU_TILED_COMPRESSED images sample-only (external).
  */
 static inline bool
 agx_gallium_shared_compression_supported(
@@ -194,12 +195,16 @@ agx_gallium_pack_g17p_txf_sampler(enum agx_chip chip,
 
    return agx_pack_native_txf_sampler(chip, out);
 }
-/* Whether an imported dma-buf with `modifier` is restricted to
+/* Whether an imported dma-buf with `modifier` and `format` is restricted to
  * GL_TEXTURE_EXTERNAL_OES (sample-only) on this descriptor generation.
  *
- * AGX3 has no in-place decompression kernel, so imported GPU_TILED_COMPRESSED
- * images (which Gallium never allocates as shared on AGX3 and only imports
- * from Borealis/Vulkan clients to sample) stay external-only there.
+ * AGX2 supports in-place decompression for all compressed formats.
+ * Gen9 (AGX3B: G15/G16/G17P) supports in-place decompression via
+ * libagx_agx3_decompress for single-sample 2D GPU_TILED_COMPRESSED colour
+ * formats (agx_g17p_compression_color_format()), so those formats are
+ * renderable (external_only = false); formats outside that set stay
+ * external-only. Gen10 (AGX3C/AGX3D) has no wired Gallium in-place
+ * decompression yet and keeps GPU_TILED_COMPRESSED external-only.
  *
  * DRM_FORMAT_MOD_APPLE_INTERCHANGE intentionally stays renderable
  * (external_only = false): Wayland compositors (wlroots, Aquamarine/Hyprland,
@@ -213,10 +218,19 @@ agx_gallium_pack_g17p_txf_sampler(enum agx_chip chip,
  */
 static inline bool
 agx_gallium_dmabuf_modifier_external_only(
-   enum agx_descriptor_generation generation, uint64_t modifier)
+   enum agx_descriptor_generation generation, uint64_t modifier,
+   enum pipe_format format)
 {
-   return modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
-          !agx_gallium_shared_compression_supported(generation);
+   if (modifier != DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED)
+      return false;
+
+   if (agx_gallium_shared_compression_supported(generation))
+      return false;
+
+   if (generation == AGX_DESCRIPTOR_GENERATION_9)
+      return !agx_g17p_compression_color_format(format);
+
+   return true;
 }
 
 
