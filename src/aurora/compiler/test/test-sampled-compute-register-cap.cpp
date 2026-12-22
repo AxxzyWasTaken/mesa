@@ -1511,6 +1511,45 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&fits, &narrow));
 }
 
+TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
+{
+   agx_shader_info serial = {};
+   serial.nr_gprs = 136;
+   serial.ra_spill_ops = 35;
+   serial.stats.spills = 16;
+   serial.stats.fills = 19;
+   serial.stats.scratch = 60;
+   serial.stats.native = 2273;
+   serial.stats.carriers = 3;
+   serial.stats.texture_operations = 50;
+   serial.nonloop_sample_overlaps = 7;
+   serial.nonloop_sample_issue_dist = 205;
+
+   agx_shader_info batched = serial;
+   batched.nr_gprs = 176;
+   batched.ra_spill_ops = 0;
+   batched.stats.spills = batched.stats.fills = batched.stats.scratch = 0;
+   batched.nonloop_sample_overlaps = 85;
+   batched.nonloop_sample_issue_dist = 1478;
+   EXPECT_TRUE(agx_m5_sample_batch_worthwhile(&serial, &batched));
+
+   agx_shader_info bad = batched;
+   bad.stats.fills = 1;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.stats.scratch = 4;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.device_loads++;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.nonloop_sample_overlaps = 37;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+   bad = batched;
+   bad.nonloop_sample_issue_dist = 409;
+   EXPECT_FALSE(agx_m5_sample_batch_worthwhile(&serial, &bad));
+}
+
 /* End-to-end M5 RT compute shader with >= 64 B mandatory fixed NIR payload
  * scratch and zero allocator spills: must NOT step up past 160 halves to 512
  * threads and CAN step down to <= 144 / <= 128 halves (704 / 832 threads). */

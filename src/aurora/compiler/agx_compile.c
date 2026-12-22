@@ -28332,6 +28332,30 @@ agx_effective_scratch_B(const struct agx_shader_info *info)
                MAX2(info->scratch_size, info->agx3_spectpr_scratch_size));
 }
 
+bool
+agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
+                               const struct agx_shader_info *trial)
+{
+   if (!current || !trial)
+      return false;
+
+   const struct agx2_stats *old = &current->stats, *new_ = &trial->stats;
+   return trial->nr_gprs && !agx_spill_ops(new_) &&
+          !agx_effective_scratch_B(trial) &&
+          new_->native <= old->native + old->native / 50 &&
+          new_->texture_operations == old->texture_operations &&
+          new_->cf_drains <= old->cf_drains &&
+          new_->carriers <= old->carriers + 1 &&
+          trial->device_loads <= current->device_loads &&
+          trial->shared_loads <= current->shared_loads &&
+          trial->nonloop_sample_overlaps * 4 >= old->texture_operations * 3 &&
+          trial->nonloop_sample_overlaps >=
+             current->nonloop_sample_overlaps * 2 &&
+          trial->nonloop_sample_issue_dist >=
+             current->nonloop_sample_issue_dist * 2 &&
+          trial->nonloop_mem_overlaps >= current->nonloop_mem_overlaps;
+}
+
 unsigned
 agx_occupancy_lift_max_steps(bool agx3b_main)
 {
@@ -31078,6 +31102,70 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             memcpy(buf, refusal, strlen(refusal) + 1);
       } while (false);
    }
+   /* Under the sampled occupancy caps, a pressure-first schedule can still
+    * spill while serializing most of a long texture sequence. Try batching
+    * with split rematerialization. That gives up occupancy, 576 threads
+    * against 640 to 768, so insist on eliminating scratch and substantially
+    * improving both overlap and issue distance.
+    */
+   if (m5_main && m5_compute && retry_remat && m5_hoist &&
+       !out->uses_ray_traversal && !agx_nir_has_loop(nir) &&
+       out->nr_gprs > 128 && out->nr_gprs <= 160 &&
+       out->ra_spill_ops >= 8 && !out->spill_base_B &&
+       out->stats.texture_operations >= 32 && out->has_dense_sample_block &&
+       out->nonloop_sample_overlaps * 2 < out->stats.texture_operations) {
+      /* Both budgets stay on the 576-thread tier. At the tier limit
+       * also try pressure scheduling without a separate load hoist if
+       * the combined schedule cannot eliminate the spills cheaply.
+       */
+      static const struct {
+         unsigned cap;
+         bool hoist;
+      } schedules[] = {{176, true}, {184, true}, {184, false}};
+      for (unsigned si = 0; si < ARRAY_SIZE(schedules); ++si) {
+         const unsigned target = schedules[si].cap;
+         struct util_dynarray trial = {0};
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            if (!data)
+               break;
+            memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         struct agx_pack_gate gate = {
+            .max_gprs = target,
+            .require_zero_spills = true,
+         };
+         bool ok = agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_OFF, selected_budget, opt_select_shifted_half,
+            &shifted, target, true, AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+            schedules[si].hoist ? AGX_HOIST_WINDOW : 0, 0, 0, 0, target - 4,
+            NULL, NULL, &snap, &gate);
+
+         if (ok && info.nr_gprs <= target &&
+             agx_m5_sample_batch_worthwhile(out, &info)) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            break;
+         }
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+      }
+   }
+
    ralloc_free(snap.ctx);
    ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);

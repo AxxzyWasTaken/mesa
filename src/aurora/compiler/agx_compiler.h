@@ -82,6 +82,8 @@ bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
 bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
                                          const struct agx_shader_info *trial);
+bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
+                                    const struct agx_shader_info *trial);
 bool agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                         const struct agx_shader_info *trial);
 bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
