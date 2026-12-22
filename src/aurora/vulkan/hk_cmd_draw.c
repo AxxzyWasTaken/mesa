@@ -9554,11 +9554,20 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * deferred so consecutive ClearRTV passes accumulate). */
    VkRenderingInfo info;
    VkRenderingAttachmentInfo color[HK_MAX_RTS], depth, stencil;
-   const VkRenderingInfo *taken = hk_take_deferred_clears(
-      cmd, pRenderingInfo, &info, color, &depth, &stencil);
+   struct hk_lazy_clear_vdm_list lazy_clears;
+   const VkRenderingInfo *taken = hk_take_deferred_clears_ex(
+      cmd, pRenderingInfo, &info, color, &depth, &stencil, &lazy_clears);
    hk_flush_deferred_clears_for_render(cmd, taken);
    hk_zclear_begin_rendering(cmd, taken);
    hk_begin_rendering(commandBuffer, taken);
+   if (lazy_clears.count && !vk_command_buffer_has_error(&cmd->vk) &&
+       cmd->current_cs.gfx && !cmd->current_cs.gfx->m5_continued_pass &&
+       !cmd->state.gfx.render.m5_attachments_reach_memory &&
+       !cmd->state.gfx.render.m5_attachments_alias_image) {
+      cmd->state.gfx.render.lazy_clears = lazy_clears;
+      cmd->state.gfx.render.lazy_clear_pass_cs = cmd->current_cs.gfx;
+      cmd->state.gfx.render.lazy_clear_pass_next_seq = cmd->sync.next_seq;
+   }
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
 }
 
@@ -9885,12 +9894,52 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    if (!hk_cmd_buffer_end_graphics_ex(cmd, true))
       cs = NULL;
 
+   const bool need_resolve = hk_render_needs_meta_resolve(render);
+
+   /* If this single-stream pass absorbed kept clear-only VDM stream(s) under
+    * VK_IMAGE_LAYOUT_GENERAL or a non-attachment barrier, drop those earlier
+    * empty clear VDM(s) now that the pass ended without reading any of their
+    * images via non-attachment descriptors or eliding their required stores. */
+   if (cs && cs == render->lazy_clear_pass_cs && !cs->m5_continued_pass &&
+       render->lazy_clears.count > 0 &&
+       !vk_command_buffer_has_error(&cmd->vk) && !need_resolve &&
+       !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
+       cs->stats.cmds > 0 &&
+       cmd->sync.next_seq == render->lazy_clear_pass_next_seq &&
+       !(cs->sync.kind & HK_SYNC_GFX_MEM) && !cs->m5_shader_writes_memory &&
+       !render->barrier_shader_writes &&
+       !render->m5_attachments_reach_memory &&
+       !render->m5_attachments_alias_image &&
+       (!render->lazy_clears.any_store || cs->cr.process_empty_tiles) &&
+       ((zls_elided | zls_elided_store) &
+        render->lazy_clears.zls_store_aspects) == 0 &&
+       cs->m5_read_img_view_bloom != UINT64_MAX &&
+       (cs->m5_read_img_view_bloom & render->lazy_clears.bloom) == 0) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (dev && __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) ==
+                    render->lazy_clears.alias_gen) {
+         for (unsigned i = 0; i < render->lazy_clears.count; ++i) {
+            struct hk_cs *vdm = render->lazy_clears.vdms[i];
+            if (!vdm || vdm == cs || vdm->sync.seq >= cs->sync.seq ||
+                vdm->timestamp.start.handle || vdm->timestamp.end.handle ||
+                vdm->timestamp.vtx_end.handle)
+               continue;
+            if (unlikely(dev->frame_anatomy)) {
+               hk_frame_anatomy_note(dev,
+                                     "deferred-clear dropped lazy vdm: i=%u",
+                                     vdm->sync.seq);
+            }
+            hk_sync_apply_dep(cmd, cs, vdm->sync.dep);
+            hk_sync_apply_dep(cmd, cs, vdm->sync.dep_ta);
+            hk_drop_deferred_clear_vdm(cmd, vdm);
+         }
+      }
+   }
+
    if (continuable || !rpack_refusal)
       hk_copy_rendering_state(&merge->render, render);
    if (suspend_resumable)
       hk_copy_rendering_state(&susp->render, render);
-
-   const bool need_resolve = hk_render_needs_meta_resolve(render);
    VkRenderingAttachmentInfo vk_color_att[HK_MAX_RTS], vk_depth_att, vk_stencil_att;
    VkRenderingAttachmentFlagsInfoKHR vk_color_flags[HK_MAX_RTS];
    VkRenderingAttachmentFlagsInfoKHR vk_depth_flags, vk_stencil_flags;

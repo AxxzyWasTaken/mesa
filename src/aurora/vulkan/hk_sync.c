@@ -5459,6 +5459,28 @@ replace_pointer(struct hk_cs **slot, struct hk_cs *from, struct hk_cs *to)
       *slot = to;
 }
 
+/* Replace a forgotten stream in a dependency array while preserving its
+ * transitive prior and cross-engine requirements. */
+static void
+dep_forget_stream(struct hk_sync_dep dep[HK_SYNC_NUM_SQ], unsigned sq,
+                  struct hk_cs *cs, struct hk_cs *prev)
+{
+   if (dep[sq].cut != cs)
+      return;
+   dep[sq].cut = prev;
+   for (unsigned dsq = 0; dsq < HK_SYNC_NUM_SQ; ++dsq) {
+      if (dsq == sq) {
+         hk_sync_dep_merge_prior(&dep[sq], cs->sync.dep[sq].prior,
+                                 cs->sync.dep[sq].rpack_vdm_img_bloom);
+         hk_sync_dep_merge_prior(&dep[sq], cs->sync.dep_ta[sq].prior,
+                                 cs->sync.dep_ta[sq].rpack_vdm_img_bloom);
+      } else {
+         dep_max(&dep[dsq], &cs->sync.dep[dsq]);
+         dep_max(&dep[dsq], &cs->sync.dep_ta[dsq]);
+      }
+   }
+}
+
 /* Transfer write notes follow a stream that moves (to != NULL) or is removed
  * with nothing before it on its subqueue (to == NULL). */
 static void
@@ -5493,16 +5515,18 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (st->lead_ts_vdm == cs) {
       st->lead_ts_vdm = NULL;
       memset(st->lead_ts_dep, 0, sizeof(st->lead_ts_dep));
+   } else if (st->lead_ts_vdm) {
+      dep_forget_stream(st->lead_ts_dep, sq, cs, prev);
    }
 
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       replace_pointer(&st->last[k][sq], cs, prev);
-      replace_pointer(&st->req[k][sq].cut, cs, prev);
-      replace_pointer(&st->pass_req[k][sq].cut, cs, prev);
+      dep_forget_stream(st->req[k], sq, cs, prev);
+      dep_forget_stream(st->pass_req[k], sq, cs, prev);
    }
    replace_pointer(&st->last_any[sq], cs, prev);
-   replace_pointer(&st->internal[sq].cut, cs, prev);
-   replace_pointer(&st->brl_transition_dep[sq].cut, cs, prev);
+   dep_forget_stream(st->internal, sq, cs, prev);
+   dep_forget_stream(st->brl_transition_dep, sq, cs, prev);
    replace_pointer(&st->brl_transition_last[sq], cs, prev);
    replace_pointer(&st->brl_event_poll, cs, prev);
    replace_pointer(&st->stamp_copy_after[sq], cs, prev);
@@ -5545,8 +5569,10 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    records_replace_stream(cmd, cs, prev, true);
 
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-      replace_pointer(&it->sync.dep[sq].cut, cs, prev);
-      replace_pointer(&it->sync.dep_ta[sq].cut, cs, prev);
+      if (it != cs) {
+         dep_forget_stream(it->sync.dep, sq, cs, prev);
+         dep_forget_stream(it->sync.dep_ta, sq, cs, prev);
+      }
       replace_pointer(&it->sync.prev_mem, cs, cs->sync.prev_mem);
       if (sq == HK_SYNC_CDM) {
          replace_pointer(&it->sync.ta_cdm_covered, cs, prev);
@@ -5578,18 +5604,7 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * pointers to the forgotten stream while preserving transitive waits. */
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       struct hk_deferred_clear *dc = &cmd->state.deferred_clear[i];
-      if (dc->gfx_dep[sq].cut == cs) {
-         dc->gfx_dep[sq].cut = prev;
-         for (unsigned dsq = 0; dsq < HK_SYNC_NUM_SQ; ++dsq) {
-            if (dsq == sq) {
-               hk_sync_dep_merge_prior(&dc->gfx_dep[sq],
-                                       cs->sync.dep[sq].prior,
-                                       cs->sync.dep[sq].rpack_vdm_img_bloom);
-            } else {
-               dep_max(&dc->gfx_dep[dsq], &cs->sync.dep[dsq]);
-            }
-         }
-      }
+      dep_forget_stream(dc->gfx_dep, sq, cs, prev);
    }
 
    /* A stamp the stream carried is not lost: it becomes pending again. */
