@@ -17011,6 +17011,11 @@ pre_preamble:
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_scalarize_int64);
    NIR_PASS(pre_fuse_dirty, nir, nir_lower_int64);
 
+   /* Likewise for unpack_64_2x32: nir_opt_algebraic recreates it, together with
+    * a native 64-bit iadd, from the 32-bit halves of a lowered 64-bit add.
+    */
+   NIR_PASS(pre_fuse_dirty, nir, nir_lower_pack);
+
    /* Constant-program flags, now that their trivial branches are selects. */
    if (byte_indices && !m5)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_export_select_flags_as_halves, true);

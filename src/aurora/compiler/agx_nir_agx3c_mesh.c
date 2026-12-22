@@ -42,6 +42,19 @@ m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
       }
    }
    nir_cursor start = nir_before_cf_list(&entry->body);
+   if (count) {
+      /* Keep constants out of the masked segments. SSA repair would turn one
+       * used across a barrier into a phi, and output offsets must stay
+       * constant. */
+      nir_foreach_block(block, entry) {
+         nir_foreach_instr_safe(in, block) {
+            if (in->type == nir_instr_type_load_const) {
+               nir_instr_move(start, in);
+               start = nir_after_instr(in);
+            }
+         }
+      }
+   }
    for (unsigned k = 0; k <= count; ++k) {
       nir_cf_list segment;
       nir_cf_extract(&segment, start,
@@ -101,16 +114,19 @@ agx_nir_m5_canonicalize_empty_mesh(nir_shader *s)
    if (!count)
       return false;
 
-   nir_metadata_require(impl, nir_metadata_dominance);
-   if (!nir_block_dominates(count->instr.block, nir_impl_last_block(impl)))
-      return false;
+   /* The mesh is empty whether or not an invocation reaches its count, but the
+    * native launch reads the counts either way. Set them on entry: control flow
+    * the shader or a lowering pass (such as the soft-FP64 outliner) wrapped
+    * around the original count can then neither skip nor delay them. */
+   nir_instr_remove(&count->instr);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0), nir_undef(&b, 1, 32));
 
    /* No geometry reaches rasterization. Keep the shader's memory work and
     * use the existing native triangle launch for the proven-empty output. */
    s->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
-   nir_foreach_function_impl(f, s)
-      nir_progress(true, f, nir_metadata_all);
-   return true;
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 #define M5_MESH_MAX_PLANES (4 + 128 + 1 + 8)

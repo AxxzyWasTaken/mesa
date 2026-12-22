@@ -7453,18 +7453,36 @@ TEST(NativeForms, M5EmptyMeshRejectsOutput)
    }
 }
 
-TEST(NativeForms, M5EmptyMeshRejectsConditionalCount)
+TEST(NativeForms, M5EmptyMeshConditionalCount)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
       &agx_nir_options, "conditional mesh count");
    b.shader->info.mesh.primitive_type = MESA_PRIM_POINTS;
    EXPECT_FALSE(agx_nir_m5_canonicalize_empty_mesh(b.shader));
-   nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
+   nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 1));
    nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0),
       nir_imm_int(&b, 0), nir_undef(&b, 1, 32));
    nir_pop_if(&b, NULL);
-   EXPECT_FALSE(agx_nir_m5_canonicalize_empty_mesh(b.shader));
-   EXPECT_EQ(b.shader->info.mesh.primitive_type, MESA_PRIM_POINTS);
+   EXPECT_TRUE(agx_nir_m5_canonicalize_empty_mesh(b.shader));
+   EXPECT_EQ(b.shader->info.mesh.primitive_type, MESA_PRIM_TRIANGLES);
+   nir_validate_shader(b.shader, "after canonicalizing the empty mesh");
+
+   /* Exactly one zero count is left, and every invocation executes it. */
+   unsigned counts = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
+            continue;
+         ++counts;
+         EXPECT_EQ(block, nir_start_block(b.impl));
+         EXPECT_EQ(nir_src_as_uint(intr->src[0]), 0u);
+         EXPECT_EQ(nir_src_as_uint(intr->src[1]), 0u);
+      }
+   }
+   EXPECT_EQ(counts, 1u);
    ralloc_free(b.shader);
 }
 

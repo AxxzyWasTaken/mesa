@@ -22293,6 +22293,10 @@ hk_nir_lower_mesh_sw(nir_shader *s, bool has_task, uint32_t cons_vp_root_B,
    s->info.outputs_written = all_outputs;
    s->info.per_primitive_outputs = 0;
    nir_progress(true, impl, nir_metadata_none);
+
+   /* A compute shader cannot declare mesh outputs. Unused derefs left by I/O
+    * lowering would keep their variables alive, so remove those first. */
+   NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(_, s, nir_remove_dead_variables,
             nir_var_shader_out | nir_var_mem_task_payload, NULL);
    s->info.stage = MESA_SHADER_COMPUTE;

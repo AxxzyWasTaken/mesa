@@ -7,6 +7,7 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/os_time.h"
@@ -1440,6 +1441,112 @@ test_outline_midstate_deref(const nir_shader *lib)
    ralloc_free(b.shader);
 }
 
+/* Whether the shader's only @op is at the top level of main. The outliner moves
+ * the whole body into its state-machine loop. */
+static bool
+intrinsic_at_top_level(nir_function_impl *impl, nir_intrinsic_op op)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == op)
+            return block->cf_node.parent->type == nir_cf_node_function;
+      }
+   }
+   CHECK(!"intrinsic not found");
+   return false;
+}
+
+/* The M5 mesh lowering reads the shape of the API body, so a mesh shader with
+ * enough FP64 math to outline must still lower. */
+
+/* An empty point mesh, which is what dEQP-VK.subgroups.*.mesh.*double* draws. */
+static void
+test_outline_m5_empty_mesh(const nir_shader *lib)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "outline_m5_empty_mesh");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_POINTS;
+   b.shader->info.mesh.max_vertices_out = 1;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.io_lowered = true;
+
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 1; i < 7; ++i)
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8 * i)));
+   nir_store_global(&b, x, nir_iadd_imm(&b, base, 64), .write_mask = 1);
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 0), nir_undef(&b, 1, 32));
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(!intrinsic_at_top_level(
+      b.impl, nir_intrinsic_set_vertex_and_primitive_count));
+   CHECK(agx_nir_m5_canonicalize_empty_mesh(b.shader));
+   CHECK(agx_nir_lower_m5_mesh_triangle_probe(b.shader));
+   nir_validate_shader(b.shader, "outline_m5_empty_mesh lowered");
+   ralloc_free(b.shader);
+}
+
+static void
+store_m5_test_triangle(nir_builder *b, nir_def *lane, nir_def *depth)
+{
+   nir_def *pos = nir_vec4(b, nir_u2f32(b, lane), nir_imm_float(b, 1), depth,
+                           nir_imm_float(b, 1));
+   nir_store_per_vertex_output(b, pos, lane, nir_imm_int(b, 0),
+      .write_mask = 0xf, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_primitive_output(b, nir_imm_ivec3(b, 0, 1, 2),
+      nir_imm_int(b, 0), nir_imm_int(b, 0), .write_mask = 0x7,
+      .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES, .num_slots = 1});
+}
+
+/* A triangle written on both sides of a top-level barrier. A workgroup smaller
+ * than the native output batch is padded and keeps its barriers at the top
+ * level; a full one is not padded and is still outlined. */
+static void
+test_outline_m5_mesh_barrier(const nir_shader *lib, unsigned threads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "outline_m5_mesh_barrier");
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.mesh.max_vertices_out = 3;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.io_lowered = true;
+
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *vertex = nir_umod_imm(&b, lane, 3);
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 3),
+                                      nir_imm_int(&b, 1), nir_undef(&b, 1, 32));
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 1; i < 7; ++i) {
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8 * i)));
+      if (i == 3) {
+         store_m5_test_triangle(&b, vertex, nir_f2f32(&b, x));
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
+   }
+   store_m5_test_triangle(&b, vertex, nir_f2f32(&b, x));
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(intrinsic_at_top_level(b.impl, nir_intrinsic_barrier) ==
+         (threads < 32));
+   CHECK(agx_nir_lower_m5_mesh_triangle_probe(b.shader));
+   nir_validate_shader(b.shader, "outline_m5_mesh_barrier lowered");
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1468,6 +1575,10 @@ main(void)
    test_outline_nested_border_sampler_and_handle_addr(lib);
    test_outline_fragment_barycentric_handles(lib, targets, ARRAY_SIZE(targets));
    test_outline_midstate_deref(lib);
+   test_outline_m5_empty_mesh(lib);
+   test_outline_m5_mesh_barrier(lib, 1);
+   test_outline_m5_mesh_barrier(lib, 31);
+   test_outline_m5_mesh_barrier(lib, 32);
 
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);
