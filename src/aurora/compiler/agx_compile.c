@@ -21978,10 +21978,45 @@ struct agx_compile_attempt {
    struct agx_vs_schedule vs;
 };
 
+/* Every trial parameter agx_schedule_before_hoist() reads. Trials that agree on
+ * these reach agx_hoist_loads() with the same program. All members are
+ * unsigned so that the struct has no padding and compares with memcmp().
+ */
+struct agx_sched_params {
+   unsigned ra_budget_cut;
+   unsigned sampled_cap_level;
+   unsigned rt_register_budget;
+   unsigned occupancy_remat_cap;
+   unsigned split_remat;
+   unsigned sample_sched_mode;
+   unsigned load_width_budget;
+   unsigned load_width_target;
+   unsigned dense_sample_cap;
+};
+
+struct agx_sched_snapshot {
+   struct agx_sched_params params;
+   agx_context *ctx;
+   struct agx_shader_info out;
+   struct agx_shader_key key;
+};
+
+/* The first schedule serves the load-hoisting ladders. The other slot holds the
+ * latest different one, which its hoisted and unhoisted trials share. */
+#define AGX_SCHED_SNAPSHOTS 2
+
 struct agx_pre_ilp_snapshot {
    agx_context *ctx;
    struct agx_shader_info out;
    struct agx_shader_key key;
+
+   /* Set by callers whose trials share schedules. A caller with a single retry
+    * that schedules differently has nothing to reuse, so it does not pay for
+    * the copies. */
+   bool keep_schedules;
+
+   /* Scheduled programs derived from ctx, which owns them. */
+   struct agx_sched_snapshot sched[AGX_SCHED_SNAPSHOTS];
 };
 
 struct agx_pack_gate {
@@ -22233,6 +22268,117 @@ agx_pack_gate_allows(const struct agx_pack_gate *gate, const agx_context *ctx,
 }
 
 static bool
+agx_is_agx2_pressure_first(const agx_context *ctx)
+{
+   return ctx->stage == MESA_SHADER_COMPUTE &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+          ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+}
+
+/* Everything between instruction selection and load hoisting. Besides the
+ * program and its key, this may only read the trial parameters listed in
+ * struct agx_sched_params: trials reuse its result by comparing those. */
+void
+agx_schedule_before_hoist(agx_context *ctx)
+{
+   /* agx_opt_sink_immediates() uses ctx->occupancy_remat_cap to set its
+    * live-in pressure floor (MIN2(64, occupancy_remat_cap / 2)), so keep it
+    * after the pre-ILP snapshot point. */
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       agx_opt_sink_immediates(ctx)) {
+      agx_validate(ctx, "agx_opt_sink_immediates");
+      if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
+          agx_isa_is_agx3(ctx->key->dev.encoding))
+         AGX_PASS(ctx, agx_dce, true);
+   }
+   /* The bottom-up register-pressure scheduler moves each load next to its
+    * use, which serializes the memory round trips of small compute kernels
+    * (the LLM decode chain: +1.7% tokens/s with it off, bit-identical
+    * results). AGX2 skips it on the first compute pass, but retries with
+    * pressure scheduling (AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST) when a compute
+    * shader spills. */
+   const bool agx2_pressure_first = agx_is_agx2_pressure_first(ctx);
+   bool skip_sched = (agx_compiler_debug & AGX_DBG_NOSCHED) ||
+                     (ctx->stage == MESA_SHADER_COMPUTE &&
+                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+                      !agx2_pressure_first);
+   if (likely(!skip_sched)) {
+      AGX_PASS(ctx, agx_pressure_schedule);
+   }
+
+   /* Keep the original vector together for pressure scheduling. Expose
+    * just XY to the latency scheduler where the sampler bank can be cleared
+    * directly, before private coordinate copies hide the constant.
+    */
+   if (agx3_fold_m5_zero_layers(ctx)) {
+      agx_validate(ctx, "split zero layers");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+
+   const bool m5_pf_subpeak_chained =
+      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+      ctx->stage == MESA_SHADER_COMPUTE &&
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
+      !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
+   const bool dense_sample_trial =
+      ctx->m5_dense_sample_cap > 0 && ctx->stage == MESA_SHADER_COMPUTE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble;
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
+       !ctx->key->fast_compile &&
+       (ctx->is_preamble ||
+        ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST ||
+        agx2_pressure_first || m5_pf_subpeak_chained || dense_sample_trial))
+      AGX_PASS(ctx, agx_ilp_schedule);
+
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       !ctx->key->fast_compile &&
+       agx_remat_high_pressure_chains(ctx)) {
+      agx_validate(ctx, "agx_remat_high_pressure_chains");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       !ctx->key->fast_compile &&
+       agx_opt_fuse_imad_add(ctx)) {
+      agx_validate(ctx, "agx_opt_fuse_imad_add");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+}
+
+static const struct agx_sched_snapshot *
+agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
+                        const struct agx_sched_params *params)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(snap->sched); ++i) {
+      if (snap->sched[i].ctx &&
+          !memcmp(&snap->sched[i].params, params, sizeof(*params)))
+         return &snap->sched[i];
+   }
+
+   return NULL;
+}
+
+static void
+agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
+                        const struct agx_sched_params *params,
+                        const agx_context *ctx, nir_shader *nir)
+{
+   struct agx_sched_snapshot *slot = &snap->sched[0];
+   for (unsigned i = 1; slot->ctx && i < ARRAY_SIZE(snap->sched); ++i)
+      slot = &snap->sched[i];
+
+   ralloc_free(slot->ctx);
+   slot->ctx = agx_clone_pre_ilp_ctx(ctx, nir, NULL, NULL);
+   if (!slot->ctx)
+      return;
+
+   ralloc_steal(snap->ctx, slot->ctx);
+   slot->params = *params;
+   slot->out = *ctx->out;
+   slot->key = *ctx->key;
+}
+
+static bool
 agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
                             struct agx_shader_key *key,
                             struct util_dynarray *binary,
@@ -22272,17 +22418,31 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
       snap && !impl->function->is_preamble && !key->is_helper &&
       !(agx_compiler_debug & AGX_DBG_SHADERS);
 
+   const struct agx_sched_params sched_params = {
+      .ra_budget_cut = ra_budget_cut,
+      .sampled_cap_level = sampled_cap_level,
+      .rt_register_budget = m5_rt_budget,
+      .occupancy_remat_cap = vs_split ? 0 : occupancy_remat_cap,
+      .split_remat = !vs_split && compute_split_remat,
+      .sample_sched_mode = sample_sched_mode,
+      .load_width_budget = m5_load_width_budget,
+      .load_width_target = m5_load_width_target,
+      .dense_sample_cap = m5_dense_sample_cap,
+   };
+
    agx_context *ctx = NULL;
    if (can_use_snap && snap->ctx) {
-      *out = snap->out;
-      *key = snap->key;
-      ctx = agx_clone_pre_ilp_ctx(snap->ctx, nir, key, out);
+      const struct agx_sched_snapshot *sched =
+         agx_find_sched_snapshot(snap, &sched_params);
+      *out = sched ? sched->out : snap->out;
+      *key = sched ? sched->key : snap->key;
+      ctx =
+         agx_clone_pre_ilp_ctx(sched ? sched->ctx : snap->ctx, nir, key, out);
       if (ctx) {
          ctx->occupancy_remat_cap = vs_split ? 0 : occupancy_remat_cap;
          ctx->compute_split_remat = !vs_split && compute_split_remat;
          ctx->sample_sched_mode = sample_sched_mode;
          ctx->m5_hoist_window = m5_hoist_window;
-         ctx->m5_hoist_ra_cap = m5_hoist_ra_cap;
          ctx->m5_load_width_budget = m5_load_width_budget;
          ctx->m5_load_width_target = m5_load_width_target;
          ctx->m5_dense_sample_cap = m5_dense_sample_cap;
@@ -22290,6 +22450,8 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
          ctx->sampled_cap_level = sampled_cap_level;
          ctx->sampled_cap_fast_reject = true;
          ctx->m5_rt_register_budget = m5_rt_budget;
+         if (sched)
+            goto after_schedule;
          goto after_pre_ilp;
       }
       *out = initial_out;
@@ -22316,7 +22478,6 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
    ctx->compute_split_remat = !vs_split && compute_split_remat;
    ctx->sample_sched_mode = sample_sched_mode;
    ctx->m5_hoist_window = m5_hoist_window;
-   ctx->m5_hoist_ra_cap = m5_hoist_ra_cap;
    ctx->m5_load_width_budget = m5_load_width_budget;
    ctx->m5_load_width_target = m5_load_width_target;
    ctx->m5_dense_sample_cap = m5_dense_sample_cap;
@@ -22718,6 +22879,7 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
       agx_print_shader(ctx, stdout);
 
    if (can_use_snap && !snap->ctx && !occupancy_remat_cap && !ra_budget_cut) {
+      memset(snap->sched, 0, sizeof(snap->sched));
       snap->ctx = agx_clone_pre_ilp_ctx(ctx, nir, NULL, NULL);
       if (snap->ctx) {
          snap->out = *out;
@@ -22726,71 +22888,17 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
    }
 
 after_pre_ilp:
-   /* agx_opt_sink_immediates() uses ctx->occupancy_remat_cap to set its
-    * live-in pressure floor (MIN2(64, occupancy_remat_cap / 2)), so keep it
-    * after the pre-ILP snapshot point. */
-   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
-       agx_opt_sink_immediates(ctx)) {
-      agx_validate(ctx, "agx_opt_sink_immediates");
-      if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
-          agx_isa_is_agx3(ctx->key->dev.encoding))
-         AGX_PASS(ctx, agx_dce, true);
-   }
-   /* The bottom-up register-pressure scheduler moves each load next to its
-    * use, which serializes the memory round trips of small compute kernels
-    * (the LLM decode chain: +1.7% tokens/s with it off, bit-identical
-    * results). AGX2 skips it on the first compute pass, but retries with
-    * pressure scheduling (AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST) when a compute
-    * shader spills. */
-   const bool agx2_pressure_first =
-      nir->info.stage == MESA_SHADER_COMPUTE &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-   bool skip_sched = (agx_compiler_debug & AGX_DBG_NOSCHED) ||
-                     (nir->info.stage == MESA_SHADER_COMPUTE &&
-                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-                      !agx2_pressure_first);
-   if (likely(!skip_sched)) {
-      AGX_PASS(ctx, agx_pressure_schedule);
-   }
+   /* agx_ilp_schedule() fills in the hoist cap only where the trial left it
+    * open. Schedule with it open, so that the result does not depend on it, and
+    * let an explicit cap take over below. */
+   ctx->m5_hoist_ra_cap = 0;
+   agx_schedule_before_hoist(ctx);
+   if (can_use_snap && snap->ctx && snap->keep_schedules)
+      agx_save_sched_snapshot(snap, &sched_params, ctx, nir);
 
-   /* Keep the original vector together for pressure scheduling. Expose
-    * just XY to the latency scheduler where the sampler bank can be cleared
-    * directly, before private coordinate copies hide the constant.
-    */
-   if (agx3_fold_m5_zero_layers(ctx)) {
-      agx_validate(ctx, "split zero layers");
-      AGX_PASS(ctx, agx_dce, true);
-   }
-
-   const bool m5_pf_subpeak_chained =
-      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
-      ctx->stage == MESA_SHADER_COMPUTE &&
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
-      !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
-   const bool dense_sample_trial =
-      ctx->m5_dense_sample_cap > 0 && ctx->stage == MESA_SHADER_COMPUTE &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble;
-   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
-       !ctx->key->fast_compile &&
-       (ctx->is_preamble ||
-        ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST ||
-        agx2_pressure_first || m5_pf_subpeak_chained || dense_sample_trial))
-      AGX_PASS(ctx, agx_ilp_schedule);
-
-   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
-       !ctx->key->fast_compile &&
-       agx_remat_high_pressure_chains(ctx)) {
-      agx_validate(ctx, "agx_remat_high_pressure_chains");
-      AGX_PASS(ctx, agx_dce, true);
-   }
-   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
-       !ctx->key->fast_compile &&
-       agx_opt_fuse_imad_add(ctx)) {
-      agx_validate(ctx, "agx_opt_fuse_imad_add");
-      AGX_PASS(ctx, agx_dce, true);
-   }
+after_schedule:
+   if (m5_hoist_ra_cap)
+      ctx->m5_hoist_ra_cap = m5_hoist_ra_cap;
 
    /* M5 vertex and fragment programs otherwise wait on each device load
     * within a few instructions of issuing it, with two to three loads in
@@ -22801,7 +22909,7 @@ after_pre_ilp:
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        ((nir->info.stage == MESA_SHADER_COMPUTE &&
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
-         !agx2_pressure_first) ||
+         !agx_is_agx2_pressure_first(ctx)) ||
         ctx->m5_hoist_window != 0)) {
       agx_hoist_loads(ctx);
       agx_validate(ctx, "agx_hoist_loads");
@@ -29049,7 +29157,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
-   struct agx_pre_ilp_snapshot snap = {0};
+   struct agx_pre_ilp_snapshot snap = {.keep_schedules = true};
    enum agx_m5_sample_sched_mode selected_sched_mode =
       AGX_M5_SAMPLE_SCHED_DEFAULT;
    unsigned selected_remat_cap = 0;

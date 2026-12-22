@@ -2136,6 +2136,10 @@ agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
 agx_context *agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
                                    struct agx_shader_key *key,
                                    struct agx_shader_info *out);
+
+/* The part of a compile trial that ignores its load hoisting parameters, so
+ * trials can share the result (agx_compile.c). Exposed for tests. */
+void agx_schedule_before_hoist(agx_context *ctx);
 bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);

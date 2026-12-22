@@ -974,6 +974,7 @@ if with_tests
          'test/test-lower-pseudo.cpp',
          'test/test-lower-parallel-copy.cpp',
          'test/test-clone-pre-ilp.cpp',
+         'test/test-schedule-reuse.cpp',
          'test/test-lower-spill.cpp',
          'test/test-repair-ssa.cpp',
          'test/test-validate.cpp',
