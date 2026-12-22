@@ -752,6 +752,12 @@ struct agx_batch {
 
    /* PIPE_CLEAR_* bitmask */
    uint32_t clear, draw, load, resolve, feedback;
+   /* Colour load bits elided by a tile-aligned scissored first draw, together
+    * with the scissor pixel box covering all 32x32 REGION_CLIP tiles. Any
+    * subsequent draw escaping elided_tile_box or any clear enabling
+    * PROCESS_EMPTY_TILES restores batch->load |= elided_load_mask. */
+   uint32_t elided_load_mask;
+   struct pipe_scissor_state elided_tile_box;
    bool initialized;
 
    /* Only a loader-provided resolve may seed the multisample tile reload. */
