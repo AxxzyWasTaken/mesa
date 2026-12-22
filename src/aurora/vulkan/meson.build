@@ -1540,6 +1540,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_shader_clock', executable('hk_shader_clock_test',
+    files('tests/test-hk-shader-clock.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_constant_data_store', executable('hk_constant_data_store_test',
     files('tests/test-hk-constant-data-store.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

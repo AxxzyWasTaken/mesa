@@ -656,6 +656,31 @@ hk_lower_base_global_invocation_id(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* No clock that a shader can read is known on any supported chip, so Borealis
+ * does not support VK_KHR_shader_clock, and no valid shader reads one. DOOM:
+ * The Dark Ages does, in hundreds of shaders and without enabling the feature,
+ * apparently to time them for profiling views. Such a read returns zero
+ * instead of failing the pipeline, and the timing code around it folds away. */
+static bool
+hk_lower_shader_clock(nir_builder *b, nir_intrinsic_instr *intr,
+                      UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_shader_clock)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components,
+                                            intr->def.bit_size));
+   return true;
+}
+
+bool
+hk_nir_lower_shader_clock(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, hk_lower_shader_clock,
+                                     nir_metadata_control_flow, NULL);
+}
+
 static bool
 hk_compute_pair_info_valid(const struct hk_compute_pair_info *pair)
 {
@@ -718,6 +743,8 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       agx_chip_cooperative_matrix_supported(cmat_chip);
    if (lowers_cmat)
       NIR_PASS(_, nir, agx_nir_fold_cmat_length);
+
+   NIR_PASS(_, nir, hk_nir_lower_shader_clock);
 
    /* Must lower before io to temps */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
