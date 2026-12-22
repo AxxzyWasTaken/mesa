@@ -779,7 +779,6 @@ main(void)
       CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
       CHECK_EQ(agx_chip_event_wait_polls(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
-      CHECK_EQ(agx_chip_hal300_witness_profile_only(c), c == AGX_CHIP_G17G);
       CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
                c == AGX_CHIP_G17P || agx_chip_g17_m5(c));
       CHECK_EQ(agx_chip_has_variable_sample_locations(c),

@@ -293,8 +293,6 @@ enum agx_chip_quirk {
    AGX_QUIRK_RELOAD_2X_CLEAN = 1 << 27,
    /* Desktop M4 Pro/Max chip IDs keep 2x MSAA reload clean; mobile IDs spill. */
    AGX_QUIRK_RELOAD_2X_DESKTOP_ID = 1 << 28,
-   /* Restrict HAL300 native VDM vertex decode to witnessed UVS profiles. */
-   AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY = 1 << 29,
    /* Prefer high-bank GPRs (above halves 0..127) for unconstrained values once
     * a shader spills. G15/G16G keep lowest-first (high-bank placement inflates
     * GPUBench compute.uber loops by 16-26% on G16G). */
@@ -421,8 +419,7 @@ enum agx_chip_quirk {
      AGX_QUIRK_CDM_CACHES_PENDING, __VA_ARGS__)                                                              \
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
-     AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS |                                      \
-        AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY, __VA_ARGS__)                                                              \
+     AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
    X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRKS_M5, __VA_ARGS__)                                                           \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
@@ -1246,12 +1243,6 @@ static inline bool
 agx_chip_gen1_implicit_rt_mesh(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_GEN1_IMPLICIT_RT_MESH;
-}
-
-static inline bool
-agx_chip_hal300_witness_profile_only(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY;
 }
 
 static inline bool

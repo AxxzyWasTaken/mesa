@@ -147,8 +147,9 @@ bool hk_agx3_g17p_vertex_program_info(
    const struct hk_agx3_g17p_vertex_compile_info *compiler_info,
    struct agx_vdm_state_update_program_info *program);
 
-/* HAL300 hardware vertex profiles: position, optional point size, and one
- * float4 user color. No preamble. Pre-HAL300 flag bits are always absent. */
+/* As hk_agx3_g17p_vertex_program_info(), on the chips whose HAL300 records
+ * native captures witness (agx_chip_hal300_records()). Pre-HAL300 flag bits
+ * are always absent. */
 bool hk_agx3_g17g_vertex_program_info(
    enum agx_chip chip,
    const struct hk_agx3_g17p_vertex_compile_info *compiler_info,
