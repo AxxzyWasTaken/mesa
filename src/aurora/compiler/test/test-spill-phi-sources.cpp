@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * Phis whose incoming value is spilled on one edge.
@@ -93,12 +94,11 @@ class SpillPhiSources : public testing::Test {
       return phi;
    }
 
-   /* 16 halves: 24 less the 8 kept for memory swaps. els holds x and eight
-    * 32-bit values, two halves over. */
+   /* els holds x and eight 32-bit values, two halves over. */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
    }
 
    agx_instr *phi_in(agx_block *block)
@@ -477,7 +477,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
 
    EXPECT_EQ(memory_writes(b_entry), 1u);
    EXPECT_EQ(memory_writes(b_othen), 0u);
@@ -527,7 +527,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
    agx_compute_liveness(sh);
 
    EXPECT_LE(agx_calc_register_demand(sh, false), 24u);

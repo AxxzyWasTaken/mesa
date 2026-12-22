@@ -5700,11 +5700,12 @@ agx_ilp_schedule(agx_context *ctx)
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
                } else if (agx3b_local_only && ra_size16) {
-                  const signed step_top =
-                     MIN2((signed)agx_occupancy_for_register_count(
-                             MAX2(program_ra_peak, cs_ra_peak))
-                             .max_registers,
-                          (signed)load_budget);
+                  /* A program that will spill peaks past the file */
+                  const signed step_top = MIN2(
+                     (signed)agx_occupancy_for_register_count(
+                        MIN2(MAX2(program_ra_peak, cs_ra_peak), AGX_NUM_REGS))
+                        .max_registers,
+                     (signed)load_budget);
                   cs_hard_cap = MAX2(step_top - 4, cs_ra_peak);
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;

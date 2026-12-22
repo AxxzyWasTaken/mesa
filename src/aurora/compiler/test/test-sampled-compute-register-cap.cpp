@@ -553,9 +553,9 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
  * threads rather than dropping to 384-448. */
 TEST(SampledComputeRegisterCap, ExcessiveTightSpillsRetryAtLooseCap)
 {
-   /* 4 texture loads and 86 live 32-bit values (~172 halves): at 144 halves
+   /* 4 texture loads and 90 live 32-bit values (~180 halves): at 144 halves
     * the spill traffic exceeds the per-sample budget, at 160 it fits. */
-   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 86);
+   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 90);
    ASSERT_NE(nir, nullptr);
 
    agx_shader_key key = {};

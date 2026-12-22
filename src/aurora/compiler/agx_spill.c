@@ -5126,6 +5126,18 @@ instr_min_spill_k(const agx_context *ctx, const agx_instr *I,
    return src_size + dest_size;
 }
 
+/* Registers RA will keep out of the spiller's reach in a program that spills.
+ * AGX2 keeps scratch registers for memory parallel copies. AGX3 finds them on
+ * each phi edge, so only the ordinary prefix is lost. */
+static unsigned
+spill_reserved_registers(const agx_context *ctx)
+{
+   const unsigned reserved = agx_reserved_registers(ctx);
+   return agx_has_spill_pcopy_prefix(ctx)
+             ? MAX2(reserved, AGX2_SPILL_PCOPY_PREFIX)
+             : reserved;
+}
+
 unsigned
 agx_spill_min_registers(const agx_context *ctx)
 {
@@ -5151,7 +5163,7 @@ agx_spill_min_registers(const agx_context *ctx)
    if (widths != stack_widths)
       free(widths);
 
-   return max_k + MAX2(agx_reserved_registers(ctx), 8);
+   return max_k + spill_reserved_registers(ctx);
 }
 
 /* Fragment material shaders carry sets of x*c +/- x and (x+a)*c + b
@@ -5426,15 +5438,14 @@ join_repeat_halves(agx_context *ctx, unsigned k, unsigned n,
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
-   /* Spilling needs extra registers for memory-memory swaps, plus enough
-    * register budget to hold every instruction's simultaneous late-kill
-    * sources and destinations without evicting an operand of the current
-    * instruction. Rematerializing inserts no swaps, but must still leave room
-    * for the registers RA reserves at the bottom of the file, which is four
-    * for an AGX3 divergent shuffle.
+   /* Spilling needs the registers RA reserves, plus enough register budget to
+    * hold every instruction's simultaneous late-kill sources and destinations
+    * without evicting an operand of the current instruction. Rematerializing
+    * inserts no swaps, but must still leave room for the registers RA reserves
+    * at the bottom of the file, which is four for an AGX3 divergent shuffle.
     */
    const unsigned reserved = remat_only ? MAX2(agx_reserved_registers(ctx), 2)
-                                        : MAX2(agx_reserved_registers(ctx), 8);
+                                        : spill_reserved_registers(ctx);
    if (!remat_only && k < agx_spill_min_registers(ctx)) {
       ctx->ra_failed = true;
       return;
@@ -5474,11 +5485,16 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
    uint32_t *def_blk = ralloc_array(memctx, uint32_t, ctx->alloc);
    memset(def_blk, 0xff, ctx->alloc * sizeof(*def_blk));
+
+   /* Preloads that could sit in the prefix memory parallel copies overwrite.
+    * Without a prefix there are none. */
+   const bool pcopy_prefix = agx_has_spill_pcopy_prefix(ctx);
    BITSET_WORD *preloaded =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
 
    agx_foreach_instr_global(ctx, I) {
-      if (I->op == AGX_OPCODE_PRELOAD && I->dest[0].type == AGX_INDEX_NORMAL) {
+      if (pcopy_prefix && I->op == AGX_OPCODE_PRELOAD &&
+          I->dest[0].type == AGX_INDEX_NORMAL) {
          BITSET_SET(preloaded, I->dest[0].value);
       } else if (I->op == AGX_OPCODE_SPLIT &&
                  I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&

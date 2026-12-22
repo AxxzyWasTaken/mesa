@@ -309,6 +309,65 @@ TEST_F(LowerParallelCopy, G17PStackCopiesAvoidDivergentShuffleScratch)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+/* Given registers replace the reserved prefix, for copies and for swaps */
+TEST_F(LowerParallelCopy, MemoryCopiesUseGivenTemps)
+{
+   struct agx_copy copies[] = {
+      {.dest = 0, .dest_mem = true, .src = agx_memory_register(12, AGX_SIZE_32)},
+      {.dest = 20,
+       .dest_mem = true,
+       .src = agx_memory_register(24, AGX_SIZE_32)},
+      {.dest = 24,
+       .dest_mem = true,
+       .src = agx_memory_register(20, AGX_SIZE_32)},
+   };
+   const struct agx_pcopy_temps temps = {
+      .gpr = agx_null(),
+      .mem = {agx_register(30, AGX_SIZE_32), agx_register(44, AGX_SIZE_32)},
+   };
+
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   agx_builder *expected = agx_test_builder(mem_ctx);
+
+   agx_emit_parallel_copies_temps(actual, copies, ARRAY_SIZE(copies), &temps);
+   agx_mov_to(expected, temps.mem[0], agx_memory_register(12, AGX_SIZE_32));
+   agx_mov_to(expected, agx_memory_register(0, AGX_SIZE_32), temps.mem[0]);
+   agx_mov_to(expected, temps.mem[0], agx_memory_register(20, AGX_SIZE_32));
+   agx_mov_to(expected, temps.mem[1], agx_memory_register(24, AGX_SIZE_32));
+   agx_mov_to(expected, agx_memory_register(24, AGX_SIZE_32), temps.mem[0]);
+   agx_mov_to(expected, agx_memory_register(20, AGX_SIZE_32), temps.mem[1]);
+
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+TEST_F(LowerParallelCopy, CountsMemoryTemps)
+{
+   const agx_index m0 = agx_memory_register(0, AGX_SIZE_32);
+   const agx_index m2 = agx_memory_register(2, AGX_SIZE_32);
+   const agx_index m8 = agx_memory_register(8, AGX_SIZE_32);
+   agx_index imm = agx_immediate(7);
+   imm.size = AGX_SIZE_32;
+
+   const struct agx_copy gpr[] = {
+      {.dest = 0, .dest_mem = true, .src = agx_register(4, AGX_SIZE_32)},
+      {.dest = 4, .src = m2},
+      {.dest = 8, .src = imm},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(gpr, ARRAY_SIZE(gpr)), 0u);
+
+   const struct agx_copy path[] = {
+      {.dest = 0, .dest_mem = true, .src = m8},
+      {.dest = 2, .dest_mem = true, .src = imm},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(path, ARRAY_SIZE(path)), 1u);
+
+   const struct agx_copy cycle[] = {
+      {.dest = 0, .dest_mem = true, .src = m2},
+      {.dest = 2, .dest_mem = true, .src = m0},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(cycle, ARRAY_SIZE(cycle)), 2u);
+}
+
 #if 0
 TEST_F(LowerParallelCopy, LooksLikeASwap) {
    struct agx_copy test[] = {

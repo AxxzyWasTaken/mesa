@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * The spiller reloads a value by repeating its arithmetic together with one
@@ -44,11 +45,11 @@ class SpillRepeatPair : public testing::Test {
       return agx_dfdx(b, u(i));
    }
 
-   /* Spill to 16 halves: k = 24 less the 8 kept for memory swaps */
+   /* Spill to 16 halves of values */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
       agx_compute_liveness(b->shader);
       EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    }
@@ -850,7 +851,7 @@ TEST_P(SpillWord, JoinWordOnLoopExit)
    agx_unit_test(b, lo);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 40, false);
+   agx_test_spill(b->shader, 32);
    agx_compute_liveness(b->shader);
    EXPECT_LE(agx_calc_register_demand(b->shader, false), 40u);
    EXPECT_EQ(count().stores, 0u);
@@ -2795,7 +2796,7 @@ TEST_F(SpillRepeatPair, ShareFactorWithBiasedChannels)
 
    /* Isolate the cross-loop rewrite from local eviction decisions. */
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 128, false);
+   agx_test_spill(b->shader, 120);
    unsigned adds = 0, products = 0;
    agx_foreach_instr_in_block(exit, I) {
       if (I->op == AGX_OPCODE_FADD) {
@@ -2852,7 +2853,7 @@ TEST_F(SpillRepeatPair, ShareFactorWithImmediateBias)
    agx_unit_test(b, agx_fmul(b, d0, d1));
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 128, false);
+   agx_test_spill(b->shader, 120);
    unsigned adds = 0, products = 0;
    agx_foreach_instr_in_block(exit, I) {
       if (I->op == AGX_OPCODE_FADD) {
@@ -2900,7 +2901,7 @@ TEST_F(SpillRepeatPair, ReleaseFloat3Padding)
     * four scalar triples plus one padded triple and its three lanes.
     */
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 48, false);
+   agx_test_spill(b->shader, 40);
    ASSERT_FALSE(b->shader->ra_failed);
    EXPECT_EQ(count().stores, 0u);
    EXPECT_EQ(count().fills, 0u);
@@ -2949,7 +2950,7 @@ TEST_F(SpillRepeatPair, KeepSharedAndIndexedTriples)
    }
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 64, false);
+   agx_test_spill(b->shader, 56);
    ASSERT_FALSE(b->shader->ra_failed);
    unsigned loads = 0, splits = 0;
    bool used = false;
@@ -2990,7 +2991,7 @@ TEST_F(SpillRepeatPair, SplitIndexedQuadWithUnusedChannel)
       }
    }
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 64, false);
+   agx_test_spill(b->shader, 56);
    ASSERT_FALSE(b->shader->ra_failed);
    unsigned loads = 0, splits = 0;
    bool used = false;
@@ -3066,7 +3067,7 @@ TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
          agx_unit_test(b, ch);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 128, false);
+   agx_test_spill(b->shader, 120);
    ASSERT_FALSE(b->shader->ra_failed);
 
    unsigned adds = 0, products = 0, loads = 0, splits = 0;
@@ -3197,7 +3198,7 @@ TEST_F(SpillRepeatPair, InLoopCoherentOrOrderedLoadNotRematted)
       agx_stop(lb);
 
       agx_compute_liveness(lb->shader);
-      agx_spill(lb->shader, 24, false);
+      agx_test_spill(lb->shader, 16);
       ASSERT_FALSE(lb->shader->ra_failed);
 
       unsigned loop_loads = 0, loop_fills = 0;
@@ -3298,7 +3299,7 @@ TEST_F(SpillRepeatPair, Agx3cKeepsExistingFourOpCapAndNoInLoopUniformLoadRemat)
       agx_stop(lb);
 
       agx_compute_liveness(lb->shader);
-      agx_spill(lb->shader, 24, false);
+      agx_test_spill(lb->shader, 16);
       ASSERT_FALSE(lb->shader->ra_failed);
 
       unsigned loop_loads = 0, loop_fills = 0;
@@ -3365,7 +3366,7 @@ TEST_F(SpillRepeatPair, Agx3cKeepsExistingFourOpCapAndNoInLoopUniformLoadRemat)
       agx_stop(tb);
 
       agx_compute_liveness(tb->shader);
-      agx_spill(tb->shader, 36, false);
+      agx_test_spill(tb->shader, 28);
       ASSERT_FALSE(tb->shader->ra_failed);
 
       unsigned stores = 0, fills = 0;
@@ -3476,8 +3477,8 @@ TEST_F(SpillRepeatPair, Agx3bRepeatsFp16FmaBitfieldAndIntlInSpillingLoop)
          agx_stop(b);
 
          agx_compute_liveness(b->shader);
-         const unsigned k = (c == CASE_HADD || c == CASE_HMUL) ? 28u : 30u;
-         agx_spill(b->shader, k, false);
+         const unsigned k = (c == CASE_HADD || c == CASE_HMUL) ? 20u : 22u;
+         agx_test_spill(b->shader, k);
          ASSERT_FALSE(b->shader->ra_failed);
 
          unsigned derived_stores = 0, derived_fills = 0;
@@ -3534,7 +3535,7 @@ TEST_F(SpillRepeatPair, Agx3bComputeJoinsRepeatedPackedHalves)
    agx_stop(b);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 36, false);
+   agx_test_spill(b->shader, 28);
    ASSERT_FALSE(b->shader->ra_failed);
 
    unsigned loads = 0, stores = 0, fills = 0;
