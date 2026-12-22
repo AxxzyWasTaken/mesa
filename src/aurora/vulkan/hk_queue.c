@@ -8451,9 +8451,10 @@ check_ts_aliases:
              * kicks already covers what it names. Otherwise, when the vertex
              * half still depends on an earlier render than the fragment half,
              * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix. A staged render takes
-             * neither FRAGMENT_BARRIERS nor part in ta_cover. */
-            if (agx_chip_native_agx3(dev->dev.chip) && !g17p_staged &&
+             * stalling tiling on the whole prefix. A staged render never takes
+             * FRAGMENT_BARRIERS, and its tiling kick still waits on `vertex`,
+             * raising ta_cover through `vertex` for later tiling kicks. */
+            if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -8464,19 +8465,25 @@ check_ts_aliases:
                const uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
-               uint64_t next_cover = queue->sync.ta_cover;
-               if (hk_drm_g17p_tiling_ordered(
-                      base, nr_vdm, whole, vertex,
-                      cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                      &next_cover)) {
-                  cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                  queue->sync.ta_cover = next_cover;
-               } else if ((dev->dev.params.features &
-                           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-                          sync->ta_split && vertex < whole) {
-                  g17p_staged = true;
+               if (g17p_staged) {
+                  hk_drm_g17p_tiling_cover_staged(vertex, &queue->sync.ta_cover);
                } else {
-                  queue->sync.ta_cover = next_cover;
+                  uint64_t next_cover = queue->sync.ta_cover;
+                  if (hk_drm_g17p_tiling_ordered(
+                         base, nr_vdm, whole, vertex,
+                         cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+                         &next_cover)) {
+                     cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+                     queue->sync.ta_cover = next_cover;
+                  } else if ((dev->dev.params.features &
+                              DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+                             sync->ta_split && vertex < whole) {
+                     g17p_staged = true;
+                     hk_drm_g17p_tiling_cover_staged(vertex,
+                                                     &queue->sync.ta_cover);
+                  } else {
+                     queue->sync.ta_cover = next_cover;
+                  }
                }
             }
             if (g17p_staged) {

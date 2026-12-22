@@ -2403,6 +2403,20 @@ test_g17p_tiling_order(void)
    T("ordinals across submissions",
      hk_drm_g17p_tiling_ordered(40, 0, 40, 39, false, &c) && c == 39 &&
      !hk_drm_g17p_tiling_ordered(40, 0, 40, 40, false, &c) && c == 40);
+
+   /* A staged render orders its tiling kick after its vertex prefix, raising
+    * cover through that vertex prefix (but not its wider whole prefix) so a
+    * following render whose vertex half needs no more than that prefix can
+    * take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
+   c = 10;
+   hk_drm_g17p_tiling_cover_staged(35, &c);
+   T("staged render raises cover to vertex prefix", c == 35);
+   hk_drm_g17p_tiling_cover_staged(20, &c);
+   T("staged render with smaller vertex prefix keeps higher cover", c == 35);
+   T("render after staged render uses fragment barriers when vertex <= cover",
+     hk_drm_g17p_tiling_ordered(40, 1, 41, 35, false, &c) && c == 35);
+   T("render after staged render keeps prefix when vertex > staged vertex",
+     !hk_drm_g17p_tiling_ordered(40, 1, 41, 36, false, &c) && c == 41);
 }
 
 /* Sibling kernel queues: once siblings have run compute work, the primary

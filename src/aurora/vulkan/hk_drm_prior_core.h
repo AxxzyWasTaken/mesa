@@ -210,6 +210,17 @@ hk_drm_g17p_tiling_ordered(uint64_t base, uint32_t vdm_before, uint64_t whole,
    return false;
 }
 
+/* A staged render (DRM_ASAHI_RENDER_STAGE_PREFIXES) orders its tiling kick
+ * after every render through `vertex` (its tiling render prefix). Any later
+ * render whose whole prefix covers this render runs its tiling kick after this
+ * render's tiling kick, so every render up to `vertex` has finished before
+ * that later tiling kick starts. */
+static inline void
+hk_drm_g17p_tiling_cover_staged(uint64_t vertex, uint64_t *cover)
+{
+   *cover = MAX2(*cover, vertex);
+}
+
 /* A stream's prior in the ordinals of the kernel queue it is sent to: a
  * command of this submission keeps its offset from the submission's first
  * ordinal; an earlier submission's command becomes every earlier command of
