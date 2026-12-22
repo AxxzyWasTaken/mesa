@@ -12210,7 +12210,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
     * flush everywhere, as the precompiled meta kernels' AGX_BARRIER_ALL and
     * every Borealis launch do. */
    const uint8_t barrier_flags =
-      agx_chip_cdm_wide_visibility(dev->chip) ||
+      agx_chip_native_g15(dev->chip) ||
             batch->ctx->compute_blitter.active
          ? 0x5
          : 0;

@@ -377,7 +377,8 @@ check_event(void)
 static void
 check_gpu_only(void)
 {
-   if (!memory_scope_form() || agx_chip_g17_m5(dev->dev.chip))
+   if (!memory_scope_form() || agx_chip_g17_m5(dev->dev.chip) ||
+       agx_chip_indirect_geometry_flush(dev->dev.chip))
       return;
 
    VkCommandBuffer cb = begin("reset and copy");

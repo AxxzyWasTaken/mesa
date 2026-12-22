@@ -129,15 +129,15 @@ static unsigned checks;
    ROW(agx_chip_always_sparse_map(c), "0000 00000 0000 101111 0 0")             \
    ROW(agx_chip_sparse_unmapped_alias_measured(c), "0000 01110 0100 101111 1 0") \
    ROW(agx_chip_sparse_strict_driconf_fallback(c), "1111 01110 0100 100000 0 0") \
-   ROW(agx_chip_has_va_tagged_caches(c), "0000 00000 0100 101111 1 0")          \
-   ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 00000 0100 000000 0 0")     \
+   ROW(agx_chip_has_va_tagged_caches(c), "0000 01110 0100 101111 1 0")          \
+   ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 01110 0100 000000 0 0")     \
    ROW(agx_chip_view_bounds_robust_images(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_relocatable_uvs(c), "0000 00000 0000 100000 0 0")               \
    /* Capabilities and quirks. */                                              \
    ROW(agx_chip_has_native_render_context(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_native_indirect_compute(c), "0000 01110 0100 100000 0 0")       \
    ROW(agx_chip_indirect_geometry_flush(c), "0000 01110 0000 000000 0 0")       \
-   ROW(agx_chip_cdm_wide_visibility(c), "0000 01110 0000 000000 0 0")           \
+   ROW(agx_chip_cdm_wide_visibility(c), "0000 00000 0000 000000 0 0")           \
    ROW(agx_chip_elide_app_dispatch_barrier(c), "0000 01110 0100 101111 1 0")    \
    ROW(agx_chip_usc_helper_table_slots(c, 0), "aaaa aaaaa aaaa 6aaaaa a a")     \
    ROW(agx_chip_usc_helper_table_slots(c, 6), "aaaa aaaaa aaaa 6aaaaa a a")     \
@@ -456,9 +456,10 @@ test_chip_sets(void)
             (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_always_sparse_map(c) == (c == AGX_CHIP_G17P || m5));
       CHECK(agx_chip_has_va_tagged_caches(c) ==
-            (c == AGX_CHIP_G17P || c == AGX_CHIP_G16G || m5 ||
-             c == AGX_CHIP_G18G));
-      CHECK(agx_chip_cdm_memory_scope_wide_vis(c) == (c == AGX_CHIP_G16G));
+            (agx_chip_native_g15(c) || c == AGX_CHIP_G17P ||
+             c == AGX_CHIP_G16G || m5 || c == AGX_CHIP_G18G));
+      CHECK(agx_chip_cdm_memory_scope_wide_vis(c) ==
+            (agx_chip_native_g15(c) || c == AGX_CHIP_G16G));
       CHECK(agx_chip_view_bounds_robust_images(c) == (c == AGX_CHIP_G17P));
       CHECK(agx_chip_relocatable_uvs(c) == (c == AGX_CHIP_G17P));
       CHECK(agx_chip_sparse_unmapped_alias_measured(c) ==

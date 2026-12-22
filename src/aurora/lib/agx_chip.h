@@ -389,15 +389,18 @@ enum agx_chip_quirk {
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS |                 \
-        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK, __VA_ARGS__)                 \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_VA_TAGGED_CACHES, \
+     __VA_ARGS__)                                                              \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
-     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK,     \
+     AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |    \
+        AGX_QUIRK_VA_TAGGED_CACHES,                                            \
      __VA_ARGS__)                                                              \
    X(G15C, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS |        \
-        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK, __VA_ARGS__)                 \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_VA_TAGGED_CACHES, \
+     __VA_ARGS__)                                                              \
    X(G15D, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NONE,                     \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16P, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
@@ -1117,17 +1120,19 @@ agx_chip_indirect_geometry_flush(enum agx_chip chip)
  * emits 0x600215fe as its single general-purpose in-stream barrier; the
  * kernel's end-of-command flush does not cover dependencies inside a stream.
  *
- * On chips with agx_chip_cdm_pure_ssbo_weak() (all single-die AGX3B/AGX3C), same-VA pure
- * compute-stream SSBO/atomic/UBO dependencies stay coherent through the shared
- * VA-tagged L2 once the preceding dispatch drains at 0x60000160, while every
- * deferred image, texel-buffer, indirect, transfer, meta, VA-alias, and
- * stream-end flush on G15 still emits 0x600215fe via this predicate.
- * G15 only, unlike AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY, which G16G has.
+ * Whether every strong CDM barrier unconditionally forces the wide-visibility
+ * encoding (0x600215fe) even for non-memory-scope barriers.
+ *
+ * Native G15 (M3 family) and HAL200 G16G (M4) both use the standard strong
+ * flush (0x60001560) for non-alias barriers and reserve 0x600215fe for
+ * memory-scoped/VA-alias flushes via agx_chip_cdm_memory_scope_wide_vis()
+ * and G15 intra-stream indirect geometry flushes.
  */
 static inline bool
 agx_chip_cdm_wide_visibility(enum agx_chip chip)
 {
-   return agx_chip_native_g15(chip);
+   (void)chip;
+   return false;
 }
 
 /*
@@ -1326,12 +1331,12 @@ agx_chip_has_va_tagged_caches(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_VA_TAGGED_CACHES;
 }
 
-/* Whether a HAL200 native chip implements memory-scoped CDM flushes via the
- * wide-visibility barrier record (0x600215fe). */
+/* Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
+ * via the wide-visibility barrier record (0x600215fe). */
 static inline bool
 agx_chip_cdm_memory_scope_wide_vis(enum agx_chip chip)
 {
-   return agx_chip_native_hal200(chip) &&
+   return (agx_chip_native_hal200(chip) || agx_chip_native_g15(chip)) &&
           agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY);
 }
 

@@ -290,7 +290,7 @@ agx3_g17p_native_compute_dispatch_append_with_barrier(
       .chip = program->chip,
       .flags = barrier_flags,
       .wide_visibility = barrier_flags == 0x5 &&
-                         agx_chip_cdm_wide_visibility(program->chip),
+                         agx_chip_indirect_geometry_flush(program->chip),
    };
    return agx3_native_compute_dispatch_append_common(program, grid, &barrier,
                                                      sink);
@@ -531,7 +531,7 @@ agx3_g17p_native_indirect_compute_launch_append(
       .chip = program->chip,
       .flags = barrier_flags,
       .wide_visibility = barrier_flags == 0x5 &&
-                         agx_chip_cdm_wide_visibility(program->chip),
+                         agx_chip_indirect_geometry_flush(program->chip),
    };
    if (!agx3_cdm_barrier_pack(&barrier,
                               staged + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE))
@@ -612,7 +612,8 @@ agx3_g17p_native_indirect_compute_dispatch_append(
       const struct agx3_cdm_barrier_info flush = {
          .chip = program->chip,
          .flags = 0x5,
-         .wide_visibility = agx_chip_cdm_wide_visibility(program->chip),
+         .wide_visibility = agx_chip_has_record(
+            program->chip, AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY),
       };
       if (!agx3_cdm_barrier_pack(&flush, staged + helper_sink.length))
          return false;

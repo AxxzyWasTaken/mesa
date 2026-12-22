@@ -1121,10 +1121,15 @@ hk_cdm_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
 void
 hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
 {
-   /* The driver's own flushes keep the memory scope M5 always gave them;
-    * application dependencies (hk_cdm_visibility_flush()) and stores the
-    * host polls (hk_cdm_publish_flush()) ask for it. */
-   hk_cdm_flush(dev, cs, agx_chip_g17_m5(dev->dev.chip));
+   /* The driver's own flushes keep the memory scope M5 always gave them and
+    * G15's wide-visibility flush (0x600215fe) for internal software graphics
+    * stages, batched indirect setup stages (hk_tess_batch.c), and indirect
+    * AGX_BARRIER_ALL precompiled launches; application dependencies
+    * (hk_cdm_visibility_flush()) and stores the host polls
+    * (hk_cdm_publish_flush()) ask for memory scope explicitly. */
+   hk_cdm_flush(dev, cs,
+                agx_chip_g17_m5(dev->dev.chip) ||
+                   agx_chip_indirect_geometry_flush(dev->dev.chip));
 }
 
 void
@@ -2538,7 +2543,7 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_visibility_flush(dev, cs, true);
    }
 
    /* All K grid-helper dispatches have already been emitted and end in a

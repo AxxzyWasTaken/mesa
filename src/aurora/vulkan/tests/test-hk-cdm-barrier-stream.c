@@ -1505,6 +1505,14 @@ test_g15s_flush_pending_indirect(void)
    };
    assert(agx3_cdm_barrier_pack(&weak_info, weak_bytes));
 
+   uint8_t strong_bytes[AGX3_CDM_BARRIER_SIZE];
+   const struct agx3_cdm_barrier_info strong_info = {
+      .chip = AGX_CHIP_G15S,
+      .flags = 0x5,
+      .wide_visibility = false,
+   };
+   assert(agx3_cdm_barrier_pack(&strong_info, strong_bytes));
+
    uint8_t wide_bytes[AGX3_CDM_BARRIER_SIZE];
    const struct agx3_cdm_barrier_info wide_info = {
       .chip = AGX_CHIP_G15S,
@@ -1600,7 +1608,8 @@ test_g15s_flush_pending_indirect(void)
     *    the helper tail to G15 wide visibility for the CDM indirect fetch);
     *    a pure compute-stream SSBO barrier then leaves the final indirect
     *    tail weak (0x60000160) on G15S, while a subsequent non-SSBO barrier
-    *    upgrades that final tail in place to wide visibility (0x600215fe). */
+    *    upgrades that final tail in place to the standard strong flush
+    *    (0x60001560) when no VA alias is active. */
    fixture_init(&f, AGX_CHIP_G15S, 15, 0);
    f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
    list_inithead(&f.cmd.control_streams);
@@ -1649,8 +1658,8 @@ test_g15s_flush_pending_indirect(void)
    assert(f.cs.pending_indirect_arg_flush);
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
    assert((uint8_t *)f.cs.current - f.stream == expected_len);
-   assert(memcmp(f.stream + expected_len - sizeof(wide_bytes), wide_bytes,
-                 sizeof(wide_bytes)) == 0);
+   assert(memcmp(f.stream + expected_len - sizeof(strong_bytes), strong_bytes,
+                 sizeof(strong_bytes)) == 0);
    assert(!f.cs.pending_indirect_arg_flush);
    util_dynarray_fini(&f.cs.pending_indirect);
    fixture_fini(&f);
