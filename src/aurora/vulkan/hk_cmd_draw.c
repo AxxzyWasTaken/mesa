@@ -23726,6 +23726,49 @@ hk_conservative_clip_halfplane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
+/* The value to emit for one clip or cull distance. An emitted vertex can lie
+ * outside the input triangle, where the interpolated distance can have a sign
+ * that the triangle has nowhere. */
+static nir_def *
+hk_conservative_distance(nir_builder *b,
+                         const struct poly_passthrough_gs_key *key,
+                         unsigned index, nir_def *const in[3], nir_def *interp,
+                         nir_def *is_flat)
+{
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   if (index >= key->clip_distance_array_size) {
+      if (!b->shader->info.cull_distance_array_size)
+         return interp;
+
+      /* With transform feedback the test runs on each emitted triangle. The
+       * largest input value is negative exactly when all three are, so each of
+       * them gets the result of the input triangle. A fragment shader that
+       * reads the slot needs the interpolated value of a triangle that stays.
+       * A NaN is not >= 0, as in hk_conservative_culled(). */
+      nir_def *hi = nir_fmax(b, nir_fmax(b, in[0], in[1]), in[2]);
+      b->fp_math_ctrl |= nir_fp_preserve_nan;
+      nir_def *kept = nir_fge_imm(b, hi, 0.0f);
+      b->fp_math_ctrl = fp_math_ctrl;
+      nir_def *read = nir_iand(b, nir_inot(b, is_flat), kept);
+      return nir_bcsel(b, read, interp, hi);
+   }
+
+   /* A NaN is on neither side of the plane and has to reach the clipper. */
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *inside = nir_imm_true(b), *outside = nir_imm_true(b);
+   for (unsigned v = 0; v < 3; ++v) {
+      inside = nir_iand(b, inside, nir_fge_imm(b, in[v], 0.0f));
+      outside = nir_iand(b, outside, nir_fle_imm(b, in[v], 0.0f));
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+
+   /* A triangle that is not inside and at most touches the plane has no area
+    * left after clipping. Its smallest distance is negative. */
+   nir_def *lo = nir_fmin(b, nir_fmin(b, in[0], in[1]), in[2]);
+   return nir_bcsel(b, inside, nir_fmax_imm(b, interp, 0.0f),
+                    nir_bcsel(b, outside, nir_fmin(b, interp, lo), interp));
+}
+
 static void
 hk_conservative_emit_vertex(nir_builder *b,
                             const struct poly_passthrough_gs_key *key,
@@ -23744,12 +23787,14 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_def *offset = zero;
       unsigned num_slots = 1;
       unsigned comps = key->output_components[loc];
+      bool distance = false;
       if (loc == VARYING_SLOT_CLIP_DIST1 || loc == VARYING_SLOT_CULL_DIST1) {
          adjusted_loc--;
          offset = one;
       }
       if (adjusted_loc == VARYING_SLOT_CLIP_DIST0 ||
           adjusted_loc == VARYING_SLOT_CULL_DIST0) {
+         distance = true;
          num_slots =
             key->cull_distance_array_size + key->clip_distance_array_size;
          comps = (loc > adjusted_loc) ? (num_slots - 4) : MIN2(num_slots, 4);
@@ -23761,6 +23806,8 @@ hk_conservative_emit_vertex(nir_builder *b,
       nir_alu_type type =
          (loc == VARYING_SLOT_POS) ? nir_type_float32 : key->output_types[loc];
 
+      nir_def *is_flat =
+         nir_ine_imm(b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
       nir_def *val;
       if (loc == VARYING_SLOT_POS) {
          val = pos_out;
@@ -23769,18 +23816,27 @@ hk_conservative_emit_vertex(nir_builder *b,
                  nir_alu_type_get_type_size(type) != 32) {
          val = in_vals[loc][0];
       } else {
-         nir_def *is_flat =
-            nir_ine_imm(b, nir_iand_imm(b, flat_outputs, BITFIELD64_BIT(loc)), 0);
          nir_def *interp = nir_fadd(
             b,
             nir_fadd(b, nir_fmul(b, in_vals[loc][0], k0),
                      nir_fmul(b, in_vals[loc][1], k1)),
             nir_fmul(b, in_vals[loc][2], k2));
-         val = nir_bcsel(b, is_flat, in_vals[loc][0], interp);
+         /* The clipper needs the distance at each emitted vertex. A fragment
+          * shader that does not read the slot counts it as flat. */
+         val = distance ? interp
+                        : nir_bcsel(b, is_flat, in_vals[loc][0], interp);
       }
 
       for (unsigned c = 0; c < comps; ++c) {
-         nir_store_output(b, nir_channel(b, val, c), offset,
+         nir_def *out = nir_channel(b, val, c);
+         if (distance) {
+            nir_def *in[3];
+            for (unsigned v = 0; v < 3; ++v)
+               in[v] = nir_channel(b, in_vals[loc][v], c);
+            out = hk_conservative_distance(b, key, (loc - adjusted_loc) * 4 + c,
+                                           in, out, is_flat);
+         }
+         nir_store_output(b, out, offset,
                           .io_semantics = sem, .src_type = type, .component = c);
       }
    }
@@ -23863,6 +23919,34 @@ hk_conservative_clip_plane(nir_builder *b, nir_variable *in_arr,
    nir_pop_loop(b, NULL);
 }
 
+/* Whether some cull half-space has no input vertex with a distance >= 0, the
+ * rule of agx_nir_lower_cull_distance_vs(). */
+static nir_def *
+hk_conservative_culled(nir_builder *b,
+                       const struct poly_passthrough_gs_key *key,
+                       nir_def *in_vals[NUM_TOTAL_VARYING_SLOTS][3])
+{
+   /* A NaN is not >= 0, also when the tests of several planes are merged. */
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *culled = nir_imm_false(b);
+   for (unsigned i = 0; i < key->cull_distance_array_size; ++i) {
+      const unsigned c = key->clip_distance_array_size + i;
+      nir_def **in = in_vals[VARYING_SLOT_CLIP_DIST0 + c / 4];
+      if (!in[0])
+         continue;
+
+      nir_def *inside = nir_imm_false(b);
+      for (unsigned v = 0; v < 3; ++v) {
+         inside = nir_ior(
+            b, inside, nir_fge_imm(b, nir_channel(b, in[v], c % 4), 0.0f));
+      }
+      culled = nir_ior(b, culled, nir_inot(b, inside));
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+   return culled;
+}
+
 static void
 hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
 {
@@ -23881,7 +23965,13 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    u_foreach_bit(i, key->barycentrics)
       s->info.outputs_written |= BITFIELD64_BIT(weight_slots[i]);
    s->info.clip_distance_array_size = key->clip_distance_array_size;
-   s->info.cull_distance_array_size = key->cull_distance_array_size;
+   /* Cull distances apply to the input triangle, not to each triangle of its
+    * dilated polygon, so test them here and leave none to the rasterized
+    * vertices. Transform feedback comes before culling and must still capture
+    * the triangle; keep the per-triangle test after it. */
+   const bool cull =
+      key->cull_distance_array_size && !key->xfb_info.output_count;
+   s->info.cull_distance_array_size = cull ? 0 : key->cull_distance_array_size;
    s->info.stage = MESA_SHADER_GEOMETRY;
    s->info.gs.input_primitive = key->prim;
    s->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
@@ -24000,6 +24090,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
    nir_def *valid = nir_iand(
       b, nir_iand(b, w_pos, has_size),
       nir_fgt_imm(b, nir_fabs(b, det), 1e-12f));
+
+   if (cull)
+      nir_push_if(b, nir_inot(b, hk_conservative_culled(b, key, in_vals)));
 
    nir_push_if(b, valid);
    {
@@ -24547,6 +24640,9 @@ hk_nir_passthrough_gs_conservative(struct nir_builder *b, const void *key_)
       nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
+
+   if (cull)
+      nir_pop_if(b, NULL);
 
    NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
