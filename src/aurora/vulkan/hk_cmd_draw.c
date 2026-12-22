@@ -14766,7 +14766,7 @@ hk_g17p_local_read_disk_key(struct hk_device *dev,
    if (partitions)
       memcpy(parts, partitions, sizeof(parts));
 
-   const char magic[8] = "hkmlr6\0";
+   const char magic[8] = "hkmlr7\0";
    const size_t size = sizeof(magic) + sizeof(shader->local_read_key) +
                        sizeof(shader->local_read_meta) + sizeof(*ekey) +
                        sizeof(*local_read) + sizeof(parts) +
@@ -14864,6 +14864,9 @@ hk_g17p_local_read_inline_epilog_part(
 
    struct agx_fs_epilog_key lr_ekey = *ekey;
    lr_ekey.link = shader->local_read_meta.epilog_key;
+   /* Whether an earlier part owns the depth/stencil tests is decided by the
+    * draw, not by the shader. */
+   lr_ekey.link.already_ran_zs |= ekey->link.already_ran_zs;
    lr_ekey.colour_unit_range = shader->local_read_meta.g17p_colour_unit_range;
    lr_ekey.a2c_in_main = shader->local_read_meta.a2c_in_main;
 
@@ -14938,6 +14941,12 @@ hk_g17p_local_read_inline_epilog_part(
    if (!new_outputs_read)
       HK_LR_REFUSE("no local-read loads");
    nir->info.outputs_read = new_outputs_read;
+
+   /* The main part runs the tests unless an earlier part did: draws whose
+    * epilog would (alpha to coverage) do not get here. Choosing at draw time
+    * instead would put the coverage update in a branch, which the AGX3 backends
+    * refuse ahead of a tile read. */
+   NIR_PASS(_, nir, hk_nir_fold_tests_zs, !lr_ekey.link.already_ran_zs);
 
    NIR_PASS(_, nir, agx_nir_lower_tilebuffer_with_conversions, &tib, NULL, NULL,
             NULL, NULL, false, lr_ekey.lower_srgb, lr_ekey.lower_r11g11b10,
@@ -15389,16 +15398,17 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
 
    /* On-chip tile-memory local_read: compile a monolithic fragment program
     * reading eligible color input attachments directly from the tilebuffer.
-    * Any refusal falls through to the split DRAM path below. */
-   if (key->local_read.enabled && !prolog && shader->local_read_nir) {
+    * A read-only early-reject prolog links ahead of it as it does ahead of a
+    * split main part. Any refusal falls through to the split DRAM path below. */
+   if (key->local_read.enabled && shader->local_read_nir) {
       struct agx_shader_part *mono = hk_g17p_local_read_inline_epilog_part(
          dev, shader, &key->epilog, &key->local_read, g17p_tile_partitions);
       if (mono) {
          struct hk_shader *layout =
             hk_g17p_layout_shader_create_local_read(dev, shader, mono);
          struct hk_linked_shader *mono_linked =
-            layout ? hk_fast_link_part(dev, true, layout, NULL, NULL, NULL, 0,
-                                       NULL)
+            layout ? hk_fast_link_part(dev, true, layout, NULL, prolog, NULL,
+                                       0, NULL)
                    : NULL;
          free(mono->binary);
          ralloc_free(mono);
@@ -20287,13 +20297,15 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          agx_g18g_raw32_mrt_mask(in->tib) != 0) &&
         agx_g18g_native_mixed_layered_epilog_mask(in->tib) != 0));
 
+   /* run_zs_tests is no obstacle: with no statistics, cull distance, line
+    * stipple or API mask, only a read-only early reject sets it, and that
+    * prolog changes no coverage and exports nothing. */
    if (fs && fs->local_read_nir && hk_local_read_tilebuffer(dev->dev.chip) &&
        !key->epilog.native_spills && !key->epilog.blend.logicop_enable &&
        !key->epilog.blend.alpha_to_coverage &&
        !key->epilog.blend.alpha_to_one && !key->epilog.defer_api_sample_mask &&
-       !key->prolog.statistics && !key->prolog.run_zs_tests &&
-       !key->prolog.cull_distance_size && !key->prolog.line_stipple &&
-       key->prolog.api_sample_mask == 0xff &&
+       !key->prolog.statistics && !key->prolog.cull_distance_size &&
+       !key->prolog.line_stipple && key->prolog.api_sample_mask == 0xff &&
        !key->epilog.link.write_z && !key->epilog.link.write_s &&
        !agx_tilebuffer_spills(in->tib) && in->view_mask == 0 &&
        (key->nr_samples_shaded == 0 ||

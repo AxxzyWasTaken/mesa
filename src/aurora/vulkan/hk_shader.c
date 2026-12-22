@@ -16431,16 +16431,25 @@ hk_nir_has_tex(const nir_shader *nir)
 }
 
 static bool
-hk_fold_tests_zs(nir_builder *b, nir_intrinsic_instr *intr,
-                 UNUSED void *data)
+hk_fold_tests_zs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const bool *tests = data;
    if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def_replace(&intr->def,
-                   nir_imm_intN_t(b, UINT16_MAX, intr->def.bit_size));
+                   nir_imm_intN_t(b, !tests || *tests ? UINT16_MAX : 0,
+                                  intr->def.bit_size));
    return true;
+}
+
+/* Fix whether this shader part runs the depth/stencil tests. */
+bool
+hk_nir_fold_tests_zs(nir_shader *s, bool tests)
+{
+   return nir_shader_intrinsics_pass(s, hk_fold_tests_zs,
+                                     nir_metadata_control_flow, &tests);
 }
 
 /* Whether a function writes external memory, by the predicate
@@ -20352,7 +20361,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.set_count = set_count;
    meta.agx3_root_uniform = root;
 
-   NIR_PASS(_, nir, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0, 0);
+   /* The draw key decides which part tests (see
+    * hk_g17p_local_read_inline_epilog_part()). */
+   NIR_PASS(_, nir, hk_lower_uvs_index_keep_tests_zs);
    meta.agx3_uses_root = hk_nir_uses_root(nir);
    meta.agx3_root_reads =
       hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
