@@ -185,4 +185,59 @@ TEST_F(Fp32Pipe, KeepSharedAndPreciseDots)
    check(agx_nir_fuse_sum_addend, false, 0);
 }
 
+/* rgb += w * c; lum += w * dot(c, k) */
+class LinearSums : public Fp32Pipe {
+ protected:
+   void filter(unsigned taps, unsigned odd_tap, bool precise)
+   {
+      const float k[3] = {0.0722f, 0.7152f, 0.2126f};
+      nir_def *sum[4] = {};
+      for (unsigned t = 0; t < taps; ++t) {
+         nir_def *w = input(), *c[3];
+         for (auto &x : c)
+            x = input();
+         nir_def *lum = nir_fmul_imm(&b, c[0], k[0]);
+         lum = nir_ffma(&b, c[1], nir_imm_float(&b, k[1]), lum);
+         lum = nir_ffma(&b, c[2], nir_imm_float(&b, t == odd_tap ? 0.5f : k[2]), lum);
+         if (precise)
+            b.fp_math_ctrl = nir_fp_exact;
+         for (unsigned i = 0; i < 4; ++i) {
+            nir_def *x = i < 3 ? c[i] : lum;
+            sum[i] = t ? nir_ffma(&b, w, x, sum[i]) : nir_fmul(&b, w, x);
+         }
+         b.fp_math_ctrl = nir_fp_fast_math;
+      }
+      for (nir_def *s : sum)
+         output(s);
+   }
+};
+
+TEST_F(LinearSums, Luminance)
+{
+   filter(5, ~0u, false);
+   check(agx_nir_share_linear_sums, true, 2e-6);
+   EXPECT_EQ(fp32(b.shader), 5u * 3 + 3);
+   EXPECT_FALSE(agx_nir_share_linear_sums(b.shader));
+}
+
+TEST_F(LinearSums, DifferentFunctions)
+{
+   filter(2, 1, false);
+   check(agx_nir_share_linear_sums, false, 0);
+}
+
+TEST_F(LinearSums, DifferentLastFunction)
+{
+   /* The sum of the first two taps still follows from their colours. */
+   filter(3, 2, false);
+   check(agx_nir_share_linear_sums, true, 2e-6);
+   EXPECT_EQ(fp32(b.shader), 3u * 3 + 3 + 4);
+}
+
+TEST_F(LinearSums, Precise)
+{
+   filter(5, ~0u, true);
+   check(agx_nir_share_linear_sums, false, 0);
+}
+
 } // namespace

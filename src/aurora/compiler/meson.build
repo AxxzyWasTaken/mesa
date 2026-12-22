@@ -57,6 +57,7 @@ libasahi_agx_files = files(
   'agx_nir_fold_coord_mode.c',
   'agx_nir_unswitch_wrapped_coords.c',
   'agx_nir_fuse_sum_addend.c',
+  'agx_nir_share_linear_sums.c',
   'agx_nir_pipeline_link_reads.c',
   'agx_nir_opt_guard_selected_loads.c',
   'agx_nir_opt_u8x4_hsum.c',

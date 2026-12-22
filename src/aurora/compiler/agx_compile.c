@@ -17130,6 +17130,7 @@ pre_preamble:
        !nir->info.internal) {
       bool fused = false;
       NIR_PASS(fused, nir, agx_nir_fuse_sum_addend);
+      NIR_PASS(fused, nir, agx_nir_share_linear_sums);
       if (fused) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
