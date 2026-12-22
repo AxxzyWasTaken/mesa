@@ -204,7 +204,8 @@ struct hk_agx3_refit_state {
 
 struct hk_agx3_refit_top_args {
    /* Nonzero: refit state written by prepare; zero: read retained jobs from
-    * metadata directly (in-place update that skipped prepare). */
+    * metadata directly (in-place update whose leaf encoder loaded the vertices
+    * itself, with or without a prepare pass beside it). */
    VOID_REF refit;
    VOID_REF counters;
    VOID_REF bounds;
@@ -496,9 +497,12 @@ struct hk_agx3_refit_encode_batch_args {
 };
 
 /* Push constants of direct single-geometry in-place triangle refit encoding
- * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips prepare and
- * triangle placement by loading vertices directly from the application's
- * buffers using the source structure's retained child offsets. */
+ * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips triangle placement
+ * by loading vertices directly from the application's buffers using the source
+ * structure's retained child offsets. The encoder needs nothing from prepare
+ * either: an update of up to HK_AGX3_REFIT_FUSED_MAX_LEAVES (8192) triangles
+ * skips it, while a larger one runs it beside the encoder for the arrival
+ * counters and launch geometries of its inner levels. */
 struct hk_agx3_refit_direct_args {
    VOID_REF metadata;
    VOID_REF bounds;

@@ -171,9 +171,11 @@ hk_agx3_refit_direct_leaf_invocations(uint32_t leaf_node_count)
    return groups * HK_AGX3_GEN1_NODE_GROUP_LANES;
 }
 
-/* Single-geometry, in-place small/medium triangle updates load vertices
- * directly inside the leaf-job encoder, skipping prepare, triangle placement
- * scratch writes/reads, and the intermediate barrier. */
+/* Single-geometry, in-place triangle updates load vertices directly inside the
+ * leaf-job encoder, skipping triangle placement's scratch writes and reads and
+ * the barrier between them. The encoder reads the retained jobs through the
+ * structure's metadata, so nothing it needs comes from prepare either: a fused
+ * update skips prepare, a larger one runs it beside the encoder. */
 static inline bool
 hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
                                     uint32_t geometry_count,
@@ -181,13 +183,11 @@ hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
                                     uint32_t leaf_node_count)
 {
    return skips_leaves && in_place && geometry_count == 1u &&
-          leaf_node_count > 0u && primitive_count == leaf_node_count &&
-          hk_agx3_refit_fused_all(leaf_node_count);
+          leaf_node_count > 0u && primitive_count == leaf_node_count;
 }
 
-/* Multi-geometry in-place small/medium triangle updates can also skip prepare
- * and triangle placement when encoded via the batched direct triangle pass
- * using a geometry descriptor table. */
+/* Multi-geometry in-place triangle updates can do the same when encoded via the
+ * batched direct triangle pass using a geometry descriptor table. */
 static inline bool
 hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
                                           uint32_t non_empty_geometries,
@@ -195,8 +195,16 @@ hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
                                           uint32_t leaf_node_count)
 {
    return skips_leaves && in_place && non_empty_geometries >= 1u &&
-          leaf_node_count > 0u && total_primitives == leaf_node_count &&
-          hk_agx3_refit_fused_all(leaf_node_count);
+          leaf_node_count > 0u && total_primitives == leaf_node_count;
+}
+
+/* Prepare clears the arrival counters and writes the launch geometries of the
+ * levels an unfused update encodes by level, and locates (or copies) the
+ * retained jobs for the encoders that take them from its refit state. */
+static inline bool
+hk_agx3_refit_needs_prepare(bool direct_leaf, uint32_t leaf_node_count)
+{
+   return !direct_leaf || !hk_agx3_refit_fused_all(leaf_node_count);
 }
 
 /* Use the batched direct triangle encoder whenever multiple direct updates are
@@ -207,6 +215,18 @@ hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
                                 bool any_non_single_direct)
 {
    return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
+}
+
+/* Size a batch of several fused direct updates exactly, with a pass over their
+ * retained jobs that the encoder waits for. An unfused update launches beside
+ * prepare instead, one job per triangle at most; the workgroups past the leaf
+ * jobs return at once. The two never share a batch, so that a large update does
+ * not cost the small ones of its call their exact size (see
+ * hk_agx3_direct_refit_batch()). */
+static inline bool
+hk_agx3_refit_uses_direct_grid(uint32_t direct_count, bool fused_all)
+{
+   return fused_all && direct_count > 1u;
 }
 
 /* Fused small-build planning dispatches node encoding directly with a host

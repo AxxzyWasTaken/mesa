@@ -1041,16 +1041,17 @@ test_gen1_refit_grids(struct context *ctx)
 
 /* A fused update prepares while its leaf pass still runs: prepare may touch
  * neither the header, nor the leaf ids at the start of the encode scratch, nor
- * anything else there but its own state. */
+ * anything else there but its own state. An unfused one prepares while the
+ * direct encoder runs: it may touch its counters and launch geometries too, but
+ * neither the bounds nor the statuses, which are the encoder's. */
 static void
-test_gen1_fused_prepare(struct context *ctx)
+test_gen1_prepare_writes(struct context *ctx, bool fused)
 {
    enum { CLUSTERS = 2, HEADER_BYTES = 256 };
    ctx->used = 0;
    struct as as = create_gen1_refit(ctx, CLUSTERS);
    struct hk_agx3_as_layout layout;
    assert(hk_gen1_as_layout_init(CLUSTERS, &layout));
-   assert(!hk_agx3_refit_orders_leaves_before_prepare(CLUSTERS));
    static_assert(sizeof(struct vk_ir_header) <= HEADER_BYTES, "header room");
    const size_t bytes = HEADER_BYTES + layout.encode_bytes;
    uint8_t *scratch = reserve(ctx, bytes);
@@ -1058,7 +1059,8 @@ test_gen1_fused_prepare(struct context *ctx)
    assert(expect);
    memset(scratch, 0xa5, bytes);
    memset(expect, 0xa5, bytes);
-   /* As hk_agx3_fill_refit_args() has it for a fused update. */
+   /* As hk_agx3_fill_refit_args() has it, with the inner job left to
+    * propagation when unfused. */
    const uint64_t encode = va(ctx, scratch) + HEADER_BYTES;
    const struct hk_agx3_refit_args prepare = {
       .metadata = va(ctx, as.metadata), .header = va(ctx, scratch),
@@ -1066,18 +1068,27 @@ test_gen1_fused_prepare(struct context *ctx)
       .output_bvh = va(ctx, as.image), .status = encode + layout.node_status,
       .leaf_bound = as.leaf_bound, .node_bound = as.jobs,
       .phase = HK_AGX3_REFIT_PREPARE, .geometry_type = as.type,
-      .level = HK_AGX3_REFIT_LEVELS,
+      .counters = fused ? 0 : encode + layout.nodes,
+      .grids = fused ? 0 : encode + layout.refit_grids,
+      .level = fused ? HK_AGX3_REFIT_LEVELS : 0,
    };
    begin(ctx);
    dispatch(ctx, GEN1_REFIT, &prepare, sizeof(prepare), 1);
    submit(ctx);
 
-   set_scope("Gen1 prepare of a fused update");
+   set_scope("Gen1 prepare of %s update", fused ? "a fused" : "an unfused");
    const struct hk_agx3_refit_state state = {
       .dispatch = {1, 1, 1}, .job_count = as.jobs,
       .retained = va(ctx, as.image) + as.retained_offset, .end_slot = as.end_slot,
    };
    memcpy(expect + HEADER_BYTES + layout.state, &state, sizeof(state));
+   if (!fused) {
+      memset(expect + HEADER_BYTES + layout.nodes, 0, as.jobs * sizeof(uint32_t));
+      /* test_gen1_refit_grids() checks what these hold. */
+      memcpy(expect + HEADER_BYTES + layout.refit_grids,
+             scratch + HEADER_BYTES + layout.refit_grids,
+             HK_AGX3_REFIT_GRID_COUNT * HK_AGX3_REFIT_GRID_BYTES);
+   }
    for (size_t i = 0; i < bytes; ++i) {
       if (scratch[i] != expect[i]) {
          check(false, "byte %zu of the scratch is 0x%02x, not 0x%02x", i,
@@ -1254,7 +1265,8 @@ main(void)
    }
    if (ctx.can_encode) {
       test_gen1_refit_grids(&ctx);
-      test_gen1_fused_prepare(&ctx);
+      test_gen1_prepare_writes(&ctx, true);
+      test_gen1_prepare_writes(&ctx, false);
    }
 
    finish(&ctx);
