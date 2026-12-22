@@ -561,7 +561,8 @@ check_cond(bool cond, const char *expr, int line)
 
 /* End-to-end submit-time lead_ts detachment across hk_render_pack_runs() and
  * hk_lead_ts_detach_submit(), including preserve_pack_load, pre_gfx ordering,
- * SIMULTANEOUS_USE immutability, and HK_LEAD_TS_DETACH=0 escape hatch. */
+ * SIMULTANEOUS_USE immutability, and kernels without
+ * DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS. */
 static void
 test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
 {
@@ -579,9 +580,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    };
 
    const uint64_t saved_features = dev->dev.params.features;
-   const bool saved_detach = dev->lead_ts_detach_enabled;
    dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   dev->lead_ts_detach_enabled = true;
 
    const uint16_t lead_mask = HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
    const struct agx_timestamp_req lead_req = {
@@ -686,8 +685,8 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       CHECK(v0->timestamp.vtx_end.handle == lead_req.handle &&
             v0->sync.lead_ts_defer);
 
-      /* Escape hatch (HK_LEAD_TS_DETACH=0): packs without detaching lead_ts. */
-      dev->lead_ts_detach_enabled = false;
+      /* Without COMPUTE_NO_QUERY_ACCESS: packs without detaching lead_ts. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       struct vk_queue_submit eff_off = {0};
       CHECK(hk_render_pack_runs(dev, &q, &submit, &eff_off));
       CHECK(eff_off.command_buffer_count == 2);
@@ -698,7 +697,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
          list_first_entry(&pkt_off->control_streams, struct hk_cs, node);
       CHECK(pcs_off->timestamp.vtx_end.handle == lead_req.handle &&
             (pcs_off->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
       cleanup_queue_rpack(&q);
       hk_queue_lead_ts_detach_free(&q);
@@ -812,8 +811,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    /* 2. Unpacked standalone / SIMULTANEOUS_USE heavy CBs via
-    *    hk_lead_ts_detach_submit(), submitted twice in one submit +
-    *    HK_LEAD_TS_DETACH=0 escape hatch. */
+    *    hk_lead_ts_detach_submit(), submitted twice in one submit. */
    {
       struct hk_cmd_buffer *cb_sim = new_cb(dev);
       cb_sim->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
@@ -847,12 +845,12 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       q.sync.exact_prior = true;
       q.ts_carrier_bo = &carrier;
 
-      /* Escape hatch: HK_LEAD_TS_DETACH=0 refuses detach. */
-      dev->lead_ts_detach_enabled = false;
+      /* A kernel without COMPUTE_NO_QUERY_ACCESS refuses detach. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       CHECK(!hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
-      /* Enabled: both occurrences of SIMULTANEOUS_USE CB detach independently
+      /* Supported: both occurrences of SIMULTANEOUS_USE CB detach independently
        * without mutating cb_sim. */
       CHECK(hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
       CHECK(eff.command_buffer_count == 2);
@@ -965,7 +963,6 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    dev->dev.params.features = saved_features;
-   dev->lead_ts_detach_enabled = saved_detach;
 }
 
 static struct hk_cmd_buffer *

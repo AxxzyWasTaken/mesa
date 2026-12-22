@@ -7261,17 +7261,10 @@ check_ts_aliases:
       recorded_sq_count[HK_SYNC_CDM] > stripped_total
          ? recorded_sq_count[HK_SYNC_CDM] - stripped_total
          : 0;
-   const bool empty_cdm_coalesce = dev->empty_cdm_coalesce_enabled;
-   const uint64_t min_absorb_cdm = dev->lead_ts_detach_enabled ? 1u : 2u;
    bool can_absorb_bare_cdm =
-      queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
-      (empty_cdm_coalesce
-          ? (remaining_streams >= 2 && remaining_cdm >= min_absorb_cdm &&
-             post_strip_command_count <= max_commands_per_submit(dev))
-          : (!stripped_total &&
-             recorded_sq_count[HK_SYNC_CDM] >= min_absorb_cdm &&
-             resolved_count >= 2 &&
-             command_count <= max_commands_per_submit(dev)));
+      queue->sync.exact_prior && !queue->sync.serialize &&
+      !dev->dev.is_virtio && remaining_streams >= 2 && remaining_cdm >= 1 &&
+      post_strip_command_count <= max_commands_per_submit(dev);
    if (can_absorb_bare_cdm &&
        (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
         !util_dynarray_resize(&queue->absorb_ts, struct hk_sync_absorbed_ts,
@@ -7727,9 +7720,7 @@ check_ts_aliases:
    if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    struct hk_sync_cdm_pre_state pre_cdm;
-   const bool capture_pre_cdm =
-      resolve && can_absorb_bare_cdm && dev->lead_ts_detach_enabled;
-   if (capture_pre_cdm)
+   if (resolve && can_absorb_bare_cdm)
       hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
@@ -7758,24 +7749,20 @@ check_ts_aliases:
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
       const struct hk_sync_absorb_opts absorb_opts = {
-         .allow_vdm_absorb = dev->lead_ts_detach_enabled,
+         .allow_vdm_absorb = true,
          .render_ts_copies =
-            empty_cdm_coalesce &&
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0,
          .compute_ts_copies =
-            empty_cdm_coalesce &&
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
-         .allow_aliased_carriers =
-            empty_cdm_coalesce && host_ts_alias_count > 0 && host_job != NULL,
+         .allow_aliased_carriers = host_ts_alias_count > 0 && host_job != NULL,
          .multi_channel_cdm =
             (dev->dev.params.features &
              DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) != 0,
-         .redirect_stamps = empty_cdm_coalesce,
-         .skip_mask =
-            (empty_cdm_coalesce && stripped_total) ? combined_strip_mask : NULL,
-         .pre_cdm = capture_pre_cdm ? &pre_cdm : NULL,
+         .redirect_stamps = true,
+         .skip_mask = stripped_total ? combined_strip_mask : NULL,
+         .pre_cdm = &pre_cdm,
       };
       absorbed_cdm = hk_sync_absorb_bare_stamp_carriers_ex(
          &queue->sync, cmds, submit->command_buffer_count, prepend_cdm, uts_cs,
@@ -7789,10 +7776,8 @@ check_ts_aliases:
          emitted_command_count -= absorbed_cdm;
          if (unlikely(anatomy)) {
             hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
-            if (empty_cdm_coalesce) {
-               hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
-                                     absorbed_cdm);
-            }
+            hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
+                                  absorbed_cdm);
          }
       }
    }
@@ -14504,14 +14489,12 @@ hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
 }
 
 static bool
-hk_render_pack_force_overflow_lead(const struct hk_device *dev,
-                                   const struct hk_queue *queue,
+hk_render_pack_force_overflow_lead(const struct hk_queue *queue,
                                    const struct hk_cs *cs,
                                    bool overflow_stamps_ok)
 {
-   return dev->lead_ts_detach_enabled && overflow_stamps_ok &&
-          !queue->sync.serialize && queue->sync.exact_prior &&
-          cs->sync.lead_ts_defer &&
+   return overflow_stamps_ok && !queue->sync.serialize &&
+          queue->sync.exact_prior && cs->sync.lead_ts_defer &&
           cs->stats.cmds >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
 }
 
@@ -14863,7 +14846,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
             if (bs->timestamp.vtx_end.handle) {
                const bool force_overflow_lead =
-                  hk_render_pack_force_overflow_lead(dev, queue, bs,
+                  hk_render_pack_force_overflow_lead(queue, bs,
                                                      overflow_stamps_ok);
                if (force_overflow_lead) {
                   extra_stamps++;
@@ -14961,11 +14944,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 
       if (run.real_count >= 2) {
          run.detach_lead_ts =
-            dev->lead_ts_detach_enabled && overflow_stamps_ok &&
-            !queue->sync.serialize && queue->sync.exact_prior &&
-            !run.first_multi && first->sync.lead_ts_defer &&
-            first->timestamp.vtx_end.handle && !first->oq_stamp[1].handle &&
-            !first->timestamp.start.handle &&
+            overflow_stamps_ok && !queue->sync.serialize &&
+            queue->sync.exact_prior && !run.first_multi &&
+            first->sync.lead_ts_defer && first->timestamp.vtx_end.handle &&
+            !first->oq_stamp[1].handle && !first->timestamp.start.handle &&
             total_draws >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
          run.pre_cap = (uint8_t)run_pre;
          run.post_cap = (uint8_t)run_post;
@@ -15447,12 +15429,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             drop_lead_ts = true;
          } else if (item->timestamp.vtx_end.handle) {
             force_overflow_lead =
-               added > 0 && hk_render_pack_force_overflow_lead(
-                               dev, queue, item,
-                               hk_render_pack_overflow_stamps_ok(dev));
+               added > 0 &&
+               hk_render_pack_force_overflow_lead(
+                  queue, item, hk_render_pack_overflow_stamps_ok(dev));
             if ((force_overflow_lead || pre_vtx_end.handle || detached_lead ||
                  pre_end.handle || n_stamps) &&
-                dev->lead_ts_detach_enabled && item->sync.lead_ts_defer)
+                item->sync.lead_ts_defer)
                drop_lead_ts = true;
          }
          ok = hk_render_pack_add_ex(&p->cmd, &p->cs, source, item, added == 0,
@@ -15859,11 +15841,11 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,
                          struct vk_queue_submit *effective)
 {
-   if (!dev || !queue || !submit || !effective || !submit->command_buffer_count ||
-       !dev->lead_ts_detach_enabled || submit->buffer_bind_count ||
+   if (!dev || !queue || !submit || !effective ||
+       !submit->command_buffer_count || submit->buffer_bind_count ||
        submit->image_bind_count || submit->image_opaque_bind_count ||
-       queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
-       !hk_queue_ts_carrier_allowed(&dev->dev) ||
+       queue->sync.serialize || !queue->sync.exact_prior ||
+       dev->dev.is_virtio || !hk_queue_ts_carrier_allowed(&dev->dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return false;
 

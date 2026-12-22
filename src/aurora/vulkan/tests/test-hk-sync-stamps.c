@@ -3345,8 +3345,8 @@ test_deferred_lead_ts_detach_and_vdm_absorb(void)
 /* Submit-time empty-CDM timestamp carrier coalescing (Rule A) and cross-CB
  * leading carrier absorption onto real compute/render work (Rule B) using
  * primary slots + kernel ts_end_copies[8]/ts_frag_end_copies[8], plus
- * monotonicity, SIMULTANEOUS_USE, skip_mask, and HK_EMPTY_CDM_COALESCE=0
- * revert guards. */
+ * monotonicity, SIMULTANEOUS_USE, skip_mask, and kernels without copy
+ * slots. */
 static void
 test_empty_cdm_ts_coalesce(void)
 {
@@ -3772,8 +3772,8 @@ test_empty_cdm_ts_coalesce(void)
    }
 
    /* 8. SIMULTANEOUS_USE CB re-submission stays 100% uncorrupted, skip_mask
-    *    works with host-stripped reset, and HK_EMPTY_CDM_COALESCE=0 revert
-    *    preserves #2677 single-slot VDM absorption without copies/Rule A. */
+    *    works with host-stripped reset, and a kernel without copy slots
+    *    keeps #2677 single-slot VDM absorption without copies/Rule A. */
    {
       struct hk_queue *q = new_queue(true);
       struct hk_cmd_buffer *cb_r = new_cmd(AGX_CHIP_G17P, true);
@@ -3877,7 +3877,7 @@ test_empty_cdm_ts_coalesce(void)
    }
 
    {
-      /* HK_EMPTY_CDM_COALESCE=0 revert:
+      /* Reduced options:
        * - opts == NULL disables VDM absorption and copies completely.
        * - minimal opts (.allow_vdm_absorb = true, no copies) preserves #2677
        *   single-slot VDM absorption without copies or Rule A coalescing. */
@@ -3897,12 +3897,12 @@ test_empty_cdm_ts_coalesce(void)
       uint32_t sq_cdm = 2;
       bool absorbed_mask[3] = {0};
       struct hk_sync_absorbed_ts absorbed_ts[3] = {0};
-      T("HK_EMPTY_CDM_COALESCE=0: resolve render + 2 bare carriers",
+      T("no options: resolve render + 2 bare carriers",
         hk_sync_resolve_submit_ex(q, cmds, 3, false, false, 0, resolved, NULL));
       unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
          &q->sync, cmds, 3, false, NULL, false, prior_base, &sq_cdm, resolved,
          3, absorbed_mask, absorbed_ts, NULL);
-      T("HK_EMPTY_CDM_COALESCE=0: opts=NULL leaves both bare carriers intact",
+      T("no options: opts=NULL leaves both bare carriers intact",
         absorbed == 0 && !absorbed_mask[1] && !absorbed_mask[2] && sq_cdm == 2 &&
         q->sync.submitted[HK_SYNC_CDM] == 2);
 
@@ -3910,7 +3910,7 @@ test_empty_cdm_ts_coalesce(void)
       struct hk_sync_cdm_pre_state pre_cdm;
       hk_sync_capture_cdm_pre_state(&q2->sync, &pre_cdm);
       uint32_t sq_cdm2 = 2;
-      T("HK_EMPTY_CDM_COALESCE=0 compat: resolve render + 2 bare carriers",
+      T("no copy slots: resolve render + 2 bare carriers",
         hk_sync_resolve_submit_ex(q2, cmds, 3, false, false, 0, resolved, NULL));
       const struct hk_sync_absorb_opts compat_opts = {
          .allow_vdm_absorb = true,
@@ -3919,7 +3919,7 @@ test_empty_cdm_ts_coalesce(void)
       unsigned abs_compat = hk_sync_absorb_bare_stamp_carriers_ex(
          &q2->sync, cmds, 3, false, NULL, false, prior_base, &sq_cdm2, resolved,
          3, absorbed_mask, absorbed_ts, &compat_opts);
-      T("HK_EMPTY_CDM_COALESCE=0 compat: preserves single-slot VDM absorb, leaves 2nd carrier",
+      T("no copy slots: preserves single-slot VDM absorb, leaves 2nd carrier",
         abs_compat == 1 && !absorbed_mask[0] && absorbed_mask[1] &&
         !absorbed_mask[2] && absorbed_ts[0].count == 1 &&
         same_slot(absorbed_ts[0].ts[0], query(83)) && sq_cdm2 == 1 &&
