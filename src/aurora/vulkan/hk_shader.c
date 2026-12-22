@@ -14573,13 +14573,13 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
    }
    /* Merging clamp-to-0 samples before variant selection may prevent
-    * hk_find_border_emulation from recognizing the enclosing branches.
-    * Defer to agx_optimize_nir while the native path is still available.
+    * hk_find_border_emulation from recognizing the enclosing branches, and one
+    * unrecognized sample keeps the emulation in the whole shader. Defer to
+    * agx_optimize_nir while the native path is still available.
     * Only a profitability hint, later promotion remains unconditional.
     */
    const bool defer_border_merge =
       lowered_border && nir->info.stage == MESA_SHADER_FRAGMENT &&
-      agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       !p_atomic_read(&hk_device_physical(dev)->border_emulation);
    if (!defer_border_merge && !nir->info.internal &&
        agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
