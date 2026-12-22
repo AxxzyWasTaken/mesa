@@ -2986,7 +2986,11 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
              !batch->tilebuffer_layout.spilled[rt] &&
              !(batch->resolve & rt_bit) &&
              ((batch->draw | batch->clear) & rt_bit) &&
-             !(rt == 0 && batch->key.resolve)) {
+             /* Without g17p_resolve_preserve the final program only writes
+              * the resolve target. A partial render must also store the
+              * samples, because the rest of the render reloads them. */
+             !(rt == 0 && batch->key.resolve &&
+               batch->g17p_resolve_preserve)) {
             has_discarded_rt = true;
             break;
          }

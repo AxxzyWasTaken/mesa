@@ -14349,10 +14349,13 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          batch->tilebuffer_layout.nr_samples > 1 &&
          (partial_render || !batch->key.resolve ||
           (agx_chip_native_agx3(dev->chip) && batch->g17p_resolve_preserve)),
+      /* A partial render always does both: a tile without geometry after it
+       * may never run the final program, which would then not write that
+       * tile of the resolve target. */
       .store_and_resolve =
-         agx_chip_native_agx3(dev->chip) && store && !partial_render &&
+         agx_chip_native_agx3(dev->chip) && store &&
          batch->tilebuffer_layout.nr_samples > 1 && batch->key.resolve &&
-         batch->g17p_resolve_preserve,
+         (partial_render || batch->g17p_resolve_preserve),
    };
 
    bool needs_textures_for_spilled_rts =

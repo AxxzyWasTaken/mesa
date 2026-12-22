@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "pipe/p_context.h"
@@ -417,6 +418,123 @@ check_disjoint_blit_merge(struct pipe_context *pipe)
    pipe_resource_reference(&dst, NULL);
 }
 
+static int (*submit)(struct agx_device *, struct drm_asahi_submit *,
+                     struct agx_submit_virt *);
+static struct drm_asahi_cmd_render msaa_render;
+static unsigned msaa_renders;
+
+static int
+capture_msaa_render(struct agx_device *dev, struct drm_asahi_submit *args,
+                    struct agx_submit_virt *virt)
+{
+   const uint8_t *data = (const uint8_t *)(uintptr_t)args->cmdbuf;
+   for (size_t at = 0;
+        at + sizeof(struct drm_asahi_cmd_header) <= args->cmdbuf_size;) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + at);
+      if (h->cmd_type == DRM_ASAHI_CMD_RENDER) {
+         struct drm_asahi_cmd_render render = {0};
+         memcpy(&render, h + 1, MIN2((size_t)h->size, sizeof(render)));
+         if (render.samples == 4) {
+            msaa_render = render;
+            ++msaa_renders;
+         }
+      }
+      at += sizeof(*h) + h->size;
+   }
+   return submit(dev, args, virt);
+}
+
+/* End-of-tile programs built so far that store the samples and resolve them */
+static unsigned
+store_and_resolve_programs(struct agx_context *ctx)
+{
+   unsigned count = 0;
+   hash_table_foreach(ctx->bg_eot.ht, entry) {
+      const struct agx_bg_eot_key *key = entry->key;
+      count += key->op[0] == AGX_EOT_STORE && key->tib.nr_samples == 4 &&
+               key->multisample_store && key->store_and_resolve;
+   }
+   return count;
+}
+
+/* A 4x image resolved by glBlitFramebuffer() and then invalidated. The final
+ * end-of-tile program writes only the resolved image, but a partial render
+ * must also store the samples, because the rest of the render reloads them. It
+ * must resolve too: tiles without later geometry may not run the final one.
+ */
+static void
+check_partial_store_after_invalidated_resolve(struct pipe_context *pipe)
+{
+   struct pipe_screen *screen = pipe->screen;
+   struct agx_context *ctx = agx_context(pipe);
+   struct agx_device *dev = agx_device(screen);
+   if (!agx_chip_native_agx3(dev->chip))
+      return;
+
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   struct pipe_resource *seed = screen->resource_create(screen, &templ);
+   struct pipe_resource *dst = screen->resource_create(screen, &templ);
+   templ.nr_samples = templ.nr_storage_samples = 4;
+   struct pipe_resource *ms = screen->resource_create(screen, &templ);
+   CHECK(seed && dst && ms);
+   agx_resource_set_valid(agx_resource(seed), 0);
+
+   const struct pipe_box box = {.width = 128, .height = 64, .depth = 1};
+   const struct pipe_framebuffer_state fb = {
+      .width = 128,
+      .height = 64,
+      .nr_cbufs = 1,
+      .cbufs[0] = {.texture = ms, .format = templ.format},
+   };
+   const union pipe_color_union color = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+   struct pipe_blit_info blit = {
+      .src = {.resource = seed, .format = templ.format, .box = box},
+      .dst = {.resource = ms, .format = templ.format, .box = box},
+      .mask = PIPE_MASK_RGBA,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+
+   pipe->flush(pipe, NULL, 0);
+   submit = dev->ops.submit;
+   dev->ops.submit = capture_msaa_render;
+
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->clear(pipe, PIPE_CLEAR_COLOR0, 0, 0, NULL, &color, 0.0, 0);
+   pipe->blit(pipe, &blit);
+   struct agx_batch *batch = agx_writer_get(ctx, agx_resource(ms)->bo->handle);
+   CHECK(batch && agx_batch_is_active(batch) && batch->draws);
+
+   blit.src.resource = ms;
+   blit.dst.resource = dst;
+   pipe->blit(pipe, &blit);
+   CHECK(agx_batch_is_active(batch) && batch->key.resolve == dst);
+   pipe->invalidate_resource(pipe, ms);
+   CHECK(!batch->g17p_resolve_preserve);
+   const unsigned both = store_and_resolve_programs(ctx);
+
+   pipe->flush(pipe, NULL, 0);
+   CHECK(msaa_renders == 1);
+   CHECK(msaa_render.partial_eot.usc != msaa_render.eot.usc);
+   CHECK(store_and_resolve_programs(ctx) == both + 1);
+
+   dev->ops.submit = submit;
+   struct pipe_framebuffer_state empty = {0};
+   pipe->set_framebuffer_state(pipe, &empty);
+   pipe_resource_reference(&seed, NULL);
+   pipe_resource_reference(&ms, NULL);
+   pipe_resource_reference(&dst, NULL);
+}
+
 int
 main(void)
 {
@@ -443,6 +561,7 @@ main(void)
    check_format(pipe, PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 1, 1);
    check_format(pipe, PIPE_FORMAT_R8G8B8X8_UNORM, 0, 1, 1);
    check_disjoint_blit_merge(pipe);
+   check_partial_store_after_invalidated_resolve(pipe);
 
    pipe->draw_vbo = draw;
    pipe->destroy(pipe);
