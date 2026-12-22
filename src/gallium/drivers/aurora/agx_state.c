@@ -3357,6 +3357,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
 
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(dev),
+      .graphics_kernel = nir->info.stage == MESA_SHADER_COMPUTE &&
+                         stage != MESA_SHADER_COMPUTE,
       .has_scratch = !secondary,
       /* Static TPS addresses on M5 CDM are 15-bit halfword offsets (64 KiB),
        * admitted when the kernel sizes primary scratch from

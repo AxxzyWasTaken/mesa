@@ -860,6 +860,12 @@ struct agx_shader_key {
     * u * (2/65535) - 1 (enabled per-application via driconf). */
    bool clamp_unorm16_unit_z_sqrt;
 
+   /* The compute kernel is a stage of a graphics pipeline, such as a vertex
+    * shader in front of a geometry shader. Another pipeline may compute the
+    * same positions in the same or a different stage, so leave out the
+    * optimizations that change the rounding of compute shaders only. */
+   bool graphics_kernel;
+
    /* G17P inline blending compiles a fragment program again with its colour
     * epilog inlined. The draw keeps loading the split main program's uniform
     * window, so promoted constants must sit where that program's rodata has
