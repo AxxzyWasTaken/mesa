@@ -2192,7 +2192,7 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    }
 
    agx_foreach_phi_in_block(succ, I) {
-      if (!I->dest[0].memory)
+      if (!I->dest[0].memory || I->src[s].type == AGX_INDEX_UNDEF)
          continue;
 
       agx_builder b =
@@ -2426,7 +2426,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
              */
             if (I->src[s].type != AGX_INDEX_NORMAL) {
                assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                      I->src[s].type == AGX_INDEX_UNIFORM);
+                      I->src[s].type == AGX_INDEX_UNIFORM ||
+                      I->src[s].type == AGX_INDEX_UNDEF);
 
                continue;
             }
@@ -3622,6 +3623,9 @@ compute_w_entry(struct spill_ctx *ctx)
          bool found = false;
 
          agx_index src = I->src[agx_predecessor_index(ctx->block, *pred)];
+         if (src.type == AGX_INDEX_UNDEF)
+            continue;
+
          if (src.type != AGX_INDEX_NORMAL) {
             n_needs_store++;
             continue;

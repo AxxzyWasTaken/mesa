@@ -169,6 +169,37 @@ TEST_F(SpillPhiSources, SpilledPhiKeepsImmediateSource)
    EXPECT_EQ(memory_writes(entry), 0u);
 }
 
+/* An edge that gives the phi no value writes nothing, whether the phi is
+ * spilled or stays in registers.
+ */
+TEST_F(SpillPhiSources, SpilledPhiKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_TRUE(phi->src[1].memory);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
+TEST_F(SpillPhiSources, PhiInRegistersKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), true);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_FALSE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_FALSE(phi->src[1].memory);
+   EXPECT_EQ(fills(then), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
 /* A uniform the program writes is read where the phi's value is defined, at
  * the start of the program, so it still goes to memory there.
  */

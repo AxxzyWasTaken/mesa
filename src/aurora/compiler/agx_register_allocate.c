@@ -2596,12 +2596,21 @@ pick_phi_edge_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * register of its first allocated member, which need not be where the incoming
  * values ended up, so this takes precedence over the web. Loop headers do not
  * know their back edge yet and keep following the web.
+ *
+ * An edge after which nothing reads the phi has an undef source, which agrees
+ * with any register.
  */
 static bool
 pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 {
-   if (I->op != AGX_OPCODE_PHI ||
-       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+   if (I->op != AGX_OPCODE_PHI)
+      return false;
+
+   bool unread_edge = false;
+   agx_foreach_src(I, s)
+      unread_edge |= I->src[s].type == AGX_INDEX_UNDEF;
+
+   if (!unread_edge && !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
@@ -3993,6 +4002,10 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          agx_index dest = phi->dest[0];
          agx_index src = phi->src[pred_index];
 
+         /* Nothing reads the phi after this edge, so leave it as it is */
+         if (src.type == AGX_INDEX_UNDEF)
+            continue;
+
          if (src.type == AGX_INDEX_IMMEDIATE)
             src.size = dest.size;
 
@@ -4049,7 +4062,7 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
                continue;
 
             bool touched = false;
-            for (unsigned j = 0; j < nr_phi && !touched; ++j) {
+            for (unsigned j = 0; j < i && !touched; ++j) {
                const unsigned w = agx_size_align_16(copies[j].src.size);
                if (!copies[j].dest_mem && copies[j].dest < reg + 2 &&
                    copies[j].dest + w > reg)
@@ -4067,7 +4080,7 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          }
       }
 
-      agx_emit_parallel_copies_temp(&b, copies, nr_phi, temp);
+      agx_emit_parallel_copies_temp(&b, copies, i, temp);
 
       if (copies != stack_copies)
          free(copies);

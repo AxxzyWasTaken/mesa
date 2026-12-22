@@ -12177,12 +12177,17 @@ agx_emit_phi_deferred(agx_context *ctx, agx_block *block, agx_instr *I)
    /* Guaranteed by lower_phis_to_scalar */
    assert(phi->def.num_components == 1);
 
+   /* Set by agx_nir_mark_unobserved_phi_srcs() */
+   unsigned unobserved = phi->instr.pass_flags;
+
    nir_foreach_phi_src(src, phi) {
       agx_block *pred = agx_from_nir_block(ctx, src->pred);
       unsigned i = agx_predecessor_index(block, pred);
       assert(i < I->nr_srcs);
 
-      I->src[i] = agx_src_index(&src->src);
+      I->src[i] = (unobserved & 1) ? agx_undef(I->dest[0].size)
+                                   : agx_src_index(&src->src);
+      unobserved >>= 1;
    }
 }
 
@@ -15843,6 +15848,15 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
                                   loop_nir_opts, fast_compile);
    }
 
+   /* Everything below weighs the register demand of loops, so first drop the
+    * values they carry that no path reads. */
+   bool unobserved = false;
+   NIR_PASS(unobserved, nir, agx_nir_opt_unobserved_phis);
+   if (unobserved) {
+      NIR_PASS(_, nir, nir_opt_remove_phis);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Eliminate tautological monotonic bit-insert guards, collapse top-2 min
     * (argmin2) loop recurrences, and rewrite single-workgroup shared-memory
     * indirect bitonic sorts into key-memoized + subgroup-shuffle passes before
@@ -17409,7 +17423,11 @@ agx_remove_unreachable_block(agx_block *block)
          /* This might cause phis to become trivial. Lower 1-source phis to
           * moves and let copyprop take it from here.
           */
-         if (phi->nr_srcs == 1) {
+         if (phi->nr_srcs == 1 && phi->src[0].type == AGX_INDEX_UNDEF) {
+            phi->op = AGX_OPCODE_MOV_IMM;
+            phi->nr_srcs = 0;
+            phi->imm = 0;
+         } else if (phi->nr_srcs == 1) {
             phi->op = AGX_OPCODE_MOV;
          }
       }
@@ -22638,6 +22656,7 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
       if (moved_cond)
          nir_index_instrs(impl);
    }
+   agx_nir_mark_unobserved_phi_srcs(impl);
    emit_cf_list(ctx, &impl->body);
    if (ctx->unsupported_instruction) {
       agx_set_refusal(ctx, "unsupported instruction", __LINE__);
