@@ -2198,6 +2198,13 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
    if (key->run_zs_tests && !b->shader->info.fs.uses_discard) {
       nir_def *all = nir_imm_intN_t(b, 0xff, 16);
       nir_sample_mask_agx(b, all, all);
+      /* Running Z/S tests with an all-live mask ahead of a later shader part
+       * discard commits punch-through visibility to ISP HSR before the discard
+       * executes, which drops prior tile color on discarded samples under
+       * AGX_PASS_TYPE_PUNCH_THROUGH. Mark the prolog as reading the tilebuffer
+       * so agx_fast_link() keeps the linked program TRANSLUCENT_PUNCH_THROUGH
+       * and prevents partial-MRT HSR promotion back to PUNCH_THROUGH. */
+      b->shader->info.fs.uses_fbfetch_output = true;
    }
 
    /* Then, lower the prolog */

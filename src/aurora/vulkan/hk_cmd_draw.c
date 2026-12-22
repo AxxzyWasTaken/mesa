@@ -19467,6 +19467,70 @@ hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
 }
 
 static bool
+hk_g17p_draw_reads_tib_for_early_reject(const struct hk_shader *fs,
+                                        const struct hk_fs_link_inputs *in)
+{
+   const struct vk_dynamic_graphics_state *dyn = in->dyn;
+
+   if (fs->b.info.reads_tib)
+      return true;
+
+   if (in->color_att_count == 0 || !in->color_formats)
+      return false;
+
+   const bool logic_op_reads =
+      dyn->cb.logic_op_enable && hk_logic_op_reads_dst(dyn->cb.logic_op);
+
+   for (uint32_t i = 0; i < in->color_att_count; i++) {
+      if (!(in->active_color_mask & BITFIELD_BIT(i)))
+         continue;
+
+      const VkFormat format = *(const VkFormat *)(
+         (const uint8_t *)in->color_formats + i * in->color_formats_stride);
+      if (format == VK_FORMAT_UNDEFINED)
+         continue;
+
+      const int map = dyn->cal.color_map[i];
+      const int loc = map == MESA_VK_ATTACHMENT_UNUSED ? -1 : map;
+      if (loc < 0)
+         continue;
+
+      const unsigned src = fs->info.fs.epilog_key.broadcast_rt0 ? 0 : loc;
+      if (!(fs->info.fs.epilog_key.loc_written & BITFIELD_BIT(src)))
+         continue;
+
+      const struct vk_color_blend_attachment_state *cb =
+         &dyn->cb.attachments[i];
+      const bool write_enable = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+      const unsigned write_mask = write_enable ? cb->write_mask : 0;
+      if (write_mask == 0)
+         continue;
+
+      const enum pipe_format pfmt = hk_format_to_pipe_format(format);
+      if (pfmt == PIPE_FORMAT_NONE)
+         continue;
+
+      const struct util_format_description *desc = util_format_description(pfmt);
+      const bool colormask_full = util_format_colormask_full(desc, write_mask);
+      const bool has_alpha = util_format_has_alpha(pfmt);
+      const bool is_pure_integer = util_format_is_pure_integer(pfmt);
+
+      if (dyn->cb.logic_op_enable && !util_format_is_float(pfmt) &&
+          !util_format_is_srgb(pfmt)) {
+         if (!colormask_full || logic_op_reads)
+            return true;
+         continue;
+      }
+
+      if (hk_blend_attachment_reads_dst(cb, write_mask, colormask_full,
+                                        has_alpha, is_pure_integer))
+         return true;
+   }
+
+   return false;
+}
+
+static bool
 hk_g17p_read_only_early_reject_in(const struct hk_device *dev,
                                   const struct hk_shader *fs,
                                   const struct hk_fs_link_inputs *in,
@@ -19476,13 +19540,22 @@ hk_g17p_read_only_early_reject_in(const struct hk_device *dev,
 
    /* Moving a test ahead of a discard is unobservable only when neither the
     * test nor the skipped fragment has a side effect. The all-live prolog
-    * also must not inherit an API-mask or cull-distance kill. */
+    * also must not inherit an API-mask or cull-distance kill.
+    *
+    * Do not move the test into the prolog for unblended PUNCH_THROUGH draws:
+    * an all-live testing MOVMSK commits punch-through HSR visibility before
+    * the main shader discards, dropping prior tile color on discarded samples,
+    * while forcing TRANSLUCENT_PUNCH_THROUGH would give up HSR (and hardware
+    * early-Z already rejects depth-occluded PUNCH_THROUGH fragments). Only run
+    * the early-reject prolog when the draw already reads the tilebuffer and
+    * uses TRANSLUCENT_PUNCH_THROUGH. */
    return hk_g17p_fs_may_read_only_early_reject(dev, fs) &&
           samples == 1 &&
           hk_g17p_ds_allows_read_only_early_reject(&dyn->ds,
                                                    in->depth_attachment,
                                                    in->stencil_attachment) &&
-          !in->occlusion && !in->statistics && !prolog_discards;
+          !in->occlusion && !in->statistics && !prolog_discards &&
+          hk_g17p_draw_reads_tib_for_early_reject(fs, in);
 }
 
 static struct hk_fs_link_inputs
@@ -21436,13 +21509,19 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool fs_stats_enabled = hk_stat_enabled(hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT));
 
-   if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
+   if (fs_dirty || !gfx->fast_link_fs.valid ||
+       IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
        IS_DIRTY(MS_RASTERIZATION_SAMPLES) || IS_DIRTY(MS_SAMPLE_MASK) ||
        IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        IS_DIRTY(DS_DEPTH_BOUNDS_TEST_ENABLE) ||
        IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(DS_STENCIL_OP) ||
        IS_DIRTY(DS_STENCIL_WRITE_MASK) ||
+       IS_DIRTY(CB_LOGIC_OP) || IS_DIRTY(CB_LOGIC_OP_ENABLE) ||
+       IS_DIRTY(CB_WRITE_MASKS) || IS_DIRTY(CB_COLOR_WRITE_ENABLES) ||
+       IS_DIRTY(CB_ATTACHMENT_COUNT) || IS_DIRTY(CB_BLEND_ENABLES) ||
+       IS_DIRTY(CB_BLEND_EQUATIONS) || IS_DIRTY(CB_BLEND_ADVANCED) ||
+       IS_DIRTY(COLOR_ATTACHMENT_MAP) ||
        (gfx->dirty & HK_DIRTY_OCCLUSION) || hk_root_dirty(desc)) {
       /* The main shader must not run tests if another linked part will. */
       bool nontrivial_force_early =

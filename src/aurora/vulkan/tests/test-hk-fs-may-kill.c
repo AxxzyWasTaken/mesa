@@ -2927,6 +2927,11 @@ check_agx2_early_reject(enum agx_chip chip)
       b.shader->info.internal = false;
       nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
       nir_demote_if(&b, nir_flt_imm(&b, x, 16.0f));
+      nir_store_output(&b, nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 0.5f),
+                       nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0,
+                       .io_semantics.num_slots = 1,
+                       .src_type = nir_type_float32);
       b.shader->info.io_lowered = true;
       hk_preprocess_nir_internal(dev->vk.physical, b.shader);
       nir_shader_gather_info(b.shader, b.impl);
@@ -2952,17 +2957,88 @@ check_agx2_early_reject(enum agx_chip chip)
       CHECK(!main->info.fs.static_tests);
       CHECK(hk_g17p_fs_may_read_only_early_reject(dev, main));
 
+      VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
       struct vk_dynamic_graphics_state dyn = {
          .ms = {.rasterization_samples = 1, .sample_mask = 1},
          .ds = ds,
+         .cb = {
+            .color_write_enables = 1,
+            .attachments[0] = {
+               .blend_enable = false,
+               .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+               .dst_color_blend_factor = VK_BLEND_FACTOR_ZERO,
+               .color_blend_op = VK_BLEND_OP_ADD,
+               .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+               .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+               .alpha_blend_op = VK_BLEND_OP_ADD,
+               .write_mask = 0xf,
+            },
+         },
+         .cal.color_map[0] = 0,
       };
       struct hk_fs_link_inputs in = {
          .dyn = &dyn,
+         .color_formats = &color_fmt,
+         .color_formats_stride = sizeof(color_fmt),
+         .color_att_count = 1,
+         .active_color_mask = 1,
          .depth_attachment = true,
       };
+      /* Unblended full-write-mask PUNCH_THROUGH must not run prolog early-Z/S
+       * reject (keeps HSR and avoids losing prior tile color on discard). */
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+
+      /* Trivial no-op blend (ONE, ZERO, ADD) stays PUNCH_THROUGH as well. */
+      dyn.cb.attachments[0].blend_enable = true;
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+
+      /* Real alpha blend reads TIB -> TRANSLUCENT_PUNCH_THROUGH -> allowed. */
+      dyn.cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+      dyn.cb.attachments[0].dst_color_blend_factor =
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
       CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
       CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 4, false));
       CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, true));
+
+      /* Partial color write mask on unblended RT also reads TIB -> allowed. */
+      dyn.cb.attachments[0].blend_enable = false;
+      dyn.cb.attachments[0].write_mask = 0x7;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].write_mask = 0xf;
+
+      /* Reading logic op (XOR) reads TIB -> allowed; COPY does not. */
+      dyn.cb.logic_op_enable = true;
+      dyn.cb.logic_op = VK_LOGIC_OP_COPY;
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.logic_op = VK_LOGIC_OP_XOR;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.logic_op_enable = false;
+
+      /* Stencil-only read-only reject follows the same TIB-read rule. */
+      dyn.ds.depth.test_enable = false;
+      dyn.ds.stencil.test_enable = true;
+      dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
+      dyn.ds.stencil.back.op.compare = VK_COMPARE_OP_EQUAL;
+      in.depth_attachment = false;
+      in.stencil_attachment = true;
+      CHECK(!hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+      dyn.cb.attachments[0].blend_enable = true;
+      CHECK(hk_g17p_read_only_early_reject_in(dev, main, &in, 1, false));
+
+      /* Read-only early-reject prolog itself marks uses_fbfetch_output so the
+       * linker keeps TRANSLUCENT_PUNCH_THROUGH and blocks HSR promotion. */
+      {
+         nir_builder pb = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "early_reject_prolog");
+         struct agx_fs_prolog_key pkey = {
+            .api_sample_mask = 0xff,
+            .run_zs_tests = true,
+            .nr_samples = 1,
+         };
+         agx_nir_fs_prolog(&pb, &pkey);
+         CHECK(pb.shader->info.fs.uses_fbfetch_output);
+         ralloc_free(pb.shader);
+      }
       hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
    }
 
@@ -3017,6 +3093,9 @@ main(void)
    check_abs_product();
    check_agx2_early_reject(AGX_CHIP_G13G);
    check_agx2_early_reject(AGX_CHIP_G14G);
+   check_agx2_early_reject(AGX_CHIP_G16G);
+   check_agx2_early_reject(AGX_CHIP_G17P);
+   check_agx2_early_reject(AGX_CHIP_G17G);
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);
