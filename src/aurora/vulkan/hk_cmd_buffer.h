@@ -2947,8 +2947,9 @@ struct hk_cs {
 
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
-    * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
-    * own (hk_cdm_cache_flush()). A patch site written later
+    * flushes hk_cdm_visibility_flush() asks for, those before a store the
+    * host polls included (hk_cdm_publish_flush()), and on M5 also the
+    * driver's own (hk_cdm_cache_flush()). A patch site written later
     * (struct hk_alias_site) does not move it. */
    void *memory_flush_end;
 
@@ -9187,6 +9188,18 @@ void brl_discard_init_record(struct hk_cmd_buffer *cmd,
  * ensures space for one barrier record. */
 void hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs,
                              bool memory);
+
+/* The flush before a store that tells the host to read memory earlier work
+ * in the stream wrote: a query's availability, or an event. The host polls
+ * that store while the submission is still running, so nothing but this
+ * flush makes the memory visible to it. Ordering is not enough: a strong
+ * flush without memory scope leaves the results in the GPU's caches, and the
+ * host sees the store before them. */
+static inline void
+hk_cdm_publish_flush(struct hk_device *dev, struct hk_cs *cs)
+{
+   hk_cdm_visibility_flush(dev, cs, true);
+}
 
 /* The AGX3 strong flush record hk_cdm_visibility_flush(dev, cs, memory)
  * appends, for a stream the driver builds outside a command buffer. False

@@ -291,7 +291,7 @@ hk_cmd_write_as_properties_batch(
       if (!cs)
          return;
       hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_publish_flush(dev, cs);
 
       /* Acceleration-structure property pools have no kernel timestamp
        * binding (pool->handle), so publishing availability touches nothing the
@@ -517,7 +517,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    if (need_flush)
-      hk_cdm_cache_flush(dev, cs);
+      hk_cdm_publish_flush(dev, cs);
 
    perf_debug(cmd, "Queued writes");
 
@@ -717,7 +717,7 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
     * dEQP-VK.query_pool.occlusion_query.get_results_conservative_size_64_wait_query_without_availability_draw_triangles_discard
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   hk_cdm_cache_flush(dev, cs);
+   hk_cdm_publish_flush(dev, cs);
 
    perf_debug(cmd, "Queued write");
    if (agx_chip_native_agx3(dev->dev.chip)) {
@@ -742,7 +742,7 @@ hk_queue_write_pre_gfx(struct hk_cmd_buffer *cmd, uint64_t address,
 
    /* Make the producers' counters visible before the availability word, as
     * hk_queue_write() does. */
-   hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
+   hk_cdm_publish_flush(hk_cmd_buffer_device(cmd), cs);
    libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, address,
                     value);
 }
@@ -1055,8 +1055,9 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* Use the same indexed batch as AGX2. The hardware counter heap is not
     * necessarily contiguous, so the kernel follows the pool's u16 remap.
     * Publishing availability is a separate operation when synthesizing
-    * multiview results: the helper's strong barrier makes every zero report
-    * visible before the following availability store. */
+    * multiview results: the helper's strong barrier, given memory scope
+    * below, makes every zero report visible before the following
+    * availability store. */
    const bool publish_available =
       set_available && hk_has_available(pool) &&
       hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift);
@@ -1135,6 +1136,8 @@ emit_zero_queries_g17p(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    }
 
    if (publish_available) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_publish_flush(dev, cs);
       hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs,
          hk_query_available_addr(pool, first_index),
          (uint64_t)num_queries * hk_query_available_size(pool), 1);

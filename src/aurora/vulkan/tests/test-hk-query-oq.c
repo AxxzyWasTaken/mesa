@@ -437,13 +437,14 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    (void)cs;
 }
 
+/* Only an event write flushes here, with memory scope: the host polls it. */
 void
 hk_cdm_visibility_flush(struct hk_device *dev, struct hk_cs *cs, bool memory)
 {
    (void)dev;
    (void)cs;
-   (void)memory;
-   abort();
+   if (!memory)
+      abort();
 }
 
 void

@@ -1116,7 +1116,8 @@ void
 hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
 {
    /* The driver's own flushes keep the memory scope M5 always gave them;
-    * application dependencies ask for it (hk_cdm_visibility_flush()). */
+    * application dependencies (hk_cdm_visibility_flush()) and stores the
+    * host polls (hk_cdm_publish_flush()) ask for it. */
    hk_cdm_flush(dev, cs, agx_chip_g17_m5(dev->dev.chip));
 }
 

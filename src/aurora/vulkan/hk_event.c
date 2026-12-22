@@ -306,7 +306,7 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
          if (agx_chip_native_agx3(dev->dev.chip)) {
             /* Clear/write all 64 bits in a single dispatch so a reset wipes any
              * upper bits left by an earlier 64-bit retirement timestamp. */
-            hk_cdm_cache_flush(dev, cs);
+            hk_cdm_publish_flush(dev, cs);
             hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs, event->addr,
                                    HK_EVENT_SLOT_SIZE, set ? 1 : 0);
             struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
