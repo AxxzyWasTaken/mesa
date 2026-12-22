@@ -19,6 +19,7 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_agx3c_acceleration_structure.h"
@@ -4665,6 +4666,71 @@ test_fs2cs_deferred_att_barrier_for_chip(enum agx_chip chip, unsigned arch_gen)
    DEFER();
    assert(!f.cs.app_dispatch_end);
    assert(!fs2cs_join(&f, &render, false));
+
+   /* 11. The same dependency inside a render pass orders what the pass does
+    *     next, which is not a pass that joins the stream: it flushes. */
+   RESET();
+   DEFER();
+   f.cmd.sync.in_pass = true;
+   hk_CmdPipelineBarrier2(cb, &att_dep);
+   f.cmd.sync.in_pass = false;
+   assert(FLUSHED());
+
+   /* 12. An event may carry the dependency on to any later wait, and a wait
+    *     may chain from it. */
+   struct hk_event event = {.addr = 0x100000};
+   vk_object_base_init(&f.dev.vk, &event.base, VK_OBJECT_TYPE_EVENT);
+   RESET();
+   DEFER();
+   /* Record the dependency only, not the write of the event's status. */
+   static uint8_t event_stream[0x8000];
+   f.cmd.uploader.streams.map = event_stream;
+   f.cmd.uploader.streams.base = UINT64_C(0x200000);
+   f.cmd.uploader.streams.capacity = sizeof(event_stream);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cmd.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   hk_CmdSetEvent2(cb, hk_event_to_handle(&event), &att_dep);
+   f.cmd.vk.record_result = VK_SUCCESS;
+   assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end);
+   assert(!f.cs.pending_att_flush);
+   list_del(&f.cs.node);
+   destroy_all_control_streams(&f.cmd);
+   memset(&f.cmd.uploader.streams, 0, sizeof(f.cmd.uploader.streams));
+   f.cmd.current_cs.cs = &f.cs;
+
+   RESET();
+   DEFER();
+   hk_CmdWaitEvents2(cb, 0, NULL, NULL);
+   assert(FLUSHED());
+
+   /* 13. A stream another one was appended to holds launches this stream's
+    *     state does not describe: no deferral until a strong flush. */
+   RESET();
+   struct hk_cs tail = f.cs;
+   uint8_t tail_stream[AGX3_CDM_BARRIER_SIZE] = {0};
+   tail.start = tail_stream;
+   tail.current = tail_stream + sizeof(tail_stream);
+   tail.end = tail.current;
+   tail.weak_barrier_end = tail.current;
+   tail.strong_flush_end = NULL;
+   tail.app_dispatch_end = NULL;
+   assert(hk_cs_merge_cdm_until(&f.cs, &tail, tail.current));
+   assert(f.cs.unflushed_cut && !f.cs.pending_att_flush);
+   f.cs.stats.flushes = 0;
+   hk_CmdPipelineBarrier2(cb, &att_dep);
+   assert(FLUSHED() && !f.cs.unflushed_cut);
+
+   /* 14. Memory that gets a second address after the deferral, which the
+    *     comparison of addresses cannot see: the next pass flushes. */
+   RESET();
+   DEFER();
+   f.dev.host_alias.dynamic = true;
+   f.cmd.state.touches_alias_fd = true;
+   assert(hk_cmd_alias_scope(&f.cmd));
+   assert(!fs2cs_join(&f, &render, false));
+   assert(f.cs.stats.flushes == 1 && !f.cs.pending_att_flush);
+   f.dev.host_alias.dynamic = false;
+   f.cmd.state.touches_alias_fd = false;
 
 #undef FLUSHED
 #undef DEFER
