@@ -1612,7 +1612,7 @@ void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch(const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
-                                    bool same_op_only, bool allow_array);
+                                    bool same_op_only);
 const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
                                            const agx_instr *sample,
                                            bool allow_interleaved);

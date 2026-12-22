@@ -1990,9 +1990,11 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf_ms && ms_idx &&
               !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
-      /* Check the saturated sample index (and on Gen9, non-zero array layer)
-       * against the view bounds so hardware never fetches an invalid sample
-       * or clamped layer and robustImageAccess2 returns zero / alpha one. */
+      /* Check the saturated sample index (and on Gen9, spatial X/Y and
+       * non-zero array layer, since Gen9 clamps out-of-range 2D-MS spatial
+       * coordinates instead of returning zero) against the view bounds so
+       * hardware never fetches an invalid sample or clamped texel/layer and
+       * robustImageAccess2 returns zero / alpha one. */
       g17p_txf_handled = true;
       nir_def *sample = nir_u2u32(b, ms_idx);
       nir_def *samples = nir_build_texture_query(
@@ -2002,12 +2004,19 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
          gen9 && tex->is_array &&
          !nir_scalar_is_zero(
             nir_scalar_resolved(coord, tex->coord_components - 1));
-      if (check_layer) {
-         const unsigned lc = tex->coord_components - 1;
+      if (gen9) {
          nir_def *size = txf_texture_size(b, tex);
-         g17p_txf_oob = nir_ior(
-            b, g17p_txf_oob,
-            nir_uge(b, nir_channel(b, coord, lc), nir_channel(b, size, lc)));
+         nir_def *oob_xy = nir_ior(
+            b, nir_uge(b, nir_channel(b, coord, 0), nir_channel(b, size, 0)),
+            nir_uge(b, nir_channel(b, coord, 1), nir_channel(b, size, 1)));
+         g17p_txf_oob = nir_ior(b, g17p_txf_oob, oob_xy);
+         if (check_layer) {
+            const unsigned lc = tex->coord_components - 1;
+            g17p_txf_oob = nir_ior(
+               b, g17p_txf_oob,
+               nir_uge(b, nir_channel(b, coord, lc),
+                       nir_channel(b, size, lc)));
+         }
       }
       if (g17p_txf_zero_oob)
          g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);

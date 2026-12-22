@@ -1749,23 +1749,30 @@ agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
  *
  *   - G17P (J700 / A18 Pro, Gen9 HAL200): verified on bare metal with
  *     robustness/robustness2, image_robustness, and texelFetch Vulkan CTS
- *     suites (14,876/14,876 PASS). Spatial coordinates return zero with
- *     missing-alpha one in hardware; out-of-range array layers clamp to the
- *     view's last layer on Gen9, so NIR retains the layer bounds check for
- *     non-zero array layers on Gen9 while Gen10 bounds layers in hardware.
+ *     suites (14,876/14,876 PASS). Spatial coordinates for non-MSAA fetches
+ *     return zero with missing-alpha one in hardware; out-of-range array
+ *     layers clamp to the view's last layer on Gen9, so NIR retains the
+ *     layer bounds check for non-zero array layers on Gen9 while Gen10 bounds
+ *     layers in hardware.
+ *   - G16G (J773g / M4, Gen9 HAL200): verified on bare metal with
+ *     robustness/robustness2, image_robustness, and texelFetch Vulkan CTS
+ *     suites (19,824/19,824 PASS) plus an 81-case out-of-range probe (1D,
+ *     1D-array, 2D, linear 2D, 2D-array, 3D, 2D-MS, restricted mip/layer
+ *     views, custom swizzles, null descriptors, missing alpha, wide
+ *     layer/LOD/sample). Non-MSAA spatial fetches match G17P; 2D-MS spatial
+ *     coordinates clamp to the edge texel on Gen9, so NIR retains the spatial
+ *     X/Y check on Gen9 txf_ms alongside the sample and layer checks.
  *
  * Enabled across all Gen10 descriptor parts (M5 G17G/S/C/D and M6 G18G) and
- * Gen9 native parts without explicit robust image bounds (G17P: A18 Pro,
- * M4 Pro, M4 Max). Earlier Gen9 parts (G15, G16) keep software bounds via
- * agx_chip_explicit_robust_image_bounds().
+ * all Gen9 native AGX3 parts (G15, G16, G17P). Storage image accesses on
+ * G15/G16 keep their software bounds via agx_chip_explicit_robust_image_bounds().
  */
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 {
    return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10 ||
           (agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_9 &&
-           agx_chip_native_agx3(chip) &&
-           !agx_chip_explicit_robust_image_bounds(chip));
+           agx_chip_native_agx3(chip));
 }
 
 /*

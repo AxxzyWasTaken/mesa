@@ -217,9 +217,9 @@ static bool m5_plain_array_sample(const agx_instr *I);
 
 const agx_instr *
 agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
-                   bool allow_samples, bool same_op_only, bool allow_array)
+                   bool allow_samples, bool same_op_only)
 {
-   if (!m5_plain_fetch(fetch, allow_array))
+   if (!m5_plain_fetch(fetch, true))
       return NULL;
 
    /* Immediate levels live in each fetch, outside the shared bank. */
@@ -237,7 +237,7 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
           I->op == AGX_OPCODE_IMAGE_LOAD) {
-         if (!m5_plain_fetch(I, allow_array))
+         if (!m5_plain_fetch(I, true))
             return NULL;
          if ((!same_op_only || I->op == fetch->op) &&
              same_staging_coords(fetch, I))
@@ -249,8 +249,7 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
          continue;
       }
       if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if ((m5_xy_sample(I, false, true) ||
-              (allow_array && m5_plain_array_sample(I))) &&
+         if ((m5_xy_sample(I, false, true) || m5_plain_array_sample(I)) &&
              ++intervening_tex < 4)
             continue;
          return NULL;

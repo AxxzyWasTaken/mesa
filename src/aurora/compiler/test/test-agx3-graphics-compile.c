@@ -6468,9 +6468,10 @@ test_gen9_hw_txf_bounds(void)
     * 1: 2D array lod=0, static layer=0 -> no descriptor loads or bcsels.
     * 2: 2D array lod=0, runtime layer -> layer check + bcsel + umin 65535.
     * 3: 2D runtime lod -> levels check + bcsel.
-    * 4: 2D_MS_ARRAY runtime sample & layer -> sample + layer checks + bcsels. */
-   for (unsigned mode = 0; mode < 5; ++mode) {
-      const bool is_ms = mode == 4;
+    * 4: 2D_MS_ARRAY runtime sample & layer -> sample + spatial + layer checks.
+    * 5: 2D_MS non-array -> sample + spatial X/Y checks + bcsels. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      const bool is_ms = mode == 4 || mode == 5;
       const bool is_array = mode == 1 || mode == 2 || mode == 4;
       const bool runtime = mode == 3 || mode == 4;
       nir_shader *nir =
@@ -6497,7 +6498,7 @@ test_gen9_hw_txf_bounds(void)
       agx_nir_lower_texture_with_buffer_metadata(
          nir, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
 
-      unsigned fetches = 0, bcsels = 0, desc_loads = 0;
+      unsigned fetches = 0, bcsels = 0, uges = 0, desc_loads = 0;
       nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex) {
@@ -6506,8 +6507,11 @@ test_gen9_hw_txf_bounds(void)
                    nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0)
                   fetches++;
             } else if (instr->type == nir_instr_type_alu) {
-               if (nir_instr_as_alu(instr)->op == nir_op_bcsel)
+               const nir_op op = nir_instr_as_alu(instr)->op;
+               if (op == nir_op_bcsel)
                   bcsels++;
+               else if (op == nir_op_uge)
+                  uges++;
             } else if (instr->type == nir_instr_type_intrinsic) {
                if (nir_instr_as_intrinsic(instr)->intrinsic ==
                    nir_intrinsic_load_global_constant)
@@ -6519,7 +6523,8 @@ test_gen9_hw_txf_bounds(void)
       const bool ok =
          (mode == 0 || mode == 1)
             ? (fetches == 1 && bcsels == 0 && desc_loads == 0)
-            : (fetches == 1 && bcsels >= 2 && desc_loads > 0);
+            : (fetches == 1 && bcsels >= 2 && desc_loads > 0 &&
+               (!is_ms || uges >= (is_array ? 4 : 3)));
       ralloc_free(nir);
       if (!ok)
          return false;
