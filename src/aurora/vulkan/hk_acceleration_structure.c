@@ -1094,8 +1094,10 @@ hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
 {
    if (args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES)
       return HK_AGX3_PLAN_FUSED_GROUP_SIZE;
+   /* Phase 4 also clears a TLAS's pointer per instance. */
    if (phase == 4)
-      return 1;
+      return args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                ? args->leaf_bound : 1;
    if (phase == HK_AGX3_PLAN_COLLAPSE &&
        !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
       return 0;
@@ -1242,7 +1244,6 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    uint32_t step_batch_env_count[2] = {0, 0};
    bool any_unfused = false;
    uint32_t collapse_mask = 0; /* plan stages with a collapse phase */
-   bool any_need_step_barrier = false;
    for (uint32_t i = 0; i < count; ++i) {
       const struct hk_agx3_plan_args *args = &items[i].plan;
       const bool instances =
@@ -1251,11 +1252,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       any_unfused |= !fused;
       if (!fused && hk_agx3_plan_threads(args, HK_AGX3_PLAN_COLLAPSE))
          collapse_mask |= 1u << hk_agx3_plan_stage(args);
-      any_need_step_barrier |= instances && !fused;
-      if (instances && !fused)
-         needed_mask |= 1u << STAGE_ENVELOPE;
-      else
-         step_batch_env_count[instances ? 0 : 1]++;
+      step_batch_env_count[instances ? 0 : 1]++;
       plan_count[hk_agx3_plan_stage(args)]++;
       plan_groups[hk_agx3_plan_stage(args)] +=
          DIV_ROUND_UP(hk_agx3_plan_threads(args, 0), 64);
@@ -1407,10 +1404,10 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          0, 1, need_indirect ? &barrier : &compute_barrier, 0, NULL, 0, NULL);
    }
 
-   /* Large TLAS builds still rely on the envelope pass to clear the instance
-    * pointer table before node encoding writes active entries. BLAS/AABB
-    * builds and fused small TLAS builds (whose planner already cleared the
-    * table) write disjoint regions and overlap envelope with node encoding. */
+   /* Planning cleared the instance pointer table of a TLAS, and its last
+    * barrier orders that before node encoding writes the active entries. So
+    * the envelope and the nodes of a build write disjoint regions, and no
+    * build needs a barrier between them. */
    for (unsigned step = 0; step < 2; ++step) {
       if (batch_env_step[step]) {
          const uint32_t n = step_batch_env_count[step];
@@ -1424,9 +1421,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
             const struct hk_agx3_plan_args *args = &items[i].plan;
             const bool instances =
                args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-            const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
             const bool envelope = instances ? step == 0 : step == 1;
-            if (!envelope || (instances && !fused))
+            if (!envelope)
                continue;
             tasks[t++] = (struct hk_agx3_envelope_args){
                .jobs = args->envelope, .status = items[i].envelope_status,
@@ -1435,7 +1431,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                .retained_offset = args->retained_offset,
                .build_flags = args->build_flags, .node_bound = args->node_bound,
                .keep_retained = args->keep_retained,
-               .refit = fused && instances ? 1u : 0u,
+               .refit = instances ? 1u : 0u,
             };
          }
          assert(t == n);
@@ -1466,7 +1462,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
             const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
             const bool envelope = instances ? step == 0 : step == 1;
-            if (envelope && batch_env_step[step] && !(instances && !fused))
+            if (envelope && batch_env_step[step])
                continue;
             if (!envelope && fused && args->node_bound == 0)
                continue;
@@ -1491,19 +1487,12 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                   .retained_offset = args->retained_offset,
                   .build_flags = args->build_flags, .node_bound = args->node_bound,
                   .keep_retained = args->keep_retained,
-                  .refit = fused && instances ? 1u : 0u,
+                  .refit = instances ? 1u : 0u,
                };
                vk_common_CmdPushConstants(command_buffer, layout[stage],
                                           VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                           sizeof(finish), &finish);
-               /* A TLAS envelope also clears a pointer per instance: spread that
-                * over a thread per instance rather than one workgroup. */
-               hk_cmd_dispatch_unaligned(command_buffer,
-                                         instances && !fused
-                                            ? CLAMP(ALIGN_POT(args->leaf_bound, 64),
-                                                    64, 65536)
-                                            : 64,
-                                         1, 1);
+               hk_cmd_dispatch_unaligned(command_buffer, 64, 1, 1);
             } else {
                const struct hk_agx3_leaf_args encode = {
                   .jobs = args->jobs, .status = items[i].node_status,
@@ -1525,14 +1514,6 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
             }
          }
       }
-      /* Step 0 runs TLAS envelopes (clearing the pointer table) and BLAS node
-       * encoding; neither writes the indirect dispatch buffer written during
-       * planning, so step 1 only needs compute-to-compute visibility. */
-      if (step == 0 && any_need_step_barrier)
-         vk_common_CmdPipelineBarrier(
-            command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0, 1, &compute_barrier, 0, NULL, 0, NULL);
    }
    return VK_SUCCESS;
 }

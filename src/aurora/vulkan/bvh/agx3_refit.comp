@@ -4,7 +4,7 @@
  * Retained-job BVH refit passes (see hk_agx3_retained_job):
  * - SAVE/NUMBER/COUNT_LEVELS/LIST_LEVELS: persist full-build jobs after the AS
  *   image, numbered leaf-first (preserving child order and encoded bytes) with
- *   top inner levels indexed by depth.
+ *   the top levels of inner jobs indexed by level.
  * - PREPARE: locate/copy retained jobs, clear arrival counters, and emit refit
  *   state, per-level dispatches, and the envelope job.
  * - PROPAGATE/INNER: encode deep inner nodes bottom-up via device-scope arrival
@@ -244,10 +244,29 @@ number(uint id)
    DEREF(INDEX(uint32_t, args.status, id)) = retained;
 }
 
+/* The number of jobs above plan node `index`: those of its ancestors that
+ * encode a native node. The planner has checked that these end at the root. */
+uint
+jobs_above(uint index, uint jobs)
+{
+   uint count = 0u;
+   uint cursor = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, index)).parent;
+   while (cursor < args.node_bound) {
+      hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, cursor));
+      count += node.job < jobs ? 1u : 0u;
+      cursor = node.parent;
+   }
+   return count;
+}
+
 /* Link the records of job `id` of the plan and of its children under the
  * retained ids number() left in their statuses: an inner job gives each
  * child its parent and position, and each inner child its level, counting
- * the inner jobs of each level. */
+ * the inner jobs of each level.
+ *
+ * A level is the number of inner jobs above a job, so children are always one
+ * level below their parent, whatever binary nodes the planner chose between
+ * them: every third level, or by surface area. */
 void
 count_levels(uint id)
 {
@@ -268,20 +287,23 @@ count_levels(uint id)
          atomicAdd(DEREF(INDEX(uint32_t, table, 0u)), 1u);
       uint retained = DEREF(INDEX(uint32_t, args.status, id));
       uint first = DEREF(INDEX(hk_agx3_retained_job, records, retained)).first;
+      /* All inner children have the same level. Look it up for the first one:
+       * most inner jobs have none, and need not go up the tree. */
+      uint level = 0u;
       for (uint c = 0; c < min(job.child_count, 8u); ++c) {
-         hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes,
-                                              node_index(job.triangle_offsets[c])));
-         if (node.job >= jobs)
+         uint index = node_index(job.triangle_offsets[c]);
+         uint child_job = DEREF(INDEX(hk_agx3_plan_node, args.plan_nodes, index)).job;
+         if (child_job >= jobs)
             continue;
-         uint child = DEREF(INDEX(uint32_t, args.status, node.job));
+         uint child = DEREF(INDEX(uint32_t, args.status, child_job));
          REF(hk_agx3_retained_job) child_record = INDEX(hk_agx3_retained_job, records, child);
          DEREF(child_record).parent = retained;
          DEREF(child_record).position = first + c;
          uint kind_count = DEREF(child_record).kind_count;
          if (((kind_count >> 4) & 15u) != HK_AGX3_NODE_INNER)
             continue;
-         /* Inner jobs sit at depths of whole levels. */
-         uint level = (node.depth & ~(HK_AGX3_PLAN_PAIR | HK_AGX3_PLAN_PAIR_OPAQUE)) / 3u;
+         if (level == 0u)
+            level = jobs_above(index, jobs);
          DEREF(child_record).kind_count = kind_count | (level << 8);
          if (level < HK_AGX3_REFIT_LEVELS)
             atomicAdd(DEREF(INDEX(uint32_t, table, level)), 1u);
@@ -419,7 +441,8 @@ propagate(uint id)
    if (((leaf.kind_count >> 4) & 15u) == HK_AGX3_NODE_INNER)
       return;
    uint parent = leaf.parent;
-   for (uint steps = 0; parent != 0xffffffffu && steps < 64u; ++steps) {
+   /* A plan by area can have as many levels as the binary tree. */
+   for (uint steps = 0; parent != 0xffffffffu && steps < refit.job_count; ++steps) {
       hk_agx3_retained_job job = DEREF(INDEX(hk_agx3_retained_job, records, parent));
       if ((job.kind_count >> 8) < args.level)
          return;
@@ -824,7 +847,7 @@ propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
       if (((leaf.kind_count >> 4) & 15u) == HK_AGX3_NODE_INNER)
          continue;
       uint parent = leaf.parent;
-      for (uint steps = 0u; parent != 0xffffffffu && steps < 64u; ++steps) {
+      for (uint steps = 0u; parent != 0xffffffffu && steps < jobs; ++steps) {
          hk_agx3_retained_job job = DEREF(RO_INDEX(hk_agx3_retained_job, records, parent));
          if ((job.kind_count >> 8) < HK_AGX3_REFIT_LEVELS)
             break;

@@ -154,8 +154,8 @@ main()
    args = DEREF(INDEX(hk_agx3_envelope_args, batch.tasks, task_idx));
    uint id = 0u;
 #else
-   /* A single job's pointers are cleared by the whole grid, which a TLAS
-    * build sizes to its instances; several jobs take a workgroup each. */
+   /* For a TLAS whose planner did not clear its pointers: the whole grid
+    * clears those of a single job; several jobs take a workgroup each. */
    if (args.refit == 0u && args.job_count == 1u)
       clear_instance_pointers(0u, gl_GlobalInvocationID.x,
                               gl_NumWorkGroups.x * gl_WorkGroupSize.x);

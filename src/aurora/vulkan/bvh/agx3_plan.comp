@@ -225,6 +225,21 @@ is_internal(uint index)
    return index - args.leaf_bound < internal_count;
 }
 
+/* Address of a TLAS's instance pointer table, a uvec4 per possible instance,
+ * once its plan ends at `next_slot`; 0 without one. The last phase clears it
+ * for the active instances that node encoding then fills in, so the envelope
+ * leaves it alone and overlaps node encoding. */
+uint64_t
+instance_pointers(uint next_slot)
+{
+   if (args.geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR || next_slot < 3u)
+      return 0ul;
+   uint64_t pointers =
+      uint64_t(next_slot) * 64ul + uint64_t(args.leaf_bound) * 64ul;
+   uint64_t size = pointers + uint64_t(args.leaf_bound) * 16ul + 184ul;
+   return size <= (1ul << 48) - args.output_bvh ? args.output_bvh + pointers : 0ul;
+}
+
 /* Collapse by surface area.
  *
  * A ray visits a native node about as often as it hits the node's box, so a
@@ -770,15 +785,15 @@ classify_fused(uint id)
             }
          }
       }
-      if (active_node) {
+      if (active_node)
          selected = id == root || leaf_count <= 8u || depth % 3u == 0u;
-         if (!selected && allow_update) {
-            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
-            DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
-         }
-      } else if (allow_update) {
+   }
+   if (allow_update && id < args.node_bound) {
+      /* Saving the jobs for updates goes up the tree to find their levels: it
+       * needs the parent of every node, and to know the ones without a job. */
+      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).parent = s_parent[id];
+      if (!selected)
          DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = 0xffffffffu;
-      }
    }
    uvec4 sel_ballot = subgroupBallot(selected);
    uint sel_count = subgroupBallotBitCount(sel_ballot);
@@ -803,12 +818,9 @@ classify_fused(uint id)
    if (allow_update) {
 #ifdef HK_AGX3_PLAN_PAIRS
       uint pf = s_job[id];
-      uint out_depth = depth |
+      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
          ((pf & HK_AGX3_FUSED_PAIR) != 0u ? HK_AGX3_PLAN_PAIR : 0u) |
          ((pf & HK_AGX3_FUSED_PAIR_OPAQUE) != 0u ? HK_AGX3_PLAN_PAIR_OPAQUE : 0u);
-      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = out_depth;
-#else
-      DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth = depth;
 #endif
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job = job;
    }
@@ -942,19 +954,10 @@ finish_fused(uint tid, uint err)
       for (uint j = tid; j < raw_jobs; j += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
          DEREF(INDEX(hk_agx3_leaf_job, args.jobs, j)).root_slot = s_root_slot[j];
    }
-   /* Clear the TLAS instance pointer table cooperatively in the same dispatch
-    * so the envelope shader can run with refit=1 and skip the clear pass. */
-   if (err == 0u &&
-       args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR &&
-       next_slot >= 3u) {
-      uint64_t pointers =
-         uint64_t(next_slot) * 64ul + uint64_t(args.leaf_bound) * 64ul;
-      uint64_t size = pointers + uint64_t(args.leaf_bound) * 16ul + 184ul;
-      if (size <= (1ul << 48) - args.output_bvh) {
-         for (uint i = tid; i < args.leaf_bound; i += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
-            DEREF(REF(uvec4)(args.output_bvh + pointers + uint64_t(i) * 16ul)) =
-               uvec4(0u);
-      }
+   uint64_t pointers = err == 0u ? instance_pointers(next_slot) : 0ul;
+   if (pointers != 0ul) {
+      for (uint i = tid; i < args.leaf_bound; i += HK_AGX3_PLAN_FUSED_GROUP_SIZE)
+         DEREF(REF(uvec4)(pointers + uint64_t(i) * 16ul)) = uvec4(0u);
    }
    if (tid != 0u)
       return;
@@ -1248,7 +1251,6 @@ void
 classify(uint id)
 {
    uint root = root_index();
-   bool allow_update = (args.build_flags & 1u) != 0u;
    bool valid = is_internal(id);
    bool selected = false, leaf0 = false, leaf1 = false;
    uint depth = 0u, levels = 0u;
@@ -1277,9 +1279,9 @@ classify(uint id)
       if (active_node && id != root && !inner &&
           DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent)).leaf_count <= 8u)
          active_node = false;
-      /* The depth selects inner nodes. That of the others is only kept for an
-       * update; below, their parent counts them into the tree's depth. */
-      if (active_node && (inner || allow_update)) {
+      /* The depth selects inner nodes. The others all get a job; below, their
+       * parent counts them into the tree's depth. */
+      if (active_node && inner) {
          uint cursor = id;
          while (cursor != root) {
             if (depth++ >= args.node_bound) {
@@ -1325,9 +1327,9 @@ classify(uint id)
       fail(HK_AGX3_PLAN_ALLOCATION);
       return;
    }
-   /* The links end here: leave the node's own depth and job. */
+   /* The links end here: leave the node's own pair flags and job. */
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).depth =
-      (allow_update ? depth : 0u) | (links.x & HK_AGX3_LINK_PAIR_FLAGS);
+      links.x & HK_AGX3_LINK_PAIR_FLAGS;
    DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).job =
       selected ? job : 0xffffffffu;
    if (selected) {
@@ -1340,8 +1342,6 @@ classify(uint id)
       if (!(c == 0 ? leaf0 : leaf1))
          continue;
       uint leaf = links[c] & HK_AGX3_LINK_INDEX;
-      if (allow_update)
-         DEREF(INDEX(hk_agx3_plan_node, args.nodes, leaf)).depth = depth + 1u;
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, leaf)).job = job;
       assign_job(job, leaf, 1u);
       ++job;
@@ -1491,13 +1491,19 @@ emit(uint job_id)
    }
 }
 
+/* Runs a thread per instance over a TLAS, and one over any other build. */
 void
 finish(uint id)
 {
+   uint error = DEREF(args.state).error;
+   if (error == 0 && id < args.leaf_bound) {
+      uint64_t pointers = instance_pointers(DEREF(args.state).next_slot);
+      if (pointers != 0ul)
+         DEREF(REF(uvec4)(pointers + uint64_t(id) * 16ul)) = uvec4(0u);
+   }
    if (id != 0)
       return;
    hk_agx3_envelope_job job;
-   uint error = DEREF(args.state).error;
    uint raw_jobs = DEREF(args.state).job_count;
    uint root = error == 0 ? root_index() : 0;
    job.bounds =
