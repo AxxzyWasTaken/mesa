@@ -5435,27 +5435,24 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
          const bool clip_slot = b->slot == VARYING_SLOT_CLIP_DIST0 ||
                                 b->slot == VARYING_SLOT_CLIP_DIST1;
-         /* gl_PrimitiveID that no vertex shader writes is not a UVS word at
-          * all: agx_link_varyings_vs_fs() gives its binding
+         /* gl_PrimitiveID that the hardware vertex program does not write is
+          * not a UVS word at all: agx_link_varyings_vs_fs() gives its binding
           * AGX_COEFFICIENT_SOURCE_PRIMITIVE_ID and asks the VDM to generate
           * the value, which hk_flush_dynamic_state() already plumbs through
           * generate_primitive_id. Admit it as a system coefficient beside
           * FragCoord Z and 1/W -- scalar, flat, and indexing no vertex
-          * output. A VS-written gl_PrimitiveID would take the ordinary user
-          * word path instead and stays refused, having no witness. A mesh
-          * shader's per-primitive gl_PrimitiveID is a flat user word of the
-          * primitive's private vertices (agx_m5_mesh_gather_varyings) and
-          * links like any other user word below. */
-         const bool mesh_primitive_id =
-            ((mesh && vs->info.stage == MESA_SHADER_MESH) ||
-             gfx->conservative_gs != NULL) &&
-            b->slot == VARYING_SLOT_PRIMITIVE_ID &&
-            gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] &&
-            b->count == 1 && b->offset == 0 && !b->smooth && !b->perspective;
-         if (b->slot == VARYING_SLOT_PRIMITIVE_ID && !mesh_primitive_id) {
-            if (gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID] ||
-                b->count != 1 || b->offset != 0 || b->smooth || b->perspective)
-               return false;
+          * output.
+          *
+          * One that it writes is a flat user word and links like any other
+          * below. Mesh shaders write one, and so do geometry shaders: the
+          * application's, and those that the driver adds, which pass on the
+          * patch index from the evaluation shader (poly_nir_lower_tes()). */
+         const bool primitive_id = b->slot == VARYING_SLOT_PRIMITIVE_ID;
+         if (primitive_id &&
+             (b->count != 1 || b->offset != 0 || b->smooth || b->perspective))
+            return false;
+         if (primitive_id &&
+             !gfx->linked_varyings.slots[VARYING_SLOT_PRIMITIVE_ID]) {
             ++user_bindings;
             next_cf += b->count;
             continue;
@@ -5523,7 +5520,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool stipple_slot =
             b->slot == AGX_LINE_STIPPLE_SLOT && b->offset == 0 &&
             b->count == 2 && !b->smooth && !b->perspective;
-         const bool user_slot = primitive_page || mesh_primitive_id ||
+         const bool user_slot = primitive_page || primitive_id ||
                                 stipple_slot ||
                                 (b->slot >= VARYING_SLOT_VAR0 &&
                                  b->slot <= VARYING_SLOT_VAR31) ||

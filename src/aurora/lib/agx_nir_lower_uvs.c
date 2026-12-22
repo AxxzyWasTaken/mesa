@@ -419,7 +419,7 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
 {
    *varyings = (struct agx_varyings_vs){0};
 
-   /* Layer/viewport are always flat-shaded. Of the other special varyings
+   /* Layer, viewport and primitive ID are always flat-shaded. Of the others,
     * only the legacy GL ones can be: glShadeModel(GL_FLAT) makes the
     * colours flat (the state tracker lowers it to flat COL0/COL1 inputs),
     * and compatibility GLSL may redeclare them, the back colours, fog or the
@@ -435,7 +435,8 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
                 BITFIELD64_RANGE(VARYING_SLOT_COL0,
                                  VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
                 VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
-   flat_mask |= VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
+   flat_mask |=
+      VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID;
    if (layout->mesh_primitive_page)
       flat_mask |= BITFIELD64_BIT(AGX_MESH_PRIMITIVE_PAGE_SLOT);
 

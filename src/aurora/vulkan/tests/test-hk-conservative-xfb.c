@@ -4,7 +4,8 @@
  *
  * Transform feedback with conservative overestimate rasterization captures the
  * primitive that the vertex stage writes, not its dilated polygon, and leaves
- * culling by gl_CullDistance to that primitive (issues #3622 and #3658).
+ * culling by gl_CullDistance to that primitive (issues #3622 and #3658). The
+ * stages that do so hand on the patch index of tessellation (issue #3675).
  *
  * The driver selects, compiles and launches the geometry stages. This file
  * replaces the GPU below it: each dispatch and the final draw run the NIR of
@@ -130,6 +131,7 @@ struct sim_vertex {
    float dist[8];
    float var[4];
    float psiz;
+   uint32_t prim;     /* VARYING_SLOT_PRIMITIVE_ID */
    uint32_t index[3]; /* POLY_VERTEX_INDEX_SLOT */
 };
 
@@ -344,6 +346,8 @@ sim_slot(struct sim_vertex *v, unsigned slot)
       return v->var;
    case VARYING_SLOT_PSIZ:
       return &v->psiz;
+   case VARYING_SLOT_PRIMITIVE_ID:
+      return (float *)&v->prim;
    case POLY_VERTEX_INDEX_SLOT:
       return (float *)v->index;
    default:
@@ -492,8 +496,10 @@ sim_vertex_stage(const struct hk_root_descriptor_table *root,
       v.var[3] += 100.0f * (i / draw->count);
       unsigned el = i * slots;
       u_foreach_bit64(slot, vp->outputs) {
+         const bool scalar =
+            slot == VARYING_SLOT_PSIZ || slot == VARYING_SLOT_PRIMITIVE_ID;
          memcpy(sim_ptr(vp->output_buffer + 16 * el++, 16, true),
-                sim_slot(&v, slot), slot == VARYING_SLOT_PSIZ ? 4 : 16);
+                sim_slot(&v, slot), scalar ? 4 : 16);
       }
    }
 }
@@ -1418,6 +1424,96 @@ test_per_vertex(void)
    }
 }
 
+/* Whether a fragment shader that reads gl_PrimitiveID links to the word that
+ * the bound hardware vertex program writes, and the draw is accepted. */
+static bool
+sim_links_primitive_id(void)
+{
+   struct hk_cmd_buffer *cmd = &sim->cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   static struct hk_linked_shader fs;
+   fs.b.cf = (struct agx_varyings_fs){
+      .nr_cf = 1,
+      .nr_bindings = 1,
+      .bindings[0] = {.slot = VARYING_SLOT_PRIMITIVE_ID, .count = 1},
+   };
+
+   gfx->topology = translate_hw_primitive_topology(hk_rast_prim(cmd));
+   gfx->provoking =
+      hk_provoking_selector(&cmd->vk.dynamic_graphics_state, gfx->topology);
+   agx_assign_uvs(&gfx->linked_varyings, &vs->info.uvs,
+                  VARYING_BIT_PRIMITIVE_ID, 0);
+
+   uint32_t cf[(AGX_CF_BINDING_HEADER_LENGTH + AGX_CF_BINDING_LENGTH) / 4];
+   bool generated;
+   agx_link_varyings_vs_fs(cf, &gfx->linked_varyings,
+                           vs->info.uvs.user_size, &fs.b.cf, gfx->provoking, 0,
+                           &generated);
+   return !generated && (!agx_chip_native_agx3(sim->dev.dev.chip) ||
+                         hk_g17p_smooth_varyings_supported(cmd, &fs));
+}
+
+/* The evaluation shader writes its patch index with each vertex for the
+ * geometry stages that the driver adds (poly_nir_lower_tes()). To them it is
+ * one more output of the last vertex stage. Every triangle must keep it. */
+static void
+test_primitive_id(void)
+{
+   /* Three patches of two triangles each. */
+   struct sim_vertex verts[18] = {0};
+   unsigned order[ARRAY_SIZE(verts)];
+   for (unsigned v = 0; v < ARRAY_SIZE(verts); ++v) {
+      const unsigned corner = v % 3, patch = v / 6;
+      verts[v].pos[0] = -0.8f + 0.25f * (v / 3) + (corner == 1 ? 0.2f : 0.0f);
+      verts[v].pos[1] = corner == 2 ? 0.5f : -0.5f;
+      verts[v].pos[3] = 1.0f;
+      verts[v].var[0] = patch;
+      verts[v].prim = patch;
+      order[v] = v;
+   }
+
+   /* Without either, no stage is added. */
+   for (unsigned test = 1; test < 3 * 2; ++test) {
+      const bool conservative = test % 2;
+      /* No outputs captured; outputs declared; and captured. */
+      const unsigned xfb = test / 2;
+      const struct sim_draw draw = {
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         .verts = verts,
+         .count = ARRAY_SIZE(verts),
+         .instances = 1,
+         .vs =
+            {
+               .outputs = VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_ID |
+                          VARYING_BIT_VAR(0),
+               .xfb = xfb != 0,
+            },
+         .conservative = conservative,
+         .capture = xfb == 2,
+         .flat = ~UINT64_C(0),
+      };
+      struct sim_result *r = &result[0];
+      sim_run_draw(&draw, r);
+      if (xfb == 2)
+         check_capture(r, &draw, order, 6, 6);
+
+      unsigned seen = 0;
+      CHECK(conservative ? r->tris > 6 : r->tris == 6);
+      for (unsigned t = 0; t < r->tris; ++t) {
+         for (unsigned v = 0; v < 3; ++v)
+            CHECK(r->tri[t][v].prim == r->tri[t][0].var[0]);
+         seen |= BITFIELD_BIT(r->tri[t][0].prim);
+      }
+      CHECK(seen == 0x7);
+
+      const bool linked = sim_links_primitive_id();
+      if (!linked)
+         fprintf(stderr, "conservative %u xfb %u\n", conservative, xfb);
+      CHECK(linked);
+   }
+}
+
 /* Which geometry stages each state binds, and that a draw which changes
  * neither leaves the geometry stage clean. */
 static void
@@ -1557,6 +1653,7 @@ main(int argc, char **argv)
       test_cull_distance();
       test_statistics();
       test_per_vertex();
+      test_primitive_id();
       sim_fini();
       tested++;
    }

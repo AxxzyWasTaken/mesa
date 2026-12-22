@@ -628,6 +628,51 @@ check_const_offset_clip_cull(unsigned clip_size)
    return ok;
 }
 
+/* gl_PrimitiveID is a flat word even if the fragment shader's masks leave it
+ * out, and its placeholder moves with it. */
+static bool
+check_primitive_id(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "prim-id");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1});
+   nir_store_output(&b, nir_load_vertex_id(&b), zero, .write_mask = 0x1,
+                    .src_type = nir_type_uint32,
+                    .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID,
+                                     .num_slots = 1});
+   nir_store_output(&b, nir_imm_vec2(&b, 1, 2), zero, .write_mask = 0x3,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_VAR0,
+                                     .num_slots = 1});
+   b.shader->info.outputs_written =
+      VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VAR(0);
+
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(b.shader, &layout, false, true, -1);
+
+   struct agx_varyings_vs linked, placeholder;
+   uint8_t map[AGX3_UVS_RELOC_MAP_SIZE];
+   agx_assign_uvs(&placeholder, &layout, 0, 0);
+   agx_assign_uvs(&linked, &layout, 0, VARYING_BIT_VAR(0));
+   agx_uvs_relocation_map(&layout, 0, VARYING_BIT_VAR(0), map);
+   agx_unpack(NULL, &placeholder.counts_32, VARYING_COUNTS, smooth_var);
+   agx_unpack(NULL, &linked.counts_32, VARYING_COUNTS, linear_var);
+
+   bool ok = smooth_var.smooth == 2 && smooth_var.flat == 1 &&
+             smooth_var.linear == 0;
+   ok &= linear_var.smooth == 0 && linear_var.flat == 1 &&
+         linear_var.linear == 2;
+   ok &= placeholder.slots[VARYING_SLOT_PRIMITIVE_ID] == 6;
+   ok &= linked.slots[VARYING_SLOT_PRIMITIVE_ID] == 4;
+   ok &= map[6] == 4;
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -652,6 +697,10 @@ main(void)
    }
    if (!check_const_offset_subvec4(false) || !check_const_offset_subvec4(true)) {
       fprintf(stderr, "const offset sub-vec4 array: FAIL\n");
+      ok = false;
+   }
+   if (!check_primitive_id()) {
+      fprintf(stderr, "flat primitive ID: FAIL\n");
       ok = false;
    }
    if (!check_const_offset_sparse_single_vary()) {
