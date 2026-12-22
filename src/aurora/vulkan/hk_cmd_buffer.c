@@ -3572,7 +3572,16 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   hk_as_build_pending_drain(cmd);
+   if (unlikely(cmd->as_build_pending.infos.size)) {
+      if (hk_as_build_pending_barrier_keeps(cmd, pDependencyInfo)) {
+         hk_as_build_pending_note_kept_barrier(cmd, pDependencyInfo);
+         if (pDependencyInfo->bufferMemoryBarrierCount)
+            hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
+         cmd->suspended_pass.valid = false;
+         return;
+      }
+      hk_as_build_pending_drain(cmd);
+   }
 
    if (cmd->sync.in_pass) {
       hk_fs2cs_flush_pending(cmd);

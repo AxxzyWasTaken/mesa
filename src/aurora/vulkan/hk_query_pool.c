@@ -212,6 +212,152 @@ hk_query_report_map(struct hk_device *dev, struct hk_query_pool *pool,
    }
 }
 
+static bool
+hk_as_property_kind(VkQueryType queryType, uint32_t *kind_out)
+{
+   switch (queryType) {
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+      *kind_out = 0;
+      return true;
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+      *kind_out = 1;
+      return true;
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+      *kind_out = 2;
+      return true;
+   default:
+      return false;
+   }
+}
+
+void
+hk_cmd_write_as_properties_batch(
+   struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
+   uint32_t count)
+{
+   if (!count)
+      return;
+
+   VkCommandBuffer commandBuffer = hk_cmd_buffer_to_handle(cmd);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool soft_as = !dev->g17p_native_as && !dev->m5_native_as &&
+                        dev->vk.as_build_ops != NULL;
+   hk_cmd_split_compute_before_query_access(cmd, writes[0].pool->handle);
+   struct hk_cs *cs = hk_query_command_cs(cmd);
+   if (!cs)
+      return;
+
+   if (!soft_as && agx_chip_native_agx3(dev->dev.chip)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_cache_flush(dev, cs);
+
+      for (uint32_t i = 0; i < count; ++i) {
+         const struct hk_as_pending_prop_write *w = &writes[i];
+         VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
+         if (dev->g17p_native_as) {
+            uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
+            uint64_t entry;
+            if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
+               return;
+            libagx_gen1_as_property(
+               cmd, agx_1d(1), AGX_BARRIER_NONE,
+               vk_acceleration_structure_get_va(as), metadata,
+               hk_query_report_addr(dev, w->pool, w->query),
+               w->query_type ==
+                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                  ? 0
+               : w->query_type ==
+                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR
+                  ? 1
+               : w->query_type ==
+                     VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
+                  ? 2
+                  : 3,
+               entry, as->size);
+         } else {
+            uint32_t kind = 0;
+            hk_as_property_kind(w->query_type, &kind);
+            libagx_agx3_as_property(
+               cmd, agx_1d(1), AGX_BARRIER_NONE,
+               ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
+               hk_query_report_addr(dev, w->pool, w->query), kind);
+         }
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+
+      cs = hk_cmd_buffer_get_cs(cmd, true);
+      if (!cs)
+         return;
+      hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+      hk_cdm_cache_flush(dev, cs);
+
+      /* Acceleration-structure property pools have no kernel timestamp
+       * binding (pool->handle), so publishing availability touches nothing the
+       * kernel publishes. Coalesce contiguous 32-bit availability slots into a
+       * single meta fill per run. */
+      uint32_t i = 0;
+      while (i < count) {
+         struct hk_query_pool *pool = writes[i].pool;
+         uint32_t first = writes[i].query;
+         uint32_t run = 1;
+         if (hk_query_reset_publish_meta_fill(dev->dev.chip, pool->avail_shift)) {
+            while (i + run < count && writes[i + run].pool == pool &&
+                   writes[i + run].query == first + run)
+               run++;
+            hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.cs,
+                                   hk_query_available_addr(pool, first),
+                                   (uint64_t)run * sizeof(uint32_t), 1);
+         } else {
+            hk_queue_write(cmd, hk_query_available_addr(pool, first), 1, false);
+         }
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         i += run;
+      }
+      return;
+   }
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const struct hk_as_pending_prop_write *w = &writes[i];
+      VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
+      if (soft_as) {
+         hk_soft_as_write_property(commandBuffer, as, w->query_type,
+                                   hk_query_report_addr(dev, w->pool, w->query));
+      } else if (dev->g17p_native_as) {
+         uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
+         uint64_t entry;
+         if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
+            return;
+         libagx_gen1_as_property(
+            cmd, agx_1d(1), AGX_BARRIER_ALL,
+            vk_acceleration_structure_get_va(as), metadata,
+            hk_query_report_addr(dev, w->pool, w->query),
+            w->query_type ==
+                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+               ? 0
+            : w->query_type == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR
+               ? 1
+            : w->query_type ==
+                  VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
+               ? 2
+               : 3,
+            entry, as->size);
+      } else {
+         uint32_t kind = 0;
+         hk_as_property_kind(w->query_type, &kind);
+         libagx_agx3_as_property(
+            cmd, agx_1d(1), AGX_BARRIER_ALL,
+            ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
+            hk_query_report_addr(dev, w->pool, w->query), kind);
+      }
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_queue_write(cmd, hk_query_available_addr(w->pool, w->query), 1, false);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdWriteAccelerationStructuresPropertiesKHR(
    VkCommandBuffer commandBuffer, uint32_t accelerationStructureCount,
@@ -219,22 +365,11 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
    VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    uint32_t kind;
-   switch (queryType) {
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
-      kind = 0;
-      break;
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
-      kind = 1;
-      break;
-   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
-      kind = 2;
-      break;
-   default:
+   if (!hk_as_property_kind(queryType, &kind)) {
+      hk_copy_pending_drain(cmd);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -244,43 +379,44 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
        pool->vk.query_type != queryType ||
        firstQuery > pool->vk.query_count ||
        accelerationStructureCount > pool->vk.query_count - firstQuery) {
+      hk_copy_pending_drain(cmd);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
    if (!accelerationStructureCount)
       return;
-   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
-   if (!hk_query_command_cs(cmd))
-      return;
-   for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
-      VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
-      if (soft_as) {
-         hk_soft_as_write_property(commandBuffer, as, queryType,
-                                   hk_query_report_addr(dev, pool, firstQuery + i));
-      } else if (dev->g17p_native_as) {
-         uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
-         uint64_t entry;
-         if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
-            return;
-         libagx_gen1_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
-            vk_acceleration_structure_get_va(as),
-            metadata, hk_query_report_addr(dev, pool, firstQuery + i),
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3,
-            entry, as->size);
-      } else {
-         libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
-            ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
-            hk_query_report_addr(dev, pool, firstQuery + i), kind);
-      }
-      if (vk_command_buffer_has_error(&cmd->vk))
+
+   if (unlikely(cmd->as_build_pending.infos.size) && !soft_as) {
+      hk_copy_pending_drain_buffers(cmd);
+      hk_tiled_upload_pending_drain(cmd);
+      if (hk_as_build_pending_try_queue_prop_writes(
+             cmd, accelerationStructureCount, pAccelerationStructures,
+             queryType, pool, firstQuery))
          return;
-      /* Acceleration-structure property pools have no kernel timestamp
-       * binding (pool->handle), so this store touches nothing the kernel
-       * publishes. */
-      hk_queue_write(cmd, hk_query_available_addr(pool, firstQuery + i), 1, false);
    }
+
+   hk_copy_pending_drain(cmd);
+
+   struct hk_as_pending_prop_write stack_writes[64];
+   struct hk_as_pending_prop_write *writes =
+      accelerationStructureCount <= ARRAY_SIZE(stack_writes)
+         ? stack_writes
+         : malloc(accelerationStructureCount * sizeof(*writes));
+   if (!writes) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
+      writes[i] = (struct hk_as_pending_prop_write){
+         .as = pAccelerationStructures[i],
+         .query_type = queryType,
+         .pool = pool,
+         .query = firstQuery + i,
+      };
+   }
+   hk_cmd_write_as_properties_batch(cmd, writes, accelerationStructureCount);
+   if (writes != stack_writes)
+      free(writes);
 }
 
 static void
@@ -3594,8 +3730,12 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
     * Finish the producing streams before creating a waiting consumer so it
     * cannot spin ahead of its own availability write. Do this before
     * hk_query_command_cs attaches dependencies to the consumer stream. */
+   /* Acceleration-structure property queries are always written inline in
+    * current_cs.cs (never deferred to post_gfx), so WAIT_BIT does not need to
+    * split the active stream. */
    if (agx_chip_is_admitted(dev->dev.chip) &&
-       (flags & VK_QUERY_RESULT_WAIT_BIT)) {
+       (flags & VK_QUERY_RESULT_WAIT_BIT) &&
+       !hk_is_acceleration_structure_query(pool->vk.query_type)) {
       if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
                    cmd->state.gfx.render.deferred_color_mask))
          hk_m5_materialize_deferred_colors(cmd, NULL);
@@ -3774,18 +3914,14 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
    }
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                           uint32_t firstQuery, uint32_t queryCount,
-                           VkBuffer dstBuffer, VkDeviceSize dstOffset,
-                           VkDeviceSize stride, VkQueryResultFlags flags)
+void
+hk_cmd_copy_query_pool_results_immediate(
+   struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
+   uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
+   VkDeviceSize stride, VkQueryResultFlags flags)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_copy_pending_drain(cmd);
    if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
-   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
-   VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
    hk_cover_buffer_write(dst_buffer, HK_COVER_WRITE_QUERY);
    hk_cmd_note_alias_fd_buffer(cmd, dst_buffer);
 
@@ -3793,6 +3929,32 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    hk_cmd_copy_query_pool_results(cmd, pool, firstQuery, queryCount,
                                   dst_buffer, dstOffset, stride, flags);
    cmd->sync.kind_override = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                           uint32_t firstQuery, uint32_t queryCount,
+                           VkBuffer dstBuffer, VkDeviceSize dstOffset,
+                           VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
+
+   if (unlikely(cmd->as_build_pending.infos.size) &&
+       hk_is_acceleration_structure_query(pool->vk.query_type)) {
+      hk_copy_pending_drain_buffers(cmd);
+      hk_tiled_upload_pending_drain(cmd);
+      if (hk_as_build_pending_try_queue_qcopy(cmd, pool, firstQuery, queryCount,
+                                              dst_buffer, dstOffset, stride,
+                                              flags))
+         return;
+   }
+
+   hk_copy_pending_drain(cmd);
+   hk_cmd_copy_query_pool_results_immediate(cmd, pool, firstQuery, queryCount,
+                                            dst_buffer, dstOffset, stride,
+                                            flags);
 }
 
 VKAPI_ATTR void VKAPI_CALL

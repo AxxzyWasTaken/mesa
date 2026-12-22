@@ -27,12 +27,14 @@
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
+#include "hk_query_pool.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
 #include "vk_acceleration_structure.h"
 #include "vk_common_entrypoints.h"
+#include "vk_format.h"
 #include "vk_meta.h"
 #include "vk_pipeline.h"
 
@@ -2660,19 +2662,179 @@ hk_m5_cmd_build_acceleration_structures(
 #define HK_M5_AS_BATCH_MAX_INFOS 512u
 #define HK_M5_AS_BATCH_MAX_GEOMS 4096u
 
+static void
+hk_m5_as_build_add_read_interval(struct hk_as_build_va_interval *intervals_out,
+                                 uint32_t *interval_count,
+                                 uint32_t max_intervals, uint64_t base,
+                                 uint64_t offset, uint64_t size,
+                                 bool *unbounded)
+{
+   uint64_t start = 0;
+   uint64_t end = 0;
+   if (!base || !size || __builtin_add_overflow(base, offset, &start) ||
+       __builtin_add_overflow(start, size, &end) ||
+       *interval_count >= max_intervals) {
+      *unbounded = true;
+      return;
+   }
+   intervals_out[(*interval_count)++] = (struct hk_as_build_va_interval){
+      .start = start,
+      .end = end,
+      .write = false,
+   };
+}
+
+static void
+hk_m5_as_build_collect_geom_intervals(
+   const VkAccelerationStructureGeometryKHR *geom,
+   const VkAccelerationStructureBuildRangeInfoKHR *range,
+   struct hk_as_build_va_interval *intervals_out, uint32_t *interval_count,
+   uint32_t max_intervals, bool *unbounded)
+{
+   if (!range->primitiveCount)
+      return;
+
+   switch (geom->geometryType) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+      const VkAccelerationStructureGeometryTrianglesDataKHR *tri =
+         &geom->geometry.triangles;
+      const enum pipe_format vtx_pf =
+         vk_format_to_pipe_format(tri->vertexFormat);
+      const uint64_t elem_size =
+         vtx_pf != PIPE_FORMAT_NONE ? util_format_get_blocksize(vtx_pf) : 0;
+
+      if (tri->indexType == VK_INDEX_TYPE_NONE_KHR) {
+         const uint64_t last_vtx = 3ull * range->primitiveCount - 1ull;
+         uint64_t first_off = 0, vtx_off = 0, span_off = 0, vtx_size = 0;
+         if (!elem_size ||
+             __builtin_mul_overflow((uint64_t)range->firstVertex,
+                                    tri->vertexStride, &first_off) ||
+             __builtin_add_overflow((uint64_t)range->primitiveOffset,
+                                    first_off, &vtx_off) ||
+             __builtin_mul_overflow(last_vtx, tri->vertexStride, &span_off) ||
+             __builtin_add_overflow(span_off, elem_size, &vtx_size)) {
+            *unbounded = true;
+         } else {
+            hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                             max_intervals,
+                                             tri->vertexData.deviceAddress,
+                                             vtx_off, vtx_size, unbounded);
+         }
+      } else {
+         uint64_t idx_bytes = 0;
+         switch (tri->indexType) {
+         case VK_INDEX_TYPE_UINT8:
+            idx_bytes = 1;
+            break;
+         case VK_INDEX_TYPE_UINT16:
+            idx_bytes = 2;
+            break;
+         case VK_INDEX_TYPE_UINT32:
+            idx_bytes = 4;
+            break;
+         default:
+            *unbounded = true;
+            break;
+         }
+
+         if (idx_bytes) {
+            uint64_t first_off = 0, span_off = 0, vtx_size = 0;
+            if (!elem_size ||
+                __builtin_mul_overflow((uint64_t)range->firstVertex,
+                                       tri->vertexStride, &first_off) ||
+                __builtin_mul_overflow((uint64_t)tri->maxVertex,
+                                       tri->vertexStride, &span_off) ||
+                __builtin_add_overflow(span_off, elem_size, &vtx_size)) {
+               *unbounded = true;
+            } else {
+               hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                                max_intervals,
+                                                tri->vertexData.deviceAddress,
+                                                first_off, vtx_size, unbounded);
+            }
+
+            const uint64_t idx_size =
+               3ull * range->primitiveCount * idx_bytes;
+            hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                             max_intervals,
+                                             tri->indexData.deviceAddress,
+                                             range->primitiveOffset, idx_size,
+                                             unbounded);
+         }
+      }
+
+      if (tri->transformData.deviceAddress) {
+         hk_m5_as_build_add_read_interval(
+            intervals_out, interval_count, max_intervals,
+            tri->transformData.deviceAddress, range->transformOffset,
+            sizeof(VkTransformMatrixKHR), unbounded);
+      }
+      break;
+   }
+   case VK_GEOMETRY_TYPE_AABBS_KHR: {
+      const VkAccelerationStructureGeometryAabbsDataKHR *aabbs =
+         &geom->geometry.aabbs;
+      uint64_t span_off = 0, aabb_size = 0;
+      if (__builtin_mul_overflow((uint64_t)(range->primitiveCount - 1u),
+                                 aabbs->stride, &span_off) ||
+          __builtin_add_overflow(span_off, sizeof(VkAabbPositionsKHR),
+                                 &aabb_size)) {
+         *unbounded = true;
+      } else {
+         hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                          max_intervals,
+                                          aabbs->data.deviceAddress,
+                                          range->primitiveOffset, aabb_size,
+                                          unbounded);
+      }
+      break;
+   }
+   case VK_GEOMETRY_TYPE_INSTANCES_KHR: {
+      const VkAccelerationStructureGeometryInstancesDataKHR *inst =
+         &geom->geometry.instances;
+      /* Instance builds read device-memory BLAS references (and for
+       * arrayOfPointers, indirect instance addresses) that cannot be bounded on
+       * the CPU. Still record the top-level instance/pointer buffer itself. */
+      *unbounded = true;
+      const uint64_t elem_bytes =
+         inst->arrayOfPointers ? sizeof(VkDeviceAddress)
+                               : sizeof(VkAccelerationStructureInstanceKHR);
+      uint64_t inst_size = 0;
+      if (!__builtin_mul_overflow((uint64_t)range->primitiveCount, elem_bytes,
+                                  &inst_size)) {
+         hk_m5_as_build_add_read_interval(intervals_out, interval_count,
+                                          max_intervals,
+                                          inst->data.deviceAddress,
+                                          range->primitiveOffset, inst_size,
+                                          unbounded);
+      }
+      break;
+   }
+   default:
+      *unbounded = true;
+      break;
+   }
+}
+
 static bool
 hk_m5_as_build_collect_call_intervals(
    struct hk_device *dev, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
    VkAccelerationStructureTypeKHR *type_out, uint32_t *total_geoms_out,
-   struct hk_as_build_va_interval *intervals_out, uint32_t *interval_count_out)
+   struct hk_as_build_va_interval *intervals_out,
+   uint32_t *interval_count_out,
+   struct hk_as_build_va_interval *input_intervals_out,
+   uint32_t max_input_intervals, uint32_t *input_count_out,
+   bool *has_unbounded_inputs_out)
 {
    if (!infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS || !dev->vk.as_build_ops)
       return false;
 
    uint32_t total_geoms = 0;
    uint32_t interval_count = 0;
+   uint32_t input_count = 0;
+   bool has_unbounded_inputs = false;
    VkAccelerationStructureTypeKHR call_type =
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
@@ -2790,6 +2952,9 @@ hk_m5_as_build_collect_call_intervals(
          compatible &= geom->geometryType == first_geom->geometryType;
          prims[g] = ppBuildRangeInfos[i][g].primitiveCount;
          primitives += prims[g];
+         hk_m5_as_build_collect_geom_intervals(
+            geom, &ppBuildRangeInfos[i][g], input_intervals_out, &input_count,
+            max_input_intervals, &has_unbounded_inputs);
       }
 
       struct hk_agx3_as_layout layout;
@@ -2846,7 +3011,28 @@ hk_m5_as_build_collect_call_intervals(
    *type_out = call_type;
    *total_geoms_out = total_geoms;
    *interval_count_out = interval_count;
+   *input_count_out = input_count;
+   *has_unbounded_inputs_out = has_unbounded_inputs;
    return true;
+}
+
+static inline void
+hk_m5_as_build_va_bounds(const struct hk_as_build_va_interval *iv,
+                         uint32_t count, bool writes_only,
+                         uint64_t *min_start_out, uint64_t *max_end_out)
+{
+   uint64_t min_start = UINT64_MAX;
+   uint64_t max_end = 0;
+   for (uint32_t i = 0; i < count; ++i) {
+      if (writes_only && !iv[i].write)
+         continue;
+      if (iv[i].start < min_start)
+         min_start = iv[i].start;
+      if (iv[i].end > max_end)
+         max_end = iv[i].end;
+   }
+   *min_start_out = min_start;
+   *max_end_out = max_end;
 }
 
 static bool
@@ -2856,10 +3042,91 @@ hk_m5_as_build_intervals_overlap_pending(
 {
    const uint32_t pending_count =
       util_dynarray_num_elements(&p->intervals, struct hk_as_build_va_interval);
+   if (!pending_count || !incoming_count)
+      return false;
+   uint64_t in_min, in_max;
+   hk_m5_as_build_va_bounds(incoming, incoming_count, false, &in_min, &in_max);
+   if (in_max <= p->intervals_min_start || p->intervals_max_end <= in_min)
+      return false;
+
    const struct hk_as_build_va_interval *pending = p->intervals.data;
    for (uint32_t i = 0; i < incoming_count; ++i) {
+      if (incoming[i].end <= p->intervals_min_start ||
+          p->intervals_max_end <= incoming[i].start)
+         continue;
       for (uint32_t j = 0; j < pending_count; ++j) {
          if (hk_as_build_va_intervals_conflict(&incoming[i], &pending[j]))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Check incoming write intervals (build dst/scratch or qcopy dst) against
+ * pending geometry input read intervals using whole-list and per-call VA bounds
+ * to short-circuit disjoint ranges in O(1) / O(calls). */
+static bool
+hk_m5_as_build_writes_overlap_pending_inputs(
+   const struct hk_as_build_pending *p,
+   const struct hk_as_build_va_interval *incoming, uint32_t incoming_count)
+{
+   const uint32_t span_count =
+      util_dynarray_num_elements(&p->input_spans, struct hk_as_build_va_span);
+   if (!span_count || !incoming_count)
+      return false;
+   uint64_t w_min, w_max;
+   hk_m5_as_build_va_bounds(incoming, incoming_count, true, &w_min, &w_max);
+   if (w_max <= p->inputs_min_start || p->inputs_max_end <= w_min)
+      return false;
+
+   const struct hk_as_build_va_span *spans = p->input_spans.data;
+   const struct hk_as_build_va_interval *pending_in = p->input_intervals.data;
+   for (uint32_t s = 0; s < span_count; ++s) {
+      if (w_max <= spans[s].min_start || spans[s].max_end <= w_min)
+         continue;
+      for (uint32_t i = 0; i < incoming_count; ++i) {
+         if (!incoming[i].write)
+            continue;
+         if (incoming[i].end <= spans[s].min_start ||
+             spans[s].max_end <= incoming[i].start)
+            continue;
+         const uint32_t end = spans[s].offset + spans[s].count;
+         for (uint32_t j = spans[s].offset; j < end; ++j) {
+            if (incoming[i].start < pending_in[j].end &&
+                pending_in[j].start < incoming[i].end)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Check incoming geometry input read intervals against pending write intervals
+ * (dst, scratch, and qcopy destinations) without scanning input-vs-input. */
+static bool
+hk_m5_as_build_inputs_overlap_pending_writes(
+   const struct hk_as_build_pending *p,
+   const struct hk_as_build_va_interval *incoming_inputs, uint32_t input_count)
+{
+   const uint32_t pending_count =
+      util_dynarray_num_elements(&p->intervals, struct hk_as_build_va_interval);
+   if (!pending_count || !input_count)
+      return false;
+   uint64_t in_min, in_max;
+   hk_m5_as_build_va_bounds(incoming_inputs, input_count, false, &in_min,
+                            &in_max);
+   if (in_max <= p->writes_min_start || p->writes_max_end <= in_min)
+      return false;
+
+   const struct hk_as_build_va_interval *pending = p->intervals.data;
+   for (uint32_t j = 0; j < pending_count; ++j) {
+      if (!pending[j].write)
+         continue;
+      if (in_max <= pending[j].start || pending[j].end <= in_min)
+         continue;
+      for (uint32_t i = 0; i < input_count; ++i) {
+         if (incoming_inputs[i].start < pending[j].end &&
+             pending[j].start < incoming_inputs[i].end)
             return true;
       }
    }
@@ -2910,27 +3177,437 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
       }
    }
 
+   if (local.has_pre_barrier) {
+      const VkMemoryBarrier2 mem_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = local.pre_src_stages,
+         .srcAccessMask = local.pre_src_access,
+         .dstStageMask = local.pre_dst_stages,
+         .dstAccessMask = local.pre_dst_access,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_bar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd), &dep);
+   }
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (dev->m5_native_as) {
-      hk_m5_cmd_build_acceleration_structures(
-         hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
-   } else {
-      hk_cmd_build_acceleration_structures(
-         hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+   if (!vk_command_buffer_has_error(&cmd->vk)) {
+      if (dev->m5_native_as) {
+         hk_m5_cmd_build_acceleration_structures(
+            hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+      } else {
+         hk_cmd_build_acceleration_structures(
+            hk_cmd_buffer_to_handle(cmd), count, infos, range_ptrs, NULL, NULL);
+      }
    }
 
    if (range_ptrs != stack_range_ptrs)
       free(range_ptrs);
 
+   if (!vk_command_buffer_has_error(&cmd->vk) && local.prop_writes.size) {
+      const uint32_t prop_count = util_dynarray_num_elements(
+         &local.prop_writes, struct hk_as_pending_prop_write);
+      hk_cmd_write_as_properties_batch(cmd, local.prop_writes.data, prop_count);
+   }
+
+   if (!vk_command_buffer_has_error(&cmd->vk) && local.qcopies.size) {
+      const uint32_t qcopy_count =
+         util_dynarray_num_elements(&local.qcopies, struct hk_as_pending_qcopy);
+      const struct hk_as_pending_qcopy *qcopies = local.qcopies.data;
+      for (uint32_t i = 0; i < qcopy_count; ++i) {
+         hk_cmd_copy_query_pool_results_immediate(
+            cmd, qcopies[i].pool, qcopies[i].first_query,
+            qcopies[i].query_count, qcopies[i].dst_buffer,
+            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            break;
+      }
+   }
+
+   if (!vk_command_buffer_has_error(&cmd->vk) && local.had_kept_barrier) {
+      const VkMemoryBarrier2 mem_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = local.kept_src_stages,
+         .srcAccessMask = local.kept_src_access,
+         .dstStageMask = local.kept_dst_stages,
+         .dstAccessMask = local.kept_dst_access,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_bar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd), &dep);
+   }
+
    /* Return backing storage for reuse on subsequent batches to avoid
     * steady-state malloc churn. */
    if (!p->infos.capacity && !p->geoms.capacity && !p->ranges.capacity &&
-       !p->geom_offsets.capacity && !p->intervals.capacity) {
+       !p->geom_offsets.capacity && !p->intervals.capacity &&
+       !p->input_intervals.capacity && !p->input_spans.capacity &&
+       !p->prop_writes.capacity && !p->qcopies.capacity) {
       hk_as_build_pending_clear(&local);
       *p = local;
    } else {
       hk_as_build_pending_fini(&local);
    }
+}
+
+static bool
+hk_as_build_barrier_entry_keeps(bool has_qcopies,
+                                VkPipelineStageFlags2 src_stage,
+                                VkAccessFlags2 src_access,
+                                VkPipelineStageFlags2 dst_stage,
+                                VkAccessFlags2 dst_access)
+{
+   (void)src_access;
+   const VkPipelineStageFlags2 as_stages =
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
+   const VkPipelineStageFlags2 copy_stages =
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   const VkPipelineStageFlags2 allowed = as_stages | copy_stages;
+
+   if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
+      return false;
+
+   /* Post-build barrier making AS build writes visible to AS reads
+    * (e.g. CmdWriteAccelerationStructuresPropertiesKHR or a subsequent TLAS
+    * build, which will drain on type/interval change). */
+   if (!(src_stage & ~as_stages) &&
+       !(dst_access & ~VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
+      return true;
+
+   /* Execution-only post-query-copy barrier (COPY/TRANSFER -> AS_BUILD with
+    * dstAccessMask == 0) once at least one AS query copy is pending. */
+   if (has_qcopies && dst_access == 0)
+      return true;
+
+   return false;
+}
+
+bool
+hk_as_build_pending_barrier_keeps(const struct hk_cmd_buffer *cmd,
+                                  const VkDependencyInfo *dep)
+{
+   if (!cmd->as_build_pending.infos.size || cmd->sync.in_pass ||
+       cmd->copy_pending.batch.count || cmd->tiled_upload_pending.count ||
+       dep->pNext || dep->imageMemoryBarrierCount ||
+       (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0))
+      return false;
+
+   const bool has_qcopies = cmd->as_build_pending.qcopies.size != 0;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext ||
+          !hk_as_build_barrier_entry_keeps(has_qcopies, b->srcStageMask,
+                                           b->srcAccessMask, b->dstStageMask,
+                                           b->dstAccessMask))
+         return false;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext || b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          !hk_as_build_barrier_entry_keeps(has_qcopies, b->srcStageMask,
+                                           b->srcAccessMask, b->dstStageMask,
+                                           b->dstAccessMask))
+         return false;
+   }
+   return true;
+}
+
+void
+hk_as_build_pending_note_kept_barrier(struct hk_cmd_buffer *cmd,
+                                      const VkDependencyInfo *dep)
+{
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   p->had_kept_barrier = true;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      p->kept_src_stages |= b->srcStageMask;
+      p->kept_src_access |= b->srcAccessMask;
+      p->kept_dst_stages |= b->dstStageMask;
+      p->kept_dst_access |= b->dstAccessMask;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      p->kept_src_stages |= b->srcStageMask;
+      p->kept_src_access |= b->srcAccessMask;
+      p->kept_dst_stages |= b->dstStageMask;
+      p->kept_dst_access |= b->dstAccessMask;
+   }
+}
+
+bool
+hk_as_build_pending_try_queue_prop_writes(
+   struct hk_cmd_buffer *cmd, uint32_t count,
+   const VkAccelerationStructureKHR *pAccelerationStructures,
+   VkQueryType queryType, struct hk_query_pool *pool, uint32_t firstQuery)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   if ((!dev->m5_native_as && !dev->g17p_native_as) ||
+       !p->infos.size || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.conditional.active || vk_command_buffer_has_error(&cmd->vk) ||
+       !count || count > HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   const uint32_t pending_props = util_dynarray_num_elements(
+      &p->prop_writes, struct hk_as_pending_prop_write);
+   if (pending_props + count > HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   /* Do not overwrite or race with a query slot already queued in this batch. */
+   const uint32_t end_query = firstQuery + count;
+   const struct hk_as_pending_prop_write *existing_props = p->prop_writes.data;
+   for (uint32_t i = 0; i < pending_props; ++i) {
+      if (existing_props[i].pool == pool &&
+          existing_props[i].query >= firstQuery &&
+          existing_props[i].query < end_query)
+         return false;
+   }
+   const uint32_t pending_qcopies =
+      util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   const struct hk_as_pending_qcopy *existing_qcopies = p->qcopies.data;
+   for (uint32_t i = 0; i < pending_qcopies; ++i) {
+      if (existing_qcopies[i].pool == pool &&
+          existing_qcopies[i].first_query < end_query &&
+          firstQuery <
+             existing_qcopies[i].first_query + existing_qcopies[i].query_count)
+         return false;
+   }
+
+   /* Record read intervals for each queried AS so any later build that writes
+    * to one of these ASes flushes first. */
+   struct hk_as_build_va_interval stack_iv[64];
+   struct hk_as_build_va_interval *iv =
+      count <= ARRAY_SIZE(stack_iv) ? stack_iv : malloc(count * sizeof(*iv));
+   if (!iv)
+      return false;
+   for (uint32_t i = 0; i < count; ++i) {
+      VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
+      const uint64_t va = as ? vk_acceleration_structure_get_va(as) : 0;
+      uint64_t end = 0;
+      if (!as || !va || !as->size || __builtin_add_overflow(va, as->size, &end)) {
+         if (iv != stack_iv)
+            free(iv);
+         return false;
+      }
+      iv[i] = (struct hk_as_build_va_interval){
+         .start = va,
+         .end = end,
+         .write = false,
+      };
+   }
+
+   const unsigned saved_props = p->prop_writes.size;
+   const unsigned saved_intervals = p->intervals.size;
+   struct hk_as_pending_prop_write *dst = util_dynarray_grow(
+      &p->prop_writes, struct hk_as_pending_prop_write, count);
+   struct hk_as_build_va_interval *dst_iv =
+      util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval, count);
+   if (!dst || !dst_iv) {
+      p->prop_writes.size = saved_props;
+      p->intervals.size = saved_intervals;
+      if (iv != stack_iv)
+         free(iv);
+      return false;
+   }
+
+   for (uint32_t i = 0; i < count; ++i) {
+      dst[i] = (struct hk_as_pending_prop_write){
+         .as = pAccelerationStructures[i],
+         .query_type = queryType,
+         .pool = pool,
+         .query = firstQuery + i,
+      };
+   }
+   memcpy(dst_iv, iv, count * sizeof(*iv));
+   for (uint32_t i = 0; i < count; ++i) {
+      if (iv[i].start < p->intervals_min_start)
+         p->intervals_min_start = iv[i].start;
+      if (iv[i].end > p->intervals_max_end)
+         p->intervals_max_end = iv[i].end;
+   }
+   if (p->had_kept_barrier) {
+      const uint32_t pending_infos = util_dynarray_num_elements(
+         &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
+      const VkAccelerationStructureBuildGeometryInfoKHR *infos = p->infos.data;
+      bool external_as = false;
+      for (uint32_t i = 0; i < count && !external_as; ++i) {
+         bool in_batch = false;
+         for (uint32_t j = 0; j < pending_infos; ++j) {
+            if (infos[j].dstAccelerationStructure ==
+                pAccelerationStructures[i]) {
+               in_batch = true;
+               break;
+            }
+         }
+         if (!in_batch)
+            external_as = true;
+      }
+      if (external_as) {
+         p->has_pre_barrier = true;
+         p->pre_src_stages |= p->kept_src_stages;
+         p->pre_src_access |= p->kept_src_access;
+         p->pre_dst_stages |= p->kept_dst_stages;
+         p->pre_dst_access |= p->kept_dst_access;
+      }
+   }
+   if (iv != stack_iv)
+      free(iv);
+   return true;
+}
+
+bool
+hk_as_build_pending_try_queue_qcopy(
+   struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
+   uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
+   VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_as_build_pending *p = &cmd->as_build_pending;
+   if ((!dev->m5_native_as && !dev->g17p_native_as) ||
+       !p->infos.size || !p->prop_writes.size ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.conditional.active || vk_command_buffer_has_error(&cmd->vk) ||
+       !queryCount || !dst_buffer ||
+       firstQuery > pool->vk.query_count ||
+       queryCount > pool->vk.query_count - firstQuery)
+      return false;
+
+   /* Validate destination span without mutating command buffer error state. */
+   const unsigned word_size = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+   const uint64_t tuple_size =
+      word_size * (1u + !!(flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+   if (dstOffset > dst_buffer->vk.size ||
+       tuple_size > dst_buffer->vk.size - dstOffset ||
+       (queryCount > 1 &&
+        stride > (dst_buffer->vk.size - dstOffset - tuple_size) /
+                    (queryCount - 1)))
+      return false;
+
+   const uint64_t dst_addr = hk_buffer_address_rw(dst_buffer, dstOffset);
+   const uint64_t dst_span_size =
+      (uint64_t)(queryCount - 1) * stride + tuple_size;
+   uint64_t dst_end = 0;
+   if (!dst_addr || !dst_span_size ||
+       __builtin_add_overflow(dst_addr, dst_span_size, &dst_end))
+      return false;
+
+   /* Only defer copies whose entire query range is produced by pending
+    * prop_writes in this batch. Fast-path the common trailing match. */
+   const uint32_t pending_props = util_dynarray_num_elements(
+      &p->prop_writes, struct hk_as_pending_prop_write);
+   const struct hk_as_pending_prop_write *props = p->prop_writes.data;
+   if (queryCount == 1 && props[pending_props - 1].pool == pool &&
+       props[pending_props - 1].query == firstQuery) {
+      /* Fast-path matched. */
+   } else {
+      for (uint32_t q = 0; q < queryCount; ++q) {
+         bool found = false;
+         for (uint32_t i = pending_props; i > 0; --i) {
+            if (props[i - 1].pool == pool &&
+                props[i - 1].query == firstQuery + q) {
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+            return false;
+      }
+   }
+
+   const struct hk_as_build_va_interval dst_iv = {
+      .start = dst_addr,
+      .end = dst_end,
+      .write = true,
+   };
+   if (hk_m5_as_build_intervals_overlap_pending(p, &dst_iv, 1) ||
+       hk_m5_as_build_writes_overlap_pending_inputs(p, &dst_iv, 1))
+      return false;
+
+   /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
+   const uint32_t pending_qcopies =
+      util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   if (pending_qcopies) {
+      struct hk_as_pending_qcopy *prev =
+         &((struct hk_as_pending_qcopy *)p->qcopies.data)[pending_qcopies - 1];
+      uint64_t expected_offset = 0;
+      if (prev->pool == pool && prev->dst_buffer == dst_buffer &&
+          prev->stride == stride && prev->flags == flags &&
+          prev->first_query + prev->query_count == firstQuery &&
+          !__builtin_mul_overflow((uint64_t)prev->query_count, stride,
+                                  &expected_offset) &&
+          prev->dst_offset + expected_offset == dstOffset) {
+         const uint32_t n_iv = util_dynarray_num_elements(
+            &p->intervals, struct hk_as_build_va_interval);
+         struct hk_as_build_va_interval *last_iv =
+            n_iv ? &((struct hk_as_build_va_interval *)p->intervals.data)[n_iv - 1]
+                 : NULL;
+         if (last_iv && last_iv->write && last_iv->end == dst_addr) {
+            last_iv->end = dst_end;
+         } else {
+            struct hk_as_build_va_interval *slot_iv = util_dynarray_grow(
+               &p->intervals, struct hk_as_build_va_interval, 1);
+            if (!slot_iv)
+               return false;
+            *slot_iv = dst_iv;
+         }
+         if (dst_addr < p->intervals_min_start)
+            p->intervals_min_start = dst_addr;
+         if (dst_end > p->intervals_max_end)
+            p->intervals_max_end = dst_end;
+         if (dst_addr < p->writes_min_start)
+            p->writes_min_start = dst_addr;
+         if (dst_end > p->writes_max_end)
+            p->writes_max_end = dst_end;
+         prev->query_count += queryCount;
+         prev->dst_end = dst_end;
+         return true;
+      }
+   }
+
+   if (pending_qcopies >= HK_M5_AS_BATCH_MAX_INFOS)
+      return false;
+
+   const unsigned saved_qcopies = p->qcopies.size;
+   const unsigned saved_intervals = p->intervals.size;
+   struct hk_as_pending_qcopy *slot =
+      util_dynarray_grow(&p->qcopies, struct hk_as_pending_qcopy, 1);
+   struct hk_as_build_va_interval *slot_iv =
+      util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval, 1);
+   if (!slot || !slot_iv) {
+      p->qcopies.size = saved_qcopies;
+      p->intervals.size = saved_intervals;
+      return false;
+   }
+   *slot = (struct hk_as_pending_qcopy){
+      .pool = pool,
+      .first_query = firstQuery,
+      .query_count = queryCount,
+      .dst_buffer = dst_buffer,
+      .dst_offset = dstOffset,
+      .stride = stride,
+      .flags = flags,
+      .dst_start = dst_addr,
+      .dst_end = dst_end,
+   };
+   *slot_iv = dst_iv;
+   if (dst_addr < p->intervals_min_start)
+      p->intervals_min_start = dst_addr;
+   if (dst_end > p->intervals_max_end)
+      p->intervals_max_end = dst_end;
+   if (dst_addr < p->writes_min_start)
+      p->writes_min_start = dst_addr;
+   if (dst_end > p->writes_max_end)
+      p->writes_max_end = dst_end;
+   return true;
 }
 
 bool
@@ -2951,25 +3628,46 @@ hk_m5_as_build_pending_try_queue(
        !infoCount || infoCount > HK_M5_AS_BATCH_MAX_INFOS)
       return false;
 
+   uint32_t total_geom_cap = 0;
+   for (uint32_t i = 0; i < infoCount; ++i) {
+      if (pInfos[i].geometryCount > HK_M5_AS_BATCH_MAX_GEOMS - total_geom_cap)
+         return false;
+      total_geom_cap += pInfos[i].geometryCount;
+   }
    const uint32_t max_intervals = infoCount * 3u;
-   struct hk_as_build_va_interval stack_intervals[48];
+   const uint32_t max_input_intervals = total_geom_cap * 3u;
+   struct hk_as_build_va_interval stack_intervals[32];
+   struct hk_as_build_va_interval stack_inputs[64];
    struct hk_as_build_va_interval *intervals =
       max_intervals <= ARRAY_SIZE(stack_intervals)
          ? stack_intervals
          : malloc(max_intervals * sizeof(*intervals));
-   if (!intervals)
+   struct hk_as_build_va_interval *input_intervals =
+      max_input_intervals <= ARRAY_SIZE(stack_inputs)
+         ? stack_inputs
+         : malloc(max_input_intervals * sizeof(*input_intervals));
+   if (!intervals || (max_input_intervals && !input_intervals)) {
+      if (intervals != stack_intervals)
+         free(intervals);
+      if (input_intervals != stack_inputs)
+         free(input_intervals);
       return false;
+   }
 
    VkAccelerationStructureTypeKHR call_type =
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
    uint32_t total_geoms = 0;
    uint32_t interval_count = 0;
-   if (!hk_m5_as_build_collect_call_intervals(dev, infoCount, pInfos,
-                                              ppBuildRangeInfos, &call_type,
-                                              &total_geoms, intervals,
-                                              &interval_count)) {
+   uint32_t input_count = 0;
+   bool incoming_unbounded = false;
+   if (!hk_m5_as_build_collect_call_intervals(
+          dev, infoCount, pInfos, ppBuildRangeInfos, &call_type, &total_geoms,
+          intervals, &interval_count, input_intervals, max_input_intervals,
+          &input_count, &incoming_unbounded)) {
       if (intervals != stack_intervals)
          free(intervals);
+      if (input_intervals != stack_inputs)
+         free(input_intervals);
       return false;
    }
 
@@ -2978,18 +3676,29 @@ hk_m5_as_build_pending_try_queue(
       &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
    const uint32_t pending_geoms = util_dynarray_num_elements(
       &p->geoms, VkAccelerationStructureGeometryKHR);
+   const bool check_inputs = p->had_kept_barrier || p->qcopies.size != 0;
    if (pending_infos &&
        (pending_infos + infoCount > HK_M5_AS_BATCH_MAX_INFOS ||
         pending_geoms + total_geoms > HK_M5_AS_BATCH_MAX_GEOMS ||
         (p->has_type && p->type != call_type) ||
+        (p->had_kept_barrier &&
+         (p->has_unbounded_inputs || incoming_unbounded)) ||
         hk_m5_as_build_intervals_overlap_pending(p, intervals,
-                                                 interval_count))) {
+                                                 interval_count) ||
+        (p->had_kept_barrier &&
+         hk_m5_as_build_writes_overlap_pending_inputs(p, intervals,
+                                                      interval_count)) ||
+        (check_inputs &&
+         hk_m5_as_build_inputs_overlap_pending_writes(p, input_intervals,
+                                                      input_count)))) {
       if (flushed_prior_out)
          *flushed_prior_out = true;
       hk_m5_as_build_pending_flush(cmd);
       if (vk_command_buffer_has_error(&cmd->vk)) {
          if (intervals != stack_intervals)
             free(intervals);
+         if (input_intervals != stack_inputs)
+            free(input_intervals);
          return true;
       }
    }
@@ -2999,6 +3708,8 @@ hk_m5_as_build_pending_try_queue(
    const unsigned saved_ranges = p->ranges.size;
    const unsigned saved_offsets = p->geom_offsets.size;
    const unsigned saved_intervals = p->intervals.size;
+   const unsigned saved_inputs = p->input_intervals.size;
+   const unsigned saved_spans = p->input_spans.size;
    const bool saved_has_type = p->has_type;
    const VkAccelerationStructureTypeKHR saved_type = p->type;
 
@@ -3018,19 +3729,31 @@ hk_m5_as_build_pending_try_queue(
       ? util_dynarray_grow(&p->intervals, struct hk_as_build_va_interval,
                            interval_count)
       : NULL;
+   struct hk_as_build_va_interval *dst_inputs = input_count
+      ? util_dynarray_grow(&p->input_intervals, struct hk_as_build_va_interval,
+                           input_count)
+      : NULL;
+   struct hk_as_build_va_span *dst_span = input_count
+      ? util_dynarray_grow(&p->input_spans, struct hk_as_build_va_span, 1)
+      : NULL;
 
    if (!dst_infos || !dst_offsets ||
        (total_geoms && (!dst_geoms || !dst_ranges)) ||
-       (interval_count && !dst_intervals)) {
+       (interval_count && !dst_intervals) ||
+       (input_count && (!dst_inputs || !dst_span))) {
       p->infos.size = saved_infos;
       p->geoms.size = saved_geoms;
       p->ranges.size = saved_ranges;
       p->geom_offsets.size = saved_offsets;
       p->intervals.size = saved_intervals;
+      p->input_intervals.size = saved_inputs;
+      p->input_spans.size = saved_spans;
       p->has_type = saved_has_type;
       p->type = saved_type;
       if (intervals != stack_intervals)
          free(intervals);
+      if (input_intervals != stack_inputs)
+         free(input_intervals);
       return false;
    }
 
@@ -3050,14 +3773,56 @@ hk_m5_as_build_pending_try_queue(
          local_geom++;
       }
    }
-   if (interval_count)
+   if (interval_count) {
       memcpy(dst_intervals, intervals, interval_count * sizeof(*intervals));
+      for (uint32_t i = 0; i < interval_count; ++i) {
+         if (intervals[i].start < p->intervals_min_start)
+            p->intervals_min_start = intervals[i].start;
+         if (intervals[i].end > p->intervals_max_end)
+            p->intervals_max_end = intervals[i].end;
+         if (intervals[i].write) {
+            if (intervals[i].start < p->writes_min_start)
+               p->writes_min_start = intervals[i].start;
+            if (intervals[i].end > p->writes_max_end)
+               p->writes_max_end = intervals[i].end;
+         }
+      }
+   }
+   if (input_count) {
+      const uint32_t input_base =
+         saved_inputs / sizeof(struct hk_as_build_va_interval);
+      memcpy(dst_inputs, input_intervals,
+             input_count * sizeof(*input_intervals));
+      uint64_t in_min, in_max;
+      hk_m5_as_build_va_bounds(input_intervals, input_count, false, &in_min,
+                               &in_max);
+      *dst_span = (struct hk_as_build_va_span){
+         .min_start = in_min,
+         .max_end = in_max,
+         .offset = input_base,
+         .count = input_count,
+      };
+      if (in_min < p->inputs_min_start)
+         p->inputs_min_start = in_min;
+      if (in_max > p->inputs_max_end)
+         p->inputs_max_end = in_max;
+   }
 
+   if (saved_infos && p->had_kept_barrier) {
+      p->has_pre_barrier = true;
+      p->pre_src_stages |= p->kept_src_stages;
+      p->pre_src_access |= p->kept_src_access;
+      p->pre_dst_stages |= p->kept_dst_stages;
+      p->pre_dst_access |= p->kept_dst_access;
+   }
    p->type = call_type;
    p->has_type = true;
+   p->has_unbounded_inputs |= incoming_unbounded;
 
    if (intervals != stack_intervals)
       free(intervals);
+   if (input_intervals != stack_inputs)
+      free(input_intervals);
    return true;
 }
 
