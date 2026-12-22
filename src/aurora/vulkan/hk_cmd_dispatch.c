@@ -5194,6 +5194,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    : AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
           "main", ranges, &range_count, &program_va, &program))
       return;
+   /* hk_g17p_build_compute_program() appends the ray query block last. */
+   const struct agx3_ioto_uniform_range rq_range =
+      s->b.info.uses_ray_traversal && dev->gen1_native_rq
+         ? ranges[range_count - 1]
+         : (struct agx3_ioto_uniform_range){0};
 
    /* Indirect-local launches consume grid.ptr directly without a helper and
     * need no helper batching. An acceleration-structure build orders every
@@ -5329,6 +5334,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .root_gpu = root_ptr,
             .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
             .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+            .rq_range = rq_range,
             .comp = {
                .texture_pointers = texture_pointers,
                .local_size = {local_size.x, local_size.y, local_size.z},
@@ -5395,6 +5401,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .root_gpu = root_ptr,
             .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
             .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+            .rq_range = rq_range,
             .comp = {
                .texture_pointers = texture_pointers,
                .global_size = {tmpl.size[0], tmpl.size[1], tmpl.size[2]},
@@ -5514,6 +5521,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .root_gpu = root_ptr,
          .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
          .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+         .rq_range = rq_range,
          .comp = {
             .texture_pointers = texture_pointers,
             .global_size = {grid.count[0], grid.count[1], grid.count[2]},
@@ -11258,6 +11266,17 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
          },
       };
    } else {
+      if (s->b.info.uses_ray_traversal && dev->gen1_native_rq) {
+         /* Reuse the block the launch was recorded with: it depends only on
+          * the workgroup size and SCS profile, which the twin shares, and
+          * cmd->pool must not be touched at submit time. */
+         if (!site->rq_range.size_halfs || count >= ARRAY_SIZE(ranges))
+            return false;
+         assert((s->info.agx3b_gen1_rq_compact && dev->gen1_rq_instances) ==
+                site->cs->gen1_native_rq_compact);
+         ranges[count++] = site->rq_range;
+      }
+
       struct agx3_g17p_compute_program_desc desc;
       if (!hk_g17p_linked_program_desc(
              dev, s, linked,

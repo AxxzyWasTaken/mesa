@@ -30,6 +30,9 @@
  *     can have more than the recorded shader.
  *  7. A vertex shader with ray queries that needs all twenty uniform ranges
  *     of a launch records and patches.
+ *  8. A patched compute launch with Gen1 native ray queries loads the ray query
+ *     block that was uploaded for it, whether it was recorded by a direct or an
+ *     indirect dispatch or as a trace-rays template.
  */
 
 #undef NDEBUG
@@ -38,6 +41,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "aurora/lib/agx_device.h"
@@ -208,6 +212,66 @@ __wrap_hk_agx3_g18g_graphics_program_template_generate(
 {
    capture_ranges(desc);
    return __real_hk_agx3_g18g_graphics_program_template_generate(desc, program);
+}
+
+/* The ray query blocks that compute launches uploaded, and what the compute
+ * programs generated since the last reset load. */
+static struct {
+   struct agx3_ioto_uniform_range blocks[8];
+   unsigned block_count;
+   struct captured_ranges programs[8];
+   unsigned program_count;
+} captured_compute;
+
+static_assert(ARRAY_SIZE(captured_compute.programs[0].ranges) >=
+                 HK_G17P_COMPUTE_MAX_RANGES,
+              "a compute program's ranges fit");
+
+bool __real_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program);
+bool __wrap_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program);
+bool __real_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
+                                          uint32_t *context,
+                                          unsigned context_words, bool profile,
+                                          bool candidates,
+                                          struct agx3_ioto_uniform_range *range);
+bool __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
+                                          uint32_t *context,
+                                          unsigned context_words, bool profile,
+                                          bool candidates,
+                                          struct agx3_ioto_uniform_range *range);
+
+bool
+__wrap_agx3_g17p_compute_program_generate(
+   enum agx_chip chip, const struct agx3_g17p_compute_program_desc *desc,
+   struct agx3_g17p_compute_program *program)
+{
+   if (captured_compute.program_count < ARRAY_SIZE(captured_compute.programs)) {
+      struct captured_ranges *c =
+         &captured_compute.programs[captured_compute.program_count++];
+      CHECK(desc->uniform_range_count <= ARRAY_SIZE(c->ranges));
+      c->count = desc->uniform_range_count;
+      c->independent = desc->patchable;
+      memcpy(c->ranges, desc->uniform_ranges, c->count * sizeof(c->ranges[0]));
+   }
+   return __real_agx3_g17p_compute_program_generate(chip, desc, program);
+}
+
+bool
+__wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
+                                     uint32_t *context, unsigned context_words,
+                                     bool profile, bool candidates,
+                                     struct agx3_ioto_uniform_range *range)
+{
+   if (!__real_hk_gen1_upload_rq_uniforms_ex(cmd, context, context_words,
+                                             profile, candidates, range))
+      return false;
+   if (captured_compute.block_count < ARRAY_SIZE(captured_compute.blocks))
+      captured_compute.blocks[captured_compute.block_count++] = *range;
+   return true;
 }
 
 static struct hk_descriptor_set_layout *
@@ -2398,6 +2462,144 @@ test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
    free(f);
 }
 
+/* Stands in for the device's grid helper, which hk_init_g17p_grid_helper()
+ * builds: it writes the launch geometry of an indirect dispatch. */
+static struct hk_api_shader *
+compile_grid_helper(struct hk_device *dev)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "grid helper");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *geometry = nir_load_global(
+      &b, 1, 64,
+      nir_iadd_imm(&b, nir_load_root_agx(&b),
+                   hk_root_descriptor_offset(cs.grid_helper_geometry_addr)),
+      .align_mul = 8);
+   nir_store_global(&b, nir_imm_ivec3(&b, 32, 1, 1), geometry, .align_mul = 4);
+   return compile_stage(dev, MESA_SHADER_COMPUTE, b.shader, 0, NULL);
+}
+
+/* Record every kind of compute launch that can have a lazy twin, from a shader
+ * with late-bound descriptors and a ray query, then need the emulating twin at
+ * submit. The traversal reads its context and the table of acceleration
+ * structures from the ray query block, so each new program must load the block
+ * of the launch it replaces. */
+static void
+test_agx3_compute_ray_query_twin_uniforms(enum agx_chip chip)
+{
+   enum { DIRECT, DIRECT_AGAIN, TRACE_RAYS, INDIRECT, SITES };
+   static const char *const names[SITES] = {
+      [DIRECT] = "direct dispatch",
+      [DIRECT_AGAIN] = "second direct dispatch",
+      [TRACE_RAYS] = "trace-rays template",
+      [INDIRECT] = "indirect dispatch",
+   };
+
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   enable_gen1_ray_queries(f);
+   f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      add_ray_query(build_sampled_2d_compute_shader()), 1, layouts);
+   CHECK(api->late_desc_lazy_twin && api->border_source);
+   struct hk_shader *s = hk_only_variant(api);
+   CHECK(s->b.info.uses_ray_traversal);
+
+   f->cmd.state.cs.shader = api;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+   memset(&captured_compute, 0, sizeof(captured_compute));
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(captured_compute.program_count == 1);
+   const struct captured_ranges recorded = captured_compute.programs[0];
+   hk_CmdDispatchBase(cb, 0, 0, 0, 8, 1, 1);
+
+   uint8_t capture[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE] = {0};
+   f->cmd.m5_rt_capture = capture;
+   hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+   f->cmd.m5_rt_capture = NULL;
+   CHECK(f->cmd.m5_rt_captured);
+
+   const struct agx_grid indirect = {
+      .mode = AGX_CDM_MODE_INDIRECT_GLOBAL,
+      .ptr = UINT64_C(0x76000000),
+   };
+   hk_dispatch_g17p_native(&f->cmd, &f->cs, s, indirect,
+                           agx_workgroup(s->b.info.workgroup_size[0],
+                                         s->b.info.workgroup_size[1],
+                                         s->b.info.workgroup_size[2]));
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == SITES);
+   CHECK(captured_compute.block_count == SITES);
+   const struct agx3_ioto_uniform_range *blocks = captured_compute.blocks;
+   uint64_t recorded_va[SITES];
+   for (unsigned i = 0; i < SITES; ++i) {
+      CHECK(sites[i].kind == (i == INDIRECT
+                                 ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
+                                 : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT));
+      CHECK(blocks[i].start_halfs == 0 && blocks[i].size_halfs == 168);
+      for (unsigned j = 0; j < i; ++j)
+         CHECK(blocks[i].address != blocks[j].address);
+      recorded_va[i] = decode_agx3_cdm_program_va(sites[i].record);
+   }
+
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   /* Compiling the twin also builds launch templates for it, without a ray
+    * query block. Get that done before capturing what the patch builds. */
+   CHECK(hk_resolve_emulation_twin(&f->dev, api, false) != api);
+   captured_compute.program_count = 0;
+   const uint32_t main_offset = f->cmd.uploader.main.offset;
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   /* Submission must not allocate from the command buffer's own pool. */
+   CHECK(f->cmd.uploader.main.offset == main_offset);
+   CHECK(captured_compute.block_count == SITES);
+   CHECK(captured_compute.program_count == SITES);
+
+   const uint64_t heaps = f->dev.rodata.indexed_heap_pointers;
+   for (unsigned i = 0; i < SITES; ++i) {
+      CHECK(decode_agx3_cdm_program_va(sites[i].record) != recorded_va[i]);
+      const struct captured_ranges *twin = &captured_compute.programs[i];
+      const struct agx3_ioto_uniform_range *block =
+         find_range(twin, blocks[i].address);
+      if (!block || block->start_halfs != blocks[i].start_halfs ||
+          block->size_halfs != blocks[i].size_halfs) {
+         fprintf(stderr,
+                 "FAIL: chip %u: the twin of the %s does not load its ray "
+                 "query block\n",
+                 chip, names[i]);
+         abort();
+      }
+      check_twin_loads(&recorded, twin, "compute heap pointers", heaps);
+   }
+   check_twin_loads(&recorded, &captured_compute.programs[DIRECT],
+                    "compute ray query block", blocks[DIRECT].address);
+   fprintf(stderr, "chip %u compute ray query uniforms survive the twin patch "
+                   "OK\n", chip);
+
+   hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &f->dev.g17p_grid_helper->vk,
+                         &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 /* Write the shader's colour to `count` render targets. */
 static void
 broadcast_colour(nir_shader *nir, unsigned count)
@@ -4156,6 +4358,9 @@ main(void)
    test_graphics_vs_fs_patching(AGX_CHIP_G18G);
    test_agx3_ray_query_twin_uniforms(AGX_CHIP_G16G);
    test_agx3_ray_query_twin_uniforms(AGX_CHIP_G17P);
+   test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G15G);
+   test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G16G);
+   test_agx3_compute_ray_query_twin_uniforms(AGX_CHIP_G17P);
    for (enum epilog_uniforms mode = EPILOG_BLEND_CONSTANTS;
         mode <= EPILOG_SPILL_TABLE; ++mode) {
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G15G, mode);

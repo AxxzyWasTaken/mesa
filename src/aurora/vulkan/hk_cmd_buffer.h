@@ -5913,8 +5913,8 @@ struct hk_lazy_twin_site {
    const void *root_cpu;
    uint32_t root_size;
 
-   /* The uniform block that recording uploaded for a graphics program with
-    * Gen1 native ray queries. The twin's program loads the same one. */
+   /* The uniform block that recording uploaded for a program with Gen1 native
+    * ray queries, or empty. The twin's program loads the same one. */
    struct agx3_ioto_uniform_range rq_range;
 
    union {
