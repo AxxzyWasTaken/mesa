@@ -14,6 +14,7 @@
 #include "vk_device_memory.h"
 
 #include "util/list.h"
+#include "util/rb_tree.h"
 #include "util/simple_mtx.h"
 
 struct hk_buffer;
@@ -84,6 +85,18 @@ hk_cover_shadow_unref(struct hk_cover_shadow *shadow)
                    -(int)(sizeof(*shadow) + (shadow->marker ? 0 : shadow->size)));
       free(shadow);
    }
+}
+
+/* The byte range [lo, hi) as a key of the bind interval trees, in 16 byte
+ * units. This only selects candidates: a unit can be shared by neighbours and
+ * ranges past 32 GiB saturate, so compare the exact bytes afterwards. */
+static inline struct uinterval
+hk_va_bind_units(uint64_t lo, uint64_t hi)
+{
+   return (struct uinterval){
+      .start = MIN2(lo >> 4, INT32_MAX),
+      .end = MIN2((hi - 1) >> 4, INT32_MAX),
+   };
 }
 
 struct hk_device_memory {
@@ -164,12 +177,13 @@ struct hk_device_memory {
    bool has_qcopy_dst_binding;
 
    /* Live non-disjoint optimal images and non-sparse buffers bound to this
-    * memory object, linked via hk_image::va_bind_link and
-    * hk_buffer::va_bind_link and guarded by hk_device::image_va_binds_lock.
+    * memory object, as interval trees of hk_image::va_bind_node and
+    * hk_buffer::va_bind_node (see hk_va_bind_units()), guarded by
+    * hk_device::image_va_binds_lock.
     * has_image_va_binds / has_buffer_va_binds are set atomically on first
     * tracked bind so untracked memory objects skip the lock in hk_FreeMemory(). */
-   struct list_head image_va_binds;
-   struct list_head buffer_va_binds;
+   struct rb_tree image_va_binds;
+   struct rb_tree buffer_va_binds;
    bool has_image_va_binds;
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
