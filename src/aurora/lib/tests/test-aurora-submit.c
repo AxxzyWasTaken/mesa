@@ -19,7 +19,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "agx_device_aurora.h"
@@ -2161,93 +2160,50 @@ test_render_prior(void)
    }
 }
 
-/* 24. User mappings default to uncached. AURORA_GPU_UNCACHED takes
- * precedence over AURORA_GPU_CACHED and unmaps carry no protection. */
+/* 24. Only GPU-cached BOs and shader code get a cached mapping, and unmaps
+ * carry no protection. */
 static void
-check_bind_cached(const char *cached_env, const char *uncached_env,
-                  bool expect_cached)
+test_bind_cached(void)
 {
-   pid_t pid = fork();
-   assert(pid >= 0);
-   if (pid == 0) {
-      if (cached_env)
-         setenv("AURORA_GPU_CACHED", cached_env, 1);
-      else
-         unsetenv("AURORA_GPU_CACHED");
-      if (uncached_env)
-         setenv("AURORA_GPU_UNCACHED", uncached_env, 1);
-      else
-         unsetenv("AURORA_GPU_UNCACHED");
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.vm_id = 3;
 
-      struct agx_device dev;
-      struct drm_aurora_queue_progress progress;
-      uint8_t ring_buf[TEST_RING_BYTES];
-      struct mock_kick_ctx m;
-      setup_device_and_queue(&dev, &progress, ring_buf, &m);
-      dev.vm_id = 3;
+   struct drm_asahi_gem_bind_op ops[] = {
+      {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+       .handle = 5, .addr = 0x100000, .range = 0x4000},
+      {.flags = DRM_ASAHI_BIND_READ, .handle = 6, .addr = 0x200000,
+       .range = 0x4000},
+      {.flags = DRM_ASAHI_BIND_UNBIND, .addr = 0x300000, .range = 0x4000},
+      {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED,
+       .handle = 7, .addr = 0x400000, .range = 0x4000},
+   };
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, ARRAY_SIZE(ops)) == 0);
+   assert(m.bind_calls == 1 && m.bind_count == 4);
 
-      struct drm_asahi_gem_bind_op ops[] = {
-         {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-          .handle = 5, .addr = 0x100000, .range = 0x4000},
-         {.flags = DRM_ASAHI_BIND_READ, .handle = 6, .addr = 0x200000,
-          .range = 0x4000},
-         {.flags = DRM_ASAHI_BIND_UNBIND, .addr = 0x300000, .range = 0x4000},
-         {.flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE | AGX_BIND_CACHED,
-          .handle = 7, .addr = 0x400000, .range = 0x4000},
-      };
-      assert(agx_aurora_v2_ops.bo_bind(&dev, ops, ARRAY_SIZE(ops)) == 0);
-      assert(m.bind_calls == 1 && m.bind_count == 4);
-      unsigned exec = AGX_BO_EXEC | AGX_BO_LOW_VA;
-      unsigned shader = exec | AGX_BO_SHADER_HEAP;
-      bool priv_default =
-         !cached_env && !(uncached_env && !strcmp(uncached_env, "1"));
-      assert(agx_aurora_cache_mapping(dev.aurora_v2, shader) ==
-             (expect_cached || priv_default));
-      assert(agx_aurora_cache_mapping(dev.aurora_v2, AGX_BO_GPU_CACHED) ==
-             (expect_cached || priv_default));
-      assert(agx_aurora_cache_mapping(dev.aurora_v2, exec) == expect_cached);
-      assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHAREABLE));
-      assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHARED));
-      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
-                                       AGX_BO_GPU_CACHED | AGX_BO_SHAREABLE));
-      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
-                                       AGX_BO_GPU_CACHED | AGX_BO_SHARED));
-      assert(!agx_aurora_cache_mapping(dev.aurora_v2,
-                                       AGX_BO_GPU_CACHED | AGX_BO_HOST_PTR));
-      const uint32_t cached = expect_cached ? DRM_AURORA_VM_PROT_CACHED : 0;
-      const uint32_t priv_cached =
-         (expect_cached || priv_default) ? DRM_AURORA_VM_PROT_CACHED : 0;
-      assert(m.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
-      assert(m.bind_ops[0].prot ==
-             (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | cached));
-      assert(m.bind_ops[1].prot == (DRM_AURORA_VM_PROT_READ | cached));
-      assert(m.bind_ops[2].op == DRM_AURORA_VM_BIND_OP_UNMAP);
-      assert(m.bind_ops[2].prot == 0);
-      assert(m.bind_ops[3].op == DRM_AURORA_VM_BIND_OP_MAP);
-      assert(m.bind_ops[3].prot ==
-             (DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE | priv_cached));
-      teardown_device_and_queue(&dev);
-      _exit(0);
-   }
+   const unsigned exec = AGX_BO_EXEC | AGX_BO_LOW_VA;
+   const unsigned shader = exec | AGX_BO_SHADER_HEAP;
+   assert(agx_aurora_cache_mapping(shader));
+   assert(agx_aurora_cache_mapping(AGX_BO_GPU_CACHED));
+   assert(!agx_aurora_cache_mapping(exec));
+   assert(!agx_aurora_cache_mapping(shader | AGX_BO_SHAREABLE));
+   assert(!agx_aurora_cache_mapping(shader | AGX_BO_SHARED));
+   assert(!agx_aurora_cache_mapping(AGX_BO_GPU_CACHED | AGX_BO_SHAREABLE));
+   assert(!agx_aurora_cache_mapping(AGX_BO_GPU_CACHED | AGX_BO_SHARED));
+   assert(!agx_aurora_cache_mapping(AGX_BO_GPU_CACHED | AGX_BO_HOST_PTR));
 
-   int status;
-   assert(waitpid(pid, &status, 0) == pid);
-   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
-static void
-test_bind_cached_default(void)
-{
-   check_bind_cached(NULL, NULL, false);
-   check_bind_cached("0", NULL, false);
-   check_bind_cached("1", NULL, true);
-   check_bind_cached("1", "1", false);
-   check_bind_cached("10", NULL, false);
-   check_bind_cached("1x", NULL, false);
-   check_bind_cached("", NULL, false);
-   check_bind_cached("1", "10", true);
-   check_bind_cached(NULL, "1", false);
-   check_bind_cached(NULL, "0", false);
+   const uint32_t rw = DRM_AURORA_VM_PROT_READ | DRM_AURORA_VM_PROT_WRITE;
+   assert(m.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
+   assert(m.bind_ops[0].prot == rw);
+   assert(m.bind_ops[1].prot == DRM_AURORA_VM_PROT_READ);
+   assert(m.bind_ops[2].op == DRM_AURORA_VM_BIND_OP_UNMAP);
+   assert(m.bind_ops[2].prot == 0);
+   assert(m.bind_ops[3].op == DRM_AURORA_VM_BIND_OP_MAP);
+   assert(m.bind_ops[3].prot == (rw | DRM_AURORA_VM_PROT_CACHED));
+   teardown_device_and_queue(&dev);
 }
 
 static void
@@ -3622,7 +3578,7 @@ main(void)
    test_compute_attachments();
    test_ray_queries();
    test_render_prior();
-   test_bind_cached_default();
+   test_bind_cached();
    test_other_pair_render_prior();
    test_other_pair_render_prior_multispan();
    test_split_ta_render_prior();

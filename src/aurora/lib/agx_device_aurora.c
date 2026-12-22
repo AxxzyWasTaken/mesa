@@ -88,14 +88,6 @@ agx_aurora_v2_open_device(struct agx_device *dev)
    for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++)
       simple_mtx_init(&st->queues[i].lock, mtx_plain);
 
-   /* A cached mapping needs a downgrade and TLB invalidation on replacement.
-    * Use the same memory attribute for initial and later bindings. */
-   const char *u = getenv("AURORA_GPU_UNCACHED");
-   const char *c = getenv("AURORA_GPU_CACHED");
-   const bool uncached = u && !strcmp(u, "1");
-   st->gpu_cached = !uncached && c && !strcmp(c, "1");
-   st->private_cached = !uncached && !c;
-
    dev->aurora_v2 = st;
    return true;
 }
@@ -406,7 +398,7 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       return NULL;
    }
 
-   const bool gpu_cached = agx_aurora_cache_mapping(dev->aurora_v2, flags);
+   const bool gpu_cached = agx_aurora_cache_mapping(flags);
 
    struct drm_aurora_gem_create gc = {
       .size = size,
@@ -506,11 +498,8 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
          dst->prot |= DRM_AURORA_VM_PROT_READ;
       if (src->flags & DRM_ASAHI_BIND_WRITE)
          dst->prot |= DRM_AURORA_VM_PROT_WRITE;
-      if (dst->op != DRM_AURORA_VM_BIND_OP_UNMAP &&
-          (dev->aurora_v2->gpu_cached ||
-           (dst->op == DRM_AURORA_VM_BIND_OP_MAP &&
-            dev->aurora_v2->private_cached &&
-            (src->flags & AGX_BIND_CACHED))))
+      if (dst->op == DRM_AURORA_VM_BIND_OP_MAP &&
+          (src->flags & AGX_BIND_CACHED))
          dst->prot |= DRM_AURORA_VM_PROT_CACHED;
    }
 

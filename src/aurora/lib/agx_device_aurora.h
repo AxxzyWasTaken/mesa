@@ -38,8 +38,6 @@ struct agx_aurora_v2_state {
    const struct drm_aurora_vm_status_page *vm_status;
    size_t vm_status_size;
    uint32_t vm_status_vm_id;
-   bool gpu_cached;
-   bool private_cached;
    simple_mtx_t queues_lock;
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
    /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
@@ -49,21 +47,18 @@ struct agx_aurora_v2_state {
 
 /* GPU-private allocations (pure DEVICE_LOCAL Vulkan memory tagged with
  * AGX_BO_GPU_CACHED, and private USC shader code heaps) are mapped with
- * DRM_AURORA_VM_PROT_CACHED by default for full GPU L2 + SLC write-back
- * caching. Shared, shareable, and host-pointer BOs always stay uncached.
- * AURORA_GPU_CACHED=0 or AURORA_GPU_UNCACHED=1 disables default caching;
- * AURORA_GPU_CACHED=1 forces caching on all private BOs. */
+ * DRM_AURORA_VM_PROT_CACHED for full GPU L2 + SLC write-back caching. Shared,
+ * shareable, and host-pointer BOs always stay uncached. A cached mapping needs
+ * a downgrade and TLB invalidation on replacement, so initial and later
+ * bindings of a BO use the same attribute. */
 static inline bool
-agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
-                         enum agx_bo_flags flags)
+agx_aurora_cache_mapping(enum agx_bo_flags flags)
 {
    if (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
       return false;
 
    const unsigned code = AGX_BO_SHADER_HEAP | AGX_BO_EXEC | AGX_BO_LOW_VA;
-   return st->gpu_cached ||
-          (st->private_cached &&
-           ((flags & AGX_BO_GPU_CACHED) || (flags & code) == code));
+   return (flags & AGX_BO_GPU_CACHED) || (flags & code) == code;
 }
 
 static inline uint32_t
@@ -73,9 +68,7 @@ agx_aurora_bind_cache_flags(const struct agx_device *dev,
    if (!dev->aurora_v2 || !bo)
       return 0;
 
-   return agx_aurora_cache_mapping(dev->aurora_v2, bo->flags)
-             ? AGX_BIND_CACHED
-             : 0;
+   return agx_aurora_cache_mapping(bo->flags) ? AGX_BIND_CACHED : 0;
 }
 
 /* Aurora uses the fragment spans to order overlapping renders on M5.

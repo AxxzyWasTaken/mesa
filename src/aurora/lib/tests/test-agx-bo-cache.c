@@ -2212,7 +2212,7 @@ test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
 {
    struct agx_device dev;
    init_mock_device(&dev);
-   struct agx_aurora_v2_state v2 = { .private_cached = true };
+   struct agx_aurora_v2_state v2 = {0};
    dev.aurora_v2 = &v2;
    dev.chip = AGX_CHIP_G17P;
    dev.sparse_ro_offset = UINT64_C(0x8000000000);
@@ -2260,24 +2260,6 @@ test_aurora_v2_gpu_cached_alias_binds_and_publish(void)
    assert(mock.last_binds[0].flags ==
           (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
    agx_bo_unreference(&dev, uncached);
-
-   /* Disabling private_cached (AURORA_GPU_CACHED=0) must suppress AGX_BIND_CACHED. */
-   v2.private_cached = false;
-   struct agx_bo *disabled = agx_bo_create(
-      &dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
-      AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE, "disabled");
-   assert(disabled && disabled->va);
-   mock.bind_batches = mock.bind_calls = 0;
-   assert(agx_bo_ensure_ro_shadow(&dev, disabled) == 0);
-   assert(mock.bind_calls == 1);
-   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_READ);
-
-   mock.bind_batches = mock.bind_calls = 0;
-   assert(agx_bo_get_g17p_vdm_alias(&dev, disabled) != 0);
-   assert(mock.bind_calls == 1);
-   assert(mock.last_binds[0].flags ==
-          (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
-   agx_bo_unreference(&dev, disabled);
 
    /* Stock drm/asahi (aurora_v2 == NULL) must never emit AGX_BIND_CACHED. */
    dev.aurora_v2 = NULL;
