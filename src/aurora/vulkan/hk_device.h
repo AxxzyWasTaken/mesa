@@ -379,7 +379,7 @@ struct hk_device {
    uint32_t compute_kick_queues;
 
    /* Background Tier 1 re-optimization queue for shaders initially compiled
-    * in Tier 0 fast-compile mode (HK_TIER0_REOPT). */
+    * in Tier 0 fast-compile mode. */
    struct {
       struct util_queue queue;
       bool initialized;
@@ -1204,22 +1204,20 @@ hk_device_tier0_reopt_requested(const struct vk_app_info *app,
                                 const char *process)
 {
    /* In a replay, compile Tier 1 up front so the pipeline cache gets the
-    * optimized binary even if teardown cancels queued work. An explicit
-    * HK_TIER0_REOPT still takes precedence.
+    * optimized binary even if teardown cancels queued work.
     */
-   return debug_get_bool_option("HK_TIER0_REOPT",
-                                !hk_device_is_replay(app, process));
+   return !hk_device_is_replay(app, process);
 }
 
 /* Whether a device may use Tier 0 fast-compile mode and background Tier 1
- * re-optimization (HK_TIER0_REOPT). Both agx_shader_key::fast_compile and the
- * background reopt queue/binary cache are chip-agnostic across all admitted
- * chips (AGX2, AGX3B, AGX3C, AGX3D). */
+ * re-optimization. Both agx_shader_key::fast_compile and the background reopt
+ * queue/binary cache are chip-agnostic across all admitted chips (AGX2, AGX3B,
+ * AGX3C, AGX3D). */
 static inline bool
-hk_device_tier0_reopt_supported(enum agx_chip chip, bool env_enabled,
+hk_device_tier0_reopt_supported(enum agx_chip chip, bool requested,
                                 uint64_t compiler_debug)
 {
-   return agx_chip_is_admitted(chip) && env_enabled &&
+   return agx_chip_is_admitted(chip) && requested &&
           !(compiler_debug &
             (AGX_DBG_SHADERDB | AGX_DBG_SHADERS | AGX_DBG_NOOPT));
 }
