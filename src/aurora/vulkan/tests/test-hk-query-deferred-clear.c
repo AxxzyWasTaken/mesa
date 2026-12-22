@@ -3338,12 +3338,15 @@ test_lazy_general_deferred_clear_vdm(void)
  * stream until something writes that colour. A dispatch with no barrier comes
  * first: only an ALL_COMMANDS timestamp orders anything after it.
  *
+ * With unordered_copy, a copy with no barrier follows the dispatch, and the
+ * draw in pass 2 that writes the colour is the first to read it.
+ *
  * pass1_copies end timestamps of pass 1 are pending copies when pass 2 begins,
  * and pass 2 writes pass2_stamps timestamps before the colour is written.
  */
 static void
-test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
-                                            unsigned pass2_stamps)
+test_deferred_color_restore(bool unordered_copy, unsigned pass1_copies,
+                            unsigned pass2_stamps)
 {
    struct hk_physical_device pdev = {0};
    pdev.queue_family_count = 1;
@@ -3351,7 +3354,8 @@ test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
 
    struct hk_device dev = {0};
    dev.vk.physical = &pdev.vk;
-   dev.dev.chip = AGX_CHIP_G17S;
+   /* Only the native AGX3 chips track copies with no barrier. */
+   dev.dev.chip = unordered_copy ? AGX_CHIP_G16G : AGX_CHIP_G17S;
 
    struct hk_cmd_pool pool = {0};
    list_inithead(&pool.free_cs);
@@ -3364,12 +3368,24 @@ test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
    list_inithead(&cmd.control_streams);
    static uint8_t main_buf[256 * 1024];
    static uint8_t stream_buf[1024 * 1024];
+   static uint8_t vdm_buf[16 * 1024];
+   static uint8_t usc_buf[16 * 1024];
    cmd.uploader.main.base = 0x1100000000ull;
    cmd.uploader.main.map = main_buf;
    cmd.uploader.main.capacity = sizeof(main_buf);
    cmd.uploader.streams.base = 0x1200000000ull;
    cmd.uploader.streams.map = stream_buf;
    cmd.uploader.streams.capacity = sizeof(stream_buf);
+   /* The native AGX3 chips keep nested VDM state in a low window, and the
+    * scissor and depth bias arrays in the USC window.
+    */
+   list_inithead(&cmd.vdm_allocations);
+   cmd.uploader.vdm.base = AGX_G17P_VDM_USER_BASE + 0x200000;
+   cmd.uploader.vdm.map = vdm_buf;
+   cmd.uploader.vdm.capacity = sizeof(vdm_buf);
+   cmd.uploader.usc.base = AGX_G17P_USC_WINDOW_BASE;
+   cmd.uploader.usc.map = usc_buf;
+   cmd.uploader.usc.capacity = sizeof(usc_buf);
    cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
    hk_render_pack_reset(&cmd.render_pack);
@@ -3422,10 +3438,19 @@ test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
          .pDepthAttachment = &depth_att,
       };
 
-      /* Synthetic tile programs, so that no shader is compiled. */
+      /* Synthetic tile programs, so that no shader is compiled. The layout is
+       * part of their key, and has to be the one hk_tilebuffer_layout() picks
+       * for the chip.
+       */
       const enum pipe_format format = PIPE_FORMAT_R16G16B16A16_FLOAT;
-      cmd.state.gfx.render.tilebuffer = agx_build_tilebuffer_layout_resident(
-         &format, 1, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      cmd.state.gfx.render.tilebuffer =
+         unordered_copy
+            ? agx_build_tilebuffer_layout_with_limits_resident(
+                 &format, 1, 1, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+                 AGX_NATIVE_TILE_BUFFER_BYTES, 2048, 0)
+            : agx_build_tilebuffer_layout_resident(
+                 &format, 1, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048,
+                 0);
       cmd.state.gfx.render.cr.layers = 1;
       hk_g17p_bg_eot_cache_get(&cmd, &pass[i], false)->valid_variants = 0xf;
    }
@@ -3435,9 +3460,29 @@ test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
    dispatch->stats.cmds++;
    hk_cmd_buffer_end_compute(&cmd);
 
+   struct hk_cs *copy_cs = NULL;
+   const uint64_t copy_dst = 0x40000000, copy_size = 0x1000;
+   if (unordered_copy) {
+      hk_sync_xfer_begin_dst(&cmd, copy_dst, copy_dst + copy_size, false);
+      copy_cs = hk_cmd_buffer_get_cs(&cmd, true);
+      assert(copy_cs && copy_cs != dispatch);
+      copy_cs->stats.cmds++;
+      hk_sync_xfer_end(&cmd);
+      assert(hk_sync_xfer_pending(&cmd.sync));
+   }
+
    hk_CmdBeginRendering(cb, &pass[0]);
    struct hk_cs *first = cmd.current_cs.gfx;
    assert(first && !vk_command_buffer_has_error(&cmd.vk));
+   if (unordered_copy) {
+      /* The draw in pass 1 reads other memory, so it does not wait. */
+      cmd.state.gfx.bound_vb_mask = 0x1;
+      cmd.state.gfx.vb[0].addr = copy_dst + copy_size;
+      cmd.state.gfx.vb[0].range = copy_size;
+      cmd.state.gfx.vertex_buffer_generation++;
+      hk_xfer_check_draw_slow(&cmd, 0, 0);
+      assert(hk_sync_xfer_pending(&cmd.sync));
+   }
    first->stats.cmds++;
    cmd.state.gfx.render.color_written = 0x1;
    struct agx_timestamp_req stamp[2 + HK_SYNC_STAMP_COPIES];
@@ -3482,6 +3527,15 @@ test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
    if (pass2_stamps)
       assert(first->sync.dep[HK_SYNC_CDM].cut == dispatch);
 
+   if (unordered_copy) {
+      /* As hk_draw_impl() does before it writes the colour. */
+      cmd.state.gfx.vb[0].addr = copy_dst;
+      cmd.state.gfx.vertex_buffer_generation++;
+      hk_xfer_check_draw_slow(&cmd, 0, 0);
+      assert(!hk_sync_xfer_pending(&cmd.sync));
+      assert(first->sync.dep[HK_SYNC_CDM].cut == copy_cs);
+   }
+
    /* The first command that writes the colour gives pass 2 its own stream. */
    hk_m5_materialize_deferred_colors(&cmd, NULL);
    assert(!vk_command_buffer_has_error(&cmd.vk));
@@ -3510,6 +3564,11 @@ test_deferred_color_restore_after_timestamp(unsigned pass1_copies,
       /* With no timestamp the first render is restored, with no new wait. */
       assert(!first->m5_continued_pass);
       assert(first->sync.dep[HK_SYNC_CDM].cut == NULL);
+      assert(first->sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+
+      /* The second one waits for the copy, if any, in both halves. */
+      assert(second->sync.dep[HK_SYNC_CDM].cut == copy_cs);
+      assert(second->sync.dep_ta[HK_SYNC_CDM].cut == copy_cs);
    }
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
@@ -3540,9 +3599,10 @@ main(void)
    test_local_att_narrowing_and_chaining();
    test_disjoint_multi_clear_accumulation();
    test_lazy_general_deferred_clear_vdm();
-   test_deferred_color_restore_after_timestamp(0, 0);
-   test_deferred_color_restore_after_timestamp(1, 0);
-   test_deferred_color_restore_after_timestamp(0, 1);
-   test_deferred_color_restore_after_timestamp(1, HK_SYNC_STAMP_COPIES);
+   test_deferred_color_restore(false, 0, 0);
+   test_deferred_color_restore(false, 1, 0);
+   test_deferred_color_restore(true, 0, 0);
+   test_deferred_color_restore(false, 0, 1);
+   test_deferred_color_restore(false, 1, HK_SYNC_STAMP_COPIES);
    return 0;
 }

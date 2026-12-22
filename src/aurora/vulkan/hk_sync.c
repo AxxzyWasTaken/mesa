@@ -6981,6 +6981,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    const uint16_t src_kinds = hk_sync_kinds_src(stage);
    struct hk_cs *gfx = cmd->current_cs.gfx;
    st->epoch++;
+   st->timestamp_writes++;
 
    if (st->in_pass && gfx) {
       /* Inside a render pass instance the stamp belongs to the render.

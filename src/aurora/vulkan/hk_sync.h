@@ -879,6 +879,10 @@ struct hk_sync_state {
     * state compares it to know whether anything happened since. */
    uint32_t epoch;
 
+   /* Incremented by every hk_sync_write_timestamp(). Unlike stamp_copy_count
+    * it does not go back when a batch of copies launches. */
+   uint32_t timestamp_writes;
+
    /* A meta helper selected an exact stream; do not replace it. */
    bool pin_cs;
 

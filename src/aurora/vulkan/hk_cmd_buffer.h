@@ -5385,7 +5385,7 @@ struct hk_cmd_buffer {
       uint32_t saved_ts_end;
       uint32_t saved_ts_vtx_end;
       unsigned saved_end_alias_count;
-      uint32_t saved_sync_epoch;
+      uint32_t saved_timestamp_writes;
       struct hk_sync_stream saved_sync;
       struct hk_cs *saved_last_non_exact_gfx_vdm;
       uint32_t saved_oq_begin_render_seq;
